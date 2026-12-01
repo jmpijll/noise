@@ -266,7 +266,7 @@ async function runLocal() {
     document.querySelector('#account-form').requestSubmit()`);
   await waitFor(b, 'guest upgraded', query('#recovery-code') + '.value.length>=43');
   await click(b, '#account-close');
-  assert.equal(await b.evaluate(query('#recovery-code') + '.value'), '');
+  await waitFor(b, 'closed dialog clears recovery code', query('#recovery-code') + ".value===''");
   await a.evaluate(`const transfer = new DataTransfer(), canvas = document.createElement('canvas');
     canvas.width=7;canvas.height=3;const picture=Uint8Array.from(atob(canvas.toDataURL().split(",")[1]),c=>c.charCodeAt(0));
     transfer.items.add(new File([picture],'synthetic.png',{type:'image/png'}));
