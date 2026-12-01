@@ -1,0 +1,60 @@
+name: Public playtest smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-playtest
+  cancel-in-progress: false
+
+jobs:
+  wan:
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Extract the Windows client transport from the released MSI
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v1.0.0-rc.1'
+          $name = 'Noise-Windows-x64.msi'
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Release lookup failed.' }
+          $asset = @($release.assets | Where-Object name -eq $name)
+          if ($release.tag_name -cne $tag -or $asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:[0-9a-f]{64}$') {
+            throw 'Expected release MSI and SHA-256 digest.'
+          }
+          $work = Join-Path $env:RUNNER_TEMP 'noise-smoke-release'
+          New-Item -ItemType Directory -Path $work | Out-Null
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern $name --dir $work
+          if ($LASTEXITCODE -ne 0) { throw 'MSI download failed.' }
+          $msi = Join-Path $work $name
+          if (('sha256:' + (Get-FileHash -LiteralPath $msi).Hash) -ne $asset[0].digest) {
+            throw 'Released MSI digest mismatch.'
+          }
+          $expanded = Join-Path $work 'expanded'
+          $proc = Start-Process msiexec.exe -ArgumentList @('/a', ('"' + $msi + '"'), '/qn', ('TARGETDIR="' + $expanded + '"')) -WindowStyle Hidden -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw 'Cannot extract release MSI.' }
+          $probe = @(Get-ChildItem -LiteralPath $expanded -Recurse -File -Filter 'noise-probe.exe')
+          if ($probe.Count -ne 1) { throw 'Expected one released native probe.' }
+          "NOISE_SMOKE_PROBE=$($probe[0].FullName)" >> $env:GITHUB_ENV
+
+      - name: Exercise guest clients from outside the host network
+        shell: pwsh
+        env:
+          NOISE_SMOKE_ORIGIN: ${{ vars.NOISE_SMOKE_ORIGIN }}
+          NOISE_SMOKE_NATIVE_HOST: ${{ vars.NOISE_SMOKE_NATIVE_HOST }}
+          NOISE_SMOKE_ROOM: ${{ vars.NOISE_SMOKE_ROOM }}
+          NOISE_SMOKE_INVITE: ${{ secrets.NOISE_SMOKE_INVITE }}
+          NOISE_SMOKE_SUFFIX: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: node scripts/test-web-rooms.mjs --public

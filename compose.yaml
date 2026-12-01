@@ -1,0 +1,27 @@
+name: noise
+services:
+  server:
+    image: ${NOISE_IMAGE:-noise-relay:playtest}
+    build:
+      context: .
+      target: relay
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    volumes:
+      - ${NOISE_STATE_STORE:-state}:/data
+    ports:
+      - "47990:47990/udp"
+      - "47991:47991/udp"
+      - "${NOISE_WEB_BIND_IP:-127.0.0.1}:47992:8080/tcp"
+    environment:
+      NOISE_NATIVE_TRANSPORT: udp
+      NOISE_WEB_HTTP_ADDR: 0.0.0.0:8080
+      NOISE_WEB_ORIGINS: ${NOISE_PUBLIC_ORIGIN:?Set the browser HTTPS origin}
+      NOISE_RTC_ADDR: 0.0.0.0:47991
+      NOISE_RTC_PUBLIC_ADDR: ${NOISE_RTC_PUBLIC_ADDR:?Set the public IPv4 address and UDP port}
+volumes:
+  state:

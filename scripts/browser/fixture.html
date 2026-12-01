@@ -1,0 +1,994 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Noise Browser Media Test Fixture</title>
+  <style>
+    body { margin: 8px; font-family: monospace; background: #111; color: #ddd; }
+    canvas, video { width: 160px; height: 120px; border: 1px solid #444; background: #000; }
+    #remote-media { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <canvas id="local-canvas" width="320" height="240"></canvas>
+  <div id="remote-media"></div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const state = {
+        profile: null,
+        pc: null,
+        localCanvasTimer: null,
+        localVideoStream: null,
+        localVideoTrack: null,
+        localAudioCtx: null,
+        localAudioTrack: null,
+        localAudioNodes: [],
+        remoteAudioCtx: null,
+        transceiverMeta: new Map(), // transceiver -> { direction, kind, track }
+        midMeta: new Map(),         // mid -> { direction, kind, track }
+        remoteVideos: new Map(),    // key -> { mid, trackId, videoEl, rvfcCount, rvfcActive }
+        remoteAudios: new Map(),    // key -> { mid, trackId, audioEl, analyser, source, gain }
+        watchSignalingAt: null,
+        iceEvents: [],
+        stateHistory: [],
+      };
+
+      const PALETTES = {
+        friendA: {
+          label: 'A',
+          bg: '#0c36a8',
+          bar: '#00f2ff',
+          accent: '#60ffa8',
+          toneHz: 440,
+        },
+        friendB: {
+          label: 'B',
+          bg: '#b42a0c',
+          bar: '#ffe600',
+          accent: '#ff70c8',
+          toneHz: 660,
+        },
+        friendC: {
+          label: 'C',
+          bg: '#167a32',
+          bar: '#b8ff00',
+          accent: '#00ffd5',
+          toneHz: 550,
+        },
+      };
+
+      function getPalette(name) {
+        return PALETTES[name] || PALETTES.friendA;
+      }
+
+      function startLocalVideo(profileName = 'friendA', { width = 320, height = 240, fps = 15 } = {}) {
+        stopLocalVideo();
+        const palette = getPalette(profileName);
+        const canvas = document.getElementById('local-canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d', { alpha: false });
+        let frame = 0;
+
+        const draw = () => {
+          frame += 1;
+          ctx.fillStyle = palette.bg;
+          ctx.fillRect(0, 0, width, height);
+
+          // Moving vertical sweep bar
+          const x = (frame * 11) % width;
+          ctx.fillStyle = palette.bar;
+          ctx.fillRect(x, 0, 36, height);
+          if (x + 36 > width) {
+            ctx.fillRect(0, 0, (x + 36) - width, height);
+          }
+
+          // Moving horizontal bar
+          const y = (frame * 7) % height;
+          ctx.fillStyle = palette.accent;
+          ctx.fillRect(0, y, width, 20);
+
+          // Bouncing high-contrast block
+          const bx = Math.floor((Math.sin(frame * 0.22) * 0.5 + 0.5) * (width - 56));
+          const by = Math.floor((Math.cos(frame * 0.17) * 0.5 + 0.5) * (height - 56));
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(bx, by, 56, 56);
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(bx + 12, by + 12, 32, 32);
+
+          // Frame index text
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 24px monospace';
+          ctx.fillText(`${palette.label}:${frame}`, 12, 32);
+        };
+
+        draw();
+        const intervalMs = Math.max(20, Math.round(1000 / fps));
+        state.localCanvasTimer = setInterval(draw, intervalMs);
+        state.localVideoStream = canvas.captureStream(fps);
+        state.localVideoTrack = state.localVideoStream.getVideoTracks()[0];
+        return {
+          width,
+          height,
+          fps,
+          label: state.localVideoTrack.label,
+          readyState: state.localVideoTrack.readyState,
+        };
+      }
+
+      function stopLocalVideo() {
+        if (state.localCanvasTimer !== null) {
+          clearInterval(state.localCanvasTimer);
+          state.localCanvasTimer = null;
+        }
+        if (state.localVideoTrack) {
+          try { state.localVideoTrack.stop(); } catch {}
+          state.localVideoTrack = null;
+        }
+        state.localVideoStream = null;
+      }
+
+      async function startLocalAudio(profileName = 'friendA') {
+        await stopLocalAudio();
+        const palette = getPalette(profileName);
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AudioCtx({ sampleRate: 48000 });
+        if (ctx.state === 'suspended') {
+          await ctx.resume();
+        }
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = palette.toneHz;
+
+        // Gentle 2Hz amplitude modulation so energy stays continuously non-zero and varies
+        const lfo = ctx.createOscillator();
+        lfo.type = 'sine';
+        lfo.frequency.value = 2.0;
+
+        const lfoGain = ctx.createGain();
+        lfoGain.gain.value = 0.15;
+
+        const masterGain = ctx.createGain();
+        masterGain.gain.value = 0.4;
+
+        const dest = ctx.createMediaStreamDestination();
+        lfo.connect(lfoGain);
+        lfoGain.connect(masterGain.gain);
+        osc.connect(masterGain);
+        masterGain.connect(dest);
+
+        osc.start();
+        lfo.start();
+
+        state.localAudioCtx = ctx;
+        state.localAudioNodes = [osc, lfo, lfoGain, masterGain, dest];
+        state.localAudioTrack = dest.stream.getAudioTracks()[0];
+        return {
+          sampleRate: ctx.sampleRate,
+          contextState: ctx.state,
+          toneHz: palette.toneHz,
+          readyState: state.localAudioTrack.readyState,
+        };
+      }
+
+      async function stopLocalAudio() {
+        for (const node of state.localAudioNodes) {
+          try { if (typeof node.stop === 'function') node.stop(); } catch {}
+          try { if (typeof node.disconnect === 'function') node.disconnect(); } catch {}
+        }
+        state.localAudioNodes = [];
+        if (state.localAudioTrack) {
+          try { state.localAudioTrack.stop(); } catch {}
+          state.localAudioTrack = null;
+        }
+        if (state.localAudioCtx) {
+          try { await state.localAudioCtx.close(); } catch {}
+          state.localAudioCtx = null;
+        }
+      }
+
+      function codecMimeFor(kind, codecName) {
+        if (codecName) {
+          const lower = String(codecName).toLowerCase();
+          if (lower === 'av1' || lower === 'video/av1') return 'video/AV1';
+          if (lower === 'vp8' || lower === 'video/vp8') return 'video/VP8';
+          if (lower === 'opus' || lower === 'audio/opus') return 'audio/opus';
+          return codecName;
+        }
+        return kind === 'audio' ? 'audio/opus' : 'video/VP8';
+      }
+
+      function applyCodecPreference(transceiver, kind, preferredMime, direction = 'recvonly') {
+        if (typeof transceiver.setCodecPreferences !== 'function') {
+          return { applied: false, reason: 'setCodecPreferences unavailable' };
+        }
+        const caps =
+          direction === 'sendonly'
+            ? RTCRtpSender.getCapabilities(kind)
+            : RTCRtpReceiver.getCapabilities(kind);
+        if (!caps || !Array.isArray(caps.codecs)) {
+          return { applied: false, reason: 'getCapabilities unavailable' };
+        }
+        const target = preferredMime.toLowerCase();
+        const matching = caps.codecs.filter((c) => c.mimeType.toLowerCase() === target);
+        if (matching.length === 0) {
+          const available = [...new Set(caps.codecs.map((c) => c.mimeType))];
+          return { applied: false, reason: `codec ${preferredMime} not in capabilities`, available };
+        }
+        transceiver.setCodecPreferences(matching);
+        return { applied: true, codecs: matching.map((c) => c.mimeType) };
+      }
+
+      function ensureRemoteAudioContext() {
+        if (!state.remoteAudioCtx) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          state.remoteAudioCtx = new AudioCtx({ sampleRate: 48000 });
+        }
+        if (state.remoteAudioCtx.state === 'suspended') {
+          state.remoteAudioCtx.resume().catch(() => {});
+        }
+        return state.remoteAudioCtx;
+      }
+
+      function attachRemoteTrack(event) {
+        const track = event.track;
+        const mid = event.transceiver ? String(event.transceiver.mid) : null;
+        const meta = mid !== null ? state.midMeta.get(mid) : null;
+        const key = mid !== null ? `mid:${mid}` : `track:${track.id}`;
+        const container = document.getElementById('remote-media');
+        const stream = (event.streams && event.streams[0]) || new MediaStream([track]);
+
+        if (track.kind === 'video') {
+          const videoEl = document.createElement('video');
+          videoEl.autoplay = true;
+          videoEl.playsInline = true;
+          videoEl.muted = true;
+          videoEl.dataset.mid = mid || '';
+          videoEl.srcObject = stream;
+          container.appendChild(videoEl);
+          videoEl.play().catch(() => {});
+
+          const entry = {
+            key,
+            mid,
+            trackId: meta ? meta.track : null,
+            videoEl,
+            rvfcCount: 0,
+            rvfcActive: false,
+            signalingToFirstFrameMs: null,
+          };
+          if (typeof videoEl.requestVideoFrameCallback === 'function') {
+            entry.rvfcActive = true;
+            const onFrame = (_now, info) => {
+              if (state.remoteVideos.get(key) !== entry) return;
+              if (entry.rvfcCount === 0 && state.watchSignalingAt !== null) {
+                entry.signalingToFirstFrameMs = Math.round(info.presentationTime - state.watchSignalingAt);
+              }
+              entry.rvfcCount += 1;
+              videoEl.requestVideoFrameCallback(onFrame);
+            };
+            videoEl.requestVideoFrameCallback(onFrame);
+          }
+          state.remoteVideos.set(key, entry);
+        } else if (track.kind === 'audio') {
+          // Chromium requires an active <audio> element sink to reliably pull/decode
+          // remote WebRTC audio tracks alongside AudioContext AnalyserNode.
+          const audioEl = document.createElement('audio');
+          audioEl.autoplay = true;
+          audioEl.muted = true;
+          audioEl.dataset.mid = mid || '';
+          audioEl.srcObject = stream;
+          container.appendChild(audioEl);
+          audioEl.play().catch(() => {});
+
+          const audioCtx = ensureRemoteAudioContext();
+          const source = audioCtx.createMediaStreamSource(new MediaStream([track]));
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 2048;
+          const zeroGain = audioCtx.createGain();
+          zeroGain.gain.value = 0;
+          source.connect(analyser);
+          analyser.connect(zeroGain);
+          zeroGain.connect(audioCtx.destination);
+
+          state.remoteAudios.set(key, {
+            key,
+            mid,
+            trackId: meta ? meta.track : null,
+            audioEl,
+            analyser,
+            source,
+            zeroGain,
+          });
+        }
+      }
+
+      function parseSdpSummary(sdp) {
+        const lines = sdp.split(/\r?\n/);
+        const bundleLine = lines.find((l) => l.startsWith('a=group:BUNDLE')) || null;
+        const candidates = [];
+        let hostIpv4 = 0;
+        let hostIpv6 = 0;
+        let mdns = 0;
+        let other = 0;
+        const mediaSections = [];
+        let current = null;
+
+        for (const line of lines) {
+          if (line.startsWith('m=')) {
+            const parts = line.slice(2).split(' ');
+            current = { kind: parts[0], mid: null, direction: null, codecs: [] };
+            mediaSections.push(current);
+          } else if (current && line.startsWith('a=mid:')) {
+            current.mid = line.slice(6).trim();
+          } else if (current && (line === 'a=sendonly' || line === 'a=recvonly' || line === 'a=sendrecv' || line === 'a=inactive')) {
+            current.direction = line.slice(2);
+          } else if (current && line.startsWith('a=rtpmap:')) {
+            const codec = line.slice(9).split(' ')[1] || '';
+            if (codec && !current.codecs.includes(codec)) {
+              current.codecs.push(codec);
+            }
+          } else if (line.startsWith('a=candidate:')) {
+            const parts = line.slice(12).trim().split(/\s+/);
+            const addr = parts[4] || '';
+            const port = Number(parts[5] || 0);
+            const typIdx = parts.indexOf('typ');
+            const typ = typIdx >= 0 ? parts[typIdx + 1] : 'unknown';
+            candidates.push({ proto: parts[2], addr, port, typ });
+            if (typ === 'host') {
+              if (addr.endsWith('.local')) mdns += 1;
+              else if (addr.includes(':')) hostIpv6 += 1;
+              else hostIpv4 += 1;
+            } else {
+              other += 1;
+            }
+          }
+        }
+        return {
+          hasBundle: Boolean(bundleLine),
+          bundleLine,
+          mediaSections,
+          candidateCounts: {
+            total: candidates.length,
+            hostIpv4,
+            hostIpv6,
+            mdns,
+            other,
+          },
+          candidates: candidates.slice(0, 12),
+        };
+      }
+
+      async function waitForIceGathering(pc, timeoutMs = 5000) {
+        if (pc.iceGatheringState === 'complete') return { complete: true };
+        return new Promise((resolve) => {
+          let settled = false;
+          const finish = (complete) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            pc.removeEventListener('icegatheringstatechange', onState);
+            resolve({ complete });
+          };
+          const onState = () => {
+            if (pc.iceGatheringState === 'complete') finish(true);
+          };
+          const timer = setTimeout(() => finish(pc.iceGatheringState === 'complete'), timeoutMs);
+          pc.addEventListener('icegatheringstatechange', onState);
+        });
+      }
+
+      function captureVideoFrame(videoEl) {
+        if (!videoEl || videoEl.videoWidth === 0 || videoEl.videoHeight === 0 || videoEl.readyState < 2) {
+          return null;
+        }
+        const w = 64;
+        const h = 48;
+        const scratch = document.createElement('canvas');
+        scratch.width = w;
+        scratch.height = h;
+        const ctx = scratch.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(videoEl, 0, 0, w, h);
+        const data = ctx.getImageData(0, 0, w, h).data;
+        return { width: videoEl.videoWidth, height: videoEl.videoHeight, w, h, data };
+      }
+
+      function analyzeVideoFrames(frameA, frameB) {
+        if (!frameA || !frameB) {
+          return {
+            capturedBoth: false,
+            frameAWidth: frameA ? frameA.width : 0,
+            frameBWidth: frameB ? frameB.width : 0,
+            frameBHeight: frameB ? frameB.height : 0,
+            lumaVariance: 0,
+            meanAbsDiff: 0,
+            changedPixelRatio: 0,
+            avgRgb: { r: 0, g: 0, b: 0 },
+          };
+        }
+        const pixels = frameB.w * frameB.h;
+        let sumLuma = 0;
+        let sumLumaSq = 0;
+        let sumDiff = 0;
+        let changedPixels = 0;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+
+        for (let i = 0; i < frameB.data.length; i += 4) {
+          const r0 = frameA.data[i];
+          const g0 = frameA.data[i + 1];
+          const b0 = frameA.data[i + 2];
+          const r1 = frameB.data[i];
+          const g1 = frameB.data[i + 1];
+          const b1 = frameB.data[i + 2];
+
+          sumR += r1;
+          sumG += g1;
+          sumB += b1;
+
+          const luma = 0.299 * r1 + 0.587 * g1 + 0.114 * b1;
+          sumLuma += luma;
+          sumLumaSq += luma * luma;
+
+          const diff = (Math.abs(r1 - r0) + Math.abs(g1 - g0) + Math.abs(b1 - b0)) / 3;
+          sumDiff += diff;
+          if (diff >= 12) changedPixels += 1;
+        }
+
+        const meanLuma = sumLuma / pixels;
+        const lumaVariance = Math.max(0, (sumLumaSq / pixels) - (meanLuma * meanLuma));
+        return {
+          capturedBoth: true,
+          videoWidth: frameB.width,
+          videoHeight: frameB.height,
+          lumaVariance: Number(lumaVariance.toFixed(2)),
+          meanAbsDiff: Number((sumDiff / pixels).toFixed(2)),
+          changedPixelRatio: Number((changedPixels / pixels).toFixed(4)),
+          avgRgb: {
+            r: Math.round(sumR / pixels),
+            g: Math.round(sumG / pixels),
+            b: Math.round(sumB / pixels),
+          },
+        };
+      }
+
+      async function collectStatsSnapshot(pc) {
+        const stats = await pc.getStats();
+        const codecs = new Map();
+        const inbound = [];
+        const outbound = [];
+        const candidatePairs = [];
+        const transports = [];
+
+        stats.forEach((report) => {
+          if (report.type === 'codec') {
+            codecs.set(report.id, {
+              mimeType: report.mimeType,
+              clockRate: report.clockRate,
+              channels: report.channels,
+            });
+          } else if (report.type === 'inbound-rtp') {
+            inbound.push({
+              id: report.id,
+              kind: report.kind || report.mediaType,
+              mid: report.mid !== undefined ? String(report.mid) : null,
+              ssrc: report.ssrc,
+              codecId: report.codecId,
+              packetsReceived: report.packetsReceived || 0,
+              bytesReceived: report.bytesReceived || 0,
+              statsTimestampMs: report.timestamp,
+              framesDecoded: report.framesDecoded || 0,
+              framesReceived: report.framesReceived || 0,
+              frameWidth: report.frameWidth || 0,
+              frameHeight: report.frameHeight || 0,
+              totalSamplesReceived: report.totalSamplesReceived || 0,
+              totalAudioEnergy: report.totalAudioEnergy || 0,
+              audioLevel: report.audioLevel || 0,
+            });
+          } else if (report.type === 'outbound-rtp') {
+            outbound.push({
+              id: report.id,
+              kind: report.kind || report.mediaType,
+              mid: report.mid !== undefined ? String(report.mid) : null,
+              ssrc: report.ssrc,
+              codecId: report.codecId,
+              packetsSent: report.packetsSent || 0,
+              bytesSent: report.bytesSent || 0,
+              framesEncoded: report.framesEncoded || 0,
+              frameWidth: report.frameWidth || 0,
+              frameHeight: report.frameHeight || 0,
+            });
+          } else if (report.type === 'candidate-pair') {
+            candidatePairs.push({
+              state: report.state,
+              nominated: Boolean(report.nominated),
+              requestsSent: report.requestsSent || 0,
+              responsesReceived: report.responsesReceived || 0,
+              requestsReceived: report.requestsReceived || 0,
+              responsesSent: report.responsesSent || 0,
+              bytesSent: report.bytesSent || 0,
+              bytesReceived: report.bytesReceived || 0,
+              currentRoundTripTime: report.currentRoundTripTime ?? null,
+            });
+          } else if (report.type === 'transport') {
+            transports.push({
+              dtlsState: report.dtlsState,
+              iceState: report.iceState,
+              bytesSent: report.bytesSent || 0,
+              bytesReceived: report.bytesReceived || 0,
+            });
+          }
+        });
+
+        for (const r of inbound) {
+          r.codecMimeType = codecs.get(r.codecId)?.mimeType || null;
+          r.trackId = r.mid !== null ? (state.midMeta.get(r.mid)?.track ?? null) : null;
+        }
+        for (const r of outbound) {
+          r.codecMimeType = codecs.get(r.codecId)?.mimeType || null;
+          r.trackId = r.mid !== null ? (state.midMeta.get(r.mid)?.track ?? null) : null;
+        }
+
+        return { inbound, outbound, candidatePairs, transports };
+      }
+
+      function readAnalyserLevel(analyser) {
+        const buf = new Float32Array(analyser.fftSize);
+        analyser.getFloatTimeDomainData(buf);
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = Math.abs(buf[i]);
+          if (v > peak) peak = v;
+          sumSq += v * v;
+        }
+        return { rms: Math.sqrt(sumSq / buf.length), peak };
+      }
+
+      window.__noiseMediaHarness = {
+        getEnvironment() {
+          return {
+            origin: window.location.origin,
+            isSecureContext: window.isSecureContext,
+            hasRTCPeerConnection: typeof window.RTCPeerConnection === 'function',
+            hasAudioContext: typeof (window.AudioContext || window.webkitAudioContext) === 'function',
+            userAgent: navigator.userAgent,
+          };
+        },
+
+        async initSession({ profile = 'friendA', publish = [], watch = [], video = {} } = {}) {
+          await this.closePeer();
+          state.watchSignalingAt = null;
+          state.profile = profile;
+          state.transceiverMeta.clear();
+          state.midMeta.clear();
+          state.iceEvents = [];
+          state.stateHistory = [];
+
+          const needsAudio = publish.some((p) => p.kind === 'audio');
+          const needsVideo = publish.some((p) => p.kind === 'video');
+          const localVideo = needsVideo ? startLocalVideo(profile, video) : null;
+          const localAudio = needsAudio ? await startLocalAudio(profile) : null;
+
+          const pc = new RTCPeerConnection({
+            iceServers: [],
+            bundlePolicy: 'max-bundle',
+            rtcpMuxPolicy: 'require',
+          });
+          state.pc = pc;
+
+          pc.addEventListener('connectionstatechange', () => {
+            state.stateHistory.push({ t: Date.now(), kind: 'connection', state: pc.connectionState });
+          });
+          pc.addEventListener('iceconnectionstatechange', () => {
+            state.stateHistory.push({ t: Date.now(), kind: 'ice', state: pc.iceConnectionState });
+          });
+          pc.addEventListener('icecandidate', (ev) => {
+            if (ev.candidate) {
+              state.iceEvents.push(ev.candidate.candidate);
+            }
+          });
+          pc.addEventListener('track', attachRemoteTrack);
+
+          const codecPrefs = [];
+
+          for (const item of publish) {
+            const mediaTrack = item.kind === 'audio' ? state.localAudioTrack : state.localVideoTrack;
+            const transceiver = pc.addTransceiver(mediaTrack, { direction: 'sendonly' });
+            const pref = applyCodecPreference(
+              transceiver,
+              item.kind,
+              codecMimeFor(item.kind, item.codec),
+              'sendonly'
+            );
+            codecPrefs.push({ direction: 'publish', kind: item.kind, track: item.track, ...pref });
+            state.transceiverMeta.set(transceiver, {
+              direction: 'publish',
+              kind: item.kind,
+              track: item.track,
+              codec: item.codec || null,
+            });
+          }
+
+          for (const item of watch) {
+            const transceiver = pc.addTransceiver(item.kind, { direction: 'recvonly' });
+            const pref = applyCodecPreference(
+              transceiver,
+              item.kind,
+              codecMimeFor(item.kind, item.codec),
+              'recvonly'
+            );
+            codecPrefs.push({ direction: 'watch', kind: item.kind, track: item.track, ...pref });
+            state.transceiverMeta.set(transceiver, {
+              direction: 'watch',
+              kind: item.kind,
+              track: item.track,
+              codec: item.codec || null,
+            });
+          }
+
+          return { localVideo, localAudio, codecPrefs };
+        },
+
+        async createCompleteOffer({ iceGatherTimeoutMs = 5000 } = {}) {
+          const pc = state.pc;
+          if (!pc) throw new Error('PeerConnection not initialized');
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          const gathering = await waitForIceGathering(pc, iceGatherTimeoutMs);
+          const sdp = pc.localDescription.sdp;
+
+          const tracks = [];
+          state.midMeta.clear();
+          for (const transceiver of pc.getTransceivers()) {
+            const meta = state.transceiverMeta.get(transceiver);
+            if (!meta) continue;
+            const mid = String(transceiver.mid);
+            const entry = {
+              mid,
+              direction: meta.direction,
+              kind: meta.kind,
+              track: meta.track,
+            };
+            if (meta.codec) {
+              entry.codec = meta.codec;
+            }
+            state.midMeta.set(mid, entry);
+            tracks.push(entry);
+          }
+
+          return {
+            gatheringComplete: gathering.complete,
+            tracks,
+            sdp,
+            summary: parseSdpSummary(sdp),
+          };
+        },
+
+        async signalNoise({ endpoint = '/api/v1/request', session, channel, sdp, tracks }) {
+          const pc = state.pc;
+          if (!pc) throw new Error('PeerConnection not initialized');
+          const body = JSON.stringify({
+            session,
+            request: {
+              area: 'rtc',
+              command: {
+                channel,
+                sdp,
+                tracks,
+              },
+            },
+          });
+          state.watchSignalingAt = performance.now();
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body,
+          });
+          const text = await resp.text();
+          let parsed = null;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            // Non-JSON error body
+          }
+          if (!resp.ok || !parsed || parsed.ok !== true) {
+            return {
+              httpStatus: resp.status,
+              ok: false,
+              error: parsed?.error || text.slice(0, 200),
+            };
+          }
+          const answerSdp = parsed.result?.sdp;
+          if (typeof answerSdp !== 'string' || !answerSdp.includes('v=0')) {
+            return {
+              httpStatus: resp.status,
+              ok: false,
+              error: 'missing_answer_sdp',
+            };
+          }
+          await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          return {
+            httpStatus: resp.status,
+            ok: true,
+            answerSummary: parseSdpSummary(answerSdp),
+          };
+        },
+
+        /**
+         * Self-test helper: answer an incoming peer-to-peer offer using unidirectional
+         * sendonly/recvonly transceivers (matching Noise's SDP constraints) without Noise gateway.
+         */
+        async acceptSelfTestOffer({ profile = 'friendB', offerSdp, iceGatherTimeoutMs = 5000, video = {} }) {
+          await this.closePeer();
+          state.profile = profile;
+          state.transceiverMeta.clear();
+          state.midMeta.clear();
+          state.iceEvents = [];
+          state.stateHistory = [];
+
+          const localVideo = startLocalVideo(profile, video);
+          const localAudio = await startLocalAudio(profile);
+
+          const pc = new RTCPeerConnection({
+            iceServers: [],
+            bundlePolicy: 'max-bundle',
+            rtcpMuxPolicy: 'require',
+          });
+          state.pc = pc;
+          pc.addEventListener('connectionstatechange', () => {
+            state.stateHistory.push({ t: Date.now(), kind: 'connection', state: pc.connectionState });
+          });
+          pc.addEventListener('iceconnectionstatechange', () => {
+            state.stateHistory.push({ t: Date.now(), kind: 'ice', state: pc.iceConnectionState });
+          });
+          pc.addEventListener('track', attachRemoteTrack);
+
+          await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
+
+          // Match each offered transceiver:
+          // - If remote offered sendonly, we answer recvonly.
+          // - If remote offered recvonly, we attach our synthetic track and answer sendonly.
+          for (const transceiver of pc.getTransceivers()) {
+            const kind = transceiver.receiver.track?.kind;
+            const mid = String(transceiver.mid);
+            const offeredDir = parseSdpSummary(offerSdp).mediaSections.find((m) => m.mid === mid)?.direction;
+            if (offeredDir === 'recvonly') {
+              const track = kind === 'audio' ? state.localAudioTrack : state.localVideoTrack;
+              await transceiver.sender.replaceTrack(track);
+              transceiver.direction = 'sendonly';
+              state.midMeta.set(mid, { direction: 'publish', kind, track: null });
+            } else {
+              transceiver.direction = 'recvonly';
+              state.midMeta.set(mid, { direction: 'watch', kind, track: null });
+            }
+            applyCodecPreference(transceiver, kind, kind === 'audio' ? 'audio/opus' : 'video/VP8');
+          }
+
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          const gathering = await waitForIceGathering(pc, iceGatherTimeoutMs);
+          return {
+            localVideo,
+            localAudio,
+            gatheringComplete: gathering.complete,
+            sdp: pc.localDescription.sdp,
+            summary: parseSdpSummary(pc.localDescription.sdp),
+          };
+        },
+
+        async applyAnswer(answerSdp) {
+          if (!state.pc) throw new Error('PeerConnection not initialized');
+          await state.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          return { ok: true, answerSummary: parseSdpSummary(answerSdp) };
+        },
+
+        async waitForConnected(timeoutMs = 10000) {
+          const pc = state.pc;
+          if (!pc) throw new Error('PeerConnection not initialized');
+          const deadline = Date.now() + timeoutMs;
+          while (Date.now() < deadline) {
+            if (pc.connectionState === 'connected') {
+              return {
+                connected: true,
+                connectionState: pc.connectionState,
+                iceConnectionState: pc.iceConnectionState,
+              };
+            }
+            if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
+              return {
+                connected: false,
+                connectionState: pc.connectionState,
+                iceConnectionState: pc.iceConnectionState,
+                stateHistory: state.stateHistory,
+              };
+            }
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          return {
+            connected: pc.connectionState === 'connected',
+            connectionState: pc.connectionState,
+            iceConnectionState: pc.iceConnectionState,
+            stateHistory: state.stateHistory,
+          };
+        },
+
+        getPeerState() {
+          if (!state.pc) return { active: false };
+          return {
+            active: true,
+            connectionState: state.pc.connectionState,
+            iceConnectionState: state.pc.iceConnectionState,
+            signalingState: state.pc.signalingState,
+            remoteVideoCount: state.remoteVideos.size,
+            presentedVideoSizes: Array.from(state.remoteVideos.values())
+              .filter(entry => entry.rvfcCount > 0)
+              .map(({ videoEl }) => [videoEl.videoWidth, videoEl.videoHeight]),
+            remoteAudioCount: state.remoteAudios.size,
+            stateHistory: state.stateHistory.slice(-12),
+          };
+        },
+
+        async sampleMedia({ durationMs = 2000, pollMs = 150 } = {}) {
+          const pc = state.pc;
+          if (!pc) throw new Error('PeerConnection not initialized');
+
+          const t0 = await collectStatsSnapshot(pc);
+          const videoT0 = new Map();
+          const rvfcT0 = new Map();
+          for (const [key, entry] of state.remoteVideos.entries()) {
+            videoT0.set(key, captureVideoFrame(entry.videoEl));
+            rvfcT0.set(key, entry.rvfcCount);
+          }
+
+          const audioStats = new Map();
+          for (const [key] of state.remoteAudios.entries()) {
+            audioStats.set(key, { maxRms: 0, maxPeak: 0, nonZeroPolls: 0, polls: 0 });
+          }
+
+          const endAt = Date.now() + durationMs;
+          while (Date.now() < endAt) {
+            await new Promise((r) => setTimeout(r, pollMs));
+            for (const [key, entry] of state.remoteAudios.entries()) {
+              const s = audioStats.get(key);
+              if (!s) continue;
+              const { rms, peak } = readAnalyserLevel(entry.analyser);
+              s.polls += 1;
+              if (rms > s.maxRms) s.maxRms = rms;
+              if (peak > s.maxPeak) s.maxPeak = peak;
+              if (rms > 0.002) s.nonZeroPolls += 1;
+            }
+            // Retry capturing T0 video frame if video was still warming up at exact T0
+            for (const [key, entry] of state.remoteVideos.entries()) {
+              if (!videoT0.get(key)) {
+                const snap = captureVideoFrame(entry.videoEl);
+                if (snap) videoT0.set(key, snap);
+              }
+            }
+          }
+
+          const t1 = await collectStatsSnapshot(pc);
+
+          const inboundDeltas = t1.inbound.map((r1) => {
+            const r0 = t0.inbound.find((x) => x.id === r1.id) || {};
+            return {
+              kind: r1.kind,
+              mid: r1.mid,
+              trackId: r1.trackId,
+              codecMimeType: r1.codecMimeType,
+              packetsReceivedDelta: r1.packetsReceived - (r0.packetsReceived || 0),
+              bytesReceivedDelta: r1.bytesReceived - (r0.bytesReceived || 0),
+              deliveredKbps: r1.statsTimestampMs > r0.statsTimestampMs
+                ? Math.round((r1.bytesReceived - r0.bytesReceived) * 8 / (r1.statsTimestampMs - r0.statsTimestampMs))
+                : null,
+              framesDecodedDelta: r1.framesDecoded - (r0.framesDecoded || 0),
+              framesReceivedDelta: r1.framesReceived - (r0.framesReceived || 0),
+              frameWidth: r1.frameWidth,
+              frameHeight: r1.frameHeight,
+              totalSamplesReceivedDelta: r1.totalSamplesReceived - (r0.totalSamplesReceived || 0),
+              totalAudioEnergyDelta: Number((r1.totalAudioEnergy - (r0.totalAudioEnergy || 0)).toFixed(6)),
+              audioLevel: Number((r1.audioLevel || 0).toFixed(4)),
+            };
+          });
+
+          const outboundDeltas = t1.outbound.map((r1) => {
+            const r0 = t0.outbound.find((x) => x.id === r1.id) || {};
+            return {
+              kind: r1.kind,
+              mid: r1.mid,
+              trackId: r1.trackId,
+              codecMimeType: r1.codecMimeType,
+              packetsSentDelta: r1.packetsSent - (r0.packetsSent || 0),
+              bytesSentDelta: r1.bytesSent - (r0.bytesSent || 0),
+              framesEncodedDelta: r1.framesEncoded - (r0.framesEncoded || 0),
+              frameWidth: r1.frameWidth,
+              frameHeight: r1.frameHeight,
+            };
+          });
+
+          const videoAnalysis = [];
+          for (const [key, entry] of state.remoteVideos.entries()) {
+            const frameB = captureVideoFrame(entry.videoEl);
+            const metrics = analyzeVideoFrames(videoT0.get(key), frameB);
+            videoAnalysis.push({
+              key,
+              mid: entry.mid,
+              trackId: entry.trackId,
+              rvfcActive: entry.rvfcActive,
+              signalingToFirstFrameMs: entry.signalingToFirstFrameMs,
+              rvfcCountDelta: entry.rvfcCount - (rvfcT0.get(key) || 0),
+              ...metrics,
+            });
+          }
+
+          const audioAnalysis = [];
+          for (const [key, entry] of state.remoteAudios.entries()) {
+            const s = audioStats.get(key) || { maxRms: 0, maxPeak: 0, nonZeroPolls: 0, polls: 0 };
+            audioAnalysis.push({
+              key,
+              mid: entry.mid,
+              trackId: entry.trackId,
+              maxRms: Number(s.maxRms.toFixed(5)),
+              maxPeak: Number(s.maxPeak.toFixed(5)),
+              nonZeroPolls: s.nonZeroPolls,
+              polls: s.polls,
+            });
+          }
+
+          return {
+            connectionState: pc.connectionState,
+            iceConnectionState: pc.iceConnectionState,
+            transports: t1.transports,
+            candidatePairs: t1.candidatePairs,
+            inbound: inboundDeltas,
+            outbound: outboundDeltas,
+            videoAnalysis,
+            audioAnalysis,
+          };
+        },
+
+        async apiCall({ endpoint = '/api/v1/request', session, request }) {
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ session, request }),
+          });
+          const text = await resp.text();
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          return { httpStatus: resp.status, json, raw: json ? null : text.slice(0, 200) };
+        },
+
+        async closePeer() {
+          stopLocalVideo();
+          await stopLocalAudio();
+          for (const [, entry] of state.remoteVideos.entries()) {
+            try { entry.videoEl.srcObject = null; entry.videoEl.remove(); } catch {}
+          }
+          state.remoteVideos.clear();
+          for (const [, entry] of state.remoteAudios.entries()) {
+            try { entry.source.disconnect(); } catch {}
+            try { entry.analyser.disconnect(); } catch {}
+            try { entry.zeroGain.disconnect(); } catch {}
+            try { entry.audioEl.srcObject = null; entry.audioEl.remove(); } catch {}
+          }
+          state.remoteAudios.clear();
+          if (state.remoteAudioCtx) {
+            try { await state.remoteAudioCtx.close(); } catch {}
+            state.remoteAudioCtx = null;
+          }
+          if (state.pc) {
+            try { state.pc.close(); } catch {}
+            state.pc = null;
+          }
+          return { closed: true };
+        },
+      };
+    })();
+  </script>
+</body>
+</html>

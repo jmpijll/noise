@@ -1,0 +1,39 @@
+param(
+    [ValidateSet('debug','release')][string]$Configuration = 'release',
+    [switch]$Test
+)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot
+$compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (-not (Test-Path -LiteralPath $compiler)) {
+    $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+}
+Push-Location $repo
+try {
+    $cargoArgs = @('build','--locked','--bin','noise-probe','--features','native-nvidia,windows-capture,windows-audio,opus-audio','--target-dir','target')
+    if ($Configuration -eq 'release') { $cargoArgs += '--release' }
+    & cargo @cargoArgs
+    if ($LASTEXITCODE) { throw 'Could not build the native transport.' }
+    $output = Join-Path $repo "target/$Configuration"
+    $art = Join-Path $output 'desktop-brand'
+    & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -File (Join-Path $PSScriptRoot 'brand.ps1') -OutputDirectory $art
+    if ($LASTEXITCODE) { throw 'Could not render the shared brand assets.' }
+    $source = @('/nologo','/optimize+','/warn:4','/nowarn:0649','/reference:System.Windows.Forms.dll',
+        '/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll',
+        "/win32icon:$art\Noise.ico", "/resource:$art\icon.png,icon", "/resource:$art\wordmark.png,wordmark",
+        "/resource:$art\wordmark-light-ink.png,wordmark-light-ink",
+        'desktop\Version.cs','desktop\NativeClient.cs','desktop\Noise.cs','desktop\Appearance.cs','desktop\Media.cs','desktop\Files.cs')
+    & $compiler /target:winexe "/out:$output\Noise.exe" @source
+    if ($LASTEXITCODE) { throw 'Could not build the Windows client.' }
+    if ($Test) {
+        $fixtureArgs = @('build','--locked','--example','desktop-presence-fixture','--target-dir','target')
+        if ($Configuration -eq 'release') { $fixtureArgs += '--release' }
+        & cargo @fixtureArgs
+        if ($LASTEXITCODE) { throw 'Could not build the synthetic presence fixture.' }
+        & $compiler /target:exe /define:DESKTOP_TEST "/out:$output\Noise.DesktopCheck.exe" @source 'desktop\DesktopCheck.cs' 'desktop\MediaCheck.cs' 'desktop\FilesCheck.cs'
+        if ($LASTEXITCODE) { throw 'Could not build the desktop check.' }
+    }
+    Write-Output (Join-Path $output 'Noise.exe')
+} finally {
+    Pop-Location
+}

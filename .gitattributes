@@ -1,0 +1,8 @@
+* text=auto
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.ptx text eol=lf whitespace=-blank-at-eof
+*.ivf binary
+*.png binary
+*.webp binary

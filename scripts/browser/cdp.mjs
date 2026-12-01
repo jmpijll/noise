@@ -1,0 +1,503 @@
+import { spawn, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+function candidatePaths(kind) {
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const local = process.env.LOCALAPPDATA || '';
+  const winEdge = [
+    path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  ];
+  const winChrome = [
+    path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    local ? path.join(local, 'Google', 'Chrome', 'Application', 'chrome.exe') : '',
+    local ? path.join(local, 'Chromium', 'Application', 'chrome.exe') : '',
+  ].filter(Boolean);
+  const unixChrome = [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ];
+  const unixEdge = [
+    '/usr/bin/microsoft-edge',
+    '/usr/bin/microsoft-edge-stable',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+  ];
+
+  const isWin = process.platform === 'win32';
+  if (kind === 'edge') return isWin ? winEdge : unixEdge;
+  if (kind === 'chrome' || kind === 'chromium') return isWin ? winChrome : unixChrome;
+  return isWin ? [...winChrome, ...winEdge] : [...unixChrome, ...unixEdge];
+}
+
+export function findBrowser(preferred = 'auto') {
+  const norm = String(preferred || 'auto').trim();
+  if (norm !== 'auto' && norm !== 'edge' && norm !== 'chrome' && norm !== 'chromium') {
+    if (!fs.existsSync(norm)) {
+      throw new Error(`Requested browser executable not found: ${norm}`);
+    }
+    return { name: path.basename(norm), path: norm };
+  }
+  const candidates = candidatePaths(norm);
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) {
+      const lower = p.toLowerCase();
+      const name = lower.includes('msedge') || lower.includes('edge') ? 'edge' : 'chrome';
+      return { name, path: p };
+    }
+  }
+  throw new Error(
+    `No Chromium/Edge binary found for "${norm}". Checked: ${candidates.join(', ')}`
+  );
+}
+
+export function listInstalledBrowsers() {
+  const out = [];
+  for (const kind of ['chrome', 'edge']) {
+    try {
+      const found = findBrowser(kind);
+      if (!out.some((b) => b.path.toLowerCase() === found.path.toLowerCase())) {
+        out.push(found);
+      }
+    } catch {
+      // Not installed
+    }
+  }
+  return out;
+}
+
+async function removeDirWithRetry(dir, retries = 15, delayMs = 200) {
+  if (!dir || !fs.existsSync(dir)) return true;
+  for (let i = 0; i < retries; i++) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+  return !fs.existsSync(dir);
+}
+
+function forceKillTree(pid) {
+  if (!pid) return;
+  try {
+    if (process.platform === 'win32') {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } else {
+      process.kill(pid, 'SIGKILL');
+    }
+  } catch {
+    // Already exited
+  }
+}
+
+export class CdpBrowser {
+  constructor({ label, executablePath, profileDir, proc, ws, targetId, sessionId }) {
+    this.label = label;
+    this.executablePath = executablePath;
+    this.profileDir = profileDir;
+    this.proc = proc;
+    this.ws = ws;
+    this.targetId = targetId;
+    this.sessionId = sessionId;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.consoleLogs = [];
+    this.pageErrors = [];
+    this.closed = false;
+
+    this.ws.addEventListener('message', (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8'));
+      } catch {
+        return;
+      }
+      if (msg.id && this.pending.has(msg.id)) {
+        const entry = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) {
+          entry.reject(new Error(`CDP ${entry.method}: ${msg.error.message} (${msg.error.code})`));
+        } else {
+          entry.resolve(msg.result);
+        }
+        return;
+      }
+      if (msg.method === 'Runtime.consoleAPICalled' && msg.params) {
+        const text = (msg.params.args || [])
+          .map((a) => (a.value !== undefined ? String(a.value) : a.description || a.type))
+          .join(' ');
+        this.consoleLogs.push({ type: msg.params.type, text });
+      } else if (msg.method === 'Runtime.exceptionThrown' && msg.params) {
+        const detail = msg.params.exceptionDetails || {};
+        const desc = detail.exception?.description || detail.text || 'Uncaught exception';
+        this.pageErrors.push(desc);
+      } else if (msg.method === 'Log.entryAdded' && msg.params?.entry) {
+        const e = msg.params.entry;
+        if (e.level === 'error' || e.level === 'warning') {
+          this.consoleLogs.push({ type: `log:${e.level}`, text: `${e.source}: ${e.text}` });
+        }
+      }
+    });
+
+    this.ws.addEventListener('close', () => {
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error(`CDP WebSocket closed before ${entry.method} completed`));
+      }
+      this.pending.clear();
+    });
+  }
+
+  send(method, params = {}, { sessionId = this.sessionId, timeoutMs = 20000 } = {}) {
+    if (this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error(`CDP WebSocket not open for ${method}`));
+    }
+    const id = this.nextId++;
+    const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout after ${timeoutMs}ms calling ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer, method });
+      this.ws.send(JSON.stringify(payload));
+    });
+  }
+
+  async navigate(url, timeoutMs = 15000) {
+    const nav = await this.send('Page.navigate', { url }, { timeoutMs });
+    if (nav.errorText) {
+      throw new Error(`Navigation to ${url} failed: ${nav.errorText}`);
+    }
+    // Wait until document.readyState === 'complete' and harness ready.
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const ready = await this.evaluate('document.readyState === "complete"');
+      if (ready) return;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`Timed out waiting for ${url} to finish loading`);
+  }
+
+  async evaluate(expression, { awaitPromise = true, timeoutMs = 25000 } = {}) {
+    const res = await this.send(
+      'Runtime.evaluate',
+      {
+        expression,
+        awaitPromise,
+        returnByValue: true,
+        userGesture: true,
+      },
+      { timeoutMs }
+    );
+    if (res.exceptionDetails) {
+      const msg =
+        res.exceptionDetails.exception?.description ||
+        res.exceptionDetails.text ||
+        'JS evaluation error';
+      throw new Error(`[${this.label}] ${msg}`);
+    }
+    return res.result ? res.result.value : undefined;
+  }
+
+  /**
+   * Call a method on `window.__noiseMediaHarness` with JSON-safe arguments.
+   * Uses Runtime.callFunctionOn on the global object so arguments are passed cleanly
+   * without leaving sensitive tokens in static DOM or logged expressions.
+   */
+  async callHarness(methodName, ...args) {
+    const globalObj = await this.send('Runtime.evaluate', {
+      expression: 'window.__noiseMediaHarness',
+      returnByValue: false,
+    });
+    if (!globalObj.result || !globalObj.result.objectId) {
+      throw new Error(`[${this.label}] window.__noiseMediaHarness not available`);
+    }
+    const callRes = await this.send(
+      'Runtime.callFunctionOn',
+      {
+        objectId: globalObj.result.objectId,
+        functionDeclaration: `async function(method, argsJson) {
+          const args = JSON.parse(argsJson);
+          if (typeof this[method] !== 'function') {
+            throw new Error('Unknown harness method: ' + method);
+          }
+          return await this[method](...args);
+        }`,
+        arguments: [
+          { value: methodName },
+          { value: JSON.stringify(args) },
+        ],
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture: true,
+      },
+      { timeoutMs: 30000 }
+    );
+    // Release remote object handle
+    try {
+      await this.send('Runtime.releaseObject', { objectId: globalObj.result.objectId });
+    } catch {
+      // ignore
+    }
+    if (callRes.exceptionDetails) {
+      const msg =
+        callRes.exceptionDetails.exception?.description ||
+        callRes.exceptionDetails.text ||
+        `Harness error in ${methodName}`;
+      throw new Error(`[${this.label}] ${msg}`);
+    }
+    return callRes.result ? callRes.result.value : undefined;
+  }
+
+  async getVersion() {
+    return this.send('Browser.getVersion', {}, { sessionId: null });
+  }
+
+  async close() {
+    if (this.closed) return { profileRemoved: !fs.existsSync(this.profileDir) };
+    this.closed = true;
+
+    // Wait for CDP WebSocket to close after Browser.close — critical for Windows Edge,
+    // where the initial launcher PID exits immediately and spawns the real browser process.
+    const wsClosed = new Promise((resolve) => {
+      if (this.ws.readyState === WebSocket.CLOSED) return resolve();
+      this.ws.addEventListener('close', () => resolve(), { once: true });
+      setTimeout(resolve, 3500);
+    });
+
+    try {
+      if (this.ws.readyState === WebSocket.OPEN) {
+        await Promise.race([
+          this.send('Browser.close', {}, { sessionId: null, timeoutMs: 3000 }),
+          new Promise((r) => setTimeout(r, 3000)),
+        ]);
+      }
+    } catch {
+      // Proceed to process cleanup
+    }
+
+    await wsClosed;
+
+    try {
+      this.ws.close();
+    } catch {
+      // ignore
+    }
+
+    if (this.proc && this.proc.exitCode === null) {
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (!done) {
+            done = true;
+            resolve();
+          }
+        };
+        this.proc.once('exit', finish);
+        setTimeout(() => {
+          if (!done) {
+            forceKillTree(this.proc.pid);
+            setTimeout(finish, 300);
+          }
+        }, 2500);
+      });
+    }
+
+    const profileRemoved = await removeDirWithRetry(this.profileDir);
+    return { profileRemoved };
+  }
+}
+
+export async function launchBrowser({
+  disableGpu = process.env.NOISE_TEST_BROWSER_SOFTWARE === '1',
+  label = 'peer',
+  browser = 'auto',
+  spkiPins = [],
+  headless = true,
+  disableMdnsObfuscation = true,
+  startupTimeoutMs = 15000,
+} = {}) {
+  const found = findBrowser(browser);
+  const suffix = crypto.randomBytes(6).toString('hex');
+  const profileDir = path.join(os.tmpdir(), `noise-browser-profile-${label}-${suffix}`);
+  fs.mkdirSync(profileDir, { recursive: true });
+
+  const args = [
+    `--user-data-dir=${profileDir}`,
+    '--remote-debugging-port=0',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--disable-extensions',
+    '--disable-component-update',
+    '--disable-default-apps',
+    '--disable-popup-blocking',
+    '--mute-audio',
+    '--autoplay-policy=no-user-gesture-required',
+    '--use-fake-ui-for-media-stream',
+    '--use-fake-device-for-media-stream',
+    '--window-size=640,480',
+  ];
+
+  if (disableGpu) args.push('--disable-gpu', '--disable-accelerated-video-decode', '--disable-accelerated-video-encode');
+  if (headless) {
+    args.push('--headless=new');
+  }
+  if (disableMdnsObfuscation) {
+    args.push('--disable-features=WebRtcHideLocalIpsWithMdns');
+  }
+  if (spkiPins.length > 0) {
+    args.push(`--ignore-certificate-errors-spki-list=${spkiPins.join(',')}`);
+  }
+  args.push('about:blank');
+
+  const proc = spawn(found.path, args, {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    windowsHide: true,
+  });
+
+  let stderrBuf = '';
+  let wsUrl;
+  const activePortPath = path.join(profileDir, 'DevToolsActivePort');
+  try {
+    wsUrl = await new Promise((resolve, reject) => {
+      let settled = false;
+      let pollTimer = null;
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        if (pollTimer) clearInterval(pollTimer);
+        proc.stderr.off('data', onData);
+      };
+      const done = (err, value) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        if (err) reject(err);
+        else resolve(value);
+      };
+
+      const tryReadActivePort = () => {
+        try {
+          if (!fs.existsSync(activePortPath)) return null;
+          const lines = fs
+            .readFileSync(activePortPath, 'utf8')
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          if (lines.length >= 2 && /^\d+$/.test(lines[0]) && lines[1].startsWith('/')) {
+            return `ws://127.0.0.1:${lines[0]}${lines[1]}`;
+          }
+        } catch {
+          // File may still be flushing
+        }
+        return null;
+      };
+
+      const timer = setTimeout(() => {
+        done(
+          new Error(
+            `Timed out waiting for ${found.name} CDP endpoint after ${startupTimeoutMs}ms.\nStderr:\n${stderrBuf.slice(-1000)}`
+          )
+        );
+      }, startupTimeoutMs);
+
+      const onData = (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+        const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (match) {
+          done(null, match[1]);
+        }
+      };
+
+      // Poll DevToolsActivePort as well: Windows msedge.exe forks a real browser
+      // child, writes DevToolsActivePort, and exits its launcher wrapper with code 0.
+      pollTimer = setInterval(() => {
+        const fromFile = tryReadActivePort();
+        if (fromFile) {
+          done(null, fromFile);
+        }
+      }, 100);
+
+      proc.stderr.on('data', onData);
+      proc.once('exit', (code, signal) => {
+        if (code !== 0) {
+          const fromFile = tryReadActivePort();
+          if (fromFile) {
+            done(null, fromFile);
+          } else {
+            done(
+              new Error(
+                `${found.name} exited before CDP ready (code=${code}, signal=${signal}).\nStderr:\n${stderrBuf.slice(-1000)}`
+              )
+            );
+          }
+        }
+      });
+      proc.once('error', (err) => {
+        done(err);
+      });
+    });
+
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('CDP WebSocket open timeout')), 10000);
+      ws.addEventListener('open', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.addEventListener('error', (ev) => {
+        clearTimeout(timer);
+        reject(new Error(`CDP WebSocket error: ${ev.message || 'connection failed'}`));
+      });
+    });
+
+    const session = new CdpBrowser({
+      label,
+      executablePath: found.path,
+      profileDir,
+      proc,
+      ws,
+      targetId: null,
+      sessionId: null,
+    });
+
+    // Create a clean page target and attach flattened CDP session.
+    const { targetId } = await session.send(
+      'Target.createTarget',
+      { url: 'about:blank' },
+      { sessionId: null }
+    );
+    const { sessionId } = await session.send(
+      'Target.attachToTarget',
+      { targetId, flatten: true },
+      { sessionId: null }
+    );
+    session.targetId = targetId;
+    session.sessionId = sessionId;
+
+    await session.send('Page.enable');
+    await session.send('Runtime.enable');
+    await session.send('Log.enable');
+
+    return session;
+  } catch (err) {
+    forceKillTree(proc.pid);
+    await removeDirWithRetry(profileDir);
+    throw err;
+  }
+}

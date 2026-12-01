@@ -1,0 +1,9 @@
+/target/
+/noise-state/
+/results/
+.env
+.env.*
+!.env.example
+/.private/
+__pycache__/
+*.pyc

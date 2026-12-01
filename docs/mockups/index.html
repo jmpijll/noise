@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noise client mockups</title>
+<style>
+  body { margin: 0; font: 1rem/1.5 var(--font-sans, system-ui); color: var(--foreground, CanvasText); }
+  fieldset { display: flex; flex-wrap: wrap; gap: .35rem; padding: 0; margin: 0 0 .75rem; border: 0; }
+  legend { font-weight: 600; margin-bottom: .4rem; }
+  label { display: inline-flex; align-items: center; gap: .2rem; cursor: pointer; padding: .25rem .55rem;
+    background: var(--secondary, ButtonFace); color: var(--secondary-foreground, ButtonText); border-radius: .35rem; }
+  input { accent-color: var(--primary, #d97706); }
+  figure { margin: 0; }
+  figure img { width: 100%; height: auto; display: block; }
+  figcaption { margin-top: .5rem; }
+</style>
+<main>
+  <p><a href="client.html">Open the interactive default client view</a></p>
+  <fieldset>
+    <legend>Noise mockups</legend>
+    <label><input type="radio" name="view" value="native" checked>Windows Watch</label>
+    <label><input type="radio" name="view" value="web">Web chat</label>
+    <label><input type="radio" name="view" value="voice">Voice setup</label>
+  </fieldset>
+  <figure id="native"><img src="windows-watch.png" alt="Windows viewer showing Mara and Jules hiking from two perspectives, with game audio controls below the pictures and a separate microphone control."><figcaption>Choose whose game to hear while staying in the conversation.</figcaption></figure>
+  <figure id="web" hidden><img src="web-chat.png" alt="A guest reads the general chat in After Hours. The room roster offers separate Watch stream and Join voice actions."><figcaption>A guest can open a stream directly from chat. Joining voice is a separate action.</figcaption></figure>
+  <figure id="voice" hidden><img src="voice-join.png" alt="A first voice-join sheet shows microphone level, speaker output, echo cancellation, open mic and push-to-talk choices."><figcaption>Check the microphone and choose how to transmit before joining the call.</figcaption></figure>
+</main>
+<script>
+  const views = document.querySelectorAll('figure');
+  document.querySelector('fieldset').addEventListener('change', event => {
+    for (const view of views) view.hidden = view.id !== event.target.value;
+  });
+</script>
+</html>

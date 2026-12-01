@@ -1,0 +1,58 @@
+[package]
+name = "noise-relay"
+version = "1.0.0-rc.1"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[features]
+native-nvidia = ["dep:mini-cuda", "dep:mini-nvcodec"]
+opus-audio = ["dep:opus"]
+windows-capture = ["dep:windows"]
+windows-audio = ["dep:windows-core", "windows/Win32_Media_Audio", "windows/Win32_UI_Shell_PropertiesSystem", "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_Variant", "windows/Win32_Security"]
+
+[dependencies]
+anyhow = "1"
+arc-swap = "1"
+argon2 = "0.5"
+base64 = "0.22"
+bytes = "1"
+opus = { version = "0.4", optional = true }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2"
+tempfile = "3"
+time = "0.3"
+x509-cert = { version = "0.3.1", default-features = false }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = { version = "0.62.2", optional = true }
+windows = { version = "0.62.2", optional = true, features = [
+    "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation", "Win32_Devices_Display", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
+    "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading",
+    "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+mini-cuda = { version = "0.1", optional = true }
+mini-nvcodec = { version = "0.1", optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Media", "Win32_System_Performance"] }
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

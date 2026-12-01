@@ -1,0 +1,137 @@
+#entry {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 20px;
+}
+#login {
+  width: min(100%, 340px);
+  display: grid;
+  gap: 14px;
+}
+#login .brand-lockup {
+  margin-bottom: 10px;
+}
+#login h1 {
+  font-size: 26px;
+}
+#login label {
+  display: grid;
+  gap: 5px;
+  font-weight: 600;
+}
+#login fieldset {
+  display: grid;
+  gap: 14px;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  min-width: 0;
+}
+#entry-mode {
+  color: var(--accent);
+  justify-self: center;
+  font-size: 13px;
+}
+#invite-friend,
+#create-account {
+  align-self: flex-start;
+  margin: 6px 14px;
+  color: var(--accent);
+}
+#invite-form input,
+#account-editor input {
+  padding: 7px;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  width: 100%;
+}
+#invite-status:empty {
+  display: none;
+}
+#login p,
+.empty,
+.live-room p {
+  color: var(--muted);
+}
+#login input {
+  padding: 9px 10px;
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+#submit-login {
+  padding: 9px 12px;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+#login-status:empty {
+  display: none;
+}
+#refresh,
+#logout {
+  margin-left: auto;
+  font-size: 12px;
+  padding: 5px 8px;
+  color: var(--muted);
+}
+.live-room {
+  padding: 0 16px 16px;
+}
+.live-room h2 {
+  font-size: 15px;
+}
+.live-room p,
+.empty {
+  font-size: 13px;
+}
+#rooms > .empty {
+  margin: 0 16px;
+}
+.attachment {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+.attachment a,
+.attachment button {
+  color: var(--accent);
+}
+.attachment button {
+  margin-left: 6px;
+}
+#attach {
+  color: var(--accent);
+  font-size: 20px;
+  min-width: 32px;
+}
+#draft-files:not(:empty) {
+  max-height: 130px;
+  overflow: auto;
+  margin: 4px clamp(14px, 2vw, 30px);
+}
+#draft-files .post-image {
+  max-height: 65px;
+  width: auto;
+}
+#file-limit {
+  margin: -12px clamp(14px, 2vw, 30px) 7px;
+  color: var(--soft);
+  font-size: 11px;
+}
+#file-limit:empty {
+  display: none;
+}
+.live-room > .media-button {
+  margin-top: 6px;
+}
+.live-room > small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,12 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!assets/
+!assets/icon.svg
+!assets/wordmark.svg
+!tests/
+!tests/**
+!examples/
+!examples/**
