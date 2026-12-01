@@ -26,11 +26,11 @@ namespace Noise.Desktop
     }
     internal sealed class Palette
     {
-        public Color Canvas, Rail, Bar, Field, Raised, Text, Muted, Accent, Line;
+        public Color Canvas, Rail, Bar, Field, Raised, Text, Muted, Accent, Link, Line;
         public Palette(string canvas, string rail, string bar, string field, string raised, string text, string muted, string accent)
         {
             Canvas = Hex(canvas); Rail = Hex(rail); Bar = Hex(bar); Field = Hex(field);
-            Raised = Hex(raised); Text = Hex(text); Muted = Hex(muted); Accent = Hex(accent);
+            Raised = Hex(raised); Text = Hex(text); Muted = Hex(muted); Accent = Hex(accent); Link = Accent;
             Line = Mix(Canvas, Text, .14);
         }
         static Color Hex(string hex) { return ColorTranslator.FromHtml(hex); }
@@ -56,9 +56,9 @@ namespace Noise.Desktop
                 var light = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1);
                 name = Object.Equals(light, 0) ? "Dark" : "Light";
             }
-            if (name == "Light") return new Palette("#fdfcfb","#f6f5f3","#f1f0ee","#ffffff","#eeece9","#212326","#555b61","#97500d");
+            if (name == "Light") return new Palette("#fdfcfb","#f6f5f3","#f1f0ee","#ffffff","#eeece9","#212326","#555b61","#97500d") { Link = Hex("#854911") };
             if (name == "Nord") return new Palette("#2e3440","#323946","#2b303b","#363d4b","#3b4252","#eceff4","#d8dee9","#88c0d0");
-            return new Palette("#17181b","#141518","#101113","#1c1d21","#212327","#eeeff1","#a4a6ad","#eab474");
+            return new Palette("#17181b","#141518","#101113","#1c1d21","#212327","#eeeff1","#a4a6ad","#eab474") { Link = Hex("#f0b470") };
         }
     }
 
@@ -79,20 +79,23 @@ namespace Noise.Desktop
         }
         Control BuildHeader()
         {
-            var header = Grid(6, 1);
-            header.Tag = "bar"; header.Margin = Padding.Empty; header.Padding = new Padding(12, 4, 12, 4);
+            var header = Grid(9, 1);
+            header.Tag = "bar"; header.Margin = Padding.Empty; header.Padding = new Padding(12, 0, 0, 0);
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            for (int i = 0; i < 3; i++) header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 44));
             var logo = new PictureBox { Image = ImageResource("icon"), SizeMode = PictureBoxSizeMode.Zoom,
-                Size = new Size(31,31), Anchor = AnchorStyles.Left, AccessibleName = "Noise logo" };
-            wordmark.SizeMode = PictureBoxSizeMode.Zoom; wordmark.Size = new Size(85,26);
+                Size = new Size(27,27), Anchor = AnchorStyles.Left, AccessibleName = "Noise logo" };
+            wordmark.SizeMode = PictureBoxSizeMode.Zoom; wordmark.Size = new Size(70,20);
             wordmark.Anchor = AnchorStyles.Left; wordmark.AccessibleName = "Noise";
+            appearanceButton.Tag = "quiet";
             header.Controls.Add(logo,0,0); header.Controls.Add(wordmark,1,0);
             header.Controls.Add(inviteFriend,3,0); header.Controls.Add(appearanceButton,4,0); header.Controls.Add(disconnect,5,0);
+            AddWindowControls(header,logo);
             disconnect.Visible = false;
             appearanceButton.Click += (s,e) => { BuildThemeMenu(); appearanceMenu.Show(appearanceButton, 0, appearanceButton.Height); };
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -111,15 +114,6 @@ namespace Noise.Desktop
                 }
             }
             catch (IOException) {} catch (UnauthorizedAccessException) {} catch (ArgumentException) {} catch (InvalidOperationException) {}
-            entry.DrawMode = TabDrawMode.OwnerDrawFixed;
-            entry.DrawItem += (s,e) => {
-                var selectedTab = e.Index == entry.SelectedIndex;
-                var background = selectedTab ? palette.Raised : palette.Rail;
-                using (var brush = new SolidBrush(background)) e.Graphics.FillRectangle(brush,e.Bounds);
-                TextRenderer.DrawText(e.Graphics, entry.TabPages[e.Index].Text, Font, e.Bounds, palette.Text,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-                if ((e.State & DrawItemState.Focus) != 0) e.DrawFocusRectangle();
-            };
             ApplyTheme(appearance.Selected, false);
             Activated += (s,e) => { if (appearance.Selected == "System") ApplyTheme("System", false); };
         }
@@ -131,7 +125,7 @@ namespace Noise.Desktop
             palette = Palette.For(name, custom);
             PaintControls(this, palette.Canvas);
             wordmark.Image = Palette.Ink(palette.Bar) == Color.White ? lightMark : darkMark;
-            entry.Invalidate();
+            welcomeMark.Image = wordmark.Image;
             if (!save) return;
             try {
                 Directory.CreateDirectory(profiles);
@@ -152,9 +146,16 @@ namespace Noise.Desktop
                 b.FlatAppearance.BorderColor = palette.Line; background = b == send ? palette.Accent : palette.Raised;
             }
             if (c is TextBox || c is ComboBox) background = palette.Field;
-            if (c is TabPage) ((TabPage)c).UseVisualStyleBackColor = false;
+            string role = c.Tag as string;
+            if (role == "quiet" || role == "link") {
+                var button = (Button)c;
+                button.FlatAppearance.BorderSize = 0;
+                background = button.Parent.BackColor;
+            }
+            if (role == "primary") background = palette.Accent;
+            if (c is EntryField) background = palette.Field;
             c.BackColor = background;
-            c.ForeColor = c == send ? Palette.Ink(palette.Accent) : c == status || c == roomCount ? palette.Muted : palette.Text;
+            c.ForeColor = c == send || role == "primary" ? Palette.Ink(palette.Accent) : role == "link" ? palette.Link : c == status || c == roomCount || role == "muted" || role == "quiet" ? palette.Muted : palette.Text;
             foreach (Control child in c.Controls) PaintControls(child, background);
         }
         void BuildThemeMenu()

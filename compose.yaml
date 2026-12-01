@@ -1,7 +1,7 @@
 name: noise
 services:
   server:
-    image: ${NOISE_IMAGE:-noise-relay:playtest}
+    image: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:1.0.0}
     build:
       context: .
       target: relay

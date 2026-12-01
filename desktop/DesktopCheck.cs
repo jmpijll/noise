@@ -22,7 +22,16 @@ namespace Noise.Desktop
         internal async Task Exercise(string link)
         {
             Check(wordmark.Image.Width > 80 && Icon != null, "embedded branding");
+            Check(AcceptButton == entryActions[EntryMode.Invite] && invite.UseSystemPasswordChar, "fresh welcome screen");
+            ShowEntry(EntryMode.Saved,false);
+            Check(AcceptButton == entryActions[EntryMode.Saved], "saved membership action");
+            await Act(() => OpenMember(""));
+            Check(entryStatus.Text == "Select an existing membership file.", "welcome form reports invalid path");
+            ShowEntry(EntryMode.Account,false);
+            Check(AcceptButton == entryActions[EntryMode.Account] && password.UseSystemPasswordChar && status.Text == "", "account action and reset");
+            ShowEntry(EntryMode.Invite,false);
             ApplyTheme("Nord", true);
+            Check(welcomeMark.Image == wordmark.Image && entryActions[EntryMode.Invite].BackColor == palette.Accent, "themed welcome brand and primary action");
             Check(feed.BackColor.ToArgb() == ColorTranslator.FromHtml("#2e3440").ToArgb(), "Nord conversation palette");
             appearance.Themes.Add(new CustomTheme { Name = "Fixture", Canvas = "#112233", Accent = "#ffcc66" });
             ApplyTheme("Fixture", true);
@@ -34,6 +43,10 @@ namespace Noise.Desktop
             await Act(JoinHost);
             Check(selected != null && identity.Text == display.Text && invite.Text.Length == 0, "join");
             string owner = membership;
+            using (var returning = new ChatForm(playerPath, profiles)) {
+                Check(returning.AcceptButton == returning.entryActions[EntryMode.Saved] &&
+                    returning.memberFile.Text == owner && returning.membership == null, "returning welcome awaits Connect");
+            }
             string friendLink = await client.CreateInvite(owner, DateTimeOffset.UtcNow.AddHours(1), 1);
             Check(friendLink.Split('#')[0] == link.Split('#')[0], "invite carries the reachable native transport");
             string friend = await client.Join(friendLink, "Synthetic friend");

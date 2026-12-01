@@ -2,7 +2,7 @@
 
 The host owner sends each tester a private invite. A native link starts with `noise://`. A web link opens the host's `/client/` page. Keep the whole link, including the fragment following the hash.
 
-**Windows.** Install the x64 MSI from the GitHub release. It uses .NET Framework 4.8 and the Microsoft Visual C++ x64 runtime. Setup reports a missing runtime and links to the Microsoft installer. Open **Noise** from Start, choose **Join with invite**, paste the native link and enter your display name. Windows saves the membership for the next launch. You can uninstall the app in Windows Settings. The membership and cached messages remain in your user profile. [Windows client guide](native-client.md)
+**Windows.** Install the x64 MSI from the GitHub release. It uses .NET Framework 4.8 and the Microsoft Visual C++ x64 runtime. Setup reports a missing runtime and links to the Microsoft installer. Open **Noise** from Start, paste the native link and enter your display name. Windows saves the membership for the next launch. You can uninstall the app in Windows Settings. The membership and cached messages remain in your user profile. [Windows client guide](native-client.md)
 
 **Web.** Open your web invite in a current desktop Chromium browser and choose a display name. Use the right pane to join voice, share a window or tab, and watch streams. Choose a tab with audio to share game audio where the browser offers it. Press **Stop sharing** to end capture. [Web client guide](backend.md#web-chat)
 
@@ -31,7 +31,7 @@ NOISE_WEB_BIND_IP=127.0.0.1
 If the HTTPS proxy runs on a different machine, set `NOISE_WEB_BIND_IP` to the server's private LAN address. Route the hostname through the proxy to that address on TCP 47992. Publish DNS and a trusted TLS certificate for the browser hostname. WebRTC advertises a numeric public UDP address. Update that setting and recreate the container if the WAN address changes.
 
 ```sh
-docker compose --env-file ../host.env build server
+docker compose --env-file ../host.env pull server
 docker compose --env-file ../host.env run --rm --no-deps server init /data/identity
 docker compose --env-file ../host.env run --rm --no-deps server bootstrap /data/identity noise.example.org:47990
 docker compose --env-file ../host.env up -d

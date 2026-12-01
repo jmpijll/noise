@@ -9,12 +9,12 @@ The Windows app joins a Noise host from a pinned native invite, opens an existin
 
 Build on Windows with Rust 1.94 or later and .NET Framework 4.8. The script uses the framework compiler installed with Windows. Keep `Noise.exe` and `noise-probe.exe` together if you move them.
 
-1. Select **Join with invite**, paste the complete `noise://` link, and enter a display name. If you have already redeemed the invite in the quick start, choose **Saved membership** and open `noise-state/me.json`.
+1. On first launch, paste the complete `noise://` link, and enter a display name. If you have already redeemed the invite in the quick start, choose **Use a saved membership** and open `noise-state/me.json`.
 2. Select a text channel. The newest page shows up to 50 retained messages. **Older** moves back one page and **Latest** returns to the current conversation. The app checks the host every ten seconds.
 3. Type a message and press **Enter** to send. **Shift+Enter** adds a line. If a send fails, the text stays in the composer. Retrying the same draft reuses its message ID.
 4. Choose an accessible **Voice room** to see its current participants and live streams. Select one or two AV1 or VP8 streams and click **Watch** to open the native video viewer. Watch requires NVIDIA hardware decoding for the chosen codec. **Stop watching**, switching rooms, disconnecting, or closing Noise ends the viewer. Watching is receive-only.
 5. Drag either divider to resize a pane. **Appearance** offers equal or default widths, System, Dark, Light and Nord themes, and an editor for named custom palettes. Windows saves the selected theme and custom colours for your user account.
-6. **Disconnect** closes the conversation and keeps the membership for next time. The app saves new membership files under `%LOCALAPPDATA%\Noise\Memberships` and remembers the path of the last successful connection. Treat membership files as credentials. **Account sign-in** uses a membership file to identify the pinned host, then accepts the username and password of an existing account.
+6. **Disconnect** closes the conversation and keeps the membership for next time. The app saves new membership files under `%LOCALAPPDATA%\Noise\Memberships` and remembers the path of the last successful connection. Treat membership files as credentials. **Sign in with an account** uses a membership file to identify the pinned host, then accepts the username and password of an existing account.
 
 Owners and registered members can select **Invite a friend**, choose the expiry and maximum uses, and copy a pinned native link. The defaults are one day and one use. Watch binds to the stream selected in the room. If that publisher leaves and another reuses its track number, select the new stream explicitly.
 

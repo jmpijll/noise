@@ -22,7 +22,7 @@ try {
         '/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll',
         "/win32icon:$art\Noise.ico", "/resource:$art\icon.png,icon", "/resource:$art\wordmark.png,wordmark",
         "/resource:$art\wordmark-light-ink.png,wordmark-light-ink",
-        'desktop\Version.cs','desktop\NativeClient.cs','desktop\Noise.cs','desktop\Appearance.cs','desktop\Media.cs','desktop\Files.cs')
+        'desktop\Version.cs','desktop\NativeClient.cs','desktop\Noise.cs','desktop\Entry.cs','desktop\WindowChrome.cs','desktop\Appearance.cs','desktop\Media.cs','desktop\Files.cs')
     & $compiler /target:winexe "/out:$output\Noise.exe" @source
     if ($LASTEXITCODE) { throw 'Could not build the Windows client.' }
     if ($Test) {

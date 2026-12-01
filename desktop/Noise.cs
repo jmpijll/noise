@@ -14,9 +14,9 @@ namespace Noise.Desktop
     {
         readonly NativeClient client;
         readonly string profiles, recent;
-        readonly TabControl entry = new TabControl();
+        readonly Panel entry = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty };
         readonly SplitContainer chat = Divider("Channel pane width"), centerAndRoom = Divider("Room pane width");
-        readonly Label status = LabelFor("Select a membership or join with a native invite.");
+        readonly Label status = LabelFor("");
         readonly Label identity = LabelFor("");
         readonly Label heading = LabelFor("");
         readonly ListBox channels = new ListBox();
@@ -66,7 +66,7 @@ namespace Noise.Desktop
             StartPosition = FormStartPosition.CenterScreen;
             var root = Grid(1, 3);
             root.Margin = Padding.Empty;
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 55));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.Controls.Add(BuildHeader(), 0, 0);
@@ -87,6 +87,7 @@ namespace Noise.Desktop
             }
             catch (IOException) {}
             catch (UnauthorizedAccessException) {}
+            ShowEntry(File.Exists(memberFile.Text) ? EntryMode.Saved : EntryMode.Invite, false);
             timer.Tick += async (s, e) => {
                 if (membership == null) return;
                 if (page != null && page.messages.Any(m => m.expires_at_ms.HasValue)) RenderPage();
@@ -126,24 +127,6 @@ namespace Noise.Desktop
                 Padding = new Padding(6, 2, 6, 2), UseVisualStyleBackColor = true };
         }
 
-        void BuildEntry()
-        {
-            entry.Dock = DockStyle.Fill;
-            var open = EntryTab("Saved membership");
-            AddField(open, "Membership file", memberFile, true);
-            AddAction(open, "Connect", () => OpenMember(memberFile.Text));
-            var join = EntryTab("Join with invite");
-            invite.UseSystemPasswordChar = true;
-            AddField(join, "Native invite link", invite, false);
-            AddField(join, "Display name", display, false);
-            AddAction(join, "Join host", JoinHost);
-            var login = EntryTab("Account sign-in");
-            AddField(login, "Membership file for this host", knownFile, true);
-            AddField(login, "Username", username, false);
-            password.UseSystemPasswordChar = true;
-            AddField(login, "Password", password, false);
-            AddAction(login, "Sign in", SignInAccount);
-        }
         async Task JoinHost()
         {
             string path = await client.Join(invite.Text, display.Text);
@@ -158,45 +141,6 @@ namespace Noise.Desktop
             memberFile.Text = path;
             await OpenMember(path);
         }
-        TableLayoutPanel EntryTab(string title)
-        {
-            var tab = new TabPage(title) { Padding = new Padding(16), UseVisualStyleBackColor = true };
-            var grid = Grid(3, 0);
-            grid.Dock = DockStyle.Top;
-            grid.AutoSize = true;
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            tab.Controls.Add(grid);
-            entry.TabPages.Add(tab);
-            return grid;
-        }
-        void AddField(TableLayoutPanel grid, string caption, TextBox field, bool browse)
-        {
-            int row = grid.RowCount++;
-            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            grid.Controls.Add(LabelFor(caption), 0, row);
-            field.AccessibleName = caption;
-            field.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            grid.Controls.Add(field, 1, row);
-            if (!browse) { grid.SetColumnSpan(field, 2); return; }
-            var button = ButtonFor("Browse...");
-            button.Click += (s, e) => {
-                using (var dlg = new OpenFileDialog { Filter = "Noise membership (*.json)|*.json|All files (*.*)|*.*",
-                    InitialDirectory = Directory.Exists(profiles) ? profiles : null })
-                    if (dlg.ShowDialog(this) == DialogResult.OK) field.Text = dlg.FileName;
-            };
-            grid.Controls.Add(button, 2, row);
-        }
-        void AddAction(TableLayoutPanel grid, string text, Func<Task> action)
-        {
-            var button = ButtonFor(text);
-            button.Click += async (s, e) => await Act(action);
-            int row = grid.RowCount++;
-            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            grid.Controls.Add(button, 1, row);
-        }
-
         void BuildChat()
         {
             chat.Panel1MinSize = 120; chat.Panel2MinSize = 500;
@@ -383,7 +327,7 @@ namespace Noise.Desktop
             ownMemberId = me.member_id;
             inviteFriend.Visible = me.rank == "owner" || !String.IsNullOrEmpty(me.username);
             memberFile.Text = knownFile.Text = membership;
-            entry.Hide(); chat.Show(); disconnect.Visible = true; LayoutPanes(false);
+            AcceptButton = null; entry.Hide(); status.Visible = true; chat.Show(); disconnect.Visible = true; LayoutPanes(false);
             try { Directory.CreateDirectory(profiles); File.WriteAllText(recent, membership); }
             catch (IOException) {}
             catch (UnauthorizedAccessException) {}
@@ -394,7 +338,7 @@ namespace Noise.Desktop
             membership = null; selected = null; drafts.Clear(); members.Clear(); ClearFiles();
             binding = true; channels.Items.Clear(); voiceRooms.Items.Clear(); binding = false; ClearRoom();
             ClearPage(); compose.Clear(); identity.Text = heading.Text = "";
-            chat.Hide(); disconnect.Visible = inviteFriend.Visible = false; entry.Show(); entry.SelectedIndex = 0;
+            chat.Hide(); disconnect.Visible = inviteFriend.Visible = false; entry.Show(); ShowEntry(EntryMode.Saved, false);
             status.Text = "Disconnected. Your membership is saved.";
         }
         void SaveDraft()
