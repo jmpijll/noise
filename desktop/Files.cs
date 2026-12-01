@@ -97,8 +97,10 @@ namespace Noise.Desktop
                 throw new ArgumentException("This host accepts up to " + page.policy.max_attachments_per_message + " files per message.");
             foreach (var path in files) {
                 var info = new FileInfo(path);
-                if (!info.Exists || info.Length == 0 || info.Length > page.policy.max_file_bytes)
-                    throw new ArgumentException("Choose a nonempty file within the host's limit of " + page.policy.max_file_bytes + " bytes.");
+                if (!info.Exists || info.Length == 0) throw new ArgumentException("Choose an existing, nonempty file.");
+                if (info.Length > page.policy.max_file_bytes)
+                    throw new ArgumentException(info.Name + " exceeds the " +
+                        (page.policy.max_file_bytes / 1048576.0).ToString("0.##") + " MiB per-file limit.");
             }
             stagedFiles[selected.channel_id] = files;
             UpdateControls();

@@ -553,3 +553,182 @@ fn wire_format_is_strict_and_redacts_secrets() {
         Denied::Unauthenticated
     );
 }
+
+#[test]
+fn existing_members_and_channels_gain_optional_sections_without_changing_access() {
+    // Simulate reopening a v1 host which already has members, sessions and channel history.
+    let mut db = open();
+    let owner = owner(&mut db);
+    let (_, member) = guest(&mut db, &owner, "regular");
+    db.execute_batch("DROP TABLE member_avatars; DROP TABLE channel_icons; DROP TABLE channel_sections; DROP TABLE sections;").unwrap();
+    accounts::schema(&db).unwrap();
+    accounts::schema(&db).unwrap();
+
+    let list = |db: &mut Connection, session: &str| {
+        run(db, Some(session), json!({"op":"list_channels"})).unwrap()
+    };
+    let existing = list(&mut db, &member);
+    assert_eq!(existing["sections"], json!([]));
+    assert_eq!(existing["channels"][0]["section_id"], Value::Null);
+    assert_eq!(existing["channels"][0]["icon_hash"], Value::Null);
+
+    let create = json!({"op":"create_section","name":" Games "});
+    assert_eq!(
+        denied(run(&mut db, Some(&member), create.clone())),
+        Denied::Forbidden
+    );
+    let section = run(&mut db, Some(&owner), create).unwrap();
+    assert_eq!(section["name"], "Games");
+    assert_eq!(
+        denied(run(
+            &mut db,
+            Some(&owner),
+            json!({"op":"create_section","name":"games"})
+        )),
+        Denied::Conflict("section_exists")
+    );
+    let sid = &section["section_id"];
+    let room = run(&mut db,Some(&owner),json!({"op":"create_channel","name":"Private game","kind":"voice","private":true,"section_id":sid})).unwrap();
+    assert_eq!(room["section_id"], *sid);
+    assert_eq!(list(&mut db, &owner)["sections"], json!([section]));
+    assert_eq!(list(&mut db, &member), existing);
+    assert_eq!(
+        denied(run(
+            &mut db,
+            Some(&member),
+            json!({"op":"get_channel_icon","channel_id":room["channel_id"]})
+        )),
+        Denied::NotFound
+    );
+
+    let assign = json!({"op":"set_channel_section","channel_id":GENERAL_TEXT,"section_id":sid});
+    assert_eq!(
+        denied(run(&mut db, Some(&member), assign.clone())),
+        Denied::Forbidden
+    );
+    run(&mut db, Some(&owner), assign).unwrap();
+    assert_eq!(list(&mut db, &member)["sections"], json!([section]));
+    assert_eq!(list(&mut db, &member)["channels"][0]["section_id"], *sid);
+    run(
+        &mut db,
+        Some(&owner),
+        json!({"op":"set_channel_section","channel_id":GENERAL_TEXT,"section_id":null}),
+    )
+    .unwrap();
+    assert_eq!(list(&mut db, &member), existing);
+
+    let before = list(&mut db, &owner);
+    for command in [
+        json!({"op":"create_channel","name":"Bad section","kind":"text","private":false,"section_id":-1}),
+        json!({"op":"create_channel","name":"Bad icon","kind":"text","private":false,"section_id":sid,"icon_rgba":"invalid"}),
+    ] {
+        assert!(run(&mut db, Some(&owner), command).is_err());
+    }
+    assert_eq!(list(&mut db, &owner), before);
+}
+
+#[test]
+fn nicknames_avatars_and_channel_icons_are_bounded_and_authorized() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    let mut db = open();
+    let owner = owner(&mut db);
+    let (id, member) = guest(&mut db, &owner, "Guest");
+    let rgba = BASE64.encode((0..4096).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+
+    let edit = json!({"op":"set_profile","display_name":" Riley ","avatar_rgba":rgba});
+    assert_eq!(
+        denied(run(&mut db, None, edit.clone())),
+        Denied::Unauthenticated
+    );
+    assert!(
+        serde_json::from_value::<Command>(
+            json!({"op":"set_profile","display_name":"Other","member_id":1})
+        )
+        .is_err()
+    );
+    let me = run(&mut db, Some(&member), edit).unwrap();
+    assert_eq!(me["display_name"], "Riley");
+    assert!(me["avatar_hash"].as_str().unwrap().len() < 64);
+    let directory = run(&mut db, Some(&owner), json!({"op":"list_members"})).unwrap();
+    assert!(!directory.to_string().contains(&rgba));
+    let entry = directory["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["member_id"] == id)
+        .unwrap();
+    assert_eq!(entry["avatar_hash"], me["avatar_hash"]);
+    let get = json!({"op":"get_member_avatar","member_id":id});
+    assert_eq!(
+        run(&mut db, Some(&owner), get.clone()).unwrap(),
+        json!({"hash":me["avatar_hash"],"rgba":rgba})
+    );
+    for invalid in [
+        BASE64.encode([0; 4095]),
+        BASE64.encode([0; 4097]),
+        "!".repeat(rgba.len()),
+    ] {
+        assert_eq!(
+            denied(run(
+                &mut db,
+                Some(&member),
+                json!({"op":"set_profile","display_name":"Rollback","avatar_rgba":invalid})
+            )),
+            Denied::InvalidInput("rgba")
+        );
+    }
+    assert_eq!(
+        run(&mut db, Some(&member), json!({"op":"whoami"})).unwrap()["display_name"],
+        "Riley"
+    );
+    run(
+        &mut db,
+        Some(&member),
+        json!({"op":"set_profile","avatar_rgba":""}),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut db, Some(&owner), get.clone()).unwrap(),
+        json!({"hash":null,"rgba":null})
+    );
+
+    let channel = run(
+        &mut db,
+        Some(&owner),
+        json!({"op":"create_channel","name":"Race","kind":"text","private":false,"icon_rgba":rgba}),
+    )
+    .unwrap();
+    let cid = &channel["channel_id"];
+    assert_eq!(channel["icon_hash"], me["avatar_hash"]);
+    assert_eq!(
+        run(
+            &mut db,
+            Some(&member),
+            json!({"op":"get_channel_icon","channel_id":cid})
+        )
+        .unwrap()["rgba"],
+        rgba
+    );
+    let clear = json!({"op":"set_channel_icon","channel_id":cid,"rgba":""});
+    assert_eq!(
+        denied(run(&mut db, Some(&member), clear.clone())),
+        Denied::Forbidden
+    );
+    run(&mut db, Some(&owner), clear).unwrap();
+    assert_eq!(
+        run(
+            &mut db,
+            Some(&member),
+            json!({"op":"get_channel_icon","channel_id":cid})
+        )
+        .unwrap()["hash"],
+        Value::Null
+    );
+    run(
+        &mut db,
+        Some(&owner),
+        json!({"op":"remove_member","member_id":id}),
+    )
+    .unwrap();
+    assert_eq!(denied(run(&mut db, Some(&owner), get)), Denied::NotFound);
+}

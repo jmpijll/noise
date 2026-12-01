@@ -660,6 +660,7 @@ fn browser_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             include_bytes!("browser/screen-share.mjs"),
         ),
         "/client/invites.mjs" => ("text/javascript", include_bytes!("browser/invites.mjs")),
+        "/client/settings.mjs" => ("text/javascript", include_bytes!("browser/settings.mjs")),
         "/client/room-media.css" => ("text/css", include_bytes!("browser/room-media.css")),
         "/client/themes.js" => ("text/javascript", include_bytes!("browser/themes.js")),
         "/client/shell.js" => ("text/javascript", include_bytes!("browser/shell.js")),

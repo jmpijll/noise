@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ContainerHost } from './browser/container.mjs';
 import { launchBrowser } from './browser/cdp.mjs';
 import { checkSimultaneousMedia } from './browser/public-playtest.mjs';
+import { checkWorkspaceSettings } from './browser/workspace-settings.mjs';
 import { pickFreeTcpPort, pickFreeUdpPort, pickLocalRtcIp } from './test-browser-media.mjs';
 
 const isPublic = process.argv[2] === '--public';
@@ -235,7 +236,8 @@ async function exerciseMedia(a, b, c) {
   });
 }
 async function runLocal() {
-  host = new ContainerHost(process.argv[2] || 'noise-relay:client-rc');
+  const settingsOnly = process.argv[2] === '--settings-only';
+  host = new ContainerHost(process.argv[settingsOnly ? 3 : 2] || 'noise-relay:client-rc');
   const rtcIp = pickLocalRtcIp(),
     webPort = await pickFreeTcpPort(),
     rtcPort = await pickFreeUdpPort(rtcIp);
@@ -259,6 +261,8 @@ async function runLocal() {
   });
   const a = await openGuest('Amber', base + '/client/#' + pin + '.' + bootstrap.invite, true);
   const b = await openGuest('Blue', await invite(a));
+  await checkWorkspaceSettings(a, b, base, { click, waitFor, until });
+  if (settingsOnly) return;
   const c = await openGuest('Viewer', await invite(a));
   await click(b, '#create-account');
   await b.evaluate(`document.querySelector('#account-username').value='blueplayer';

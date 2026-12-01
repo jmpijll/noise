@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -43,6 +43,7 @@ namespace Noise.Desktop
             await Act(JoinHost);
             Check(selected != null && identity.Text == display.Text && invite.Text.Length == 0, "join");
             string owner = membership;
+            await CheckHostedServer(owner);
             using (var returning = new ChatForm(playerPath, profiles)) {
                 Check(returning.AcceptButton == returning.entryActions[EntryMode.Saved] &&
                     returning.memberFile.Text == owner && returning.membership == null, "returning welcome awaits Connect");
@@ -59,6 +60,7 @@ namespace Noise.Desktop
             try { await separate.Join(friendLink, "Second friend"); }
             catch (IOException) { refused = true; }
             Check(refused, "native invite use limit");
+            await CheckWorkspaceSettings(owner,friend);
             await CheckRoomAndWatch(owner);
             string message = "Synthetic \u00e9 / \u30ce\u30a4\u30ba " + Guid.NewGuid().ToString("N");
             compose.Text = message;
@@ -75,7 +77,7 @@ namespace Noise.Desktop
             await Act(RefreshHost);
             compose.Text = "Unsent local draft";
             Channel first = selected;
-            var other = channels.Items.Cast<Channel>().Single(c => c.name == "other");
+            var other = availableChannels.Single(c => c.name == "other");
             SelectChannel(other);
             await Act(LoadPage);
             Check(!feed.Text.Contains(message) && compose.Text == "", "changing channels");
@@ -106,6 +108,146 @@ namespace Noise.Desktop
             Check(membership == null && selected == null && feed.Text.Length == 0, "rejecting an incorrect pin");
         }
 
+        static IEnumerable<Control> Descendants(Control root)
+        {
+            foreach(Control c in root.Controls) {
+                yield return c;
+                foreach(var child in Descendants(c))yield return child;
+            }
+        }
+        static T Setting<T>(Control dialog,string label) where T:Control {
+            return Descendants(dialog).OfType<T>().Single(c=>c.AccessibleName==label);
+        }
+        static async Task SubmitSetting(Form dialog,string button,string expected)
+        {
+            var control=Descendants(dialog).OfType<Button>().Single(c=>c.Text==button);
+            var click=typeof(Button).GetMethod("OnClick",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance);
+            click.Invoke(control,new[]{EventArgs.Empty});
+            var status=Setting<Label>(dialog,"Settings status");
+            for(int i=0;i<200 && status.Text=="Saving\u2026";i++) await Task.Delay(50);
+            Check(status.Text==expected,"settings "+button+" ("+status.Text+")");
+        }
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool PrintWindow(IntPtr hwnd,IntPtr hdc,uint flags);
+
+        async Task LayoutSnapshot()
+        {
+            string target=Environment.GetEnvironmentVariable("NOISE_DESKTOP_CHECK_SCREENSHOT");
+            if(String.IsNullOrEmpty(target))return;
+            string probe=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"noise-probe.exe");
+            using(var preview=new ChatForm(probe,Path.Combine(profiles,"layout-check"))) {
+                await preview.Act(()=>preview.OpenMember(membership));
+                preview.StartPosition=FormStartPosition.Manual; preview.Location=new Point(-16000,-16000);preview.ShowInTaskbar=false;
+                preview.Size=new Size(1190,720); preview.Show();preview.timer.Stop();preview.LayoutPanes(false);preview.PerformLayout();preview.Update();
+                Check(!preview.busy && preview.settingsButton.Enabled && preview.adminButton.Enabled && preview.serverButton.Enabled && preview.voiceButton.Enabled,
+                    "signed-in settings, switcher and voice available");
+                using(var bitmap=new Bitmap(preview.Width,preview.Height)) {
+                    using(var g=Graphics.FromImage(bitmap)) {
+                        IntPtr dc=g.GetHdc(); bool printed;
+                        try {printed=PrintWindow(preview.Handle,dc,2);}finally{g.ReleaseHdc(dc);}
+                        if(!printed)preview.DrawToBitmap(bitmap,new Rectangle(0,0,preview.Width,preview.Height));
+                    }
+                    bitmap.Save(target,System.Drawing.Imaging.ImageFormat.Png);
+                }
+                Check(preview.voiceButton.Visible && preview.roomCount.Visible && preview.adminButton.Visible,"signed-in room and account controls");
+                Check(preview.voiceButton.Width==preview.shareButton.Width && preview.voiceButton.Left==preview.shareButton.Left,"aligned room actions");
+                preview.Close();
+            }
+        }
+        static async Task<T> WaitSetting<T>(Control dialog,string label) where T:Control
+        {
+            for(int i=0;i<200;i++){
+                var field=Descendants(dialog).OfType<T>().FirstOrDefault(c=>c.AccessibleName==label);
+                if(field!=null)return field;
+                await Task.Delay(50);
+            }
+            throw new Exception("Desktop check failed at loading "+label);
+        }
+        async Task CheckPrivateAccess(string owner,string friend)
+        {
+            var guest=await client.Call<Member>(friend,"account",new {op="whoami"});
+            await client.Call<object>(owner,"account",new {op="create_channel",name="Club",kind="text",@private=true});
+            await RefreshHost();
+            var restricted=availableChannels.Single(c=>c.name=="Club");
+            using(var dialog=new SettingsView(this,"Access")) {
+                (await WaitSetting<TextBox>(dialog,"New role name")).Text="Club members";
+                await SubmitSetting(dialog,"Create role","Role created.");
+                var select=await WaitSetting<ComboBox>(dialog,"Private channel");
+                select.SelectedItem=restricted;
+                await SubmitSetting(dialog,"Grant channel access","Channel access updated.");
+                var member=await WaitSetting<ComboBox>(dialog,"Member");
+                member.SelectedItem=directory[guest.member_id];
+                await SubmitSetting(dialog,"Add member to role","Role membership updated.");
+                var visible=await client.Call<ChannelReply>(friend,"account",new {op="list_channels"});
+                Check(visible.channels.Any(c=>c.channel_id==restricted.channel_id && c.accessible),"private grant works from another membership");
+                member=await WaitSetting<ComboBox>(dialog,"Member");member.SelectedItem=directory[guest.member_id];
+                await SubmitSetting(dialog,"Remove member from role","Role membership updated.");
+                visible=await client.Call<ChannelReply>(friend,"account",new {op="list_channels"});
+                Check(!visible.channels.Any(c=>c.channel_id==restricted.channel_id),"private access is removed");
+            }
+        }
+        async Task CheckWorkspaceSettings(string owner,string friend)
+        {
+            string png=Path.Combine(profiles,"synthetic-avatar.png");
+            using(var image=new Bitmap(64,48)) {
+                using(var g=Graphics.FromImage(image)) {g.Clear(Color.DarkCyan);g.FillRectangle(Brushes.Gold,20,10,26,26);}
+                image.Save(png,System.Drawing.Imaging.ImageFormat.Png);
+            }
+            string original=currentMember.display_name;
+            using(var dialog=new SettingsView(this,"Profile")) {
+                Setting<TextBox>(dialog,"Server nickname").Text="Synthetic captain";
+                Setting<ImagePicker>(dialog,"Avatar").LoadImage(png);
+                await SubmitSetting(dialog,"Save profile","Profile saved.");
+            }
+            var who=await client.Call<Member>(owner,"account",new {op="whoami"});
+            var visible=await client.Call<ImageReply>(friend,"account",new {op="get_member_avatar",member_id=ownMemberId});
+            Check(who.display_name=="Synthetic captain" && who.avatar_hash==visible.hash && Convert.FromBase64String(visible.rgba).Length==4096 &&
+                  SavedImage(true,ownMemberId,who.avatar_hash)!=null && identity.Text==who.display_name,"nickname and avatar read across memberships");
+            using(var dialog=new SettingsView(this,"Sections")) {
+                Setting<TextBox>(dialog,"New section name").Text="Hangout";
+                await SubmitSetting(dialog,"Create section","Section created.");
+            }
+            long section=sections.Single(c=>c.name=="Hangout").section_id;
+            using(var dialog=new SettingsView(this,"Channels")) {
+                Setting<TextBox>(dialog,"New channel name").Text="clips";
+                Setting<ComboBox>(dialog,"Section").SelectedItem=sections.Single(c=>c.section_id==section);
+                Setting<ImagePicker>(dialog,"New channel icon").LoadImage(png);
+                await SubmitSetting(dialog,"Create channel","Channel created.");
+            }
+            var clips=availableChannels.Single(c=>c.name=="clips");
+            var branch=channels.Nodes.Cast<TreeNode>().Single(n=>n.Text=="Hangout");
+            Check(branch.Nodes.Cast<TreeNode>().Any(n=>n.Text=="clips") && clips.section_id==section && clips.icon_hash!=null,"grouped channel and icon");
+            var icon=await client.Call<ImageReply>(friend,"account",new {op="get_channel_icon",channel_id=clips.channel_id});
+            Check(icon.hash==clips.icon_hash && icon.rgba==visible.rgba,"shared channel icon bytes");
+            await LayoutSnapshot();
+            using(var dialog=new SettingsView(this,"Channels")) {
+                Setting<ComboBox>(dialog,"Channel to edit").SelectedItem=clips;
+                Setting<ComboBox>(dialog,"Move to section").SelectedIndex=0;
+                await SubmitSetting(dialog,"Save channel section","Channel section saved.");
+            }
+            using(var dialog=new SettingsView(this,"Channels")) {
+                Setting<ComboBox>(dialog,"Channel to edit").SelectedItem=availableChannels.Single(c=>c.channel_id==clips.channel_id);
+                var art=Setting<ImagePicker>(dialog,"Channel icon");
+                var reset=Descendants(art).OfType<Button>().Single(c=>c.Text=="Use default");
+                typeof(Button).GetMethod("OnClick",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance).Invoke(reset,new[]{EventArgs.Empty});
+                await SubmitSetting(dialog,"Save channel icon","Channel icon saved.");
+            }
+            Check(availableChannels.Any(c=>c.channel_id==clips.channel_id && c.section_id==null && c.icon_hash==null),"ungroup channel and restore default icon");
+            using(var dialog=new SettingsView(this,"Profile")) {
+                Setting<TextBox>(dialog,"Server nickname").Text=original;
+                var reset=Descendants(dialog).OfType<Button>().Single(c=>c.Text=="Use default");
+                typeof(Button).GetMethod("OnClick",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance).Invoke(reset,new[]{EventArgs.Empty});
+                await SubmitSetting(dialog,"Save profile","Profile saved.");
+            }
+            Check(currentMember.avatar_hash==null && identity.Text==original,"default profile restored");
+            await CheckPrivateAccess(owner,friend);
+            using(var guest=new ChatForm(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"noise-probe.exe"),profiles)) {
+                await guest.OpenMember(friend);
+                using(var prefs=new SettingsView(guest,"Channels"))
+                    Check(!Descendants(prefs).OfType<Button>().Any(b=>b.Text=="Channels" || b.Text=="Sections" || b.Text=="Access"),"guest settings are role scoped");
+            }
+        }
+
         async Task CheckRoomAndWatch(string owner)
         {
             await client.Call<object>(owner, "account", new { op = "create_channel", name = "closed", kind = "voice", @private = true });
@@ -124,7 +266,7 @@ namespace Noise.Desktop
                     var ready = fixture.StandardOutput.ReadLineAsync();
                     Check(await Task.WhenAny(ready, Task.Delay(15000)) == ready && ready.Result == "ready", "synthetic publications");
                     await Act(RefreshHost);
-                    Check(roomCount.Text == "1 in voice" && people.Items.Cast<string>().Single() == display.Text &&
+                    Check(roomCount.Text == "1 in voice" && people.Items.Cast<Member>().Single().display_name == display.Text &&
                           streams.Items.Count == 3, "live authorized names and streams");
                     await CheckMediaControls();
                     await Act(RefreshHost);
@@ -175,11 +317,11 @@ namespace Noise.Desktop
                 form.BeginInvoke(new Action(async () => {
                     try {
                         await form.Exercise(link);
-                        Console.WriteLine("Passed hidden Windows Forms check: brand, themes, invites, private room filtering, live presence, media helper launch and stop, push-to-talk, receive-only audio, file and image transfer, Unicode chat, retry, drafts, sign-in, revocation, pin mismatch.");
+                        Console.WriteLine("Passed hidden Windows Forms check: brand, themes, hosted server, grouped channels, profile and shared icons, invites, private room filtering, live presence, media helper launch and stop, push-to-talk, receive-only audio, file and image transfer, Unicode chat, retry, drafts, sign-in, revocation, pin mismatch.");
                         code = 0;
                     }
                     catch (Exception e) {
-                        Console.Error.WriteLine(e.Message.StartsWith("Desktop check failed at ") ? e.Message : "Desktop check failed while exercising the client.");
+                        Console.Error.WriteLine(e.Message.StartsWith("Desktop check failed at ") || e.Message.StartsWith("Timed out checking ") ? e.Message : "Desktop check failed ("+e.GetType().Name+"). " + e.StackTrace);
                     }
                     finally { Application.ExitThread(); }
                 }));

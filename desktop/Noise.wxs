@@ -16,6 +16,7 @@
           <Component Id="ClientFiles" Guid="66D82123-A862-40E0-B0F2-843CCB97BF23">
             <File Source="$(var.ReleaseDir)\Noise.exe" Id="Client" />
             <File Source="$(var.ReleaseDir)\noise-probe.exe" Id="Transport" />
+            <File Source="$(var.ReleaseDir)\noise-server.exe" Id="Server" />
             <File Source="$(var.Notices)" Name="THIRD-PARTY-NOTICES.txt" Id="Notices" />
             <Shortcut Id="LaunchClient" Directory="ProgramMenuFolder" Name="Noise" Target="[#Client]"
                       WorkingDirectory="INSTALLFOLDER" Icon="NoiseIcon" />

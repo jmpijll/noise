@@ -81,8 +81,8 @@ export class Peer {
           this.fail(Error('The media connection was lost.'));
         }
       };
-      const transceivers = entries.map(({ map, track }) => {
-        const tx = pc.addTransceiver(track || map.kind, { direction: track ? 'sendonly' : 'recvonly' });
+      const transceivers = entries.map(({ map, track, sendEncodings }) => {
+        const tx = pc.addTransceiver(track || map.kind, { direction: track ? 'sendonly' : 'recvonly', ...(track && sendEncodings && { sendEncodings }) });
         const allowed = codecs(map.kind, map.codec, !!track);
         if (!allowed.length || !tx.setCodecPreferences) throw Error('unsupported_codec');
         tx.setCodecPreferences(allowed);
@@ -159,6 +159,7 @@ export class RoomMedia {
     this.watching = new Map();
     this.voiceBar = node('div', '', 'media-call');
     this.tiles = node('div', '', 'media-tiles');
+    this.outputId = '';
     this.outputs = node('div');
     this.notice = node('p', '', 'media-notice');
     this.notice.setAttribute('role', 'status');
@@ -198,9 +199,39 @@ export class RoomMedia {
     });
   }
 
+  async setOutput(id) {
+    await document.createElement('audio').setSinkId(id);
+    const previous = this.outputId;
+    this.outputId = id;
+    const audio = Array.from(this.outputs.querySelectorAll('audio'));
+    const changes = await Promise.allSettled(audio.map((el) => el.setSinkId(id)));
+    const failure = changes.find((change) => change.status === 'rejected');
+    if (failure) {
+      this.outputId = previous;
+      await Promise.allSettled(Array.from(this.outputs.querySelectorAll('audio'), (el) => el.setSinkId(previous)));
+      throw failure.reason;
+    }
+    for (const el of audio) if (el.srcObject && el.paused) this.play(el);
+  }
+
+  setVolumes({ voiceVolume, gameVolume }) {
+    this.voiceVolume = voiceVolume / 100;
+    this.gameVolume = gameVolume / 100;
+    for (const audio of this.outputs.querySelectorAll('audio'))
+      audio.volume = audio.dataset.source === 'game' ? this.gameVolume : this.voiceVolume;
+  }
+
   attach(media, track) {
-    media.srcObject = new MediaStream([track]);
-    this.play(media);
+    if (media.tagName === 'AUDIO') media.volume = (media.dataset.source === 'game' ? this.gameVolume : this.voiceVolume) ?? 1;
+    const stream = new MediaStream([track]);
+    media.srcObject = stream;
+    if (media.tagName === 'AUDIO' && this.outputId) {
+      media.setSinkId(this.outputId).then(() => {
+        if (media.srcObject === stream) this.play(media);
+      }, () => {
+        if (media.srcObject === stream) this.notice.textContent = 'Choose an available audio output in Settings to resume playback.';
+      });
+    } else this.play(media);
   }
 
   discard(media) {
@@ -229,7 +260,7 @@ export class RoomMedia {
   drawRoom(room) {
     const join = button('Join voice', () => this.openSetup(room.channel));
     join.dataset.action = 'join-voice';
-    join.disabled = !!this.call || !navigator.mediaDevices?.getUserMedia || !globalThis.RTCPeerConnection;
+    join.disabled = !!this.call || !globalThis.RTCPeerConnection;
     if (this.call?.channel === room.channel) join.textContent = this.call.connected ? 'In voice' : 'Joining voice…';
     else if (this.call) join.title = 'Leave your current voice room to join another.';
     const rows = [join];
@@ -289,7 +320,22 @@ export class RoomMedia {
     const actions = node('div', '', 'dialog-actions');
     const submit = call.submit = button('Join voice', () => this.capture(call, false));
     submit.dataset.action = 'confirm-voice';
-    actions.append(button('Cancel', () => this.endCall()), submit);
+    const listen = button('Listen only', () => {
+      if (call.busy || this.call !== call) return;
+      this.stopPreview(call);
+      stopStream(call.stream);
+      call.stream = null;
+      call.dialog.close(); call.dialog.remove(); call.dialog = null;
+      call.connected = true;
+      const leave = button('Leave voice', () => this.endCall());
+      leave.dataset.action = 'leave-voice';
+      this.voiceBar.replaceChildren(node('strong', 'Listening · ' + call.name), leave);
+      this.redraw();
+      this.syncMics(this.rooms.get(channel));
+    });
+    listen.dataset.action = 'listen-only';
+    if (!navigator.mediaDevices?.getUserMedia) submit.disabled = check.disabled = true;
+    actions.append(button('Cancel', () => this.endCall()), listen, submit);
     dialog.append(title, micLabel, echoLabel, ...this.inputSettings(call), check, meter, feedback, actions);
     dialog.oncancel = (e) => { e.preventDefault(); this.endCall(); };
     mic.onchange = echo.onchange = () => {
@@ -637,6 +683,7 @@ export class RoomMedia {
     this.stopGame();
     if (already || !view.gameTrack || !this.watching.has(view.key)) return;
     const audio = node('audio');
+    audio.dataset.source = 'game';
     this.outputs.append(audio);
     const peer = new Peer(this.store, view.channel, (error) => {
       this.stopGame();

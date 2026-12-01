@@ -1,7 +1,8 @@
 import { Peer, allocateTracks } from './room-media.mjs';
 
 export class ScreenShare {
-  constructor(store) {
+  constructor(store, preferences = { fps: 120, audio: true, bitrate: 0 }) {
+    this.preferences = preferences;
     this.store = store;
     this.rooms = new Map();
     window.addEventListener('pagehide', () => this.stop(), { signal: store.cancel.signal });
@@ -45,8 +46,8 @@ export class ScreenShare {
     try {
       // The chooser must open in the original click event. It can return video alone.
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 120 } },
-        audio: true,
+        video: { width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: this.preferences.fps, max: this.preferences.fps } },
+        audio: this.preferences.audio,
         selfBrowserSurface: 'exclude',
         systemAudio: 'exclude',
       });
@@ -72,7 +73,8 @@ export class ScreenShare {
       if (this.active !== active) return;
       const [v, a] = allocateTracks(presence.tracks, audio ? 2 : 1);
       const entries = [
-        { track: video, map: { kind: 'video', direction: 'publish', track: v, codec: 'vp8' } },
+        { track: video, sendEncodings: [{ maxFramerate: this.preferences.fps,
+            ...(this.preferences.bitrate && { maxBitrate: this.preferences.bitrate * 1000000 }) }], map: { kind: 'video', direction: 'publish', track: v, codec: 'vp8' } },
       ];
       if (audio)
         entries.push({

@@ -19,7 +19,7 @@ namespace Noise.Desktop
         readonly Label status = LabelFor("");
         readonly Label identity = LabelFor("");
         readonly Label heading = LabelFor("");
-        readonly ListBox channels = new ListBox();
+        readonly TreeView channels = new TreeView();
         readonly ComboBox voiceRooms = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Top,
             AccessibleName = "Voice room", DisplayMember = "RoomName" };
         readonly ListBox people = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "People in the selected voice room" };
@@ -91,11 +91,11 @@ namespace Noise.Desktop
             timer.Tick += async (s, e) => {
                 if (membership == null) return;
                 if (page != null && page.messages.Any(m => m.expires_at_ms.HasValue)) RenderPage();
-                if (!busy && sinceRefresh.ElapsedMilliseconds >= (voiceConnected || screenShare != null ? 2500 : 10000))
+                if (!busy && !settingsOpen && sinceRefresh.ElapsedMilliseconds >= (voiceConnected || screenShare != null ? 2500 : 10000))
                     await Act(() => RefreshHost());
             };
             Shown += (s, e) => { LayoutPanes(false); timer.Start(); };
-            FormClosed += (s, e) => { timer.Dispose(); EndRoomMedia(); StopPlayer(); };
+            FormClosed += (s, e) => { timer.Dispose(); EndRoomMedia(); StopPlayer(); DisposeWorkspaceImages(); };
         }
 
         static TableLayoutPanel Grid(int cols, int rows)
@@ -123,7 +123,7 @@ namespace Noise.Desktop
         }
         static Button ButtonFor(string text)
         {
-            return new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            return new EntryButton { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Padding = new Padding(6, 2, 6, 2), UseVisualStyleBackColor = true };
         }
 
@@ -152,33 +152,8 @@ namespace Noise.Desktop
             conversation.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             chat.Panel2.Controls.Add(centerAndRoom);
             centerAndRoom.Panel1.Controls.Add(conversation);
-            var side = Grid(1, 3);
-            side.Tag = "rail"; side.Padding = new Padding(10, 8, 10, 8);
-            side.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            side.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            side.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            side.Controls.Add(LabelFor("Text channels"), 0, 0);
-            channels.Dock = DockStyle.Fill;
-            channels.IntegralHeight = false;
-            channels.AccessibleName = "Text channels";
-            side.Controls.Add(channels, 0, 1);
-            side.Controls.Add(identity, 0, 2);
-            chat.Panel1.Controls.Add(side);
-            var room = Grid(1, 9);
-            room.Tag = "rail"; room.Padding = new Padding(12, 8, 12, 8);
-            for (int i = 0; i < 3; i++) room.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            room.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            room.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            room.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            room.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            room.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            room.Controls.Add(LabelFor("Voice room"), 0, 0);
-            room.Controls.Add(voiceRooms, 0, 1); room.Controls.Add(roomCount, 0, 2); room.Controls.Add(people, 0, 3);
-            room.Controls.Add(LabelFor("Live streams"), 0, 4); room.Controls.Add(streams, 0, 5);
-            var watchActions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = Padding.Empty };
-            watchActions.Controls.Add(watch); watchActions.Controls.Add(stopWatch); room.Controls.Add(watchActions, 0, 6);
-            room.Controls.Add(playbackStatus, 0, 7); stopWatch.Visible = false;
-            BuildRoomMedia(room);
+            chat.Panel1.Controls.Add(BuildNavigation());
+            var room = BuildRoomPanel();
             streams.ItemCheck += (s,e) => {
                 if (settingStreams) return;
                 bool adding = e.NewValue == CheckState.Checked;
@@ -198,7 +173,8 @@ namespace Noise.Desktop
             heading.AutoSize = false; heading.AutoEllipsis = true; heading.Dock = DockStyle.Fill;
             heading.TextAlign = ContentAlignment.MiddleLeft;
             conversation.Controls.Add(bar, 0, 0);
-            feed.Dock = DockStyle.Fill; feed.ReadOnly = true; feed.DetectUrls = false;
+            heading.Tag = "channel";
+            feed.Dock = DockStyle.Fill; feed.ReadOnly = true; feed.DetectUrls = false; feed.HideSelection = false;
             feed.BackColor = SystemColors.Window; feed.AccessibleName = "Channel history";
             feed.BorderStyle = channels.BorderStyle = people.BorderStyle = BorderStyle.None;
             conversation.Controls.Add(feed, 0, 1);
@@ -217,9 +193,11 @@ namespace Noise.Desktop
             voiceRooms.SelectedIndexChanged += async (s, e) => {
                 if (!binding && !busy) { ClearRoom(); await Act(LoadRoom); }
             };
-            channels.SelectedIndexChanged += async (s, e) => {
-                if (binding || busy) return;
-                SelectChannel(channels.SelectedItem as Channel);
+            channels.AfterSelect += async (s, e) => {
+                var chosen = e.Node.Tag as Channel;
+                if (binding || busy || chosen == null) return;
+                if (chosen.kind == "voice") { voiceRooms.SelectedItem = voiceRooms.Items.Cast<Channel>().FirstOrDefault(c=>c.channel_id==chosen.channel_id); return; }
+                SelectChannel(chosen);
                 await Act(() => LoadPage());
             };
             older.Click += async (s, e) => {
@@ -261,6 +239,8 @@ namespace Noise.Desktop
         void UpdateControls()
         {
             RefreshMediaButtons();
+            serverButton.Enabled = settingsButton.Enabled = !busy;
+            adminButton.Enabled = !busy && IsOwner;
             entry.Enabled = channels.Enabled = latest.Enabled = disconnect.Enabled = !busy;
             voiceRooms.Enabled = !busy && voiceRooms.Items.Count != 0;
             watch.Enabled = !busy && streams.CheckedItems.Count >= 1 && streams.CheckedItems.Count <= 2;
@@ -323,6 +303,7 @@ namespace Noise.Desktop
             if (!File.Exists(path)) throw new ArgumentException("Select an existing membership file.");
             var me = await client.Call<Member>(path, "account", new { op = "whoami" });
             membership = Path.GetFullPath(path);
+            currentMember = me; UpdateServerButton();
             identity.Text = me.display_name;
             ownMemberId = me.member_id;
             inviteFriend.Visible = me.rank == "owner" || !String.IsNullOrEmpty(me.username);
@@ -335,8 +316,8 @@ namespace Noise.Desktop
         }
         void CloseMember()
         {
-            membership = null; selected = null; drafts.Clear(); members.Clear(); ClearFiles();
-            binding = true; channels.Items.Clear(); voiceRooms.Items.Clear(); binding = false; ClearRoom();
+            membership = null; currentMember = null; UpdateServerButton(); ClearWorkspace(); selected = null; drafts.Clear(); members.Clear(); ClearFiles();
+            binding = true; channels.Nodes.Clear(); voiceRooms.Items.Clear(); binding = false; ClearRoom();
             ClearPage(); compose.Clear(); identity.Text = heading.Text = "";
             chat.Hide(); disconnect.Visible = inviteFriend.Visible = false; entry.Show(); ShowEntry(EntryMode.Saved, false);
             status.Text = "Disconnected. Your membership is saved.";
@@ -361,6 +342,7 @@ namespace Noise.Desktop
         async Task RefreshHost()
         {
             var listing = await client.Call<ChannelReply>(membership, "account", new { op = "list_channels" });
+            availableChannels = listing.channels; sections = listing.sections ?? new ChannelSection[0];
             var accessible = listing.channels.Where(c => c.kind == "text" && c.accessible).ToArray();
             var next = accessible.FirstOrDefault(c => selected != null && c.channel_id == selected.channel_id)
                        ?? accessible.FirstOrDefault();
@@ -370,14 +352,24 @@ namespace Noise.Desktop
             binding = true;
             try {
                 channels.BeginUpdate();
-                channels.Items.Clear(); channels.Items.AddRange(accessible); channels.SelectedItem = next;
+                RefreshChannelTree(listing, next);
                 SelectChannel(next);
                 if (prior == null || room == null || prior.channel_id != room.channel_id) ClearRoom();
                 voiceRooms.Items.Clear(); voiceRooms.Items.AddRange(rooms); voiceRooms.SelectedItem = room;
             }
             finally { channels.EndUpdate(); binding = false; }
             var names = await client.Call<DirectoryReply>(membership, "account", new { op = "list_members" });
+            directory = names.members.ToDictionary(m => m.member_id);
             members = names.members.ToDictionary(m => m.member_id, m => m.display_name);
+            Member refreshed;
+            if (directory.TryGetValue(ownMemberId, out refreshed)) {
+                currentMember.display_name = refreshed.display_name; currentMember.rank = refreshed.rank;
+                currentMember.avatar_hash = refreshed.avatar_hash;
+                identity.Text = refreshed.display_name;
+            }
+            adminButton.Visible = IsOwner;
+            await RefreshWorkspaceImages();
+            identityAvatar.Invalidate(); channels.Invalidate();
             await SyncQueuedFiles();
             await LoadPage();
             await LoadRoom();
@@ -386,6 +378,7 @@ namespace Noise.Desktop
             EndRoomMedia();
             StopPlayer(); people.Items.Clear(); streams.Items.Clear();
             roomCount.Text = playbackStatus.Text = ""; watch.Enabled = false;
+            people.Visible = streams.Visible = watch.Visible = false; noStreams.Visible = true;
         }
         async Task LoadRoom()
         {
@@ -394,11 +387,12 @@ namespace Noise.Desktop
             try {
                 var live = await client.Call<PresenceReply>(membership, "presence", new { channel = room.channel_id });
                 if (live.channel != room.channel_id || live.members == null) throw new IOException("Presence unavailable.");
-                var names = live.members.Select(id => members.ContainsKey(id) ? members[id] : "Member #" + id).ToArray();
+                var names = live.members.Select(id => directory.ContainsKey(id) ? directory[id] : new Member { member_id=id, display_name="Member #" + id }).ToArray();
                 people.BeginUpdate();
                 try { people.Items.Clear(); people.Items.AddRange(names); }
                 finally { people.EndUpdate(); }
                 roomCount.Text = names.Length == 0 ? "Nobody in voice" : names.Length + " in voice";
+                people.Height = Math.Min(5, names.Length) * people.ItemHeight + 4; people.Visible = names.Length != 0;
                 SetStreams(live.tracks);
                 MediaPresence(live.tracks);
             }
@@ -410,6 +404,9 @@ namespace Noise.Desktop
             var previous = streams.CheckedItems.Cast<Track>().ToArray();
             var videos = tracks.Where(t => t.kind == "video" && t.rendition_of == null && (t.codec == "av1" || t.codec == "vp8"))
                 .OrderBy(t => t.track).ToArray();
+            noStreams.Visible = videos.Length == 0;
+            streams.Visible = watch.Visible = videos.Length > 0;
+            streams.Height = Math.Min(4, videos.Length) * streams.ItemHeight + 6;
             streams.BeginUpdate(); settingStreams = true;
             try {
                 streams.Items.Clear();
@@ -467,7 +464,7 @@ namespace Noise.Desktop
             catch (InvalidOperationException) {}
             finally { active.Dispose(); }
         }
-        void ClearPage() { page = null; checkedPage.Reset(); feed.Clear(); }
+        void ClearPage() { page = null; checkedPage.Reset(); lastHistoryRtf = ""; feed.Clear(); }
         async Task LoadPage()
         {
             if (selected != null) {
@@ -478,23 +475,7 @@ namespace Noise.Desktop
         }
         void RenderPage()
         {
-            var body = new StringBuilder();
-            foreach (var m in page.messages) {
-                if (m.expires_at_ms <= page.server_time_ms + checkedPage.ElapsedMilliseconds) continue;
-                string name;
-                if (!m.author_id.HasValue || !members.TryGetValue(m.author_id.Value, out name)) name = "Former member";
-                var created = DateTimeOffset.FromUnixTimeMilliseconds(m.created_at_ms).LocalDateTime;
-                body.Append(name).Append("   ").AppendLine(created.ToString("g"));
-                body.AppendLine(m.body);
-                foreach (var file in m.attachments) body.Append("File: ").AppendLine(file.filename);
-                body.AppendLine();
-            }
-            string text = body.Length == 0 ? "No messages on this page." : body.ToString().TrimEnd('\r', '\n');
-            // RichTextBox normalizes CRLF to LF when text is read back.
-            text = text.Replace("\r\n", "\n");
-            if (feed.Text == text) return;
-            feed.Text = text; feed.SelectionStart = before == long.MaxValue ? feed.TextLength : 0;
-            feed.ScrollToCaret();
+            RenderWorkspaceHistory();
         }
         async Task SendMessage()
         {

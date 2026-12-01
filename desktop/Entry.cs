@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -75,6 +75,9 @@ namespace Noise.Desktop
             EntryLink(EntryMode.Invite, "Join with an invite");
             EntryLink(EntryMode.Saved, "Use a saved membership");
             EntryLink(EntryMode.Account, "Sign in with an account");
+            var host = ButtonFor("Host a server"); host.Tag = "link"; host.Anchor = AnchorStyles.None;
+            host.Margin = Padding.Empty; host.Click += (s,e) => ShowLocalHost();
+            Append(welcome,host);
             entryStatus.MaximumSize = new Size(340,0); entryStatus.Tag = "muted";
             entryStatus.Margin = new Padding(0,8,0,0); Append(welcome,entryStatus);
             status.TextChanged += (s,e) => {
@@ -173,12 +176,23 @@ namespace Noise.Desktop
             protected override void OnPaint(PaintEventArgs e)
             {
                 if (Width < 16 || Height < 16) { base.OnPaint(e); return; }
-                e.Graphics.Clear(Parent.BackColor); e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var path = Rounded(new Rectangle(0,0,Width-1,Height-1),12))
-                using (var fill = new SolidBrush(!Enabled ? Parent.BackColor : pressed && hot ? ControlPaint.Dark(BackColor,.1f) : hot ? ControlPaint.Light(BackColor,.12f) : BackColor))
+                var outside=Parent==null ? BackColor : Parent.BackColor;
+                var visual=pressed && hot ? ControlPaint.Dark(BackColor,.1f) : hot ? ControlPaint.Light(BackColor,.12f) : BackColor;
+                e.Graphics.Clear(outside); e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+                var bounds=new Rectangle(0,0,Width-1,Height-1);
+                using(var path=Rounded(bounds,12))
+                using(var fill=new SolidBrush(Enabled ? visual : outside)) {
                     e.Graphics.FillPath(fill,path);
-                TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Enabled ? ForeColor : SystemColors.GrayText,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    if(FlatAppearance.BorderSize>0 && Tag as string!="primary") {
+                        using(var pen=new Pen(FlatAppearance.BorderColor)) e.Graphics.DrawPath(pen,path);
+                    }
+                }
+                var flags=TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.SingleLine;
+                if(TextAlign==ContentAlignment.MiddleLeft)flags|=TextFormatFlags.Left;
+                else flags|=TextFormatFlags.HorizontalCenter;
+                if(!ShowKeyboardCues)flags|=TextFormatFlags.HidePrefix;
+                TextRenderer.DrawText(e.Graphics,Text,Font,Rectangle.Inflate(ClientRectangle,-Math.Max(4,Padding.Left),0),
+                    Enabled ? ForeColor : SystemColors.GrayText,flags);
                 if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics,
                     Rectangle.Inflate(ClientRectangle,-5,-5), ForeColor, BackColor);
             }

@@ -25,6 +25,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use ring::{
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
@@ -185,6 +186,13 @@ pub enum Command {
         invite_id: i64,
     },
     ListMembers,
+    SetProfile {
+        display_name: Option<String>,
+        avatar_rgba: Option<String>,
+    },
+    GetMemberAvatar {
+        member_id: i64,
+    },
     RemoveMember {
         member_id: i64,
     },
@@ -210,6 +218,23 @@ pub enum Command {
         name: String,
         kind: ChannelKind,
         private: bool,
+        section_id: Option<i64>,
+        icon_rgba: Option<String>,
+    },
+    CreateSection {
+        name: String,
+    },
+    SetChannelSection {
+        channel_id: i64,
+        #[serde(deserialize_with = "Option::deserialize")]
+        section_id: Option<i64>,
+    },
+    SetChannelIcon {
+        channel_id: i64,
+        rgba: String,
+    },
+    GetChannelIcon {
+        channel_id: i64,
     },
     GrantChannel {
         role_id: i64,
@@ -310,6 +335,25 @@ CREATE TABLE IF NOT EXISTS channel_grants(
     PRIMARY KEY(role_id, channel_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS channel_grants_channel ON channel_grants(channel_id);
+CREATE TABLE IF NOT EXISTS sections(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
+CREATE TABLE IF NOT EXISTS channel_sections(
+    channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+    section_id INTEGER NOT NULL REFERENCES sections(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS channel_sections_section ON channel_sections(section_id);
+CREATE TABLE IF NOT EXISTS member_avatars(
+    member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    digest TEXT NOT NULL,
+    rgba BLOB NOT NULL CHECK(length(rgba) = 4096)
+);
+CREATE TABLE IF NOT EXISTS channel_icons(
+    channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+    digest TEXT NOT NULL,
+    rgba BLOB NOT NULL CHECK(length(rgba) = 4096)
+);
 ";
 
 /// Create tables (idempotent) and set per-connection pragmas.
@@ -937,8 +981,9 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
         }
         Command::ListMembers => {
             let mut stmt = tx.prepare(
-                "SELECT m.id, m.display_name, m.rank, a.member_id IS NOT NULL, m.joined_at
+                "SELECT m.id, m.display_name, m.rank, a.member_id IS NOT NULL, m.joined_at, v.digest
                  FROM members m LEFT JOIN accounts a ON a.member_id = m.id
+                 LEFT JOIN member_avatars v ON v.member_id = m.id
                  WHERE m.removed_at IS NULL ORDER BY m.id",
             )?;
             let rows = stmt
@@ -949,10 +994,36 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
                         "rank": r.get::<_, String>(2)?,
                         "account": r.get::<_, bool>(3)?,
                         "joined_at": r.get::<_, i64>(4)?,
+                        "avatar_hash": r.get::<_, Option<String>>(5)?,
                     }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             json!({"members": rows})
+        }
+        Command::SetProfile {
+            display_name,
+            avatar_rgba,
+        } => {
+            if display_name.is_none() && avatar_rgba.is_none() {
+                return deny(Denied::InvalidInput("profile"));
+            }
+            if let Some(name) = display_name {
+                let name = clean_name(&name, NAME_MAX_CHARS, "display_name")?;
+                tx.execute(
+                    "UPDATE members SET display_name = ?1 WHERE id = ?2",
+                    params![name, actor],
+                )?;
+            }
+            if let Some(rgba) = avatar_rgba {
+                Picture::Member(actor).write(tx, &rgba)?;
+            }
+            member_json(tx, actor)?
+        }
+        Command::GetMemberAvatar { member_id } => {
+            if !active(tx, member_id)? {
+                return deny(Denied::NotFound);
+            }
+            Picture::Member(member_id).read(tx)?
         }
         Command::RemoveMember { member_id } => {
             if !active(tx, member_id)? {
@@ -972,7 +1043,13 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
                 params![now(), member_id],
             )?;
             tx.execute("INSERT OR IGNORE INTO removed_sessions SELECT token_hash FROM sessions WHERE member_id=?1",[member_id])?;
-            for table in ["sessions", "accounts", "resets", "member_roles"] {
+            for table in [
+                "sessions",
+                "accounts",
+                "resets",
+                "member_roles",
+                "member_avatars",
+            ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE member_id = ?1"),
                     [member_id],
@@ -1056,6 +1133,8 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
             name,
             kind,
             private,
+            section_id,
+            icon_rgba,
         } => {
             owner_only()?;
             let name = clean_name(&name, CHANNEL_NAME_MAX_CHARS, "name")?;
@@ -1063,12 +1142,65 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
                 "INSERT INTO channels(name, kind, private) VALUES (?1, ?2, ?3)",
                 params![name, kind.as_str(), private],
             )?;
+            let id = tx.last_insert_rowid();
+            if let Some(section) = section_id {
+                set_channel_section(tx, id, Some(section))?;
+            }
+            let icon_hash = match icon_rgba {
+                Some(rgba) => Picture::Channel(id).write(tx, &rgba)?,
+                None => None,
+            };
             json!({
-                "channel_id": tx.last_insert_rowid(),
+                "channel_id": id,
                 "name": name,
                 "kind": kind.as_str(),
                 "private": private,
+                "section_id": section_id,
+                "icon_hash": icon_hash,
             })
+        }
+        Command::CreateSection { name } => {
+            owner_only()?;
+            let name = clean_name(&name, CHANNEL_NAME_MAX_CHARS, "name")?;
+            if tx.execute(
+                "INSERT INTO sections(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
+                [&name],
+            )? == 0
+            {
+                return deny(Denied::Conflict("section_exists"));
+            }
+            json!({"section_id": tx.last_insert_rowid(), "name":name})
+        }
+        Command::SetChannelSection {
+            channel_id,
+            section_id,
+        } => {
+            owner_only()?;
+            require_row(tx, "channels", channel_id)?;
+            set_channel_section(tx, channel_id, section_id)?;
+            json!({"channel_id":channel_id, "section_id":section_id})
+        }
+        Command::SetChannelIcon { channel_id, rgba } => {
+            owner_only()?;
+            require_row(tx, "channels", channel_id)?;
+            json!({"channel_id":channel_id, "icon_hash":Picture::Channel(channel_id).write(tx, &rgba)?})
+        }
+        Command::GetChannelIcon { channel_id } => {
+            let private: Option<bool> = tx
+                .query_row(
+                    "SELECT private FROM channels WHERE id=?1",
+                    [channel_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if private.is_none()
+                || (private == Some(true)
+                    && !is_owner
+                    && !private_access(tx, actor)?.contains(&channel_id))
+            {
+                return deny(Denied::NotFound);
+            }
+            Picture::Channel(channel_id).read(tx)?
         }
         Command::GrantChannel {
             role_id,
@@ -1126,8 +1258,12 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
         }
         Command::ListChannels => {
             let granted = private_access(tx, actor)?;
-            let mut stmt =
-                tx.prepare("SELECT id, name, kind, private FROM channels ORDER BY id")?;
+            let mut stmt = tx.prepare(
+                "SELECT c.id, c.name, c.kind, c.private, s.section_id, i.digest
+                FROM channels c LEFT JOIN channel_sections s ON s.channel_id = c.id
+                LEFT JOIN channel_icons i ON i.channel_id = c.id ORDER BY c.id",
+            )?;
+            let mut visible_sections = BTreeSet::new();
             let rows = stmt
                 .query_map([], |r| {
                     Ok((
@@ -1135,25 +1271,39 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, bool>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let channels: Vec<Value> = rows
                 .into_iter()
-                .filter_map(|(id, name, kind, private)| {
+                .filter_map(|(id, name, kind, private, section_id, icon_hash)| {
                     let accessible = !private || granted.contains(&id);
                     (accessible || is_owner).then(|| {
+                        visible_sections.extend(section_id);
                         json!({
                             "channel_id": id,
                             "name": name,
                             "kind": kind,
                             "private": private,
                             "accessible": accessible,
+                            "section_id": section_id,
+                            "icon_hash": icon_hash,
                         })
                     })
                 })
                 .collect();
-            json!({"channels": channels})
+            let mut stmt = tx.prepare("SELECT id, name FROM sections ORDER BY id")?;
+            let mut sections = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id = row.get::<_, i64>(0)?;
+                if is_owner || visible_sections.contains(&id) {
+                    sections.push(json!({"section_id":id, "name":row.get::<_,String>(1)?}));
+                }
+            }
+            json!({"channels": channels, "sections": sections})
         }
         Command::ListRoles => {
             owner_only()?;
@@ -1182,6 +1332,82 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
 }
 
 // ---- helpers ----
+
+fn set_channel_section(tx: &Transaction, channel: i64, section: Option<i64>) -> Result<()> {
+    if let Some(section) = section {
+        require_row(tx, "sections", section)?;
+        tx.execute(
+            "INSERT INTO channel_sections(channel_id, section_id) VALUES (?1, ?2)
+             ON CONFLICT(channel_id) DO UPDATE SET section_id=excluded.section_id",
+            params![channel, section],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM channel_sections WHERE channel_id=?1",
+            [channel],
+        )?;
+    }
+    Ok(())
+}
+
+/// Thumbnails travel as fixed 32x32 row-major RGBA8. Directory reads return only
+/// the SHA-256 digest so an upload does not multiply the size of every refresh.
+#[derive(Clone, Copy)]
+enum Picture {
+    Member(i64),
+    Channel(i64),
+}
+
+impl Picture {
+    fn location(self) -> (&'static str, &'static str, i64) {
+        match self {
+            Self::Member(id) => ("member_avatars", "member_id", id),
+            Self::Channel(id) => ("channel_icons", "channel_id", id),
+        }
+    }
+
+    fn write(self, tx: &Transaction, encoded: &str) -> Result<Option<String>> {
+        const SIZE: usize = 32 * 32 * 4;
+        let (table, key, id) = self.location();
+        if encoded.is_empty() {
+            tx.execute(&format!("DELETE FROM {table} WHERE {key}=?1"), [id])?;
+            return Ok(None);
+        }
+        if encoded.len() != SIZE.div_ceil(3) * 4 {
+            return deny(Denied::InvalidInput("rgba"));
+        }
+        let bytes = BASE64
+            .decode(encoded)
+            .map_err(|_| Denied::InvalidInput("rgba"))?;
+        if bytes.len() != SIZE {
+            return deny(Denied::InvalidInput("rgba"));
+        }
+        let hash = base64url(digest(&SHA256, &bytes).as_ref());
+        tx.execute(
+            &format!(
+                "INSERT INTO {table}({key}, digest, rgba) VALUES (?1, ?2, ?3)
+                ON CONFLICT({key}) DO UPDATE SET digest=excluded.digest, rgba=excluded.rgba"
+            ),
+            params![id, hash, bytes],
+        )?;
+        Ok(Some(hash))
+    }
+
+    fn read(self, tx: &Transaction) -> Result<Value> {
+        let (table, key, id) = self.location();
+        let image = tx
+            .query_row(
+                &format!("SELECT digest, rgba FROM {table} WHERE {key}=?1"),
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
+        Ok(match image {
+            Some((hash, bytes)) => json!({"hash":hash, "rgba":BASE64.encode(bytes)}),
+            None => json!({"hash":null, "rgba":null}),
+        })
+    }
+}
 
 fn begin(db: &mut Connection) -> Result<Transaction<'_>> {
     Ok(Transaction::new(db, TransactionBehavior::Immediate)?)
@@ -1370,15 +1596,17 @@ fn access_diff(
 }
 
 fn member_json(db: &Connection, member: i64) -> Result<Value> {
-    let (display_name, rank, username) = db.query_row(
-        "SELECT m.display_name, m.rank, a.username FROM members m
-         LEFT JOIN accounts a ON a.member_id = m.id WHERE m.id = ?1",
+    let (display_name, rank, username, avatar_hash) = db.query_row(
+        "SELECT m.display_name, m.rank, a.username, v.digest FROM members m
+         LEFT JOIN accounts a ON a.member_id = m.id
+         LEFT JOIN member_avatars v ON v.member_id = m.id WHERE m.id = ?1",
         [member],
         |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         },
     )?;
@@ -1387,5 +1615,6 @@ fn member_json(db: &Connection, member: i64) -> Result<Value> {
         "display_name": display_name,
         "rank": rank,
         "username": username,
+        "avatar_hash": avatar_hash,
     }))
 }

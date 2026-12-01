@@ -7,14 +7,20 @@ The Windows app joins a Noise host from a pinned native invite, opens an existin
 ./target/release/Noise.exe
 ```
 
-Build on Windows with Rust 1.94 or later and .NET Framework 4.8. The script uses the framework compiler installed with Windows. Keep `Noise.exe` and `noise-probe.exe` together if you move them.
+Build on Windows with Rust 1.94 or later and .NET Framework 4.8. The script uses the framework compiler installed with Windows. Keep `Noise.exe`, `noise-probe.exe` and `noise-server.exe` together if you move them.
 
 1. On first launch, paste the complete `noise://` link, and enter a display name. If you have already redeemed the invite in the quick start, choose **Use a saved membership** and open `noise-state/me.json`.
 2. Select a text channel. The newest page shows up to 50 retained messages. **Older** moves back one page and **Latest** returns to the current conversation. The app checks the host every ten seconds.
 3. Type a message and press **Enter** to send. **Shift+Enter** adds a line. If a send fails, the text stays in the composer. Retrying the same draft reuses its message ID.
 4. Choose an accessible **Voice room** to see its current participants and live streams. Select one or two AV1 or VP8 streams and click **Watch** to open the native video viewer. Watch requires NVIDIA hardware decoding for the chosen codec. **Stop watching**, switching rooms, disconnecting, or closing Noise ends the viewer. Watching is receive-only.
-5. Drag either divider to resize a pane. **Appearance** offers equal or default widths, System, Dark, Light and Nord themes, and an editor for named custom palettes. Windows saves the selected theme and custom colours for your user account.
+5. Drag either divider to resize a pane. **Themes** offers equal or default widths, System, Dark, Light and Nord themes, and an editor for named custom palettes. Windows saves the selected theme and custom colours for your user account.
 6. **Disconnect** closes the conversation and keeps the membership for next time. The app saves new membership files under `%LOCALAPPDATA%\Noise\Memberships` and remembers the path of the last successful connection. Treat membership files as credentials. **Sign in with an account** uses a membership file to identify the pinned host, then accepts the username and password of an existing account.
+
+Open **Settings** in the channel pane to edit your server nickname, upload or reset your avatar, and choose a theme. Owners can open **Server settings** to create sections and text or voice channels, move a channel between sections, and choose or reset its icon.
+
+The server menu shows your current host. Choose another saved server there, join a new one, or give the current server a name on this PC. Memberships are identified by their server public-key pin.
+
+Choose **Host a server** on the welcome screen or in the server menu to start the bundled Windows server. **This PC only** listens on loopback. For friends on the LAN, choose your LAN address, allow incoming UDP on the selected port and send a native invite. Closing the client leaves the server running. Reopen **Host a server** and choose **Stop server** to stop it. Restarting uses the same server identity and accounts. For a public host with HTTPS browser access, follow the [Docker host guide](playtest.md#host-on-linux-or-unraid).
 
 Owners and registered members can select **Invite a friend**, choose the expiry and maximum uses, and copy a pinned native link. The defaults are one day and one use. Watch binds to the stream selected in the room. If that publisher leaves and another reuses its track number, select the new stream explicitly.
 

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.1.0',
     [Parameter(Mandatory)][string]$Notices,
     [string]$WixDll
 )
@@ -15,3 +15,13 @@ $arguments = @('build', (Join-Path $PSScriptRoot 'Noise.wxs'), '-arch', 'x64',
 if ($WixDll) { & dotnet $WixDll @arguments } else { & wix @arguments }
 if ($LASTEXITCODE) { throw 'Windows Installer build failed.' }
 Write-Output $output
+$portable = Join-Path $root 'target/Noise-Windows-x64.zip'
+$payload = @('Noise.exe', 'noise-probe.exe', 'noise-server.exe') | ForEach-Object {Join-Path $release $_}
+Compress-Archive -LiteralPath ($payload + @($noticesPath)) -DestinationPath $portable -Force
+$hashes = Join-Path $root 'target/SHA256SUMS.txt'
+$rows = foreach ($path in @($output, $portable, $noticesPath)) {
+    ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($path))
+}
+[IO.File]::WriteAllLines($hashes, [string[]]$rows, [Text.UTF8Encoding]::new($false))
+Write-Output $portable
+Write-Output $hashes

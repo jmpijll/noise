@@ -73,7 +73,7 @@
       <span class="brand-lockup"><img src="/client/icon.svg" width="27" height="27" alt=""><img class="wordmark" src="/client/wordmark.svg" width="70" height="20" alt="Noise"></span>
       <span class="slash">/</span><span class="server-title" id="host-name"></span>
       <details class="appearance">
-        <summary><svg><use href="#i-sliders-horizontal"/></svg><span>Appearance</span></summary>
+        <summary><svg><use href="#i-sliders-horizontal"/></svg><span>Theme</span></summary>
         <div class="menu"><label>Theme<select id="shell-theme"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option><option value="nord">Nord</option></select></label>
         <div class="theme-actions"><button type="button" id="new-theme">New theme</button><button type="button" id="edit-theme" hidden>Edit theme</button></div>
         <select hidden id="shell-platform" aria-label="Client"><option value="web">Web</option></select>
@@ -99,11 +99,13 @@
     </form></main>
     <div class="panes" id="panes" hidden>
       <aside class="navpane" id="navigation" aria-label="Channels">
-        <div class="pane-title"><span>Channels</span><button type="button" class="icon-button mobile-only" id="nav-close" aria-label="Close channels"><svg><use href="#i-x"/></svg></button></div>
-        <nav class="channels" id="channels" aria-label="Text channels"></nav>
+        <div class="pane-title"><span>Channels</span><button type="button" class="rail-create" id="new-channel" aria-label="Create channel" title="Create channel" hidden>＋</button><button type="button" class="icon-button mobile-only" id="nav-close" aria-label="Close channels"><svg><use href="#i-x"/></svg></button></div>
+        <nav class="channels" id="channels" aria-label="Channel list"></nav>
         <button id="invite-friend" type="button" hidden>Invite a friend</button>
         <button id="create-account" type="button" hidden>Create an account</button>
-        <div class="identity"><div><strong id="user-name"></strong><small>Signed in</small></div><button id="logout" type="button">Sign out</button></div>
+        <button type="button" id="open-settings" class="rail-settings"><svg aria-hidden="true"><use href="#i-sliders-horizontal"/></svg>Settings</button>
+        <button type="button" id="open-admin" class="rail-settings" hidden>Server settings</button>
+        <div class="identity"><span id="my-avatar"></span><div><strong id="user-name"></strong><small>Signed in</small></div><button id="logout" type="button">Sign out</button></div>
       </aside>
       <div class="splitter" id="split-left" role="separator" aria-orientation="vertical" aria-label="Channel pane width" aria-controls="navigation" tabindex="0"></div>
       <main class="conversation">
@@ -111,7 +113,7 @@
         <div id="room-media"></div>
         <div id="feed" role="log" aria-label="Channel messages" aria-live="polite"></div>
         <div id="draft-files"></div>
-        <form id="compose-form"><button type="button" id="attach" disabled aria-label="Attach files" aria-describedby="file-limit">＋</button><input id="attach-files" type="file" multiple hidden><label class="sr-only" for="message">Message</label><textarea rows="1" id="message" placeholder="Write a message" maxlength="32768"></textarea><button type="submit" id="send" class="icon-button" aria-label="Send message" title="Send message"><svg><use href="#i-send-horizontal"/></svg></button></form><small id="file-limit"></small>
+        <form id="compose-form"><button type="button" id="attach" disabled aria-label="Attach files">＋</button><input id="attach-files" type="file" multiple hidden><label class="sr-only" for="message">Message</label><textarea rows="1" id="message" placeholder="Write a message" maxlength="32768"></textarea><button type="submit" id="send" class="icon-button" aria-label="Send message" title="Send message"><svg><use href="#i-send-horizontal"/></svg></button></form>
       </main>
       <div class="splitter" id="split-right" role="separator" aria-orientation="vertical" aria-label="Room pane width" aria-controls="people" tabindex="0"></div>
       <aside class="peoplepane" id="people" aria-label="Room and people">
@@ -120,6 +122,34 @@
       </aside>
     </div>
   </div>
+  <dialog id="settings-editor" aria-labelledby="settings-heading">
+    <header class="settings-head"><h2 id="settings-heading">Settings</h2><button type="button" id="settings-close" aria-label="Close settings">×</button></header>
+    <nav class="settings-pages" aria-label="Settings pages"><button type="button" data-page="profile">Profile</button><button type="button" data-page="appearance">Theme</button><button type="button" data-page="media">Voice &amp; sharing</button><button type="button" data-page="server" hidden>Server</button></nav>
+    <section data-settings="profile"><h3>Your profile</h3><form id="profile-form">
+      <div class="picture-edit"><span id="profile-preview"></span><div><label>Avatar<input type="file" id="profile-image" accept="image/png,image/jpeg,image/webp"></label><button type="button" id="profile-default">Use default avatar</button></div></div>
+      <label>Server nickname<input id="profile-name" required autocomplete="nickname" maxlength="32"></label><button type="submit">Save profile</button>
+    </form></section>
+    <section data-settings="appearance" hidden><h3>Appearance</h3><label>Theme<select id="settings-theme"></select></label><div class="settings-actions"><button type="button" id="settings-create-theme">New theme</button><button type="button" id="settings-edit-theme">Edit theme</button></div></section>
+    <section data-settings="media" hidden><h3>Playback</h3>
+      <label id="output-field" hidden>Audio output<select id="audio-output"><option value="">System default</option></select></label><button type="button" id="choose-output" hidden>Choose another output</button>
+      <label>Voice volume<input id="voice-volume" type="range" min="0" max="100" value="100"></label><label>Game audio volume<input id="game-volume" type="range" min="0" max="100" value="100"></label>
+      <h3>Screen sharing</h3><label>Frame rate<select id="share-fps"><option value="30">30 fps</option><option value="60">60 fps</option><option value="120" selected>120 fps</option></select></label>
+      <label>Maximum bitrate<select id="share-bitrate"><option value="0">Automatic</option><option value="5">5 Mbps</option><option value="10">10 Mbps</option><option value="25">25 Mbps</option><option value="50">50 Mbps</option><option value="100">100 Mbps</option></select></label>
+      <label class="inline-check"><input id="share-audio" type="checkbox" checked>Include source audio when available</label></section>
+    <section data-settings="server" hidden><h3>Channels</h3><form id="channel-form">
+      <label>Channel name<input id="channel-create-name" required maxlength="64"></label><div class="settings-pair"><label>Type<select id="channel-kind"><option value="text">Text</option><option value="voice">Voice</option></select></label><label>Section<select id="channel-section"></select></label></div>
+      <label>Channel icon<input type="file" id="channel-image" accept="image/png,image/jpeg,image/webp"></label><label class="inline-check"><input type="checkbox" id="channel-private">Private channel</label><button type="submit">Create channel</button>
+    </form><h3>Sections</h3><form id="section-form"><label>Section name<input id="section-name" required maxlength="64"></label><button type="submit">Create section</button></form>
+    <h3>Manage a channel</h3><label>Channel<select id="manage-channel"></select></label><form id="move-form"><label>Section<select id="manage-section"></select></label><button type="submit">Move channel</button></form>
+    <form id="icon-form"><label>Custom icon<input type="file" id="manage-image" required accept="image/png,image/jpeg,image/webp"></label><div class="settings-actions"><button type="submit">Save icon</button><button type="button" id="channel-default">Use default icon</button></div></form>
+    <details id="role-settings"><summary>Roles &amp; private access</summary>
+      <form id="role-form"><label>New role name<input id="role-name" required maxlength="32"></label><button type="submit">Create role</button></form>
+      <label>Role<select id="access-role"></select></label>
+      <form id="role-member-form"><label>Member<select id="role-member"></select></label><button type="submit">Assign role</button></form>
+      <form id="role-channel-form"><label>Private channel<select id="role-channel"></select></label><button type="submit">Grant access</button></form>
+    </details></section>
+    <p id="settings-status" role="status"></p>
+  </dialog>
   <dialog id="account-editor" aria-labelledby="account-heading"><h2 id="account-heading">Keep your membership</h2>
     <p>Use this guest membership on your other devices.</p>
     <form id="account-form">

@@ -65,7 +65,7 @@ namespace Noise.Desktop
     internal sealed partial class ChatForm
     {
         static readonly string[] builtIns = {"System","Dark","Light","Nord"};
-        readonly Button appearanceButton = ButtonFor("Appearance");
+        readonly Button appearanceButton = ButtonFor("Themes");
         readonly ContextMenuStrip appearanceMenu = new ContextMenuStrip();
         readonly PictureBox wordmark = new PictureBox();
         readonly Bitmap lightMark = ImageResource("wordmark-light-ink"), darkMark = ImageResource("wordmark");
@@ -94,6 +94,11 @@ namespace Noise.Desktop
             wordmark.Anchor = AnchorStyles.Left; wordmark.AccessibleName = "Noise";
             appearanceButton.Tag = "quiet";
             header.Controls.Add(logo,0,0); header.Controls.Add(wordmark,1,0);
+            serverButton.Anchor = AnchorStyles.Left;
+            serverButton.Tag = "quiet";
+            serverButton.MaximumSize = new Size(230,0); serverButton.AutoEllipsis = true;
+            serverButton.Click += (s,e) => ShowServers();
+            header.Controls.Add(serverButton,2,0);
             header.Controls.Add(inviteFriend,3,0); header.Controls.Add(appearanceButton,4,0); header.Controls.Add(disconnect,5,0);
             AddWindowControls(header,logo);
             disconnect.Visible = false;
@@ -126,6 +131,9 @@ namespace Noise.Desktop
             PaintControls(this, palette.Canvas);
             wordmark.Image = Palette.Ink(palette.Bar) == Color.White ? lightMark : darkMark;
             welcomeMark.Image = wordmark.Image;
+            appearanceButton.Text = "Themes";
+            appearanceButton.AccessibleName = "Themes, current selection: " + name;
+            RefreshWorkspaceColors();
             if (!save) return;
             try {
                 Directory.CreateDirectory(profiles);
@@ -153,6 +161,12 @@ namespace Noise.Desktop
                 background = button.Parent.BackColor;
             }
             if (role == "primary") background = palette.Accent;
+            if (role == "card") background = palette.Raised;
+            if (role == "switch" && c is Button) {
+                var b = (Button)c; b.FlatAppearance.BorderSize = 0;
+                b.FlatAppearance.MouseOverBackColor = palette.Raised; background = palette.Rail;
+            }
+            if (c is ComboBox) ((ComboBox)c).FlatStyle = FlatStyle.Flat;
             if (c is EntryField) background = palette.Field;
             c.BackColor = background;
             c.ForeColor = c == send || role == "primary" ? Palette.Ink(palette.Accent) : role == "link" ? palette.Link : c == status || c == roomCount || role == "muted" || role == "quiet" ? palette.Muted : palette.Text;
@@ -176,7 +190,7 @@ namespace Noise.Desktop
                 appearanceMenu.Items.Add("Reset pane widths", null, (s,e) => LayoutPanes(false));
             }
         }
-        void EditTheme(CustomTheme custom)
+        void EditTheme(CustomTheme custom, IWin32Window owner = null)
         {
             using (var editor = new Form { Text = custom == null ? "Create a theme" : "Edit theme", StartPosition = FormStartPosition.CenterParent,
                     FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
@@ -199,7 +213,9 @@ namespace Noise.Desktop
                     if (custom == null) appearance.Themes.Add(next);
                     ApplyTheme(title,true); editor.DialogResult = DialogResult.OK;
                 };
-                editor.ShowDialog(this);
+                PaintControls(editor,palette.Canvas);
+                foreach(var swatch in new[]{canvas,accent}) { swatch.BackColor=ColorTranslator.FromHtml(swatch.Text); swatch.ForeColor=Palette.Ink(swatch.BackColor); }
+                editor.ShowDialog(owner ?? this);
             }
         }
         static Button ColorButton(TableLayoutPanel layout, int row, string label, string hex)

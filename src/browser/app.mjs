@@ -1,3 +1,4 @@
+import { Settings } from './settings.mjs';
 import { NoiseOffline } from '/offline.mjs';
 import { RoomMedia } from './room-media.mjs';
 import { ScreenShare } from './screen-share.mjs';
@@ -11,6 +12,8 @@ let store,
   media,
   share,
   channel,
+  settings,
+  profiles = new Map(),
   members = new Map(),
   refreshing,
   renderVersion = 0,
@@ -35,6 +38,9 @@ function loginScreen(message = '') {
   if ($('account-editor').open) $('account-editor').close();
   $('account-password').value = $('recovery-code').value = '';
   $('share-link').value = '';
+  settings?.close();
+  settings = null;
+  profiles.clear();
   media?.close();
   share?.close();
   share = null;
@@ -116,7 +122,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('theme-editor').open) setDrawer();
 });
 
-function post(name, body, time, files, state) {
+function post(name, body, time, files, state, memberId) {
   const row = element('article', '', 'post');
   const content = element('div', '', 'post-main');
   const header = element('div', '', 'post-head');
@@ -126,7 +132,7 @@ function post(name, body, time, files, state) {
   );
   content.append(header, element('p', body, 'post-text'));
   for (const file of files) content.append(historyFiles.row(file, { pending: !!state }));
-  row.append(element('span', name.slice(0, 1), 'avatar'), content);
+  row.append(settings.badge('member', profiles.get(memberId), name), content);
   return row;
 }
 async function renderFeed() {
@@ -155,7 +161,7 @@ async function renderFeed() {
           members.get(message.author_id) || 'Former member',
           message.body,
           message.created_at_ms,
-          message.attachments,
+          message.attachments, undefined, message.author_id,
         ),
       );
     }
@@ -170,7 +176,7 @@ async function renderFeed() {
           review: 'Review before sending',
           failed: 'Delivery failed',
           failed_access: 'Access changed',
-        }[item.state],
+        }[item.state], settings.me.member_id,
       );
       if (item.state === 'review') {
         const send = element('button', 'Send now');
@@ -198,10 +204,6 @@ async function renderFeed() {
   if (atEnd) feed.scrollTop = feed.scrollHeight;
   $('message').disabled = history.locked || history.sessionLocked;
   $('attach').disabled = $('message').disabled || !history.attachmentPolicy;
-  $('file-limit').textContent = history.attachmentPolicy
-    ? 'Up to ' + fileSize(history.attachmentPolicy.bytes) + ' per file'
-    : '';
-  $('attach').title = $('file-limit').textContent;
   $('send').disabled = $('message').disabled || sending;
 }
 
@@ -211,11 +213,10 @@ function selectChannel(next) {
   historyFiles.clear();
   drawDraftFiles();
   $('attach').disabled = true;
-  $('file-limit').textContent = '';
   $('channel-name').textContent = next?.name ?? 'No text channels';
   $('message').value = drafts.get(next?.channel_id) || '';
   $('message').placeholder = next ? 'Message #' + next.name : 'Write a message';
-  for (const button of $('channels').children) {
+  for (const button of $('channels').querySelectorAll('button[data-id]')) {
     if (Number(button.dataset.id) === next?.channel_id) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
@@ -228,27 +229,41 @@ async function refresh() {
   const current = store;
   const task = (async () => {
     try {
-      const [{ channels }, directory] = await Promise.all([
+      const [{ channels, sections = [] }, directory] = await Promise.all([
         current.host('account', { op: 'list_channels' }),
         current.host('account', { op: 'list_members' }),
       ]);
       if (current !== store) return;
+      profiles = new Map(directory.members.map((m) => [m.member_id, m]));
+      settings.update(channels, sections, directory.members);
       members = new Map(directory.members.map((m) => [m.member_id, m.display_name]));
       const accessible = channels.filter((c) => c.accessible);
       media.retainRooms(accessible.filter((c) => c.kind === 'voice').map((c) => c.channel_id));
       share.retainRooms(accessible.filter((c) => c.kind === 'voice').map((c) => c.channel_id));
       const text = accessible.filter((c) => c.kind === 'text');
-      $('channels').replaceChildren(
-        ...text.map((c) => {
-          const button = element('button', '#  ' + c.name);
-          button.dataset.id = c.channel_id;
-          button.onclick = () => {
-            selectChannel(c);
-            setDrawer();
-          };
-          return button;
-        }),
-      );
+      const groups = [{ section_id: null, name: 'Channels' }, ...sections].map((section) => {
+        const node = element('section', '', 'channel-section');
+        if (section.section_id != null || sections.length) node.append(element('h2', section.name));
+        const entries = accessible.filter((c) => (c.section_id ?? null) === section.section_id);
+        for (const c of entries) {
+          const button = element('button', '');
+          button.append(settings.badge('channel', c), element('span', c.name));
+          if (c.kind === 'text') {
+            button.dataset.id = c.channel_id;
+            button.onclick = () => { selectChannel(c); setDrawer(); };
+          } else {
+            button.onclick = () => {
+              setDrawer('people');
+              const card = document.getElementById('voice-room-' + c.channel_id);
+              card?.scrollIntoView({ block: 'nearest' });
+              card?.focus({ preventScroll: true });
+            };
+          }
+          node.append(button);
+        }
+        return entries.length || section.section_id != null ? node : null;
+      }).filter(Boolean);
+      $('channels').replaceChildren(...groups);
       if (!channel || !text.some((c) => c.channel_id === channel.channel_id))
         selectChannel(text[0]);
       else
@@ -264,12 +279,22 @@ async function refresh() {
       );
       for (const room of accessible.filter((c) => c.kind === 'voice')) {
         const group = element('section', '', 'live-room');
-        group.append(element('h2', room.name));
+        group.id = 'voice-room-' + room.channel_id;
+        group.tabIndex = -1;
+        const heading = element('h2', '');
+        heading.append(settings.badge('channel', room), element('span', room.name));
+        group.append(heading);
         try {
           const presence = await current.host('presence', { channel: room.channel_id });
           if (current !== store) return;
-          const names = presence.members.map((id) => members.get(id) || 'Member');
-          group.append(element('p', names.length ? names.join(' · ') : 'Nobody in voice'));
+          const people = element('div', '', 'room-members');
+          if (!presence.members.length) people.append(element('p', 'Nobody in voice'));
+          for (const id of presence.members) {
+            const member = element('span', '', 'room-member');
+            member.append(settings.badge('member', profiles.get(id)), element('span', members.get(id) || 'Member'));
+            people.append(member);
+          }
+          group.append(people);
           media.renderRoom(group, room, presence, members);
           share.renderRoom(group, room, presence);
         } catch (e) {
@@ -312,7 +337,10 @@ async function connect(token, pin) {
   }
   store = current;
   media = new RoomMedia(current, who.member_id, $('room-media'), (e) => handleError(e, current));
-  share = new ScreenShare(current);
+  settings = new Settings(current, who, async () => { await refreshing; if (store === current) await refresh(); },
+    media);
+  media.setVolumes(settings.prefs);
+  share = new ScreenShare(current, settings.prefs);
   try {
     sessionStorage.setItem(sessionKey, JSON.stringify({ token, pin: current.pin }));
   } catch {}
@@ -484,16 +512,10 @@ function addFiles(selectedFiles) {
   if (!channel || $('attach').disabled) return;
   const policy = attachmentPolicy.get(channel.channel_id);
   const files = [...(fileDrafts.get(channel.channel_id) || []), ...selectedFiles];
-  if (files.length > policy.count || files.some((f) => f.size > policy.bytes || !f.size)) {
-    status(
-      'Choose up to ' +
-        policy.count +
-        ' nonempty files, each at most ' +
-        fileSize(policy.bytes) +
-        '.',
-    );
-    return;
-  }
+  const oversized = files.find((f) => f.size > policy.bytes);
+  if (oversized) { status(oversized.name + ' exceeds the ' + fileSize(policy.bytes) + ' per-file limit.'); return; }
+  if (files.some((f) => !f.size)) { status('Empty files cannot be attached.'); return; }
+  if (files.length > policy.count) { status('Choose up to ' + policy.count + ' attachments per message.'); return; }
   fileDrafts.set(channel.channel_id, files);
   drawDraftFiles();
 }

@@ -68,7 +68,7 @@ namespace Noise.Desktop
         readonly Button voiceButton = ButtonFor("Join voice"), muteButton = ButtonFor("Mute"), shareButton = ButtonFor("Share screen");
         readonly Label mediaStatus = LabelFor("");
         readonly ComboBox gameFocus = Choice("Game audio");
-        readonly FlowLayoutPanel micSettings = new FlowLayoutPanel { Dock=DockStyle.Fill, AutoSize=true, Margin=Padding.Empty };
+        readonly TableLayoutPanel micSettings = Stack();
         readonly CheckBox liveEcho = new CheckBox { Text="Echo cancellation", AutoSize=true };
         readonly CheckBox livePush = new CheckBox { Text="Push to talk", AutoSize=true };
         readonly NumericUpDown gain = new NumericUpDown { Minimum=0, Maximum=200, Value=100, Increment=5,
@@ -91,12 +91,18 @@ namespace Noise.Desktop
         }
         void BuildRoomMedia(TableLayoutPanel room)
         {
-            var box = Grid(1,4); box.AutoSize = true;
-            var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
-            buttons.Controls.Add(voiceButton); buttons.Controls.Add(muteButton); buttons.Controls.Add(shareButton);
-            micSettings.Controls.Add(liveEcho); micSettings.Controls.Add(livePush); micSettings.Controls.Add(LabelFor("Gain %")); micSettings.Controls.Add(gain);
-            box.Controls.Add(buttons,0,0); box.Controls.Add(micSettings,0,1); box.Controls.Add(gameFocus,0,2); box.Controls.Add(mediaStatus,0,3);
-            room.RowStyles.Add(new RowStyle(SizeType.AutoSize)); room.Controls.Add(box,0,8);
+            RoomAction(voiceButton); voiceButton.Tag = "primary"; Append(room,voiceButton);
+            RoomAction(muteButton); Append(room,muteButton);
+            var micRow = Grid(2,1); micRow.AutoSize = true;
+            micRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            micRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            micRow.Controls.Add(LabelFor("Microphone gain (%)"),0,0); micRow.Controls.Add(gain,1,0);
+            Append(micSettings,liveEcho); Append(micSettings,livePush); Append(micSettings,micRow);
+            Append(room,micSettings);
+            RoomAction(shareButton); Append(room,shareButton);
+            Append(room,gameFocus); mediaStatus.Tag = "muted";
+            mediaStatus.TextChanged += (s,e) => mediaStatus.Visible = mediaStatus.Text.Length > 0;
+            mediaStatus.Visible = false; Append(room,mediaStatus);
             voiceButton.Click += async (s,e) => {
                 if (voiceConnected) { LeaveVoice(); mediaStatus.Text = "Left voice."; }
                 else await Act(async () => { await LoadRoom(); await VoiceOptions(); });

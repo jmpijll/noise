@@ -4,9 +4,9 @@
 
 Noise is a self-hosted voice, chat and game-sharing app. Join from Windows or a desktop Chromium browser, talk while you play, and watch two friends' games in one room.
 
-The [server image](https://github.com/jmpijll/noise/pkgs/container/noise) is available as `ghcr.io/jmpijll/noise:1.0.0`.
+The [server image](https://github.com/jmpijll/noise/pkgs/container/noise) is available as `ghcr.io/jmpijll/noise:1.1.0`.
 
-**Noise v1.0.0.** Install the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/latest/download/Noise-Windows-x64.msi), or open the web invite from your host. [Joining and hosting](docs/playtest.md) · [Windows guide](docs/native-client.md) · [Browser guide](docs/backend.md#web-chat)
+**Noise v1.1.0.** Install the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/latest/download/Noise-Windows-x64.msi), or open the web invite from your host. You can also choose **Host a server** on the Windows welcome screen and invite native clients on your LAN. [Joining and hosting](docs/playtest.md) · [Windows guide](docs/native-client.md) · [Browser guide](docs/backend.md#web-chat)
 
 ## Run a host on Windows with Docker
 
@@ -29,7 +29,7 @@ The owner link is single-use. The probe saves a bearer credential in the selecte
 
 With web access enabled, open `/client/` to sign in or follow a browser invite to join as a guest. Send chat and attachments, join voice, share a screen, or watch two streams and choose which game's audio to hear. [Web client setup](docs/backend.md#web-chat)
 
-On Windows, run `.\desktop\build.ps1` and open `target\release\Noise.exe` beside `noise-probe.exe`. The desktop client accepts a pinned native invite and connects directly to the host. [Windows client guide](docs/native-client.md)
+On Windows, run `.\desktop\build.ps1` and open `target\release\Noise.exe` beside `noise-probe.exe` and `noise-server.exe`. The desktop client accepts a pinned native invite and connects directly to the host. [Windows client guide](docs/native-client.md)
 
 For browser calls, enable HTTPS signaling and publish the WebRTC UDP port. An optional NVIDIA GPU image can serve a smaller SDR AV1 stream to a second viewer while the original keeps playing. [Browser setup](docs/backend.md#enable-browser-voice-and-video) · [GPU container and interoperability test](docs/backend.md#offer-viewers-a-smaller-stream)
 

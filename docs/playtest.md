@@ -6,6 +6,8 @@ The host owner sends each tester a private invite. A native link starts with `no
 
 **Web.** Open your web invite in a current desktop Chromium browser and choose a display name. Use the right pane to join voice, share a window or tab, and watch streams. Choose a tab with audio to share game audio where the browser offers it. Press **Stop sharing** to end capture. [Web client guide](backend.md#web-chat)
 
+After signing in, use **Settings** in the channel pane for your nickname, avatar and theme. Owners also see **Server settings** and can organize text and voice channels into sections and upload channel icons. On Windows, the server menu switches between saved hosts and lets you rename them on this PC.
+
 ### Build the Windows installer
 
 On Windows x64, install the Rust MSVC toolchain and Visual Studio C++ Build Tools, CMake, Python 3 and WiX 4. The project uses the .NET Framework compiler included with Windows.
@@ -16,7 +18,7 @@ python scripts/release-notices.py
 ./desktop/package.ps1 -Notices target/THIRD-PARTY-NOTICES.txt
 ```
 
-The MSI installs the client, native helper, notices and Start menu shortcut for the current Windows user. The playtest installer is unsigned. Compare its SHA-256 with the checksum on the release page before installing.
+The MSI installs the client, native helper, local host, notices and Start menu shortcut for the current Windows user. The playtest installer is unsigned. Compare its SHA-256 with the checksum on the release page before installing. The packaging command also produces the portable ZIP and SHA256SUMS.txt in `target/`.
 
 ## Host on Linux or Unraid
 

@@ -10,7 +10,7 @@ using System.Web.Script.Serialization;
 namespace Noise.Desktop
 {
     // Field names match the native product protocol.
-    internal sealed class Member { public long member_id; public string display_name, username, rank; }
+    internal sealed class Member { public long member_id; public string display_name, username, rank, avatar_hash; public override string ToString() { return display_name; } }
     internal sealed class CreatedInvite { public string url; }
     internal sealed class DirectoryReply { public Member[] members; }
     internal sealed class PresenceReply { public long channel; public long[] members; public Track[] tracks; }
@@ -28,12 +28,26 @@ namespace Noise.Desktop
     internal sealed class Channel
     {
         public long channel_id;
-        public string kind, name;
+        public string kind, name, icon_hash;
+        public long? section_id;
         public string RoomName { get { return name; } }
-        public bool accessible;
-        public override string ToString() { return "#  " + name; }
+        public bool accessible, @private;
+        public override string ToString() { return (kind == "voice" ? "Voice / " : "# ") + name; }
     }
-    internal sealed class ChannelReply { public Channel[] channels; }
+    internal sealed class ChannelSection {
+        public long section_id;
+        public string name;
+        public override string ToString() { return name; }
+    }
+    internal sealed class ServerRole {
+        public long role_id;
+        public string name;
+        public long[] member_ids, channel_ids;
+        public override string ToString() { return name; }
+    }
+    internal sealed class RolesReply { public ServerRole[] roles; }
+    internal sealed class ImageReply { public string hash, rgba; }
+    internal sealed class ChannelReply { public Channel[] channels; public ChannelSection[] sections; }
     internal sealed class Attachment { public string attachment_id, filename; public long size_bytes; public bool inline; }
     internal sealed class AttachmentPolicy { public int max_attachments_per_message; public long max_file_bytes; }
     internal sealed class QueuedFile { public long id, size; public string name; }
@@ -146,7 +160,10 @@ namespace Noise.Desktop
             if (detail.Contains("unauthenticated") || detail.Contains("member_removed"))
                 return new SessionEnded();
             if (detail.Contains("invalid_credentials")) return new IOException("Check your username and password.");
-            if (detail.Contains("forbidden")) return new IOException("You no longer have access to this channel.");
+            if (detail.Contains("forbidden")) return new IOException("Your membership does not have permission for this action.");
+            if (detail.Contains("invalid_input")) return new IOException("Check the name or selected image and try again.");
+            if (detail.Contains("conflict:")) return new IOException("That name is already in use.");
+            if (detail.Contains("not_found")) return new IOException("This item no longer exists. Refresh and try again.");
             if (detail.Contains("rate_limited")) return new IOException("Too many attempts. Try again shortly.");
             if (detail.Contains("invite")) return new IOException("Check the invite link and whether it is still valid.");
             return new IOException("The pinned host could not complete the request. Check the membership and connection.");

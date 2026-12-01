@@ -10,7 +10,7 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 }
 Push-Location $repo
 try {
-    $cargoArgs = @('build','--locked','--bin','noise-probe','--features','native-nvidia,windows-capture,windows-audio,opus-audio','--target-dir','target')
+    $cargoArgs = @('build','--locked','--bin','noise-probe','--bin','noise-server','--features','native-nvidia,windows-capture,windows-audio,opus-audio','--target-dir','target')
     if ($Configuration -eq 'release') { $cargoArgs += '--release' }
     & cargo @cargoArgs
     if ($LASTEXITCODE) { throw 'Could not build the native transport.' }
@@ -18,11 +18,11 @@ try {
     $art = Join-Path $output 'desktop-brand'
     & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -STA -File (Join-Path $PSScriptRoot 'brand.ps1') -OutputDirectory $art
     if ($LASTEXITCODE) { throw 'Could not render the shared brand assets.' }
-    $source = @('/nologo','/optimize+','/warn:4','/nowarn:0649','/reference:System.Windows.Forms.dll',
+    $source = @('/nologo','/codepage:65001','/optimize+','/warn:4','/nowarn:0649','/reference:System.Windows.Forms.dll',
         '/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll',
         "/win32icon:$art\Noise.ico", "/resource:$art\icon.png,icon", "/resource:$art\wordmark.png,wordmark",
         "/resource:$art\wordmark-light-ink.png,wordmark-light-ink",
-        'desktop\Version.cs','desktop\NativeClient.cs','desktop\Noise.cs','desktop\Entry.cs','desktop\WindowChrome.cs','desktop\Appearance.cs','desktop\Media.cs','desktop\Files.cs')
+        'desktop\Version.cs','desktop\NativeClient.cs','desktop\Noise.cs','desktop\Entry.cs','desktop\WindowChrome.cs','desktop\Servers.cs','desktop\Hosting.cs','desktop\WorkspaceSettings.cs','desktop\Appearance.cs','desktop\Media.cs','desktop\Files.cs')
     & $compiler /target:winexe "/out:$output\Noise.exe" @source
     if ($LASTEXITCODE) { throw 'Could not build the Windows client.' }
     if ($Test) {
@@ -30,7 +30,7 @@ try {
         if ($Configuration -eq 'release') { $fixtureArgs += '--release' }
         & cargo @fixtureArgs
         if ($LASTEXITCODE) { throw 'Could not build the synthetic presence fixture.' }
-        & $compiler /target:exe /define:DESKTOP_TEST "/out:$output\Noise.DesktopCheck.exe" @source 'desktop\DesktopCheck.cs' 'desktop\MediaCheck.cs' 'desktop\FilesCheck.cs'
+        & $compiler /target:exe /define:DESKTOP_TEST "/out:$output\Noise.DesktopCheck.exe" @source 'desktop\DesktopCheck.cs' 'desktop\MediaCheck.cs' 'desktop\FilesCheck.cs' 'desktop\HostingCheck.cs'
         if ($LASTEXITCODE) { throw 'Could not build the desktop check.' }
     }
     Write-Output (Join-Path $output 'Noise.exe')
