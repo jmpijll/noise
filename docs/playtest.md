@@ -4,9 +4,9 @@ The host owner sends each tester a private invite. A native link starts with `no
 
 **Windows.** Install the x64 MSI from the GitHub release. It uses .NET Framework 4.8 and the Microsoft Visual C++ x64 runtime. Setup reports a missing runtime and links to the Microsoft installer. Open **Noise** from Start, paste the native link and enter your display name. Windows saves the membership for the next launch. You can uninstall the app in Windows Settings. The membership and cached messages remain in your user profile. [Windows client guide](native-client.md)
 
-**Web.** Open your web invite in a current desktop Chromium browser and choose a display name. Use the right pane to join voice, share a window or tab, and watch streams. Choose a tab with audio to share game audio where the browser offers it. Press **Stop sharing** to end capture. [Web client guide](backend.md#web-chat)
+**Web.** Open your web invite in a current desktop Chromium browser and choose a display name. Click a voice channel to join. The voice controls let you mute, deafen, share or watch. Choose a tab with audio to share game audio where the browser offers it. Press **Stop sharing** to end capture. [Web client guide](backend.md#web-chat)
 
-After signing in, use **Settings** in the channel pane for your nickname, avatar and theme. Owners also see **Server settings** and can organize text and voice channels into sections and upload channel icons. On Windows, the server menu switches between saved hosts and lets you rename them on this PC.
+After signing in, use **Settings** in the channel pane for your nickname, avatar and theme. Owners manage channels, sections, icons and access inside Settings. Owners and moderators can manage server invites. On Windows, use the far-left rail to switch saved hosts, and the **+** beneath them to join or host.
 
 ### Build the Windows installer
 

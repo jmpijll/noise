@@ -1,3 +1,5 @@
+import { renderInviteManagement } from './invite-management.mjs';
+import { createMicTester, syncRangeFill } from './room-media.mjs';
 const $ = (id) => document.getElementById(id);
 const defaults = { voiceVolume: 100, gameVolume: 100, fps: 120, bitrate: 0, audio: true };
 const prefsKey = 'noise.web.media.v1';
@@ -12,6 +14,12 @@ function loadPrefs() {
   if ([30, 60, 120].includes(prefs?.fps)) result.fps = prefs.fps;
   if ([0, 5, 10, 25, 50, 100].includes(prefs?.bitrate)) result.bitrate = prefs.bitrate;
   if (typeof prefs?.audio === 'boolean') result.audio = prefs.audio;
+  result.joinMode = ['mic','listen','setup'].includes(prefs?.joinMode) ? prefs.joinMode : 'mic';
+  result.inputId = typeof prefs?.inputId === 'string' ? prefs.inputId : '';
+  result.outputId = typeof prefs?.outputId === 'string' ? prefs.outputId : '';
+  result.transmit = prefs?.transmit === 'ptt' ? 'ptt' : 'open';
+  result.micGain = Number.isInteger(prefs?.micGain) && prefs.micGain >= 0 && prefs.micGain <= 200 ? prefs.micGain : 100;
+  result.echo = prefs?.echo === true;
   return result;
 }
 
@@ -52,38 +60,81 @@ export class Settings {
     this.prefs = loadPrefs();
     this.life = new AbortController();
     const on = (id, event, fn) => $(id).addEventListener(event, fn, { signal: this.life.signal });
-    const owner = me.rank === 'owner';
-    $('open-admin').hidden = $('new-channel').hidden = document.querySelector('[data-page="server"]').hidden = !owner;
+    this.refreshScope();
     on('open-settings', 'click', () => this.open('profile'));
-    on('open-admin', 'click', () => this.open('server'));
-    on('new-channel', 'click', () => { this.open('server'); $('channel-create-name').focus(); });
     on('settings-close', 'click', () => $('settings-editor').close());
-    on('settings-editor', 'close', () => { $('profile-image').value = ''; this.pictureVersion++; });
+    on('settings-editor', 'close', () => {
+      $('profile-image').value = '';
+      $('channel-image').value = '';
+      $('manage-image').value = '';
+      this.createIcon = undefined;
+      this.createIconName = '';
+      this.pictureVersion++;
+      this.createIconVersion++;
+      this.micTester?.stop();
+    });
     for (const link of document.querySelectorAll('[data-page]'))
       link.addEventListener('click', () => this.page(link.dataset.page), { signal: this.life.signal });
     this.pictureVersion = 0;
+    this.createIconVersion = 0;
+    this.createIcon = undefined;
+    this.createIconName = '';
+    this.avatarName = '';
     this.roleRequest = 0;
+    on('profile-choose', 'click', () => $('profile-image').click());
     on('profile-image', 'change', async () => {
       const version = ++this.pictureVersion;
+      const file = $('profile-image').files[0];
+      if (!file) return;
       this.avatar = undefined;
+      this.avatarName = '';
       try {
-        const rgba = await encodePicture($('profile-image').files[0]);
+        const rgba = await encodePicture(file);
         if (this.pictureVersion !== version || this.life.signal.aborted) return;
         this.avatar = rgba;
+        this.avatarName = file.name || 'image';
         this.preview();
       } catch (e) {
         if (this.pictureVersion !== version || this.life.signal.aborted) return;
         $('profile-image').value = '';
-        this.note(e.message);
+        this.preview(e.message);
       }
     });
     on('profile-default', 'click', () => {
       this.pictureVersion++;
       $('profile-image').value = '';
       this.avatar = '';
+      this.avatarName = '';
       this.preview();
     });
     on('profile-name', 'input', () => this.preview());
+    on('channel-choose', 'click', () => $('channel-image').click());
+    on('channel-kind', 'change', () => this.createChannelPreview());
+    on('channel-image', 'change', async () => {
+      const version = ++this.createIconVersion;
+      const file = $('channel-image').files[0];
+      if (!file) return;
+      this.createIcon = undefined;
+      this.createIconName = '';
+      try {
+        const rgba = await encodePicture(file);
+        if (this.createIconVersion !== version || this.life.signal.aborted) return;
+        this.createIcon = rgba;
+        this.createIconName = file.name || 'image';
+        this.createChannelPreview();
+      } catch (e) {
+        if (this.createIconVersion !== version || this.life.signal.aborted) return;
+        $('channel-image').value = '';
+        this.createChannelPreview(e.message);
+      }
+    });
+    on('channel-image-default', 'click', () => {
+      this.createIconVersion++;
+      $('channel-image').value = '';
+      this.createIcon = undefined;
+      this.createIconName = '';
+      this.createChannelPreview();
+    });
     const api = (op, fields) => store.host('account', { op, ...fields });
     const save = (id, run, message) => {
       on(id, 'submit', async (event) => {
@@ -91,7 +142,7 @@ export class Settings {
         if (this.busy) return;
         this.busy = true;
         const submit = $(id).querySelector('button[type="submit"]');
-        submit.disabled = true;
+        if (submit) submit.disabled = true;
         this.note('Saving…');
         try {
           const after = await run();
@@ -102,7 +153,13 @@ export class Settings {
           after?.();
           this.note(message);
         } catch (e) { if (!this.life.signal.aborted) this.note(e.message.replaceAll('_', ' ')); }
-        finally { this.busy = false; if (!this.life.signal.aborted) submit.disabled = false; }
+        finally {
+          this.busy = false;
+          if (!this.life.signal.aborted) {
+            if (submit) submit.disabled = id === 'profile-form' && !this.profileChanged();
+            this.syncManagePickerButtons();
+          }
+        }
       });
     };
     save('profile-form', async () => {
@@ -118,37 +175,130 @@ export class Settings {
       return () => { $('section-name').value = ''; $('channel-section').value = row.section_id; };
     }, 'Section created.');
     save('channel-form', async () => {
-      const icon = await encodePicture($('channel-image').files[0]);
+      const file = $('channel-image').files[0];
+      const icon = file ? await encodePicture(file) : this.createIcon;
       const row = await api('create_channel', {
         name: $('channel-create-name').value.trim(), kind: $('channel-kind').value,
         private: $('channel-private').checked, section_id: Number($('channel-section').value) || null,
         ...(icon && { icon_rgba: icon }),
       });
-      return () => { $('channel-form').reset(); $('manage-channel').value = row.channel_id; this.manageFields(); };
+      return () => {
+        this.createIconVersion++;
+        this.createIcon = undefined;
+        this.createIconName = '';
+        $('channel-form').reset();
+        this.createChannelPreview();
+        $('manage-channel').value = row.channel_id;
+        this.manageFields();
+      };
     }, 'Channel created.');
     on('manage-channel', 'change', () => this.manageFields());
-    save('move-form', async () => {
-      await api('set_channel_section', {
-        channel_id: Number($('manage-channel').value),
-        section_id: Number($('manage-section').value) || null,
-      });
-    }, 'Channel moved.');
-    save('icon-form', async () => {
-      await api('set_channel_icon', { channel_id: Number($('manage-channel').value), rgba: await encodePicture($('manage-image').files[0]) });
-      return () => { $('manage-image').value = ''; };
-    }, 'Channel icon saved.');
-    on('channel-default', 'click', async () => {
+    const applyManageSection = async () => {
+      const channelId = Number($('manage-channel').value);
+      const sectionId = Number($('manage-section').value) || null;
+      const channel = this.channels.find((c) => c.channel_id === channelId);
+      if (!channel) return;
+      if ((channel.section_id ?? null) === sectionId) {
+        this.note('Channel moved.');
+        return;
+      }
       if (this.busy) return;
       this.busy = true;
+      $('manage-channel').disabled = $('manage-section').disabled = true;
+      this.note('Moving channel…');
       try {
-        await api('set_channel_icon', { channel_id: Number($('manage-channel').value), rgba: '' });
+        await api('set_channel_section', { channel_id: channelId, section_id: sectionId });
+        if (this.life.signal.aborted) return;
         await sync();
-        if (!this.life.signal.aborted) { $('manage-image').value = ''; this.note('Default icon restored.'); }
-      } catch (e) { if (!this.life.signal.aborted) this.note(e.message); }
-      finally { this.busy = false; }
+        if (this.life.signal.aborted) return;
+        this.options();
+        this.note('Channel moved.');
+      } catch (e) {
+        if (!this.life.signal.aborted) {
+          $('manage-section').value = channel.section_id || '';
+          this.note(e.message.replaceAll('_', ' '));
+        }
+      } finally {
+        this.busy = false;
+        if (!this.life.signal.aborted) $('manage-channel').disabled = $('manage-section').disabled = false;
+      }
+    };
+    on('manage-section', 'change', applyManageSection);
+    on('move-form', 'submit', (event) => { event.preventDefault(); applyManageSection(); });
+    on('manage-choose', 'click', () => $('manage-image').click());
+    const applyManageIcon = async (file) => {
+      if (!file || this.busy) return;
+      const channelId = Number($('manage-channel').value);
+      const channel = this.channels.find((c) => c.channel_id === channelId);
+      if (!channel) return;
+      this.busy = true;
+      $('manage-choose').disabled = $('channel-default').disabled = $('manage-channel').disabled = true;
+      this.setPickerState('manage-image-state', 'Saving icon…');
+      this.note('Saving…');
+      try {
+        const rgba = await encodePicture(file);
+        if (this.life.signal.aborted) return;
+        const preview = this.badge('channel', { ...channel, icon_hash: null });
+        paint(preview, rgba);
+        $('manage-preview').replaceChildren(preview);
+        await api('set_channel_icon', { channel_id: channelId, rgba });
+        if (this.life.signal.aborted) return;
+        await sync();
+        if (this.life.signal.aborted) return;
+        $('manage-image').value = '';
+        this.options();
+        this.note('Channel icon saved.');
+      } catch (e) {
+        if (!this.life.signal.aborted) {
+          $('manage-image').value = '';
+          this.manageFields(e.message.replaceAll('_', ' '));
+          this.note(e.message.replaceAll('_', ' '));
+        }
+      } finally {
+        this.busy = false;
+        if (!this.life.signal.aborted) {
+          $('manage-channel').disabled = false;
+          this.syncManagePickerButtons();
+        }
+      }
+    };
+    on('manage-image', 'change', () => applyManageIcon($('manage-image').files[0]));
+    on('icon-form', 'submit', (event) => {
+      event.preventDefault();
+      const file = $('manage-image').files[0];
+      if (file) applyManageIcon(file);
+    });
+    on('channel-default', 'click', async () => {
+      const channelId = Number($('manage-channel').value);
+      const channel = this.channels.find((c) => c.channel_id === channelId);
+      if (this.busy || !channel || !channel.icon_hash) return;
+      this.busy = true;
+      $('manage-choose').disabled = $('channel-default').disabled = $('manage-channel').disabled = true;
+      this.setPickerState('manage-image-state', 'Restoring default…');
+      this.note('Saving…');
+      try {
+        await api('set_channel_icon', { channel_id: channelId, rgba: '' });
+        if (this.life.signal.aborted) return;
+        await sync();
+        if (this.life.signal.aborted) return;
+        $('manage-image').value = '';
+        this.options();
+        this.note('Default icon restored.');
+      } catch (e) {
+        if (!this.life.signal.aborted) {
+          this.manageFields(e.message.replaceAll('_', ' '));
+          this.note(e.message.replaceAll('_', ' '));
+        }
+      } finally {
+        this.busy = false;
+        if (!this.life.signal.aborted) {
+          $('manage-channel').disabled = false;
+          this.syncManagePickerButtons();
+        }
+      }
     });
     on('role-settings', 'toggle', async () => {
-      if (!$('role-settings').open || !owner) return;
+      if (!$('role-settings').open || this.me.rank !== 'owner') return;
       try { await this.roles(); } catch (e) { if (!this.life.signal.aborted) this.note(e.message); }
     });
     for (const id of ['access-role', 'role-member', 'role-channel'])
@@ -170,15 +320,51 @@ export class Settings {
         await this.roles();
       }, 'Access updated.');
     }
-    on('settings-theme', 'change', () => {
-      $('shell-theme').value = $('settings-theme').value;
-      $('shell-theme').dispatchEvent(new Event('change'));
-      this.themes();
+    $('join-mode').value = this.prefs.joinMode;
+    on('join-mode','change', () => {
+      this.prefs.joinMode = $('join-mode').value;
+      try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); } catch {}
     });
-    on('settings-create-theme', 'click', () => $('new-theme').click());
-    on('settings-edit-theme', 'click', () => $('edit-theme').click());
-    on('theme-editor', 'close', () => this.themes());
     this.media = media;
+    media.preferences = this.prefs;
+    media.outputId = this.prefs.outputId;
+    const reflectVoice = () => {
+      $('prefs-transmit').value = this.prefs.transmit;
+      $('prefs-gain').value = this.prefs.micGain;
+      $('prefs-gain-label').textContent = 'Microphone gain · ' + this.prefs.micGain + '%';
+      syncRangeFill($('prefs-gain'));
+      $('prefs-echo').checked = this.prefs.echo;
+      $('prefs-input').value = this.prefs.inputId;
+      this.micTester?.setGain(this.prefs.micGain / 100);
+    };
+    media.onVoiceChange = () => {
+      try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); } catch {}
+      reflectVoice();
+    };
+    reflectVoice();
+    on('prefs-transmit', 'change', () => media.setTransmit($('prefs-transmit').value));
+    on('prefs-gain', 'input', () => media.setGain(Number($('prefs-gain').value)));
+    for (const [id, change] of [['prefs-input', () => media.setInput($('prefs-input').value)],
+                                ['prefs-echo', () => media.setEcho($('prefs-echo').checked)]]) {
+      on(id, 'change', async () => {
+        this.micTester.stop();
+        $('prefs-input').disabled = $('prefs-echo').disabled = true;
+        try { await change(); this.note(''); }
+        catch (e) { if (!this.life.signal.aborted) { reflectVoice(); this.note(e.message || 'Could not change the microphone setting.'); } }
+        finally { if (!this.life.signal.aborted) $('prefs-input').disabled = $('prefs-echo').disabled = false; }
+      });
+    }
+    for (const button of document.querySelectorAll('[data-media-page]'))
+      button.addEventListener('click', () => this.mediaPage(button.dataset.mediaPage), { signal: this.life.signal });
+    this.micTester = createMicTester({
+      getDeviceId: () => this.media?.currentInputId?.() || '',
+      getEchoCancellation: () => this.media?.currentEcho?.() || false,
+      getGain: () => this.media?.currentGain?.() ?? 1,
+      onStreamReady: () => this.listInputs(),
+      onTestingChange: (testing) => this.media?.setExternalTesting?.(testing),
+      signal: this.life.signal,
+    });
+    $('settings-mic-test')?.replaceChildren(this.micTester.element);
     const outputsSupported = !!HTMLMediaElement.prototype.setSinkId && !!navigator.mediaDevices?.enumerateDevices;
     $('output-field').hidden = !outputsSupported;
     $('choose-output').hidden = !outputsSupported || !navigator.mediaDevices?.selectAudioOutput;
@@ -198,15 +384,30 @@ export class Settings {
     };
     on('audio-output', 'change', () => chooseOutput(false));
     on('choose-output', 'click', () => chooseOutput(true));
+    const volumeReadouts = {
+      'voice-volume': ['voice-volume-label', 'Voice volume'],
+      'game-volume': ['game-volume-label', 'Game audio volume'],
+    };
+    const updateVolumeReadout = (id, value) => {
+      const entry = volumeReadouts[id];
+      if (!entry) return;
+      const labelEl = $(entry[0]);
+      if (labelEl) labelEl.textContent = entry[1] + ' · ' + value + '%';
+      syncRangeFill($(id));
+    };
     for (const [id, key] of Object.entries({ 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-audio': 'audio' })) {
       const el = $(id);
       if (key === 'audio') el.checked = this.prefs.audio;
       else el.value = this.prefs[key];
-      on(id, 'input', () => {
+      updateVolumeReadout(id, el.value);
+      const applyPref = () => {
         this.prefs[key] = key === 'audio' ? el.checked : Number(el.value);
         try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); } catch {}
+        updateVolumeReadout(id, el.value);
         media.setVolumes(this.prefs);
-      });
+      };
+      on(id, 'input', applyPref);
+      on(id, 'change', applyPref);
     }
   }
 
@@ -216,6 +417,7 @@ export class Settings {
     this.members = members;
     const own = members.find((m) => m.member_id === this.me.member_id);
     if (own) Object.assign(this.me, own);
+    this.refreshScope();
     $('user-name').textContent = this.me.display_name;
     $('my-avatar').replaceChildren(this.badge('member', this.me));
   }
@@ -228,12 +430,16 @@ export class Settings {
     const id = member ? row?.member_id : row?.channel_id;
     const hash = member ? row?.avatar_hash : row?.icon_hash;
     if (member) {
-      node.textContent = Array.from(name.trim())[0]?.toLocaleUpperCase() || '•';
-      node.dataset.tint = String((id || 0) % 5);
+      const portrait = document.createElement('img');
+      portrait.alt = '';
+      portrait.src = '/client/portraits.svg';
+      portrait.className = 'default-portrait';
+      portrait.style.objectPosition = ((Math.max(1, id || 1) - 1) % 4) * 100 / 3 + '% center';
+      node.append(portrait);
     } else {
       const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       const use = document.createElementNS(svg.namespaceURI, 'use');
-      use.setAttribute('href', row.kind === 'voice' ? '#i-headphones' : '#i-hash');
+      use.setAttribute('href', row.kind === 'voice' ? '#i-volume-2' : '#i-hash');
       svg.append(use); node.append(svg);
     }
     if (hash && id) {
@@ -254,26 +460,74 @@ export class Settings {
 
   note(text) { $('settings-status').textContent = text; }
 
-  themes() {
-    const selector = $('shell-theme');
-    $('settings-theme').replaceChildren(...Array.from(selector.children, (el) => el.cloneNode(true)));
-    $('settings-theme').value = selector.value;
-    $('settings-edit-theme').hidden = $('edit-theme').hidden;
+  refreshScope() {
+    const owner = this.me.rank === 'owner';
+    const invites = owner || this.me.rank === 'moderator';
+    for (const page of ['server','sections','access'])
+      document.querySelector('[data-page=' + page + ']').hidden = !owner;
+    $('settings-server-label').hidden = !invites;
+    if (!invites) $('invite-management').replaceChildren();
+    document.querySelector('[data-page=invites]').hidden = !invites;
+    if ((!owner && ['server','sections','access'].includes(this.activePage)) || (!invites && this.activePage === 'invites')) this.page('profile');
+  }
+
+  setPickerState(id, text, isError = false) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = text;
+    if (isError) el.dataset.state = 'error';
+    else delete el.dataset.state;
   }
 
   profileFields() {
     this.pictureVersion++;
     this.avatar = undefined;
+    this.avatarName = '';
     $('profile-image').value = '';
     $('profile-name').value = this.me.display_name;
     this.preview();
   }
 
-  preview() {
+  profileChanged() {
+    const name = $('profile-name').value.trim();
+    return !!name && (name !== this.me.display_name || !!this.avatar || (this.avatar === '' && !!this.me.avatar_hash));
+  }
+
+  preview(errorText = '') {
+    $('profile-form').querySelector('button[type="submit"]').disabled = this.busy || !this.profileChanged();
     const row = { ...this.me, ...(this.avatar !== undefined && { avatar_hash: null }) };
     const badge = this.badge('member', row, $('profile-name').value || this.me.display_name);
     if (this.avatar) paint(badge, this.avatar);
     $('profile-preview').replaceChildren(badge);
+    const hasCustom = !!this.avatar || (this.avatar === undefined && !!this.me.avatar_hash);
+    $('profile-default').disabled = !hasCustom;
+    if (errorText) {
+      this.setPickerState('profile-image-state', errorText, true);
+    } else if (this.avatar) {
+      this.setPickerState('profile-image-state', 'Selected · ' + (this.avatarName || 'image') + ' (save to apply)');
+    } else if (this.avatar === '' && this.me.avatar_hash) {
+      this.setPickerState('profile-image-state', 'Default avatar (save to apply)');
+    } else if (this.me.avatar_hash) {
+      this.setPickerState('profile-image-state', 'Custom avatar');
+    } else {
+      this.setPickerState('profile-image-state', 'Using default avatar');
+    }
+  }
+
+  createChannelPreview(errorText = '') {
+    const kind = $('channel-kind')?.value || 'text';
+    const badge = this.badge('channel', { kind, icon_hash: null });
+    if (this.createIcon) paint(badge, this.createIcon);
+    $('channel-preview')?.replaceChildren(badge);
+    const resetBtn = $('channel-image-default');
+    if (resetBtn) resetBtn.disabled = !this.createIcon;
+    if (errorText) {
+      this.setPickerState('channel-image-state', errorText, true);
+    } else if (this.createIcon) {
+      this.setPickerState('channel-image-state', 'Selected · ' + (this.createIconName || 'image'));
+    } else {
+      this.setPickerState('channel-image-state', 'Using default icon');
+    }
   }
 
   options() {
@@ -290,13 +544,51 @@ export class Settings {
     if ($('role-settings').open && this.roleList) this.roleOptions();
   }
 
-  manageFields() {
+  syncManagePickerButtons() {
+    const channel = this.channels.find((c) => c.channel_id === Number($('manage-channel').value));
+    $('manage-choose').disabled = !channel || !!this.busy;
+    $('channel-default').disabled = !channel || !channel.icon_hash || !!this.busy;
+  }
+
+  manageFields(errorText = '') {
     const channel = this.channels.find((c) => c.channel_id === Number($('manage-channel').value));
     $('manage-section').value = channel?.section_id || '';
     $('manage-image').value = '';
     $('move-form').hidden = $('icon-form').hidden = !channel;
+    if (channel) {
+      $('manage-preview').replaceChildren(this.badge('channel', channel));
+      if (errorText) this.setPickerState('manage-image-state', errorText, true);
+      else this.setPickerState('manage-image-state', channel.icon_hash ? 'Custom icon' : 'Using default icon');
+    } else {
+      $('manage-preview').replaceChildren();
+      this.setPickerState('manage-image-state', '');
+    }
+    this.syncManagePickerButtons();
   }
 
+  mediaPage(name) {
+    if (name !== 'microphone') this.micTester.stop();
+    for (const button of document.querySelectorAll('[data-media-page]')) {
+      const active = name === button.dataset.mediaPage;
+      button.setAttribute('aria-pressed',String(active));
+      $(button.getAttribute('aria-controls')).hidden = !active;
+    }
+    document.querySelector('[data-settings=media]').scrollTop = 0;
+    if (name === 'microphone') this.listInputs();
+    if (name === 'playback') this.listOutputs();
+  }
+  async listInputs() {
+    let devices = [];
+    try { devices = await navigator.mediaDevices.enumerateDevices(); } catch {}
+    if (this.life.signal.aborted) return;
+    const options = new Map([['', 'System default']]);
+    for (const d of devices) if (d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default')
+      options.set(d.deviceId,d.label || 'Microphone '+options.size);
+    const id = this.prefs.inputId;
+    if (!options.has(id)) options.set(id,'Saved microphone (unavailable)');
+    $('prefs-input').replaceChildren(...Array.from(options, ([value,label]) => new Option(label,value)));
+    $('prefs-input').value = id;
+  }
   async listOutputs(chosen) {
     if ($('output-field').hidden) return;
     let devices = [];
@@ -353,26 +645,40 @@ export class Settings {
 
   open(page) {
     $('role-settings').open = false;
-    this.options(); this.profileFields(); this.page(page);
+    this.createIcon = undefined;
+    this.createIconName = '';
+    $('channel-image').value = '';
+    this.options(); this.profileFields(); this.createChannelPreview(); this.page(page);
     if (!$('settings-editor').open) $('settings-editor').showModal();
+      document.querySelector('.settings-pages [aria-pressed=true]')?.focus();
   }
 
   page(page) {
-    if (page === 'server' && this.me.rank !== 'owner') return;
+    if (['server','sections','access'].includes(page) && this.me.rank !== 'owner') return;
+    if (page === 'invites' && !['owner','moderator'].includes(this.me.rank)) return;
+    if (this.activePage === 'media' && page !== 'media') this.micTester?.stop();
+    this.activePage = page;
     this.note('');
     for (const link of document.querySelectorAll('[data-page]')) link.setAttribute('aria-pressed', String(link.dataset.page === page));
-    for (const panel of document.querySelectorAll('[data-settings]')) panel.hidden = panel.dataset.settings !== page;
-    if (page === 'appearance') this.themes();
-    if (page === 'media') this.listOutputs();
+    for (const panel of document.querySelectorAll('[data-settings]')) {
+      panel.hidden = panel.dataset.settings !== page;
+      if (!panel.hidden) panel.scrollTop = 0;
+    }
+    if (page === 'invites') renderInviteManagement($('invite-management'), this.store, this.life.signal);
+    if (page === 'connection') $('connection-host').textContent = location.host;
+    if (page === 'access') $('role-settings').open = true;
+    if (page === 'media') this.mediaPage('microphone');
   }
 
   close() {
+    this.micTester?.stop();
     this.life.abort();
     this.pictures.clear();
     if ($('settings-editor').open) $('settings-editor').close();
     for (const form of $('settings-editor').querySelectorAll('form')) {
       form.reset();
-      form.querySelector('button[type="submit"]').disabled = false;
+      const submit = form.querySelector('button[type="submit"]');
+      if (submit) submit.disabled = false;
     }
   }
 }

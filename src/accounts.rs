@@ -35,6 +35,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+pub(crate) mod workspace_presence;
+
 /// Default public text channel.
 pub const GENERAL_TEXT: i64 = 1;
 /// Default public voice channel.
@@ -186,6 +188,13 @@ pub enum Command {
         invite_id: i64,
     },
     ListMembers,
+    OnlineMembers {
+        client_id: String,
+        voice_channel: Option<i64>,
+    },
+    LeaveWorkspace {
+        client_id: String,
+    },
     SetProfile {
         display_name: Option<String>,
         avatar_rgba: Option<String>,
@@ -289,6 +298,15 @@ CREATE TABLE IF NOT EXISTS sessions(
     created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sessions_member ON sessions(member_id);
+CREATE TABLE IF NOT EXISTS workspace_presence(
+    token_hash BLOB NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
+    client_id TEXT NOT NULL,
+    seen_at INTEGER NOT NULL,
+    voice_channel INTEGER REFERENCES channels(id) ON DELETE SET NULL,
+    PRIMARY KEY(token_hash, client_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS workspace_presence_seen ON workspace_presence(seen_at);
+CREATE INDEX IF NOT EXISTS workspace_presence_channel ON workspace_presence(voice_channel) WHERE voice_channel IS NOT NULL;
 CREATE TABLE IF NOT EXISTS resets(
     member_id INTEGER PRIMARY KEY REFERENCES members(id),
     code_hash BLOB NOT NULL UNIQUE,
@@ -979,6 +997,13 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
             )?;
             json!({"invite_id": invite_id, "revoked": true})
         }
+        Command::OnlineMembers {
+            client_id,
+            voice_channel,
+        } => workspace_presence::heartbeat(tx, actor, session, &client_id, voice_channel)?,
+        Command::LeaveWorkspace { client_id } => {
+            workspace_presence::leave(tx, session, &client_id)?
+        }
         Command::ListMembers => {
             let mut stmt = tx.prepare(
                 "SELECT m.id, m.display_name, m.rank, a.member_id IS NOT NULL, m.joined_at, v.digest
@@ -1586,11 +1611,14 @@ fn access_diff(
     let mut lost = Vec::new();
     for (member, channels) in before {
         let after = private_access(db, member)?;
-        lost.extend(
-            channels
-                .difference(&after)
-                .map(|&channel| json!({"member_id": member, "channel_id": channel})),
-        );
+        for channel in channels.difference(&after) {
+            db.execute(
+                "UPDATE workspace_presence SET voice_channel=NULL WHERE voice_channel=?1
+                 AND token_hash IN (SELECT token_hash FROM sessions WHERE member_id=?2)",
+                params![channel, member],
+            )?;
+            lost.push(json!({"member_id": member, "channel_id": channel}));
+        }
     }
     Ok(lost)
 }

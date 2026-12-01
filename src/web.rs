@@ -661,12 +661,29 @@ fn browser_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         ),
         "/client/invites.mjs" => ("text/javascript", include_bytes!("browser/invites.mjs")),
         "/client/settings.mjs" => ("text/javascript", include_bytes!("browser/settings.mjs")),
+        "/client/invite-management.mjs" => (
+            "text/javascript",
+            include_bytes!("browser/invite-management.mjs"),
+        ),
         "/client/room-media.css" => ("text/css", include_bytes!("browser/room-media.css")),
         "/client/themes.js" => ("text/javascript", include_bytes!("browser/themes.js")),
         "/client/shell.js" => ("text/javascript", include_bytes!("browser/shell.js")),
         "/client/client.css" => ("text/css", include_bytes!("browser/client.css")),
         "/client/live.css" => ("text/css", include_bytes!("browser/live.css")),
+        "/client/Figtree-Regular.ttf" => (
+            "font/ttf",
+            include_bytes!("../assets/fonts/figtree/Figtree-Regular.ttf"),
+        ),
+        "/client/Figtree-Bold.ttf" => (
+            "font/ttf",
+            include_bytes!("../assets/fonts/figtree/Figtree-Bold.ttf"),
+        ),
+        "/client/Figtree-OFL.txt" => (
+            "text/plain",
+            include_bytes!("../assets/fonts/figtree/OFL.txt"),
+        ),
         "/client/icon.svg" => ("image/svg+xml", include_bytes!("../assets/icon.svg")),
+        "/client/portraits.svg" => ("image/svg+xml", include_bytes!("../assets/portraits.svg")),
         "/client/wordmark.svg" => ("image/svg+xml", include_bytes!("../assets/wordmark.svg")),
         "/offline.mjs" => (
             "text/javascript; charset=utf-8",
@@ -697,7 +714,7 @@ where
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
             if parts.uri.path() == "/client/" {
                 response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-                            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+                            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
                         ));
             }
             return response;

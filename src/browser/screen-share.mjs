@@ -14,6 +14,9 @@ export class ScreenShare {
     control.type = 'button';
     control.className = 'media-button';
     control.dataset.action = 'share-screen';
+    const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+    const use = document.createElementNS(svg.namespaceURI,'use');
+    use.setAttribute('href','#i-monitor'); svg.setAttribute('aria-hidden','true'); svg.append(use); control.append(svg);
     const status = document.createElement('small');
     status.setAttribute('role', 'status');
     parent.append(control, status);
@@ -22,20 +25,35 @@ export class ScreenShare {
     this.draw();
   }
 
+  bindDock(channel, control) {
+    this.dock = control ? {channel, control} : null;
+    if (control) {
+      control.onclick = () => this.active ? this.stop() : this.start(channel);
+      this.updateControl(channel,control);
+    }
+  }
+
+  updateControl(channel, control) {
+    const current = this.active?.channel === channel;
+    control.title = current ? 'Stop sharing' : 'Share screen';
+    control.setAttribute('aria-label',control.title);
+    control.setAttribute('aria-pressed',String(!!current));
+    control.classList.toggle('is-active', !!current);
+    control.disabled = !!(this.active && !current) || !navigator.mediaDevices?.getDisplayMedia || !globalThis.RTCPeerConnection;
+  }
+
   draw() {
+    if (this.dock) this.updateControl(this.dock.channel,this.dock.control);
     for (const [channel, room] of this.rooms) {
       const current = this.active?.channel === channel;
-      room.control.textContent = current ? 'Stop sharing' : 'Share screen';
-      room.control.disabled =
-        !!(this.active && !current) ||
-        !navigator.mediaDevices?.getDisplayMedia ||
-        !globalThis.RTCPeerConnection;
+      this.updateControl(channel,room.control);
       room.status.textContent = current
         ? this.active.status
         : this.error?.channel === channel
           ? this.error.text
           : '';
     }
+    this.onStateChange?.();
   }
 
   async start(channel) {

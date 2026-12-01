@@ -134,7 +134,7 @@ namespace Noise.Desktop
                 var layout=Stack(); layout.Padding=new Padding(20);
                 var name=new TextBox {Text=options.Name,MaxLength=48,Dock=DockStyle.Top,AccessibleName="Local server name"};
                 var nick=new TextBox {Text=options.OwnerName,MaxLength=32,Dock=DockStyle.Top,AccessibleName="Owner nickname"};
-                var addresses=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,Dock=DockStyle.Top,AccessibleName="Listen address"};
+                var addresses=new ThemedChoice {Dock=DockStyle.Top,AccessibleName="Listen address"};
                 var ips=LocalAddresses().ToList();
                 foreach(string ip in ips) addresses.Items.Add(ip=="127.0.0.1" ? "This PC only · 127.0.0.1" : "Local network · "+ip);
                 addresses.SelectedIndex=Math.Max(0,ips.IndexOf(options.Address));

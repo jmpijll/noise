@@ -2,6 +2,8 @@
 // All visual and audio sources are generated in the browser. No screen picker or real device is used.
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { ContainerHost } from './browser/container.mjs';
 import { launchBrowser } from './browser/cdp.mjs';
 import { checkSimultaneousMedia } from './browser/public-playtest.mjs';
@@ -24,11 +26,17 @@ async function waitFor(b, label, js) {
   await until(label, () => b.evaluate(js));
 }
 function click(b, sel) {
-  return b.evaluate(query(sel) + '.click()');
+  return b.evaluate(`(() => {
+    const el = ${query(sel)};
+    if (!el || !el.checkVisibility() || el.disabled) throw Error('Unavailable control ' + ${JSON.stringify(sel)});
+    el.scrollIntoView({block:'nearest'});
+    el.click();
+  })()`);
 }
 async function openGuest(name, url, loseReply = false, publicOrigin) {
   const b = await launchBrowser({ label: 'client-room', disableGpu: true });
   browsers.push(b);
+  await b.send('Emulation.setDeviceMetricsOverride',{width:1200,height:800,deviceScaleFactor:1,mobile:false});
   if (publicOrigin) {
     // Navigate without the credential. Check the final document's exact origin and
     // path again in the same JavaScript turn that fills its invite field.
@@ -81,6 +89,7 @@ async function openGuest(name, url, loseReply = false, publicOrigin) {
   return b;
 }
 async function invite(b) {
+  await click(b, '#server-actions');
   await click(b, '#invite-friend');
   await click(b, '#make-invite');
   await waitFor(b, 'fresh invitation', query('#share-link') + '.value.length>0');
@@ -115,9 +124,13 @@ async function stubDevices(b, colour, game) {
           window.testMedia.tracks.push(...stream.getTracks());
           return stream;
         }
+        Object.defineProperty(navigator.mediaDevices,'enumerateDevices',{
+          value: async () => [{kind:'audioinput',label:'Synthetic microphone',deviceId:'synthetic-mic'}],
+        });
         Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
           value: async () => {
             testMedia.micRequests++;
+            if (testMedia.denyMic) throw new DOMException('Denied','NotAllowedError');
             return remember(new MediaStream([tone(370)]));
           },
         });
@@ -168,8 +181,15 @@ async function startShare(b, audio) {
 }
 async function joinVoice(b) {
   await roomClick(b, '[data-action=join-voice]');
-  await click(b, '[data-action=confirm-voice]');
+
   await waitFor(b, 'voice connected', query('.media-call') + ".textContent.includes('In voice')");
+}
+async function workspaceScreenshot(browser, name) {
+  const directory = process.env.NOISE_WORKSPACE_SCREENSHOTS;
+  if (!directory || isPublic) return;
+  const {data} = await browser.send('Page.captureScreenshot', {format:'png'});
+  await mkdir(directory, {recursive:true});
+  await writeFile(join(directory, name + '.png'), Buffer.from(data, 'base64'));
 }
 async function exerciseMedia(a, b, c) {
   await Promise.all([
@@ -179,17 +199,16 @@ async function exerciseMedia(a, b, c) {
   ]);
   await startShare(a, true);
   await startShare(b, false);
+  const textChannel = '#channels .channel-section > button[data-id]';
+  await c.evaluate("document.getElementById('message').value='Keep this draft'");
   await click(c, '#refresh');
   await waitFor(
     c,
     'two share offers',
     roomRoot + ".querySelectorAll('[data-action=watch-stream]').length===2",
   );
-  await c.evaluate(
-    `for (const name of [...${roomRoot}.querySelectorAll('[data-action=watch-stream]')].map(btn=>btn.getAttribute('aria-label'))) {
-      [...${roomRoot}.querySelectorAll('[data-action=watch-stream]')].find(btn=>btn.getAttribute('aria-label')===name).click()
-    }`,
-  );
+  await roomClick(c,'[data-action=watch-stream]');
+  await click(c,'.voice-stage .share-offer [data-action=watch-stream]');
   await waitFor(
     c,
     'two independently advancing videos',
@@ -213,6 +232,12 @@ async function exerciseMedia(a, b, c) {
   );
   await joinVoice(a);
   await joinVoice(c);
+  await click(a, '#refresh');
+  await waitFor(a,'voice grid has participants and two offered streams',
+    "document.querySelectorAll('.voice-stage .share-offer').length===2 && document.querySelectorAll('.voice-stage .voice-participant').length>=2");
+  await waitFor(a, 'grid previews the local share and names both watch actions',
+    "document.querySelector('.share-offer-preview')?.videoWidth===320 && [...document.querySelectorAll('.voice-stage .share-offer')].every(tile=>tile.querySelector('[data-action=watch-stream]')?.getAttribute('aria-label')?.includes(tile.querySelector('.share-offer-title').textContent))");
+  await workspaceScreenshot(a,'web-grid');
   await click(c, '#refresh');
   await waitFor(
     c,
@@ -220,14 +245,72 @@ async function exerciseMedia(a, b, c) {
     "[...document.querySelectorAll('#room-media audio')].filter(a=>a.currentTime>0.3).length>=2",
   );
   await checkSimultaneousMedia(a, c, { click, until });
+  await waitFor(c,'viewer has an avatar tile beside stream tiles',
+    "document.querySelector('.voice-stage')?.checkVisibility() && !!document.querySelector('.voice-participant .avatar')");
+  await workspaceScreenshot(c,'voice-room');
+  await c.evaluate("window.originalPlayers = [...document.querySelectorAll('.media-tile video')]");
+  await click(c, '#stage-view-grid');
+  await waitFor(c, 'grid selected with both stream subscriptions retained',
+    "document.querySelector('#stage-view-grid').getAttribute('aria-selected')==='true' && originalPlayers.length===2 && originalPlayers.every(v=>v.isConnected && !v.paused)");
+  await click(c, '#stage-view-stream');
+  await waitFor(c, 'stream view restores the same players',
+    "document.querySelector('#stage-view-stream').getAttribute('aria-selected')==='true' && originalPlayers.every(v=>v.checkVisibility() && !v.paused)");
+  await click(c,textChannel);
+  await waitFor(c,'text draft and active call after leaving the room view',
+    "document.getElementById('message').value==='Keep this draft' && document.getElementById('compose-form').checkVisibility() && !document.querySelector('.voice-stage').checkVisibility() && document.querySelector('[data-action=return-to-voice]').checkVisibility()");
+  await workspaceScreenshot(c,'text-channel');
+  await click(c,'[data-action=return-to-voice]');
+  assert.ok(await c.evaluate("originalPlayers.every(v => v.isConnected && !v.paused && v.checkVisibility()) && testMedia.micRequests===1"));
   await click(c, '[data-action=mute-mic]');
   assert.equal(
     await c.evaluate(query('[data-action=mute-mic]') + ".getAttribute('aria-pressed')"),
     'true',
   );
+  await click(c, '[data-action=deafen-audio]');
+  assert.ok(await c.evaluate("[...document.querySelectorAll('#room-media audio')].every(el => el.muted)"));
+  await click(c, '[data-action=deafen-audio]');
+  assert.ok(await c.evaluate("[...document.querySelectorAll('#room-media audio')].every(el => !el.muted)"));
+  assert.equal(await c.evaluate(query('[data-action=mute-mic]') + ".getAttribute('aria-pressed')"), 'true');
+  await click(c, '[data-action=voice-controls]');
+  await waitFor(c,'accessible audio controls',query('.voice-popover') + ".matches(':popover-open')");
+  assert.equal(await c.evaluate(query('.voice-popover [role=meter]') + '.hidden'), true);
+  await c.evaluate(`const device=document.querySelector('.voice-popover select'); device.value='synthetic-mic'; device.dispatchEvent(new Event('change'))`);
+  await waitFor(c,'replaced microphone released without leaving call', "testMedia.micRequests===2 && testMedia.tracks[0].readyState==='ended' && document.querySelector('.media-call').innerText.includes('In voice')");
+  const peersBeforeTest = await c.evaluate('window.noiseSmokePeers.length');
+  await click(c, '.voice-popover [data-action=test-mic]');
+  await waitFor(c,'local mic test shows live accessible level', "!document.querySelector('.voice-popover [role=meter]').hidden && Number(document.querySelector('.voice-popover [role=meter]').getAttribute('aria-valuenow')) > 20");
+  assert.equal(await c.evaluate('window.noiseSmokePeers.length'), peersBeforeTest);
+  await click(c, '[data-action=voice-controls]');
+  await waitFor(c,'closing voice popover stops mic test and releases track', "document.querySelector('.voice-popover [role=meter]').hidden && testMedia.tracks.at(-1).readyState==='ended'");
   await click(c, '[data-action=leave-voice]');
   await waitFor(c, 'microphone released', "testMedia.tracks.every(t=>t.readyState==='ended')");
   assert.equal(await c.evaluate("document.querySelectorAll('.media-tile video').length"), 2);
+  await c.evaluate("testMedia.denyMic = true");
+  await roomClick(c,'[data-action=join-voice]');
+  await waitFor(c,'microphone permission fallback', "document.querySelector('.media-setup')?.open");
+  await click(c, '.media-setup [data-action=test-mic]');
+  await waitFor(c,'mic test reports honest denied error', "document.querySelector('.media-setup .mic-test-status').dataset.state==='error' && document.querySelector('.media-setup [role=meter]').hidden");
+  await click(c,'[data-action=listen-only]');
+  await waitFor(c,'listen-only connection',query('.media-call') + ".textContent.includes('Listening')");
+  const listenerName = await c.evaluate(query('#user-name') + '.textContent');
+  const listenerInRoom = `[...document.querySelectorAll('.voice-participant > strong')].some(n => n.textContent === ${JSON.stringify(listenerName)})`;
+  await until('another client sees the listen-only participant', async () => {
+    await click(a,'#refresh');
+    return a.evaluate(listenerInRoom);
+  });
+  await c.send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});
+  await click(c,'#people-toggle');
+  await waitFor(c,'online members in mobile drawer',query('#online-members') + '.checkVisibility()');
+  await click(c,'#people-close');
+  await click(c,'#nav-toggle');
+  await click(c,textChannel);
+  await waitFor(c,'mobile keeps active voice dock over chat',query('[data-action=deafen-audio]') + '.checkVisibility()');
+  await click(c,'[data-action=leave-voice]');
+  await until('leaving voice removes the listener while keeping them online', async () => {
+    await click(a,'#refresh');
+    return a.evaluate(`!(${listenerInRoom}) && [...document.querySelectorAll('#online-members .member')].some(m => m.lastChild.textContent === ${JSON.stringify(listenerName)})`);
+  });
+  await c.send('Emulation.setDeviceMetricsOverride',{width:1200,height:800,deviceScaleFactor:1,mobile:false});
   await roomClick(b, '[data-action=share-screen]');
   assert.ok(await b.evaluate("testMedia.tracks.every(t=>t.readyState==='ended')"));
   await until('remaining share after sibling stops', async () => {
@@ -264,12 +347,15 @@ async function runLocal() {
   await checkWorkspaceSettings(a, b, base, { click, waitFor, until });
   if (settingsOnly) return;
   const c = await openGuest('Viewer', await invite(a));
+  await click(b, '#open-settings');
+  await click(b,'[data-page=connection]');
   await click(b, '#create-account');
   await b.evaluate(`document.querySelector('#account-username').value='blueplayer';
     document.querySelector('#account-password').value='generated-throwaway-password';
     document.querySelector('#account-form').requestSubmit()`);
   await waitFor(b, 'guest upgraded', query('#recovery-code') + '.value.length>=43');
   await click(b, '#account-close');
+  await click(b, '#settings-close');
   await waitFor(b, 'closed dialog clears recovery code', query('#recovery-code') + ".value===''");
   await a.evaluate(`const transfer = new DataTransfer(), canvas = document.createElement('canvas');
     canvas.width=7;canvas.height=3;const picture=Uint8Array.from(atob(canvas.toDataURL().split(",")[1]),c=>c.charCodeAt(0));
@@ -283,7 +369,7 @@ async function runLocal() {
   await until('verified attachments at another member', async () => {
     await click(b, '#refresh');
     return b.evaluate(
-      query('#feed img') +
+      query('#feed .attachment img') +
         '?.naturalWidth===7 && document.querySelector(\'#feed a[download="synthetic.txt"]\')!==null',
     );
   });
@@ -298,6 +384,7 @@ async function runLocal() {
       'offline message queued',
       query('#feed') + ".textContent.includes('Queued from the VM test') && !navigator.onLine",
     );
+    assert.equal(await b.evaluate(query('#online-members') + '.textContent'), 'Offline');
   } finally {
     await b.send('Network.emulateNetworkConditions', { ...connection, offline: false });
   }
@@ -326,13 +413,20 @@ async function runLocal() {
   await c.navigate(base + '/client/');
   await waitFor(c, 'remembered guest', query('#user-name') + ".textContent==='Viewer'");
   await exerciseMedia(a, b, c);
+  await click(a, '#open-settings');
+  await click(a, '[data-page=connection]');
   await click(a, '#logout');
   await waitFor(
     a,
     'sign-out cleanup',
-    query('#entry') + ".hidden===false && testMedia.tracks.every(t=>t.readyState==='ended')",
+    query('#entry') + ".hidden===false && !document.querySelector('#online-members').childElementCount && testMedia.tracks.every(t=>t.readyState==='ended')",
   );
-  await click(c, '#logout');
+  await until('signed out member drops out of the roster', async () => {
+    await click(b,'#refresh');
+    return b.evaluate("!document.querySelector('#online-members').textContent.includes('Amber') && document.querySelector('#online-members').textContent.includes('Viewer')");
+  });
+  await click(c, '#server-actions');
+  await click(c, '#server-disconnect');
   await waitFor(
     c,
     'guest sign-out',

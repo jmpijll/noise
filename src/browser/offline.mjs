@@ -62,7 +62,7 @@ function uploadSize(reply) {
   return bytes;
 }
 
-async function rpc(token, area, command, pin, cancel) {
+async function rpc(token, area, command, pin, cancel, keepalive = false) {
   const background =
     area === 'history' && ['sync', 'upload_chunk', 'download_chunk'].includes(command.op);
   const response = await fetch('/api/v1/request', {
@@ -71,6 +71,7 @@ async function rpc(token, area, command, pin, cancel) {
     cache: 'no-store',
     priority: background ? 'low' : 'auto',
     credentials: 'omit',
+    keepalive,
     headers: { 'Content-Type': 'application/json', ...(pin ? { 'X-Noise-Server-Pin': pin } : {}) },
     signal: AbortSignal.any([AbortSignal.timeout(15_000), ...(cancel ? [cancel] : [])]),
     body: JSON.stringify({ session: token, request: { area, command } }),
@@ -263,6 +264,10 @@ export class NoiseOffline extends EventTarget {
       await this.activate(token);
       this.changed();
     });
+  }
+
+  leaveWorkspace(clientId) {
+    return rpc(this.token, 'account', { op: 'leave_workspace', client_id: clientId }, this.pin, undefined, true);
   }
 
   async host(area, cmd) {

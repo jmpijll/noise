@@ -487,37 +487,7 @@ impl Device {
     ) -> Result<()> {
         use std::io::{Seek, SeekFrom};
         let mut staging = tempfile::tempfile()?;
-        let mut offset = 0;
-        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-        loop {
-            let got=host.history(json!({"op":"download_chunk","channel_id":c,"attachment_id":attachment,"offset":offset})).await?;
-            ensure!(
-                number(&got, "offset")? == offset && got["attachment_id"] == attachment,
-                "unexpected attachment response"
-            );
-            let bytes = STANDARD.decode(got["data_b64"].as_str().context("missing bytes")?)?;
-            hash.update(&bytes);
-            let next = offset + i64::try_from(bytes.len())?;
-            ensure!(
-                next <= size && (next > offset || next == size),
-                "invalid file chunk"
-            );
-            staging.write_all(&bytes)?;
-            offset = next;
-            if next == size {
-                let digest = hash
-                    .finish()
-                    .as_ref()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>();
-                ensure!(
-                    got["eof"] == true && got["sha256"] == digest,
-                    "attachment integrity check failed"
-                );
-                break;
-            }
-        }
+        receive_file(host, c, attachment, size, None, &mut staging).await?;
         staging.seek(SeekFrom::Start(0))?;
         let tx = self.db.unchecked_transaction()?;
         // A concurrent local open may have expired the message during the download.
@@ -544,4 +514,70 @@ impl Device {
         tx.commit()?;
         Ok(())
     }
+}
+
+async fn receive_file(
+    host: &Host<'_>,
+    c: i64,
+    attachment: &str,
+    size: i64,
+    inline_sha: Option<&str>,
+    output: &mut impl Write,
+) -> Result<()> {
+    let mut offset = 0;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    loop {
+        let got = host.history(json!({
+            "op": "download_chunk", "channel_id": c, "attachment_id": attachment, "offset": offset
+        })).await?;
+        ensure!(
+            number(&got, "offset")? == offset && got["attachment_id"] == attachment,
+            "unexpected attachment response"
+        );
+        if let Some(expected) = inline_sha {
+            ensure!(
+                got["inline"] == true
+                    && got["sha256"] == expected
+                    && number(&got, "total_size")? == size,
+                "inline attachment changed"
+            );
+        }
+        let bytes = STANDARD.decode(got["data_b64"].as_str().context("missing bytes")?)?;
+        hash.update(&bytes);
+        let next = offset + i64::try_from(bytes.len())?;
+        ensure!(
+            next <= size && (next > offset || next == size),
+            "invalid file chunk"
+        );
+        output.write_all(&bytes)?;
+        offset = next;
+        if next == size {
+            let digest = hash
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            ensure!(
+                got["eof"] == true && got["sha256"] == digest,
+                "attachment integrity check failed"
+            );
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Fetch one visible inline attachment without backfilling unrelated channel history.
+pub async fn fetch_inline(
+    login: &Login,
+    channel: i64,
+    attachment: &str,
+    size: i64,
+    sha: &str,
+    output: &mut impl Write,
+) -> Result<()> {
+    ensure!(size > 0 && sha.len() == 64, "invalid inline attachment");
+    let host = Host::open(login).await?;
+    receive_file(&host, channel, attachment, size, Some(sha), output).await
 }

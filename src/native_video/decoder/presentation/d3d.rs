@@ -143,14 +143,38 @@ struct PresentParams {
 // Backbuffer coordinates for a source with square pixels. Both the decoder and
 // the swap chain may have different aspect ratios (for example a portrait share).
 fn image_rect(tile: (u32, u32), coded: (u32, u32)) -> [u32; 4] {
+    if tile.0 == 0 || tile.1 == 0 {
+        return [0; 4];
+    }
     let (tw, th) = tile;
     let (cw, ch) = coded;
-    let (w, h) = if cw * th > tw * ch {
-        (tw, (tw * ch / cw).max(1))
+    let (w, h) = if u64::from(cw) * u64::from(th) > u64::from(tw) * u64::from(ch) {
+        (
+            tw,
+            ((u64::from(tw) * u64::from(ch) / u64::from(cw)) as u32).max(1),
+        )
     } else {
-        ((th * cw / ch).max(1), th)
+        (
+            ((u64::from(th) * u64::from(cw) / u64::from(ch)) as u32).max(1),
+            th,
+        )
     };
     [(tw - w) / 2, (th - h) / 2, w, h]
+}
+
+// The shader lays out backbuffer pixels; DXGI then stretches them into the
+// client area. Fit in display pixels first to letterbox each source exactly once.
+fn playback_rect(buffer: (u32, u32), display: (u32, u32), coded: (u32, u32)) -> [u32; 4] {
+    if display.0 == 0 || display.1 == 0 {
+        return [0; 4];
+    }
+    let [_, _, w, h] = image_rect(display, coded);
+    let scale = |len: u32, from: u32, to: u32| {
+        ((u64::from(len) * u64::from(to) + u64::from(from) / 2) / u64::from(from)) as u32
+    };
+    let w = scale(w, display.0, buffer.0).clamp(1, buffer.0);
+    let h = scale(h, display.1, buffer.1).clamp(1, buffer.1);
+    [(buffer.0 - w) / 2, (buffer.1 - h) / 2, w, h]
 }
 
 struct SlotTextures {
@@ -517,13 +541,18 @@ pub(super) struct RenderedSamples {
 impl PresenterD3D {
     pub(super) fn new(
         hwnd: HWND,
-        tile_size: (u32, u32),
-        vsync: bool,
-        color: PresentationColor,
+        config: super::PresentationConfig,
+        window_size: (u32, u32),
         tile_colors: [PresentationColor; 2],
         device: super::PresentationDevice,
         startup: &mut super::PresentationStartup,
     ) -> Result<Self> {
+        let super::PresentationConfig {
+            tile_size,
+            vsync,
+            color,
+            ..
+        } = config;
         // Shader bytecode is independent of the adapter and can be compiled
         // on this thread while D3D11CreateDevice is still running.
         let start = Instant::now();
@@ -564,7 +593,6 @@ impl PresenterD3D {
         unsafe { factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) }
             .context("MakeWindowAssociation(DXGI_MWA_NO_ALT_ENTER)")?;
 
-        let window_size = (tile_size.0 * 2, tile_size.1);
         let allow_tearing_supported = check_allow_tearing(&factory);
         let format = if color == PresentationColor::Pq2020 {
             DXGI_FORMAT_R10G10B10A2_UNORM
@@ -816,11 +844,16 @@ impl PresenterD3D {
     /// then read back the single marker row across both tiles from that backbuffer
     /// so reported pixel identity and completion timing are strictly honest.
     pub(super) fn render_and_read_backbuffer_markers(&self) -> Result<RenderedSamples> {
-        self.draw_tiles([true; 2], true)?;
+        self.draw_tiles([true; 2], true, None)?;
         self.read_backbuffer()
     }
 
-    pub(super) fn draw_tiles(&self, visible: [bool; 2], markers: bool) -> Result<()> {
+    pub(super) fn draw_tiles(
+        &self,
+        visible: [bool; 2],
+        markers: bool,
+        panel: Option<(i32, i32)>,
+    ) -> Result<()> {
         if let Some((hwnd, monitor)) = self.pq_target {
             ensure!(
                 unsafe {
@@ -851,7 +884,17 @@ impl PresenterD3D {
                     .as_ref()
                     .filter(|_| !markers)
                     .map_or(self.tile_size, |image| image.coded);
-                image_rect(self.tile_size, coded)
+                match panel {
+                    Some((w, h)) => {
+                        let tiles = self.window_size.0 / self.tile_size.0;
+                        playback_rect(
+                            self.tile_size,
+                            (w.max(0) as u32 / tiles, h.max(0) as u32),
+                            coded,
+                        )
+                    }
+                    None => image_rect(self.tile_size, coded),
+                }
             }),
         };
 
@@ -1060,7 +1103,23 @@ pub(super) fn set_thread_dpi_aware() {
     }
 }
 
-pub(super) fn create_presentation_hwnd(width: u32, height: u32, playback: bool) -> Result<HWND> {
+pub(super) fn create_presentation_hwnd(
+    width: u32,
+    height: u32,
+    playback: bool,
+    parent: Option<HWND>,
+) -> Result<WindowGuard> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetPropW, GetWindowThreadProcessId, WS_CHILD};
+    if let Some(panel) = parent {
+        let mut pid = 0;
+        // The Windows client marks only its persistent playback panel before starting the helper.
+        unsafe { GetWindowThreadProcessId(panel, Some(&mut pid)) };
+        ensure!(
+            pid != 0
+                && unsafe { GetPropW(panel, w!("Noise.PlaybackHost")) }.0 as usize == pid as usize,
+            "the playback host panel is unavailable"
+        );
+    }
     // SAFETY: passing None returns the current process module handle.
     let module = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW")?;
     let hinstance = HINSTANCE(module.0);
@@ -1073,7 +1132,8 @@ pub(super) fn create_presentation_hwnd(width: u32, height: u32, playback: bool) 
         "NoiseRelay Decoded Presentation"
     });
     let ex_style = WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY;
-    let style = WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+    let style =
+        (if parent.is_some() { WS_CHILD } else { WS_POPUP }) | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
 
     // SAFETY: class is registered; WM_GETMINMAXINFO lifts the Win32 monitor clamp.
     let hwnd = unsafe {
@@ -1086,13 +1146,17 @@ pub(super) fn create_presentation_hwnd(width: u32, height: u32, playback: bool) 
             0,
             width as i32,
             height as i32,
-            None,
+            parent,
             None,
             Some(hinstance),
             None,
         )
     }
     .context("CreateWindowExW(presentation)")?;
+    let window = WindowGuard { hwnd };
+    if parent.is_some() {
+        return Ok(window);
+    }
 
     let disable_transitions = BOOL(1);
     // SAFETY: valid HWND and BOOL attribute buffer.
@@ -1145,7 +1209,39 @@ pub(super) fn create_presentation_hwnd(width: u32, height: u32, playback: bool) 
         cw == width && ch == height,
         "presentation window client size {cw}x{ch} != requested {width}x{height}"
     );
-    Ok(hwnd)
+    Ok(window)
+}
+
+pub(super) fn fit_to_panel(
+    child: HWND,
+    panel: HWND,
+    previous: &mut Option<(i32, i32)>,
+) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetParent, SWP_NOZORDER};
+    // Both HWNDs may go away when the workspace closes; never detach into a top-level window.
+    ensure!(
+        unsafe { GetParent(child) }? == panel,
+        "playback panel closed"
+    );
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(panel, &mut rect) }?;
+    let size = (rect.right - rect.left, rect.bottom - rect.top);
+    if *previous == Some(size) {
+        return Ok(());
+    }
+    unsafe {
+        SetWindowPos(
+            child,
+            None,
+            0,
+            0,
+            size.0,
+            size.1,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+        )
+    }?;
+    *previous = Some(size);
+    Ok(())
 }
 
 pub(super) fn flush_dwm_best_effort() {
@@ -1612,9 +1708,30 @@ mod aspect_tests {
     use super::image_rect;
 
     #[test]
+    fn embedded_video_fits_display_after_dxgi_stretches_the_buffer() {
+        let buffer = (640, 360);
+        assert_eq!(
+            super::playback_rect(buffer, (640, 430), (640, 430)),
+            [0, 0, 640, 360]
+        );
+        assert_eq!(
+            super::playback_rect(buffer, (400, 400), (1920, 1080)),
+            [0, 78, 640, 203]
+        );
+        assert_eq!(
+            super::playback_rect(buffer, (400, 400), (1080, 1920)),
+            [140, 0, 360, 360]
+        );
+        assert_eq!(super::playback_rect(buffer, (0, 0), (640, 430)), [0; 4]);
+    }
+
+    #[test]
     fn portrait_and_ultrawide_tiles_preserve_the_source_aspect() {
         assert_eq!(image_rect((640, 360), (3840, 2160)), [0, 0, 640, 360]);
         assert_eq!(image_rect((640, 360), (720, 1280)), [219, 0, 202, 360]);
         assert_eq!(image_rect((640, 360), (3840, 1080)), [0, 90, 640, 180]);
+        assert_eq!(image_rect((0, 180), (640, 360)), [0; 4]);
+        assert_eq!(image_rect((640, 240), (640, 360)), [107, 0, 426, 240]);
+        assert_eq!(image_rect((640, 240), (1280, 360)), [0, 30, 640, 180]);
     }
 }

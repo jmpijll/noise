@@ -14,14 +14,18 @@ namespace Noise.Desktop
 {
     internal sealed partial class ChatForm
     {
-        readonly Button settingsButton = ButtonFor("Settings"), adminButton = ButtonFor("Server settings");
-        readonly Label noStreams = LabelFor("No live streams");
-        readonly PictureBox identityAvatar = new PictureBox { Size = new Size(32,32), Anchor=AnchorStyles.Left, AccessibleName="Your avatar" };
+        readonly Button settingsButton = ButtonFor("\uE713");
+        readonly EntryButton serverPaneMenu = new EntryButton { Text = "Server", ServerChevron = true, UseMnemonic = false };
+        readonly Label serverOnlineCount = LabelFor("");
+        readonly Label identityRole = LabelFor("");
+        readonly PictureBox identityAvatar = new PictureBox { Size = new Size(30, 30), Anchor = AnchorStyles.Left, Margin = Padding.Empty, AccessibleName = "Your avatar" };
+        TreeNode hoveredChannelNode;
         ChannelSection[] sections = new ChannelSection[0];
         Channel[] availableChannels = new Channel[0];
-        Dictionary<long,Member> directory = new Dictionary<long,Member>();
-        readonly Dictionary<string,Bitmap> images = new Dictionary<string,Bitmap>();
-        readonly Dictionary<string,string> rtfAvatars = new Dictionary<string,string>();
+        Dictionary<long, Member> directory = new Dictionary<long, Member>();
+        readonly Dictionary<string, Bitmap> images = new Dictionary<string, Bitmap>();
+        Bitmap portraits;
+        readonly Dictionary<string, string> rtfAvatars = new Dictionary<string, string>();
         Member currentMember;
         bool settingsOpen;
         string navSignature, lastHistoryRtf;
@@ -30,78 +34,232 @@ namespace Noise.Desktop
         Label WorkspaceLabel(string text, bool headingStyle)
         {
             var label = LabelFor(text);
-            label.Font = new Font(Font.FontFamily, headingStyle ? 13f : 9f, FontStyle.Bold);
-            label.Margin = new Padding(0,headingStyle ? 5 : 12,0,6);
+            var face = new Font(Font.FontFamily, headingStyle ? 11.5f : 8.5f, FontStyle.Bold);
+            label.Font = face;
+            label.Disposed += (s, e) => face.Dispose();
+            label.Margin = new Padding(0, headingStyle ? 5 : 12, 0, 6);
             if (!headingStyle) label.Tag = "muted";
             return label;
         }
+        static string FormatRoleLabel(Member m)
+        {
+            if (m == null) return "";
+            if (m.rank == "owner") return "Owner";
+            if (m.rank == "moderator") return "Moderator";
+            if (!String.IsNullOrEmpty(m.role_name) && !String.Equals(m.role_name, "Members", StringComparison.OrdinalIgnoreCase))
+                return m.role_name;
+            return "";
+        }
+        void UpdateSelfDetails()
+        {
+            if (currentMember == null) { identityRole.Text = ""; return; }
+            string role = FormatRoleLabel(currentMember);
+            if (String.IsNullOrEmpty(role)) role = "Member";
+            string where = voiceConnected && mediaRoom != null ? "In " + mediaRoom.name : "Online";
+            identityRole.Text = role + " · " + where;
+        }
         Control BuildNavigation()
         {
-            var side = Grid(1,5);
-            side.Tag="rail"; side.Padding=new Padding(12,10,12,10); side.Margin=Padding.Empty;
-            side.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            var side = Grid(1, 4);
+            side.Tag = "sidebar"; side.Padding = Padding.Empty; side.Margin = Padding.Empty;
+            side.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            side.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            side.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             side.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            side.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-            for(int i=2;i<5;i++) side.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            side.Controls.Add(WorkspaceLabel("Channels",true),0,0);
-            channels.Dock=DockStyle.Fill; channels.ShowLines=false; channels.ShowRootLines=false;
-            channels.HideSelection=false; channels.FullRowSelect=true; channels.Indent=10; channels.ItemHeight=32;
-            channels.AccessibleName="Channels grouped by section"; channels.DrawMode=TreeViewDrawMode.OwnerDrawAll;
-            channels.DrawNode+=DrawChannel;
-            side.Controls.Add(channels,0,1);
-            adminButton.Tag="switch"; adminButton.Dock=DockStyle.Fill; adminButton.TextAlign=ContentAlignment.MiddleLeft;
-            adminButton.Visible=false; adminButton.Click+=(s,e)=>OpenSettings("Channels");
-            side.Controls.Add(adminButton,0,2);
-            var me=Grid(2,1); me.AutoSize=true; me.Padding=new Padding(0,8,0,0);
-            me.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,38)); me.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            identityAvatar.Paint+=(s,e)=>DrawAvatar(e.Graphics,identityAvatar.ClientRectangle,currentMember);
-            identity.AutoEllipsis=true; identity.AutoSize=false; identity.Dock=DockStyle.Fill;
-            identity.TextAlign=ContentAlignment.MiddleLeft; identity.Font=new Font(Font,FontStyle.Bold);
-            me.Controls.Add(identityAvatar,0,0); me.Controls.Add(identity,1,0); side.Controls.Add(me,0,3);
-            settingsButton.Tag="switch"; settingsButton.TextAlign=ContentAlignment.MiddleLeft; settingsButton.Dock=DockStyle.Fill;
-            settingsButton.Click+=(s,e)=>OpenSettings("Profile"); side.Controls.Add(settingsButton,0,4);
+            side.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            var serverHeader = Grid(2, 1);
+            serverHeader.Tag = "sidebar"; serverHeader.Margin = Padding.Empty; serverHeader.Padding = new Padding(8, 0, 12, 1);
+            serverHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            serverHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            serverHeader.Paint += (s, e) => {
+                if (palette == null) return;
+                using (var pen = new Pen(palette.Hairline))
+                    e.Graphics.DrawLine(pen, 0, serverHeader.Height - 1, serverHeader.Width, serverHeader.Height - 1);
+            };
+            serverPaneMenu.TextAlign = ContentAlignment.MiddleLeft; serverPaneMenu.Tag = "switch";
+            serverPaneMenu.Dock = DockStyle.Fill; serverPaneMenu.AutoSize = false; serverPaneMenu.Height = 30;
+            serverPaneMenu.Margin = new Padding(0, 6, 4, 6); serverPaneMenu.Padding = Padding.Empty;
+            serverPaneMenu.Font = fontSubTitle; serverPaneMenu.Cursor = Cursors.Hand;
+            serverPaneMenu.Click += (s, e) => ShowCurrentServerMenu(serverPaneMenu);
+            serverOnlineCount.Font = fontMicro; serverOnlineCount.Tag = "muted";
+            serverOnlineCount.Anchor = AnchorStyles.Right; serverOnlineCount.Margin = new Padding(4, 0, 0, 0);
+            serverHeader.Controls.Add(serverPaneMenu, 0, 0);
+            serverHeader.Controls.Add(serverOnlineCount, 1, 0);
+            side.Controls.Add(serverHeader, 0, 0);
+
+            var channelWrap = new Panel { Dock = DockStyle.Fill, Tag = "sidebar", Padding = new Padding(8, 8, 8, 4), Margin = Padding.Empty };
+            channels.Dock = DockStyle.Fill; channels.Tag = "sidebar";
+            channels.ShowLines = false; channels.ShowRootLines = false;
+            channels.HideSelection = false; channels.FullRowSelect = true; channels.Indent = 12; channels.ItemHeight = 30;
+            channels.AccessibleName = "Channels grouped by section"; channels.DrawMode = TreeViewDrawMode.OwnerDrawAll;
+            channels.DrawNode += DrawChannel;
+            channels.MouseMove += (s, e) => {
+                var hit = channels.GetNodeAt(e.Location);
+                if (hit != hoveredChannelNode) { hoveredChannelNode = hit; channels.Invalidate(); }
+            };
+            channels.MouseLeave += (s, e) => {
+                if (hoveredChannelNode != null) { hoveredChannelNode = null; channels.Invalidate(); }
+            };
+            channels.HandleCreated += (s, e) => { if (palette != null) ThemeScroll(channels.Handle, palette); };
+            channelWrap.Controls.Add(channels);
+            side.Controls.Add(channelWrap, 0, 1);
+
+            side.Controls.Add(BuildVoiceDock(), 0, 2);
+
+            var me = Grid(3, 1); me.Tag = "self-strip"; me.AutoSize = true;
+            me.Margin = Padding.Empty; me.Padding = new Padding(10, 8, 8, 8);
+            me.Paint += (s, e) => {
+                if (palette == null) return;
+                using (var pen = new Pen(palette.Hairline)) e.Graphics.DrawLine(pen, 0, 0, me.Width, 0);
+            };
+            me.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));
+            me.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            me.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 30));
+            identityAvatar.Paint += (s, e) => {
+                if (palette == null) return;
+                e.Graphics.Clear(palette.SelfStrip);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                DrawAvatar(e.Graphics, new Rectangle(0, 1, 28, 28), currentMember);
+                if (currentMember != null) {
+                    using (var ring = new SolidBrush(palette.SelfStrip)) e.Graphics.FillEllipse(ring, 19, 20, 11, 11);
+                    using (var dot = new SolidBrush(palette.Voice)) e.Graphics.FillEllipse(dot, 21, 22, 7, 7);
+                }
+            };
+            var selfMeta = Grid(1, 2); selfMeta.Tag = "self-strip"; selfMeta.AutoSize = true;
+            selfMeta.Dock = DockStyle.Fill; selfMeta.Margin = Padding.Empty; selfMeta.Padding = new Padding(0, 0, 4, 0);
+            selfMeta.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            selfMeta.RowStyles.Add(new RowStyle(SizeType.Absolute, 17));
+            selfMeta.RowStyles.Add(new RowStyle(SizeType.Absolute, 16));
+            identity.AutoEllipsis = true; identity.AutoSize = false; identity.Dock = DockStyle.Fill;
+            identity.Margin = Padding.Empty; identity.TextAlign = ContentAlignment.BottomLeft; identity.Font = fontCompactBold;
+            identityRole.AutoEllipsis = true; identityRole.AutoSize = false; identityRole.Dock = DockStyle.Fill;
+            identityRole.Margin = Padding.Empty; identityRole.TextAlign = ContentAlignment.TopLeft;
+            identityRole.Font = fontMicro; identityRole.Tag = "muted";
+            selfMeta.Controls.Add(identity, 0, 0);
+            selfMeta.Controls.Add(identityRole, 0, 1);
+            me.Controls.Add(identityAvatar, 0, 0);
+            me.Controls.Add(selfMeta, 1, 0);
+            ConfigureGear(settingsButton);
+            settingsButton.Click += (s, e) => OpenSettings("Profile");
+            me.Controls.Add(settingsButton, 2, 0);
+            side.Controls.Add(me, 0, 3);
             return side;
         }
-        static void RoomAction(Button button) {
-            button.Dock=DockStyle.Top; button.Margin=new Padding(0,2,0,4); button.Padding=new Padding(6,4,6,4);
-        }
-        Control BuildRoomPanel()
+        bool MemberIsStreaming(long memberId)
         {
-            var scroll=new Panel { Dock=DockStyle.Fill, AutoScroll=true, Tag="rail", Padding=new Padding(14,10,14,10) };
-            var box=Stack(); scroll.Controls.Add(box);
-            Append(box,WorkspaceLabel("Room",true));
-            voiceRooms.Margin=new Padding(0,3,0,6); Append(box,voiceRooms);
-            roomCount.Margin=new Padding(0,4,0,4); Append(box,roomCount);
-            people.DrawMode=DrawMode.OwnerDrawFixed; people.ItemHeight=30; people.DrawItem+=DrawPerson;
-            people.Visible=false; people.Dock=DockStyle.Top; Append(box,people);
-            BuildRoomMedia(box);
-            Append(box,WorkspaceLabel("Live streams",false)); noStreams.Tag="muted"; noStreams.Margin=new Padding(0,3,0,8);
-            Append(box,noStreams); streams.Dock=DockStyle.Top; streams.Visible=false; Append(box,streams);
-            RoomAction(watch); RoomAction(stopWatch); watch.Visible=stopWatch.Visible=false;
-            Append(box,watch); Append(box,stopWatch); playbackStatus.Tag="muted";
-            playbackStatus.Visible=false; playbackStatus.TextChanged+=(s,e)=>playbackStatus.Visible=playbackStatus.Text.Length>0;
-            Append(box,playbackStatus);
-            return scroll;
+            return liveMedia.Any(t => t.kind == "video" && t.rendition_of == null && t.member_id == memberId)
+                || (screenShare != null && memberId == ownMemberId);
         }
         void DrawChannel(object sender, DrawTreeNodeEventArgs e)
         {
-            if(palette==null || e.Bounds.Height<1) return;
-            var channel=e.Node.Tag as Channel;
-            bool chosen=channels.SelectedNode==e.Node;
-            int x=e.Node.Level==0 ? 3 : 13, y=e.Bounds.Top;
-            var row=new Rectangle(0,y,channels.ClientSize.Width,e.Bounds.Height);
-            using(var brush=new SolidBrush(chosen ? palette.Raised : channels.BackColor)) e.Graphics.FillRectangle(brush,row);
-            if(channel!=null) {
-                DrawChannelIcon(e.Graphics,new Rectangle(x,y+(row.Height-20)/2,20,20),channel);
-                x+=27;
-            } else {
-                TextRenderer.DrawText(e.Graphics,e.Node.IsExpanded ? "\u2304" : "\u203a",Font,new Rectangle(x,y,16,row.Height),
-                    palette.Muted,TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);
-                x+=18;
+            if (palette == null || e.Bounds.Height < 1) return;
+            var channel = e.Node.Tag as Channel;
+            var participant = e.Node.Tag as Member;
+            bool focused = channels.SelectedNode == e.Node && channels.Focused;
+            bool hovered = hoveredChannelNode == e.Node;
+            var active = viewingVoice ? mediaRoom : selected;
+            bool chosen = channel != null && active != null && active.channel_id == channel.channel_id;
+            var voiceRoom = mediaRoom;
+            bool inVoice = voiceConnected && channel != null && voiceRoom != null && channel.channel_id == voiceRoom.channel_id;
+            int y = e.Bounds.Top;
+            var row = new Rectangle(0, y, channels.ClientSize.Width, e.Bounds.Height);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var brush = new SolidBrush(channels.BackColor)) e.Graphics.FillRectangle(brush, row);
+
+            if (participant != null) {
+                int guideX = 16;
+                using (var guide = new Pen(palette.Hairline)) e.Graphics.DrawLine(guide, guideX, row.Top, guideX, row.Bottom);
+                var pill = new Rectangle(guideX + 7, row.Top + 2, Math.Max(1, row.Width - guideX - 9), row.Height - 4);
+                if (hovered && pill.Width > 12)
+                    using (var path = Rounded(pill, 10))
+                    using (var fill = new SolidBrush(Palette.Mix(channels.BackColor, palette.Text, .04))) e.Graphics.FillPath(fill, path);
+                int avX = guideX + 12, avY = y + (row.Height - 18) / 2;
+                bool streaming = MemberIsStreaming(participant.member_id);
+                bool selfMuted = participant.member_id == ownMemberId && (muted || deafened);
+                DrawAvatar(e.Graphics, new Rectangle(avX, avY, 18, 18), participant);
+                if (streaming) {
+                    using (var ring = new Pen(palette.Voice, 1.5f)) e.Graphics.DrawEllipse(ring, avX - 1, avY - 1, 20, 20);
+                }
+                int rightSpace = streaming ? 42 : selfMuted ? 22 : 6;
+                TextRenderer.DrawText(e.Graphics, participant.display_name, fontSmall,
+                    new Rectangle(avX + 25, y, Math.Max(1, row.Width - (avX + 25) - rightSpace), row.Height),
+                    streaming ? palette.Text : palette.TextSecondary,
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                if (streaming) {
+                    var badge = new Rectangle(row.Right - 38, y + (row.Height - 15) / 2, 32, 15);
+                    using (var bp = Rounded(badge, 6))
+                    using (var bf = new SolidBrush(Palette.Mix(channels.BackColor, palette.Stream, .18))) e.Graphics.FillPath(bf, bp);
+                    TextRenderer.DrawText(e.Graphics, "LIVE", fontTag, badge, palette.Stream,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                } else if (selfMuted) {
+                    StudioIcons.Draw(e.Graphics, "mic-off", new Rectangle(row.Right - 19, y + (row.Height - 12) / 2, 12, 12), palette.Danger, 1.8f);
+                }
+                if (focused) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(row, -1, -1), palette.Muted, channels.BackColor);
+                return;
             }
-            TextRenderer.DrawText(e.Graphics,e.Node.Text,channels.Font,new Rectangle(x,y,Math.Max(1,row.Width-x-4),row.Height),
-                channel==null ? palette.Muted : palette.Text, TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPrefix);
-            if(chosen && channels.Focused) ControlPaint.DrawFocusRectangle(e.Graphics,Rectangle.Inflate(row,-1,-1),palette.Muted,channels.BackColor);
+
+            if (channel == null) {
+                // Section header (uppercase group label like TEXT / VOICE)
+                var textRect = new Rectangle(8, y + 6, Math.Max(1, row.Width - 12), Math.Max(1, row.Height - 8));
+                string title = e.Node.Text.ToUpperInvariant();
+                if (!e.Node.IsExpanded) title = "› " + title;
+                TextRenderer.DrawText(e.Graphics, title, fontSection, textRect, palette.Muted,
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                if (focused) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(row, -1, -1), palette.Muted, channels.BackColor);
+                return;
+            }
+
+            var itemRect = new Rectangle(0, y + 1, Math.Max(1, row.Width - 1), row.Height - 2);
+            if (chosen && itemRect.Width > 14) {
+                using (var path = Rounded(itemRect, 10))
+                using (var brush = new SolidBrush(palette.Elevated)) e.Graphics.FillPath(brush, path);
+                using (var bar = new SolidBrush(palette.Accent))
+                using (var pill = Rounded(new Rectangle(0, itemRect.Top + 5, 3, Math.Max(6, itemRect.Height - 10)), 3))
+                    e.Graphics.FillPath(bar, pill);
+            } else if (hovered && itemRect.Width > 14) {
+                using (var path = Rounded(itemRect, 10))
+                using (var brush = new SolidBrush(Palette.Mix(channels.BackColor, palette.Text, .045))) e.Graphics.FillPath(brush, path);
+            }
+
+            int x = 9;
+            Color iconColor = inVoice ? palette.Voice : chosen ? palette.Text : palette.Muted;
+            DrawChannelIcon(e.Graphics, new Rectangle(x, y + (row.Height - 15) / 2, 15, 15), channel, iconColor);
+            x += 23;
+            int voiceOccupants = inVoice ? VoiceParticipants().Count : 0;
+            int right = voiceOccupants > 0 ? 24 : 8;
+            TextRenderer.DrawText(e.Graphics, e.Node.Text, chosen ? fontBodyBold : Font,
+                new Rectangle(x, y, Math.Max(1, row.Width - x - right), row.Height),
+                chosen || inVoice ? palette.Text : palette.TextSecondary,
+                TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            if (voiceOccupants > 0) {
+                TextRenderer.DrawText(e.Graphics, voiceOccupants.ToString(), fontMicro,
+                    new Rectangle(row.Right - 22, y, 16, row.Height), palette.Muted,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+            if (focused) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(row, -1, -1), palette.Muted, channels.BackColor);
+        }
+        TreeNode rosterNode;
+        void UpdateVoiceRoster()
+        {
+            var room=mediaRoom;
+            if(rosterNode!=null && (rosterNode.TreeView!=channels || !voiceConnected || room==null || ((Channel)rosterNode.Tag).channel_id!=room.channel_id)){
+                rosterNode.Nodes.Clear();rosterNode=null;
+            }
+            if(!voiceConnected || room==null)return;
+            if(rosterNode==null)rosterNode=channels.Nodes.Find("channel-"+room.channel_id,true).FirstOrDefault();
+            if(rosterNode==null)return;
+            var participants=VoiceParticipants();
+            if(rosterNode.Nodes.Count==participants.Count && participants.Select((m,i)=>{
+                var previous=(Member)rosterNode.Nodes[i].Tag;
+                return previous.member_id==m.member_id && rosterNode.Nodes[i].Text==m.display_name && previous.avatar_hash==m.avatar_hash;
+            }).All(matches=>matches))return;
+            channels.BeginUpdate();
+            try{
+                rosterNode.Nodes.Clear();
+                foreach(var m in participants)rosterNode.Nodes.Add(m.display_name).Tag=m;
+                rosterNode.Expand();
+            }finally{channels.EndUpdate();}
         }
         void RefreshChannelTree(ChannelReply listing, Channel current)
         {
@@ -110,17 +268,13 @@ namespace Noise.Desktop
                 sections=sections.Select(s=>new {s.section_id,s.name}),
                 channels=listing.channels.Where(c=>c.accessible).Select(c=>new {c.channel_id,c.name,c.kind,c.section_id,c.icon_hash})
             });
-            if(signature==navSignature) {
-                // Voice ComboBox and tree are rebuilt from separate deserializations; resolve by ID on use.
-                return;
-            }
+            if(signature==navSignature)return;
             var collapsed=new HashSet<string>(channels.Nodes.Cast<TreeNode>().Where(n=>n.Tag==null && !n.IsExpanded).Select(n=>n.Name));
-            var selectedChannel=channels.SelectedNode==null ? null : channels.SelectedNode.Tag as Channel;
-            long active=selectedChannel==null ? (current==null ? 0 : current.channel_id) : selectedChannel.channel_id;
+            long active=current==null ? 0 : current.channel_id;
             channels.Nodes.Clear();
             Action<TreeNodeCollection,IEnumerable<Channel>> add=(nodes,items)=>{
                 foreach(var c in items) {
-                    var n=nodes.Add(c.name); n.Tag=c;
+                    var n=nodes.Add("channel-"+c.channel_id,c.name); n.Tag=c;
                     if(c.channel_id==active) channels.SelectedNode=n;
                 }
             };
@@ -181,42 +335,47 @@ namespace Noise.Desktop
             return Convert.ToBase64String(raw);
         }
         void DisposeWorkspaceImages() {
+            if(portraits!=null){portraits.Dispose();portraits=null;}
             foreach(var image in images.Values) image.Dispose();
             images.Clear(); rtfAvatars.Clear();
         }
         void ClearWorkspace() {
             DisposeWorkspaceImages(); sections=new ChannelSection[0]; availableChannels=new Channel[0]; directory.Clear();
-            navSignature=null; adminButton.Visible=false; identityAvatar.Invalidate();
+            navSignature=null; identityAvatar.Invalidate();
         }
         void RefreshWorkspaceColors() {
-            rtfAvatars.Clear(); lastHistoryRtf=null; channels.Invalidate(); people.Invalidate(); identityAvatar.Invalidate();
+            rtfAvatars.Clear(); lastHistoryRtf=null; channels.Invalidate(); onlineTree.Invalidate(); tiles.Invalidate(true); identityAvatar.Invalidate();
+            if(compose is PlaceholderTextBox) { ((PlaceholderTextBox)compose).Colors=palette; compose.Invalidate(); }
+            if(voiceFooterBar!=null) voiceFooterBar.Invalidate();
+            if(streamHeroTop!=null) streamHeroTop.Invalidate();
+            if(streamHeroBar!=null) streamHeroBar.Invalidate();
+            if(viewSegmented!=null) viewSegmented.Invalidate(true);
             if(page!=null) RenderPage();
         }
         void DrawChannelIcon(Graphics g,Rectangle bounds,Channel c) {
+            DrawChannelIcon(g,bounds,c,palette.Muted);
+        }
+        void DrawChannelIcon(Graphics g,Rectangle bounds,Channel c,Color color) {
             var img=SavedImage(false,c.channel_id,c.icon_hash);
             if(img!=null) {g.DrawImage(img,bounds);return;}
-            TextRenderer.DrawText(g,c.kind=="voice" ? "\uE767" : "#",c.kind=="voice" ? voiceGlyph : Font,bounds,palette.Muted,
-                TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter|TextFormatFlags.NoPadding);
+            StudioIcons.Draw(g,c.kind=="voice" ? "speaker" : "hash",bounds,color,1.75f);
         }
         readonly Font voiceGlyph=new Font("Segoe MDL2 Assets",10);
         void DrawAvatar(Graphics g,Rectangle bounds,Member member) {
             if(member==null || palette==null || bounds.Width<1) return;
             var img=SavedImage(true,member.member_id,member.avatar_hash);
-            if(img!=null) { g.DrawImage(img,bounds); return; }
-            Color[] accents={Color.FromArgb(95,75,111),Color.FromArgb(66,98,93),Color.FromArgb(112,80,54),Color.FromArgb(70,89,120)};
-            using(var b=new SolidBrush(accents[(int)(member.member_id & 3)]))
-            using(var path=Rounded(bounds,Math.Min(12,bounds.Width))) g.FillPath(b,path);
-            var name=member.display_name??"";
-            string initial=name.Length==0 ? "?" : StringInfo.GetNextTextElement(name).ToUpperInvariant();
-            TextRenderer.DrawText(g,initial,Font,bounds,Color.White,TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix);
-        }
-        void DrawPerson(object sender, DrawItemEventArgs e) {
-            if(e.Index<0 || palette==null || e.Index>=people.Items.Count)return;
-            var m=(Member)people.Items[e.Index]; var r=e.Bounds;
-            e.Graphics.Clear(people.BackColor); DrawAvatar(e.Graphics,new Rectangle(2,r.Y+(r.Height-24)/2,24,24),m);
-            TextRenderer.DrawText(e.Graphics,m.display_name,Font,new Rectangle(32,r.Y,Math.Max(1,r.Width-32),r.Height),
-                palette.Text,TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
-            e.DrawFocusRectangle();
+            if(img==null && portraits==null)
+                using(var stream=typeof(ChatForm).Assembly.GetManifestResourceStream("default-portraits"))
+                using(var source=new Bitmap(stream)) portraits=new Bitmap(source);
+            int slot=(int)((Math.Max(1L,member.member_id)-1)%4);
+            var sourceRect=img==null ? new Rectangle(slot*portraits.Height,0,portraits.Height,portraits.Height)
+                                     : new Rectangle(0,0,img.Width,img.Height);
+            var state=g.Save();
+            try {
+                using(var face=new GraphicsPath()){face.AddEllipse(bounds);g.SetClip(face,CombineMode.Intersect);}
+                g.InterpolationMode=InterpolationMode.HighQualityBicubic;
+                g.DrawImage(img??portraits,bounds,sourceRect,GraphicsUnit.Pixel);
+            } finally { g.Restore(state); }
         }
         static string RtfText(string text) {
             var result=new StringBuilder();
@@ -242,32 +401,76 @@ namespace Noise.Desktop
                 bmp.Save(stream,ImageFormat.Bmp);
                 // RTF expects a DIB without the 14-byte BMP file header.
                 var data=stream.ToArray();
-                pic=@"{\pict\dibitmap0\picw32\pich32\picwgoal330\pichgoal330 "+
+                pic=@"{\pict\dibitmap0\picw32\pich32\picwgoal420\pichgoal420 "+
                     BitConverter.ToString(data,14).Replace("-","")+"} ";
                 rtfAvatars[key]=pic; return pic;
             }
         }
-        void RenderWorkspaceHistory() {
-            var rtf=new StringBuilder(@"{\rtf1\ansi\uc1{\fonttbl{\f0 Segoe UI;}}{\colortbl;");
-            rtf.Append(RtfColor(palette.Text)).Append(RtfColor(palette.Muted)).Append(@"}\f0 ");
+        static string FormatBytes(long bytes) {
+            if(bytes<1024) return bytes+" B";
+            if(bytes<1024*1024) return (bytes/1024.0).ToString("0.#")+" KiB";
+            return (bytes/1048576.0).ToString("0.#")+" MiB";
+        }
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="SendMessageW")]
+        static extern IntPtr HistoryScroll(IntPtr handle, int message, IntPtr unused, ref Point point);
+        void RenderWorkspaceHistory(bool preserveScroll = false) {
+            var bodyInk=Palette.Mix(palette.Text,palette.TextSecondary,.22);
+            var rtf=new StringBuilder(@"{\rtf1\ansi\uc1{\fonttbl{\f0 ").Append(RtfText(Font.Name)).Append(@";}}{\colortbl;");
+            rtf.Append(RtfColor(palette.Text)).Append(RtfColor(palette.Muted)).Append(RtfColor(palette.TextDim)).Append(RtfColor(bodyInk)).Append(RtfColor(palette.Tile)).Append(@"}\f0 ");
+            var fileLabels = new List<Attachment>();
             int count=0;
+            DateTime? lastDay=null;
             foreach(var m in page.messages) {
                 if(m.expires_at_ms<=page.server_time_ms+checkedPage.ElapsedMilliseconds)continue;
-                if(count++>0)rtf.Append(@"\par ");
+                var created=DateTimeOffset.FromUnixTimeMilliseconds(m.created_at_ms).LocalDateTime;
+                if(!lastDay.HasValue || lastDay.Value!=created.Date) {
+                    if(count>0)rtf.Append(@"\par ");
+                    string dayLabel=created.Date==DateTime.Today ? "Today" : created.ToString("MMM d, yyyy");
+                    if(!String.IsNullOrEmpty(currentServerLabel.Text)) dayLabel+=" · "+currentServerLabel.Text;
+                    rtf.Append(@"\pard\qc\sb40\sa140\cf2\fs17 ").Append(RtfText(dayLabel)).Append(@"\par ");
+                    lastDay=created.Date;
+                } else if(count>0) {
+                    rtf.Append(@"\par ");
+                }
+                count++;
                 Member author=null;if(m.author_id.HasValue)directory.TryGetValue(m.author_id.Value,out author);
-                rtf.Append(@"\pard\sa36\cf1\fs20 ").Append(RtfAvatar(author)).Append(@"\b ")
-                    .Append(RtfText(author==null ? "Former member" : author.display_name)).Append(@"\b0  \cf2\fs17 ")
-                    .Append(RtfText(DateTimeOffset.FromUnixTimeMilliseconds(m.created_at_ms).LocalDateTime.ToString("g")))
-                    .Append(@"\par\pard\sa100\cf1\fs21 ").Append(RtfText(m.body));
-                foreach(var file in m.attachments) rtf.Append(@"\line\cf2 ").Append(RtfText(file.filename));
+                string role=FormatRoleLabel(author);
+                rtf.Append(@"\pard\ql\tx600\sa20\cf1\fs20 ").Append(RtfAvatar(author)).Append(@"\tab\b ")
+                    .Append(RtfText(author==null ? "Former member" : author.display_name)).Append(@"\b0 ");
+                if(!String.IsNullOrEmpty(role)) rtf.Append(@" \cf2\fs17 ").Append(RtfText(role));
+                rtf.Append(@"  \cf3\fs17 ").Append(RtfText(created.ToString("HH:mm")))
+                    .Append(@"\par\pard\ql\li600\sa180\cf4\fs20 ").Append(RtfText(m.body));
+                foreach(var file in m.attachments) {
+                    ChatPreview preview;
+                    if(chatPreviews.TryGetValue(file.attachment_id, out preview) && !String.IsNullOrEmpty(preview.Rtf))
+                        rtf.Append(@"\line ").Append(preview.Rtf);
+                    rtf.Append(@"\line {\highlight5\cf2\fs17  {\ul ")
+                        .Append(FileLabelToken(fileLabels.Count)).Append(@"}   \cf3 ")
+                        .Append(RtfText(FormatBytes(file.size_bytes))).Append(" }");
+                    fileLabels.Add(file);
+                }
             }
-            if(count==0)rtf.Append(@"\cf2 No messages on this page.");
-            string value=rtf.Append('}').ToString();
+            if(count==0)rtf.Append(@"\pard\ql\cf2\fs20 No messages on this page.");
+            // RichEdit applies the final paragraph's indent when it receives its paragraph mark.
+            string value=rtf.Append(@"\par}").ToString();
             if(value==lastHistoryRtf)return;
+            bool reading = preserveScroll && feed.IsHandleCreated && feed.TextLength > 0 &&
+                feed.GetPositionFromCharIndex(feed.TextLength - 1).Y > feed.ClientSize.Height;
+            var scroll = new Point();
+            int start = feed.SelectionStart, length = feed.SelectionLength;
+            if (reading) HistoryScroll(feed.Handle, 0x4dd, IntPtr.Zero, ref scroll); // EM_GETSCROLLPOS
             feed.Rtf=value;lastHistoryRtf=value;
-            feed.SelectionStart=before==long.MaxValue ? feed.TextLength : 0;feed.ScrollToCaret();
+            BindFileLabels(fileLabels);
+            if (reading) {
+                feed.Select(Math.Min(start, feed.TextLength), Math.Min(length, Math.Max(0, feed.TextLength - start)));
+                HistoryScroll(feed.Handle, 0x4de, IntPtr.Zero, ref scroll); // EM_SETSCROLLPOS
+            } else {
+                feed.SelectionStart=before==long.MaxValue ? feed.TextLength : 0;
+                feed.ScrollToCaret();
+                if (before == long.MaxValue) SendMessage(feed.Handle, 0x115, new IntPtr(7), IntPtr.Zero); // WM_VSCROLL, SB_BOTTOM
+            }
         }
-        sealed class SettingsView : Form
+        sealed partial class SettingsView : Form
         {
             readonly ChatForm app;
             readonly TableLayoutPanel rail=Stack(), page=Stack();
@@ -275,6 +478,8 @@ namespace Noise.Desktop
             readonly Label feedback=LabelFor("");
             readonly Dictionary<string,Button> links=new Dictionary<string,Button>();
             string active;
+            string mediaPage="Microphone";
+            internal Color Accent { get { return app.palette.Link; } }
             long selectedRole;
             int accessRequest;
             bool saving;
@@ -282,66 +487,112 @@ namespace Noise.Desktop
             public SettingsView(ChatForm app,string first)
             {
                 this.app=app; Font=app.Font; Text="Settings · Noise"; Icon=app.Icon;
-                MinimizeBox=false; MaximizeBox=false; ShowInTaskbar=false; StartPosition=FormStartPosition.CenterParent;
-                MinimumSize=new Size(530,430); ClientSize=new Size(710,540); AutoScaleMode=AutoScaleMode.Font;
-                var layout=Grid(2,2);
-                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,152)); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-                layout.RowStyles.Add(new RowStyle(SizeType.Percent,100)); layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                var side=new Panel {Dock=DockStyle.Fill, Tag="rail",Padding=new Padding(12,12,10,12)};
-                side.Controls.Add(rail); layout.Controls.Add(side,0,0); layout.SetRowSpan(side,2);
-                Append(rail,app.WorkspaceLabel("Settings",true));
-                AddLink("Profile"); AddLink("Themes");
-                if(app.IsOwner) {
-                    Append(rail,app.WorkspaceLabel("Server",false));
-                    AddLink("Channels"); AddLink("Sections"); AddLink("Access");
+                FormBorderStyle=FormBorderStyle.None; ShowInTaskbar=false; StartPosition=FormStartPosition.CenterParent;
+                ClientSize=new Size(680,484); AutoScaleMode=AutoScaleMode.Font; Padding=new Padding(1);
+                var layout=Grid(2,3);
+                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,145)); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute,52));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute,27));
+                var top=Grid(2,1); top.Tag="bar";top.Margin=Padding.Empty;top.Padding=new Padding(15,4,8,4);
+                top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100)); top.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,38));
+                top.Controls.Add(app.WorkspaceLabel("Settings",true),0,0);
+                var done=WindowButton("Close settings","\uE8BB");
+                done.Click+=(s,e)=>Close();done.Size=new Size(32,32);done.Dock=DockStyle.None;done.Anchor=AnchorStyles.Right;
+                top.Controls.Add(done,1,0);CancelButton=done;
+                layout.Controls.Add(top,0,0);layout.SetColumnSpan(top,2);
+                var side=new Panel {Dock=DockStyle.Fill, Tag="rail",Padding=new Padding(10,8,8,10),Margin=Padding.Empty,AutoScroll=true};
+                side.Controls.Add(rail); layout.Controls.Add(side,0,1); layout.SetRowSpan(side,2);
+                if(app.currentMember!=null)AddLink("Profile");
+                AddLink("Themes");
+                if(app.currentMember!=null) {
+                    AddLink("Voice & sharing");AddLink("Connection");
+                    bool moderate=app.IsOwner || app.currentMember.rank=="moderator";
+                    if(moderate)Append(rail,app.WorkspaceLabel("Server",false));
+                    if(app.IsOwner){AddLink("Channels");AddLink("Sections");AddLink("Access");}
+                    if(moderate)AddLink("Invites");
                 }
-                scroll.Controls.Add(page); layout.Controls.Add(scroll,1,0);
-                var footer=Grid(2,1); footer.Dock=DockStyle.Fill; footer.AutoSize=true; footer.Padding=new Padding(14,4,14,8);
-                footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100)); footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-                feedback.AutoSize=false;feedback.Dock=DockStyle.Fill;feedback.TextAlign=ContentAlignment.MiddleLeft;feedback.AccessibleName="Settings status";
-                var done=ButtonFor("Done"); done.Click+=(s,e)=>Close(); CancelButton=done;
-                footer.Controls.Add(feedback,0,0);footer.Controls.Add(done,1,0);layout.Controls.Add(footer,1,1);
+                scroll.HandleCreated+=(s,e)=>ThemeScroll(scroll.Handle,app.palette);
+                scroll.Controls.Add(page); layout.Controls.Add(scroll,1,1);
+                feedback.AutoSize=false; feedback.Dock=DockStyle.Fill;feedback.Margin=new Padding(20,0,12,1);
+                feedback.TextAlign=ContentAlignment.MiddleLeft;feedback.AccessibleName="Settings status";feedback.Tag="muted";
+                layout.Controls.Add(feedback,1,2);
                 Controls.Add(layout); FormClosing+=(s,e)=>{if(saving)e.Cancel=true;};
-                ShowPage(links.ContainsKey(first) ? first : "Profile");
+                Resize+=(s,e)=>RoundCorners();RoundCorners();
+                if(Motion.Enabled){Opacity=0;Shown+=(s,e)=>Motion.Reveal(this);}
+                ShowPage(links.ContainsKey(first) ? first : app.currentMember!=null ? "Profile" : "Themes");
+            }
+            void RoundCorners() {
+                if(Width<20||Height<20)return;
+                using(var path=Rounded(new Rectangle(0,0,Width,Height),18)) {
+                    var previous=Region;Region=new Region(path);if(previous!=null)previous.Dispose();
+                }
+            }
+            protected override void OnPaint(PaintEventArgs e) {
+                base.OnPaint(e);
+                if(Width<20||Height<20)return;
+                using(var path=Rounded(new Rectangle(0,0,Width-1,Height-1),18))
+                using(var pen=new Pen(app.palette.Line)) e.Graphics.DrawPath(pen,path);
             }
             void AddLink(string name)
             {
-                var b=ButtonFor(name); b.AutoSize=false; b.Height=32; b.Dock=DockStyle.Top;
+                var b=ButtonFor(name); b.UseMnemonic=false; b.AutoSize=false; b.Height=32; b.Dock=DockStyle.Top;
                 b.TextAlign=ContentAlignment.MiddleLeft;b.Click+=(s,e)=>ShowPage(name); links[name]=b; Append(rail,b);
             }
             void ShowPage(string name)
             {
+                if(active!=name)mediaPage="Microphone";
                 accessRequest++; active=name; feedback.Text=""; scroll.AutoScrollPosition=Point.Empty;
                 page.SuspendLayout();
                 foreach(Control c in page.Controls.Cast<Control>().ToArray())c.Dispose();
                 page.RowStyles.Clear();page.RowCount=0;
-                foreach(var link in links)link.Value.Tag=link.Key==name ? "card":"switch";
-                Append(page,app.WorkspaceLabel(name,true));
+                foreach(var link in links)link.Value.Tag=link.Key==name ? "current-page":"switch";
+                var heading=app.WorkspaceLabel(name,true);heading.Font=new Font(Font.FontFamily,11.25f,FontStyle.Bold);Append(page,heading);
                 if(name=="Profile")Profile();
                 if(name=="Themes")Themes();
                 if(name=="Channels")Channels();
                 if(name=="Sections")Sections();
                 if(name=="Access")LoadAccess();
+                if(name=="Invites")InviteModeration();
+                if(name=="Connection")Connection();
+                if(name=="Voice & sharing")MediaPage();
                 page.ResumeLayout(true); app.PaintControls(this,app.palette.Canvas);
             }
+            void MediaPage() {
+                var sections=new FlowLayoutPanel {AutoSize=true,Dock=DockStyle.Top,Margin=new Padding(0,0,0,8),AccessibleName="Voice and sharing categories"};
+                foreach(string item in new[]{"Microphone","Playback","Screen sharing"}){
+                    var b=ButtonFor(item);b.Tag=item==mediaPage?"media-selected":"media-tab";
+                    b.AccessibleDescription=item==mediaPage?"Current category":null;
+                    b.Margin=new Padding(0,0,4,0);b.Padding=new Padding(8,3,8,3);
+                    b.Click+=(s,e)=>{if(mediaPage==item)return;mediaPage=item;ShowPage("Voice & sharing");
+                        page.Controls.OfType<FlowLayoutPanel>().First().Controls.Cast<Button>().First(x=>x.Text==item).Focus();};
+                    sections.Controls.Add(b);
+                }
+                Append(page,sections);
+                if(mediaPage=="Microphone")Append(page,app.BuildVoiceFields());
+                else if(mediaPage=="Playback")Append(page,app.PlaybackFields());
+                else Append(page,app.ShareFields());
+            }
             void Field(string name,Control c) {
+                var input=c as TextBox;
+                if(input!=null){app.EntryInput(page,name,input,false);return;}
                 Append(page,app.WorkspaceLabel(name,false)); c.AccessibleName=name; c.Dock=DockStyle.Top; Append(page,c);
             }
             Button ActionButton(string name,bool primary) {
                 var b=ButtonFor(name); b.Margin=new Padding(0,8,4,5);if(primary)b.Tag="primary";Append(page,b);return b;
             }
             void Save(Button b,Func<Task> write,string message) {
-                b.Click+=async(s,e)=>{
-                    if(saving)return; saving=true; page.Enabled=rail.Enabled=false; feedback.Text="Saving…";
-                    try {
-                        await write();
-                        await app.RefreshHost();
-                        ShowPage(active);feedback.Text=message;
-                    }
-                    catch(SessionEnded ex){saving=false;Close();app.CloseMember();app.status.Text=ex.Message;}
-                    catch(Exception ex){feedback.Text=ex.Message;}
-                    finally{saving=false;if(!IsDisposed){page.Enabled=rail.Enabled=true;}}
-                };
+                b.Click+=(s,e)=>WriteSetting(write,message,()=>ShowPage(active),null);
+            }
+            async void WriteSetting(Func<Task> write,string message,Action success,Action rollback) {
+                if(saving)return; saving=true; page.Enabled=rail.Enabled=false; feedback.Text="Saving…";
+                try {
+                    await write();
+                    await app.RefreshHost();
+                    if(!IsDisposed){success();feedback.Text=message;}
+                }
+                catch(SessionEnded ex){saving=false;Close();app.CloseMember();app.status.Text=ex.Message;}
+                catch(Exception ex){if(!IsDisposed){if(rollback!=null)rollback();feedback.Text=ex.Message;}}
+                finally{saving=false;if(!IsDisposed){page.Enabled=rail.Enabled=true;}}
             }
             static string NameOf(TextBox field) {
                 string name=field.Text.Trim();
@@ -357,10 +608,16 @@ namespace Noise.Desktop
             void Profile()
             {
                 var nickname=new TextBox {Text=app.currentMember.display_name,MaxLength=32};
-                Field("Server nickname",nickname);
                 var picture=new ImagePicker(app,true);
                 picture.Set(app.currentMember,null);Field("Avatar",picture);
-                Save(ActionButton("Save profile",true),async()=>{
+                Field("Server nickname",nickname);
+                var saveProfile=ActionButton("Save profile",true);
+                Action dirty=()=>{
+                    bool changedImage=picture.Payload!=null && (picture.Payload.Length>0 || !String.IsNullOrEmpty(app.currentMember.avatar_hash));
+                    saveProfile.Enabled=nickname.Text.Trim().Length>0 && (nickname.Text.Trim()!=app.currentMember.display_name || changedImage);
+                };
+                nickname.TextChanged+=(s,e)=>dirty();picture.ImageChanged+=(s,e)=>dirty();dirty();
+                Save(saveProfile,async()=>{
                     var patch=new Dictionary<string,object>{{"op","set_profile"}};
                     string name=NameOf(nickname);
                     if(name!=app.currentMember.display_name)patch["display_name"]=name;
@@ -368,16 +625,41 @@ namespace Noise.Desktop
                     if(patch.Count>1)await app.client.Call<object>(app.membership,"account",patch);
                 },"Profile saved.");
             }
+            void Connection()
+            {
+                var server=DescribeServer(app.membership);
+                if(server==null)return;
+                Field("Current server",LabelFor(app.currentServerLabel.Text));
+                if(app.currentServerLabel.Text!=server.Address)Field("Address",LabelFor(server.Address));
+                var leave=ActionButton("Disconnect from server",false);
+                Append(page,LabelFor("Your membership stays saved on this device."));
+                leave.Click+=(s,e)=>{if(app.CanLeaveServer(this)){Close();app.CloseMember();}};
+            }
             void Themes()
             {
-                var choices=Choice("Theme"); choices.Items.AddRange(builtIns);
-                choices.Items.AddRange(app.appearance.Themes.Select(t=>t.Name).ToArray());choices.SelectedItem=app.appearance.Selected;
-                Field("Color theme",choices);
-                choices.SelectedIndexChanged+=(s,e)=>{app.ApplyTheme((string)choices.SelectedItem,true);ShowPage("Themes");};
-                var create=ActionButton("Create custom theme",false);
+                var cards=Grid(2,0);cards.Margin=Padding.Empty;cards.Dock=DockStyle.Top;cards.AutoSize=true;
+                cards.AccessibleName="Theme";cards.AccessibleRole=AccessibleRole.Grouping;
+                for(int c=0;c<2;c++)cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));
+                Append(page,cards);
+                var create=ActionButton("New theme",false);
                 create.Click+=(s,e)=>{app.EditTheme(null,this);ShowPage("Themes");};
-                var custom=app.appearance.Themes.FirstOrDefault(t=>t.Name==app.appearance.Selected);
-                if(custom!=null)ActionButton("Edit selected theme",false).Click+=(s,e)=>{app.EditTheme(custom,this);ShowPage("Themes");};
+                var edit=ActionButton("Edit theme",false);
+                edit.Visible=app.appearance.Themes.Any(t=>t.Name==app.appearance.Selected);
+                edit.Click+=(s,e)=>{app.EditTheme(app.appearance.Themes.First(t=>t.Name==app.appearance.Selected),this);ShowPage("Themes");};
+                int index=0;
+                foreach(string name in builtIns.Concat(app.appearance.Themes.Select(t=>t.Name))) {
+                    var custom=app.appearance.Themes.FirstOrDefault(t=>t.Name==name);
+                    var card=new ThemeCard(app,name,Palette.For(name,custom));
+                    card.TabIndex=index;card.Checked=app.appearance.Selected==name;
+                    if(index%2==0){cards.RowCount++;cards.RowStyles.Add(new RowStyle(SizeType.Absolute,98));}
+                    cards.Controls.Add(card,index%2,index/2);index++;
+                    card.CheckedChanged+=(s,e)=>{
+                        if(!card.Checked)return;
+                        app.ApplyTheme(card.Text,true);ThemeScroll(scroll.Handle,app.palette);
+                        app.PaintControls(this,app.palette.Canvas);edit.Visible=custom!=null;
+                        Invalidate(true);
+                    };
+                }
             }
             async void LoadAccess()
             {
@@ -441,11 +723,15 @@ namespace Noise.Desktop
             }
             void Channels()
             {
-                var name=new TextBox {MaxLength=64};Field("New channel name",name);
-                var kind=Choice("Channel type");kind.Items.AddRange(new[]{"Text","Voice"});kind.SelectedIndex=0;Field("Channel type",kind);
-                var section=SectionChoice(null);Field("Section",section);
-                var restricted=new CheckBox {Text="Private channel",AutoSize=true};Append(page,restricted);
-                var art=new ImagePicker(app,false); art.Set(null,new Channel {kind="text"});Field("New channel icon",art);
+                var name=new TextBox {MaxLength=64};Field("Channel name",name);
+                var kind=Choice("Type");kind.Items.AddRange(new[]{"Text","Voice"});kind.SelectedIndex=0;
+                var section=SectionChoice(null);
+                var pair=Grid(2,2);pair.AutoSize=true;pair.Margin=Padding.Empty;pair.Dock=DockStyle.Top;
+                pair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));pair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));
+                pair.Controls.Add(app.WorkspaceLabel("Type",false),0,0);pair.Controls.Add(app.WorkspaceLabel("Section",false),1,0);
+                pair.Controls.Add(kind,0,1);pair.Controls.Add(section,1,1);Append(page,pair);
+                var art=new ImagePicker(app,false); art.Set(null,new Channel {kind="text"});Field("Channel icon",art);art.AccessibleName="New channel icon";
+                var restricted=new ThemedCheck {Text="Private channel",AutoSize=true};Append(page,restricted);
                 kind.SelectedIndexChanged+=(s,e)=>art.SetKind(kind.SelectedIndex==0?"text":"voice");
                 Save(ActionButton("Create channel",true),()=>{
                     var command=new Dictionary<string,object>{{"op","create_channel"},{"name",NameOf(name)},
@@ -454,47 +740,118 @@ namespace Noise.Desktop
                     return app.client.Call<object>(app.membership,"account",command);
                 },"Channel created.");
                 if(app.availableChannels.Length==0)return;
-                Append(page,app.WorkspaceLabel("Edit channel",true));
+                Append(page,app.WorkspaceLabel("Manage a channel",true));
                 var channels=Choice("Channel to edit");channels.Items.AddRange(app.availableChannels);channels.SelectedIndex=0;
                 Field("Channel to edit",channels);
                 Channel first=(Channel)channels.SelectedItem; var move=SectionChoice(first.section_id);Field("Move to section",move);
                 var selectedIcon=new ImagePicker(app,false);selectedIcon.Set(null,first);Field("Channel icon",selectedIcon);
-                channels.SelectedIndexChanged+=(s,e)=>{
-                    var c=(Channel)channels.SelectedItem;
+                Func<Channel> current=()=>app.availableChannels.FirstOrDefault(c=>c.channel_id==((Channel)channels.SelectedItem).channel_id);
+                Action sync=()=>{
+                    var c=current();if(c==null){ShowPage("Channels");return;}
                     move.SelectedItem=app.sections.FirstOrDefault(x=>x.section_id==c.section_id);
                     if(move.SelectedIndex<0)move.SelectedIndex=0;
                     selectedIcon.Set(null,c);
                 };
-                Save(ActionButton("Save channel section",false),()=>app.client.Call<object>(app.membership,"account",
-                    new {op="set_channel_section",channel_id=((Channel)channels.SelectedItem).channel_id,section_id=SectionId(move)}),"Channel section saved.");
-                Save(ActionButton("Save channel icon",false),()=>{
-                    if(selectedIcon.Payload==null)throw new ArgumentException("Choose an image or use the default icon.");
-                    return app.client.Call<object>(app.membership,"account",new {op="set_channel_icon",channel_id=((Channel)channels.SelectedItem).channel_id,rgba=selectedIcon.Payload});
-                },"Channel icon saved.");
+                channels.SelectedIndexChanged+=(s,e)=>sync();
+                move.SelectionChangeCommitted+=(s,e)=>{
+                    var c=current();var destination=SectionId(move);
+                    if(c==null || c.section_id==destination)return;
+                    WriteSetting(()=>app.client.Call<object>(app.membership,"account",
+                        new {op="set_channel_section",channel_id=c.channel_id,section_id=destination}),"Channel moved.",sync,sync);
+                };
+                selectedIcon.ImageChanged+=(s,e)=>{
+                    var c=current();if(c==null)return;
+                    string image=selectedIcon.Payload;
+                    WriteSetting(()=>app.client.Call<object>(app.membership,"account",
+                        new {op="set_channel_icon",channel_id=c.channel_id,rgba=image}),"Channel icon updated.",sync,sync);
+                };
             }
         }
-        sealed class ImagePicker : FlowLayoutPanel
+        sealed class ThemeCard : RadioButton
+        {
+            readonly ChatForm app;
+            readonly Palette sample;
+            readonly Palette systemLight,systemDark;
+            public ThemeCard(ChatForm app,string name,Palette sample) {
+                this.app=app;this.sample=sample;Text=AccessibleName=name;
+                if(name=="System"){
+                    systemLight=Palette.For("Light",null);systemDark=Palette.For("Dark",null);
+                    AccessibleDescription="Follow this device’s light or dark appearance";
+                }
+                Appearance=System.Windows.Forms.Appearance.Button;AutoSize=false;Dock=DockStyle.Fill;
+                Margin=new Padding(0,0,9,9);Cursor=Cursors.Hand;
+                SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer,true);
+            }
+            static void Shape(Graphics g,Rectangle bounds,Color fill,int radius, Color? stroke) {
+                using(var shape=Rounded(bounds,radius*2))using(var brush=new SolidBrush(fill)){
+                    g.FillPath(brush,shape);
+                    if(stroke.HasValue)using(var pen=new Pen(stroke.Value))g.DrawPath(pen,shape);
+                }
+            }
+            protected override void OnPaint(PaintEventArgs e) {
+                if(Width<60||Height<70)return;
+                var g=e.Graphics;var p=app.palette;g.SmoothingMode=SmoothingMode.AntiAlias;g.Clear(Parent.BackColor);
+                Shape(g,new Rectangle(2,2,Width-5,Height-5),p.Raised,8,Checked?p.Link:p.Line);
+                if(Focused && ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(5,5,Width-11,Height-11),p.Text,p.Raised);
+                int x=11,y=11,w=Width-22,h=48;
+                if(systemLight!=null){
+                    int half=(w-4)/2;
+                    DrawSample(g,x,y,half,h,systemLight);DrawSample(g,x+half+4,y,w-half-4,h,systemDark);
+                }else DrawSample(g,x,y,w,h,sample);
+                var caption=new Rectangle(x,y+h+3,w-20,Height-y-h-8);
+                TextRenderer.DrawText(g,Text,Font,caption,p.Text,TextFormatFlags.NoPadding|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
+                if(Checked)using(var pen=new Pen(p.Link,2)){
+                    int dx=Width-27,dy=caption.Top+caption.Height/2;g.DrawLines(pen,new[]{new Point(dx,dy),new Point(dx+3,dy+3),new Point(dx+10,dy-4)});
+                }
+            }
+            static void DrawSample(Graphics g,int x,int y,int w,int h,Palette sample) {
+                var rect=new Rectangle(x,y,w,h);
+                using(var clip=Rounded(rect,8)){
+                    var state=g.Save();g.SetClip(clip);
+                    using(var body=new SolidBrush(sample.Canvas))g.FillRectangle(body,rect);
+                    using(var side=new SolidBrush(sample.Bar))g.FillRectangle(side,x,y,w*24/100,h);
+                    g.Restore(state);
+                    using(var pen=new Pen(sample.Line))g.DrawPath(pen,clip);
+                }
+                int[] left={5,5,29,29,29},top={11,21,11,23,33},width={14,14,28,55,37};
+                var faded=Palette.Mix(sample.Canvas,sample.Text,.24);
+                Color[] ink={sample.Accent,Palette.Mix(sample.Bar,sample.Text,.28),Palette.Mix(sample.Canvas,sample.Text,.62),faded,faded};
+                for(int i=0;i<ink.Length;i++)Shape(g,new Rectangle(x+w*left[i]/100,y+top[i],w*width[i]/100,4),ink[i],2,null);
+            }
+        }
+        sealed class ImagePicker : TableLayoutPanel
         {
             readonly ChatForm app;
             readonly bool avatar;
-            readonly PictureBox preview=new PictureBox {Size=new Size(38,38),Margin=new Padding(0,0,9,0)};
+            readonly PictureBox preview=new PictureBox {Size=new Size(40,40),Margin=new Padding(0,0,9,0)};
             readonly Label error=LabelFor("");
+            readonly Button clear=ButtonFor("Use default");
             Bitmap replacement;
             Member member;Channel channel;
             public string Payload {get;private set;}
+            public event EventHandler ImageChanged;
             public ImagePicker(ChatForm app,bool avatar) {
                 this.app=app;this.avatar=avatar;AutoSize=true; Dock=DockStyle.Top;
-                var pick=ButtonFor("Choose image…");var clear=ButtonFor("Use default");
+                var pick=ButtonFor("Choose image…");
                 preview.AccessibleName=avatar?"Avatar preview":"Channel icon preview"; preview.Paint+=Draw;
                 pick.Click+=(s,e)=>ChooseFile();clear.Click+=(s,e)=>Change("",null);
-                Controls.Add(preview);Controls.Add(pick);Controls.Add(clear);SetFlowBreak(clear,true);
-                error.Visible=false;error.AutoSize=true;Controls.Add(error);
+                ColumnCount=2;RowCount=2;Margin=Padding.Empty;AutoSizeMode=AutoSizeMode.GrowAndShrink;
+                RowStyles.Add(new RowStyle(SizeType.AutoSize));RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+                var actions=new FlowLayoutPanel {AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,Dock=DockStyle.Top,Margin=Padding.Empty};
+                actions.Controls.Add(pick);actions.Controls.Add(clear);
+                Controls.Add(preview,0,0);SetRowSpan(preview,2);Controls.Add(actions,1,0);
+                error.AutoSize=true;error.Anchor=AnchorStyles.Left|AnchorStyles.Top;error.Tag="muted";error.Margin=new Padding(0,0,0,3);Controls.Add(error,1,1);
             }
             public void Set(Member m,Channel c) {member=m;channel=c;Change(null,null);}
             public void SetKind(string kind) {if(channel!=null){channel.kind=kind;preview.Invalidate();}}
             void Change(string value,Bitmap image) {
                 if(replacement!=null)replacement.Dispose();replacement=image;
-                Payload=value;error.Visible=false;preview.Invalidate();
+                Payload=value;preview.Invalidate();
+                string savedHash=avatar ? (member==null?null:member.avatar_hash) : (channel==null?null:channel.icon_hash);
+                clear.Enabled=image!=null || (value==null && !String.IsNullOrEmpty(savedHash));
+                error.Text=(clear.Enabled ? "Custom " : "Using default ")+(avatar ? "avatar" : "icon");
+                if(value!=null && ImageChanged!=null)ImageChanged(this,EventArgs.Empty);
             }
             protected override void Dispose(bool disposing) {
                 if(disposing && replacement!=null){replacement.Dispose();replacement=null;}
@@ -502,6 +859,12 @@ namespace Noise.Desktop
             }
             void Draw(object sender,PaintEventArgs e) {
                 var bounds=preview.ClientRectangle;
+                bounds.Width--;bounds.Height--;
+                e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+                using(var path=Rounded(bounds,12))
+                using(var fill=new SolidBrush(app.palette.Raised))
+                using(var pen=new Pen(app.palette.Line)){e.Graphics.FillPath(fill,path);e.Graphics.DrawPath(pen,path);}
+                bounds.Inflate(-5,-5);
                 if(replacement!=null){e.Graphics.DrawImage(replacement,bounds);return;}
                 if(avatar && member!=null) app.DrawAvatar(e.Graphics,bounds,Payload=="" ?
                     new Member {member_id=member.member_id,display_name=member.display_name}:member);
@@ -537,10 +900,19 @@ namespace Noise.Desktop
             }
         }
         void OpenSettings(string pageName) {
-            if(membership==null || settingsOpen || busy)return;
+            if(settingsOpen || busy || (membership==null && pageName!="Themes"))return;
             settingsOpen=true;
-            try {using(var dialog=new SettingsView(this,pageName))dialog.ShowDialog(this);}
+            try {
+                using(var dialog=new SettingsView(this,pageName))ShowWorkspaceDialog(dialog);
+            }
             finally{settingsOpen=false;}
+        }
+        void ShowWorkspaceDialog(Form dialog) {
+            using(var backdrop=new Form {FormBorderStyle=FormBorderStyle.None,ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,
+                Bounds=RectangleToScreen(ClientRectangle),BackColor=Color.Black,Opacity=.38}) {
+                backdrop.Show(this);
+                dialog.ShowDialog(backdrop);
+            }
         }
     }
 }

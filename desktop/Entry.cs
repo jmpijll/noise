@@ -82,6 +82,7 @@ namespace Noise.Desktop
             entryStatus.Margin = new Padding(0,8,0,0); Append(welcome,entryStatus);
             status.TextChanged += (s,e) => {
                 if (membership == null) { entryStatus.Text = status.Text; entryStatus.Visible = status.Text.Length > 0; }
+                status.Visible = membership != null && status.Text.Length > 0;
             };
         }
         TableLayoutPanel EntryPage(EntryMode mode)
@@ -90,7 +91,7 @@ namespace Noise.Desktop
         }
         void EntryInput(TableLayoutPanel page, string caption, TextBox field, bool browse)
         {
-            var label = LabelFor(caption); label.Font = new Font(Font,FontStyle.Bold);
+            var label = WorkspaceLabel(caption,false);
             label.Margin = new Padding(0,0,0,5); Append(page,label);
             field.AccessibleName = caption; field.BorderStyle = BorderStyle.None;
             field.Anchor = AnchorStyles.Left | AnchorStyles.Right; field.Margin = Padding.Empty;
@@ -151,50 +152,265 @@ namespace Noise.Desktop
             path.AddArc(bounds.Left,bounds.Bottom-diameter,diameter,diameter,90,90);
             path.CloseFigure(); return path;
         }
+        static void RoundSurface(Form surface,int radius) {
+            Action resize=()=>{
+                if(surface.Width<=radius*2 || surface.Height<=radius*2)return;
+                using(var path=Rounded(new Rectangle(0,0,surface.Width,surface.Height),radius*2)){
+                    var old=surface.Region;surface.Region=new Region(path);if(old!=null)old.Dispose();
+                }
+            };
+            surface.SizeChanged+=(s,e)=>resize();resize();
+        }
+        sealed class GainSlider : TrackBar
+        {
+            public Palette Colors;
+            public GainSlider(){
+                AutoSize=false;Height=24;Dock=DockStyle.Top;TickStyle=TickStyle.None;
+                SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer,true);
+            }
+            protected override void OnPaint(PaintEventArgs e){
+                if(Colors==null || Width<20){base.OnPaint(e);return;}
+                var g=e.Graphics;var bg=Parent==null ? BackColor : Parent.BackColor;
+                g.Clear(bg);g.SmoothingMode=SmoothingMode.AntiAlias;
+                int y=Height/2, x=9+(Width-18)*(Value-Minimum)/Math.Max(1,Maximum-Minimum);
+                using(var line=new Pen(Palette.Mix(bg,Colors.Text,.14),4){StartCap=LineCap.Round,EndCap=LineCap.Round})g.DrawLine(line,9,y,Width-9,y);
+                var ink=Enabled?Colors.Link:Colors.Muted;
+                using(var line=new Pen(ink,4){StartCap=LineCap.Round,EndCap=LineCap.Round})g.DrawLine(line,9,y,Math.Max(9,x),y);
+                using(var thumb=new SolidBrush(ink))g.FillEllipse(thumb,x-6,y-6,12,12);
+                using(var ring=new Pen(bg,1.5f))g.DrawEllipse(ring,x-6,y-6,12,12);
+                if(Focused && ShowFocusCues)ControlPaint.DrawFocusRectangle(g,Rectangle.Inflate(ClientRectangle,-1,-1),ForeColor,BackColor);
+            }
+        }
+        sealed class PlaceholderTextBox : TextBox
+        {
+            public string Placeholder = "";
+            public Palette Colors;
+            protected override void WndProc(ref System.Windows.Forms.Message m)
+            {
+                base.WndProc(ref m);
+                const int WM_PAINT = 0x0F;
+                if (m.Msg == WM_PAINT && TextLength == 0 && !String.IsNullOrEmpty(Placeholder) && Colors != null) {
+                    using (var g = Graphics.FromHwnd(Handle)) {
+                        var rect = new Rectangle(1, 0, Math.Max(1, ClientSize.Width - 2), ClientSize.Height);
+                        TextRenderer.DrawText(g, Placeholder, Font, rect, Colors.Muted,
+                            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                    }
+                }
+            }
+        }
         sealed class EntryField : TableLayoutPanel
         {
+            public Palette Colors;
             protected override void OnPaintBackground(PaintEventArgs e)
             {
                 if (Width < 16 || Height < 16) { base.OnPaintBackground(e); return; }
-                var form = FindForm() as ChatForm;
                 e.Graphics.Clear(Parent.BackColor); e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var path = Rounded(new Rectangle(1,1,Width-3,Height-3),12))
+                var border = Colors == null ? ForeColor : ContainsFocus ? Palette.Mix(BackColor, Colors.Link, .55) : Colors.Line;
+                using (var path = Rounded(new Rectangle(0, 0, Width - 1, Height - 1), 14))
                 using (var fill = new SolidBrush(BackColor))
-                using (var line = new Pen(form == null || form.palette == null ? ForeColor :
-                    ContainsFocus ? form.palette.Link : form.palette.Line, ContainsFocus ? 2 : 1)) {
-                    e.Graphics.FillPath(fill,path); e.Graphics.DrawPath(line,path);
+                using (var line = new Pen(border, 1f)) {
+                    e.Graphics.FillPath(fill, path); e.Graphics.DrawPath(line, path);
                 }
+            }
+        }
+        sealed class ThemedChoice : ComboBox
+        {
+            public Palette Colors;
+            public ThemedChoice()
+            {
+                DropDownStyle=ComboBoxStyle.DropDownList;DrawMode=DrawMode.OwnerDrawFixed;ItemHeight=30;
+                MaxDropDownItems=8;
+                SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer,true);
+            }
+            int committedIndex;
+            bool FinishBrowse(Keys key)
+            {
+                if ((key!=Keys.Escape && key!=Keys.Enter) || !DroppedDown) return false;
+                int result=key==Keys.Escape ? committedIndex : SelectedIndex;
+                DroppedDown=false;
+                if (result>=-1 && result<Items.Count) SelectedIndex=result;
+                Invalidate();
+                if(key==Keys.Enter)OnSelectionChangeCommitted(EventArgs.Empty);
+                return true;
+            }
+            protected override bool ProcessCmdKey(ref System.Windows.Forms.Message msg, Keys keyData)
+            {
+                if(FinishBrowse(keyData))return true;
+                return base.ProcessCmdKey(ref msg,keyData);
+            }
+            protected override void WndProc(ref System.Windows.Forms.Message msg)
+            {
+                const int WM_KEYDOWN=0x100;
+                if(msg.Msg==WM_KEYDOWN && FinishBrowse((Keys)msg.WParam.ToInt32()))return;
+                base.WndProc(ref msg);
+            }
+            protected override void OnDropDown(EventArgs e) {
+                committedIndex=SelectedIndex;if(Colors!=null)ThemeListWindow(this,Colors);base.OnDropDown(e);Invalidate();
+            }
+            protected override void OnDropDownClosed(EventArgs e) {
+                base.OnDropDownClosed(e); Invalidate();
+            }
+            protected override void OnDrawItem(DrawItemEventArgs e)
+            {
+                if(e.Index<0 || e.Index>=Items.Count)return;
+                bool selected=(e.State & DrawItemState.Selected)!=0;
+                var surface=Colors==null ? BackColor : Colors.Raised;
+                using(var brush=new SolidBrush(surface))e.Graphics.FillRectangle(brush,e.Bounds);
+                var row=Rectangle.Inflate(e.Bounds,-3,-1);
+                if(selected && row.Width>10 && row.Height>10)
+                    using(var path=Rounded(row,10))
+                    using(var brush=new SolidBrush(Colors==null ? SystemColors.ControlLight : Palette.Mix(surface,Colors.Text,.09)))e.Graphics.FillPath(brush,path);
+                var label=e.Bounds;label.Width-=27;
+                DrawValue(e.Graphics,label,GetItemText(Items[e.Index]));
+                if(e.Index==committedIndex){
+                    int x=row.Right-19,y=row.Top+row.Height/2;
+                    e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+                    using(var pen=new Pen(Colors==null ? ForeColor : Colors.Link,1.8f))
+                        e.Graphics.DrawLines(pen,new[]{new Point(x,y),new Point(x+4,y+4),new Point(x+11,y-4)});
+                }
+            }
+            void DrawValue(Graphics g,Rectangle bounds,string value)
+            {
+                bounds.Inflate(-8,0);
+                TextRenderer.DrawText(g,value,Font,bounds,Enabled ? ForeColor : SystemColors.GrayText,
+                    TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix|TextFormatFlags.EndEllipsis|TextFormatFlags.SingleLine);
+            }
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g=e.Graphics;
+                if(Width<20||Height<12){base.OnPaint(e);return;}
+                g.Clear(Parent==null ? BackColor : Parent.BackColor);g.SmoothingMode=SmoothingMode.AntiAlias;
+                var bounds=Rectangle.Inflate(ClientRectangle,-1,-1);
+                using(var path=Rounded(bounds,12))
+                using(var fill=new SolidBrush(BackColor))
+                using(var edge=new Pen(Colors==null ? ForeColor : Focused ? Colors.Link : Colors.Line,Focused ? 2 : 1)) {
+                    g.FillPath(fill,path);g.DrawPath(edge,path);
+                }
+                int x=Width-17,y=Height/2-2;
+                using(var pen=new Pen(Colors==null ? ForeColor : Colors.Muted,1.5f))
+                    g.DrawLines(pen,DroppedDown ? new[]{new Point(x-4,y+4),new Point(x,y),new Point(x+4,y+4)} : new[]{new Point(x-4,y),new Point(x,y+4),new Point(x+4,y)});
+                bounds.Width-=24;
+                var displayed=DroppedDown && committedIndex>=0 && committedIndex<Items.Count ? Items[committedIndex] : SelectedItem;
+                DrawValue(g,bounds,GetItemText(displayed));
             }
         }
         sealed class EntryButton : Button
         {
+            public string LeadingIcon, TrailingIcon;
+            public bool CompactRadius, SoftWhenDisabled, ServerChevron;
             bool hot, pressed;
-            protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hot = true; Invalidate(); }
-            protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = false; Invalidate(); }
+            Timer hoverTimer;
+            readonly System.Diagnostics.Stopwatch hoverTime = new System.Diagnostics.Stopwatch();
+            double hover, from;
+            void SetHover(bool next) {
+                hot = next;
+                if (SystemInformation.HighContrast || !Motion.Enabled) {
+                    if (hoverTimer != null) hoverTimer.Stop();
+                    hover = next ? 1 : 0; Invalidate(); return;
+                }
+                from = hover; hoverTime.Restart();
+                if (hoverTimer == null) {
+                    hoverTimer = new Timer { Interval = 16 };
+                    hoverTimer.Tick += (s, e) => {
+                        double t = Math.Min(1, hoverTime.Elapsed.TotalMilliseconds / 100);
+                        hover = from + ((hot ? 1 : 0) - from) * t * (2 - t); Invalidate();
+                        if (t == 1) hoverTimer.Stop();
+                    };
+                }
+                hoverTimer.Start();
+            }
+            protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); SetHover(true); }
+            protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); SetHover(false); }
+            protected override void Dispose(bool disposing) {
+                if (disposing && hoverTimer != null) hoverTimer.Dispose();
+                base.Dispose(disposing);
+            }
             protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); pressed = e.Button == MouseButtons.Left; Invalidate(); }
             protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); pressed = false; Invalidate(); }
             protected override void OnPaint(PaintEventArgs e)
             {
                 if (Width < 16 || Height < 16) { base.OnPaint(e); return; }
-                var outside=Parent==null ? BackColor : Parent.BackColor;
-                var visual=pressed && hot ? ControlPaint.Dark(BackColor,.1f) : hot ? ControlPaint.Light(BackColor,.12f) : BackColor;
-                e.Graphics.Clear(outside); e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
-                var bounds=new Rectangle(0,0,Width-1,Height-1);
-                using(var path=Rounded(bounds,12))
-                using(var fill=new SolidBrush(Enabled ? visual : outside)) {
-                    e.Graphics.FillPath(fill,path);
-                    if(FlatAppearance.BorderSize>0 && Tag as string!="primary") {
-                        using(var pen=new Pen(FlatAppearance.BorderColor)) e.Graphics.DrawPath(pen,path);
+                var app = FindForm() as ChatForm;
+                var theme = app == null ? null : app.palette;
+                var role = Tag as string;
+                var outside = Parent == null ? BackColor : Parent.BackColor;
+                bool isServer = role == "server", isActiveServer = role == "active-server", isAddServer = role == "add-server";
+                bool tile = isServer || isActiveServer || isAddServer;
+                Color baseFill = BackColor;
+                Color ink = Enabled ? ForeColor : (theme == null ? SystemColors.GrayText : theme.TextDim);
+                if (isAddServer && theme != null) {
+                    baseFill = hot ? theme.Tile : outside;
+                    ink = hot ? theme.Text : theme.Muted;
+                } else if (isServer && theme != null) {
+                    baseFill = hot ? theme.TileHover : theme.Tile;
+                    ink = hot ? theme.Text : theme.TextSecondary;
+                } else if (SoftWhenDisabled && !Enabled && theme != null) {
+                    baseFill = Palette.Mix(outside, theme.Accent, .22);
+                    ink = Palette.Mix(baseFill, theme.Text, .45);
+                }
+                var visual = !Enabled ? (SoftWhenDisabled ? baseFill : outside)
+                    : pressed && hot ? ControlPaint.Dark(baseFill, .1f)
+                    : isActiveServer || role == "primary" ? Palette.Mix(baseFill, Color.White, .08 * hover)
+                    : Palette.Mix(baseFill, ForeColor, .08 * hover);
+                e.Graphics.Clear(outside); e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                var bounds = new Rectangle(0, 0, Width - 1, Height - 1);
+                int diameter = tile ? 18 : CompactRadius ? 10 : 12;
+                using (var path = Rounded(bounds, diameter))
+                using (var fill = new SolidBrush(visual)) {
+                    e.Graphics.FillPath(fill, path);
+                    if (role == "current-page") {
+                        var host = FindForm() as SettingsView;
+                        if (host != null) using (var bar = new SolidBrush(host.Accent)) e.Graphics.FillRectangle(bar, 2, 7, 2, Height - 14);
+                    }
+                    if (isAddServer && theme != null) {
+                        using (var pen = new Pen(hot ? theme.Line : theme.Line)) {
+                            if (!hot) pen.DashStyle = DashStyle.Dash;
+                            e.Graphics.DrawPath(pen, path);
+                        }
+                    } else if (isServer && theme != null) {
+                        using (var pen = new Pen(hot ? theme.Line : theme.Hairline)) e.Graphics.DrawPath(pen, path);
+                    } else if (FlatAppearance.BorderSize > 0 && role != "primary" && !isActiveServer && !SoftWhenDisabled) {
+                        using (var pen = new Pen(FlatAppearance.BorderColor)) e.Graphics.DrawPath(pen, path);
                     }
                 }
-                var flags=TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.SingleLine;
-                if(TextAlign==ContentAlignment.MiddleLeft)flags|=TextFormatFlags.Left;
-                else flags|=TextFormatFlags.HorizontalCenter;
-                if(!ShowKeyboardCues)flags|=TextFormatFlags.HidePrefix;
-                TextRenderer.DrawText(e.Graphics,Text,Font,Rectangle.Inflate(ClientRectangle,-Math.Max(4,Padding.Left),0),
-                    Enabled ? ForeColor : SystemColors.GrayText,flags);
+                if (isAddServer) {
+                    StudioIcons.Draw(e.Graphics, "plus", new Rectangle((Width - 15) / 2, (Height - 15) / 2, 15, 15), ink, 1.9f);
+                } else if (ServerChevron) {
+                    var textFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+                    var measured = TextRenderer.MeasureText(e.Graphics, Text, Font, new Size(Math.Max(1, Width - 22), Height), textFlags);
+                    int textW = Math.Min(measured.Width, Math.Max(1, Width - 22));
+                    TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(4, 0, textW + 2, Height), ink, textFlags);
+                    StudioIcons.Draw(e.Graphics, "chevron-down", new Rectangle(4 + textW + 4, (Height - 13) / 2 + 1, 13, 13), theme == null ? ink : theme.Muted, 1.8f);
+                } else if (LeadingIcon != null || TrailingIcon != null) {
+                    var textFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+                    int textW = Text.Length == 0 ? 0 : TextRenderer.MeasureText(e.Graphics, Text, Font, new Size(Width, Height), textFlags).Width;
+                    int iconSize = 13, gap = 5;
+                    int total = textW + (LeadingIcon != null ? iconSize + gap : 0) + (TrailingIcon != null ? iconSize + gap : 0);
+                    int x = Math.Max(6, (Width - total) / 2);
+                    if (LeadingIcon != null) {
+                        StudioIcons.Draw(e.Graphics, LeadingIcon, new Rectangle(x, (Height - iconSize) / 2, iconSize, iconSize), ink, 1.8f);
+                        x += iconSize + gap;
+                    }
+                    if (Text.Length > 0) {
+                        TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(x, 0, textW + 2, Height), ink, textFlags);
+                        x += textW + gap;
+                    }
+                    if (TrailingIcon != null)
+                        StudioIcons.Draw(e.Graphics, TrailingIcon, new Rectangle(x, (Height - iconSize) / 2, iconSize, iconSize), ink, 2.0f);
+                } else {
+                    var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+                    if (!tile) flags |= TextFormatFlags.EndEllipsis;
+                    if (TextAlign == ContentAlignment.MiddleLeft) flags |= TextFormatFlags.Left;
+                    else flags |= TextFormatFlags.HorizontalCenter;
+                    bool icon = AccessibleName == "Settings" && Font.Name == "Segoe MDL2 Assets";
+                    if (icon || tile) flags = (flags & ~TextFormatFlags.EndEllipsis) | TextFormatFlags.NoPadding;
+                    if (!UseMnemonic) flags |= TextFormatFlags.NoPrefix;
+                    else if (!ShowKeyboardCues) flags |= TextFormatFlags.HidePrefix;
+                    TextRenderer.DrawText(e.Graphics, Text, Font, (icon || tile) ? ClientRectangle : Rectangle.Inflate(ClientRectangle, -Math.Max(4, Padding.Left), 0),
+                        ink, flags);
+                }
                 if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics,
-                    Rectangle.Inflate(ClientRectangle,-5,-5), ForeColor, BackColor);
+                    Rectangle.Inflate(ClientRectangle, -4, -4), ink, visual);
             }
         }
     }

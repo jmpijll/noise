@@ -2,6 +2,10 @@
 
 Use `noise-server host <state-dir> <ip:port>` for a member server. The default container command binds UDP 47990 on IPv6 and IPv4. The host opens a second, ephemeral loopback-only QUIC socket for the operator. A running host holds an exclusive lock on the state directory. The `serve` subcommand starts a separate calibration room using test credentials. Product channels accept individual sessions.
 
+## Online members and voice rooms
+
+The authenticated `online_members` account request renews presence for one open client and returns the server-wide roster. Each person appears once, including people using text chat or listen-only voice. Owners and moderators have their own groups. Other members appear under their earliest-created assigned role, or **Members**. The host checks private-channel access separately before returning room participants. Clients send `leave_workspace` on an explicit disconnect. An interrupted client's presence expires after 90 seconds, and a host restart clears presence.
+
 ## Host identity and native invites
 
 Run `init` once on a new directory. Run `bootstrap <state-dir> <reachable-host:port>` to receive a private, single-use owner link. Redeem it before its 24-hour expiry. Repeating bootstrap before redemption replaces the old claim. After the owner joins, use the owner's account to invite other people. Keep local dev credentials in the ignored `noise-state` directory. Use a writable volume with UID 10001 for a container host. An existing Linux bind mount must allow this UID to read and write the state directory.
@@ -96,7 +100,7 @@ On `check_channel` send `channel_id` and `kind` (`text` or `voice`). The respons
 
 Open `/client/` on an enabled HTTPS or loopback listener. Sign in with an existing server account, follow a browser invite, or paste a native invite for the same host. A new guest chooses a display name. The browser remembers the guest across restarts. Signing out clears that credential. An account login lasts for the tab’s session. A guest can register the same membership under a username and save its recovery key. Owners and accounts with invite permission can copy a link with an expiry and a maximum number of uses.
 
-The left pane lists accessible channels. Use the centre pane to send text, paste an image, or drop files into a message. The right pane contains voice, screen sharing and playback controls. Joining voice lets the user choose a microphone and open-mic or push-to-talk mode. **Share screen** opens the browser’s source picker. When the selected source provides audio, viewers can listen to it alongside voice. A viewer can watch two streams and choose one for game audio. Appearance includes named custom themes and adjustable pane widths. Media requires the host's [WebRTC listener](#enable-browser-voice-and-video).
+The channel list shows the text and voice channels this member can access. Click a voice channel to join, then use the voice controls to mute, deafen or leave while continuing to chat. Share a window or tab with the browser picker, watch up to two streams, and select one for game audio. The settings gear opens profile, themes, and media preferences. Channel and access management are available to owners, and server invite management is available to owners and moderators. Media requires the host's [WebRTC listener](#enable-browser-voice-and-video).
 
 To exercise the client against a disposable Linux container, run the commands below on the Windows Docker Desktop test host. The test drives three headless browser profiles using generated moving pictures and tones. It also checks single-use invite retry, a mismatched fingerprint, account upgrade, attachments, offline message delivery after reconnect, guest restore and sign-out.
 

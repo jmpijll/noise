@@ -1,13 +1,17 @@
 import { Settings } from './settings.mjs';
 import { NoiseOffline } from '/offline.mjs';
-import { RoomMedia } from './room-media.mjs';
+import { RoomMedia, syncRangeFill } from './room-media.mjs';
 import { ScreenShare } from './screen-share.mjs';
 import { AttachmentList, fileSize } from './attachments.mjs';
 import { rememberedGuest, forgetGuest, inviteParts, redeemInvite, makeInvite } from './invites.mjs';
 
 const $ = (id) => document.getElementById(id);
 const sessionKey = 'noise.web.session.v1';
+const mediaPrefsKey = 'noise.web.media.v1';
+// Browser tabs can clone sessionStorage. Each open document owns its own lease.
+let presenceClient, pageHidden = false;
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const dayLabel = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 let store,
   media,
   share,
@@ -15,7 +19,11 @@ let store,
   settings,
   profiles = new Map(),
   members = new Map(),
+  lastOnlineMembers = [],
+  rosterOpenDesktop = true,
+  lastStatusText = '',
   refreshing,
+  rosterRequest,
   renderVersion = 0,
   sending = false;
 const drafts = new Map();
@@ -30,7 +38,30 @@ function element(tag, text, className) {
   if (className) node.className = className;
   return node;
 }
+function svgUse(symbol, className = '') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const use = document.createElementNS(svg.namespaceURI, 'use');
+  use.setAttribute('href', '#i-' + symbol);
+  svg.setAttribute('aria-hidden', 'true');
+  if (className) svg.setAttribute('class', className);
+  svg.append(use);
+  return svg;
+}
+function serverName() {
+  return $('server-heading')?.textContent?.trim() || $('host-name')?.textContent?.trim() || location.host;
+}
+function roleLabelFor(memberId, fallbackRank) {
+  const online = lastOnlineMembers.find((m) => m.member_id === memberId);
+  const rank = online?.rank || profiles.get(memberId)?.rank || fallbackRank;
+  if (rank === 'owner') return 'Owner';
+  if (rank === 'moderator') return 'Moderator';
+  if (online?.role_name && !['Members', 'Owners', 'Moderators'].includes(online.role_name)) {
+    return online.role_name;
+  }
+  return '';
+}
 function status(text) {
+  lastStatusText = text;
   $('channel-description').textContent = text;
 }
 function loginScreen(message = '') {
@@ -38,24 +69,38 @@ function loginScreen(message = '') {
   if ($('account-editor').open) $('account-editor').close();
   $('account-password').value = $('recovery-code').value = '';
   $('share-link').value = '';
+  const closingStore = store;
+  store = null;
   settings?.close();
-  settings = null;
   profiles.clear();
   media?.close();
   share?.close();
+  settings = null;
   share = null;
   media = null;
-  store?.close();
+  closingStore?.close();
   store = channel = refreshing = null;
+  rosterRequest = null;
   renderVersion++;
   members.clear();
+  lastOnlineMembers = [];
+  lastStatusText = '';
   drafts.clear();
   fileDrafts.clear();
   attachmentPolicy.clear();
   historyFiles.clear();
   drawDraftFiles();
-  for (const id of ['channels', 'rooms', 'feed']) $(id).replaceChildren();
+  for (const id of ['channels', 'feed', 'online-members']) $(id).replaceChildren();
   $('user-name').textContent = $('message').value = '';
+  $('user-status').textContent = 'Online';
+  $('roster-count').textContent = '';
+  $('server-online-count').textContent = '';
+  $('crumb-slash').hidden = true;
+  $('topbar-room-crumb').hidden = true;
+  $('topbar-actions').hidden = true;
+  $('topbar-invite').hidden = true;
+  $('stage-view-switcher').hidden = true;
+  $('return-to-voice-btn').hidden = true;
   $('entry').hidden = false;
   $('panes').hidden = true;
   $('login-status').textContent = message;
@@ -96,50 +141,285 @@ function handleError(error, current) {
     );
 }
 
-function setDrawer(side) {
-  for (const [name, toggle] of [
-    ['nav', 'nav-toggle'],
-    ['people', 'people-toggle'],
-  ]) {
-    const active = name === side;
-    document.body.dataset[name + 'Open'] = String(active);
-    $(toggle).setAttribute('aria-expanded', String(active));
-    $(toggle).hidden = !store;
+function isNarrowRoster() {
+  return window.innerWidth <= 1040;
+}
+
+function syncRosterVisibility() {
+  const narrow = isNarrowRoster();
+  if (narrow) {
+    document.body.dataset.rosterCollapsed = 'false';
+    const open = document.body.dataset.peopleOpen === 'true';
+    $('people-toggle').classList.toggle('is-active', open);
+    $('people-toggle').setAttribute('aria-pressed', String(open));
+    $('people-toggle').setAttribute('aria-expanded', String(open));
+  } else {
+    document.body.dataset.peopleOpen = 'false';
+    const collapsed = !rosterOpenDesktop || !!media?.theater;
+    document.body.dataset.rosterCollapsed = String(collapsed);
+    $('people-toggle').classList.toggle('is-active', !collapsed);
+    $('people-toggle').setAttribute('aria-pressed', String(!collapsed));
+    $('people-toggle').setAttribute('aria-expanded', String(!collapsed));
   }
 }
-for (const [side, toggle, close] of [
-  ['nav', 'nav-toggle', 'nav-close'],
-  ['people', 'people-toggle', 'people-close'],
-]) {
-  $(toggle).onclick = () =>
-    setDrawer(document.body.dataset[side + 'Open'] === 'true' ? null : side);
-  $(close).onclick = () => {
-    setDrawer();
-    $(toggle).focus();
-  };
+
+function setDrawer(side) {
+  document.body.dataset.navOpen = String(side === 'nav');
+  document.body.dataset.peopleOpen = String(side === 'people');
+  $('nav-toggle').setAttribute('aria-expanded', String(side === 'nav'));
+  $('nav-toggle').hidden = !store;
+  syncRosterVisibility();
 }
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !$('theme-editor').open) setDrawer();
+$('nav-toggle').onclick = () => setDrawer(document.body.dataset.navOpen === 'true' ? null : 'nav');
+$('nav-close').onclick = () => { setDrawer(); $('nav-toggle').focus(); };
+$('people-toggle').onclick = () => {
+  if (isNarrowRoster()) {
+    const open = document.body.dataset.peopleOpen !== 'true';
+    setDrawer(open ? 'people' : null);
+    if (open) $('people-close').focus();
+  } else if (media?.theater) {
+    media.setTheater(false);
+    rosterOpenDesktop = true;
+    syncRosterVisibility();
+  } else {
+    rosterOpenDesktop = !rosterOpenDesktop;
+    syncRosterVisibility();
+  }
+};
+$('people-close').onclick = () => { setDrawer(); $('people-toggle').focus(); };
+$('topbar-invite').onclick = () => $('invite-friend').click();
+$('stage-view-grid').onclick = () => media?.setStageView('grid');
+$('stage-view-stream').onclick = () => media?.setStageView('stream');
+$('return-to-voice-btn').onclick = () => {
+  if (media?.call) media.openRoom?.(media.call.channel);
+};
+window.addEventListener('resize', syncRosterVisibility);
+window.addEventListener('noise:server-name', () => {
+  if (store && channel?.kind === 'text') renderFeed().catch(() => {});
 });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
+    if (document.body.dataset.peopleOpen === 'true') $('people-toggle').focus();
+    if (document.body.dataset.navOpen === 'true') $('nav-toggle').focus();
+    setDrawer();
+  }
+});
+
+function syncWorkspaceChrome() {
+  if (!store) return;
+  const voice = channel?.kind === 'voice';
+  const summary = voice ? media?.stageSummary(channel.channel_id) : null;
+  $('topbar-actions').hidden = false;
+  $('topbar-invite').hidden = $('invite-friend').hidden;
+
+  // Topbar breadcrumb
+  if (channel) {
+    $('crumb-slash').hidden = false;
+    $('topbar-room-crumb').hidden = false;
+    $('crumb-symbol').setAttribute('href', voice ? '#i-volume-2' : '#i-hash');
+    $('crumb-name').textContent = summary?.isStreamFocus && summary.watchedNames.length
+      ? channel.name + ' · ' + summary.watchedNames.join(', ')
+      : channel.name;
+  } else {
+    $('crumb-slash').hidden = true;
+    $('topbar-room-crumb').hidden = true;
+  }
+
+  // Stage header icon live tint, voice summary & view switcher
+  $('channel-symbol-wrap').classList.toggle('is-live', !!(voice && media?.call?.channel === channel?.channel_id));
+  if (voice) {
+    if (summary) {
+      let sub;
+      if (summary.isStreamFocus && summary.watchedNames.length) {
+        const watchingLabel = summary.watchedNames.length === 1
+          ? 'Watching ' + summary.watchedNames[0]
+          : 'Watching ' + summary.watchedNames.length + ' streams';
+        sub = watchingLabel + ' · ' + summary.occupantsCount + ' in room';
+      } else {
+        sub = summary.occupantsCount + ' in room' +
+          (summary.liveStreamCount ? ' · ' + (summary.liveStreamCount === 1 ? '1 stream live' : summary.liveStreamCount + ' streams live') : '');
+      }
+      $('channel-description').textContent = sub;
+    }
+    const showSwitcher = !!(summary && (summary.liveStreamCount > 0 || summary.hasWatched));
+    $('stage-view-switcher').hidden = !showSwitcher;
+    if (showSwitcher) {
+      $('stage-view-grid').classList.toggle('is-active', !summary.isStreamFocus);
+      $('stage-view-grid').setAttribute('aria-selected', String(!summary.isStreamFocus));
+      $('stage-view-stream').classList.toggle('is-active', summary.isStreamFocus);
+      $('stage-view-stream').setAttribute('aria-selected', String(summary.isStreamFocus));
+      $('stage-view-stream').disabled = !summary.hasWatched && !summary.hasPlayableStream;
+    }
+    $('return-to-voice-btn').hidden = true;
+  } else {
+    $('stage-view-switcher').hidden = true;
+    if (media?.call) {
+      $('return-to-voice-btn').hidden = false;
+      $('return-to-voice-label').textContent = 'Return to ' + media.call.name;
+    } else {
+      $('return-to-voice-btn').hidden = true;
+    }
+  }
+
+  // Self identity strip status
+  const me = settings?.me;
+  if (me) {
+    const role = roleLabelFor(me.member_id, me.rank) || 'Member';
+    let activity = navigator.onLine ? 'Online' : 'Offline';
+    if (navigator.onLine && media?.call) {
+      if (media.deafened) activity = 'Deafened · ' + media.call.name;
+      else if (media.call.muted) activity = 'Muted · ' + media.call.name;
+      else if (media.call.listening) activity = 'Listening · ' + media.call.name;
+      else activity = 'In ' + media.call.name;
+    }
+    $('user-status').textContent = role + ' · ' + activity;
+  }
+
+  // Sync self muted badge on sidebar occupant rows
+  if (settings?.me) {
+    const selfMuted = !!(media?.call && (media.call.muted || media.deafened));
+    for (const row of $('channels').querySelectorAll('.room-member[data-member-id]')) {
+      if (Number(row.dataset.memberId) !== settings.me.member_id) continue;
+      let icon = row.querySelector('.occupant-muted-icon');
+      if (selfMuted && !icon) {
+        icon = svgUse(media.deafened ? 'headphone-off' : 'mic-off', 'occupant-muted-icon');
+        row.append(icon);
+      } else if (!selfMuted && icon) {
+        icon.remove();
+      } else if (selfMuted && icon) {
+        icon.querySelector('use')?.setAttribute('href', media.deafened ? '#i-headphone-off' : '#i-mic-off');
+      }
+    }
+  }
+}
+
+function drawOnlineMembers(online, emptyMessage = 'No members online.') {
+  const groups = new Map();
+  const counts = new Map();
+  const myId = settings?.me?.member_id;
+  for (const member of online) {
+    const role = member.role_id ?? member.role_name;
+    let group = groups.get(role);
+    if (!group) {
+      group = element('section', '', 'member-group');
+      const heading = element('h3', member.role_name);
+      group.append(heading);
+      groups.set(role, group);
+      counts.set(role, 0);
+    }
+    counts.set(role, counts.get(role) + 1);
+    const row = element('div', '', 'member');
+    const avatarWrap = element('span', '', 'member-avatar-wrap');
+    avatarWrap.append(settings.badge('member', member), element('span', '', 'member-dot'));
+    row.append(avatarWrap);
+
+    const voiceInfo = media?.memberVoiceInfo(member.member_id);
+    let activityText = 'Online';
+    let trailing = null;
+    if (voiceInfo) {
+      if (voiceInfo.isStreaming) {
+        activityText = 'In ' + voiceInfo.roomName + ' · Streaming';
+        trailing = element('span', '', 'member-trailing is-stream');
+        trailing.setAttribute('aria-label', 'Streaming');
+        trailing.append(svgUse('monitor'));
+      } else if (voiceInfo.isDeafened) {
+        activityText = 'In ' + voiceInfo.roomName + ' · Deafened';
+        trailing = element('span', '', 'member-trailing is-muted');
+        trailing.setAttribute('aria-label', 'Deafened');
+        trailing.append(svgUse('headphone-off'));
+      } else if (voiceInfo.isMuted) {
+        activityText = 'In ' + voiceInfo.roomName + ' · Muted';
+        trailing = element('span', '', 'member-trailing is-muted');
+        trailing.setAttribute('aria-label', 'Muted');
+        trailing.append(svgUse('mic-off'));
+      } else if (voiceInfo.isListening) {
+        activityText = 'In ' + voiceInfo.roomName + ' · Listening';
+        trailing = element('span', '', 'member-trailing');
+        trailing.setAttribute('aria-label', 'Listening in voice');
+        trailing.append(svgUse('headphones'));
+      } else {
+        activityText = 'In ' + voiceInfo.roomName;
+        trailing = element('span', '', 'member-trailing');
+        trailing.setAttribute('aria-label', 'In voice');
+        trailing.append(svgUse('volume-2'));
+      }
+    }
+    row.append(element('span', activityText, 'member-activity'));
+    if (trailing) row.append(trailing);
+
+    // Keep exact display_name as the last child for existing test assertions; CSS grid positions it above activity.
+    const nameEl = element('span', member.display_name, 'member-name');
+    if (member.member_id === myId) nameEl.dataset.self = 'true';
+    row.append(nameEl);
+    group.append(row);
+  }
+  for (const [role, group] of groups) {
+    group.querySelector('h3').dataset.count = String(counts.get(role));
+  }
+  $('roster-count').textContent = online.length ? String(online.length) : '';
+  $('server-online-count').textContent = online.length ? (online.length + ' online') : '';
+  $('online-members').replaceChildren(...(groups.size ? groups.values() : [element('p', emptyMessage, 'empty')]));
+}
+
+function refreshOnline(current) {
+  if (!current || current !== store || !navigator.onLine || pageHidden) return;
+  const voice = media?.call?.connected ? media.call.channel : null;
+  if (rosterRequest?.current === current && rosterRequest.voice === voice) return rosterRequest.task;
+  const previous = rosterRequest?.task;
+  const request = {current, voice};
+  rosterRequest = request;
+  request.task = (async () => {
+    try {
+      await previous;
+      if (rosterRequest !== request || current !== store || !navigator.onLine || pageHidden) return;
+      presenceClient ??= crypto.randomUUID();
+      const {members: online} = await current.host('account', {
+        op: 'online_members', client_id: presenceClient, voice_channel: voice,
+      });
+      if (rosterRequest === request && navigator.onLine) {
+        lastOnlineMembers = online;
+        drawOnlineMembers(online);
+        syncWorkspaceChrome();
+      }
+    } catch (error) {
+      if (rosterRequest !== request) return;
+      lastOnlineMembers = [];
+      drawOnlineMembers([], 'Online members unavailable.');
+      handleError(error, current);
+    } finally {
+      if (rosterRequest === request) rosterRequest = null;
+    }
+  })();
+  return request.task;
+}
 
 function post(name, body, time, files, state, memberId) {
   const row = element('article', '', 'post');
   const content = element('div', '', 'post-main');
   const header = element('div', '', 'post-head');
-  header.append(
-    element('strong', name, 'post-who'),
-    element('small', state || clock.format(time), 'post-time'),
-  );
+  header.append(element('strong', name, 'post-who'));
+  const roleNote = memberId ? roleLabelFor(memberId) : '';
+  if (roleNote) header.append(element('span', roleNote, 'post-role-note'));
+  header.append(element('small', state || clock.format(time), 'post-time'));
   content.append(header, element('p', body, 'post-text'));
   for (const file of files) content.append(historyFiles.row(file, { pending: !!state }));
   row.append(settings.badge('member', profiles.get(memberId), name), content);
   return row;
 }
+function dayStamp(ms) {
+  const d = new Date(ms);
+  return d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate();
+}
+function formatDivider(ms) {
+  const today = dayStamp(Date.now());
+  const prefix = dayStamp(ms) === today ? 'Today' : dayLabel.format(ms);
+  return prefix + ' · ' + serverName();
+}
 async function renderFeed() {
   const version = ++renderVersion,
     current = store,
     selected = channel;
-  if (!current || !selected) {
+  if (!current || selected?.kind !== 'text') {
     $('feed').replaceChildren();
     $('message').disabled = $('send').disabled = true;
     return;
@@ -155,7 +435,19 @@ async function renderFeed() {
     atEnd = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48;
   const rows = [];
   if (!history.locked) {
+    let lastDay = '';
+    const maybeDivider = (ms) => {
+      if (!ms) return;
+      const stamp = dayStamp(ms);
+      if (stamp !== lastDay) {
+        lastDay = stamp;
+        const div = element('div', '', 'date-divider');
+        div.append(element('span', formatDivider(ms)));
+        rows.push(div);
+      }
+    };
     for (const message of history.messages) {
+      maybeDivider(message.created_at_ms);
       rows.push(
         post(
           members.get(message.author_id) || 'Former member',
@@ -166,6 +458,7 @@ async function renderFeed() {
       );
     }
     for (const item of outbox.filter((item) => item.c === selected.channel_id)) {
+      maybeDivider(item.created);
       const row = post(
         'You',
         item.body,
@@ -208,18 +501,24 @@ async function renderFeed() {
 }
 
 function selectChannel(next) {
-  if (channel) drafts.set(channel.channel_id, $('message').value);
+  if (channel?.kind === 'text') drafts.set(channel.channel_id, $('message').value);
   channel = next;
   historyFiles.clear();
   drawDraftFiles();
   $('attach').disabled = true;
-  $('channel-name').textContent = next?.name ?? 'No text channels';
+  const voice = next?.kind === 'voice';
+  $('channel-name').textContent = next?.name ?? 'No channels';
+  $('channel-symbol').setAttribute('href', voice ? '#i-volume-2' : '#i-hash');
+  if (!voice && lastStatusText) $('channel-description').textContent = lastStatusText;
+  for (const id of ['feed', 'draft-files', 'compose-form']) $(id).hidden = voice;
+  media.selectRoom(voice ? next.channel_id : null);
   $('message').value = drafts.get(next?.channel_id) || '';
   $('message').placeholder = next ? 'Message #' + next.name : 'Write a message';
   for (const button of $('channels').querySelectorAll('button[data-id]')) {
     if (Number(button.dataset.id) === next?.channel_id) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
+  syncWorkspaceChrome();
   $('feed').replaceChildren();
   const current = store;
   renderFeed().catch((e) => handleError(e, current));
@@ -232,8 +531,9 @@ async function refresh() {
       const [{ channels, sections = [] }, directory] = await Promise.all([
         current.host('account', { op: 'list_channels' }),
         current.host('account', { op: 'list_members' }),
+        refreshOnline(current),
       ]);
-      if (current !== store) return;
+      if (current !== store || !navigator.onLine) return;
       profiles = new Map(directory.members.map((m) => [m.member_id, m]));
       settings.update(channels, sections, directory.members);
       members = new Map(directory.members.map((m) => [m.member_id, m.display_name]));
@@ -241,79 +541,116 @@ async function refresh() {
       media.retainRooms(accessible.filter((c) => c.kind === 'voice').map((c) => c.channel_id));
       share.retainRooms(accessible.filter((c) => c.kind === 'voice').map((c) => c.channel_id));
       const text = accessible.filter((c) => c.kind === 'text');
-      const groups = [{ section_id: null, name: 'Channels' }, ...sections].map((section) => {
+      const rooms = accessible.filter(c => c.kind === 'voice');
+      const roomNodes = new Map();
+      const unsectionedText = accessible.filter((c) => (c.section_id ?? null) === null && c.kind === 'text');
+      const unsectionedVoice = accessible.filter((c) => (c.section_id ?? null) === null && c.kind === 'voice');
+      const sectionSpecs = [
+        ...(unsectionedText.length ? [{ name: 'Text', entries: unsectionedText, showEmpty: false }] : []),
+        ...(unsectionedVoice.length ? [{ name: 'Voice', entries: unsectionedVoice, showEmpty: false }] : []),
+        ...sections.map((s) => ({
+          name: s.name,
+          entries: accessible.filter((c) => c.section_id === s.section_id),
+          showEmpty: true,
+        })),
+      ];
+      const groups = sectionSpecs.map((section) => {
         const node = element('section', '', 'channel-section');
-        if (section.section_id != null || sections.length) node.append(element('h2', section.name));
-        const entries = accessible.filter((c) => (c.section_id ?? null) === section.section_id);
-        for (const c of entries) {
+        if (section.entries.length || section.showEmpty) node.append(element('h2', section.name));
+        for (const c of section.entries) {
           const button = element('button', '');
-          button.append(settings.badge('channel', c), element('span', c.name));
+          button.append(settings.badge('channel', c), element('span', c.name, 'channel-name'));
+          button.dataset.id = c.channel_id;
           if (c.kind === 'text') {
-            button.dataset.id = c.channel_id;
             button.onclick = () => { selectChannel(c); setDrawer(); };
+            node.append(button);
           } else {
-            button.onclick = () => {
-              setDrawer('people');
-              const card = document.getElementById('voice-room-' + c.channel_id);
-              card?.scrollIntoView({ block: 'nearest' });
-              card?.focus({ preventScroll: true });
-            };
+            const group = element('div', '', 'live-room');
+            group.dataset.roomName = c.name;
+            group.id = 'voice-room-' + c.channel_id;
+            button.className = 'voice-channel';
+            button.dataset.action = 'join-voice';
+            button.title = 'Join ' + c.name;
+            button.disabled = true;
+            button.onclick = () => { selectChannel(c); setDrawer(); media.join(c.channel_id, settings.prefs.joinMode); };
+            group.append(button);
+            node.append(group);
+            roomNodes.set(c.channel_id, group);
           }
-          node.append(button);
         }
-        return entries.length || section.section_id != null ? node : null;
-      }).filter(Boolean);
-      $('channels').replaceChildren(...groups);
-      if (!channel || !text.some((c) => c.channel_id === channel.channel_id))
-        selectChannel(text[0]);
-      else
-        $('channels')
-          .querySelector('[data-id="' + channel.channel_id + '"]')
-          .setAttribute('aria-current', 'page');
-      await current.sync();
-      if (current !== store) return;
-      await renderFeed();
-      const rooms = [];
-      const visibleRooms = new Set(
-        accessible.filter((c) => c.kind === 'voice').map((c) => c.channel_id),
-      );
-      for (const room of accessible.filter((c) => c.kind === 'voice')) {
-        const group = element('section', '', 'live-room');
-        group.id = 'voice-room-' + room.channel_id;
-        group.tabIndex = -1;
-        const heading = element('h2', '');
-        heading.append(settings.badge('channel', room), element('span', room.name));
-        group.append(heading);
+        return node;
+      });
+      const visibleRooms = new Set(rooms.map(c => c.channel_id));
+      for (const room of rooms) {
+        const group = roomNodes.get(room.channel_id);
         try {
           const presence = await current.host('presence', { channel: room.channel_id });
-          if (current !== store) return;
+          if (current !== store || !navigator.onLine) return;
+          const occupants = presence.voice_members ?? presence.members ?? [];
+          const videoIds = new Set(
+            (presence.tracks || [])
+              .filter((t) => t.kind === 'video' && t.rendition_of == null)
+              .map((t) => t.member_id),
+          );
+          if (occupants.length) {
+            const roomBtn = group.querySelector('.voice-channel');
+            roomBtn.append(element('span', String(occupants.length), 'channel-meta tabular'));
+          }
           const people = element('div', '', 'room-members');
-          if (!presence.members.length) people.append(element('p', 'Nobody in voice'));
-          for (const id of presence.members) {
+          for (const id of occupants) {
             const member = element('span', '', 'room-member');
-            member.append(settings.badge('member', profiles.get(id)), element('span', members.get(id) || 'Member'));
+            member.dataset.memberId = String(id);
+            member.append(
+              settings.badge('member', profiles.get(id), members.get(id) || 'Member'),
+              element('span', members.get(id) || 'Member', 'occupant-name'),
+            );
+            if (videoIds.has(id)) {
+              member.append(element('span', 'Live', 'occupant-live-tag'));
+            } else if (id === settings.me.member_id && media?.call && (media.call.muted || media.deafened)) {
+              member.append(svgUse(media.deafened ? 'headphone-off' : 'mic-off', 'occupant-muted-icon'));
+            }
+            member.onclick = () => { selectChannel(room); setDrawer(); };
             people.append(member);
           }
-          group.append(people);
+          if (people.childElementCount) group.append(people);
           media.renderRoom(group, room, presence, members);
           share.renderRoom(group, room, presence);
         } catch (e) {
+          if (current !== store || !navigator.onLine) return;
           if (e.message === 'forbidden' || e.message === 'not_found') {
-            visibleRooms.delete(room.channel_id);
-            continue;
+            visibleRooms.delete(room.channel_id); group.remove(); continue;
           }
-          if (['unauthenticated', 'member_removed', 'signed out'].includes(e.message)) throw e;
-          group.append(element('p', 'Presence unavailable'));
+          if (['unauthenticated','member_removed','signed out'].includes(e.message)) throw e;
+          group.querySelector('button').title = 'Presence unavailable';
+          media.markRoomUnavailable(room.channel_id);
         }
-        rooms.push(group);
       }
+      if (current !== store || !navigator.onLine) return;
+      media.retainRooms([...visibleRooms]); share.retainRooms([...visibleRooms]);
+      if (lastOnlineMembers.length) drawOnlineMembers(lastOnlineMembers);
+      const focused = document.activeElement?.closest('#channels button');
+      const focusedId = focused?.closest('.live-room')?.id;
+      $('channels').replaceChildren(...groups);
+      if (focusedId) document.getElementById(focusedId)?.querySelector('[data-action="' + focused.dataset.action + '"]')?.focus({preventScroll:true});
+      else if (focused?.dataset.id) $('channels').querySelector('[data-id="' + focused.dataset.id + '"]')?.focus({preventScroll:true});
+      const selected = accessible.find(c => c.channel_id === channel?.channel_id && (c.kind === 'text' || visibleRooms.has(c.channel_id)));
+      if (!selected) selectChannel(text[0] ?? rooms.find(c => visibleRooms.has(c.channel_id)));
+      else {
+        channel = selected;
+        $('channel-name').textContent = selected.name;
+        $('channels').querySelector('[data-id="' + selected.channel_id + '"]').setAttribute('aria-current','page');
+      }
+      await current.sync();
       if (current !== store) return;
-      media.retainRooms([...visibleRooms]);
-      share.retainRooms([...visibleRooms]);
-      $('rooms').replaceChildren(
-        ...(rooms.length ? rooms : [element('p', 'No voice rooms available.', 'empty')]),
-      );
-      status('Synced ' + clock.format(Date.now()));
+      await renderFeed();
+      const synced = 'Synced ' + clock.format(Date.now());
+      if (channel?.kind === 'voice') {
+        lastStatusText = synced;
+        syncWorkspaceChrome();
+      } else {
+        status(synced);
+        syncWorkspaceChrome();
+      }
     } catch (e) {
       handleError(e, current);
     }
@@ -339,8 +676,49 @@ async function connect(token, pin) {
   media = new RoomMedia(current, who.member_id, $('room-media'), (e) => handleError(e, current));
   settings = new Settings(current, who, async () => { await refreshing; if (store === current) await refresh(); },
     media);
+  media.openPreferences = () => settings.open('media');
+  media.memberBadge = id => settings.badge('member', profiles.get(id), members.get(id) || 'Member');
+  media.memberRole = id => roleLabelFor(id);
+  media.serverName = serverName;
+  media.openRoom = id => {
+    const room = settings.channels.find(c => c.channel_id === id && c.accessible);
+    if (room) { selectChannel(room); setDrawer(); }
+  };
+  media.onStateChange = () => {
+    if (store !== current) return;
+    if (lastOnlineMembers.length && navigator.onLine) drawOnlineMembers(lastOnlineMembers);
+    syncWorkspaceChrome();
+  };
+  media.onTheaterChange = () => {
+    if (store === current) syncRosterVisibility();
+  };
+  media.onGameVolumeChange = (pct) => {
+    if (!settings) return;
+    settings.prefs.gameVolume = pct;
+    try { localStorage.setItem(mediaPrefsKey, JSON.stringify(settings.prefs)); } catch {}
+    const slider = $('game-volume');
+    if (slider) {
+      slider.value = String(pct);
+      syncRangeFill(slider);
+    }
+    const label = $('game-volume-label');
+    if (label) label.textContent = 'Game audio volume · ' + pct + '%';
+    media.setVolumes(settings.prefs);
+  };
+  media.onRoomChange = async () => {
+    await refreshOnline(current);
+    await refreshing;
+    if (store === current && navigator.onLine && !pageHidden) refresh();
+  };
   media.setVolumes(settings.prefs);
   share = new ScreenShare(current, settings.prefs);
+  share.onStateChange = () => {
+    if (store === current) {
+      media.drawStage();
+      media.onStateChange?.();
+    }
+  };
+  media.screenShare = share;
   try {
     sessionStorage.setItem(sessionKey, JSON.stringify({ token, pin: current.pin }));
   } catch {}
@@ -349,12 +727,15 @@ async function connect(token, pin) {
   });
   $('user-name').textContent = who.display_name;
   $('invite-friend').hidden = !who.username && who.rank !== 'owner';
+  $('topbar-invite').hidden = $('invite-friend').hidden;
+  $('topbar-actions').hidden = false;
   $('create-account').hidden = !!who.username;
   $('entry').hidden = true;
   $('panes').hidden = false;
   $('password').value = '';
   $('invite-link').value = '';
   setDrawer();
+  syncWorkspaceChrome();
   status('Loading channels…');
   await refresh();
 }
@@ -454,7 +835,7 @@ $('account-form').onsubmit = async (e) => {
     $('account-form').hidden = true;
     $('account-status').textContent = 'Your account is ready. Store this code before closing.';
     $('recovery-code').value = result.recovery_code;
-    $('recovery-field').hidden = $('invite-friend').hidden = false;
+    $('recovery-field').hidden = $('invite-friend').hidden = $('topbar-invite').hidden = false;
     $('create-account').hidden = true;
   } catch (e) {
     $('account-status').textContent = errorMessage(e);
@@ -509,7 +890,7 @@ function drawDraftFiles() {
   );
 }
 function addFiles(selectedFiles) {
-  if (!channel || $('attach').disabled) return;
+  if (channel?.kind !== 'text' || $('attach').disabled) return;
   const policy = attachmentPolicy.get(channel.channel_id);
   const files = [...(fileDrafts.get(channel.channel_id) || []), ...selectedFiles];
   const oversized = files.find((f) => f.size > policy.bytes);
@@ -546,7 +927,7 @@ $('compose-form').onsubmit = async (e) => {
   if (
     sending ||
     !store ||
-    !channel ||
+    channel?.kind !== 'text' ||
     $('message').disabled ||
     (!files.length && !$('message').value.trim())
   )
@@ -610,15 +991,48 @@ $('logout').onclick = async () => {
   }
 };
 window.addEventListener('online', refresh);
+window.addEventListener('pagehide', () => {
+  pageHidden = true;
+  const current = store;
+  if (!current || !presenceClient) return;
+  const leave = () => {
+    if (pageHidden && current === store) current.leaveWorkspace(presenceClient).catch(() => {});
+  };
+  if (rosterRequest) rosterRequest.task.then(leave);
+  else leave();
+});
+window.addEventListener('pageshow', () => {
+  if (pageHidden) { pageHidden = false; refresh(); }
+});
 window.addEventListener('offline', () => {
   media?.reset();
   share?.stop();
-  if (store) status('Offline · Messages stay queued on this device.');
+  if (store) {
+    rosterRequest = null;
+    lastOnlineMembers = [];
+    drawOnlineMembers([], 'Offline');
+    for (const group of $('channels').querySelectorAll('.live-room')) {
+      group.querySelector('.room-members')?.remove();
+      const join = group.querySelector('.voice-channel');
+      join.querySelector('.channel-meta')?.remove();
+      join.disabled = true;
+      join.setAttribute('aria-pressed', 'false');
+      join.title = 'Offline';
+      group.replaceChildren(join);
+    }
+    status('Offline · Messages stay queued on this device.');
+    syncWorkspaceChrome();
+  }
 });
 setInterval(() => {
-  if (store && navigator.onLine && !document.hidden) refresh();
+  if (!store || !navigator.onLine) return;
+  if (document.hidden || refreshing) refreshOnline(store);
+  else refresh();
 }, 10000);
-$('host-name').textContent = location.host;
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && store && navigator.onLine) refresh();
+});
+if (!$('host-name').textContent) $('host-name').textContent = $('server-heading')?.textContent || location.host;
 loginScreen();
 function readInviteFromLocation() {
   if (!location.hash) return;

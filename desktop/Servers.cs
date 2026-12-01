@@ -11,7 +11,11 @@ namespace Noise.Desktop
 {
     internal sealed partial class ChatForm
     {
-        readonly Button serverButton = ButtonFor("Servers");
+        readonly FlowLayoutPanel serverRail=new FlowLayoutPanel {
+            Dock=DockStyle.Fill, Tag="server-rail", AutoScroll=true, WrapContents=false, FlowDirection=FlowDirection.TopDown,
+            Margin=Padding.Empty,Padding=new Padding(0,10,0,12),AccessibleName="Servers"
+        };
+        readonly Button addServerButton=ButtonFor("+");
         sealed class ServerEntry
         {
             public string Pin, Path, Address, Alias;
@@ -75,59 +79,181 @@ namespace Noise.Desktop
             // Catalogue only paths and public host metadata. Membership files retain the tokens.
             SaveLocalJson(CatalogPath,servers.Values.Select(s=>new {s.Pin,s.Path,s.Address,s.Alias}).ToArray());
         }
-        void UpdateServerButton()
+        Control BuildServerRail()
         {
-            var active = DescribeServer(membership);
-            if (active != null) {
-                try { RememberServer(active,null); }
-                catch (IOException) {} catch (UnauthorizedAccessException) {}
-            }
-            serverButton.Text = active == null ? "Servers" : active.Name.Replace("&","&&")+"  ▾";
-            serverButton.AccessibleName = active == null ? "Servers" : "Switch server, current server "+active.Name;
+            serverRail.Paint+=(s,e)=>{
+                if(palette==null)return;
+                e.Graphics.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using(var edge=new Pen(palette.Hairline))
+                    e.Graphics.DrawLine(edge,serverRail.Width-1,0,serverRail.Width-1,serverRail.Height);
+                var active=serverRail.Controls.Cast<Control>().FirstOrDefault(c=>c.Tag as string=="active-server");
+                if(active!=null)
+                    using(var bar=new SolidBrush(palette.Accent))
+                    using(var pill=Rounded(new Rectangle(-3,active.Top+(active.Height-20)/2,6,20),6))
+                        e.Graphics.FillPath(bar,pill);
+                if(addServerButton.Visible && serverRail.Controls.Count>1)
+                    using(var div=new Pen(palette.Hairline)) {
+                        int y=addServerButton.Top-6;
+                        e.Graphics.DrawLine(div,(serverRail.Width-22)/2,y,(serverRail.Width+22)/2,y);
+                    }
+            };
+            addServerButton.AccessibleName="Add a server";addServerButton.Tag="add-server";
+            addServerButton.AutoSize=false;addServerButton.Size=new Size(34,34);addServerButton.Padding=Padding.Empty;
+            addServerButton.Margin=new Padding(9,6,9,4);addServerButton.Font=fontSmallBold;
+            shellTips.SetToolTip(addServerButton,"Add a server");
+            addServerButton.Click+=(s,e)=>ShowAddServerMenu();
+            return serverRail;
         }
-        bool CanLeaveServer()
+        static string ServerInitials(string name)
+        {
+            var words=name.Split(new[]{' ','.',':','-'},StringSplitOptions.RemoveEmptyEntries);
+            if(words.Length==0)return "?";
+            return String.Concat(words.Take(2).Select(w=>System.Globalization.StringInfo.GetNextTextElement(w))).ToUpperInvariant();
+        }
+        void UpdateServerRail()
+        {
+            var active=DescribeServer(membership);
+            if(active!=null) {
+                try{ RememberServer(active,null); }
+                catch(IOException){} catch(UnauthorizedAccessException){}
+            }
+            currentServerLabel.Text=active==null ? "" : active.Name;
+            serverPaneMenu.Text=active==null ? "Channels" : active.Name;
+            serverPaneMenu.AccessibleName=active==null?"Server menu":"Server menu, "+active.Name;
+            serverPaneMenu.Enabled=active!=null;
+            serverPaneMenu.Invalidate();
+            currentServerLabel.AccessibleName=active==null ? "Server" : "Current server: "+active.Name;
+            welcomeGear.Visible=active==null;
+            UpdateBreadcrumbs();
+            serverRail.SuspendLayout();
+            // The add button survives membership refreshes; transient menus are owned by their tiles.
+            serverRail.Controls.Remove(addServerButton);
+            foreach(Control c in serverRail.Controls.Cast<Control>().ToArray())c.Dispose();
+            foreach(var item in KnownServers().Values.OrderBy(v=>v.Name,StringComparer.CurrentCultureIgnoreCase)) {
+                var target=item;
+                bool current=active!=null && target.Pin==active.Pin;
+                var tile=ButtonFor(ServerInitials(target.Name));tile.Name=target.Pin;
+                tile.AccessibleName=target.Name+(current ? ", current server" : ", switch server");
+                tile.Tag=current?"active-server":"server";tile.AutoSize=false;tile.Size=new Size(34,34);
+                tile.Font=fontMetaBold;tile.Padding=Padding.Empty;
+                tile.Margin=new Padding(9,0,9,8);
+                shellTips.SetToolTip(tile,target.Name+(target.Alias==null?"":" · "+target.Address));
+                tile.Click+=async(s,e)=>{
+                    if(current){ShowCurrentServerMenu(tile);return;}
+                    if(busy || !CanLeaveServer())return;
+                    await Act(()=>TrySwitchServer(target));
+                };
+                var menu=ServerMenu(target,current);tile.ContextMenuStrip=menu;
+                tile.Disposed+=(s,e)=>menu.Dispose();
+                serverRail.Controls.Add(tile);
+            }
+            serverRail.Controls.Add(addServerButton);serverRail.ResumeLayout(true);serverRail.Invalidate();
+            if(palette!=null)PaintControls(serverRail,palette.ServerRail);
+            RefreshVoiceDock();
+        }
+        void ShowCurrentServerMenu(Control anchor)
+        {
+            var tile=serverRail.Controls.Cast<Control>().FirstOrDefault(c=>c.Tag as string=="active-server");
+            if(tile!=null && tile.ContextMenuStrip!=null)tile.ContextMenuStrip.Show(anchor,new Point(0,anchor.Height));
+        }
+        ContextMenuStrip ServerMenu(ServerEntry target,bool current)
+        {
+            var menu=ShellMenu();
+            if(current) {
+                menu.Items.Add("Settings",null,(s,e)=>OpenSettings("Connection"));
+                menu.Items.Add(new ToolStripSeparator());
+            }
+            menu.Items.Add("Rename on this device…",null,(s,e)=>RenameServer(target));
+            if(current) menu.Items.Add("Disconnect from server",null,(s,e)=>DisconnectFromServer());
+            return menu;
+        }
+        ContextMenuStrip ShellMenu()
+        {
+            var menu=new ContextMenuStrip {ShowImageMargin=false,Font=Font};
+            menu.Opening+=(s,e)=>{
+                menu.BackColor=palette.Raised;menu.ForeColor=palette.Text;
+                menu.Renderer=new ToolStripProfessionalRenderer(new MenuPalette(palette));
+                foreach(ToolStripItem item in menu.Items)item.ForeColor=palette.Text;
+            };
+            return menu;
+        }
+        sealed class MenuPalette : ProfessionalColorTable {
+            readonly Palette palette;
+            public MenuPalette(Palette palette){this.palette=palette;}
+            public override Color MenuItemSelected{get{return palette.Field;}}
+            public override Color MenuBorder{get{return palette.Line;}}
+            public override Color MenuItemBorder{get{return palette.Link;}}
+            public override Color ToolStripDropDownBackground{get{return palette.Raised;}}
+            public override Color SeparatorDark{get{return palette.Line;}}
+            public override Color SeparatorLight{get{return palette.Line;}}
+        }
+        void DisconnectFromServer()
+        {
+            if(!busy && membership!=null && CanLeaveServer())CloseMember();
+        }
+        bool CanLeaveServer(IWin32Window owner=null)
         {
             if (membership == null) return true;
             bool pending = !String.IsNullOrEmpty(compose.Text) || drafts.Any(d=>!String.IsNullOrEmpty(d.Value.Body)) ||
                 stagedFiles.Any(d=>d.Value.Count!=0);
-            return !pending || MessageBox.Show(this,"Switching servers will discard your unsent drafts on this server. Switch anyway?",
-                "Switch server",MessageBoxButtons.YesNo,MessageBoxIcon.Question) == DialogResult.Yes;
+            return !pending || MessageBox.Show(owner ?? this,"Discard your unsent drafts on this server and continue?",
+                "Unsent drafts",MessageBoxButtons.YesNo,MessageBoxIcon.Question) == DialogResult.Yes;
         }
         async Task SwitchServer(ServerEntry target)
         {
             // A disconnected destination must leave the current workspace and call usable.
-            await client.Call<Member>(target.Path,"account",new { op="whoami" });
-            if (membership != null) CloseMember();
+            if(target==null)throw new IOException("The saved membership could not be opened.");
             await OpenMember(target.Path);
         }
-        void ShowServers()
+        async Task TrySwitchServer(ServerEntry target)
         {
-            if (busy) return;
-            var active = DescribeServer(membership);
-            var menu = new ContextMenuStrip();
-            menu.Closed += (s,e) => BeginInvoke(new Action(menu.Dispose));
-            foreach (var item in KnownServers().Values.OrderBy(v=>v.Name,StringComparer.CurrentCultureIgnoreCase)) {
-                var target = item;
-                bool current = active != null && active.Pin == item.Pin;
-                var choice = new ToolStripMenuItem(item.Name.Replace("&","&&")) { Checked=current, ToolTipText=item.Address };
-                choice.Click += async (s,e) => {
-                    if (current || busy || !CanLeaveServer()) return;
-                    await Act(async () => {
-                        try { await SwitchServer(target); }
-                        catch (IOException ex) { MessageBox.Show(this,ex.Message,"Switch server"); }
-                    });
-                };
-                menu.Items.Add(choice);
-            }
-            if (menu.Items.Count > 0) menu.Items.Add(new ToolStripSeparator());
-            if (active != null) menu.Items.Add("Rename server on this device…",null,(s,e)=>RenameServer(active));
-            menu.Items.Add("Join another server…",null,(s,e)=>{
-                if (busy || !CanLeaveServer()) return;
-                if (membership != null) CloseMember();
-                ShowEntry(EntryMode.Invite,true);
-            });
+            try{await SwitchServer(target);}
+            catch(IOException ex){status.Text=ex.Message;}
+        }
+        void ShowAddServerMenu()
+        {
+            if(busy)return;
+            var menu=ShellMenu();
+            menu.Closed+=(s,e)=>BeginInvoke(new Action(menu.Dispose));
+            menu.Items.Add("Join a server…",null,async(s,e)=>await ShowJoinServer());
             menu.Items.Add("Host a server…",null,(s,e)=>ShowLocalHost());
-            menu.Show(serverButton,0,serverButton.Height);
+            menu.Show(addServerButton,addServerButton.Width,0);
+        }
+        async Task ShowJoinServer()
+        {
+            if(busy)return;
+            if(membership==null){ShowEntry(EntryMode.Invite,true);return;}
+            using(var dialog=new Form {Text="Join a server",Font=Font,ClientSize=new Size(424,316),
+                FormBorderStyle=FormBorderStyle.None,ShowInTaskbar=false,StartPosition=FormStartPosition.CenterParent}) {
+                var layout=Stack();layout.Padding=new Padding(24,12,24,16);
+                Append(layout,WorkspaceLabel("Join a server",true));
+                var link=new TextBox{UseSystemPasswordChar=true};
+                var nick=new TextBox{Text=currentMember.display_name,MaxLength=32};
+                EntryInput(layout,"Invite link",link,false);EntryInput(layout,"Your nickname",nick,false);
+                var actions=new FlowLayoutPanel {AutoSize=true,Dock=DockStyle.Top,WrapContents=false};
+                var join=ButtonFor("Join server");join.Tag="primary";
+                var cancel=ButtonFor("Cancel");cancel.DialogResult=DialogResult.Cancel;
+                actions.Controls.Add(join);actions.Controls.Add(cancel);Append(layout,actions);
+                var note=LabelFor("");note.MaximumSize=new Size(375,55);Append(layout,note);
+                dialog.Controls.Add(layout);dialog.AcceptButton=join;dialog.CancelButton=cancel;
+                PaintControls(dialog,palette.Canvas);
+                string path=null;
+                bool joining=false;
+                dialog.FormClosing+=(s,e)=>{if(joining)e.Cancel=true;};
+                join.Click+=async(s,e)=>{
+                    if(joining || !CanLeaveServer(dialog))return;
+                    joining=true;layout.Enabled=false;note.Text="Joining…";
+                    try{path=await client.Join(link.Text,nick.Text);}
+                    catch(Exception ex){note.Text=ex.Message;}
+                    finally{joining=false;layout.Enabled=true;}
+                    if(path!=null)dialog.Close();
+                };
+                bool resume=timer.Enabled;timer.Stop();
+                try {
+                    ShowWorkspaceDialog(dialog);
+                    if(path!=null)await Act(()=>TrySwitchServer(DescribeServer(path)));
+                }finally{if(resume&&!IsDisposed)timer.Start();}
+            }
         }
         void RenameServer(ServerEntry active)
         {
@@ -139,7 +265,7 @@ namespace Noise.Desktop
                 var save=ButtonFor("Save"); save.DialogResult=DialogResult.OK; Append(grid,save);
                 dialog.Controls.Add(grid); dialog.AcceptButton=save; PaintControls(dialog,palette.Canvas);
                 if (dialog.ShowDialog(this)!=DialogResult.OK) return;
-                try { RememberServer(active,input.Text); UpdateServerButton(); }
+                try { RememberServer(active,input.Text); UpdateServerRail(); }
                 catch (IOException ex) { MessageBox.Show(this,ex.Message,"Server name"); }
                 catch (UnauthorizedAccessException) { MessageBox.Show(this,"Windows denied access to the server list.","Server name"); }
             }

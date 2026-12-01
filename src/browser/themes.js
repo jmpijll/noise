@@ -2,8 +2,9 @@
 (() => {
   const $ = id => document.getElementById(id);
   const body = document.body;
-  const theme = $('shell-theme');
-  const platform = $('shell-platform');
+  const builtIns = new Map([['system','System'], ['dark','Dark'], ['light','Light'], ['nord','Nord']]);
+  let selected = 'system';
+  const library = $('theme-library');
   const editor = $('theme-editor');
   const name = $('theme-name');
   const canvas = $('theme-canvas');
@@ -17,14 +18,40 @@
   };
   const hex = /^#[0-9a-f]{6}$/i;
   const savedThemes = new Map();
-  const group = document.createElement('optgroup');
-  group.label = 'Your themes';
-  theme.append(group);
   let editingId = null;
   let appliedTokens = [];
   function rebuild() {
-    group.replaceChildren(...Array.from(savedThemes, ([id, item]) => new Option(item.name, id)));
-    group.hidden = !savedThemes.size;
+    library.replaceChildren();
+    const customNames = Array.from(savedThemes, ([id,item]) => [id,item.name]);
+    for (const [id,label] of [...builtIns, ...customNames]) {
+      const card = document.createElement('label');
+      card.className = 'theme-card';
+      const input = document.createElement('input');
+      input.type = 'radio'; input.name = 'noise-palette'; input.value = id;
+      input.setAttribute('aria-label', label);
+      input.addEventListener('change', () => {
+        selected = input.value; paint(); persist();
+      });
+      const sample = document.createElement('span');
+      sample.className = 'theme-sample';
+      sample.setAttribute('aria-hidden', 'true');
+      const item = savedThemes.get(id);
+      if (item) {
+        const {tokens} = palette(item.canvas, item.accent);
+        for (const key of ['canvas', 'rail', 'text', 'accent-fill']) sample.style.setProperty('--sw-' + key, tokens[key]);
+      } else sample.dataset.palette = id;
+      sample.append(document.createElement('i'), document.createElement('b'), document.createElement('em'));
+      const caption = document.createElement('span'); caption.textContent = label;
+      if (id === 'system') {
+        const pair = document.createElement('span');
+        pair.className = 'theme-duo'; pair.setAttribute('aria-hidden', 'true');
+        sample.dataset.palette = 'light';
+        const dark = sample.cloneNode(true); dark.dataset.palette = 'dark';
+        pair.append(sample, dark); card.append(input, pair, caption);
+        card.title = 'Follow this device’s light or dark appearance';
+      } else card.append(input, sample, caption);
+      library.append(card);
+    }
   }
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey));
@@ -34,16 +61,13 @@
         savedThemes.set(item.id, item);
       }
     }
-    rebuild();
-    for (const [select, value] of [[platform, saved?.platform], [theme, saved?.theme]]) {
-      if (Array.from(select.options).some(option => option.value === value)) select.value = value;
-    }
+    if (builtIns.has(saved?.theme) || savedThemes.has(saved?.theme)) selected = saved.theme;
   } catch { /* The editor also works for the current visit without storage. */ }
 
   function persist() {
     try {
       localStorage.setItem(storageKey, JSON.stringify({
-        platform: platform.value, theme: theme.value, custom: [...savedThemes.values()],
+        theme: selected, custom: [...savedThemes.values()],
       }));
     } catch {}
   }
@@ -92,9 +116,8 @@
     }};
   }
   function paint(draft) {
-    const custom = draft || savedThemes.get(theme.value);
-    body.dataset.platform = platform.value;
-    body.dataset.theme = custom ? 'custom' : theme.value === 'system' ? (system.matches ? 'dark' : 'light') : theme.value;
+    const custom = draft || savedThemes.get(selected);
+    body.dataset.theme = custom ? 'custom' : selected === 'system' ? (system.matches ? 'dark' : 'light') : selected;
     for (const key of appliedTokens) body.style.removeProperty('--' + key);
     appliedTokens = [];
     delete body.dataset.tone;
@@ -106,13 +129,15 @@
       appliedTokens = Object.keys(tokens);
       for (const key of appliedTokens) body.style.setProperty('--' + key, tokens[key]);
     }
-    $('edit-theme').hidden = !savedThemes.has(theme.value);
+    $('settings-edit-theme').hidden = !savedThemes.has(selected);
+    for (const input of library.querySelectorAll('input')) input.checked = input.value === selected;
   }
   const preview = () => paint({canvas: canvas.value, accent: accent.value});
   function openEditor(id) {
     editingId = id;
     const item = savedThemes.get(id);
     $('theme-heading').textContent = item ? 'Edit theme' : 'Create a theme';
+    $('save-theme').textContent = item ? 'Save theme' : 'Create theme';
     $('delete-theme').hidden = !item;
     name.value = item?.name ?? '';
     name.placeholder = 'My theme';
@@ -122,8 +147,8 @@
     preview();
     name.focus();
   }
-  $('new-theme').addEventListener('click', () => openEditor(null));
-  $('edit-theme').addEventListener('click', () => openEditor(theme.value));
+  $('settings-create-theme').addEventListener('click', () => openEditor(null));
+  $('settings-edit-theme').addEventListener('click', () => openEditor(selected));
   for (const button of editor.querySelectorAll('[data-palette]')) {
     button.addEventListener('click', () => {
       [canvas.value, accent.value] = presets[button.dataset.palette];
@@ -137,7 +162,7 @@
   $('theme-form').addEventListener('submit', event => {
     event.preventDefault();
     const label = name.value.trim();
-    if (!label || [...savedThemes].some(([id, t]) => id !== editingId && t.name.toLowerCase() === label.toLowerCase())) {
+    if (!label || [...builtIns.values()].some(value => value.toLowerCase() === label.toLowerCase()) || [...savedThemes].some(([id, t]) => id !== editingId && t.name.toLowerCase() === label.toLowerCase())) {
       name.setCustomValidity(label ? 'Choose a different theme name.' : 'Enter a theme name.');
       name.reportValidity();
       return;
@@ -145,7 +170,7 @@
     const id = editingId || 'custom-' + crypto.getRandomValues(new Uint32Array(2)).join('-');
     savedThemes.set(id, {id, name: label, canvas: canvas.value, accent: accent.value});
     rebuild();
-    theme.value = id;
+    selected = id;
     persist();
     editor.close();
   });
@@ -153,12 +178,12 @@
     if (!savedThemes.has(editingId) || !confirm('Delete this saved theme?')) return;
     savedThemes.delete(editingId);
     rebuild();
-    theme.value = 'system';
+    selected = 'system';
     persist();
     editor.close();
-    $('new-theme').focus();
+    $('settings-create-theme').focus();
   });
-  for (const select of [theme, platform]) select.addEventListener('change', () => { paint(); persist(); });
   system.addEventListener('change', () => { if (!editor.open) paint(); });
+  rebuild();
   paint();
 })();

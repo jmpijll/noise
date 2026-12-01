@@ -82,8 +82,19 @@ pub async fn run(args: &[OsString]) -> Result<()> {
     let tracks = text(tracks)?;
     match mode.to_str() {
         Some("mix") => {
-            let [device] = opts else {
-                bail!("mix requires an output device or default")
+            let (device, options) = opts
+                .split_first()
+                .context("mix requires an output device or default")?;
+            let mut deafened = options.first().is_some_and(|s| s == "--deafened");
+            let (mut voice_volume, mut game_volume) = match &options[usize::from(deafened)..] {
+                [] => (100, 100),
+                [flag, voice, game] if flag == "--volumes" => {
+                    let v = text(voice)?.parse::<u8>()?;
+                    let g = text(game)?.parse::<u8>()?;
+                    ensure!(v <= 100 && g <= 100, "volume must be between 0 and 100");
+                    (v, g)
+                }
+                _ => bail!("invalid playback options"),
             };
             let watches: Vec<AudioWatch> = serde_json::from_str(&tracks)?;
             ensure!(
@@ -92,13 +103,17 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             );
             let mut mics = Vec::new();
             let mut game = None;
+            let mut game_track = None;
             for selection in &watches {
                 match selection {
                     AudioWatch::Microphone { audio } => mics.push(audio.track),
-                    AudioWatch::Game { video, .. } => ensure!(
-                        game.replace(video.track).is_none(),
-                        "select one game for sound"
-                    ),
+                    AudioWatch::Game { video, audio } => {
+                        game_track = Some(audio.track);
+                        ensure!(
+                            game.replace(video.track).is_none(),
+                            "select one game for sound"
+                        );
+                    }
                 }
             }
             let mut listener = Listener::open_focused(&login, channel, &[], None).await?;
@@ -117,10 +132,24 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             loop {
                 tokio::select! {
                     _ = &mut end => break,
-                    command = commands.recv() => if command.as_deref() != Some("continue") { break },
+                    command = commands.recv() => match command.as_deref() {
+                        Some("deafen") => { deafened = true; frame.fill(0); }
+                        Some("undeafen") => { deafened = false; offset = FRAMES; }
+                        Some("continue") => (),
+                        Some(line) if line.starts_with("volumes ") => {
+                            if let Some((voice,game))=line[8..].split_once(' ')
+                                && let (Ok(v),Ok(g))=(voice.parse::<u8>(),game.parse::<u8>())
+                                && v<=100 && g<=100 {voice_volume=v;game_volume=g;}
+                        }
+                        _ => break,
+                    },
                     result = listener.receive() => result?,
                     _ = tick.tick() => {
-                        if offset == FRAMES { frame = listener.mixer.render(Instant::now())?; offset = 0; }
+                        if offset == FRAMES {
+                            frame = listener.mixer.render_with_volumes(Instant::now(),game_track,voice_volume,game_volume)?;
+                            if deafened { frame.fill(0); }
+                            offset = 0;
+                        }
                         offset += output.write(&frame[offset*2..])?;
                     }
                 }

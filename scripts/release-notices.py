@@ -124,7 +124,7 @@ def main():
              "", "Includes normal and build-time dependencies for the selected target.",
              "Per-package directories retain the license and attribution files from the source distribution.",
              "Vendored subcomponents may have additional notices in those directories.",
-             "Rust standard library attributions are under rust/. Lucide and Feather notices are under icons/.", ""]
+             "Rust standard library attributions are under rust/. Lucide notices are under icons/. The Figtree license is under fonts/.", ""]
     for pkg in packages:
         label = f"{pkg['name']}-{pkg['version']}"
         lines.append(f"{label} | {pkg['license'] or 'see license file'} | {pkg['repository'] or ''}")
@@ -137,6 +137,7 @@ def main():
     if not any(k.startswith("rust/licenses/") for k in files):
         raise ValueError("Install the rust-docs component for the release toolchain.")
     files["icons/lucide-LICENSE.txt"] = (ROOT / "docs/mockups/images/lucide-LICENSE.txt").read_bytes()
+    files["fonts/Figtree-OFL.txt"] = (ROOT / "assets/fonts/figtree/OFL.txt").read_bytes()
     files["INDEX.txt"] = ("\n".join(lines) + "\n").encode()
     write_bundle(args.output_dir / "THIRD-PARTY-NOTICES.zip", files)
     write_plain_text(args.output_dir / "THIRD-PARTY-NOTICES.txt", files)

@@ -103,7 +103,7 @@ async function roomIdentity(roomName) {
     throw Error('expected a guest room');
   window.noiseSmokeRoom = () =>
     [...document.querySelectorAll('.live-room')].find(
-      (el) => el.querySelector('h2')?.textContent === roomName,
+      (el) => el.dataset.roomName === roomName,
     );
   return { id: me.member_id, name: me.display_name, channel: rooms[0].channel_id };
 }
@@ -281,6 +281,8 @@ export async function runPublic({ openGuest, exerciseMedia, waitFor, click, unti
     for (const b of browsers) {
       try {
         if (await b.evaluate("document.querySelector('#panes')?.hidden === false")) {
+          await click(b, '#open-settings');
+          await click(b, '[data-page=connection]');
           await click(b, '#logout');
           await waitFor(
             b,

@@ -14,7 +14,7 @@ use tokio::{sync::watch, task::JoinSet};
 pub async fn run(args: &[OsString]) -> Result<()> {
     let [member, channel, tracks, options @ ..] = args else {
         anyhow::bail!(
-            "watch <member-file> <voice-channel> <video-track[,video-track]> [--generations N[,N]] [--hdr-output|--sdr-output] [--seconds N]"
+            "watch <member-file> <voice-channel> <video-track[,video-track]> [--generations N[,N]] [--hdr-output|--sdr-output] [--seconds N] [--embed PANEL]"
         );
     };
     let login = Login::load(Path::new(member))?;
@@ -32,9 +32,20 @@ pub async fn run(args: &[OsString]) -> Result<()> {
     let mut hdr = None;
     let mut seconds = None;
     let mut generations = None;
+    let mut panel = None;
     let mut options = options.iter();
     while let Some(option) = options.next() {
         match option.to_str() {
+            Some("--embed") => {
+                ensure!(panel.is_none(), "playback panel supplied twice");
+                let handle = options
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .context("missing playback panel")?
+                    .parse::<usize>()?;
+                ensure!(handle != 0, "invalid playback panel");
+                panel = Some(handle);
+            }
             Some("--generations") => {
                 ensure!(generations.is_none(), "generations supplied twice");
                 let values = options
@@ -103,6 +114,7 @@ pub async fn run(args: &[OsString]) -> Result<()> {
         pace_buffer_ms: 6,
         ..Default::default()
     };
+    let tile_count = tracks.len() as u32;
     let mut sink = tokio::task::spawn_blocking(move || {
         let pq = match hdr {
             Some(required) => required,
@@ -116,7 +128,13 @@ pub async fn run(args: &[OsString]) -> Result<()> {
         } else {
             PresentationColor::Sdr709
         };
-        PresentationSink::open_playback(PresentationConfig { color, ..config }, inputs)
+        let config = PresentationConfig { color, ..config };
+        match panel {
+            Some(panel) => {
+                PresentationSink::open_embedded_playback(config, inputs, panel, tile_count)
+            }
+            None => PresentationSink::open_playback(config, inputs),
+        }
     })
     .await??;
     let (stop, token) = watch::channel(false);
@@ -124,10 +142,25 @@ pub async fn run(args: &[OsString]) -> Result<()> {
     let started = std::time::Instant::now();
     let left_tap = sink.take_tap(Slot::Left)?;
     let left_stop = token.clone();
-    tasks.spawn(async move { (0, left.present(left_tap, left_stop).await) });
+    let report_size = move |track: u8| {
+        move |(width, height)| {
+            if panel.is_some() {
+                println!("video-size {track} {width} {height}");
+            }
+        }
+    };
+    let left_report = report_size(tracks[0]);
+    tasks.spawn(async move {
+        (
+            0,
+            left.present_with_size(left_tap, left_stop, left_report)
+                .await,
+        )
+    });
     if let Some(right) = right {
         let tap = sink.take_tap(Slot::Right)?;
-        tasks.spawn(async move { (1, right.present(tap, token).await) });
+        let report = report_size(tracks[1]);
+        tasks.spawn(async move { (1, right.present_with_size(tap, token, report).await) });
     }
     let limit = async {
         match seconds {

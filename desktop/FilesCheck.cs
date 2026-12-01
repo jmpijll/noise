@@ -41,15 +41,38 @@ namespace Noise.Desktop
             destination = Path.Combine(profiles, "Saved snapshot.bin");
             await client.ExportFile(friend, channel, snapshot.attachment_id, destination);
             Check(File.ReadAllBytes(destination).SequenceEqual(generated), "queued files survive source edits and retry once");
+            StageFiles(new[] { source });
             using (var image = new System.Drawing.Bitmap(12, 9)) StageImage(image);
-            string temp = SelectedFiles().Single();
+            string temp = SelectedFiles().Single(f => f.EndsWith(".png"));
             Check(File.Exists(temp), "staging a generated screenshot");
+            var draftCard = draftShelf.Controls.Cast<System.Windows.Forms.Control>()
+                .Single(c => c.Controls.OfType<System.Windows.Forms.Button>().Any(b => b.AccessibleName == "Remove " + Path.GetFileName(temp)));
+            var draftImage = draftCard.Controls.OfType<System.Windows.Forms.PictureBox>().Single();
+            for (int i = 0; i < 80 && draftImage.Image == null; i++) await Task.Delay(25);
+            Check(draftImage.Image != null && draftShelf.Controls.Count == 2, "mixed draft shows its image before send");
             compose.Text = "Generated image";
             await Act(SendMessage);
             Check(!File.Exists(temp) && SelectedFiles().Length == 0, "releasing the temporary screenshot");
             history = await client.History(friend, channel, long.MaxValue);
-            Check(history.messages.Single(m => m.body == "Generated image").attachments.Single().inline,
-                "friend received the pasted screenshot as an inline image");
+            var batch = history.messages.Single(m => m.body == "Generated image").attachments;
+            var picture = batch.Single(f => f.inline);
+            Check(batch.Length == 2 && picture.content_type == "image/png", "mixed posts preserve inline image metadata");
+            await previewWork;
+            Check(chatPreviews[picture.attachment_id].Rtf != null && lastHistoryRtf.Contains(@"\dibitmap0\picw12\pich9") &&
+                feed.Text.Contains(Path.GetFileName(temp)), "verified inline image and filename in chat");
+            Check(!chatPreviews.ContainsKey(batch.Single(f => !f.inline).attachment_id), "ordinary file stays a download");
+            Check(FileAtIndex(feed.Find(picture.filename, System.Windows.Forms.RichTextBoxFinds.MatchCase)).attachment_id == picture.attachment_id && FileAtIndex(0) == null,
+                "attachment links resolve only in the current history page");
+            bool refused = false;
+            using (var buffer = new MemoryStream()) {
+                try { await client.FetchPreview(owner, channel, batch.Single(f => !f.inline), buffer, System.Threading.CancellationToken.None); }
+                catch (IOException) { refused = true; }
+                Check(refused && buffer.Length == 0, "ordinary downloads cannot become inline previews");
+            }
+            using (var invalid = new MemoryStream(generated)) {
+                Check(Thumbnail.Read(invalid, "image/png", 340, 220) == null, "unrecognized image signature leaves a file attachment");
+            }
+            Check(!Directory.EnumerateFiles(profiles, ".preview-*").Any(), "temporary image released after decoding");
         }
     }
 }

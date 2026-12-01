@@ -2,7 +2,8 @@ FROM rust:1.94-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-COPY assets/icon.svg assets/wordmark.svg ./assets/
+COPY assets/icon.svg assets/wordmark.svg assets/portraits.svg ./assets/
+COPY assets/fonts/figtree ./assets/fonts/figtree/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --locked --release --bin noise-server --bin noise-probe && \

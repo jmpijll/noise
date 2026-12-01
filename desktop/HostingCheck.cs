@@ -24,7 +24,7 @@ namespace Noise.Desktop
                     var known=owner.KnownServers();
                     Check(known.Count==1 && known.Single().Value.Name=="Synthetic LAN","server name and fingerprint in chooser");
                     await owner.OpenMember(path);
-                    Check(owner.serverButton.Text.Contains("Synthetic LAN") && owner.inviteFriend.Enabled,"connected server identity");
+                    Check(owner.currentServerLabel.Text.Contains("Synthetic LAN") && owner.inviteFriend.Enabled,"connected server identity");
                     string invite=await owner.client.CreateInvite(path,DateTimeOffset.UtcNow.AddMinutes(5),1);
                     Check(invite.StartsWith("noise://"+options.Endpoint+"/join#"),"local server native friend invite");
                     var guestFile=await owner.client.Join(invite,"Synthetic guest");
@@ -40,9 +40,12 @@ namespace Noise.Desktop
                     owner.RememberServer(second,"Second server");
                     Check(owner.KnownServers().Count==2,"two pinned servers remain distinct");
                     await owner.SwitchServer(second);
-                    Check(owner.membership==secondMembership && owner.serverButton.Text.Contains("Second server"),"switch to second pinned server");
+                    Check(owner.serverRail.Controls.Count==3 && owner.serverRail.Controls[2]==owner.addServerButton &&
+                        owner.serverRail.Controls[second.Pin].Tag as string=="active-server","two saved server tiles followed by add and selected indicator");
+                    Check(owner.serverRail.Controls[second.Pin].ContextMenuStrip.Items.Cast<System.Windows.Forms.ToolStripItem>().Any(item=>item.Text=="Disconnect from server"),"current server context disconnect");
+                    Check(owner.membership==secondMembership && owner.currentServerLabel.Text.Contains("Second server"),"switch to second pinned server");
                     await owner.SwitchServer(DescribeServer(path));
-                    Check(owner.membership==path && owner.serverButton.Text.Contains("Gaming"),"switch back to renamed first server");
+                    Check(owner.membership==path && owner.currentServerLabel.Text.Contains("Gaming"),"switch back to renamed first server");
                     owner.CloseMember();
                 } catch(Exception err) { failure=err; }
                 if(Directory.Exists(owner.HostIdentity) && (await owner.LocalStatus()).state=="running")

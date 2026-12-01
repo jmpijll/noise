@@ -25,24 +25,34 @@ export class AttachmentList {
       blob = file.blob ?? (file instanceof Blob ? file : null);
     const type = file.content_type ?? file.type,
       size = file.size_bytes ?? blob?.size ?? 0;
-    if (blob && images.has(type) && (file.inline || pending)) {
+    const isImage = !!(blob && images.has(type) && (file.inline || pending));
+    if (isImage) {
+      row.classList.add('attachment-image-card');
       const image = document.createElement('img');
       image.className = 'post-image';
       image.alt = name;
       image.src = this.url(blob);
       row.append(image);
     }
-    const label = name + ' · ' + fileSize(size);
+    const meta = document.createElement('div');
+    meta.className = 'attachment-meta';
+    const sizeText = fileSize(size);
     if (!remove && blob) {
       const a = document.createElement('a');
-      a.textContent = label;
+      a.textContent = name;
       a.download = name;
       a.href = this.url(blob.slice(0, blob.size, 'application/octet-stream'));
-      row.append(a);
+      const sizeSpan = document.createElement('span');
+      sizeSpan.className = 'attachment-size tabular';
+      sizeSpan.textContent = sizeText;
+      meta.append(a, sizeSpan);
     } else {
       const text = document.createElement('span');
-      text.textContent = label + (blob ? '' : ' · File is not cached');
-      row.append(text);
+      text.textContent = name + (blob ? '' : ' · File is not cached');
+      const sizeSpan = document.createElement('span');
+      sizeSpan.className = 'attachment-size tabular';
+      sizeSpan.textContent = sizeText;
+      meta.append(text, sizeSpan);
     }
     if (remove) {
       const button = document.createElement('button');
@@ -50,8 +60,9 @@ export class AttachmentList {
       button.textContent = 'Remove';
       button.setAttribute('aria-label', 'Remove ' + name);
       button.onclick = remove;
-      row.append(button);
+      meta.append(button);
     }
+    row.append(meta);
     return row;
   }
 }

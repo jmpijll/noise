@@ -12,6 +12,36 @@ function button(label, click) {
   return el;
 }
 
+function svgIcon(symbol, className = '') {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const use = document.createElementNS(svg.namespaceURI, 'use');
+  use.setAttribute('href', '#i-' + symbol);
+  svg.setAttribute('aria-hidden', 'true');
+  if (className) svg.setAttribute('class', className);
+  svg.append(use);
+  return svg;
+}
+
+function iconButton(label, symbol, click) {
+  const control = button('', click);
+  control.classList.add('dock-button');
+  control.append(svgIcon(symbol));
+  control.setAttribute('aria-label', label);
+  control.title = label;
+  return control;
+}
+
+function formatSpec(track, width = 0, height = 0) {
+  const parts = [];
+  const w = width || track?.format?.width || 0;
+  const h = height || track?.format?.height || 0;
+  const fps = track?.format?.fps || 0;
+  if (w && h) parts.push(fps ? `${h}p${fps}` : `${w}×${h}`);
+  else if (fps) parts.push(`${fps} fps`);
+  if (track?.codec) parts.push(String(track.codec).toUpperCase());
+  return parts.join(' · ');
+}
+
 function codecs(kind, codec, sending = false) {
   const rtp = sending ? globalThis.RTCRtpSender : globalThis.RTCRtpReceiver;
   return rtp?.getCapabilities?.(kind)?.codecs.filter(
@@ -140,7 +170,246 @@ function watchMap(track) {
 }
 
 function stopStream(stream) {
-  stream?.getTracks().forEach((track) => track.stop());
+  stream?.getTracks().forEach((track) => {
+    track.onended = null;
+    track.stop();
+  });
+}
+
+function setButtonSymbol(control, symbol) {
+  const use = control?.querySelector('use');
+  if (use) use.setAttribute('href', '#i-' + symbol);
+}
+
+export function syncRangeFill(input) {
+  const min = Number(input.min || 0);
+  const max = Number(input.max || 100);
+  const pct = max > min ? ((Number(input.value) - min) / (max - min)) * 100 : 0;
+  input.style.setProperty('--range-pct', Math.max(0, Math.min(100, pct)).toFixed(1) + '%');
+}
+
+// Local opt-in microphone check. Never transmits, never routes to speakers, and
+// releases both the MediaStream and AudioContext on stop, error, close or abort.
+export function createMicTester({
+  getDeviceId = () => '',
+  getEchoCancellation = () => false,
+  getGain = () => 1,
+  onTestingChange = () => {},
+  onStreamReady = () => {},
+  signal,
+} = {}) {
+  const root = node('div', '', 'mic-test');
+  const row = node('div', '', 'mic-test-row');
+  const toggle = button('Test microphone', () => {
+    if (running) stop();
+    else start();
+  });
+  toggle.classList.add('mic-test-toggle');
+  toggle.dataset.action = 'test-mic';
+  toggle.setAttribute('aria-pressed', 'false');
+
+  const meter = node('div', '', 'mic-meter');
+  meter.setAttribute('role', 'meter');
+  meter.setAttribute('aria-label', 'Local microphone level');
+  meter.setAttribute('aria-valuemin', '0');
+  meter.setAttribute('aria-valuemax', '100');
+  meter.setAttribute('aria-valuenow', '0');
+  meter.setAttribute('aria-valuetext', 'Quiet');
+  meter.dataset.zone = 'quiet';
+  meter.hidden = true;
+  const fill = node('span', '', 'mic-meter-fill');
+  const peakMarker = node('span', '', 'mic-meter-peak');
+  peakMarker.setAttribute('aria-hidden', 'true');
+  meter.append(fill, peakMarker);
+
+  const status = node('p', '', 'mic-test-status');
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+
+  row.append(toggle, meter);
+  root.append(row, status);
+
+  const supported = !!navigator.mediaDevices?.getUserMedia && !!(globalThis.AudioContext || globalThis.webkitAudioContext);
+  if (!supported) {
+    toggle.disabled = true;
+    status.textContent = 'Microphone testing is unavailable in this browser.';
+    status.dataset.state = 'error';
+  }
+
+  let runId = 0;
+  let running = false;
+  let stream = null;
+  let context = null;
+  let source = null;
+  let gainNode = null;
+  let analyser = null;
+  let frame = 0;
+
+  function setStatus(text, state = '') {
+    status.textContent = text;
+    if (state) status.dataset.state = state;
+    else delete status.dataset.state;
+  }
+
+  function resetMeter() {
+    meter.hidden = true;
+    meter.dataset.zone = 'quiet';
+    meter.style.setProperty('--level', '0');
+    meter.style.setProperty('--peak', '0');
+    meter.setAttribute('aria-valuenow', '0');
+    meter.setAttribute('aria-valuetext', 'Quiet');
+  }
+
+  function cleanupAudio() {
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    try { source?.disconnect(); } catch {}
+    try { gainNode?.disconnect(); } catch {}
+    try { analyser?.disconnect(); } catch {}
+    source = gainNode = analyser = null;
+    stopStream(stream);
+    stream = null;
+    if (context) {
+      context.close().catch(() => {});
+      context = null;
+    }
+  }
+
+  function stop(message = '', isError = false) {
+    const wasRunning = running;
+    runId++;
+    running = false;
+    cleanupAudio();
+    resetMeter();
+    toggle.disabled = !supported;
+    toggle.setAttribute('aria-pressed', 'false');
+    toggle.textContent = isError ? 'Retry mic test' : 'Test microphone';
+    if (message) setStatus(message, isError ? 'error' : '');
+    else if (supported) setStatus('');
+    if (wasRunning) onTestingChange(false);
+  }
+
+  async function start() {
+    if (!supported || running || signal?.aborted) return;
+    const current = ++runId;
+    running = true;
+    toggle.disabled = true;
+    toggle.setAttribute('aria-pressed', 'true');
+    toggle.textContent = 'Starting…';
+    setStatus('Opening microphone…', 'quiet');
+    onTestingChange(true);
+    try {
+      const id = getDeviceId();
+      const acquired = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          ...(id ? { deviceId: { exact: id } } : {}),
+          echoCancellation: !!getEchoCancellation(),
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+        video: false,
+      });
+      if (runId !== current || signal?.aborted) {
+        stopStream(acquired);
+        return;
+      }
+      stream = acquired;
+      const track = stream.getAudioTracks()[0];
+      if (!track || track.readyState === 'ended') throw Error('The microphone produced no audio track.');
+      track.onended = () => {
+        if (runId === current) stop('The microphone disconnected.', true);
+      };
+      onStreamReady();
+      const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+      context = new Ctx();
+      source = context.createMediaStreamSource(stream);
+      gainNode = context.createGain();
+      gainNode.gain.value = Math.max(0, Math.min(2, Number(getGain()) || 0));
+      analyser = context.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.2;
+      source.connect(gainNode).connect(analyser);
+      await context.resume();
+      if (runId !== current || signal?.aborted) {
+        cleanupAudio();
+        return;
+      }
+      const samples = new Float32Array(analyser.fftSize);
+      let peak = 0;
+      let lastSignalAt = 0;
+      let lastAnnounceAt = 0;
+      let lastZone = '';
+      const startedAt = performance.now();
+      meter.hidden = false;
+      toggle.disabled = false;
+      toggle.textContent = 'Stop mic test';
+      setStatus('Quiet · speak to test (local only)', 'quiet');
+
+      const tick = (now) => {
+        if (runId !== current || !analyser) return;
+        analyser.getFloatTimeDomainData(samples);
+        let sum = 0;
+        for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+        const rms = Math.sqrt(sum / samples.length);
+        const pct = rms < 0.002
+          ? 0
+          : Math.max(0, Math.min(100, Math.round(((20 * Math.log10(rms) + 54) / 54) * 100)));
+        peak = Math.max(pct, peak - 1.5);
+        const zone = pct >= 92 ? 'clip' : pct >= 78 ? 'hot' : pct >= 4 ? 'active' : 'quiet';
+        if (pct >= 4) lastSignalAt = now;
+
+        meter.dataset.zone = zone;
+        meter.style.setProperty('--level', (pct / 100).toFixed(3));
+        meter.style.setProperty('--peak', (peak / 100).toFixed(3));
+
+        const isQuiet = pct < 4 && (lastSignalAt === 0 || now - lastSignalAt >= 900);
+        if (zone !== lastZone || now - lastAnnounceAt >= 220) {
+          lastZone = zone;
+          lastAnnounceAt = now;
+          meter.setAttribute('aria-valuenow', String(pct));
+          if (zone === 'clip') {
+            meter.setAttribute('aria-valuetext', pct + '% loud');
+            setStatus('Loud · lower microphone gain (local only)', 'warn');
+          } else if (!isQuiet && pct >= 4) {
+            meter.setAttribute('aria-valuetext', pct + '% signal');
+            setStatus('Signal detected · ' + pct + '% (local only)', 'ok');
+          } else if (lastSignalAt === 0 && now - startedAt >= 900) {
+            meter.setAttribute('aria-valuetext', 'Quiet, no signal detected');
+            setStatus('Quiet · no signal detected (local only)', 'quiet');
+          } else {
+            meter.setAttribute('aria-valuetext', 'Quiet');
+            setStatus('Quiet · speak to test (local only)', 'quiet');
+          }
+        }
+        frame = requestAnimationFrame(tick);
+      };
+      frame = requestAnimationFrame(tick);
+    } catch (error) {
+      if (runId !== current) return;
+      stop(mediaError(error), true);
+    }
+  }
+
+  function setGain(value) {
+    if (gainNode && context && context.state !== 'closed') {
+      gainNode.gain.setTargetAtTime(Math.max(0, Math.min(2, Number(value) || 0)), context.currentTime, 0.01);
+    }
+  }
+
+  if (signal) {
+    signal.addEventListener('abort', () => stop(), { once: true });
+    window.addEventListener('pagehide', () => stop(), { signal });
+    window.addEventListener('offline', () => stop(), { signal });
+  }
+
+  return {
+    element: root,
+    toggle,
+    meter,
+    status,
+    stop,
+    setGain,
+    isRunning: () => running,
+  };
 }
 
 function detach(el) {
@@ -158,7 +427,18 @@ export class RoomMedia {
     this.rooms = new Map();
     this.watching = new Map();
     this.voiceBar = node('div', '', 'media-call');
+    this.stage = node('section', '', 'voice-stage');
+    this.stage.setAttribute('aria-label', 'Voice room');
+    this.stage.hidden = true;
+    this.stageBody = node('div', '', 'voice-stage-grid');
+    this.participants = node('div', '', 'voice-participants');
     this.tiles = node('div', '', 'media-tiles');
+    this.stageBody.append(this.tiles, this.participants);
+    this.stageFooter = node('div', '', 'voice-footer-bar tabular');
+    this.stageFooter.hidden = true;
+    this.stage.append(this.stageBody, this.stageFooter);
+    this.stageView = 'stream';
+    this.theater = false;
     this.outputId = '';
     this.outputs = node('div');
     this.notice = node('p', '', 'media-notice');
@@ -168,10 +448,15 @@ export class RoomMedia {
     });
     this.playButton.hidden = true;
     this.blocked = new Set();
-    mount.replaceChildren(this.voiceBar, this.tiles, this.outputs, this.notice, this.playButton);
+    this.externalTesting = false;
+    mount.replaceChildren(this.voiceBar, this.notice, this.playButton, this.stage, this.outputs);
+    document.getElementById('voice-dock')?.replaceChildren(this.voiceBar);
     this.life = new AbortController();
     window.addEventListener('pagehide', () => this.reset(), { signal: this.life.signal });
     window.addEventListener('offline', () => this.reset(), { signal: this.life.signal });
+    window.addEventListener('noise:server-name', () => {
+      if (this.call) this.refreshDockServer();
+    }, { signal: this.life.signal });
     store.cancel.signal.addEventListener('abort', () => this.close(), { signal: this.life.signal });
   }
 
@@ -212,6 +497,8 @@ export class RoomMedia {
       throw failure.reason;
     }
     for (const el of audio) if (el.srcObject && el.paused) this.play(el);
+    if(this.call?.outputField)this.call.outputField.value=id;
+    this.rememberVoice('outputId',id);
   }
 
   setVolumes({ voiceVolume, gameVolume }) {
@@ -219,10 +506,84 @@ export class RoomMedia {
     this.gameVolume = gameVolume / 100;
     for (const audio of this.outputs.querySelectorAll('audio'))
       audio.volume = audio.dataset.source === 'game' ? this.gameVolume : this.voiceVolume;
+    const pct = Math.round((this.gameVolume ?? 1) * 100);
+    for (const view of this.watching.values()) {
+      if (view.volSlider) {
+        view.volSlider.value = String(pct);
+        syncRangeFill(view.volSlider);
+      }
+      if (view.volReadout) view.volReadout.textContent = pct + '%';
+    }
+  }
+
+  currentInputId() { return this.call?.inputId ?? this.call?.mic?.value ?? this.preferences?.inputId ?? ''; }
+  currentEcho() { return this.call?.echo?.checked ?? this.preferences?.echo ?? false; }
+  currentGain() { return this.call?.gain ?? (this.preferences?.micGain ?? 100) / 100; }
+  rememberVoice(key,value) {
+    if (this.preferences) this.preferences[key] = value;
+    this.onVoiceChange?.();
+  }
+  setTransmit(mode) {
+    const call=this.call;
+    if (call) {
+      call.mode=mode;
+      this.setSpeaking(call,false);
+      if (call.hold) call.hold.hidden=mode!=='ptt';
+      if (call.modeField) call.modeField.value=mode;
+    }
+    this.rememberVoice('transmit', mode);
+  }
+  setGain(percent) {
+    const call=this.call;
+    if (call) {
+      call.gain=percent/100;
+      call.popoverTester?.setGain(call.gain);
+      call.setupTester?.setGain(call.gain);
+      if (call.gainNode && call.transmit?.state !== 'closed')
+        call.gainNode.gain.setTargetAtTime(call.gain,call.transmit.currentTime,.01);
+      call.showGain?.(percent);
+    }
+    this.rememberVoice('micGain',percent);
+  }
+  async setEcho(enabled) {
+    const call=this.call;
+    call?.popoverTester?.stop();
+    if (call?.stream) await call.stream.getAudioTracks()[0].applyConstraints({
+      echoCancellation:enabled, autoGainControl:false, noiseSuppression:false,
+    });
+    if (this.call!==call) return;
+    if (call?.echo) call.echo.checked=enabled;
+    if (call?.echoField) call.echoField.checked=enabled;
+    this.rememberVoice('echo',enabled);
+  }
+  async setInput(id) {
+    const call=this.call;
+    call?.popoverTester?.stop();
+    if (call?.gainNode && !call.listening) {
+      const incoming=await this.requestMic(call,id);
+      let installed=false;
+      try {
+        if (this.call!==call) return;
+        const next=call.transmit.createMediaStreamSource(incoming);
+        this.monitorMic(call,incoming);
+        next.connect(call.gainNode);
+        call.inputNode.disconnect();
+        const previous=call.stream;
+        call.inputNode=next;call.stream=incoming;installed=true;
+        this.setSpeaking(call,false);stopStream(previous);
+      } finally { if (!installed) stopStream(incoming); }
+    }
+    if(call){call.inputId=id;if(call.inputField)call.inputField.value=id;}
+    this.rememberVoice('inputId',id);
+  }
+  setExternalTesting(testing) {
+    this.externalTesting = !!testing;
+    if (this.call) this.setSpeaking(this.call, false);
   }
 
   attach(media, track) {
     if (media.tagName === 'AUDIO') media.volume = (media.dataset.source === 'game' ? this.gameVolume : this.voiceVolume) ?? 1;
+    if (media.tagName === 'AUDIO') media.muted = !!this.deafened;
     const stream = new MediaStream([track]);
     media.srcObject = stream;
     if (media.tagName === 'AUDIO' && this.outputId) {
@@ -240,12 +601,114 @@ export class RoomMedia {
     detach(media);
   }
 
+  activeViews(channel = this.selectedRoom) {
+    const list = [];
+    for (const view of this.watching.values()) if (view.channel === channel) list.push(view);
+    return list;
+  }
+
+  playableVideos(channel = this.selectedRoom) {
+    const room = this.rooms.get(channel);
+    if (!room) return [];
+    return room.tracks.filter(
+      (t) => t.kind === 'video' && t.rendition_of == null &&
+        ['av1', 'vp8'].includes(t.codec) && codecs('video', t.codec).length,
+    );
+  }
+
+  setStageView(mode) {
+    const room = this.rooms.get(this.selectedRoom);
+    if (!room) return;
+    if (mode === 'stream') {
+      const active = this.activeViews(room.channel);
+      if (!active.length) {
+        const first = this.playableVideos(room.channel)[0];
+        if (!first) return;
+        this.stageView = 'stream';
+        this.watch(room.channel, first);
+        return;
+      }
+      this.stageView = 'stream';
+    } else {
+      this.stageView = 'grid';
+      if (this.theater) this.setTheater(false);
+    }
+    this.drawStage();
+    this.onStateChange?.();
+  }
+
+  setTheater(enabled) {
+    const next = !!enabled && this.activeViews(this.selectedRoom).length > 0 && this.stageView !== 'grid';
+    if (this.theater === next) return;
+    this.theater = next;
+    for (const view of this.watching.values()) {
+      if (view.theaterBtn) {
+        view.theaterBtn.classList.toggle('is-active', next);
+        view.theaterBtn.setAttribute('aria-pressed', String(next));
+      }
+    }
+    this.onTheaterChange?.(next);
+  }
+
+  stageSummary(channel = this.selectedRoom) {
+    const room = this.rooms.get(channel);
+    if (!room || room.unavailable) return null;
+    const people = new Set(room.occupants);
+    if (this.call?.channel === room.channel && this.call.connected) people.add(this.memberId);
+    const videos = room.tracks.filter((t) => t.kind === 'video' && t.rendition_of == null);
+    const watched = this.activeViews(channel);
+    const playable = this.playableVideos(channel);
+    return {
+      roomName: room.name,
+      occupantsCount: people.size,
+      liveStreamCount: videos.length,
+      hasPlayableStream: playable.length > 0,
+      watchedNames: watched.map((v) => room.members.get(v.track.member_id) || 'Member'),
+      isStreamFocus: watched.length > 0 && this.stageView !== 'grid',
+      hasWatched: watched.length > 0,
+      isJoined: this.call?.channel === channel,
+    };
+  }
+
+  memberVoiceInfo(memberId) {
+    const isSelf = memberId === this.memberId;
+    for (const room of this.rooms.values()) {
+      const inRoom = room.occupants.includes(memberId) ||
+        (isSelf && this.call?.channel === room.channel && this.call.connected);
+      if (!inRoom) continue;
+      const isStreaming = room.tracks.some((t) => t.kind === 'video' && t.rendition_of == null && t.member_id === memberId) ||
+        (isSelf && this.screenShare?.active?.channel === room.channel && !!this.screenShare?.active?.stream);
+      const hasMic = room.tracks.some((t) => t.kind === 'audio' && t.audio_kind === 'microphone' && t.member_id === memberId);
+      return {
+        channelId: room.channel,
+        roomName: room.name,
+        isStreaming,
+        isDeafened: isSelf && !!this.deafened,
+        isMuted: isSelf && !!(this.call?.muted || this.deafened),
+        isListening: isSelf ? !!this.call?.listening : !hasMic,
+      };
+    }
+    if (isSelf && this.call) {
+      return {
+        channelId: this.call.channel,
+        roomName: this.call.name,
+        isStreaming: this.screenShare?.active?.channel === this.call.channel && !!this.screenShare?.active?.stream,
+        isDeafened: !!this.deafened,
+        isMuted: !!(this.call.muted || this.deafened),
+        isListening: !!this.call.listening,
+      };
+    }
+    return null;
+  }
+
   renderRoom(group, room, presence, members) {
     if (this.life.signal.aborted) return;
     const controls = node('div', '', 'room-media-actions');
     group.append(controls);
     const channel = room.channel_id;
-    const catalog = { channel, name: room.name, tracks: presence.tracks || [], members, controls };
+    controls.hidden = this.selectedRoom === channel;
+    const catalog = { channel, name: room.name, tracks: presence.tracks || [], occupants: presence.voice_members ?? presence.members,
+      members, controls, channelButton: group.querySelector('.voice-channel') };
     this.rooms.set(channel, catalog);
     for (const [key, view] of this.watching) {
       if (view.channel !== channel) continue;
@@ -255,47 +718,230 @@ export class RoomMedia {
     }
     if (this.call?.channel === channel && this.call.connected) this.syncMics(catalog);
     this.drawRoom(catalog);
+    if (this.selectedRoom === channel) this.drawStage();
+    this.onStateChange?.();
+  }
+
+  watchAction(room, track, { stageCard = false } = {}) {
+    const name = room.members.get(track.member_id) || 'Member';
+    const row = node('div', '', 'media-source');
+    const key = publicationKey(room.channel, track);
+    const selected = this.watching.has(key);
+    const watch = button('', () => {
+      if (selected) this.stopWatch(key);
+      else {
+        this.stageView = 'stream';
+        if (this.selectedRoom !== room.channel) this.openRoom?.(room.channel);
+        this.watch(room.channel, track);
+      }
+    });
+    watch.dataset.action = 'watch-stream';
+    watch.setAttribute('aria-label', (selected ? 'Stop watching ' : 'Watch ') + name + '’s stream');
+    watch.setAttribute('aria-pressed', String(selected));
+    const supported = ['av1', 'vp8'].includes(track.codec) && codecs('video', track.codec).length;
+    watch.disabled = !selected && (!supported || this.watching.size >= 2);
+    if (stageCard) {
+      watch.classList.add('watch-cta');
+      if (!selected) watch.append(svgIcon('play-solid'), node('span', 'Watch'));
+      else watch.textContent = 'Stop watching';
+      const hasAudio = room.tracks.some((t) => t.track === track.game_audio_track && t.kind === 'audio' && t.audio_kind === 'game');
+      const specText = formatSpec(track);
+      const top = node('div', '', 'share-offer-top');
+      const tally = node('strong', '', 'share-live-label tally-pill');
+      tally.append(node('span', '', 'live-dot'), document.createTextNode('Live'));
+      top.append(tally);
+      if (specText) top.append(node('span', specText, 'spec-pill tabular'));
+      const footer = node('div', '', 'share-offer-footer');
+      const info = node('div', '', 'share-offer-info');
+      const title = node('span', name + '’s stream', 'share-offer-title');
+      const subText = !supported
+        ? 'Unsupported codec · ' + (track.codec || 'unknown')
+        : hasAudio ? 'Screen share · With audio' : 'Live screen share';
+      const sub = node('small', subText, 'share-offer-sub');
+      info.append(title, sub);
+      footer.append(info, watch);
+      const localStream = track.member_id === this.memberId &&
+        this.screenShare?.active?.channel === room.channel &&
+        this.screenShare?.active?.stream;
+      if (localStream) {
+        const preview = node('video', '', 'share-offer-preview');
+        preview.muted = preview.playsInline = preview.autoplay = true;
+        preview.setAttribute('aria-hidden', 'true');
+        preview.srcObject = localStream;
+        preview.play().catch(() => {});
+        row.append(preview);
+      }
+      row.append(top, this.memberBadge(track.member_id), footer);
+    } else {
+      watch.textContent = selected ? 'Stop watching' : 'Watch stream';
+      row.append(node('span', name + '’s stream'), watch);
+      if (!supported) row.append(node('small', 'Unsupported browser codec · ' + (track.codec || 'unknown')));
+    }
+    if (supported && watch.disabled) watch.title = 'Stop a stream to watch another.';
+    return row;
   }
 
   drawRoom(room) {
-    const join = button('Join voice', () => this.openSetup(room.channel));
+    const join = room.channelButton || button('Join voice', () => this.openSetup(room.channel));
     join.dataset.action = 'join-voice';
-    join.disabled = !!this.call || !globalThis.RTCPeerConnection;
-    if (this.call?.channel === room.channel) join.textContent = this.call.connected ? 'In voice' : 'Joining voice…';
-    else if (this.call) join.title = 'Leave your current voice room to join another.';
-    const rows = [join];
-    for (const track of room.tracks.filter((t) => t.kind === 'video' && t.rendition_of == null)) {
+    const active = this.call?.channel === room.channel;
+    join.disabled = !globalThis.RTCPeerConnection;
+    join.setAttribute('aria-pressed', String(active));
+    const rows = room.channelButton ? [] : [join];
+    for (const track of room.tracks.filter(t => t.kind === 'video' && t.rendition_of == null)) {
+      const row = this.watchAction(room, track);
+      const action = row.querySelector('button');
       const name = room.members.get(track.member_id) || 'Member';
-      const row = node('div', '', 'media-source');
-      const key = publicationKey(room.channel, track);
-      const selected = this.watching.has(key);
-      const watch = button(selected ? 'Stop watching' : 'Watch stream', () => {
-        if (selected) this.stopWatch(key);
-        else this.watch(room.channel, track);
-      });
-      watch.dataset.action = 'watch-stream';
-      watch.setAttribute('aria-label', (selected ? 'Stop watching ' : 'Watch ') + name + '’s stream');
-      watch.setAttribute('aria-pressed', String(selected));
-      const supported = ['av1', 'vp8'].includes(track.codec) && codecs('video', track.codec).length;
-      watch.disabled = !selected && (!supported || this.watching.size >= 2);
-      row.append(node('span', name + '’s stream'), watch);
-      if (!supported) row.append(node('small', 'Unsupported browser codec · ' + (track.codec || 'unknown')));
-      else if (watch.disabled) watch.title = 'Stop a stream to watch another.';
+      const selected = this.watching.has(publicationKey(room.channel, track));
+      action.replaceChildren(
+        node('span', selected ? 'Stop' : 'Live', 'occupant-live-tag' + (selected ? ' is-watching' : '')),
+        node('span', name + '’s stream', 'sidebar-stream-name'),
+      );
       rows.push(row);
     }
     room.controls.replaceChildren(...rows);
   }
 
-  redraw() {
-    this.rooms.forEach((room) => this.drawRoom(room));
+  selectRoom(channel) {
+    this.selectedRoom = channel;
+    this.stage.hidden = channel == null;
+    for (const room of this.rooms.values()) room.controls.hidden = room.channel === channel;
+    if (channel == null && this.theater) this.setTheater(false);
+    this.drawStage();
+    this.onStateChange?.();
   }
 
-  openSetup(channel) {
+  markRoomUnavailable(channel) {
+    const room = this.rooms.get(channel);
+    if (room) room.unavailable = true;
+    if (this.selectedRoom === channel) {
+      this.drawStage();
+      this.onStateChange?.();
+    }
+  }
+
+  drawStage() {
+    if (this.life.signal.aborted) return;
+    for (const oldPreview of this.participants.querySelectorAll('video.share-offer-preview')) {
+      oldPreview.pause();
+      oldPreview.srcObject = null;
+    }
+    const room = this.rooms.get(this.selectedRoom);
+    for (const view of this.watching.values()) view.figure.hidden = view.channel !== this.selectedRoom;
+    if (!room || room.unavailable) {
+      this.stage.classList.remove('is-stream-focus', 'is-grid-mode');
+      this.stage.dataset.streamCount = '0';
+      this.stageFooter.hidden = true;
+      this.participants.replaceChildren(...(this.selectedRoom == null ? [] : [node('p', 'Room presence unavailable.', 'empty')]));
+      return;
+    }
+    const videos = room.tracks.filter(t => t.kind === 'video' && t.rendition_of == null);
+    const watched = this.activeViews(room.channel);
+    if (!watched.length && this.theater) this.setTheater(false);
+    const focusStream = watched.length > 0 && this.stageView !== 'grid';
+    this.stage.classList.toggle('is-stream-focus', focusStream);
+    this.stage.classList.toggle('is-grid-mode', !focusStream);
+    this.stage.dataset.streamCount = String(watched.length);
+
+    const people = new Set(room.occupants);
+    if (this.call?.channel === room.channel && this.call.connected) people.add(this.memberId);
+    const cards = [];
+    const sharing = new Set(videos.map(t => t.member_id));
+    const orderedPeople = [...people].sort((a, b) => Number(sharing.has(b)) - Number(sharing.has(a)));
+    for (const id of orderedPeople) {
+      const name = room.members.get(id) || 'Member';
+      const isSelf = id === this.memberId;
+      const isStreaming = videos.some(t => t.member_id === id) ||
+        (isSelf && this.screenShare?.active?.channel === room.channel && !!this.screenShare?.active?.stream);
+      const hasMic = room.tracks.some(t => t.kind === 'audio' && t.audio_kind === 'microphone' && t.member_id === id);
+      const isDeafened = isSelf && !!this.deafened;
+      const isMuted = isSelf && !!(this.call?.muted || this.deafened);
+      const isListening = isSelf ? !!this.call?.listening : !hasMic;
+      const card = node('article', '', 'voice-participant');
+      if (isMuted || isDeafened) card.classList.add('is-muted');
+      if (isStreaming) card.classList.add('is-sharing');
+
+      let stateText = '';
+      if (isDeafened) stateText = 'Deafened';
+      else if (isMuted) stateText = 'Muted';
+      else if (isStreaming) stateText = isSelf ? 'You · Sharing' : 'Sharing';
+      else if (isListening) stateText = isSelf ? 'Listening' : 'Listen only';
+      else if (isSelf) stateText = 'You';
+
+      const roleText = this.memberRole?.(id) || '';
+
+      if (isMuted || isDeafened) {
+        const top = node('div', '', 'p-tile-top');
+        const pill = node('span', '', 'tile-muted-pill');
+        pill.setAttribute('aria-label', isDeafened ? 'Deafened' : 'Muted');
+        pill.append(svgIcon(isDeafened ? 'headphone-off' : 'mic-off'));
+        top.append(pill);
+        card.append(top);
+      } else if (isStreaming) {
+        const top = node('div', '', 'p-tile-top');
+        const pill = node('span', 'Live', 'tile-live-pill');
+        top.append(pill);
+        card.append(top);
+      }
+
+      card.append(this.memberBadge(id), node('strong', name));
+      if (stateText) card.append(node('span', stateText, 'p-state'));
+      if (roleText) card.append(node('span', roleText, 'p-role-right'));
+      cards.push(card);
+    }
+    for (const track of videos) {
+      if (this.watching.has(publicationKey(room.channel, track))) continue;
+      const card = this.watchAction(room, track, { stageCard: true });
+      card.classList.add('share-offer');
+      cards.push(card);
+    }
+    if (!people.size && !videos.length) cards.push(node('p', 'No one in voice.', 'empty'));
+    this.participants.replaceChildren(...cards);
+
+    // Subtle real-state footer bar in grid view (never invents stats)
+    this.stageFooter.hidden = focusStream;
+    if (!focusStream) {
+      const left = node('div', '', 'voice-footer-left');
+      const roomSpan = node('span');
+      const joinedThis = this.call?.channel === room.channel;
+      const voiceStatus = joinedThis
+        ? (this.call.listening ? 'Listening only' : this.call.connected ? 'Connected' : 'Connecting')
+        : 'Click channel to join voice';
+      roomSpan.append(node('strong', room.name), document.createTextNode(' · ' + voiceStatus));
+      left.append(roomSpan);
+      if (joinedThis && !this.call.listening) {
+        left.append(node('span', '', 'footer-sep'));
+        left.append(node('span', this.call.mode === 'ptt' ? 'Push to talk (V)' : 'Open mic'));
+        if (this.call.echo?.checked) {
+          left.append(node('span', '', 'footer-sep'));
+          left.append(node('span', 'Echo cancellation on'));
+        }
+      }
+      const streamCount = videos.length;
+      const right = node('span', streamCount === 0 ? 'No streams live' : streamCount === 1 ? '1 stream live' : streamCount + ' streams live');
+      this.stageFooter.replaceChildren(left, right);
+    }
+  }
+
+  redraw() {
+    if (this.life.signal.aborted) return;
+    this.rooms.forEach((room) => this.drawRoom(room));
+    this.drawStage();
+    this.onStateChange?.();
+  }
+
+  join(channel, mode = 'mic') {
+    if (this.call?.channel === channel) return;
+    if (this.call) this.endCall();
+    this.openSetup(channel, mode);
+  }
+
+  openSetup(channel, mode = 'setup') {
     const room = this.rooms.get(channel);
     if (this.call || !room) return;
     this.notice.textContent = '';
     const call = this.call = {
-      channel, name: room.name, listeners: new Map(), connected: false, mode: 'open', gain: 1,
+      channel, name: room.name, listeners: new Map(), connected: false, mode: this.preferences?.transmit ?? 'open', gain: (this.preferences?.micGain ?? 100)/100,
       muted: false, pressed: false, life: new AbortController(),
     };
     const dialog = call.dialog = node('dialog', '', 'media-setup');
@@ -304,21 +950,26 @@ export class RoomMedia {
     title.id = 'mic-setup-heading';
     const mic = call.mic = node('select');
     mic.append(new Option('System default', ''));
+    if(this.preferences?.inputId) mic.add(new Option('Saved microphone',this.preferences.inputId,true,true));
     const micLabel = node('label', 'Microphone');
     micLabel.append(mic);
     const echo = call.echo = node('input');
     echo.type = 'checkbox';
+    echo.checked=!!this.preferences?.echo;
     const echoLabel = node('label', '', 'check');
     echoLabel.append(echo, document.createTextNode('Speakers (enables echo cancellation)'));
-    const check = call.check = button('Check microphone', () => this.capture(call, true));
-    const meter = call.meter = node('meter');
-    meter.setAttribute('aria-label', 'Microphone level');
-    meter.hidden = true;
-    meter.max = 1;
+    const setupTester = call.setupTester = createMicTester({
+      getDeviceId: () => mic.value,
+      getEchoCancellation: () => echo.checked,
+      getGain: () => call.gain,
+      onStreamReady: () => this.populateDevices(call),
+      signal: call.life.signal,
+    });
+    const check = call.check = setupTester.toggle;
     const feedback = call.feedback = node('p');
     feedback.setAttribute('role', 'status');
     const actions = node('div', '', 'dialog-actions');
-    const submit = call.submit = button('Join voice', () => this.capture(call, false));
+    const submit = call.submit = button('Join voice', () => this.capture(call));
     submit.dataset.action = 'confirm-voice';
     const listen = button('Listen only', () => {
       if (call.busy || this.call !== call) return;
@@ -327,16 +978,16 @@ export class RoomMedia {
       call.stream = null;
       call.dialog.close(); call.dialog.remove(); call.dialog = null;
       call.connected = true;
-      const leave = button('Leave voice', () => this.endCall());
-      leave.dataset.action = 'leave-voice';
-      this.voiceBar.replaceChildren(node('strong', 'Listening · ' + call.name), leave);
+      call.listening = true;
+      this.onRoomChange?.();
+      this.drawCall(call);
       this.redraw();
       this.syncMics(this.rooms.get(channel));
     });
     listen.dataset.action = 'listen-only';
     if (!navigator.mediaDevices?.getUserMedia) submit.disabled = check.disabled = true;
     actions.append(button('Cancel', () => this.endCall()), listen, submit);
-    dialog.append(title, micLabel, echoLabel, ...this.inputSettings(call), check, meter, feedback, actions);
+    dialog.append(title, micLabel, echoLabel, ...this.inputSettings(call), setupTester.element, feedback, actions);
     dialog.oncancel = (e) => { e.preventDefault(); this.endCall(); };
     mic.onchange = echo.onchange = () => {
       this.stopPreview(call);
@@ -345,8 +996,18 @@ export class RoomMedia {
       call.feedback.textContent = '';
     };
     this.mount.append(dialog);
-    dialog.showModal();
-    this.populateDevices(call);
+    if (mode === 'listen') listen.click();
+    else if (mode === 'mic' && !submit.disabled) {
+      const topRow = node('div', '', 'voice-dock-room');
+      const cancel = iconButton('Cancel connection', 'phone-end', () => this.endCall());
+      cancel.classList.add('hangup-btn');
+      topRow.append(this.roomLink(call), cancel);
+      this.voiceBar.replaceChildren(topRow);
+      this.capture(call);
+    } else {
+      dialog.showModal();
+      this.populateDevices(call);
+    }
     this.redraw();
   }
 
@@ -359,68 +1020,85 @@ export class RoomMedia {
       call.mic.replaceChildren(new Option('System default', ''),
         ...inputs.map((d, i) => new Option(d.label || 'Microphone ' + (i + 1), d.deviceId)));
       if (inputs.some((d) => d.deviceId === selected)) call.mic.value = selected;
+      else if(selected) call.mic.add(new Option('Saved microphone (unavailable)',selected,true,true));
     } catch {
       // The default device can still be requested on the explicit Join action.
     }
   }
 
-  async capture(call, preview) {
+  requestMic(call, id) {
+    return navigator.mediaDevices.getUserMedia({audio: {
+      ...(id ? {deviceId: {exact: id}} : {}),
+      echoCancellation: call.echo.checked, noiseSuppression: false, autoGainControl: false,
+    }, video: false});
+  }
+
+  monitorMic(call, stream) {
+    stream.getAudioTracks()[0].onended = () => {
+      if (this.call !== call || call.stream !== stream) return;
+      this.endCall();
+      this.notice.textContent = 'The microphone disconnected.';
+    };
+  }
+
+  deviceControl(call, output) {
+    const label = node('label',output ? 'Audio output' : 'Microphone');
+    const select = node('select');
+    if(output)call.outputField=select;else call.inputField=select;
+    select.append(new Option('System default',''));
+    const selected = () => output ? this.outputId : call.inputId ?? call.mic.value;
+    navigator.mediaDevices.enumerateDevices().then(devices => {
+      if (this.call !== call) return;
+      const candidates = devices.filter(d => d.kind === (output ? 'audiooutput' : 'audioinput') && d.deviceId && d.deviceId !== 'default');
+      select.append(...candidates.map((d,i) => new Option(d.label || (output ? 'Output ' : 'Microphone ') + (i+1),d.deviceId)));
+      select.value = selected();
+    }).catch(() => {});
+    select.onchange = async () => {
+      call.popoverTester?.stop();
+      select.disabled = true;
+      try {
+        if (output) await this.setOutput(select.value);
+        else await this.setInput(select.value);
+      } catch (error) {
+        if (this.call === call) { select.value = selected(); this.notice.textContent = mediaError(error); }
+      } finally { select.disabled = false; }
+    };
+    label.append(select);
+    return label;
+  }
+
+  async capture(call) {
     if (this.call !== call || call.busy) return;
     call.busy = true;
+    this.stopPreview(call);
     call.check.disabled = call.mic.disabled = call.echo.disabled = call.submit.disabled = true;
     call.feedback.textContent = 'Opening microphone…';
     try {
       if (!call.stream) {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: {
-          ...(call.mic.value ? { deviceId: { exact: call.mic.value } } : {}),
-          echoCancellation: call.echo.checked, noiseSuppression: false, autoGainControl: false,
-        }, video: false });
+        const stream = await this.requestMic(call,call.mic.value);
         if (this.call !== call) { stopStream(stream); return; }
         call.stream = stream;
         const mic = stream.getAudioTracks()[0];
         if (!mic) throw Error('The microphone produced no audio track.');
-        mic.onended = () => {
-          if (this.call !== call || call.stream !== stream) return;
-          this.endCall();
-          this.notice.textContent = 'The microphone disconnected.';
-        };
+        this.monitorMic(call, stream);
       }
-      if (preview) {
-        await this.populateDevices(call);
-        if (this.call !== call) return;
-        this.stopPreview(call);
-        const context = call.context = new AudioContext();
-        const analyser = context.createAnalyser();
-        context.createMediaStreamSource(call.stream).connect(analyser);
-        await context.resume();
-        if (this.call !== call) return;
-        const samples = new Float32Array(analyser.fftSize);
-        call.meter.hidden = false;
-        const update = () => {
-          analyser.getFloatTimeDomainData(samples);
-          call.meter.value = Math.min(1, Math.sqrt(samples.reduce((v, x) => v + x * x, 0) / samples.length) * 4);
-          call.frame = requestAnimationFrame(update);
-        };
-        update();
-        call.feedback.textContent = 'Speak to check the level. Only you can see this preview.';
-      } else {
-        this.stopPreview(call);
-        const context = call.transmit = new AudioContext({ sampleRate: 48000 });
-        const source = context.createMediaStreamSource(call.stream);
-        const gain = call.gainNode = context.createGain();
-        gain.gain.value = call.gain;
-        const destination = context.createMediaStreamDestination();
-        source.connect(gain).connect(destination);
-        call.sendTrack = destination.stream.getAudioTracks()[0];
-        this.setSpeaking(call, false);
-        await context.resume();
-        if (this.call !== call) return;
-        call.dialog.close();
-        call.dialog.remove();
-        call.dialog = null;
-        this.drawCall(call);
-        this.publish(call);
-      }
+      const context = call.transmit = new AudioContext({ sampleRate: 48000 });
+      const source = call.inputNode = context.createMediaStreamSource(call.stream);
+      const gain = call.gainNode = context.createGain();
+      gain.gain.value = call.gain;
+      const destination = context.createMediaStreamDestination();
+      source.connect(gain).connect(destination);
+      call.sendTrack = destination.stream.getAudioTracks()[0];
+      this.setSpeaking(call, false);
+      await context.resume();
+      if (this.call !== call) return;
+      this.rememberVoice('inputId',call.mic.value);
+      this.rememberVoice('echo',call.echo.checked);
+      call.dialog.close();
+      call.dialog.remove();
+      call.dialog = null;
+      this.drawCall(call);
+      this.publish(call);
     } catch (error) {
       if (this.call !== call) return;
       this.stopPreview(call);
@@ -432,6 +1110,10 @@ export class RoomMedia {
       call.gainNode = null;
       call.stream = null;
       call.feedback.textContent = mediaError(error);
+      if (call.dialog && !call.dialog.open) {
+        call.dialog.showModal();
+        this.populateDevices(call);
+      }
     } finally {
       call.busy = false;
       call.check.disabled = call.mic.disabled = call.echo.disabled = call.submit.disabled = false;
@@ -439,10 +1121,8 @@ export class RoomMedia {
   }
 
   stopPreview(call) {
-    cancelAnimationFrame(call.frame);
-    call.context?.close().catch(() => {});
-    call.context = null;
-    call.meter.hidden = true;
+    call.setupTester?.stop();
+    call.popoverTester?.stop();
   }
 
   async publish(call) {
@@ -465,6 +1145,7 @@ export class RoomMedia {
         track: call.sendTrack,
       }], () => {
         call.connected = true;
+        this.onRoomChange?.();
         this.drawCall(call);
         this.redraw();
         const room = this.rooms.get(call.channel);
@@ -477,18 +1158,69 @@ export class RoomMedia {
     }
   }
 
+  refreshDockServer() {
+    const el = this.voiceBar.querySelector('.sub-muted');
+    const server = this.serverName?.() || document.getElementById('server-heading')?.textContent || location.host;
+    if (el) el.textContent = ' · ' + server;
+  }
+
+  roomLink(call) {
+    const link = button('', () => this.openRoom?.(call.channel));
+    link.className = 'voice-room-link voice-dock-link';
+    link.dataset.action = 'return-to-voice';
+    link.title = 'Open ' + call.name;
+    const bars = node('span', '', 'signal-bars');
+    bars.setAttribute('aria-hidden', 'true');
+    bars.append(node('span'), node('span'), node('span'));
+    const text = node('span', '', 'voice-dock-text');
+    const title = node('span', call.name, 'voice-dock-title');
+    const statusWord = call.listening ? 'Listening' : call.connected ? 'In voice' : 'Connecting';
+    const server = this.serverName?.() || document.getElementById('server-heading')?.textContent || location.host;
+    const sub = node('span', '', 'voice-dock-sub tabular');
+    sub.append(document.createTextNode(statusWord), node('span', ' · ' + server, 'sub-muted'));
+    text.append(title, sub);
+    link.append(bars, text);
+    return link;
+  }
+
   drawCall(call) {
-    const state = node('strong', (call.connected ? 'In voice · ' : 'Connecting · ') + call.name);
-    const mute = button(call.muted ? 'Unmute mic' : 'Mute mic', () => {
+    call.popoverTester?.stop();
+    call.popoverTester = null;
+    const state = this.roomLink(call);
+    const mute = iconButton('Mute mic', 'mic', () => {
       call.muted = !call.muted;
       this.setSpeaking(call, false);
-      mute.textContent = call.muted ? 'Unmute mic' : 'Mute mic';
-      mute.setAttribute('aria-pressed', String(call.muted));
+      update();
+      this.drawStage();
+      this.onStateChange?.();
     });
+    const deafen = iconButton('Deafen audio', 'headphones', () => {
+      this.deafened = !this.deafened;
+      for (const audio of this.outputs.querySelectorAll('audio')) audio.muted = this.deafened;
+      this.setSpeaking(call, false);
+      update();
+      this.drawStage();
+      this.onStateChange?.();
+    });
+    function toggle(control, pressed, label, symbol, danger = false) {
+      control.title = label;
+      control.setAttribute('aria-label', label);
+      control.setAttribute('aria-pressed', String(pressed));
+      control.classList.toggle('is-danger', danger && pressed);
+      if (symbol) setButtonSymbol(control, symbol);
+    }
+    const update = () => {
+      const micOff = !!(call.muted || call.listening || this.deafened);
+      mute.disabled = call.listening || this.deafened;
+      toggle(mute, micOff, call.listening ? 'Listening without microphone' : call.muted ? 'Unmute mic' : 'Mute mic', micOff ? 'mic-off' : 'mic', true);
+      toggle(deafen, !!this.deafened, this.deafened ? 'Undeafen audio' : 'Deafen audio', this.deafened ? 'headphone-off' : 'headphones', true);
+    };
     mute.dataset.action = 'mute-mic';
-    mute.setAttribute('aria-pressed', String(call.muted));
-    const leave = button('Leave voice', () => this.endCall());
+    deafen.dataset.action = 'deafen-audio';
+    update();
+    const leave = iconButton('Leave voice', 'phone-end', () => this.endCall());
     leave.dataset.action = 'leave-voice';
+    leave.classList.add('hangup-btn');
     const hold = call.hold = button('Hold to talk (V)', () => {});
     hold.dataset.action = 'hold-to-talk';
     hold.hidden = call.mode !== 'ptt';
@@ -499,20 +1231,38 @@ export class RoomMedia {
       this.setSpeaking(call, true);
     };
     hold.onpointerup = hold.onpointercancel = hold.onlostpointercapture = hold.onblur = () => this.setSpeaking(call, false);
-    const settings = node('details', '', 'media-call-settings');
-    settings.append(node('summary', 'Microphone settings'), ...this.inputSettings(call));
+    const settings = node('div', '', 'voice-popover');
+    settings.setAttribute('popover', 'auto');
+    const toggleSettings = iconButton('Voice controls', 'sliders-horizontal', () => {
+      const r = toggleSettings.getBoundingClientRect();
+      settings.style.left = Math.max(6, Math.min(innerWidth - 284, r.left)) + 'px';
+      settings.style.bottom = Math.max(8, innerHeight - r.top + 6) + 'px';
+      settings.togglePopover();
+    });
+    toggleSettings.dataset.action = 'voice-controls';
+    toggleSettings.setAttribute('aria-expanded', 'false');
+    settings.ontoggle = () => {
+      const open = settings.matches(':popover-open');
+      toggleSettings.setAttribute('aria-expanded', String(open));
+      toggleSettings.classList.toggle('is-active', open);
+      if (!open) call.popoverTester?.stop();
+    };
+    settings.append(node('h3', 'Voice controls'));
+    if (navigator.mediaDevices?.enumerateDevices) {
+      if (!call.listening) settings.append(this.deviceControl(call, false));
+      if (HTMLMediaElement.prototype.setSinkId) settings.append(this.deviceControl(call, true));
+    }
+    if (!call.listening) settings.append(...this.inputSettings(call));
     const echoLabel = node('label', '', 'check');
-    const echo = node('input');
+    const echo = call.echoField = node('input');
     echo.type = 'checkbox';
     echo.checked = call.echo.checked;
     echo.onchange = async () => {
+      call.popoverTester?.stop();
       const desired = echo.checked;
       echo.disabled = true;
       try {
-        await call.stream.getAudioTracks()[0].applyConstraints({
-          echoCancellation: desired, autoGainControl: false, noiseSuppression: false,
-        });
-        call.echo.checked = desired;
+        await this.setEcho(desired);
       } catch {
         echo.checked = call.echo.checked;
         if (this.call === call) this.notice.textContent = 'Could not change echo cancellation on this microphone.';
@@ -521,8 +1271,35 @@ export class RoomMedia {
       }
     };
     echoLabel.append(echo, document.createTextNode('Echo cancellation'));
-    settings.append(echoLabel);
-    this.voiceBar.replaceChildren(state, mute, hold, leave, settings);
+    if (!call.listening) {
+      settings.append(echoLabel);
+      const popoverTester = call.popoverTester = createMicTester({
+        getDeviceId: () => call.inputId ?? call.mic.value,
+        getEchoCancellation: () => call.echo.checked,
+        getGain: () => call.gain,
+        onTestingChange: (testing) => {
+          call.testing = testing;
+          this.setSpeaking(call, false);
+        },
+        signal: call.life.signal,
+      });
+      settings.append(popoverTester.element);
+    }
+    if (this.openPreferences) settings.append(button('Voice & sharing settings', () => {
+      call.popoverTester?.stop();
+      settings.hidePopover(); this.openPreferences();
+    }));
+    const share = iconButton('Share screen', 'screen-share', () => {});
+    share.dataset.action = 'share-voice-screen';
+    if (this.screenShare) this.screenShare.bindDock(call.channel, share);
+    else share.hidden = true;
+    const topRow = node('div', '', 'voice-dock-room');
+    topRow.append(state, leave);
+    const controlsRow = node('div', '', 'voice-controls');
+    controlsRow.setAttribute('role', 'group');
+    controlsRow.setAttribute('aria-label', 'Voice controls');
+    controlsRow.append(mute, deafen, share, toggleSettings);
+    this.voiceBar.replaceChildren(topRow, controlsRow, hold, settings);
     if (call.keysInstalled) return;
     call.keysInstalled = true;
     const options = { signal: call.life.signal };
@@ -544,29 +1321,27 @@ export class RoomMedia {
 
   setSpeaking(call, pressed) {
     call.pressed = pressed;
-    const enabled = !call.muted && (call.mode === 'open' || pressed);
+    const enabled = !this.deafened && !call.muted && !call.testing && !this.externalTesting && (call.mode === 'open' || pressed);
     if (call.sendTrack) {
       call.sendTrack.enabled = enabled;
       call.stream.getAudioTracks()[0].enabled = enabled;
     }
     if (call.hold) {
       call.hold.setAttribute('aria-pressed', String(enabled && call.mode === 'ptt'));
-      call.hold.disabled = call.muted || !call.connected;
+      call.hold.disabled = this.deafened || call.muted || !call.connected;
     }
   }
 
   inputSettings(call) {
-    const mode = node('select');
+    const mode = call.modeField = node('select');
     mode.append(new Option('Open mic', 'open'), new Option('Push to talk', 'ptt'));
     mode.value = call.mode;
     mode.onchange = () => {
-      call.mode = mode.value;
-      this.setSpeaking(call, false);
-      if (call.hold) call.hold.hidden = call.mode !== 'ptt';
+      this.setTransmit(mode.value);
     };
     const modeLabel = node('label', 'Transmit');
     modeLabel.append(mode);
-    const gainLabel = node('label');
+    const gainLabel = node('label', '', 'range-field');
     const level = node('span');
     const gain = node('input');
     gain.type = 'range';
@@ -574,14 +1349,13 @@ export class RoomMedia {
     gain.max = 200;
     gain.step = 5;
     gain.value = Math.round(call.gain * 100);
-    const change = () => {
+    call.showGain = percent => {
+      gain.value=percent;
       level.textContent = 'Microphone gain · ' + gain.value + '%';
-      call.gain = Number(gain.value) / 100;
-      if (call.gainNode && call.transmit?.state !== 'closed')
-        call.gainNode.gain.setTargetAtTime(call.gain, call.transmit.currentTime, 0.01);
+      syncRangeFill(gain);
     };
-    gain.oninput = change;
-    change();
+    gain.oninput = () => this.setGain(Number(gain.value));
+    call.showGain(Math.round(call.gain*100));
     gainLabel.append(level, gain);
     return [modeLabel, gainLabel];
   }
@@ -625,6 +1399,7 @@ export class RoomMedia {
     const call = this.call;
     if (!call) return;
     this.call = null;
+    if (call.connected) this.onRoomChange?.();
     call.life.abort();
     this.stopPreview(call);
     stopStream(call.stream);
@@ -634,6 +1409,9 @@ export class RoomMedia {
     call.listeners.forEach((listener) => listener.close());
     if (call.dialog?.open) call.dialog.close();
     call.dialog?.remove();
+    this.screenShare?.bindDock(null,null);
+    this.deafened = false;
+    for (const audio of this.outputs.querySelectorAll('audio')) audio.muted = false;
     this.voiceBar.replaceChildren();
     this.redraw();
   }
@@ -644,18 +1422,84 @@ export class RoomMedia {
     if (!room || this.watching.has(key) || this.watching.size >= 2 ||
         !room.tracks.some((t) => publicationKey(channel, t) === key)) return;
     this.notice.textContent = '';
+    this.stageView = 'stream';
     const name = room.members.get(track.member_id) || 'Member';
     const figure = node('figure', '', 'media-tile');
     const video = node('video');
-    video.muted = video.playsInline = video.controls = true;
+    video.muted = video.playsInline = true;
     video.setAttribute('aria-label', name + '’s stream');
-    const caption = node('figcaption');
-    const state = node('span', 'Connecting…');
-    const game = button('Listen to game', () => this.toggleGame(view));
-    const stop = button('Stop watching', () => this.stopWatch(key));
-    caption.append(node('strong', name + '’s stream'), state, game, stop);
-    figure.append(video, caption);
-    const view = { channel, key, track, figure, video, game };
+    video.ondblclick = () => {
+      if (document.fullscreenElement === figure) document.exitFullscreen?.().catch(() => {});
+      else figure.requestFullscreen?.().catch(() => {});
+    };
+
+    const topOverlay = node('div', '', 'stream-hero-top');
+    const tally = node('span', '', 'tally-pill');
+    tally.append(node('span', '', 'live-dot'), document.createTextNode('Live · ' + name + '’s stream'));
+    const specPill = node('span', formatSpec(track), 'spec-pill tabular');
+    specPill.hidden = !specPill.textContent;
+    topOverlay.append(tally, specPill);
+
+    const updateSpec = () => {
+      const text = formatSpec(view.track, video.videoWidth, video.videoHeight);
+      specPill.textContent = text;
+      specPill.hidden = !text;
+    };
+    video.onloadedmetadata = updateSpec;
+    video.onresize = updateSpec;
+
+    const caption = node('figcaption', '', 'stream-hero-bar');
+    const barLeft = node('div', '', 'stream-bar-left');
+    const barRight = node('div', '', 'stream-bar-right');
+    const state = node('span', 'Connecting…', 'stream-connecting');
+    const game = button('', () => this.toggleGame(view));
+    game.classList.add('stream-audio-btn');
+    game.append(svgIcon('volume-2'), node('span', 'Listen to game'));
+
+    const volWrap = node('div', '', 'stream-vol-wrap');
+    const volSlider = node('input', '', 'studio-range stream-vol-slider');
+    volSlider.type = 'range';
+    volSlider.min = '0';
+    volSlider.max = '100';
+    const initPct = Math.round((this.gameVolume ?? 1) * 100);
+    volSlider.value = String(initPct);
+    volSlider.setAttribute('aria-label', 'Game audio volume');
+    syncRangeFill(volSlider);
+    const volReadout = node('span', initPct + '%', 'stream-vol-readout tabular');
+    volSlider.oninput = () => {
+      const pct = Number(volSlider.value);
+      syncRangeFill(volSlider);
+      volReadout.textContent = pct + '%';
+      if (this.onGameVolumeChange) this.onGameVolumeChange(pct);
+      else this.setVolumes({ voiceVolume: Math.round((this.voiceVolume ?? 1) * 100), gameVolume: pct });
+    };
+    volWrap.append(volSlider, volReadout);
+    barLeft.append(game, volWrap, state);
+
+    const theaterBtn = button('', () => this.setTheater(!this.theater));
+    theaterBtn.classList.add('stream-action-btn');
+    theaterBtn.dataset.action = 'toggle-theater';
+    theaterBtn.setAttribute('aria-pressed', String(this.theater));
+    theaterBtn.classList.toggle('is-active', this.theater);
+    theaterBtn.append(svgIcon('theater'), node('span', 'Theater'));
+
+    const stop = button('', () => this.stopWatch(key));
+    stop.classList.add('stream-action-btn', 'is-stop');
+    stop.setAttribute('aria-label', 'Stop watching ' + name + '’s stream');
+    stop.append(svgIcon('x'), node('span', 'Stop watching'));
+
+    barRight.append(theaterBtn, stop);
+    caption.append(barLeft, barRight);
+    const previewCaption = node('div', '', 'share-offer-footer watched-preview-footer');
+    const info = node('div', '', 'share-offer-info');
+    info.append(node('strong', name + '’s stream', 'share-offer-title'), node('small', 'Live in ' + room.name, 'share-offer-sub'));
+    const expand = button('', () => this.setStageView('stream'));
+    expand.classList.add('watch-cta');
+    expand.setAttribute('aria-label', 'Open ' + name + '’s stream');
+    expand.append(svgIcon('play-solid'), node('span', 'Watch'));
+    previewCaption.append(info, expand);
+    figure.append(video, topOverlay, caption, previewCaption);
+    const view = { channel, key, track, figure, video, game, volWrap, volSlider, volReadout, theaterBtn, specPill };
     this.watching.set(key, view);
     this.tiles.append(figure);
     this.redraw();
@@ -664,18 +1508,25 @@ export class RoomMedia {
       this.stopWatch(key);
       this.report(error, channel);
     });
-    video.onplaying = () => state.remove();
+    video.onplaying = () => {
+      state.remove();
+      updateSpec();
+    };
     peer.start([{ map: watchMap(track), receive: (remote) => this.attach(video, remote) }]);
   }
 
   updateGameAudio(view, live, room) {
+    view.track = live;
     const gameTrack = room.tracks.find((t) => t.track === live.game_audio_track &&
       t.kind === 'audio' && t.audio_kind === 'game' && t.codec === 'opus' && t.member_id === live.member_id);
     const key = gameTrack && publicationKey(view.channel, gameTrack);
     if (this.game?.view === view && this.game.key !== key) this.stopGame();
     view.gameTrack = gameTrack;
     view.game.hidden = !gameTrack;
-    view.game.setAttribute('aria-pressed', String(this.game?.view === view));
+    if (view.volWrap) view.volWrap.hidden = !gameTrack;
+    const active = this.game?.view === view;
+    view.game.setAttribute('aria-pressed', String(active));
+    view.game.classList.toggle('is-active', active);
   }
 
   toggleGame(view) {
@@ -690,8 +1541,9 @@ export class RoomMedia {
       this.report(error, view.channel);
     });
     this.game = { view, key: publicationKey(view.channel, view.gameTrack), audio, peer };
-    view.game.textContent = 'Mute game';
+    view.game.replaceChildren(svgIcon('volume-2'), node('span', 'Mute game'));
     view.game.setAttribute('aria-pressed', 'true');
+    view.game.classList.add('is-active');
     peer.start([{ map: watchMap(view.gameTrack), receive: (track) => this.attach(audio, track) }]);
   }
 
@@ -701,8 +1553,9 @@ export class RoomMedia {
     this.game = null;
     peer.close();
     this.discard(audio);
-    view.game.textContent = 'Listen to game';
+    view.game.replaceChildren(svgIcon('volume-2'), node('span', 'Listen to game'));
     view.game.setAttribute('aria-pressed', 'false');
+    view.game.classList.remove('is-active');
   }
 
   stopWatch(key) {
@@ -713,6 +1566,7 @@ export class RoomMedia {
     view.peer?.close();
     this.discard(view.video);
     view.figure.remove();
+    if (!this.activeViews(this.selectedRoom).length && this.theater) this.setTheater(false);
     this.redraw();
   }
 
@@ -721,6 +1575,7 @@ export class RoomMedia {
     this.rooms.delete(channel);
     if (this.call?.channel === channel) this.endCall();
     for (const [key, view] of this.watching) if (view.channel === channel) this.stopWatch(key);
+    if (this.selectedRoom === channel) this.drawStage();
   }
 
   retainRooms(ids) {

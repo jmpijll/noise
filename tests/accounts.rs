@@ -74,6 +74,86 @@ fn guest(db: &mut Connection, owner: &str, tag: &str) -> (i64, String) {
 }
 
 #[test]
+fn workspace_roster_tracks_live_clients_and_one_display_role_per_person() {
+    let mut db = open();
+    let host = owner(&mut db);
+    let (ava_id, ava) = guest(&mut db, &host, "Ava");
+    let (_, spectator) = guest(&mut db, &host, "Sam");
+    let pulse = |client, channel: Option<i64>| json!({"op":"online_members","client_id":client,"voice_channel":channel});
+    let list = pulse("host", None);
+    assert_eq!(
+        denied(run(&mut db, None, list.clone())),
+        Denied::Unauthenticated
+    );
+    assert_eq!(
+        run(&mut db, Some(&host), list.clone()).unwrap()["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for name in ["Raiders", "Social"] {
+        let role = run(
+            &mut db,
+            Some(&host),
+            json!({"op":"create_role","name":name}),
+        )
+        .unwrap()["role_id"]
+            .clone();
+        run(
+            &mut db,
+            Some(&host),
+            json!({"op":"assign_role","role_id":role,"member_id":ava_id}),
+        )
+        .unwrap();
+    }
+    run(&mut db, Some(&ava), pulse("browser", Some(GENERAL_VOICE))).unwrap();
+    run(&mut db, Some(&ava), pulse("desktop", None)).unwrap();
+    let roster = run(&mut db, Some(&spectator), pulse("chat", None)).unwrap();
+    let rows = roster["members"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["role_name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Owners", "Raiders", "Members"]
+    );
+    assert_eq!(rows[1]["display_name"], "Ava");
+    assert!(rows.iter().all(|r| r.get("voice_channel").is_none()));
+    run(
+        &mut db,
+        Some(&host),
+        json!({"op":"set_moderator","member_id":ava_id,"moderator":true}),
+    )
+    .unwrap();
+    let promoted = run(&mut db, Some(&host), list.clone()).unwrap();
+    assert_eq!(promoted["members"][1]["role_name"], "Moderators");
+    // Closing one client leaves the same member's other session surface available.
+    run(
+        &mut db,
+        Some(&ava),
+        json!({"op":"leave_workspace","client_id":"browser"}),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut db, Some(&host), list.clone()).unwrap()["members"][1]["member_id"],
+        ava_id
+    );
+    db.execute(
+        "UPDATE workspace_presence SET seen_at=0 WHERE client_id='desktop'",
+        [],
+    )
+    .unwrap();
+    run(&mut db, Some(&spectator), json!({"op":"sign_out"})).unwrap();
+    assert_eq!(
+        run(&mut db, Some(&host), list).unwrap()["members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn schema_is_idempotent_with_default_channels() {
     let db = open();
     accounts::schema(&db).unwrap();
@@ -422,6 +502,58 @@ fn moderation_and_member_removal() {
     .unwrap();
     let members = run(&mut db, Some(&owner), json!({"op": "list_members"})).unwrap();
     assert_eq!(members["members"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn server_settings_permissions_follow_the_current_rank() {
+    let mut db = open();
+    let owner = owner(&mut db);
+    let (member_id, member) = guest(&mut db, &owner, "settings-member");
+    let create_invite = json!({"op":"create_invite","max_uses":2,"expires_at":far_future()});
+    let id = run(&mut db, Some(&owner), create_invite).unwrap()["invite_id"].clone();
+    let revoke = json!({"op":"revoke_invite","invite_id":id});
+    let manage_section = json!({"op":"create_section","name":"Server planning"});
+    let role = run(
+        &mut db,
+        Some(&owner),
+        json!({"op":"create_role","name":"Players"}),
+    )
+    .unwrap();
+    run(
+        &mut db,
+        Some(&owner),
+        json!({"op":"assign_role","role_id":role["role_id"],"member_id":member_id}),
+    )
+    .unwrap();
+    for (promote, expected) in [(false, false), (true, true), (false, false)] {
+        run(
+            &mut db,
+            Some(&owner),
+            json!({"op":"set_moderator","member_id":member_id,"moderator":promote}),
+        )
+        .unwrap();
+        let listing = run(&mut db, Some(&member), json!({"op":"list_invites"})).unwrap();
+        assert_eq!(
+            listing["invites"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["invite_id"] == id),
+            expected
+        );
+        assert_eq!(
+            denied(run(&mut db, Some(&member), manage_section.clone())),
+            Denied::Forbidden
+        );
+        if expected {
+            run(&mut db, Some(&member), revoke.clone()).unwrap();
+        } else {
+            assert_eq!(
+                denied(run(&mut db, Some(&member), revoke.clone())),
+                Denied::Forbidden
+            );
+        }
+    }
 }
 
 #[test]

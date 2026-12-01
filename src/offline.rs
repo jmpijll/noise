@@ -10,6 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 mod sync;
+pub use sync::fetch_inline;
 
 pub fn now_ms() -> Result<i64> {
     Ok(SystemTime::now()

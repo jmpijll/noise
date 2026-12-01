@@ -372,9 +372,19 @@ impl NativeVideoReceiver {
     /// Decode onto one tile until its source ends, the viewer disconnects, or the
     /// application stops the watch. Normal source departure returns the decoded count.
     pub async fn present(
+        self,
+        tap: crate::native_video::decoder::SurfaceTap,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<u64> {
+        self.present_with_size(tap, stop, |_| {}).await
+    }
+
+    /// Notify the embedding client when decoded frames first confirm a new coded size.
+    pub async fn present_with_size(
         mut self,
         tap: crate::native_video::decoder::SurfaceTap,
         mut stop: tokio::sync::watch::Receiver<bool>,
+        on_size: impl Fn((u32, u32)) + Send + 'static,
     ) -> Result<u64> {
         use crate::client::publish::VideoColor;
         use crate::native_video::decoder::{Device, HdrOutput, PresentationColor};
@@ -419,6 +429,7 @@ impl NativeVideoReceiver {
             };
             let mut pictures = 0;
             let mut input_size = coded;
+            let mut reported_size = None;
             while let Some(unit) = rx.blocking_recv() {
                 if cancelled.load(Ordering::Acquire) {
                     break;
@@ -432,9 +443,12 @@ impl NativeVideoReceiver {
                         input_size = size;
                     }
                 }
-                pictures += decoder
-                    .decode(&unit.payload, i64::from(unit.rtp_time))?
-                    .len() as u64;
+                let decoded = decoder.decode(&unit.payload, i64::from(unit.rtp_time))?;
+                if !decoded.is_empty() && reported_size != Some(input_size) {
+                    on_size(input_size);
+                    reported_size = Some(input_size);
+                }
+                pictures += decoded.len() as u64;
             }
             Ok(pictures)
         });

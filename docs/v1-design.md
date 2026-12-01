@@ -6,13 +6,23 @@ Four friends join a self-hosted server, talk while they play, share screenshots 
 
 ## Client experience
 
-The [interactive default client view](mockups/client.html) opens in text chat with channels, conversation and the active voice room in three resizable panes. Its system, dark, light and Nord appearances use semantic colours, compact system typography, subtle dividers and an eight-pixel corner scale, informed by the installed T3 Code 0.1.13 client. Appearance also offers equal pane widths. The sample conversations and media controls are local to the prototype. [Earlier Windows and web sketches](mockups/index.html)
+The shared workspace follows the Neon studio design. A slim server rail and compact channel list leave the center for the conversation. The voice room uses a grid of participant and stream tiles. Opening a stream gives playback the main stage and moves participants into a strip. The joined channel sits above the microphone controls and stays available from text chat. The online roster occupies a compact right column.
+
+The workspace places channels on the left, the selected conversation or voice room in the middle, and online members grouped by role on the right. The original [interactive prototype](mockups/client.html) records the earlier layout, including resizable or equal-width panes, System, Dark, Light and Nord appearances, and a corner scale informed by T3 Code 0.1.13. Its sample conversations and media controls run locally. [Earlier Windows and web sketches](mockups/index.html)
 
 - **Joining.** A new visitor opens a valid invite, picks a display name, and enters chat. A browser remembers the guest on that browser. A guest can turn their identity into an optional account on that server and sign in from Windows or another device with the same membership and permissions.
-- **Navigating.** Land in text chat, show who is in voice, and offer a one-click **Watch stream** action when someone is sharing. Text channels and voice channels are separate. Browsing another text channel keeps the call connected and its controls visible.
+- **Navigating.** Click a voice channel to join its room and see participant avatars. Choose a shared stream to watch it in the room. Opening a text channel keeps the call connected. The joined channel name above the mic controls returns to the room.
 - **Speaking.** First voice join includes a mic check, device selection, and open-mic or push-to-talk setup. The default join action opens a live mic after device permission. Present the speaker choice as **Speakers (enables echo cancellation)**. Selecting it turns echo cancellation on. Show the active toggle in the mic check and beside Mute so the speaker can turn it off. With a headset, use the signal the device supplies and leave Noise's mic processing off. Noise suppression and boost stay off by default for either output. Keep gain and transmit mode accessible beside Mute.
 - **Watching.** Show two live streams side by side and let the viewer choose which game's audio to hear. Keep the voice conversation audible. Request up to 4K/120 for **each** visible stream when bandwidth and hardware allow, including in small tiles.
 - **Platform support.** Native Windows is the reference client for game capture, stereo audio, and the launch latency guarantees. The web client supports text, voice, and viewing, and offers sharing when the browser supports it. Browser viewers get the best mode they can sustain, up to 4K/120.
+
+## Client controls
+
+- Both clients bundle Figtree. Theme previews use the palette's sidebar, conversation surface, message text, and accent. Selecting a card applies it immediately on this device. The System card shows both operating-system appearances. Saved custom themes appear alongside the built-ins.
+- The channel editor shows the icon users will see, with **Choose image…** and **Use default** beside it. New channels remain drafts until **Create channel**. Choosing an existing channel's icon or section updates that channel. An unsuccessful edit must report the error and restore the host's current value.
+- Voice controls group microphone, output, transmit mode, gain, echo cancellation, and a local level test. Testing requires an explicit action. Closing the control stops its test. A moving level and a text status distinguish a working input, silence, and device failure.
+- In **Settings → Voice & sharing**, Microphone includes the voice join preference. Playback adjusts voice and game audio independently during a call. Screen sharing saves the frame rate, bitrate limit and source audio preference for the next share. The share picker still asks which source to capture.
+- Focus and selection stay visible without motion. Hover and panel transitions finish quickly and respect the platform's reduced-motion preference. Typing, audio toggles, and the meter respond immediately.
 
 ## Capture, audio, and delivery
 

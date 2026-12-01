@@ -939,17 +939,28 @@ async fn dispatch(
         Request::Presence { channel } => {
             let _guard = product.changes.lock().await;
             match product
-                .with_db(move |db| access(db, session.as_deref().unwrap_or(""), channel))
+                .with_db(move |db| {
+                    let tx = db.transaction()?;
+                    let member = access(&tx, session.as_deref().unwrap_or(""), channel)?;
+                    let occupants = accounts::workspace_presence::voice_members(&tx, channel)?;
+                    Ok((member, occupants))
+                })
                 .await
             {
                 Err(e) => Err(e),
-                Ok(member) => {
+                Ok((member, mut voice_members)) => {
                     let peers = product.live.lock().unwrap();
                     let peers = peers
                         .values()
                         .filter(|p| p.channel == channel && p.connection.close_reason().is_none());
                     let members: std::collections::BTreeSet<_> =
                         peers.clone().map(|p| p.member).collect();
+                    voice_members.extend(
+                        peers
+                            .clone()
+                            .filter(|p| p.audio_source == Some(crate::rtc::AudioSource::Microphone))
+                            .map(|p| p.member),
+                    );
                     let tracks: Vec<_> = peers
                         .clone()
                         .filter_map(|p| {
@@ -965,7 +976,9 @@ async fn dispatch(
                             Some(track)
                         })
                         .collect();
-                    Ok(json!({"channel":channel,"members":members,"tracks":tracks}))
+                    Ok(
+                        json!({"channel":channel,"members":members,"voice_members":voice_members,"tracks":tracks}),
+                    )
                 }
             }
         }
@@ -1065,6 +1078,7 @@ pub async fn serve_until(
         .context("another Noise host is using this state directory")?;
     let db = open_store(directory, false)
         .context("opening Noise store; run bootstrap once before hosting")?;
+    db.execute("DELETE FROM workspace_presence", [])?;
     let backfill_kbps = std::env::var("NOISE_BACKGROUND_KBPS")
         .ok()
         .map(|s| s.parse::<u32>())

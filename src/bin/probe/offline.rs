@@ -5,12 +5,24 @@ use std::{ffi::OsString, io::Read, path::Path};
 pub async fn run(args: &[OsString]) -> Result<()> {
     let [db, member, op, rest @ ..] = args else {
         bail!(
-            "usage: noise-probe offline <device.db> <member.json> <sync|follow|history|queue|queue-image|outbox|send|discard|save-draft|save-file|usage|budget|sign-out> [arguments]"
+            "usage: noise-probe offline <device.db> <member.json> <sync|follow|history|preview|queue|queue-media|queue-image|outbox|send|discard|save-draft|save-file|usage|budget|sign-out> [arguments]"
         )
     };
     let login = Login::load(Path::new(member))?;
-    let device = Device::open(Path::new(db))?;
+
     let num = |v: &OsString| -> Result<i64> { Ok(v.to_str().context("invalid number")?.parse()?) };
+    if let (Some("preview"), [channel, id, size, sha]) = (op.to_str(), rest) {
+        return noise_relay::offline::fetch_inline(
+            &login,
+            num(channel)?,
+            id.to_str().context("invalid ID")?,
+            num(size)?,
+            sha.to_str().context("invalid digest")?,
+            &mut std::io::stdout().lock(),
+        )
+        .await;
+    }
+    let device = Device::open(Path::new(db))?;
     match (op.to_str(), rest) {
         (Some("follow"), []) => {
             let stop = tokio::signal::ctrl_c();
@@ -52,13 +64,41 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             println!("{}", device.queue_files(&login, num(c)?, &body, &[image])?);
         }
         (Some("outbox"), []) => println!("{}", device.outbox(&login)?),
-        (Some("queue"), [c, files @ ..]) => {
+        (Some(kind @ ("queue" | "queue-media")), [c, files @ ..]) => {
             let mut body = String::new();
             std::io::stdin()
                 .take(noise_relay::history::MAX_MESSAGE_BODY_BYTES as u64 + 1)
                 .read_to_string(&mut body)?;
             let paths = files.iter().map(Path::new).collect::<Vec<_>>();
-            println!("{}", device.enqueue(&login, num(c)?, &body, &paths)?);
+            if kind == "queue-media" {
+                let files = paths
+                    .into_iter()
+                    .map(|path| {
+                        let mime = match path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .as_str()
+                        {
+                            "png" => "image/png",
+                            "jpg" | "jpeg" => "image/jpeg",
+                            "gif" => "image/gif",
+                            "webp" => "image/webp",
+                            "avif" => "image/avif",
+                            _ => "application/octet-stream",
+                        };
+                        noise_relay::offline::DraftFile {
+                            path,
+                            content_type: mime,
+                            inline: mime.starts_with("image/"),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                println!("{}", device.queue_files(&login, num(c)?, &body, &files)?);
+            } else {
+                println!("{}", device.enqueue(&login, num(c)?, &body, &paths)?);
+            }
         }
         (Some("send"), [id]) => println!("{}", device.sync(&login, Some(num(id)?)).await?),
         (Some("discard"), [id]) => device.discard(&login, num(id)?)?,

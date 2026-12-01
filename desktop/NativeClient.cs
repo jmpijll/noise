@@ -10,15 +10,25 @@ using System.Web.Script.Serialization;
 namespace Noise.Desktop
 {
     // Field names match the native product protocol.
-    internal sealed class Member { public long member_id; public string display_name, username, rank, avatar_hash; public override string ToString() { return display_name; } }
+    internal sealed class Member { public long member_id; public long? role_id; public string display_name, username, rank, avatar_hash, role_name; public override string ToString() { return display_name; } }
     internal sealed class CreatedInvite { public string url; }
     internal sealed class DirectoryReply { public Member[] members; }
-    internal sealed class PresenceReply { public long channel; public long[] members; public Track[] tracks; }
+    internal sealed class PresenceReply { public long channel; public long[] members, voice_members; public Track[] tracks; }
+    internal sealed class VideoFormat { public int width, height, fps; }
     internal sealed class Track {
         public byte track;
         public ulong generation;
         public long member_id;
         public string kind, codec;
+        public VideoFormat format;
+        public string VideoSpec {
+            get {
+                var name=(codec ?? "").ToUpperInvariant();
+                if(format==null || format.width<=0 || format.height<=0) return name;
+                var size=format.fps>0 ? format.height+"p"+format.fps : format.width+"×"+format.height;
+                return name.Length==0 ? size : size+" · "+name;
+            }
+        }
         public string audio_kind;
         public byte? game_audio_track;
         public byte? rendition_of;
@@ -30,7 +40,6 @@ namespace Noise.Desktop
         public long channel_id;
         public string kind, name, icon_hash;
         public long? section_id;
-        public string RoomName { get { return name; } }
         public bool accessible, @private;
         public override string ToString() { return (kind == "voice" ? "Voice / " : "# ") + name; }
     }
@@ -48,7 +57,7 @@ namespace Noise.Desktop
     internal sealed class RolesReply { public ServerRole[] roles; }
     internal sealed class ImageReply { public string hash, rgba; }
     internal sealed class ChannelReply { public Channel[] channels; public ChannelSection[] sections; }
-    internal sealed class Attachment { public string attachment_id, filename; public long size_bytes; public bool inline; }
+    internal sealed class Attachment { public string attachment_id, filename, content_type, sha256; public long size_bytes; public bool inline; }
     internal sealed class AttachmentPolicy { public int max_attachments_per_message; public long max_file_bytes; }
     internal sealed class QueuedFile { public long id, size; public string name; }
     internal sealed class QueuedPost {
@@ -84,6 +93,13 @@ namespace Noise.Desktop
     internal sealed class NativeClient
     {
         readonly string probe, profiles;
+        static NativeClient()
+        {
+            // Framework's Process starts its stdin writer using the console encoding.
+            // Under code page 65001 its initial flush can precede our raw bytes with a BOM.
+            if (Console.InputEncoding.GetPreamble().Length != 0)
+                Console.InputEncoding = new UTF8Encoding(false);
+        }
         public NativeClient(string probe, string profiles)
         {
             this.probe = Path.GetFullPath(probe);
@@ -113,6 +129,10 @@ namespace Noise.Desktop
 
         Task<T> Run<T>(string input, int timeout, params string[] args)
         {
+            return Run<T>(input, timeout, null, System.Threading.CancellationToken.None, args);
+        }
+        Task<T> Run<T>(string input, int timeout, Stream binary, System.Threading.CancellationToken token, params string[] args)
+        {
             return Task.Run(() =>
             {
                 if (!File.Exists(probe))
@@ -122,9 +142,12 @@ namespace Noise.Desktop
                     RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                     StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
                 };
+                token.ThrowIfCancellationRequested();
                 using (var child = Process.Start(start))
+                using (token.Register(() => { try { child.Kill(); } catch (InvalidOperationException) {} }))
                 {
-                    var output = child.StandardOutput.ReadToEndAsync();
+                    var output = binary == null ? child.StandardOutput.ReadToEndAsync() : null;
+                    Task read = binary == null ? (Task)output : child.StandardOutput.BaseStream.CopyToAsync(binary);
                     var error = child.StandardError.ReadToEndAsync();
                     var utf8 = Encoding.UTF8.GetBytes(input);
                     try
@@ -134,7 +157,9 @@ namespace Noise.Desktop
                         child.StandardInput.BaseStream.Close();
                         if (!child.WaitForExit(timeout))
                             throw new IOException("The host timed out. Check the connection and retry.");
-                        string response = output.GetAwaiter().GetResult();
+                        read.GetAwaiter().GetResult();
+                        token.ThrowIfCancellationRequested();
+                        string response = output == null ? null : output.GetAwaiter().GetResult();
                         string detail = error.GetAwaiter().GetResult();
                         if (child.ExitCode != 0) throw RequestError(detail);
                         return String.IsNullOrWhiteSpace(response) ? default(T) :
@@ -237,21 +262,15 @@ namespace Noise.Desktop
         {
             if (paths.Length == 0) throw new ArgumentException("Select a file to attach.");
             if (Encoding.UTF8.GetByteCount(body) > 32768) throw new ArgumentException("Messages can contain up to 32 KiB of UTF-8 text.");
-            string mime = null;
-            if (paths.Length == 1) switch (Path.GetExtension(paths[0]).ToLowerInvariant()) {
-                case ".png": mime = "image/png"; break;
-                case ".jpg": case ".jpeg": mime = "image/jpeg"; break;
-                case ".gif": mime = "image/gif"; break;
-                case ".webp": mime = "image/webp"; break;
-                case ".avif": mime = "image/avif"; break;
-            }
-            Func<Task<long>> queue = () => mime == null
-                ? Offline<long>(member, "queue", body, new[] { channel.ToString() }.Concat(paths).ToArray())
-                : Offline<long>(member, "queue-image", body, channel.ToString(), mime, paths[0]);
+            Func<Task<long>> queue = () => Offline<long>(member, "queue-media", body, new[] { channel.ToString() }.Concat(paths).ToArray());
             try { return await queue(); }
             catch (CacheNotReady) { }
             await SyncFiles(member);
             return await queue();
+        }
+        public Task<object> FetchPreview(string member, long channel, Attachment file, Stream output, System.Threading.CancellationToken token)
+        {
+            return Run<object>("", 600000, output, token, "offline", DevicePath, member, "preview", channel.ToString(), file.attachment_id, file.size_bytes.ToString(), file.sha256);
         }
         public async Task ExportFile(string member, long channel, string attachment, string destination)
         {

@@ -5,7 +5,11 @@
 !src/**
 !assets/
 !assets/icon.svg
+!assets/portraits.svg
 !assets/wordmark.svg
+!assets/fonts/
+!assets/fonts/figtree/
+!assets/fonts/figtree/*
 !tests/
 !tests/**
 !examples/

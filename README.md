@@ -4,9 +4,9 @@
 
 Noise is a self-hosted voice, chat and game-sharing app. Join from Windows or a desktop Chromium browser, talk while you play, and watch two friends' games in one room.
 
-The [server image](https://github.com/jmpijll/noise/pkgs/container/noise) is available as `ghcr.io/jmpijll/noise:1.1.1`.
+The [server image](https://github.com/jmpijll/noise/pkgs/container/noise) is available as `ghcr.io/jmpijll/noise:1.2.0`.
 
-**Noise v1.1.1.** Install the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/latest/download/Noise-Windows-x64.msi), or open the web invite from your host. You can also choose **Host a server** on the Windows welcome screen and invite native clients on your LAN. [Joining and hosting](docs/playtest.md) · [Windows guide](docs/native-client.md) · [Browser guide](docs/backend.md#web-chat)
+**Noise v1.2.0.** Install the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/latest/download/Noise-Windows-x64.msi), or open the web invite from your host. You can also choose **Host a server** on the Windows welcome screen and invite native clients on your LAN. [Joining and hosting](docs/playtest.md) · [Windows guide](docs/native-client.md) · [Browser guide](docs/backend.md#web-chat)
 
 ## Run a host on Windows with Docker
 

@@ -732,11 +732,36 @@ impl PresentationDevice {
 pub struct PresentationSink {
     pub startup: PresentationStartup,
     config: PresentationConfig,
+    buffer_size: (u32, u32),
     hwnd_raw: usize,
     shared: Arc<SinkShared>,
     taps: [Option<SurfaceTap>; 2],
     thread: Option<JoinHandle<Result<PresentationReport>>>,
     stopped: tokio::sync::watch::Receiver<()>,
+}
+
+#[derive(Clone, Copy)]
+enum PresentationWindow {
+    Fixture,
+    Playback,
+    Embedded { panel: usize, tiles: u32 },
+}
+
+impl PresentationWindow {
+    fn buffer_size(self, tile: (u32, u32)) -> (u32, u32) {
+        let tiles = match self {
+            Self::Embedded { tiles, .. } => tiles,
+            _ => 2,
+        };
+        (tile.0 * tiles, tile.1)
+    }
+
+    fn panel(self) -> Option<HWND> {
+        match self {
+            Self::Embedded { panel, .. } => Some(HWND(panel as *mut c_void)),
+            _ => None,
+        }
+    }
 }
 
 impl PresentationSink {
@@ -757,6 +782,32 @@ impl PresentationSink {
         config: PresentationConfig,
         inputs: [crate::client::publish::VideoColor; 2],
     ) -> Result<Self> {
+        Self::playback(config, inputs, PresentationWindow::Playback)
+    }
+
+    /// Present into the Windows client's marked voice-room panel. A single
+    /// publication gets the full surface; two publications share it side by side.
+    pub fn open_embedded_playback(
+        config: PresentationConfig,
+        inputs: [crate::client::publish::VideoColor; 2],
+        panel: usize,
+        tiles: u32,
+    ) -> Result<Self> {
+        ensure!(
+            panel != 0 && (1..=2).contains(&tiles),
+            "invalid playback panel or tile count"
+        );
+        Self::playback(
+            config,
+            inputs,
+            PresentationWindow::Embedded { panel, tiles },
+        )
+    }
+    fn playback(
+        config: PresentationConfig,
+        inputs: [crate::client::publish::VideoColor; 2],
+        window: PresentationWindow,
+    ) -> Result<Self> {
         let colors = inputs.map(|input| match input {
             crate::client::publish::VideoColor::Hdr
                 if config.color == PresentationColor::Pq2020 =>
@@ -766,18 +817,24 @@ impl PresentationSink {
             crate::client::publish::VideoColor::Hdr => PresentationColor::PqToSdr709,
             _ => PresentationColor::Sdr709,
         });
-        Self::start(config, PresentationDevice::prepare()?, false, colors)
+        Self::start(config, PresentationDevice::prepare()?, window, colors)
     }
     pub fn open_prepared(config: PresentationConfig, device: PresentationDevice) -> Result<Self> {
-        Self::start(config, device, true, [config.color; 2])
+        Self::start(
+            config,
+            device,
+            PresentationWindow::Fixture,
+            [config.color; 2],
+        )
     }
     fn start(
         config: PresentationConfig,
         device: PresentationDevice,
-        readback: bool,
+        window: PresentationWindow,
         colors: [PresentationColor; 2],
     ) -> Result<Self> {
         config.validate()?;
+        let readback = matches!(window, PresentationWindow::Fixture);
         // Creating the D3D device and retaining CUDA staging contexts are
         // independent. Only the render thread ever uses the D3D immediate context.
         let (slots_tx, slots_rx) = mpsc::sync_channel(1);
@@ -787,7 +844,7 @@ impl PresentationSink {
             .name("noise-dxgi-present".to_owned())
             .spawn(move || {
                 let _alive = thread_alive;
-                run_presentation_thread(config, device, slots_rx, init_tx, readback, colors)
+                run_presentation_thread(config, device, slots_rx, init_tx, window, colors)
             })
             .context("spawning DXGI presentation thread")?;
         let begin = Instant::now();
@@ -841,6 +898,7 @@ impl PresentationSink {
                     ..startup
                 },
                 config,
+                buffer_size: window.buffer_size(config.tile_size),
                 hwnd_raw,
                 shared,
                 taps,
@@ -895,9 +953,9 @@ impl PresentationSink {
         self.config.tile_size
     }
 
-    /// Physical pixel client dimensions `(tile_width * 2, tile_height)` of the window.
+    /// Backbuffer size in pixels, before fitting embedded playback to its panel.
     pub fn window_size(&self) -> (u32, u32) {
-        (self.config.tile_size.0 * 2, self.config.tile_size.1)
+        self.buffer_size
     }
 
     /// Expected checked marker scene IDs `[Left, Right]`.
@@ -948,27 +1006,26 @@ fn run_presentation_thread(
     device: PresentationDevice,
     slots_rx: mpsc::Receiver<Arc<SinkShared>>,
     init_tx: mpsc::SyncSender<Result<(usize, PresentationStartup)>>,
-    readback: bool,
+    window: PresentationWindow,
     colors: [PresentationColor; 2],
 ) -> Result<PresentationReport> {
     d3d::set_thread_dpi_aware();
-    let window_size = (config.tile_size.0 * 2, config.tile_size.1);
+    let readback = matches!(window, PresentationWindow::Fixture);
+    let window_size = window.buffer_size(config.tile_size);
+    let mut previous_panel_size = None;
 
     let mut startup = PresentationStartup::default();
     let setup = (|| -> Result<(WindowGuard, PresenterD3D, PresenterMetadata)> {
         let start = Instant::now();
-        let hwnd = d3d::create_presentation_hwnd(window_size.0, window_size.1, !readback)?;
-        let window_guard = WindowGuard { hwnd };
+        let window_guard =
+            d3d::create_presentation_hwnd(window_size.0, window_size.1, !readback, window.panel())?;
+        let hwnd = window_guard.hwnd;
+        if let Some(panel) = window.panel() {
+            d3d::fit_to_panel(hwnd, panel, &mut previous_panel_size)?;
+        }
         startup.create_window_us = start.elapsed().as_micros() as u64;
-        let mut presenter = PresenterD3D::new(
-            hwnd,
-            config.tile_size,
-            config.vsync,
-            config.color,
-            colors,
-            device,
-            &mut startup,
-        )?;
+        let mut presenter =
+            PresenterD3D::new(hwnd, config, window_size, colors, device, &mut startup)?;
         let start = Instant::now();
 
         // Warm up the pipeline with an initial idle frame carrying invalid markers.
@@ -981,7 +1038,7 @@ fn run_presentation_thread(
                 "initial idle backbuffer unexpectedly decoded as a valid marker"
             );
         } else {
-            presenter.draw_tiles([false; 2], false)?;
+            presenter.draw_tiles([false; 2], false, previous_panel_size)?;
         }
         let (_, _, idle_hr) = presenter.present_now();
         if idle_hr.is_err() {
@@ -1029,6 +1086,14 @@ fn run_presentation_thread(
     let mut visible = [true; 2];
     loop {
         d3d::pump_messages();
+        let old_panel_size = previous_panel_size;
+        if let Some(panel) = window.panel()
+            && let Err(error) =
+                d3d::fit_to_panel(window_guard.hwnd, panel, &mut previous_panel_size)
+        {
+            fatal_error = Some(error);
+            break;
+        }
         let closed = shared.closed.load(AtomicOrdering::Acquire);
         if !readback && d3d::CLOSE_REQUESTED.get() {
             shared.closed.store(true, AtomicOrdering::Release);
@@ -1049,7 +1114,7 @@ fn run_presentation_thread(
                     .source_closed
             });
         }
-        let needs_clear = visible != previous_visible;
+        let needs_redraw = visible != previous_visible || old_panel_size != previous_panel_size;
         let ready = if config.pace_buffer_ms > 0 {
             if closed && drain_on_stop {
                 let drained = shared.slots.each_ref().map(|slot| slot.take_latest());
@@ -1073,7 +1138,7 @@ fn run_presentation_thread(
                         }
                     }
                 }
-                if !needs_clear && polled.iter().all(Option::is_none) {
+                if !needs_redraw && polled.iter().all(Option::is_none) {
                     if let Some(deadline) = next_deadline {
                         let wait = deadline.saturating_duration_since(Instant::now());
                         if !wait.is_zero() {
@@ -1095,7 +1160,7 @@ fn run_presentation_thread(
             }
         } else {
             let mut polled = shared.slots.each_ref().map(|slot| slot.take_latest());
-            if !needs_clear && polled.iter().all(Option::is_none) {
+            if !needs_redraw && polled.iter().all(Option::is_none) {
                 if shared.closed.load(AtomicOrdering::Acquire) {
                     break;
                 }
@@ -1103,6 +1168,7 @@ fn run_presentation_thread(
                 continue;
             }
             if config.pair_window_ms > 0
+                && polled.iter().any(Option::is_some)
                 && let Some(missing) = polled.iter().position(Option::is_none)
             {
                 let live = 1 - missing;
@@ -1194,7 +1260,7 @@ fn run_presentation_thread(
             }
             Some(rendered.markers)
         } else {
-            if let Err(err) = presenter.draw_tiles(visible, false) {
+            if let Err(err) = presenter.draw_tiles(visible, false, previous_panel_size) {
                 fatal_error = Some(err);
                 break;
             }

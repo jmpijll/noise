@@ -10,7 +10,7 @@ namespace Noise.Desktop
 {
     internal sealed partial class ChatForm
     {
-        readonly Button filesButton = ButtonFor("Files");
+        readonly Button filesButton = ButtonFor("+");
         readonly Dictionary<long, List<string>> stagedFiles = new Dictionary<long, List<string>>();
         readonly HashSet<string> temporaryImages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         QueuedPost[] queuedPosts = new QueuedPost[0];
@@ -46,6 +46,19 @@ namespace Noise.Desktop
         void SetupFileInput()
         {
             FormClosed += (s,e) => ClearFiles();
+            feed.MouseMove += (s, e) => feed.Cursor = FileAtPoint(e.Location) == null ? Cursors.IBeam : Cursors.Hand;
+            feed.MouseUp += async (s, e) => {
+                if (e.Button != MouseButtons.Left || feed.SelectionLength != 0) return;
+                var file = FileAtPoint(e.Location);
+                if (file != null && selected != null) await SaveAttachment(membership, selected.channel_id, file);
+            };
+            feed.KeyDown += async (s, e) => {
+                if (e.KeyCode != Keys.Enter || selected == null) return;
+                var file = FileAtIndex(feed.SelectionStart);
+                if (file == null) return;
+                e.SuppressKeyPress = true;
+                await SaveAttachment(membership, selected.channel_id, file);
+            };
             compose.KeyDown += (s,e) => {
                 if (!e.Control || e.KeyCode != Keys.V || selected == null || busy) return;
                 try {
@@ -61,10 +74,20 @@ namespace Noise.Desktop
         }
         void UpdateFileControls()
         {
-            var count = SelectedFiles().Length;
+            var chosen = SelectedFiles();
+            UpdateDraftShelf(chosen);
+            var count = chosen.Length;
             filesButton.Enabled = !busy && membership != null && (selected != null || queuedPosts.Length != 0);
-            filesButton.Text = count > 0 ? "Files (" + count + ")" :
-                queuedPosts.Length > 0 ? "Files / Outbox (" + queuedPosts.Length + ")" : "Files";
+            if (count > 0) {
+                filesButton.Text = "+ (" + count + ")";
+                filesButton.Width = 52;
+            } else if (queuedPosts.Length > 0) {
+                filesButton.Text = "Outbox (" + queuedPosts.Length + ")";
+                filesButton.Width = 82;
+            } else {
+                filesButton.Text = "+";
+                filesButton.Width = 28;
+            }
         }
         static string MenuName(string name) { return name.Replace("&", "&&"); }
         async Task FileAction(Func<Task> action)
@@ -105,12 +128,64 @@ namespace Noise.Desktop
             stagedFiles[selected.channel_id] = files;
             UpdateControls();
         }
+        async Task SaveAttachment(string owner, long channel, Attachment file)
+        {
+            if (busy || membership != owner || selected == null || selected.channel_id != channel) return;
+            using (var dialog = new SaveFileDialog { Title = "Save attachment as a new file", FileName = SafeSaveName(file.filename),
+                AddExtension = false, OverwritePrompt = false }) {
+                if (dialog.ShowDialog(this) != DialogResult.OK || membership != owner || selected == null || selected.channel_id != channel) return;
+                await Act(() => FileAction(async () => {
+                    await client.ExportFile(owner, channel, file.attachment_id, dialog.FileName);
+                    status.Text = "Saved " + Path.GetFileName(dialog.FileName) + ".";
+                }));
+            }
+        }
+        sealed class FileLabel { public int Start, End; public Attachment File; }
+        readonly List<FileLabel> fileLabelsInFeed = new List<FileLabel>();
+        readonly string fileLabelPrefix = Guid.NewGuid().ToString("N");
+        string FileLabelToken(int index) { return fileLabelPrefix + "_" + index + "_"; }
+
+        void BindFileLabels(List<Attachment> files)
+        {
+            // RichEdit counts embedded pictures in its character positions. Locate each unique
+            // placeholder in the control itself, then substitute the real filename in order.
+            fileLabelsInFeed.Clear();
+            int from = 0;
+            for (int i = 0; i < files.Count; i++) {
+                int start = feed.Find(FileLabelToken(i), from, RichTextBoxFinds.MatchCase);
+                if (start < 0) continue;
+                feed.SelectedText = files[i].filename;
+                from = feed.SelectionStart;
+                fileLabelsInFeed.Add(new FileLabel { Start = start, End = from, File = files[i] });
+            }
+        }
+
+        Attachment FileAtIndex(int index)
+        {
+            var label = fileLabelsInFeed.FirstOrDefault(l => index >= l.Start && index < l.End);
+            if (label == null || page == null) return null;
+            return page.messages.Where(m => !m.expires_at_ms.HasValue || m.expires_at_ms > page.server_time_ms + checkedPage.ElapsedMilliseconds)
+                .SelectMany(m => m.attachments).FirstOrDefault(f => f.attachment_id == label.File.attachment_id);
+        }
+        Attachment FileAtPoint(Point point)
+        {
+            if (!feed.ClientRectangle.Contains(point)) return null;
+            int index = feed.GetCharIndexFromPosition(point);
+            var file = FileAtIndex(index);
+            if (file == null) return null;
+            var at = feed.GetPositionFromCharIndex(index);
+            var next = feed.GetPositionFromCharIndex(index + 1);
+            // RichEdit also returns the closest character for clicks past the line end.
+            return point.Y >= at.Y && point.Y < at.Y + feed.Font.Height + 4 &&
+                (next.Y != at.Y || point.X < next.X + 1) ? file : null;
+        }
+
         void BuildFileMenu()
         {
             if (membership == null || busy) return;
             string owner = membership;
             long channel = selected == null ? 0 : selected.channel_id;
-            var menu = new ContextMenuStrip();
+            var menu = ShellMenu();
             menu.Closed += (s,e) => BeginInvoke(new Action(menu.Dispose));
             var attach = menu.Items.Add("Attach files…");
             attach.Enabled = page != null && page.policy != null;
@@ -132,17 +207,8 @@ namespace Noise.Desktop
             foreach (var m in visible.Reverse()) foreach (var item in m.attachments) {
                 var file = item;
                 var stamp = DateTimeOffset.FromUnixTimeMilliseconds(m.created_at_ms).LocalDateTime.ToString("g");
-                save.DropDownItems.Add(MenuName(file.filename) + "  —  " + stamp, null, async (s,e) => {
-                    using (var dlg = new SaveFileDialog { Title = "Save attachment as a new file", FileName = SafeSaveName(file.filename),
-                        AddExtension = false, OverwritePrompt = false }) {
-                        if (dlg.ShowDialog(this) != DialogResult.OK) return;
-                        if (membership != owner) return;
-                        await Act(() => FileAction(async () => {
-                            await client.ExportFile(owner, channel, file.attachment_id, dlg.FileName);
-                            status.Text = "Saved " + Path.GetFileName(dlg.FileName) + ".";
-                        }));
-                    }
-                });
+                save.DropDownItems.Add(MenuName(file.filename) + "  —  " + stamp, null,
+                    async (s,e) => await SaveAttachment(owner, channel, file));
             }
             save.Enabled = save.DropDownItems.Count > 0;
             menu.Items.Add(save);

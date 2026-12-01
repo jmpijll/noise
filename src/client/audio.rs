@@ -256,7 +256,7 @@ impl Lane {
         }
         Ok(())
     }
-    fn render(&mut self, sum: &mut [i32; FRAMES * 2], now: Instant) -> Result<()> {
+    fn render(&mut self, sum: &mut [i32; FRAMES * 2], now: Instant, percent: u8) -> Result<()> {
         if self
             .last
             .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(250))
@@ -284,7 +284,7 @@ impl Lane {
         self.next = Some(next);
         self.packets.retain(|t, _| t.wrapping_sub(next) as i32 >= 0);
         for out in sum {
-            *out += i32::from(self.pcm.pop_front().unwrap_or(0))
+            *out += i32::from(self.pcm.pop_front().unwrap_or(0)) * i32::from(percent) / 100;
         }
         Ok(())
     }
@@ -324,9 +324,23 @@ impl Mixer {
         Ok(())
     }
     pub fn render(&mut self, now: Instant) -> Result<[i16; FRAMES * 2]> {
+        self.render_with_volumes(now, None, 100, 100)
+    }
+    pub fn render_with_volumes(
+        &mut self,
+        now: Instant,
+        game_track: Option<u8>,
+        voice: u8,
+        game: u8,
+    ) -> Result<[i16; FRAMES * 2]> {
         let mut sum = [0; FRAMES * 2];
-        for lane in self.lanes.values_mut() {
-            if lane.render(&mut sum, now).is_err() {
+        for (&track, lane) in &mut self.lanes {
+            let percent = if Some(track) == game_track {
+                game
+            } else {
+                voice
+            };
+            if lane.render(&mut sum, now, percent.min(100)).is_err() {
                 self.malformed += 1;
                 *lane = Lane::new()?;
             }
@@ -616,6 +630,27 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(frames, vec![(720, vec![123; 480])]);
+    }
+    #[test]
+    fn voice_and_game_levels_scale_only_their_own_decoded_samples() {
+        let now = Instant::now();
+        let play = |voice, game| {
+            let mut mixer = Mixer::new(&[1, 2]).unwrap();
+            for (&track, lane) in &mut mixer.lanes {
+                lane.last = Some(now);
+                lane.next = Some(0);
+                lane.pcm.extend(std::iter::repeat_n(
+                    if track == 1 { 6000 } else { 2000 },
+                    FRAMES * 2,
+                ));
+            }
+            mixer
+                .render_with_volumes(now, Some(2), voice, game)
+                .unwrap()
+        };
+        assert_eq!(play(0, 100), [2000; FRAMES * 2]);
+        assert_eq!(play(50, 0), [3000; FRAMES * 2]);
+        assert_eq!(play(25, 75), [3000; FRAMES * 2]);
     }
     #[test]
     fn unselected_audio_is_silent_and_reordering_handles_wrapped_rtp() {
