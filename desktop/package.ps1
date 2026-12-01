@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '1.1.0',
+    [string]$Version = '1.1.1',
     [Parameter(Mandatory)][string]$Notices,
     [string]$WixDll
 )

@@ -136,11 +136,12 @@ namespace Noise.Desktop
             if(String.IsNullOrEmpty(target))return;
             string probe=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"noise-probe.exe");
             using(var preview=new ChatForm(probe,Path.Combine(profiles,"layout-check"))) {
-                await preview.Act(()=>preview.OpenMember(membership));
                 preview.StartPosition=FormStartPosition.Manual; preview.Location=new Point(-16000,-16000);preview.ShowInTaskbar=false;
-                preview.Size=new Size(1190,720); preview.Show();preview.timer.Stop();preview.LayoutPanes(false);preview.PerformLayout();preview.Update();
+                preview.Size=new Size(1190,720); preview.Show();
+                await preview.Act(()=>preview.OpenMember(membership));
+                preview.timer.Stop();preview.LayoutPanes(false);preview.PerformLayout();preview.Update();
                 Check(!preview.busy && preview.settingsButton.Enabled && preview.adminButton.Enabled && preview.serverButton.Enabled && preview.voiceButton.Enabled,
-                    "signed-in settings, switcher and voice available");
+                    "signed-in settings, switcher and voice available (busy "+preview.busy+", settings "+preview.settingsButton.Enabled+", admin "+preview.adminButton.Enabled+", servers "+preview.serverButton.Enabled+", voice "+preview.voiceButton.Enabled+")");
                 using(var bitmap=new Bitmap(preview.Width,preview.Height)) {
                     using(var g=Graphics.FromImage(bitmap)) {
                         IntPtr dc=g.GetHdc(); bool printed;

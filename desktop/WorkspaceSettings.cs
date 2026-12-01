@@ -155,7 +155,10 @@ namespace Noise.Desktop
             var path=membership;
             foreach(var pair in wanted.Where(p=>!images.ContainsKey(p.Key)).Take(12)) {
                 if(path!=membership || IsDisposed) return;
-                ImageReply reply=await client.Call<ImageReply>(path,"account",pair.Value);
+                ImageReply reply;
+                try {reply=await client.Call<ImageReply>(path,"account",pair.Value);}
+                catch(SessionEnded){throw;}
+                catch(IOException){continue;} // Fall back to the default icon if access or connectivity changed during refresh.
                 if(path!=membership || IsDisposed) return;
                 if(reply!=null && reply.hash!=null && pair.Key.EndsWith("/"+reply.hash,StringComparison.Ordinal) && reply.rgba!=null)
                     images[pair.Key]=FromRgba(reply.rgba);

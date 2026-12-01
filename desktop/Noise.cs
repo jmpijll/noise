@@ -95,7 +95,8 @@ namespace Noise.Desktop
                     await Act(() => RefreshHost());
             };
             Shown += (s, e) => { LayoutPanes(false); timer.Start(); };
-            FormClosed += (s, e) => { timer.Dispose(); EndRoomMedia(); StopPlayer(); DisposeWorkspaceImages(); };
+            FormClosed += (s, e) => { timer.Dispose(); EndRoomMedia(); StopPlayer(); };
+            Disposed += (s,e) => { DisposeWorkspaceImages(); voiceGlyph.Dispose(); };
         }
 
         static TableLayoutPanel Grid(int cols, int rows)
@@ -178,13 +179,12 @@ namespace Noise.Desktop
             feed.BackColor = SystemColors.Window; feed.AccessibleName = "Channel history";
             feed.BorderStyle = channels.BorderStyle = people.BorderStyle = BorderStyle.None;
             conversation.Controls.Add(feed, 0, 1);
-            var editor = Grid(3, 1);
-            editor.AutoSize = true;
+            var editor = new EntryField {ColumnCount=3,RowCount=1,AutoSize=true,Dock=DockStyle.Fill,Padding=new Padding(8,5,5,5)};
             editor.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             editor.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             editor.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            compose.Multiline = true; compose.Height = 54; compose.Dock = DockStyle.Fill;
-            compose.ScrollBars = ScrollBars.Vertical; compose.AccessibleName = "Message";
+            compose.Multiline = true; compose.Height = 42; compose.Dock = DockStyle.Fill; compose.BorderStyle = BorderStyle.None;
+            compose.ScrollBars = ScrollBars.None; compose.AccessibleName = "Message";
             compose.MaxLength = 32768;
             editor.Controls.Add(compose, 0, 0); editor.Controls.Add(filesButton, 1, 0); editor.Controls.Add(send, 2, 0);
             filesButton.Click += (s,e) => BuildFileMenu();
