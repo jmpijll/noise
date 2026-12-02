@@ -187,7 +187,10 @@ button, select, textarea, input { font:inherit; color:inherit }
 button, summary, select { cursor:pointer }
 button { background:transparent; border:0; border-radius:var(--radius-xs) }
 button:focus-visible, summary:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible { outline:2px solid var(--focus); outline-offset:-2px }
-button:hover, summary:hover { background:var(--hover) }
+/* :where() keeps this at button:hover specificity while letting overlay
+   buttons (GIF remove/favourite) keep their own opaque look. */
+button:hover:where(:not(.gif-remove-btn)), summary:hover { background:var(--hover) }
+.gif-remove-btn:hover { background:rgba(0,0,0,.88); color:#fff; opacity:1 }
 button:disabled { opacity:.46; cursor:default }
 svg { width:15px; height:15px; flex:none; vertical-align:middle; pointer-events:none }
 .tabular { font-variant-numeric:tabular-nums }
@@ -261,6 +264,9 @@ body[data-theme="light"] .wordmark, body[data-tone="light"] .wordmark { filter:n
 }
 .chrome-btn:hover { background:var(--bg-control-hover); color:var(--text); border-color:var(--border-strong) }
 .chrome-btn.is-active { background:var(--active); color:var(--text); border-color:var(--border-strong) }
+/* Primary chrome buttons (Send, Save, Message…) still answer the pointer. */
+.chrome-btn.is-active:hover:not(:disabled) { background:color-mix(in srgb,var(--active) 84%,var(--text)); color:var(--text); border-color:color-mix(in srgb,var(--border-strong) 60%,var(--text)) }
+.chrome-btn.is-active:active:not(:disabled) { background:color-mix(in srgb,var(--active) 92%,var(--text)) }
 .chrome-btn svg { width:14px; height:14px; flex:none }
 .chrome-icon-btn { width:26px; padding:0 }
 

@@ -1,7 +1,7 @@
 name: noise
 services:
   server:
-    image: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:1.3.0}
+    image: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:1.4.0}
     build:
       context: .
       target: relay
@@ -23,5 +23,6 @@ services:
       NOISE_WEB_ORIGINS: ${NOISE_PUBLIC_ORIGIN:?Set the browser HTTPS origin}
       NOISE_RTC_ADDR: 0.0.0.0:47991
       NOISE_RTC_PUBLIC_ADDR: ${NOISE_RTC_PUBLIC_ADDR:?Set the public IPv4 address and UDP port}
+      NOISE_KLIPY_API_KEY: ${NOISE_KLIPY_API_KEY:-}
 volumes:
   state:

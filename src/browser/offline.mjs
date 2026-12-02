@@ -318,7 +318,19 @@ export class NoiseOffline extends EventTarget {
 
   async permission(c) {
     const began = now();
-    const check = await this.host('account', { op: 'check_channel', channel_id: c, kind: 'text' });
+    const knownKind = this.channelKinds?.get(c);
+    let check;
+    try {
+      check = await this.host('account', { op: 'check_channel', channel_id: c, kind: knownKind || 'text' });
+    } catch (err) {
+      if (!knownKind && err instanceof HostError && err.message === 'not_found') {
+        check = await this.host('account', { op: 'check_channel', channel_id: c, kind: 'voice' });
+        if (!this.channelKinds) this.channelKinds = new Map();
+        this.channelKinds.set(c, 'voice');
+      } else {
+        throw err;
+      }
+    }
     if (
       check.member_id !== Number(this.p.split(':')[1]) ||
       check.channel_id !== c ||
@@ -350,8 +362,18 @@ export class NoiseOffline extends EventTarget {
       if ((await this.verify()).paused) return;
       const { channels, dms = [] } = await this.host('account', { op: 'list_channels' });
       if (!Array.isArray(channels)) throw new Error('invalid channel discovery');
+      if (!this.channelKinds) this.channelKinds = new Map();
+      this.channelKinds.clear();
+      for (const c of channels) {
+        if (c.accessible && (c.kind === 'text' || c.kind === 'voice')) {
+          this.channelKinds.set(c.channel_id, c.kind);
+        }
+      }
+      if (Array.isArray(dms)) {
+        for (const d of dms) this.channelKinds.set(d.channel_id, 'text');
+      }
       const active = new Set([
-        ...channels.filter((c) => c.accessible && c.kind === 'text').map((c) => c.channel_id),
+        ...channels.filter((c) => c.accessible && (c.kind === 'text' || c.kind === 'voice')).map((c) => c.channel_id),
         ...(Array.isArray(dms) ? dms.map((d) => d.channel_id) : []),
       ]);
       await this.write(async (t) => {

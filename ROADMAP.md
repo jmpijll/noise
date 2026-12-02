@@ -4,6 +4,18 @@
 
 Maximum performance, highest audio/video quality, and lowest possible latency — with dynamic adaptive defaults.
 
+## v1.4.0 — Released
+
+### Clean Rust + WebView2 Windows Desktop Rewrite, WebRTC/Audio Fixes, KLIPY GIFs & Voice Channel Chat
+
+- [x] **Clean Rust + Edge WebView2 Windows Desktop client (`Noise.exe`)**: replaced ~11.5k lines of C# 5 WinForms (`desktop/*.cs`) and `noise-probe.exe` stdio IPC with a single-codebase GPU-composited UI (`src/browser/`), native Win32 `WH_KEYBOARD_LL`/`WH_MOUSE_LL` sub-millisecond global Push-to-Talk (including Mouse 4/5/Middle) & `Ctrl+Shift+M`/`D` hotkeys, dark DWM titlebar, system tray, single-instance lock, legacy profile auto-migration, and pure-Rust GitHub Releases update checker
+- [x] **Fixed Web screen-sharing breakage & blur/reloading**: fixed `tune_sdp` blank-line SDP bug for VP8, fixed dead AV1→VP8 fallback, eliminated unwatched 150 kbps REMB startup collapse, retained `video/rtx` retransmission, fixed PLI coalescing, added 5 s ICE `disconnected` grace period, and eliminated sharer preview `<video>` teardown/reloading
+- [x] **Fixed Windows native audio crackling & 640×360 viewer blur**: fixed deterministic RTP-grid misalignment in `Lane`, enabled Opus in-band FEC decode, added soft-knee mixer limiter, requested 1 ms Windows timer resolution (`timeBeginPeriod(1)`) with full WASAPI drain/refill, and sized the D3D swapchain dynamically to the host panel with `ResizeBuffers`
+- [x] **Fixed all Web UI hover & redraw glitches**: preserved active pill/channel highlights on hover, eliminated voice-room hover reflow, added `pointer-events: none` on hidden share buttons, scoped global button hover away from icon buttons, and prevented unnecessary sidebar/member DOM teardown on refreshes
+- [x] **Server-proxied KLIPY GIF Search & Trending (`NOISE_KLIPY_API_KEY`)**: pure-Rust `webpki-roots` TLS (works inside `FROM scratch` Docker images), anonymous per-member `customer_id`, TTL caching, and animated GIF picker with Favorites, Paste URL, Upload, and `"Powered by KLIPY"` attribution
+- [x] **Discord-style Text Chat inside Voice Channels**: collapsible side chat panel with unread indicator dot, live push updates, typing indicators, offline sync support, and full composer
+- [x] **Build disk hygiene**: configured `debug = "line-tables-only"` and `split-debuginfo = "packed"` in `Cargo.toml` to prevent local Cargo PDB bloat
+
 ## v1.3.1 — Released
 
 ### Stream Quality, UI Polish & Lightbox Parity

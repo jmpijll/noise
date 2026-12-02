@@ -1,6 +1,6 @@
 FROM rust:1.94-bookworm AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY assets/icon.svg assets/wordmark.svg assets/portraits.svg ./assets/
 COPY assets/fonts/figtree ./assets/fonts/figtree/
@@ -36,7 +36,8 @@ RUN set -eu; \
     if grep -q 'not found' /tmp/noise-libraries; then exit 1; fi; \
     awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' /tmp/noise-libraries | \
         xargs -r cp -L --parents -t /runtime; \
-    cp -L --parents -t /runtime /usr/share/doc/libc6/copyright /usr/share/doc/libgcc-s1/copyright
+    cp -L --parents -t /runtime /usr/share/doc/libc6/copyright /usr/share/doc/libgcc-s1/copyright; \
+    install -d /runtime/etc && printf 'hosts: files dns\n' > /runtime/etc/nsswitch.conf
 
 FROM ubuntu:24.04 AS gpu
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/* \

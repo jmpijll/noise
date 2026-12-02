@@ -165,13 +165,26 @@ impl Device {
                 })?;
         ensure!(!paused, "sign-out pending; cancel sign-out before syncing");
         let listed = host.call("account", json!({"op":"list_channels"})).await?;
-        let allowed = listed["channels"]
+        let mut channel_kinds = std::collections::BTreeMap::new();
+        for v in listed["channels"]
             .as_array()
             .context("missing channel list")?
-            .iter()
-            .filter(|v| v["accessible"] == true && v["kind"] == "text")
-            .map(|v| number(v, "channel_id"))
-            .collect::<Result<BTreeSet<_>>>()?;
+        {
+            if v["accessible"] == true
+                && let Some(kind) = v["kind"].as_str()
+                && (kind == "text" || kind == "voice")
+            {
+                channel_kinds.insert(number(v, "channel_id")?, kind.to_owned());
+            }
+        }
+        if let Some(dms) = listed["dms"].as_array() {
+            for d in dms {
+                if let Ok(cid) = number(d, "channel_id") {
+                    channel_kinds.insert(cid, "text".to_owned());
+                }
+            }
+        }
+        let allowed: BTreeSet<i64> = channel_kinds.keys().copied().collect();
         let mut removed=self.db.prepare("SELECT channel FROM channels WHERE profile=? UNION SELECT channel FROM pending WHERE profile=?")?;
         let known = removed
             .query_map(params![id, id], |r| r.get::<_, i64>(0))?
@@ -197,8 +210,8 @@ impl Device {
                 "item unavailable for sending"
             );
         }
-        for &channel in &allowed {
-            if let Err(error) = self.sync_channel(host, id, channel, confirm).await {
+        for (&channel, kind) in &channel_kinds {
+            if let Err(error) = self.sync_channel(host, id, channel, kind, confirm).await {
                 if matches!(denial(&error), Some("forbidden" | "channel_access_denied")) {
                     let tx = self.db.unchecked_transaction()?;
                     Self::revoke(&tx, id, channel)?;
@@ -218,13 +231,14 @@ impl Device {
         host: &Host<'_>,
         id: i64,
         c: i64,
+        kind: &str,
         confirm: Option<i64>,
     ) -> Result<()> {
         let checked_locally = now_ms()?;
         let permit = host
             .call(
                 "account",
-                json!({"op":"check_channel","kind":"text","channel_id":c}),
+                json!({"op":"check_channel","kind":kind,"channel_id":c}),
             )
             .await?;
         let checked = number(&permit, "verified_at_ms")?;

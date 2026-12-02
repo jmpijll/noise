@@ -19,6 +19,9 @@ PARENT_NOTICES = {
     ("is", "0.12.1"): ("str0m-MIT.txt", "6b996d994df0f333c943e77fba2cc35ee484cabe"),
     ("str0m-proto", "0.8.0"): ("str0m-MIT.txt", "5f2183ce7c67117cd1960dfeb11bed11fc188b66"),
     ("str0m-rust-crypto", "0.7.0"): ("str0m-MIT.txt", "5f2183ce7c67117cd1960dfeb11bed11fc188b66"),
+    ("webview2-com", "0.39.1"): ("webview2-rs-MIT.txt", "edc2caf886175ccaebe86078c9cfe1ae2a187328"),
+    ("webview2-com-macros", "0.8.1"): ("webview2-rs-MIT.txt", "dffa41a8a46d3f5565eefbff2de57d38d399f158"),
+    ("webview2-com-sys", "0.39.1"): ("webview2-rs-MIT.txt", "edc2caf886175ccaebe86078c9cfe1ae2a187328"),
 }
 
 

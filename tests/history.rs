@@ -95,7 +95,16 @@ mod accounts {
         member_id.ok_or_else(|| anyhow!("unauthenticated"))
     }
 
+    #[allow(dead_code)]
     pub fn require_channel(db: &Connection, member: i64, channel: i64, kind: &str) -> Result<()> {
+        require_channel_in(db, member, channel, &[kind])
+    }
+
+    pub fn require_chat_channel(db: &Connection, member: i64, channel: i64) -> Result<()> {
+        require_channel_in(db, member, channel, &["text", "voice"])
+    }
+
+    fn require_channel_in(db: &Connection, member: i64, channel: i64, allowed: &[&str]) -> Result<()> {
         let Some((actual_kind, private)) = db
             .query_row(
                 "SELECT kind, private FROM channels WHERE id = ?1",
@@ -106,7 +115,7 @@ mod accounts {
         else {
             return Err(anyhow!("not_found"));
         };
-        if actual_kind != kind {
+        if !allowed.iter().any(|k| *k == actual_kind.as_str()) {
             return Err(anyhow!("not_found"));
         }
         let active: bool = db
@@ -1610,12 +1619,21 @@ fn denied_access_live_revocation_and_new_joiner_backfill() -> Result<()> {
         .is_err()
     );
 
-    // Voice channel (id = 2) is rejected because require_channel enforces kind = "text".
+    // Voice channel (id = 2) supports integrated voice-channel text chat, while nonexistent
+    // channels are rejected.
     assert!(
         run(
             &mut db,
             Some("tok-alice"),
             json!({ "op": "sync", "channel_id": 2 }),
+        )
+        .is_ok()
+    );
+    assert!(
+        run(
+            &mut db,
+            Some("tok-alice"),
+            json!({ "op": "sync", "channel_id": 9999 }),
         )
         .is_err()
     );

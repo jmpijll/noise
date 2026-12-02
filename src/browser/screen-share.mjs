@@ -6,27 +6,28 @@ function senderCodecs(kind, codec) {
   ) || [];
 }
 
-async function chooseVideoCodec(preferred) {
+// Probe the encoder at what this share will actually send (capped at
+// 1080p so capable GPUs are not misclassified by a 4K probe). AV1 is kept only
+// when the browser explicitly reports hardware-efficient support.
+async function chooseVideoCodec(preferred, target = {}) {
   const canAv1 = senderCodecs('video', 'av1').length > 0;
   const canVp8 = senderCodecs('video', 'vp8').length > 0;
   if (preferred === 'av1' && canAv1) return 'av1';
   if (preferred === 'vp8' && canVp8) return 'vp8';
   if (!canAv1) return 'vp8';
-  // Probe hardware AV1 capability at 1080p60 rather than 4K120 so modern GPUs
-  // aren't misclassified as software-only and forced onto CPU VP8.
+  if (!canVp8) return 'av1';
+  const targetHeight = Number(target.height) || 2160;
+  const height = Math.min(1080, targetHeight);
+  const width = Math.round((height * 16) / 9);
+  const framerate = Number(target.fps) || 60;
+  const bitrate = Math.min(Number(target.bitrate) || 10_000_000, 10_000_000);
   try {
     if (navigator.mediaCapabilities?.encodingInfo) {
       const info = await navigator.mediaCapabilities.encodingInfo({
         type: 'webrtc',
-        video: {
-          contentType: 'video/AV1',
-          width: 1920,
-          height: 1080,
-          bitrate: 10_000_000,
-          framerate: 60,
-        },
+        video: { contentType: 'video/AV1', width, height, bitrate, framerate },
       });
-      if (info && info.supported && !info.powerEfficient && canVp8) return 'vp8';
+      if (info && (!info.supported || !info.powerEfficient)) return 'vp8';
     }
   } catch {}
   return 'av1';
@@ -135,7 +136,7 @@ export class ScreenShare {
       if (audio)
         audio.onended = () => {
           if (this.active !== active) return;
-          active.status = 'Sharing picture · Source audio ended';
+          active.status = 'Sharing picture · Source audio ended' + (active.limit ? ' · Limited by ' + (active.limit === 'cpu' ? 'CPU' : 'bandwidth') : '');
           this.draw();
         };
       active.status = 'Connecting share…';
@@ -143,11 +144,13 @@ export class ScreenShare {
       const presence = await this.store.host('presence', { channel });
       if (this.active !== active) return;
       const [v, a] = allocateTracks(presence.tracks, audio ? 2 : 1);
-      const videoCodec = await chooseVideoCodec(this.preferences.codec);
-      if (this.active !== active) return;
       const maxBitrate = this.preferences.bitrate
         ? this.preferences.bitrate * 1_000_000
         : autoBitrateBps(this.preferences.resolution, fps);
+      const videoCodec = await chooseVideoCodec(this.preferences.codec, {
+        height: this.preferences.resolution, fps, bitrate: maxBitrate,
+      });
+      if (this.active !== active) return;
       const buildEntries = (codec) => {
         const list = [
           {
@@ -172,27 +175,67 @@ export class ScreenShare {
       };
       const onConnected = () => {
         if (this.active !== active) return;
-        active.status =
-          audio?.readyState === 'live'
-            ? 'Sharing picture and source audio'
-            : 'Sharing picture only';
+        active.status = this.sharingStatus(active);
         this.draw();
+        this.watchQuality(active);
       };
-      active.peer = new Peer(this.store, channel, (err) => this.failed(active, err));
-      try {
-        await active.peer.start(buildEntries(videoCodec), onConnected);
-      } catch (err) {
-        if (this.active === active && this.preferences.codec === 'auto' && videoCodec === 'av1' && err.message === 'unsupported_codec') {
-          active.peer.close();
-          active.peer = new Peer(this.store, channel, (e) => this.failed(active, e));
-          await active.peer.start(buildEntries('vp8'), onConnected);
-        } else {
+      const connect = async (codec) => {
+        const peer = (active.peer = new Peer(this.store, channel, (err) => this.failed(active, err)));
+        active.codec = codec;
+        try {
+          await peer.start(buildEntries(codec), onConnected);
+        } catch (err) {
+          // Dispose only this peer: the capture stream stays live for a retry.
+          peer.close();
           throw err;
         }
+      };
+      try {
+        await connect(videoCodec);
+      } catch (err) {
+        const retry = this.active === active && this.preferences.codec === 'auto' &&
+          videoCodec === 'av1' && err?.message === 'unsupported_codec';
+        if (!retry) throw err;
+        console.warn('Noise: AV1 screen share was refused; retrying with VP8', err);
+        active.status = 'Connecting share (VP8)…';
+        this.draw();
+        await connect('vp8');
       }
     } catch (e) {
       this.failed(active, e);
     }
+  }
+
+  sharingStatus(active) {
+    const [audio] = active.stream?.getAudioTracks() || [];
+    let text = audio?.readyState === 'live' ? 'Sharing picture and source audio' : 'Sharing picture only';
+    if (active.limit) text += ' · Limited by ' + (active.limit === 'cpu' ? 'CPU' : 'bandwidth');
+    return text;
+  }
+
+  // Sample the sender's stats so the sharer can see when the encoder is
+  // throttled by CPU or bandwidth.
+  watchQuality(active) {
+    clearInterval(active.qualityTimer);
+    active.qualityTimer = setInterval(async () => {
+      const pc = active.peer?.pc;
+      if (this.active !== active || !pc) return;
+      try {
+        const report = await pc.getStats();
+        let outbound = null;
+        report.forEach((s) => {
+          if (s.type === 'outbound-rtp' && s.kind === 'video') outbound = s;
+        });
+        const reason = outbound?.qualityLimitationReason;
+        const limit = reason === 'cpu' || reason === 'bandwidth' ? reason : null;
+        if (this.active !== active || limit === (active.limit ?? null)) return;
+        active.limit = limit;
+        active.status = this.sharingStatus(active);
+        this.draw();
+      } catch (error) {
+        console.warn('Noise: could not read screen share stats', error);
+      }
+    }, 2000);
   }
 
   failed(active, error) {
@@ -203,6 +246,7 @@ export class ScreenShare {
         : {
             browser_media_disabled: 'Browser media is disabled on this host.',
             track_busy: 'A track was just taken. Try sharing again.',
+            unsupported_codec: 'This browser and host could not agree on a video codec.',
           }[error.message] || error.message;
     this.error = { channel: active.channel, text };
     this.stop();
@@ -211,6 +255,7 @@ export class ScreenShare {
   stop() {
     const active = this.active;
     this.active = null;
+    clearInterval(active?.qualityTimer);
     active?.peer?.close();
     for (const t of active?.stream?.getTracks() || []) {
       t.onended = null;

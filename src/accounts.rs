@@ -534,6 +534,17 @@ pub fn require_channel(db: &Connection, member: i64, channel: i64, kind: &str) -
     if kind != "text" && kind != "voice" {
         return deny(Denied::InvalidInput("kind"));
     }
+    require_channel_in(db, member, channel, &[kind])
+}
+
+/// Authorize `member` for chat history or typing inside either a `"text"` or
+/// `"voice"` channel (for integrated voice-channel text chat), preserving exact
+/// DM and private-role permissions.
+pub fn require_chat_channel(db: &Connection, member: i64, channel: i64) -> Result<()> {
+    require_channel_in(db, member, channel, &["text", "voice"])
+}
+
+fn require_channel_in(db: &Connection, member: i64, channel: i64, allowed: &[&str]) -> Result<()> {
     let Some((actual, private)) = db
         .query_row(
             "SELECT kind, private FROM channels WHERE id = ?1",
@@ -544,7 +555,7 @@ pub fn require_channel(db: &Connection, member: i64, channel: i64, kind: &str) -
     else {
         return deny(Denied::NotFound);
     };
-    if actual != kind {
+    if !allowed.iter().any(|k| *k == actual.as_str()) {
         return deny(Denied::NotFound);
     }
     if !active(db, member)? {

@@ -231,12 +231,55 @@ $('people-close').onclick = () => { setDrawer(); $('people-toggle').focus(); };
 $('topbar-invite').onclick = () => $('invite-friend').click();
 $('stage-view-grid').onclick = () => media?.setStageView('grid');
 $('stage-view-stream').onclick = () => media?.setStageView('stream');
+let voiceChatOpen = false;
+const voiceChatUnread = new Set();
+function channelSupportsChat(ch) { return !!(ch && (ch.kind === 'text' || ch.kind === 'voice')); }
+function syncVoiceChatLayout() {
+  const voice = channel?.kind === 'voice';
+  const toggle = $('voice-chat-toggle');
+  const unreadDot = $('voice-chat-unread');
+  const panel = $('chat-panel');
+  const head = $('voice-chat-head');
+  const split = $('stage-split');
+  if (voice) {
+    if (toggle) {
+      toggle.hidden = false;
+      toggle.classList.toggle('is-active', voiceChatOpen);
+      toggle.setAttribute('aria-pressed', String(voiceChatOpen));
+    }
+    if (unreadDot) unreadDot.hidden = voiceChatOpen || !voiceChatUnread.has(channel.channel_id);
+    if (panel) panel.hidden = !voiceChatOpen;
+    if (head) head.hidden = !voiceChatOpen;
+    if ($('voice-chat-title')) $('voice-chat-title').textContent = channel.name + ' chat';
+    if (split) split.classList.toggle('is-voice-chat', voiceChatOpen);
+  } else {
+    if (toggle) toggle.hidden = true;
+    if (unreadDot) unreadDot.hidden = true;
+    if (head) head.hidden = true;
+    if (panel) panel.hidden = false;
+    if (split) split.classList.remove('is-voice-chat');
+  }
+}
+function setVoiceChatOpen(open) {
+  voiceChatOpen = !!open;
+  if (voiceChatOpen && channel?.kind === 'voice') {
+    voiceChatUnread.delete(channel.channel_id);
+    syncVoiceChatLayout();
+    const current = store;
+    if (current && navigator.onLine) current.syncOne(channel.channel_id, true).catch(() => {});
+    renderFeed().then(() => { if (voiceChatOpen && !$('message').disabled) $('message').focus(); }).catch(() => {});
+  } else {
+    syncVoiceChatLayout();
+  }
+}
+$('voice-chat-toggle')?.addEventListener('click', () => setVoiceChatOpen(!voiceChatOpen));
+$('voice-chat-close')?.addEventListener('click', () => setVoiceChatOpen(false));
 $('return-to-voice-btn').onclick = () => {
   if (media?.call) media.openRoom?.(media.call.channel);
 };
 window.addEventListener('resize', syncRosterVisibility);
 window.addEventListener('noise:server-name', () => {
-  if (store && channel?.kind === 'text') renderFeed().catch(() => {});
+  if (store && channelSupportsChat(channel)) renderFeed().catch(() => {});
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
@@ -334,10 +377,21 @@ function syncWorkspaceChrome() {
   }
 }
 
+// Last rendered roster, so presence ticks and refreshes only rebuild
+// #online-members when a row would actually change.
+let onlineView = { signature: '', nodes: [] };
 function drawOnlineMembers(online, emptyMessage = 'No members online.') {
+  const myId = settings?.me?.member_id;
+  const signature = JSON.stringify([emptyMessage, myId, online.map((m) => [m, media?.memberVoiceInfo(m.member_id) ?? null])]);
+  const root = $('online-members');
+  if (signature === onlineView.signature && onlineView.nodes.length &&
+      onlineView.nodes.length === root.childElementCount && onlineView.nodes.every((n) => n.parentNode === root)) {
+    $('roster-count').textContent = online.length ? String(online.length) : '';
+    $('server-online-count').textContent = online.length ? (online.length + ' online') : '';
+    return;
+  }
   const groups = new Map();
   const counts = new Map();
-  const myId = settings?.me?.member_id;
   for (const member of online) {
     const role = member.role_id ?? member.role_name;
     let group = groups.get(role);
@@ -408,7 +462,10 @@ function drawOnlineMembers(online, emptyMessage = 'No members online.') {
   }
   $('roster-count').textContent = online.length ? String(online.length) : '';
   $('server-online-count').textContent = online.length ? (online.length + ' online') : '';
-  $('online-members').replaceChildren(...(groups.size ? groups.values() : [element('p', emptyMessage, 'empty')]));
+  const nodes = groups.size ? [...groups.values()] : [element('p', emptyMessage, 'empty')];
+  root.replaceChildren(...nodes);
+  onlineView = { signature, nodes };
+  media?.applySpeakingClasses?.();
 }
 
 function openMemberCard(memberId, anchor, event) {
@@ -674,7 +731,7 @@ $('reply-cancel')?.addEventListener('click', () => setReply(null));
 function renderTypingBar() {
   const bar = $('typing-bar');
   if (!bar) return;
-  if (!channel || channel.kind !== 'text') { bar.hidden = true; return; }
+  if (!channelSupportsChat(channel) || (channel.kind === 'voice' && !voiceChatOpen)) { bar.hidden = true; return; }
   const map = typingByChannel.get(channel.channel_id);
   const nowMs = Date.now();
   const names = [];
@@ -784,19 +841,21 @@ function openEmojiPicker(anchor, onPick) {
 
 function openGifPicker(anchor) {
   const pop = $('gif-popover');
-  if (!pop || !store || channel?.kind !== 'text') return;
+  if (!pop || !store || !channelSupportsChat(channel)) return;
+  const current = store;
   const wrap = element('div', '', 'picker-shell');
   const head = element('div', '', 'picker-head-row');
   const search = document.createElement('input');
   search.type = 'search';
-  search.placeholder = 'Filter GIFs…';
+  search.placeholder = 'Search KLIPY GIFs…';
   search.className = 'picker-search';
   const uploadInput = document.createElement('input');
   uploadInput.type = 'file';
   uploadInput.accept = 'image/gif,image/webp';
   uploadInput.hidden = true;
-  const uploadBtn = element('button', 'Upload GIF', 'chrome-btn');
+  const uploadBtn = element('button', 'Upload', 'chrome-btn');
   uploadBtn.type = 'button';
+  uploadBtn.title = 'Upload GIF file';
   uploadBtn.onclick = () => uploadInput.click();
   uploadInput.onchange = async () => {
     const file = uploadInput.files[0];
@@ -808,8 +867,25 @@ function openGifPicker(anchor) {
   };
   head.append(search, uploadBtn, uploadInput);
 
+  const tabs = element('div', '', 'gif-tabs');
+  let activeTab = 'klipy';
+  const tabBtns = new Map();
+  for (const [id, label] of [['klipy', 'Trending / Search'], ['favorites', 'Favorites'], ['url', 'Paste URL']]) {
+    const b = element('button', label, 'chrome-btn' + (id === activeTab ? ' is-active' : ''));
+    b.type = 'button';
+    b.onclick = () => {
+      activeTab = id;
+      for (const [k, el] of tabBtns) el.classList.toggle('is-active', k === activeTab);
+      urlForm.hidden = activeTab !== 'url';
+      renderActive();
+    };
+    tabBtns.set(id, b);
+    tabs.append(b);
+  }
+
   const urlForm = document.createElement('form');
   urlForm.className = 'gif-url-form';
+  urlForm.hidden = true;
   const urlInput = document.createElement('input');
   urlInput.type = 'url';
   urlInput.placeholder = 'Paste HTTPS .gif URL…';
@@ -827,32 +903,58 @@ function openGifPicker(anchor) {
   };
 
   const body = element('div', '', 'picker-body');
-  const renderGifs = (query = '') => {
+  const footer = element('div', '', 'gif-picker-footer');
+  let klipyReq = 0;
+  let klipyTimer = null;
+  let klipyItems = [];
+  let klipyPage = 1;
+  let klipyHasNext = false;
+  let klipyQuery = '';
+
+  const renderTile = (item, { removable = false, favable = false } = {}) => {
+    const card = element('div', '', 'gif-tile');
+    const img = document.createElement('img');
+    img.src = item.preview_url || item.url;
+    img.alt = item.title || item.label || 'GIF';
+    img.title = item.title || item.label || 'GIF';
+    img.loading = 'lazy';
+    img.referrerPolicy = 'no-referrer';
+    img.onclick = async () => {
+      try { pop.hidePopover(); } catch {}
+      await sendQuickMessage(item.url);
+    };
+    card.append(img);
+    if (removable) {
+      const rm = element('button', '×', 'gif-remove-btn');
+      rm.type = 'button';
+      rm.title = 'Remove favorite';
+      rm.onclick = (e) => { e.stopPropagation(); removeFavoriteGif(item.url); renderLocal(search.value); };
+      card.append(rm);
+    } else if (favable) {
+      const fav = element('button', '★', 'gif-remove-btn');
+      fav.type = 'button';
+      fav.title = 'Save to favorites';
+      fav.onclick = (e) => {
+        e.stopPropagation();
+        saveFavoriteGif(item.url, item.title || '');
+        fav.textContent = '✓';
+        fav.disabled = true;
+      };
+      card.append(fav);
+    }
+    return card;
+  };
+
+  const renderLocal = (query = '') => {
     const q = query.trim().toLowerCase();
     body.replaceChildren();
+    footer.textContent = '';
     const favs = loadFavoriteGifs().filter((g) => !q || g.label.toLowerCase().includes(q) || g.url.toLowerCase().includes(q));
     if (favs.length) {
       const sec = element('div', '', 'picker-section');
       sec.append(element('h4', 'Favorite GIFs'));
       const grid = element('div', '', 'gif-grid');
-      for (const item of favs) {
-        const card = element('div', '', 'gif-tile');
-        const img = document.createElement('img');
-        img.src = item.url;
-        img.alt = item.label;
-        img.loading = 'lazy';
-        img.referrerPolicy = 'no-referrer';
-        img.onclick = async () => {
-          try { pop.hidePopover(); } catch {}
-          await sendQuickMessage(item.url);
-        };
-        const rm = element('button', '×', 'gif-remove-btn');
-        rm.type = 'button';
-        rm.title = 'Remove favorite';
-        rm.onclick = (e) => { e.stopPropagation(); removeFavoriteGif(item.url); renderGifs(search.value); };
-        card.append(img, rm);
-        grid.append(card);
-      }
+      for (const item of favs) grid.append(renderTile(item, { removable: true }));
       sec.append(grid);
       body.append(sec);
     }
@@ -862,30 +964,87 @@ function openGifPicker(anchor) {
       const sec = element('div', '', 'picker-section');
       sec.append(element('h4', 'Seen in Server'));
       const grid = element('div', '', 'gif-grid');
-      for (const [url, label] of recent) {
-        const card = element('div', '', 'gif-tile');
-        const img = document.createElement('img');
-        img.src = url;
-        img.alt = label;
-        img.loading = 'lazy';
-        img.referrerPolicy = 'no-referrer';
-        img.onclick = async () => {
-          try { pop.hidePopover(); } catch {}
-          await sendQuickMessage(url);
-        };
-        card.append(img);
-        grid.append(card);
-      }
+      for (const [url, label] of recent) grid.append(renderTile({ url, label }, { favable: true }));
       sec.append(grid);
       body.append(sec);
     }
     if (!body.childElementCount) {
-      body.append(element('p', 'Paste a GIF URL above or upload a .gif file to build your favorites.', 'empty'));
+      body.append(element('p', 'Star GIFs or paste a .gif URL to build your favorites.', 'empty'));
     }
   };
-  search.oninput = () => renderGifs(search.value);
-  renderGifs('');
-  wrap.append(head, urlForm, body);
+
+  const loadKlipy = async (query, page = 1, append = false) => {
+    const reqId = ++klipyReq;
+    klipyQuery = query.trim();
+    if (!append) {
+      klipyItems = [];
+      klipyPage = 1;
+      body.replaceChildren(element('p', klipyQuery ? 'Searching KLIPY…' : 'Loading trending GIFs…', 'empty'));
+    }
+    try {
+      const payload = klipyQuery
+        ? { op: 'search', query: klipyQuery, page, per_page: 24 }
+        : { op: 'trending', page, per_page: 24 };
+      const res = await current.host('gifs', payload);
+      if (reqId !== klipyReq || !pop.matches(':popover-open')) return;
+      if (!res?.enabled) {
+        renderLocal(klipyQuery);
+        footer.textContent = 'KLIPY search ready — set NOISE_KLIPY_API_KEY on server to enable';
+        return;
+      }
+      const nextItems = Array.isArray(res.items) ? res.items : [];
+      klipyItems = append ? [...klipyItems, ...nextItems] : nextItems;
+      klipyPage = res.page || page;
+      klipyHasNext = !!res.has_next;
+      body.replaceChildren();
+      if (!klipyItems.length) {
+        body.append(element('p', klipyQuery ? 'No GIFs found for "' + klipyQuery + '".' : 'No trending GIFs available.', 'empty'));
+      } else {
+        const sec = element('div', '', 'picker-section');
+        sec.append(element('h4', klipyQuery ? 'Results' : 'Trending on KLIPY'));
+        const grid = element('div', '', 'gif-grid');
+        for (const item of klipyItems) grid.append(renderTile(item, { favable: true }));
+        sec.append(grid);
+        body.append(sec);
+        if (klipyHasNext) {
+          const more = element('button', 'Load more GIFs', 'chrome-btn');
+          more.type = 'button';
+          more.style.width = '100%';
+          more.onclick = () => loadKlipy(klipyQuery, klipyPage + 1, true);
+          body.append(more);
+        }
+      }
+      footer.textContent = 'Powered by KLIPY';
+    } catch (err) {
+      if (reqId !== klipyReq) return;
+      renderLocal(klipyQuery);
+      footer.textContent = 'KLIPY unavailable: ' + (err?.message || 'error');
+    }
+  };
+
+  const renderActive = () => {
+    if (activeTab === 'klipy') {
+      loadKlipy(search.value, 1, false);
+    } else if (activeTab === 'favorites') {
+      renderLocal(search.value);
+    } else {
+      body.replaceChildren(element('p', 'Paste any HTTPS .gif URL above to send it and save to Favorites.', 'empty'));
+      footer.textContent = '';
+      urlInput.focus();
+    }
+  };
+
+  search.oninput = () => {
+    clearTimeout(klipyTimer);
+    if (activeTab === 'favorites') {
+      renderLocal(search.value);
+    } else if (activeTab === 'klipy') {
+      klipyTimer = setTimeout(() => loadKlipy(search.value, 1, false), 260);
+    }
+  };
+
+  renderActive();
+  wrap.append(head, tabs, urlForm, body, footer);
   pop.replaceChildren(wrap);
   positionPopover(pop, anchor);
   search.focus();
@@ -893,7 +1052,7 @@ function openGifPicker(anchor) {
 
 async function sendQuickMessage(text) {
   const current = store, selected = channel;
-  if (!current || selected?.kind !== 'text' || superseded || sending) return;
+  if (!current || !channelSupportsChat(selected) || superseded || sending) return;
   try {
     await current.queue(selected.channel_id, text, [], replyingTo ? { reply_to_seq: replyingTo.seq } : {});
     setReply(null);
@@ -1251,7 +1410,7 @@ async function renderFeed() {
   const version = ++renderVersion,
     current = store,
     selected = channel;
-  if (!current || selected?.kind !== 'text') {
+  if (!current || !channelSupportsChat(selected)) {
     $('feed').replaceChildren();
     $('message').disabled = $('send').disabled = true;
     return;
@@ -1334,9 +1493,12 @@ async function renderFeed() {
 }
 
 function selectChannel(next) {
-  if (channel?.kind === 'text') drafts.set(channel.channel_id, $('message').value);
+  if (channelSupportsChat(channel)) drafts.set(channel.channel_id, $('message').value);
   channel = next;
-  if (next?.channel_id != null) unreadChannels.delete(next.channel_id);
+  if (next?.channel_id != null) {
+    unreadChannels.delete(next.channel_id);
+    if (next.kind === 'voice' && voiceChatOpen) voiceChatUnread.delete(next.channel_id);
+  }
   setReply(null);
   historyFiles.clear();
   drawDraftFiles();
@@ -1345,8 +1507,7 @@ function selectChannel(next) {
   $('channel-name').textContent = next?.name ?? 'No channels';
   $('channel-symbol').setAttribute('href', voice ? '#i-volume-2' : next?.isDm ? '#i-at-sign' : '#i-hash');
   if (!voice && lastStatusText) $('channel-description').textContent = lastStatusText;
-  for (const id of ['feed', 'draft-files', 'compose-form']) $(id).hidden = voice;
-  if (voice && $('typing-bar')) $('typing-bar').hidden = true;
+  syncVoiceChatLayout();
   media.selectRoom(voice ? next.channel_id : null);
   $('message').value = drafts.get(next?.channel_id) || '';
   $('message').placeholder = next ? (next.isDm ? 'Message @' + next.name : 'Message #' + next.name) : 'Write a message';
@@ -1404,9 +1565,14 @@ async function startEventLoop(current) {
       } else if (chatChannels.size) {
         for (const chId of chatChannels) {
           if (chId === channel?.channel_id) {
+            if (channel.kind === 'voice' && !voiceChatOpen) {
+              voiceChatUnread.add(chId);
+              syncVoiceChatLayout();
+            }
             current.syncOne(chId, true).catch(() => {});
           } else {
             unreadChannels.add(chId);
+            voiceChatUnread.add(chId);
             const btn = $('channels')?.querySelector(`button[data-id="${chId}"]`);
             if (btn) btn.classList.add('has-unread');
           }
@@ -1421,6 +1587,32 @@ async function startEventLoop(current) {
       await new Promise((r) => setTimeout(r, 2000));
     }
   }
+}
+
+// What the channel sidebar renders, minus volatile fields (bandwidth
+// allocation), so refresh() only rebuilds #channels when it would differ.
+let channelsView = { store: null, signature: '', groups: [] };
+function channelsSignature(sectionSpecs, rooms, presences, visibleRooms) {
+  const people = new Set();
+  const roomState = rooms.map((room) => {
+    const entry = presences.get(room.channel_id);
+    if (!visibleRooms.has(room.channel_id) || !entry) return [room.channel_id, 'hidden'];
+    if (entry.unavailable) return [room.channel_id, 'unavailable'];
+    const { tracks = [], ...rest } = entry.presence;
+    for (const id of rest.voice_members ?? rest.members ?? []) people.add(id);
+    for (const t of tracks) people.add(t.member_id);
+    return [room.channel_id, rest, tracks.map(({ allocation, ...t }) => t)];
+  });
+  for (const section of sectionSpecs) for (const c of section.entries) if (c.isDm) people.add(c.peer_id);
+  return JSON.stringify({
+    me: settings?.me?.member_id,
+    selfVoice: media?.call ? [media.call.channel, !!media.call.muted, !!media.deafened] : null,
+    sections: sectionSpecs.map((section) => [section.name, section.showEmpty, section.entries.map((c) => [
+      c, unreadChannels.has(c.channel_id) && channel?.channel_id !== c.channel_id,
+    ])]),
+    rooms: roomState,
+    people: [...people].sort((a, b) => a - b).map((id) => [id, members.get(id) ?? null, profiles.get(id) ?? null]),
+  });
 }
 
 async function refresh(takeover = false) {
@@ -1451,7 +1643,6 @@ async function refresh(takeover = false) {
       share.retainRooms(accessible.filter((c) => c.kind === 'voice').map((c) => c.channel_id));
       const text = accessible.filter((c) => c.kind === 'text');
       const rooms = accessible.filter(c => c.kind === 'voice');
-      const roomNodes = new Map();
       const unsectionedText = accessible.filter((c) => (c.section_id ?? null) === null && c.kind === 'text');
       const unsectionedVoice = accessible.filter((c) => (c.section_id ?? null) === null && c.kind === 'voice');
       const sectionSpecs = [
@@ -1464,49 +1655,84 @@ async function refresh(takeover = false) {
         })),
         ...(dmList.length ? [{ name: 'Direct Messages', entries: dmList, showEmpty: false }] : []),
       ];
-      const groups = sectionSpecs.map((section) => {
-        const node = element('section', '', 'channel-section');
-        if (section.entries.length || section.showEmpty) node.append(element('h2', section.name));
-        for (const c of section.entries) {
-          const button = element('button', '');
-          if (c.isDm) {
-            button.className = 'dm-channel';
-            button.append(
-              settings.badge('member', profiles.get(c.peer_id) || { member_id: c.peer_id, display_name: c.name, avatar_hash: c.peer_avatar_hash }, c.name),
-              element('span', c.name, 'channel-name'),
-            );
-          } else {
-            button.append(settings.badge('channel', c), element('span', c.name, 'channel-name'));
-          }
-          button.dataset.id = c.channel_id;
-          if (unreadChannels.has(c.channel_id) && channel?.channel_id !== c.channel_id) {
-            button.classList.add('has-unread');
-          }
-          if (c.kind === 'text') {
-            button.onclick = () => { selectChannel(c); setDrawer(); };
-            node.append(button);
-          } else {
-            const group = element('div', '', 'live-room');
-            group.dataset.roomName = c.name;
-            group.id = 'voice-room-' + c.channel_id;
-            button.className = 'voice-channel';
-            button.dataset.action = 'join-voice';
-            button.title = 'Join ' + c.name;
-            button.disabled = true;
-            button.onclick = () => { selectChannel(c); setDrawer(); media.join(c.channel_id, settings.prefs.joinMode); };
-            group.append(button);
-            node.append(group);
-            roomNodes.set(c.channel_id, group);
-          }
-        }
-        return node;
-      });
+      // Fetch every room's presence first: when nothing the sidebar shows has
+      // changed, the existing #channels DOM is kept as-is so hover states and
+      // hover-revealed actions never blink on periodic refreshes.
       const visibleRooms = new Set(rooms.map(c => c.channel_id));
+      const presences = new Map();
       for (const room of rooms) {
-        const group = roomNodes.get(room.channel_id);
         try {
           const presence = await current.host('presence', { channel: room.channel_id });
           if (current !== store || !navigator.onLine) return;
+          presences.set(room.channel_id, { presence });
+        } catch (e) {
+          if (current !== store || !navigator.onLine) return;
+          if (e.message === 'forbidden' || e.message === 'not_found') {
+            visibleRooms.delete(room.channel_id); continue;
+          }
+          if (['unauthenticated','member_removed','signed out'].includes(e.message)) throw e;
+          presences.set(room.channel_id, { unavailable: true });
+        }
+      }
+      const signature = channelsSignature(sectionSpecs, rooms, presences, visibleRooms);
+      const reuse = channelsView.store === current && channelsView.signature === signature &&
+        channelsView.groups.length > 0 && channelsView.groups.every((g) => g.parentNode === $('channels'));
+      let groups = channelsView.groups;
+      if (reuse) {
+        for (const room of rooms) {
+          const entry = presences.get(room.channel_id);
+          if (entry?.presence) media.refreshRoomData(room.channel_id, entry.presence, members);
+        }
+      } else {
+        const roomNodes = new Map();
+        groups = sectionSpecs.map((section) => {
+          const node = element('section', '', 'channel-section');
+          if (section.entries.length || section.showEmpty) node.append(element('h2', section.name));
+          for (const c of section.entries) {
+            if (c.kind === 'voice' && !visibleRooms.has(c.channel_id)) continue;
+            const button = element('button', '');
+            if (c.isDm) {
+              button.className = 'dm-channel';
+              button.append(
+                settings.badge('member', profiles.get(c.peer_id) || { member_id: c.peer_id, display_name: c.name, avatar_hash: c.peer_avatar_hash }, c.name),
+                element('span', c.name, 'channel-name'),
+              );
+            } else {
+              button.append(settings.badge('channel', c), element('span', c.name, 'channel-name'));
+            }
+            button.dataset.id = c.channel_id;
+            if (unreadChannels.has(c.channel_id) && channel?.channel_id !== c.channel_id) {
+              button.classList.add('has-unread');
+            }
+            if (c.kind === 'text') {
+              button.onclick = () => { selectChannel(c); setDrawer(); };
+              node.append(button);
+            } else {
+              const group = element('div', '', 'live-room');
+              group.dataset.roomName = c.name;
+              group.id = 'voice-room-' + c.channel_id;
+              button.className = 'voice-channel';
+              button.dataset.action = 'join-voice';
+              button.title = 'Join ' + c.name;
+              button.disabled = true;
+              button.onclick = () => { selectChannel(c); setDrawer(); media.join(c.channel_id, settings.prefs.joinMode); };
+              group.append(button);
+              node.append(group);
+              roomNodes.set(c.channel_id, group);
+            }
+          }
+          return node;
+        });
+        for (const room of rooms) {
+          const group = roomNodes.get(room.channel_id);
+          const entry = presences.get(room.channel_id);
+          if (!group || !entry) continue;
+          if (entry.unavailable) {
+            group.querySelector('button').title = 'Presence unavailable';
+            media.markRoomUnavailable(room.channel_id);
+            continue;
+          }
+          const presence = entry.presence;
           const occupants = presence.voice_members ?? presence.members ?? [];
           const videoIds = new Set(
             (presence.tracks || [])
@@ -1538,24 +1764,19 @@ async function refresh(takeover = false) {
           if (people.childElementCount) group.append(people);
           media.renderRoom(group, room, presence, members);
           share.renderRoom(group, room, presence);
-        } catch (e) {
-          if (current !== store || !navigator.onLine) return;
-          if (e.message === 'forbidden' || e.message === 'not_found') {
-            visibleRooms.delete(room.channel_id); group.remove(); continue;
-          }
-          if (['unauthenticated','member_removed','signed out'].includes(e.message)) throw e;
-          group.querySelector('button').title = 'Presence unavailable';
-          media.markRoomUnavailable(room.channel_id);
         }
       }
       if (current !== store || !navigator.onLine) return;
       media.retainRooms([...visibleRooms]); share.retainRooms([...visibleRooms]);
       if (lastOnlineMembers.length) drawOnlineMembers(lastOnlineMembers);
-      const focused = document.activeElement?.closest('#channels button');
-      const focusedId = focused?.closest('.live-room')?.id;
-      $('channels').replaceChildren(...groups);
-      if (focusedId) document.getElementById(focusedId)?.querySelector('[data-action="' + focused.dataset.action + '"]')?.focus({preventScroll:true});
-      else if (focused?.dataset.id) $('channels').querySelector('[data-id="' + focused.dataset.id + '"]')?.focus({preventScroll:true});
+      if (!reuse) {
+        const focused = document.activeElement?.closest('#channels button');
+        const focusedId = focused?.closest('.live-room')?.id;
+        $('channels').replaceChildren(...groups);
+        channelsView = { store: current, signature, groups };
+        if (focusedId) document.getElementById(focusedId)?.querySelector('[data-action="' + focused.dataset.action + '"]')?.focus({preventScroll:true});
+        else if (focused?.dataset.id) $('channels').querySelector('[data-id="' + focused.dataset.id + '"]')?.focus({preventScroll:true});
+      }
       const allSelectable = [...accessible, ...dmList];
       const selected = allSelectable.find(c => c.channel_id === channel?.channel_id && (c.kind === 'text' || visibleRooms.has(c.channel_id)));
       if (!selected) selectChannel(text[0] ?? dmList[0] ?? rooms.find(c => visibleRooms.has(c.channel_id)));
@@ -1824,7 +2045,7 @@ function drawDraftFiles() {
   );
 }
 function addFiles(selectedFiles) {
-  if (channel?.kind !== 'text' || $('attach').disabled) return;
+  if (!channelSupportsChat(channel) || $('attach').disabled) return;
   const policy = attachmentPolicy.get(channel.channel_id);
   const files = [...(fileDrafts.get(channel.channel_id) || []), ...selectedFiles];
   const oversized = files.find((f) => f.size > policy.bytes);
@@ -1861,7 +2082,7 @@ $('compose-form').onsubmit = async (e) => {
   if (
     sending ||
     !store ||
-    channel?.kind !== 'text' ||
+    !channelSupportsChat(channel) ||
     $('message').disabled ||
     (!files.length && !$('message').value.trim())
   )
@@ -1894,7 +2115,7 @@ $('compose-form').onsubmit = async (e) => {
 };
 $('message').oninput = () => {
   const nowMs = Date.now();
-  if (store && channel?.kind === 'text' && !superseded && navigator.onLine && nowMs - lastTypingSent > 3000) {
+  if (store && channelSupportsChat(channel) && !superseded && navigator.onLine && nowMs - lastTypingSent > 3000) {
     lastTypingSent = nowMs;
     store.host('typing', { op: 'set', channel_id: channel.channel_id }).catch(() => {});
   }
@@ -1906,6 +2127,19 @@ $('message').onkeydown = (e) => {
   }
 };
 $('refresh').onclick = refresh;
+// Noise for Windows (WebView2) injects `window.__noiseDesktop`; browsers see none of this.
+if (window.__noiseDesktop) {
+  const openLauncher = () => {
+    try { $('server-menu')?.hidePopover?.(); } catch {}
+    try { Promise.resolve(window.__noiseDesktop.openLauncher?.()).catch(() => {}); } catch {}
+  };
+  for (const id of ['topbar-switch-server', 'desktop-switch-server']) {
+    const control = $(id);
+    if (!control) continue;
+    control.hidden = false;
+    control.onclick = openLauncher;
+  }
+}
 $('logout').onclick = async () => {
   const current = store;
   if (!current) return;
@@ -1952,6 +2186,7 @@ window.addEventListener('offline', () => {
     rosterRequest = null;
     lastOnlineMembers = [];
     drawOnlineMembers([], 'Offline');
+    channelsView = { store: null, signature: '', groups: [] };
     for (const group of $('channels').querySelectorAll('.live-room')) {
       group.querySelector('.room-members')?.remove();
       const join = group.querySelector('.voice-channel');

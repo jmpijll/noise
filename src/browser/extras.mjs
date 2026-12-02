@@ -249,7 +249,15 @@ export function renderRichBody(text, { emojiCache, myName, onFavoriteGif, onPrev
         img.loading = 'lazy';
         img.referrerPolicy = 'no-referrer';
         img.className = 'inline-media-preview' + (onPreviewImage ? ' is-zoomable' : '');
-        img.onerror = () => wrap.remove();
+        img.onerror = () => {
+          const fallback = document.createElement('a');
+          fallback.href = rawUrl;
+          fallback.target = '_blank';
+          fallback.rel = 'noopener noreferrer';
+          fallback.className = 'chat-link';
+          fallback.textContent = rawUrl;
+          wrap.replaceWith(fallback);
+        };
         if (onPreviewImage) {
           const title = rawUrl.split('/').pop()?.split('?')[0] || 'Image';
           img.tabIndex = 0;

@@ -813,7 +813,7 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
 
 fn authorize_channel(tx: &Transaction<'_>, token: &str, channel_id: i64) -> Result<i64> {
     let member_id = crate::accounts::authenticate(tx, token)?;
-    crate::accounts::require_channel(tx, member_id, channel_id, "text")?;
+    crate::accounts::require_chat_channel(tx, member_id, channel_id)?;
     Ok(member_id)
 }
 

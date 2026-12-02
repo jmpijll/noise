@@ -339,6 +339,7 @@ export class Settings {
     });
     this.media = media;
     media.preferences = this.prefs;
+    this.initDesktop();
     media.outputId = this.prefs.outputId;
     const reflectVoice = () => {
       $('prefs-transmit').value = this.prefs.transmit;
@@ -736,6 +737,131 @@ export class Settings {
     if (page === 'connection') $('connection-host').textContent = location.host;
     if (page === 'access') $('role-settings').open = true;
     if (page === 'media') this.mediaPage('microphone');
+    if (page === 'desktop') this.loadDesktopState().catch((e) => this.note('Could not read desktop settings' + (e?.message ? ': ' + e.message : '.')));
+  }
+
+  // Noise for Windows (WebView2) exposes `window.__noiseDesktop`; browsers
+  // never show this page.
+  initDesktop() {
+    const bridge = window.__noiseDesktop;
+    if (!bridge) return;
+    document.querySelector('[data-page=desktop]').hidden = false;
+    const signal = this.life.signal;
+    for (const input of document.querySelectorAll('[data-desktop-pref]')) {
+      input.addEventListener('change', async () => {
+        const key = input.dataset.desktopPref;
+        const value = input.checked;
+        input.disabled = true;
+        try {
+          await this.saveDesktopPrefs({ [key]: value });
+        } catch (e) {
+          if (signal.aborted) return;
+          input.checked = !value;
+          this.note('Could not save this desktop setting' + (e?.message ? ': ' + e.message : '.'));
+        } finally {
+          input.disabled = false;
+        }
+      }, { signal });
+    }
+    $('desktop-ptt-key').addEventListener('click', () => this.captureDesktopPttKey(), { signal });
+    $('desktop-check-updates').addEventListener('click', () => this.checkDesktopUpdates(), { signal });
+    // Load the saved push-to-talk setup right away so the live call honours it.
+    this.loadDesktopState().catch(() => {});
+  }
+
+  applyDesktopState(state) {
+    const prefs = state?.prefs && typeof state.prefs === 'object' ? { ...state, ...state.prefs } : state;
+    if (!prefs || typeof prefs !== 'object') return;
+    this.desktop = { ...(this.desktop || {}), ...prefs };
+    for (const input of document.querySelectorAll('[data-desktop-pref]')) {
+      const value = this.desktop[input.dataset.desktopPref];
+      if (typeof value === 'boolean') input.checked = value;
+    }
+    const label = this.desktop.pttLabel || (this.desktop.pttVk ? 'Key ' + this.desktop.pttVk : 'Not set');
+    const keyButton = $('desktop-ptt-key');
+    if (!keyButton.dataset.capturing) keyButton.textContent = label;
+    this.media?.setDesktopPtt?.(!!this.desktop.pttEnabled, this.desktop.pttLabel || '');
+  }
+
+  async loadDesktopState() {
+    const bridge = window.__noiseDesktop;
+    if (!bridge?.getState) return;
+    this.applyDesktopState(await bridge.getState());
+  }
+
+  async saveDesktopPrefs(changes) {
+    const bridge = window.__noiseDesktop;
+    if (!bridge?.setPrefs) throw Error('This version of Noise for Windows cannot change settings.');
+    const result = await bridge.setPrefs(changes);
+    if (this.life.signal.aborted) return;
+    this.applyDesktopState(result && typeof result === 'object' ? { ...changes, ...result } : changes);
+  }
+
+  async captureDesktopPttKey() {
+    const bridge = window.__noiseDesktop;
+    const keyButton = $('desktop-ptt-key');
+    if (!bridge?.capturePttKey || keyButton.dataset.capturing) return;
+    keyButton.dataset.capturing = 'true';
+    keyButton.classList.add('is-capturing');
+    keyButton.textContent = 'Press a key or mouse button…';
+    try {
+      const picked = await bridge.capturePttKey();
+      if (this.life.signal.aborted) return;
+      const pttVk = picked?.pttVk ?? picked?.vk;
+      const pttLabel = picked?.pttLabel ?? picked?.label;
+      delete keyButton.dataset.capturing;
+      if (pttVk == null || !pttLabel) {
+        this.applyDesktopState(this.desktop || {});
+        return;
+      }
+      await this.saveDesktopPrefs({ pttVk, pttLabel });
+      this.note('Push-to-Talk key set to ' + pttLabel + '.');
+    } catch (e) {
+      if (!this.life.signal.aborted) this.note('Could not set the Push-to-Talk key' + (e?.message ? ': ' + e.message : '.'));
+    } finally {
+      delete keyButton.dataset.capturing;
+      keyButton.classList.remove('is-capturing');
+      if (!this.life.signal.aborted) this.applyDesktopState(this.desktop || {});
+    }
+  }
+
+  async checkDesktopUpdates() {
+    const bridge = window.__noiseDesktop;
+    const status = $('desktop-update-status');
+    const control = $('desktop-check-updates');
+    if (!bridge?.checkUpdates) return;
+    control.disabled = true;
+    status.replaceChildren(document.createTextNode('Checking for updates…'));
+    try {
+      const info = (await bridge.checkUpdates()) || {};
+      if (this.life.signal.aborted) return;
+      const current = info.current ?? info.currentVersion ?? info.current_version ?? this.desktop?.version ?? '';
+      const latest = info.latest ?? info.latestVersion ?? info.latest_version ?? '';
+      const url = info.url ?? info.downloadUrl ?? info.download_url ?? '';
+      const available = info.updateAvailable ?? info.update_available ?? info.available ?? (!!latest && !!current && latest !== current);
+      if (info.error) {
+        status.replaceChildren(document.createTextNode('Could not check for updates: ' + info.error));
+      } else if (available) {
+        status.replaceChildren(document.createTextNode('Noise ' + (latest || 'update') + ' is available' + (current ? ' (you have ' + current + ')' : '') + '. '));
+        if (url) {
+          const link = document.createElement('a');
+          link.href = url;
+          link.textContent = 'Download';
+          link.rel = 'noopener noreferrer';
+          link.addEventListener('click', (e) => {
+            e.preventDefault();
+            try { Promise.resolve(bridge.openExternal?.(url)).catch(() => {}); } catch {}
+          });
+          status.append(link);
+        }
+      } else {
+        status.replaceChildren(document.createTextNode('Noise is up to date' + (current ? ' (' + current + ')' : '') + '.'));
+      }
+    } catch (e) {
+      if (!this.life.signal.aborted) status.replaceChildren(document.createTextNode('Could not check for updates' + (e?.message ? ': ' + e.message : '.')));
+    } finally {
+      control.disabled = false;
+    }
   }
 
   async renderEmojiManager() {

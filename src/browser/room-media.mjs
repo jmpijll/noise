@@ -92,6 +92,24 @@ function gather(pc, signal) {
   });
 }
 
+// Sender/receiver codec preferences for one transceiver. Video keeps the
+// matching `video/rtx` entries so NACK retransmission stays negotiated.
+function preferredCodecs(kind, codec, sending = false) {
+  const chosen = codecs(kind, codec, sending);
+  if (!chosen.length || kind !== 'video') return chosen;
+  const rtp = sending ? globalThis.RTCRtpSender : globalThis.RTCRtpReceiver;
+  const rtx = rtp?.getCapabilities?.(kind)?.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/rtx') || [];
+  return [...chosen, ...rtx];
+}
+
+const DISCONNECT_GRACE_MS = 5000;
+
+// Why the encoder is reducing quality, when it is for a reason the user can act on.
+export function qualityLimit(outbound) {
+  const reason = outbound?.qualityLimitationReason;
+  return reason === 'cpu' ? 'CPU' : reason === 'bandwidth' ? 'bandwidth' : '';
+}
+
 export class Peer {
   constructor(store, channel, failed) {
     this.store = store;
@@ -100,60 +118,80 @@ export class Peer {
     this.life = new AbortController();
   }
 
+  // Startup errors reject; the caller decides whether to retry or fail.
+  // Failures after startup (lost connection, unreachable media port) go
+  // through the `failed` callback.
   async start(entries, connected = () => {}) {
     const { signal } = this.life;
-    try {
-      signal.throwIfAborted();
-      const pc = this.pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'connected') {
-          clearTimeout(this.timer);
-          connected();
-        } else if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) {
-          this.fail(Error('The media connection was lost.'));
-        }
-      };
-      const transceivers = entries.map(({ map, track, sendEncodings }) => {
-        const tx = pc.addTransceiver(track || map.kind, { direction: track ? 'sendonly' : 'recvonly', ...(track && sendEncodings && { sendEncodings }) });
-        const allowed = codecs(map.kind, map.codec, !!track);
-        if (!allowed.length || !tx.setCodecPreferences) throw Error('unsupported_codec');
-        tx.setCodecPreferences(allowed);
-        return tx;
-      });
-      pc.ontrack = (event) => {
-        const entry = entries[transceivers.indexOf(event.transceiver)];
-        if (entry?.receive) entry.receive(event.track);
-      };
-      await pc.setLocalDescription(await pc.createOffer());
-      await gather(pc, signal);
-      const tracks = entries.map(({ map }, i) => ({ ...map, mid: transceivers[i].mid }));
-      const answer = await this.store.host('rtc', {
-        channel: this.channel,
-        sdp: pc.localDescription.sdp,
-        tracks,
-      });
-      signal.throwIfAborted();
-      this.timer = setTimeout(() => this.fail(Error('Could not reach the host’s media port.')), 15000);
-      await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
-      for (let i = 0; i < entries.length; i++) {
-        const { track, degradationPreference, sendEncodings } = entries[i];
-        if (!track || (!degradationPreference && !sendEncodings)) continue;
-        try {
-          const sender = transceivers[i].sender;
-          const params = sender.getParameters();
-          if (degradationPreference) params.degradationPreference = degradationPreference;
-          if (sendEncodings?.[0] && params.encodings?.length) {
-            if (sendEncodings[0].maxBitrate) params.encodings[0].maxBitrate = sendEncodings[0].maxBitrate;
-            if (sendEncodings[0].maxFramerate) params.encodings[0].maxFramerate = sendEncodings[0].maxFramerate;
-            if (sendEncodings[0].scaleResolutionDownBy) params.encodings[0].scaleResolutionDownBy = sendEncodings[0].scaleResolutionDownBy;
-            if (sendEncodings[0].priority) params.encodings[0].priority = sendEncodings[0].priority;
-            if (sendEncodings[0].networkPriority) params.encodings[0].networkPriority = sendEncodings[0].networkPriority;
-          }
-          await sender.setParameters(params);
-        } catch {}
+    signal.throwIfAborted();
+    const pc = this.pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
+    let wasConnected = false;
+    const lost = () => this.fail(Error('The media connection was lost.'));
+    const onState = () => {
+      if (this.pc !== pc) return;
+      const conn = pc.connectionState, ice = pc.iceConnectionState;
+      if (conn === 'failed' || conn === 'closed' || ice === 'failed' || ice === 'closed') {
+        lost();
+        return;
       }
-    } catch (error) {
-      this.fail(error);
+      if (conn === 'disconnected' || ice === 'disconnected') {
+        // A brief network blip often recovers on its own; give ICE time.
+        if (!this.graceTimer) this.graceTimer = setTimeout(() => {
+          this.graceTimer = null;
+          if (this.pc === pc) lost();
+        }, DISCONNECT_GRACE_MS);
+        return;
+      }
+      if (conn === 'connected' || ice === 'connected' || ice === 'completed') {
+        clearTimeout(this.graceTimer);
+        this.graceTimer = null;
+      }
+      if (conn === 'connected' && !wasConnected) {
+        wasConnected = true;
+        clearTimeout(this.timer);
+        connected();
+      }
+    };
+    pc.onconnectionstatechange = pc.oniceconnectionstatechange = onState;
+    const transceivers = entries.map(({ map, track, sendEncodings }) => {
+      const tx = pc.addTransceiver(track || map.kind, { direction: track ? 'sendonly' : 'recvonly', ...(track && sendEncodings && { sendEncodings }) });
+      const allowed = preferredCodecs(map.kind, map.codec, !!track);
+      if (!allowed.length || !tx.setCodecPreferences) throw Error('unsupported_codec');
+      tx.setCodecPreferences(allowed);
+      return tx;
+    });
+    pc.ontrack = (event) => {
+      const entry = entries[transceivers.indexOf(event.transceiver)];
+      if (entry?.receive) entry.receive(event.track);
+    };
+    await pc.setLocalDescription(await pc.createOffer());
+    await gather(pc, signal);
+    const tracks = entries.map(({ map }, i) => ({ ...map, mid: transceivers[i].mid }));
+    const offer = { channel: this.channel, sdp: pc.localDescription.sdp, tracks };
+    const videoBitrate = entries.find((e) => e.track && e.map.kind === 'video')?.sendEncodings?.[0]?.maxBitrate;
+    if (videoBitrate > 0) offer.video_target_kbps = Math.round(videoBitrate / 1000);
+    const answer = await this.store.host('rtc', offer);
+    signal.throwIfAborted();
+    this.timer = setTimeout(() => this.fail(Error('Could not reach the host’s media port.')), 15000);
+    await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+    signal.throwIfAborted();
+    for (let i = 0; i < entries.length; i++) {
+      const { track, degradationPreference, sendEncodings } = entries[i];
+      if (!track || (!degradationPreference && !sendEncodings)) continue;
+      try {
+        const sender = transceivers[i].sender;
+        const params = sender.getParameters();
+        if (degradationPreference) params.degradationPreference = degradationPreference;
+        const wanted = sendEncodings?.[0];
+        const encoding = params.encodings?.[0];
+        if (wanted && encoding) {
+          for (const key of ['maxBitrate', 'maxFramerate', 'scaleResolutionDownBy', 'priority', 'networkPriority'])
+            if (wanted[key]) encoding[key] = wanted[key];
+        }
+        await sender.setParameters(params);
+      } catch (error) {
+        console.warn('Noise: could not apply sender parameters', error);
+      }
     }
   }
 
@@ -166,8 +204,10 @@ export class Peer {
   close() {
     this.life.abort();
     clearTimeout(this.timer);
+    clearTimeout(this.graceTimer);
+    this.graceTimer = null;
     if (!this.pc) return;
-    this.pc.onconnectionstatechange = this.pc.ontrack = null;
+    this.pc.onconnectionstatechange = this.pc.oniceconnectionstatechange = this.pc.ontrack = null;
     this.pc.close();
     this.pc = null;
   }
@@ -431,6 +471,19 @@ export function createMicTester({
   };
 }
 
+// Replace `parent`'s children with `nodes` without detaching nodes that are
+// already in place, so a playing <video> or a hovered control is never
+// removed from the document merely to be re-inserted.
+function reconcileChildren(parent, nodes) {
+  const keep = new Set(nodes);
+  for (const child of [...parent.childNodes]) if (!keep.has(child)) child.remove();
+  let cursor = parent.firstChild;
+  for (const el of nodes) {
+    if (el === cursor) cursor = cursor.nextSibling;
+    else parent.insertBefore(el, cursor);
+  }
+}
+
 function detach(el) {
   el.pause();
   el.srcObject = null;
@@ -457,6 +510,7 @@ export class RoomMedia {
     this.stageFooter.hidden = true;
     this.stage.append(this.stageBody, this.stageFooter);
     this.stageView = 'stream';
+    this.stageCards = new Map();
     this.theater = false;
     this.outputId = '';
     this.outputs = node('div');
@@ -492,6 +546,15 @@ export class RoomMedia {
     window.addEventListener('offline', () => this.reset(), { signal: this.life.signal });
     window.addEventListener('noise:server-name', () => {
       if (this.call) this.refreshDockServer();
+    }, { signal: this.life.signal });
+    // Windows desktop shell (WebView2): global push-to-talk and hotkeys.
+    // These events are only ever dispatched by the desktop bridge.
+    this.desktopPttEnabled = false;
+    this.desktopPttLabel = '';
+    this.lastVoiceReport = '';
+    window.addEventListener('noise-desktop-ptt', (e) => this.desktopPtt(!!e.detail?.pressed), { signal: this.life.signal });
+    window.addEventListener('noise-desktop-action', (e) => {
+      this.desktopAction(typeof e.detail === 'string' ? e.detail : e.detail?.action);
     }, { signal: this.life.signal });
     store.cancel.signal.addEventListener('abort', () => this.close(), { signal: this.life.signal });
   }
@@ -666,7 +729,7 @@ export class RoomMedia {
       const next = new Set();
       for (const probe of this.speakingProbes.values()) {
         if (probe.memberId === this.memberId) {
-          if (this.deafened || this.call.muted || this.call.listening || (this.call.mode === 'ptt' && !this.call.pressed)) {
+          if (this.deafened || this.call.muted || this.call.listening || !this.call.sendTrack?.enabled) {
             continue;
           }
         }
@@ -750,7 +813,7 @@ export class RoomMedia {
     if (call) {
       call.mode=mode;
       this.setSpeaking(call,false);
-      if (call.hold) call.hold.hidden=mode!=='ptt';
+      if (call.hold) call.hold.hidden=!this.isPtt(call);
       if (call.modeField) call.modeField.value=mode;
     }
     this.rememberVoice('transmit', mode);
@@ -973,7 +1036,24 @@ export class RoomMedia {
     this.onStateChange?.();
   }
 
-  watchAction(room, track, { stageCard = false } = {}) {
+  // Refresh a room's catalog from new presence without touching its sidebar
+  // DOM (the caller has verified nothing visible changed).
+  refreshRoomData(channel, presence, members) {
+    const catalog = this.rooms.get(channel);
+    if (!catalog || this.life.signal.aborted) return;
+    catalog.tracks = presence.tracks || [];
+    catalog.occupants = presence.voice_members ?? presence.members;
+    catalog.soundboard = presence.soundboard || null;
+    catalog.members = members;
+    catalog.unavailable = false;
+    for (const [key, view] of this.watching) {
+      if (view.channel !== channel) continue;
+      const live = catalog.tracks.find((t) => publicationKey(channel, t) === key);
+      if (live && live.codec === view.track.codec) view.track = live;
+    }
+  }
+
+  watchAction(room, track) {
     const name = room.members.get(track.member_id) || 'Member';
     const row = node('div', '', 'media-source');
     const key = publicationKey(room.channel, track);
@@ -991,45 +1071,99 @@ export class RoomMedia {
     watch.setAttribute('aria-pressed', String(selected));
     const supported = ['av1', 'vp8'].includes(track.codec) && codecs('video', track.codec).length;
     watch.disabled = !selected && (!supported || this.watching.size >= 2);
-    if (stageCard) {
-      watch.classList.add('watch-cta');
-      if (!selected) watch.append(svgIcon('play-solid'), node('span', 'Watch'));
-      else watch.textContent = 'Stop watching';
-      const hasAudio = room.tracks.some((t) => t.track === track.game_audio_track && t.kind === 'audio' && t.audio_kind === 'game');
-      const specText = formatSpec(track);
-      const top = node('div', '', 'share-offer-top');
-      const tally = node('strong', '', 'share-live-label tally-pill');
-      tally.append(node('span', '', 'live-dot'), document.createTextNode('Live'));
-      top.append(tally);
-      if (specText) top.append(node('span', specText, 'spec-pill tabular'));
-      const footer = node('div', '', 'share-offer-footer');
-      const info = node('div', '', 'share-offer-info');
-      const title = node('span', name + '’s stream', 'share-offer-title');
-      const subText = !supported
-        ? 'Unsupported codec · ' + (track.codec || 'unknown')
-        : hasAudio ? 'Screen share · With audio' : 'Live screen share';
-      const sub = node('small', subText, 'share-offer-sub');
-      info.append(title, sub);
-      footer.append(info, watch);
-      const localStream = track.member_id === this.memberId &&
-        this.screenShare?.active?.channel === room.channel &&
-        this.screenShare?.active?.stream;
-      if (localStream) {
-        const preview = node('video', '', 'share-offer-preview');
-        preview.muted = preview.playsInline = preview.autoplay = true;
-        preview.setAttribute('aria-hidden', 'true');
-        preview.srcObject = localStream;
-        preview.play().catch(() => {});
-        row.append(preview);
-      }
-      row.append(top, this.memberBadge(track.member_id), footer);
-    } else {
-      watch.textContent = selected ? 'Stop watching' : 'Watch stream';
-      row.append(node('span', name + '’s stream'), watch);
-      if (!supported) row.append(node('small', 'Unsupported browser codec · ' + (track.codec || 'unknown')));
-    }
+    watch.textContent = selected ? 'Stop watching' : 'Watch stream';
+    row.append(node('span', name + '’s stream'), watch);
+    if (!supported) row.append(node('small', 'Unsupported browser codec · ' + (track.codec || 'unknown')));
     if (supported && watch.disabled) watch.title = 'Stop a stream to watch another.';
     return row;
+  }
+
+  // The live stream offer card on the room stage. Built once per publication
+  // (and, for the sharer, per local capture stream) and refreshed in place so
+  // the local preview <video> keeps playing across presence/volume redraws.
+  stageShareCard(room, track, localStream = null) {
+    const key = publicationKey(room.channel, track);
+    const row = node('div', '', 'media-source share-offer');
+    const current = { room, track };
+    const watch = button('', () => {
+      const { room, track } = current;
+      if (this.watching.has(key)) this.stopWatch(key);
+      else {
+        this.stageView = 'stream';
+        if (this.selectedRoom !== room.channel) this.openRoom?.(room.channel);
+        this.watch(room.channel, track);
+      }
+    });
+    watch.dataset.action = 'watch-stream';
+    watch.classList.add('watch-cta');
+    const top = node('div', '', 'share-offer-top');
+    const tally = node('strong', '', 'share-live-label tally-pill');
+    tally.append(node('span', '', 'live-dot'), document.createTextNode('Live'));
+    const spec = node('span', '', 'spec-pill tabular');
+    top.append(tally, spec);
+    const footer = node('div', '', 'share-offer-footer');
+    const info = node('div', '', 'share-offer-info');
+    const title = node('span', '', 'share-offer-title');
+    const sub = node('small', '', 'share-offer-sub');
+    info.append(title, sub);
+    footer.append(info, watch);
+    let preview = null;
+    if (localStream) {
+      preview = node('video', '', 'share-offer-preview');
+      preview.muted = preview.playsInline = preview.autoplay = true;
+      preview.setAttribute('aria-hidden', 'true');
+      preview.srcObject = localStream;
+      preview.play().catch(() => {});
+      row.append(preview);
+    }
+    row.append(top, this.memberBadge(track.member_id), footer);
+    const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+    const refresh = (room, track) => {
+      current.room = room;
+      current.track = track;
+      const name = room.members.get(track.member_id) || 'Member';
+      const selected = this.watching.has(key);
+      const supported = ['av1', 'vp8'].includes(track.codec) && codecs('video', track.codec).length > 0;
+      const state = selected ? 'stop' : 'watch';
+      if (watch.dataset.state !== state) {
+        watch.dataset.state = state;
+        if (selected) watch.replaceChildren(document.createTextNode('Stop watching'));
+        else watch.replaceChildren(svgIcon('play-solid'), node('span', 'Watch'));
+      }
+      watch.setAttribute('aria-label', (selected ? 'Stop watching ' : 'Watch ') + name + '’s stream');
+      watch.setAttribute('aria-pressed', String(selected));
+      watch.disabled = !selected && (!supported || this.watching.size >= 2);
+      if (supported && watch.disabled) watch.title = 'Stop a stream to watch another.';
+      else watch.removeAttribute('title');
+      const specText = formatSpec(track);
+      setText(spec, specText);
+      spec.hidden = !specText;
+      setText(title, name + '’s stream');
+      const hasAudio = room.tracks.some((t) => t.track === track.game_audio_track && t.kind === 'audio' && t.audio_kind === 'game');
+      let subText = !supported
+        ? 'Unsupported codec · ' + (track.codec || 'unknown')
+        : hasAudio ? 'Screen share · With audio' : 'Live screen share';
+      const limit = preview && this.screenShare?.active?.limit;
+      if (limit) subText += ' · Limited by ' + (limit === 'cpu' ? 'CPU' : 'bandwidth');
+      setText(sub, subText);
+    };
+    refresh(room, track);
+    return { key, row, preview, stream: localStream, refresh };
+  }
+
+  disposeStageCard(card) {
+    if (card.preview) {
+      card.preview.pause();
+      card.preview.srcObject = null;
+    }
+    card.row.remove();
+  }
+
+  // The sharer's own capture stream while it still has a live picture.
+  liveLocalShare(channel) {
+    const active = this.screenShare?.active;
+    const stream = active?.channel === channel ? active.stream : null;
+    return stream?.getVideoTracks().some((t) => t.readyState === 'live') ? stream : null;
   }
 
   drawRoom(room) {
@@ -1073,16 +1207,14 @@ export class RoomMedia {
 
   drawStage() {
     if (this.life.signal.aborted) return;
-    for (const oldPreview of this.participants.querySelectorAll('video.share-offer-preview')) {
-      oldPreview.pause();
-      oldPreview.srcObject = null;
-    }
     const room = this.rooms.get(this.selectedRoom);
     for (const view of this.watching.values()) view.figure.hidden = view.channel !== this.selectedRoom;
     if (!room || room.unavailable) {
       this.stage.classList.remove('is-stream-focus', 'is-grid-mode');
       this.stage.dataset.streamCount = '0';
       this.stageFooter.hidden = true;
+      for (const card of this.stageCards.values()) this.disposeStageCard(card);
+      this.stageCards.clear();
       this.participants.replaceChildren(...(this.selectedRoom == null ? [] : [node('p', 'Room presence unavailable.', 'empty')]));
       return;
     }
@@ -1154,14 +1286,24 @@ export class RoomMedia {
       if (roleText) card.append(node('span', roleText, 'p-role-right'));
       cards.push(card);
     }
+    const localStream = this.liveLocalShare(room.channel);
+    const usedCards = new Map();
     for (const track of videos) {
-      if (this.watching.has(publicationKey(room.channel, track))) continue;
-      const card = this.watchAction(room, track, { stageCard: true });
-      card.classList.add('share-offer');
-      cards.push(card);
+      const key = publicationKey(room.channel, track);
+      if (this.watching.has(key)) continue;
+      const stream = track.member_id === this.memberId ? localStream : null;
+      let card = this.stageCards.get(key);
+      if (card && card.stream !== stream) card = null;
+      if (card) card.refresh(room, track);
+      else card = this.stageShareCard(room, track, stream);
+      usedCards.set(key, card);
+      cards.push(card.row);
     }
+    for (const [key, card] of this.stageCards)
+      if (usedCards.get(key) !== card) this.disposeStageCard(card);
+    this.stageCards = usedCards;
     if (!people.size && !videos.length) cards.push(node('p', 'No one in voice.', 'empty'));
-    this.participants.replaceChildren(...cards);
+    reconcileChildren(this.participants, cards);
 
     // Subtle real-state footer bar in grid view (never invents stats)
     this.stageFooter.hidden = focusStream;
@@ -1176,7 +1318,9 @@ export class RoomMedia {
       left.append(roomSpan);
       if (joinedThis && !this.call.listening) {
         left.append(node('span', '', 'footer-sep'));
-        left.append(node('span', this.call.mode === 'ptt' ? 'Push to talk (V)' : 'Open mic'));
+        left.append(node('span', this.call.mode === 'ptt'
+          ? 'Push to talk (' + (this.desktopPttEnabled && this.desktopPttLabel ? this.desktopPttLabel + ' / V' : 'V') + ')'
+          : this.desktopPttEnabled ? 'Push to talk (' + (this.desktopPttLabel || 'global key') + ')' : 'Open mic'));
         if (this.call.echo?.checked) {
           left.append(node('span', '', 'footer-sep'));
           left.append(node('span', 'Echo cancellation on'));
@@ -1193,6 +1337,7 @@ export class RoomMedia {
     this.rooms.forEach((room) => this.drawRoom(room));
     this.drawStage();
     this.onStateChange?.();
+    this.reportDesktopVoice();
   }
 
   join(channel, mode = 'mic') {
@@ -1418,7 +1563,7 @@ export class RoomMedia {
         this.redraw();
         const room = this.rooms.get(call.channel);
         if (room) this.syncMics(room);
-      });
+      }).catch((error) => peer.fail(error));
     } catch (error) {
       if (this.call !== call) return;
       this.endCall();
@@ -1462,6 +1607,7 @@ export class RoomMedia {
       update();
       this.drawStage();
       this.onStateChange?.();
+      this.reportDesktopVoice();
     });
     const deafen = iconButton('Deafen audio', 'headphones', () => {
       this.deafened = !this.deafened;
@@ -1473,6 +1619,7 @@ export class RoomMedia {
       update();
       this.drawStage();
       this.onStateChange?.();
+      this.reportDesktopVoice();
     });
     function toggle(control, pressed, label, symbol, danger = false) {
       control.title = label;
@@ -1495,7 +1642,7 @@ export class RoomMedia {
     leave.classList.add('hangup-btn');
     const hold = call.hold = button('Hold to talk (V)', () => {});
     hold.dataset.action = 'hold-to-talk';
-    hold.hidden = call.mode !== 'ptt';
+    hold.hidden = !this.isPtt(call);
     this.setSpeaking(call, false);
     hold.onpointerdown = (e) => {
       if (e.button !== 0 || !e.isPrimary || call.muted) return;
@@ -1598,17 +1745,81 @@ export class RoomMedia {
     }, options);
   }
 
+  // Push to talk applies when the call's transmit mode is PTT, or when the
+  // Windows desktop shell has global push-to-talk turned on.
+  isPtt(call) {
+    return call.mode === 'ptt' || this.desktopPttEnabled;
+  }
+
   setSpeaking(call, pressed) {
     call.pressed = pressed;
-    const enabled = !this.deafened && !call.muted && !call.testing && !this.externalTesting && (call.mode === 'open' || pressed);
+    this.applyTransmit(call);
+  }
+
+  applyTransmit(call) {
+    const ptt = this.isPtt(call);
+    const held = !!call.pressed || (this.desktopPttEnabled && !!call.desktopPressed);
+    const enabled = !this.deafened && !call.muted && !call.testing && !this.externalTesting && (!ptt || held);
     if (call.sendTrack) {
       call.sendTrack.enabled = enabled;
-      call.stream.getAudioTracks()[0].enabled = enabled;
+      const mic = call.stream?.getAudioTracks()[0];
+      if (mic) mic.enabled = enabled;
     }
     if (call.hold) {
-      call.hold.setAttribute('aria-pressed', String(enabled && call.mode === 'ptt'));
+      call.hold.setAttribute('aria-pressed', String(enabled && ptt));
       call.hold.disabled = this.deafened || call.muted || !call.connected;
     }
+  }
+
+  setDesktopPtt(enabled, label = '') {
+    this.desktopPttEnabled = !!enabled;
+    this.desktopPttLabel = label || '';
+    const call = this.call;
+    if (call) {
+      call.desktopPressed = false;
+      if (call.hold) call.hold.hidden = !this.isPtt(call);
+      this.applyTransmit(call);
+      if (this.selectedRoom === call.channel) this.drawStage();
+    }
+  }
+
+  // Global push-to-talk from the desktop shell: flip the outgoing track
+  // directly, with no host round-trip.
+  desktopPtt(pressed) {
+    const call = this.call;
+    if (!call || !this.desktopPttEnabled) return;
+    call.desktopPressed = pressed;
+    if (!call.connected || call.listening) return;
+    this.applyTransmit(call);
+  }
+
+  desktopAction(action) {
+    const call = this.call;
+    if (!call?.connected) return;
+    const control = action === 'toggle-mute'
+      ? this.voiceBar.querySelector('[data-action="mute-mic"]')
+      : action === 'toggle-deafen'
+        ? this.voiceBar.querySelector('[data-action="deafen-audio"]')
+        : null;
+    if (control && !control.disabled) control.click();
+  }
+
+  // Keep the desktop tray menu in sync (fire-and-forget; no-op in browsers).
+  reportDesktopVoice() {
+    const bridge = window.__noiseDesktop;
+    if (!bridge?.reportVoiceState) return;
+    const call = this.call;
+    const state = {
+      connected: !!call?.connected,
+      muted: !!(call && (call.muted || call.listening)),
+      deafened: !!(call && this.deafened),
+    };
+    const key = JSON.stringify(state);
+    if (key === this.lastVoiceReport) return;
+    this.lastVoiceReport = key;
+    try {
+      Promise.resolve(bridge.reportVoiceState(state)).catch(() => {});
+    } catch {}
   }
 
   inputSettings(call) {
@@ -1700,7 +1911,7 @@ export class RoomMedia {
       call.listeners.set(key, { close });
       peer.start(batch.map((track, i) => ({
         map: watchMap(track), receive: (remote) => this.attach(media[i], remote),
-      })));
+      }))).catch((error) => peer.fail(error));
     }
   }
 
@@ -1811,9 +2022,10 @@ export class RoomMedia {
           if (!pc || statsBox.hidden) return;
           try {
             const report = await pc.getStats();
-            let inbound = null, codec = null, pair = null;
+            let inbound = null, outbound = null, codec = null, pair = null;
             report.forEach((s) => {
               if (s.type === 'inbound-rtp' && s.kind === 'video') inbound = s;
+              else if (s.type === 'outbound-rtp' && s.kind === 'video') outbound = s;
               else if (s.type === 'candidate-pair' && (s.selected || s.nominated)) pair = s;
             });
             if (inbound?.codecId) codec = report.get(inbound.codecId);
@@ -1840,8 +2052,14 @@ export class RoomMedia {
               const pct = total > 0 ? ((inbound.packetsLost / total) * 100).toFixed(2) : '0.00';
               lines.push(`Loss: ${pct}% (${inbound.packetsLost})`);
             }
+            const limit = qualityLimit(outbound);
+            if (limit) lines.push(`Limited by: ${limit}`);
+            const ownLimit = this.screenShare?.active?.channel === channel && this.screenShare.active.limit;
+            if (ownLimit && track.member_id === this.memberId) lines.push(`Your share limited by: ${ownLimit === 'cpu' ? 'CPU' : 'bandwidth'}`);
             statsBox.textContent = lines.length ? lines.join('\n') : 'Collecting stats…';
-          } catch {}
+          } catch (error) {
+            console.warn('Noise: could not read stream stats', error);
+          }
         };
         sample();
         view.statsTimer = setInterval(sample, 1000);
@@ -1891,7 +2109,7 @@ export class RoomMedia {
       state.remove();
       updateSpec();
     };
-    peer.start([{ map: watchMap(track), receive: (remote) => this.attach(video, remote) }]);
+    peer.start([{ map: watchMap(track), receive: (remote) => this.attach(video, remote) }]).catch((error) => peer.fail(error));
   }
 
   updateGameAudio(view, live, room) {
@@ -1923,7 +2141,7 @@ export class RoomMedia {
     view.game.replaceChildren(svgIcon('volume-2'), node('span', 'Mute game'));
     view.game.setAttribute('aria-pressed', 'true');
     view.game.classList.add('is-active');
-    peer.start([{ map: watchMap(view.gameTrack), receive: (track) => this.attach(audio, track) }]);
+    peer.start([{ map: watchMap(view.gameTrack), receive: (track) => this.attach(audio, track) }]).catch((error) => peer.fail(error));
   }
 
   stopGame() {

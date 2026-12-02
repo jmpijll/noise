@@ -10,7 +10,8 @@
   <link rel="stylesheet" href="/client/room-media.css">
 </head>
 <body data-platform="web" data-theme="dark" data-nav-open="false" data-people-open="false">
-  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position:absolute"><defs><symbol xmlns="http://www.w3.org/2000/svg" id="i-hash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="9" y2="9" />
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
+<symbol xmlns="http://www.w3.org/2000/svg" id="i-hash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="9" y2="9" />
   <line x1="4" x2="20" y1="15" y2="15" />
   <line x1="10" x2="8" y1="3" y2="21" />
   <line x1="16" x2="14" y1="3" y2="21" />
@@ -92,7 +93,8 @@
 <symbol id="i-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
 <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
 <symbol id="i-activity" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></symbol>
-<symbol id="i-at-sign" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></symbol></defs></svg>
+<symbol id="i-at-sign" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></symbol>
+<symbol id="i-server" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol></defs></svg>
   <div class="workspace">
     <header class="titlebar">
       <div class="topbar-left">
@@ -104,6 +106,7 @@
         <span class="crumb-room" id="topbar-room-crumb" hidden><svg aria-hidden="true"><use id="crumb-symbol" href="#i-hash"/></svg><span id="crumb-name"></span></span>
       </div>
       <div class="topbar-right" id="topbar-actions" hidden>
+        <button type="button" class="chrome-btn" id="topbar-switch-server" hidden title="Switch to another server"><svg aria-hidden="true"><use href="#i-server"/></svg><span>Switch server…</span></button>
         <button type="button" class="chrome-btn chrome-icon-btn" id="refresh" aria-label="Refresh" title="Refresh"><svg aria-hidden="true"><use href="#i-refresh"/></svg></button>
         <button type="button" class="chrome-btn" id="topbar-invite" hidden title="Invite a friend"><svg aria-hidden="true"><use href="#i-user-plus"/></svg><span>Invite</span></button>
         <button type="button" class="chrome-btn is-active" id="people-toggle" aria-label="Toggle member roster" title="Toggle member roster" aria-controls="people" aria-expanded="true" aria-pressed="true"><svg aria-hidden="true"><use href="#i-panel-right"/></svg><span>Members</span></button>
@@ -150,15 +153,24 @@
               <button type="button" class="seg-btn is-active" id="stage-view-grid" role="tab" aria-selected="true">Grid</button>
               <button type="button" class="seg-btn" id="stage-view-stream" role="tab" aria-selected="false"><span class="live-dot" aria-hidden="true"></span><span>Stream</span></button>
             </div>
+            <button type="button" class="chrome-btn" id="voice-chat-toggle" aria-pressed="false" hidden><svg aria-hidden="true"><use href="#i-message-square"/></svg><span>Chat</span><span class="voice-chat-unread" id="voice-chat-unread" hidden></span></button>
             <button type="button" class="chrome-btn" id="return-to-voice-btn" hidden><svg aria-hidden="true"><use href="#i-volume-2"/></svg><span id="return-to-voice-label">Return to voice</span></button>
           </div>
         </header>
-        <div id="room-media"></div>
-        <div id="feed" role="log" aria-label="Channel messages" aria-live="polite"></div>
-        <div id="typing-bar" class="typing-bar" hidden aria-live="polite"></div>
-        <div id="reply-bar" class="reply-bar" hidden><span id="reply-bar-text"></span><button type="button" id="reply-cancel" class="icon-button" aria-label="Cancel reply"><svg><use href="#i-x"/></svg></button></div>
-        <div id="draft-files"></div>
-        <form id="compose-form"><button type="button" id="attach" disabled aria-label="Attach files" title="Attach file"><svg aria-hidden="true"><use href="#i-plus"/></svg></button><input id="attach-files" type="file" multiple hidden><button type="button" id="emoji-btn" class="composer-tool-btn" aria-label="Insert emoji" title="Emoji"><svg aria-hidden="true"><use href="#i-smile"/></svg></button><button type="button" id="gif-btn" class="composer-tool-btn composer-gif-btn" aria-label="Send GIF" title="GIF">GIF</button><label class="sr-only" for="message">Message</label><textarea rows="1" id="message" placeholder="Write a message" maxlength="32768"></textarea><button type="submit" id="send" aria-label="Send message" title="Send message"><span>Send</span><svg aria-hidden="true"><use href="#i-arrow-right"/></svg></button></form>
+        <div class="stage-split" id="stage-split">
+          <div id="room-media"></div>
+          <div class="chat-panel" id="chat-panel">
+            <div class="voice-chat-head" id="voice-chat-head" hidden>
+              <strong id="voice-chat-title">Voice Chat</strong>
+              <button type="button" id="voice-chat-close" class="icon-button" aria-label="Close voice chat" title="Close voice chat"><svg><use href="#i-x"/></svg></button>
+            </div>
+            <div id="feed" role="log" aria-label="Channel messages" aria-live="polite"></div>
+            <div id="typing-bar" class="typing-bar" hidden aria-live="polite"></div>
+            <div id="reply-bar" class="reply-bar" hidden><span id="reply-bar-text"></span><button type="button" id="reply-cancel" class="icon-button" aria-label="Cancel reply"><svg><use href="#i-x"/></svg></button></div>
+            <div id="draft-files"></div>
+            <form id="compose-form"><button type="button" id="attach" disabled aria-label="Attach files" title="Attach file"><svg aria-hidden="true"><use href="#i-plus"/></svg></button><input id="attach-files" type="file" multiple hidden><button type="button" id="emoji-btn" class="composer-tool-btn" aria-label="Insert emoji" title="Emoji"><svg aria-hidden="true"><use href="#i-smile"/></svg></button><button type="button" id="gif-btn" class="composer-tool-btn composer-gif-btn" aria-label="Send GIF" title="GIF">GIF</button><label class="sr-only" for="message">Message</label><textarea rows="1" id="message" placeholder="Write a message" maxlength="32768"></textarea><button type="submit" id="send" aria-label="Send message" title="Send message"><span>Send</span><svg aria-hidden="true"><use href="#i-arrow-right"/></svg></button></form>
+          </div>
+        </div>
       </main>
       <aside class="peoplepane" id="people" aria-labelledby="people-heading">
         <header class="pane-title"><h2 id="people-heading">Online</h2><span class="roster-count tabular" id="roster-count"></span><button type="button" id="people-close" class="icon-button" aria-label="Close online members"><svg><use href="#i-x"/></svg></button></header>
@@ -170,6 +182,7 @@
     <strong id="menu-server-name"></strong>
     <button id="invite-friend" type="button" hidden>Invite a friend</button>
     <button id="server-settings" type="button" aria-label="Settings for this server">Settings</button>
+    <button id="desktop-switch-server" type="button" hidden>Switch server…</button>
     <button id="server-disconnect" type="button">Sign out of this server</button>
   </div>
   <div id="member-card" class="member-card" popover="auto" role="dialog" aria-label="Member profile"></div>
@@ -185,7 +198,7 @@
     <nav class="settings-pages" aria-label="Settings pages">
       <button type="button" data-page="profile">Profile</button><button type="button" data-page="appearance">Themes</button>
       <button type="button" data-page="media">Voice &amp; sharing</button><button type="button" data-page="connection">Connection</button>
-      <button type="button" data-page="emojis">Emojis</button><button type="button" data-page="soundboard">Soundboard</button>
+      <button type="button" data-page="emojis">Emojis</button><button type="button" data-page="soundboard">Soundboard</button><button type="button" data-page="desktop" hidden>Desktop</button>
       <span id="settings-server-label" hidden>Server</span><button type="button" data-page="server" hidden>Channels</button>
       <button type="button" data-page="sections" hidden>Sections</button><button type="button" data-page="access" hidden>Access</button>
       <button type="button" data-page="invites" hidden>Invites</button>
@@ -211,6 +224,17 @@
     <section data-settings="appearance" hidden><h3 id="appearance-heading">Themes</h3>
       <div id="theme-library" role="radiogroup" aria-labelledby="appearance-heading"></div>
       <div class="settings-actions"><button type="button" id="settings-create-theme">New theme</button><button type="button" id="settings-edit-theme">Edit theme</button></div></section>
+    <section data-settings="desktop" hidden><h3>Desktop</h3>
+      <p class="media-hint">Noise for Windows settings on this computer.</p>
+      <div class="desktop-toggles">
+        <label class="inline-check"><input id="desktop-tray" type="checkbox" data-desktop-pref="minimizeToTray">Minimize to system tray on close</label>
+        <label class="inline-check"><input id="desktop-startup" type="checkbox" data-desktop-pref="launchOnStartup">Launch Noise on Windows startup</label>
+        <label class="inline-check"><input id="desktop-hotkeys" type="checkbox" data-desktop-pref="globalHotkeys">Global hotkeys (Ctrl+Shift+M mute, Ctrl+Shift+D deafen)</label>
+        <label class="inline-check"><input id="desktop-ptt" type="checkbox" data-desktop-pref="pttEnabled">Global Push-to-Talk</label>
+      </div>
+      <div class="desktop-ptt-key"><span class="field-label" id="desktop-ptt-key-label">Push-to-Talk key</span><button type="button" id="desktop-ptt-key" aria-describedby="desktop-ptt-key-label desktop-ptt-key-hint">Not set</button><small class="media-hint" id="desktop-ptt-key-hint">Click, then press a key or Mouse 4 / Mouse 5.</small></div>
+      <div class="desktop-updates"><button type="button" id="desktop-check-updates">Check for updates</button><p id="desktop-update-status" role="status"></p></div>
+    </section>
     <section data-settings="invites" hidden><h3>Server invites</h3><div id="invite-management"></div></section>
     <section data-settings="emojis" hidden><h3>Custom emojis</h3>
       <p class="media-hint">Upload PNG, WebP, or GIF emojis usable as <code>:name:</code> in chat.</p>

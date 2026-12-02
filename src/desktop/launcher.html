@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Noise — Servers</title>
+<style>
+  :root {
+    --bg: #141518;
+    --surface: #1b1d22;
+    --surface-hover: #23262d;
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #f2f4f8;
+    --muted: #98a0b2;
+    --accent: #f5b873;
+    --accent-hover: #f8c68c;
+    --accent-ink: #141518;
+    --danger: #f06e6e;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  .wrap {
+    min-height: 100%; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; padding: 32px 20px;
+  }
+  .card {
+    width: 100%; max-width: 480px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: 16px;
+    padding: 28px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  }
+  .brand {
+    display: flex; align-items: center; gap: 12px; margin-bottom: 20px;
+  }
+  .logo {
+    width: 40px; height: 40px; border-radius: 10px; background: var(--accent);
+    display: grid; place-items: center; flex: none;
+  }
+  .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+  .brand p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+  .section-label {
+    font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--muted); margin: 18px 0 8px;
+  }
+  .add-form { display: flex; gap: 8px; }
+  input[type="text"] {
+    flex: 1; min-width: 0; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    font: inherit; outline: none; transition: border-color 140ms ease;
+  }
+  input[type="text"]:focus { border-color: var(--accent); }
+  input[type="text"]::placeholder { color: #676e7f; }
+  button {
+    font: inherit; font-weight: 600; border-radius: 10px; border: 1px solid transparent;
+    cursor: pointer; padding: 9px 14px; transition: background 140ms ease, transform 80ms ease, border-color 140ms ease;
+  }
+  button:active { transform: translateY(1px); }
+  .btn-primary { background: var(--accent); color: var(--accent-ink); }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-ghost { background: transparent; color: var(--muted); border-color: var(--border); padding: 7px 11px; font-size: 12.5px; }
+  .btn-ghost:hover { background: var(--surface-hover); color: var(--text); }
+  .btn-danger { background: transparent; color: var(--muted); padding: 6px 8px; font-size: 12px; }
+  .btn-danger:hover { color: var(--danger); background: rgba(240, 110, 110, 0.1); }
+  .servers { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .server-row {
+    display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+  .server-row:hover { border-color: rgba(245, 184, 115, 0.45); background: #181a1f; }
+  .server-main { flex: 1; min-width: 0; cursor: pointer; }
+  .server-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .server-url { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .empty {
+    padding: 18px 14px; border: 1px dashed var(--border); border-radius: var(--radius);
+    text-align: center; color: var(--muted); font-size: 13px;
+  }
+  .error {
+    margin-top: 10px; padding: 9px 12px; border-radius: 10px; font-size: 12.5px;
+    background: rgba(240, 110, 110, 0.12); border: 1px solid rgba(240, 110, 110, 0.35);
+    color: #ffc2c2; display: none;
+  }
+  .error.show { display: block; }
+  .foot {
+    margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+          <rect x="4" y="6" width="3.4" height="12" rx="1.7" fill="#141518" transform="skewX(-8)"/>
+          <rect x="10.3" y="4" width="3.4" height="16" rx="1.7" fill="#141518" transform="skewX(-8)"/>
+          <rect x="16.6" y="7" width="3.4" height="10" rx="1.7" fill="#141518" transform="skewX(-8)"/>
+        </svg>
+      </div>
+      <div>
+        <h1>Noise Desktop</h1>
+        <p>Connect to a Noise server or paste an invite link</p>
+      </div>
+    </div>
+
+    <div class="section-label">Connect to Server</div>
+    <form id="add-form" class="add-form">
+      <input id="server-input" type="text" placeholder="noise.example.com or invite link…" autocomplete="off" spellcheck="false" autofocus>
+      <button type="submit" class="btn-primary">Connect</button>
+    </form>
+    <div id="error" class="error"></div>
+
+    <div class="section-label">Saved Servers</div>
+    <div id="servers" class="servers"></div>
+
+    <div class="foot">
+      <span id="version">Noise Desktop</span>
+      <button id="check-update" type="button" class="btn-ghost">Check for updates</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(async function () {
+  const desktop = window.__noiseDesktop;
+  const listEl = document.getElementById('servers');
+  const form = document.getElementById('add-form');
+  const input = document.getElementById('server-input');
+  const errEl = document.getElementById('error');
+  const verEl = document.getElementById('version');
+  const updBtn = document.getElementById('check-update');
+
+  function showError(msg) {
+    errEl.textContent = msg || '';
+    errEl.classList.toggle('show', Boolean(msg));
+  }
+
+  async function refresh() {
+    if (!desktop) return;
+    const state = await desktop.getState();
+    verEl.textContent = 'Noise v' + (state.version || '');
+    listEl.textContent = '';
+    const servers = state.servers || [];
+    if (!servers.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = 'No saved servers yet. Enter a Noise server address or invite link above.';
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const s of servers) {
+      const row = document.createElement('div');
+      row.className = 'server-row';
+      const main = document.createElement('div');
+      main.className = 'server-main';
+      const name = document.createElement('div');
+      name.className = 'server-name';
+      name.textContent = s.name || s.url;
+      const url = document.createElement('div');
+      url.className = 'server-url';
+      url.textContent = s.url;
+      main.append(name, url);
+      main.onclick = async () => {
+        showError('');
+        try { await desktop.openServer(s.url, s.name); }
+        catch (e) { showError(String(e.message || e)); }
+      };
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn-ghost';
+      openBtn.textContent = 'Open';
+      openBtn.onclick = main.onclick;
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'btn-danger';
+      rmBtn.title = 'Remove server';
+      rmBtn.textContent = '✕';
+      rmBtn.onclick = async (e) => {
+        e.stopPropagation();
+        await desktop.removeServer(s.url);
+        await refresh();
+      };
+      row.append(main, openBtn, rmBtn);
+      listEl.appendChild(row);
+    }
+  }
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showError('');
+    const raw = input.value.trim();
+    if (!raw) return;
+    try {
+      await desktop.openServer(raw);
+    } catch (err) {
+      showError(String(err.message || err));
+    }
+  });
+
+  updBtn.addEventListener('click', async () => {
+    updBtn.disabled = true;
+    updBtn.textContent = 'Checking…';
+    try {
+      const res = await desktop.checkUpdates();
+      if (res.updateAvailable) {
+        updBtn.textContent = 'Download v' + res.latest;
+        updBtn.onclick = () => desktop.openExternal(res.url);
+      } else {
+        updBtn.textContent = 'Up to date (v' + res.current + ')';
+      }
+    } catch (e) {
+      updBtn.textContent = 'Check failed';
+      showError(String(e.message || e));
+    } finally {
+      updBtn.disabled = false;
+    }
+  });
+
+  await refresh();
+})();
+</script>
+</body>
+</html>

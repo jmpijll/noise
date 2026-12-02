@@ -361,10 +361,15 @@ async fn bootstrap_redeem_history_and_reconnect_after_restart() -> Result<()> {
         assert_eq!(messages[0]["body"], "hi back");
         assert_eq!(messages[0]["author_id"], guest_member["member_id"]);
 
-        // History requires a valid session and a text channel.
+        // History requires a valid session and an accessible text or voice channel.
         denied(&guest.call(None, "history", json!({"op": "sync", "channel_id": accounts::GENERAL_TEXT})).await?, "unauthenticated");
         denied(&guest.call(Some(&random_secret()), "history", json!({"op": "sync", "channel_id": accounts::GENERAL_TEXT})).await?, "unauthenticated");
-        denied(&guest.call(Some(&guest_session), "history", json!({"op": "sync", "channel_id": accounts::GENERAL_VOICE})).await?, "not_found");
+        ok(guest.call(Some(&guest_session), "history", json!({"op": "sync", "channel_id": accounts::GENERAL_VOICE})).await?);
+        denied(&guest.call(Some(&guest_session), "history", json!({"op": "sync", "channel_id": 999_999})).await?, "not_found");
+        // GIF search status endpoint requires auth and reports disabled when no KLIPY key is configured.
+        denied(&guest.call(None, "gifs", json!({"op": "status"})).await?, "unauthenticated");
+        let gif_status = ok(guest.call(Some(&guest_session), "gifs", json!({"op": "status"})).await?);
+        assert_eq!(gif_status["provider"], "klipy");
         // Unknown envelopes are rejected and the connection stays usable.
         let raw = product::request(&guest.conn, br#"{"session":null,"request":{"area":"nope"}}"#).await?;
         denied(&serde_json::from_slice(&raw)?, "invalid_request");

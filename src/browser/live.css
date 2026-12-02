@@ -314,6 +314,18 @@ body[data-theme="light"] .channels .voice-channel:hover {
   color: var(--text);
   font-weight: 600;
 }
+.channels .channel-section > button[aria-current="page"]:hover,
+.channels .voice-channel[aria-current="page"]:hover,
+body[data-theme] .channels .channel-section > button[aria-current="page"]:hover,
+body[data-theme] .channels .voice-channel[aria-current="page"]:hover {
+  background-color: var(--active);
+  background-image: linear-gradient(rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.035));
+  color: var(--text);
+}
+body[data-theme="light"] .channels .channel-section > button[aria-current="page"]:hover,
+body[data-theme="light"] .channels .voice-channel[aria-current="page"]:hover {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.035), rgba(0, 0, 0, 0.035));
+}
 .channels [aria-current="page"]::before {
   content: "";
   position: absolute;
@@ -324,7 +336,7 @@ body[data-theme="light"] .channels .voice-channel:hover {
   border-radius: 2px;
   background: var(--accent);
 }
-.channels .voice-channel[aria-pressed="true"]:not([aria-current="page"]) {
+.channels .voice-channel[aria-pressed="true"]:not([aria-current="page"]):not(:hover) {
   color: var(--text);
   background: transparent;
 }
@@ -384,9 +396,6 @@ body[data-theme="light"] .channels .voice-channel:hover {
 .channels .live-room .voice-channel {
   grid-row: 1;
   grid-column: 1 / -1;
-}
-.channels .live-room:is(:hover, :focus-within) .voice-channel,
-.channels .live-room:has([data-action="share-screen"][aria-pressed="true"]) .voice-channel {
   padding-right: 30px;
 }
 .channels .live-room [data-action="share-screen"] {
@@ -405,6 +414,7 @@ body[data-theme="light"] .channels .voice-channel:hover {
   border-radius: var(--radius-xs);
   color: var(--soft);
   opacity: 0;
+  pointer-events: none;
   z-index: 2;
 }
 .channels .live-room [data-action="share-screen"] svg {
@@ -414,6 +424,7 @@ body[data-theme="light"] .channels .voice-channel:hover {
 .channels .live-room:is(:hover, :focus-within) [data-action="share-screen"],
 .channels .live-room [data-action="share-screen"][aria-pressed="true"] {
   opacity: 1;
+  pointer-events: auto;
 }
 .channels .live-room [data-action="share-screen"][aria-pressed="true"] {
   color: var(--accent);
@@ -853,14 +864,21 @@ body[data-theme="light"] .view-segmented {
   font-weight: 600;
   color: var(--muted);
 }
-.seg-btn:hover:not(:disabled) {
+.seg-btn:hover:not(:disabled):not(.is-active) {
   color: var(--text);
   background: transparent;
 }
-.seg-btn.is-active {
+.seg-btn.is-active,
+.seg-btn.is-active:hover {
   background: var(--active);
   color: var(--text);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.seg-btn.is-active:hover:not(:disabled) {
+  background-image: linear-gradient(rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.04));
+}
+body[data-theme="light"] .seg-btn.is-active:hover:not(:disabled) {
+  background-image: linear-gradient(rgba(0, 0, 0, 0.035), rgba(0, 0, 0, 0.035));
 }
 #return-to-voice-btn svg {
   color: var(--green);
@@ -1635,6 +1653,7 @@ body[data-theme="light"] #settings-editor input[type="range"]::-webkit-slider-ru
 @media (hover: none) {
   .channels .live-room [data-action="share-screen"] {
     opacity: 1;
+    pointer-events: auto;
   }
 }
 
@@ -2561,6 +2580,102 @@ dialog.image-lightbox::backdrop {
   cursor: grabbing;
   transition: none;
 }
+
+/* ============================================================
+   VOICE CHANNEL INTEGRATED CHAT DRAWER & KLIPY GIF PICKER
+============================================================ */
+.stage-split {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+.chat-panel {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.chat-panel[hidden] {
+  display: none !important;
+}
+.stage-split.is-voice-chat {
+  flex-direction: row;
+}
+.stage-split.is-voice-chat > #room-media {
+  flex: 1;
+  min-width: 0;
+}
+.stage-split.is-voice-chat > .chat-panel {
+  flex: 0 0 340px;
+  width: 340px;
+  max-width: 44%;
+  border-left: 1px solid var(--border-subtle);
+  background: var(--canvas);
+}
+.voice-chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bar);
+  flex: none;
+}
+.voice-chat-head[hidden] {
+  display: none;
+}
+.voice-chat-head strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.voice-chat-unread {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-left: 2px;
+  display: inline-block;
+}
+.voice-chat-unread[hidden] {
+  display: none;
+}
+@media (max-width: 860px) {
+  .stage-split.is-voice-chat > .chat-panel {
+    position: absolute;
+    inset: 0;
+    width: auto;
+    max-width: none;
+    z-index: 6;
+    border-left: none;
+  }
+}
+.gif-tabs {
+  display: flex;
+  gap: 5px;
+}
+.gif-tabs .chrome-btn {
+  flex: 1;
+  justify-content: center;
+  font-size: 11.5px;
+  padding: 4px 6px;
+}
+.gif-picker-footer {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+  min-height: 14px;
+}
 @keyframes noise-panel-in {
   from { opacity: 0.01; }
   to { opacity: 1; }
@@ -2589,4 +2704,44 @@ dialog.image-lightbox::backdrop {
   .server-mark:active {
     transform: none !important;
   }
+}
+
+/* Settings → Desktop (Noise for Windows only) */
+[data-settings="desktop"] .desktop-toggles {
+  display: grid;
+  gap: 8px;
+}
+[data-settings="desktop"] .desktop-ptt-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 14px;
+}
+[data-settings="desktop"] .desktop-ptt-key .media-hint {
+  flex-basis: 100%;
+  margin: 0;
+}
+#desktop-ptt-key {
+  min-width: 120px;
+  font-variant-numeric: tabular-nums;
+}
+#desktop-ptt-key.is-capturing {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+[data-settings="desktop"] .desktop-updates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 14px;
+}
+#desktop-update-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+#desktop-update-status a {
+  color: var(--accent);
 }

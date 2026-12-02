@@ -108,6 +108,27 @@ enum Request {
     Soundboard(SoundboardRequest),
     Typing(TypingRequest),
     Events(EventsRequest),
+    Gifs(GifRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum GifRequest {
+    Status,
+    Trending {
+        #[serde(default)]
+        page: Option<u32>,
+        #[serde(default)]
+        per_page: Option<u32>,
+    },
+    Search {
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        page: Option<u32>,
+        #[serde(default)]
+        per_page: Option<u32>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -439,6 +460,7 @@ struct Product {
     events: EventBus,
     typing: Mutex<HashMap<i64, HashMap<i64, Instant>>>,
     soundboard: soundboard::SoundboardState,
+    klipy: crate::klipy::KlipyClient,
 }
 
 impl Product {
@@ -815,6 +837,7 @@ impl Product {
         let id = conn.stable_id();
         let _registration = LiveRegistration { product: self, id };
         drop(guard);
+        self.emit(ServerEvent::Presence { channel_id: channel });
         write_reply(reply, Ok(joined)).await?;
         relay::run_session(conn, membership).await
     }
@@ -1308,7 +1331,7 @@ async fn dispatch(
             let member = product
                 .with_db(move |db| {
                     let m = accounts::authenticate(db, &token)?;
-                    accounts::require_channel(db, m, channel_id, "text")?;
+                    accounts::require_chat_channel(db, m, channel_id)?;
                     Ok(m)
                 })
                 .await?;
@@ -1356,6 +1379,32 @@ async fn dispatch(
                     Ok(json!({"seq": latest, "events": events}))
                 }
                 _ => Ok(json!({"seq": product.events.latest(), "events": []})),
+            }
+        }
+        Request::Gifs(cmd) => {
+            let token = session
+                .ok_or_else(|| anyhow::Error::from(accounts::Denied::Unauthenticated))?;
+            let member = product
+                .with_db(move |db| accounts::authenticate(db, &token))
+                .await?;
+            match cmd {
+                GifRequest::Status => Ok(product.klipy.status()),
+                GifRequest::Trending { page, per_page } => {
+                    product
+                        .klipy
+                        .trending(member, page.unwrap_or(1), per_page.unwrap_or(24))
+                        .await
+                }
+                GifRequest::Search {
+                    query,
+                    page,
+                    per_page,
+                } => {
+                    product
+                        .klipy
+                        .search(member, &query, page.unwrap_or(1), per_page.unwrap_or(24))
+                        .await
+                }
             }
         }
         Request::Media(_) | Request::Rtc(_) => Err(accounts::Denied::Forbidden.into()),
@@ -1477,6 +1526,7 @@ pub async fn serve_until(
         events: EventBus::new(),
         typing: Mutex::default(),
         soundboard: soundboard::SoundboardState::default(),
+        klipy: crate::klipy::KlipyClient::from_env(),
     });
     let web_product = product.clone();
     let web_listener = async move {
