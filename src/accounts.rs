@@ -49,6 +49,7 @@ const SECRET_MAX: usize = 128;
 const PASSWORD_MIN_CHARS: usize = 8;
 const PASSWORD_MAX_BYTES: usize = 256;
 const NAME_MAX_CHARS: usize = 32;
+const BIO_MAX_CHARS: usize = 160;
 const CHANNEL_NAME_MAX_CHARS: usize = 64;
 const USERNAME_MIN: usize = 3;
 const USERNAME_MAX: usize = 32;
@@ -191,6 +192,8 @@ pub enum Command {
     OnlineMembers {
         client_id: String,
         voice_channel: Option<i64>,
+        #[serde(default)]
+        takeover: Option<bool>,
     },
     LeaveWorkspace {
         client_id: String,
@@ -198,6 +201,8 @@ pub enum Command {
     SetProfile {
         display_name: Option<String>,
         avatar_rgba: Option<String>,
+        #[serde(default)]
+        bio: Option<String>,
     },
     GetMemberAvatar {
         member_id: i64,
@@ -259,6 +264,44 @@ pub enum Command {
         kind: ChannelKind,
     },
     ListRoles,
+    OpenDm {
+        member_id: i64,
+    },
+    ListEmojis,
+    CreateEmoji {
+        name: String,
+        content_type: String,
+        data_b64: String,
+    },
+    DeleteEmoji {
+        emoji_id: i64,
+    },
+    GetEmoji {
+        emoji_id: i64,
+    },
+    ListSoundboard,
+    BeginSoundboardUpload {
+        name: String,
+        #[serde(default)]
+        emoji: Option<String>,
+        #[serde(default)]
+        volume: Option<u8>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
+    UploadSoundboardChunk {
+        clip_id: i64,
+        chunk_index: u32,
+        data_b64: String,
+    },
+    CommitSoundboardUpload {
+        clip_id: i64,
+        frame_count: u32,
+        duration_ms: u64,
+    },
+    DeleteSoundboardClip {
+        clip_id: i64,
+    },
 }
 
 /// Commands for the local, operator-only CLI. Never route these from a network.
@@ -307,6 +350,12 @@ CREATE TABLE IF NOT EXISTS workspace_presence(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS workspace_presence_seen ON workspace_presence(seen_at);
 CREATE INDEX IF NOT EXISTS workspace_presence_channel ON workspace_presence(voice_channel) WHERE voice_channel IS NOT NULL;
+CREATE TABLE IF NOT EXISTS active_member_clients(
+    member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    token_hash BLOB NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
+    client_id TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS resets(
     member_id INTEGER PRIMARY KEY REFERENCES members(id),
     code_hash BLOB NOT NULL UNIQUE,
@@ -367,11 +416,50 @@ CREATE TABLE IF NOT EXISTS member_avatars(
     digest TEXT NOT NULL,
     rgba BLOB NOT NULL CHECK(length(rgba) = 4096)
 );
+CREATE TABLE IF NOT EXISTS member_profiles(
+    member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    bio TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS channel_icons(
     channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
     digest TEXT NOT NULL,
     rgba BLOB NOT NULL CHECK(length(rgba) = 4096)
 );
+CREATE TABLE IF NOT EXISTS dm_channels(
+    channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
+    member_a INTEGER NOT NULL REFERENCES members(id),
+    member_b INTEGER NOT NULL REFERENCES members(id),
+    UNIQUE(member_a, member_b)
+);
+CREATE INDEX IF NOT EXISTS dm_channels_a ON dm_channels(member_a);
+CREATE INDEX IF NOT EXISTS dm_channels_b ON dm_channels(member_b);
+CREATE TABLE IF NOT EXISTS server_emojis(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    content_type TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    data BLOB NOT NULL CHECK(length(data) <= 131072),
+    created_by INTEGER REFERENCES members(id),
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS soundboard_clips(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    emoji TEXT NOT NULL DEFAULT '🔊',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    volume INTEGER NOT NULL DEFAULT 100 CHECK(volume BETWEEN 1 AND 200),
+    frame_count INTEGER NOT NULL DEFAULT 0,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    committed INTEGER NOT NULL DEFAULT 0 CHECK(committed IN (0,1)),
+    uploaded_by INTEGER REFERENCES members(id),
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS soundboard_chunks(
+    clip_id INTEGER NOT NULL REFERENCES soundboard_clips(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY(clip_id, chunk_index)
+) WITHOUT ROWID;
 ";
 
 /// Create tables (idempotent) and set per-connection pragmas.
@@ -461,6 +549,19 @@ pub fn require_channel(db: &Connection, member: i64, channel: i64, kind: &str) -
     }
     if !active(db, member)? {
         return deny(Denied::Unauthenticated);
+    }
+    if let Some((a, b)) = db
+        .query_row(
+            "SELECT member_a, member_b FROM dm_channels WHERE channel_id = ?1",
+            [channel],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    {
+        if member != a && member != b {
+            return deny(Denied::Forbidden);
+        }
+        return Ok(());
     }
     if private && !private_access(db, member)?.contains(&channel) {
         return deny(Denied::Forbidden);
@@ -1000,26 +1101,46 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
         Command::OnlineMembers {
             client_id,
             voice_channel,
-        } => workspace_presence::heartbeat(tx, actor, session, &client_id, voice_channel)?,
+            takeover,
+        } => workspace_presence::heartbeat(tx, actor, session, &client_id, voice_channel, takeover)?,
         Command::LeaveWorkspace { client_id } => {
             workspace_presence::leave(tx, session, &client_id)?
         }
         Command::ListMembers => {
+            let mut role_stmt = tx.prepare(
+                "SELECT mr.member_id, r.name FROM member_roles mr
+                 JOIN roles r ON r.id = mr.role_id
+                 ORDER BY mr.member_id, r.name COLLATE NOCASE, r.id",
+            )?;
+            let mut member_roles: std::collections::HashMap<i64, Vec<String>> =
+                std::collections::HashMap::new();
+            let mut role_rows = role_stmt.query([])?;
+            while let Some(row) = role_rows.next()? {
+                member_roles
+                    .entry(row.get(0)?)
+                    .or_default()
+                    .push(row.get(1)?);
+            }
             let mut stmt = tx.prepare(
-                "SELECT m.id, m.display_name, m.rank, a.member_id IS NOT NULL, m.joined_at, v.digest
+                "SELECT m.id, m.display_name, m.rank, a.member_id IS NOT NULL, m.joined_at, v.digest, p.bio
                  FROM members m LEFT JOIN accounts a ON a.member_id = m.id
                  LEFT JOIN member_avatars v ON v.member_id = m.id
+                 LEFT JOIN member_profiles p ON p.member_id = m.id
                  WHERE m.removed_at IS NULL ORDER BY m.id",
             )?;
             let rows = stmt
                 .query_map([], |r| {
+                    let id = r.get::<_, i64>(0)?;
+                    let roles = member_roles.get(&id).cloned().unwrap_or_default();
                     Ok(json!({
-                        "member_id": r.get::<_, i64>(0)?,
+                        "member_id": id,
                         "display_name": r.get::<_, String>(1)?,
                         "rank": r.get::<_, String>(2)?,
                         "account": r.get::<_, bool>(3)?,
                         "joined_at": r.get::<_, i64>(4)?,
                         "avatar_hash": r.get::<_, Option<String>>(5)?,
+                        "bio": r.get::<_, Option<String>>(6)?,
+                        "roles": roles,
                     }))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1028,8 +1149,9 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
         Command::SetProfile {
             display_name,
             avatar_rgba,
+            bio,
         } => {
-            if display_name.is_none() && avatar_rgba.is_none() {
+            if display_name.is_none() && avatar_rgba.is_none() && bio.is_none() {
                 return deny(Denied::InvalidInput("profile"));
             }
             if let Some(name) = display_name {
@@ -1041,6 +1163,18 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
             }
             if let Some(rgba) = avatar_rgba {
                 Picture::Member(actor).write(tx, &rgba)?;
+            }
+            if let Some(bio) = bio {
+                let bio = clean_bio(&bio)?;
+                if bio.is_empty() {
+                    tx.execute("DELETE FROM member_profiles WHERE member_id = ?1", [actor])?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO member_profiles(member_id, bio) VALUES (?1, ?2)
+                         ON CONFLICT(member_id) DO UPDATE SET bio = excluded.bio",
+                        params![actor, bio],
+                    )?;
+                }
             }
             member_json(tx, actor)?
         }
@@ -1074,6 +1208,7 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
                 "resets",
                 "member_roles",
                 "member_avatars",
+                "member_profiles",
             ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE member_id = ?1"),
@@ -1286,7 +1421,9 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
             let mut stmt = tx.prepare(
                 "SELECT c.id, c.name, c.kind, c.private, s.section_id, i.digest
                 FROM channels c LEFT JOIN channel_sections s ON s.channel_id = c.id
-                LEFT JOIN channel_icons i ON i.channel_id = c.id ORDER BY c.id",
+                LEFT JOIN channel_icons i ON i.channel_id = c.id
+                WHERE c.id NOT IN (SELECT channel_id FROM dm_channels)
+                ORDER BY c.id",
             )?;
             let mut visible_sections = BTreeSet::new();
             let rows = stmt
@@ -1319,6 +1456,25 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
                     })
                 })
                 .collect();
+            let mut dm_stmt = tx.prepare(
+                "SELECT d.channel_id, m.id, m.display_name, m.rank, v.digest
+                 FROM dm_channels d
+                 JOIN members m ON m.id = CASE WHEN d.member_a = ?1 THEN d.member_b ELSE d.member_a END
+                 LEFT JOIN member_avatars v ON v.member_id = m.id
+                 WHERE (d.member_a = ?1 OR d.member_b = ?1) AND m.removed_at IS NULL
+                 ORDER BY d.channel_id DESC",
+            )?;
+            let dms: Vec<Value> = dm_stmt
+                .query_map([actor], |r| {
+                    Ok(json!({
+                        "channel_id": r.get::<_, i64>(0)?,
+                        "peer_id": r.get::<_, i64>(1)?,
+                        "peer_name": r.get::<_, String>(2)?,
+                        "peer_rank": r.get::<_, String>(3)?,
+                        "peer_avatar_hash": r.get::<_, Option<String>>(4)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut stmt = tx.prepare("SELECT id, name FROM sections ORDER BY id")?;
             let mut sections = Vec::new();
             let mut rows = stmt.query([])?;
@@ -1328,7 +1484,7 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
                     sections.push(json!({"section_id":id, "name":row.get::<_,String>(1)?}));
                 }
             }
-            json!({"channels": channels, "sections": sections})
+            json!({"channels": channels, "sections": sections, "dms": dms})
         }
         Command::ListRoles => {
             owner_only()?;
@@ -1346,6 +1502,284 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
                 }));
             }
             json!({"roles": out})
+        }
+        Command::OpenDm { member_id } => {
+            if member_id == actor || !active(tx, member_id)? {
+                return deny(Denied::InvalidInput("member_id"));
+            }
+            let (a, b) = (actor.min(member_id), actor.max(member_id));
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT channel_id FROM dm_channels WHERE member_a = ?1 AND member_b = ?2",
+                    params![a, b],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let channel_id = match existing {
+                Some(id) => id,
+                None => {
+                    tx.execute(
+                        "INSERT INTO channels(name, kind, private) VALUES (?1, 'text', 1)",
+                        [format!("dm-{a}-{b}")],
+                    )?;
+                    let id = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO dm_channels(channel_id, member_a, member_b) VALUES (?1, ?2, ?3)",
+                        params![id, a, b],
+                    )?;
+                    id
+                }
+            };
+            let (peer_name, peer_rank, peer_avatar): (String, String, Option<String>) = tx.query_row(
+                "SELECT m.display_name, m.rank, v.digest FROM members m
+                 LEFT JOIN member_avatars v ON v.member_id = m.id WHERE m.id = ?1",
+                [member_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            json!({
+                "channel_id": channel_id,
+                "peer_id": member_id,
+                "peer_name": peer_name,
+                "peer_rank": peer_rank,
+                "peer_avatar_hash": peer_avatar,
+            })
+        }
+        Command::ListEmojis => {
+            let mut stmt = tx.prepare(
+                "SELECT id, name, content_type, digest FROM server_emojis ORDER BY name COLLATE NOCASE, id",
+            )?;
+            let emojis: Vec<Value> = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "emoji_id": r.get::<_, i64>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "content_type": r.get::<_, String>(2)?,
+                        "hash": r.get::<_, String>(3)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            json!({"emojis": emojis})
+        }
+        Command::CreateEmoji {
+            name,
+            content_type,
+            data_b64,
+        } => {
+            if !is_moderator {
+                return deny(Denied::Forbidden);
+            }
+            let clean = name.trim();
+            if !(2..=32).contains(&clean.len())
+                || !clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return deny(Denied::InvalidInput("name"));
+            }
+            if !matches!(content_type.as_str(), "image/png" | "image/webp" | "image/gif") {
+                return deny(Denied::InvalidInput("content_type"));
+            }
+            let count: i64 = tx.query_row("SELECT COUNT(*) FROM server_emojis", [], |r| r.get(0))?;
+            if count >= 100 {
+                return deny(Denied::Conflict("emoji_limit"));
+            }
+            let raw = BASE64
+                .decode(data_b64.as_bytes())
+                .map_err(|_| Denied::InvalidInput("data_b64"))?;
+            if raw.is_empty() || raw.len() > 131_072 {
+                return deny(Denied::InvalidInput("data_b64"));
+            }
+            let digest: String = digest(&SHA256, &raw)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if tx.execute(
+                "INSERT INTO server_emojis(name, content_type, digest, data, created_by, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(name) DO NOTHING",
+                params![clean, content_type, digest, raw, actor, now()],
+            )? == 0
+            {
+                return deny(Denied::Conflict("emoji_exists"));
+            }
+            json!({
+                "emoji_id": tx.last_insert_rowid(),
+                "name": clean,
+                "content_type": content_type,
+                "hash": digest,
+            })
+        }
+        Command::DeleteEmoji { emoji_id } => {
+            if !is_moderator {
+                return deny(Denied::Forbidden);
+            }
+            if tx.execute("DELETE FROM server_emojis WHERE id = ?1", [emoji_id])? == 0 {
+                return deny(Denied::NotFound);
+            }
+            json!({"emoji_id": emoji_id, "deleted": true})
+        }
+        Command::GetEmoji { emoji_id } => {
+            let Some((name, content_type, digest, raw)) = tx
+                .query_row(
+                    "SELECT name, content_type, digest, data FROM server_emojis WHERE id = ?1",
+                    [emoji_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Vec<u8>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?
+            else {
+                return deny(Denied::NotFound);
+            };
+            json!({
+                "emoji_id": emoji_id,
+                "name": name,
+                "content_type": content_type,
+                "hash": digest,
+                "data_b64": BASE64.encode(raw),
+            })
+        }
+        Command::ListSoundboard => {
+            let mut stmt = tx.prepare(
+                "SELECT id, name, emoji, duration_ms, volume, frame_count, size_bytes, uploaded_by, created_at
+                 FROM soundboard_clips WHERE committed = 1 ORDER BY name COLLATE NOCASE, id",
+            )?;
+            let clips: Vec<Value> = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "clip_id": r.get::<_, i64>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "emoji": r.get::<_, String>(2)?,
+                        "duration_ms": r.get::<_, i64>(3)?,
+                        "volume": r.get::<_, i64>(4)?,
+                        "frame_count": r.get::<_, i64>(5)?,
+                        "size_bytes": r.get::<_, i64>(6)?,
+                        "uploaded_by": r.get::<_, Option<i64>>(7)?,
+                        "created_at": r.get::<_, i64>(8)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            json!({"clips": clips})
+        }
+        Command::BeginSoundboardUpload {
+            name,
+            emoji,
+            volume,
+            duration_ms,
+        } => {
+            let clean = clean_name(&name, 48, "name")?;
+            let icon = emoji
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 8)
+                .unwrap_or("🔊")
+                .to_owned();
+            let vol = volume.unwrap_or(100).clamp(1, 200);
+            let dur = duration_ms.unwrap_or(0) as i64;
+            // Clean up any abandoned uncommitted uploads older than 1 hour.
+            tx.execute(
+                "DELETE FROM soundboard_clips WHERE committed = 0 AND created_at < ?1",
+                [now() - 3600],
+            )?;
+            tx.execute(
+                "INSERT INTO soundboard_clips(name, emoji, duration_ms, volume, uploaded_by, created_at, committed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                params![clean, icon, dur, i64::from(vol), actor, now()],
+            )?;
+            json!({"clip_id": tx.last_insert_rowid(), "name": clean, "emoji": icon, "volume": vol})
+        }
+        Command::UploadSoundboardChunk {
+            clip_id,
+            chunk_index,
+            data_b64,
+        } => {
+            let owner: Option<(Option<i64>, bool)> = tx
+                .query_row(
+                    "SELECT uploaded_by, committed FROM soundboard_clips WHERE id = ?1",
+                    [clip_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((uploaded_by, committed)) = owner else {
+                return deny(Denied::NotFound);
+            };
+            if committed || uploaded_by != Some(actor) {
+                return deny(Denied::Forbidden);
+            }
+            let raw = BASE64
+                .decode(data_b64.as_bytes())
+                .map_err(|_| Denied::InvalidInput("data_b64"))?;
+            if raw.is_empty() || raw.len() > 65_536 {
+                return deny(Denied::InvalidInput("data_b64"));
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO soundboard_chunks(clip_id, chunk_index, data) VALUES (?1, ?2, ?3)",
+                params![clip_id, i64::from(chunk_index), raw],
+            )?;
+            let total: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(length(data)), 0) FROM soundboard_chunks WHERE clip_id = ?1",
+                [clip_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE soundboard_clips SET size_bytes = ?1 WHERE id = ?2",
+                params![total, clip_id],
+            )?;
+            json!({"clip_id": clip_id, "chunk_index": chunk_index, "size_bytes": total})
+        }
+        Command::CommitSoundboardUpload {
+            clip_id,
+            frame_count,
+            duration_ms,
+        } => {
+            let owner: Option<(Option<i64>, bool)> = tx
+                .query_row(
+                    "SELECT uploaded_by, committed FROM soundboard_clips WHERE id = ?1",
+                    [clip_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((uploaded_by, committed)) = owner else {
+                return deny(Denied::NotFound);
+            };
+            if uploaded_by != Some(actor) && !is_moderator {
+                return deny(Denied::Forbidden);
+            }
+            if !committed {
+                let chunks: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM soundboard_chunks WHERE clip_id = ?1",
+                    [clip_id],
+                    |r| r.get(0),
+                )?;
+                if chunks == 0 || frame_count == 0 {
+                    return deny(Denied::InvalidInput("clip_id"));
+                }
+                tx.execute(
+                    "UPDATE soundboard_clips SET committed = 1, frame_count = ?1, duration_ms = ?2 WHERE id = ?3",
+                    params![i64::from(frame_count), duration_ms as i64, clip_id],
+                )?;
+            }
+            json!({"clip_id": clip_id, "committed": true, "frame_count": frame_count, "duration_ms": duration_ms})
+        }
+        Command::DeleteSoundboardClip { clip_id } => {
+            let owner: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT uploaded_by FROM soundboard_clips WHERE id = ?1",
+                    [clip_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(uploaded_by) = owner else {
+                return deny(Denied::NotFound);
+            };
+            if uploaded_by != Some(actor) && !is_moderator {
+                return deny(Denied::Forbidden);
+            }
+            tx.execute("DELETE FROM soundboard_clips WHERE id = ?1", [clip_id])?;
+            json!({"clip_id": clip_id, "deleted": true})
         }
         Command::PreviewInvite { .. }
         | Command::Join { .. }
@@ -1504,6 +1938,17 @@ fn clean_name(name: &str, max_chars: usize, field: &'static str) -> Result<Strin
     Ok(name.to_owned())
 }
 
+fn clean_bio(bio: &str) -> Result<String> {
+    let normalized = bio.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.chars().count() > BIO_MAX_CHARS
+        || trimmed.chars().any(|c| c.is_control() && c != '\n')
+    {
+        return deny(Denied::InvalidInput("bio"));
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn hash_password(password: &str) -> Result<String> {
     let mut salt = [0u8; 16];
     SystemRandom::new()
@@ -1624,10 +2069,11 @@ fn access_diff(
 }
 
 fn member_json(db: &Connection, member: i64) -> Result<Value> {
-    let (display_name, rank, username, avatar_hash) = db.query_row(
-        "SELECT m.display_name, m.rank, a.username, v.digest FROM members m
+    let (display_name, rank, username, avatar_hash, bio, joined_at) = db.query_row(
+        "SELECT m.display_name, m.rank, a.username, v.digest, p.bio, m.joined_at FROM members m
          LEFT JOIN accounts a ON a.member_id = m.id
-         LEFT JOIN member_avatars v ON v.member_id = m.id WHERE m.id = ?1",
+         LEFT JOIN member_avatars v ON v.member_id = m.id
+         LEFT JOIN member_profiles p ON p.member_id = m.id WHERE m.id = ?1",
         [member],
         |r| {
             Ok((
@@ -1635,6 +2081,8 @@ fn member_json(db: &Connection, member: i64) -> Result<Value> {
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
             ))
         },
     )?;
@@ -1644,5 +2092,62 @@ fn member_json(db: &Connection, member: i64) -> Result<Value> {
         "rank": rank,
         "username": username,
         "avatar_hash": avatar_hash,
+        "bio": bio,
+        "joined_at": joined_at,
     }))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SoundboardClipMeta {
+    pub name: String,
+    pub emoji: String,
+    pub duration_ms: u64,
+    pub volume: u8,
+    pub chunk_count: u32,
+}
+
+pub(crate) fn load_soundboard_clip(db: &Connection, clip_id: i64) -> Result<SoundboardClipMeta> {
+    let row = db
+        .query_row(
+            "SELECT name, emoji, duration_ms, volume,
+                    (SELECT COUNT(*) FROM soundboard_chunks WHERE clip_id = soundboard_clips.id)
+             FROM soundboard_clips WHERE id = ?1 AND committed = 1",
+            [clip_id],
+            |r| {
+                Ok(SoundboardClipMeta {
+                    name: r.get(0)?,
+                    emoji: r.get(1)?,
+                    duration_ms: r.get::<_, i64>(2)?.max(0) as u64,
+                    volume: r.get::<_, i64>(3)?.clamp(1, 200) as u8,
+                    chunk_count: r.get::<_, i64>(4)?.max(0) as u32,
+                })
+            },
+        )
+        .optional()?;
+    row.ok_or_else(|| Denied::NotFound.into())
+}
+
+pub(crate) fn load_soundboard_chunk(
+    db: &Connection,
+    clip_id: i64,
+    chunk_index: u32,
+) -> Result<Option<Vec<u8>>> {
+    Ok(db
+        .query_row(
+            "SELECT data FROM soundboard_chunks WHERE clip_id = ?1 AND chunk_index = ?2",
+            params![clip_id, i64::from(chunk_index)],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn is_moderator_or_owner(db: &Connection, member: i64) -> Result<bool> {
+    let rank: Option<String> = db
+        .query_row(
+            "SELECT rank FROM members WHERE id = ?1 AND removed_at IS NULL",
+            [member],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(matches!(rank.as_deref(), Some("owner" | "moderator")))
 }

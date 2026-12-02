@@ -128,10 +128,10 @@ namespace Noise.Desktop
             LocalHostOptions options;
             try { options=LocalOptions(); }
             catch(Exception e) { MessageBox.Show(this,e.Message,"Local server"); return; }
-            using (var dialog=new Form { Text="Host a server", Font=Font, ClientSize=new Size(406,410),
+            using (var dialog=new Form { Text="Host a server", Font=Font, AutoScaleMode=AutoScaleMode.None, ClientSize=Dpi.Sz(406,410),
                 StartPosition=FormStartPosition.CenterParent,FormBorderStyle=FormBorderStyle.FixedDialog,
                 MaximizeBox=false,MinimizeBox=false,ShowInTaskbar=false }) {
-                var layout=Stack(); layout.Padding=new Padding(20);
+                var layout=Stack(); layout.Padding=Dpi.Pad(20);
                 var name=new TextBox {Text=options.Name,MaxLength=48,Dock=DockStyle.Top,AccessibleName="Local server name"};
                 var nick=new TextBox {Text=options.OwnerName,MaxLength=32,Dock=DockStyle.Top,AccessibleName="Owner nickname"};
                 var addresses=new ThemedChoice {Dock=DockStyle.Top,AccessibleName="Listen address"};
@@ -143,7 +143,7 @@ namespace Noise.Desktop
                     Tuple.Create("Listen address",(Control)addresses),Tuple.Create("UDP port",(Control)port)}) {
                     Append(layout,LabelFor(field.Item1));Append(layout,field.Item2);
                 }
-                var note=LabelFor("Checking server…");note.MaximumSize=new Size(350,0);note.Tag="muted";Append(layout,note);
+                var note=LabelFor("Checking server…");note.MaximumSize=new Size(Dpi.S(350),0);note.Tag="muted";Append(layout,note);
                 var actions=new FlowLayoutPanel {AutoSize=true,Dock=DockStyle.Top,WrapContents=false};
                 var start=ButtonFor("Start and connect");start.Tag="primary";
                 var stop=ButtonFor("Stop server"); actions.Controls.Add(start);actions.Controls.Add(stop);Append(layout,actions);

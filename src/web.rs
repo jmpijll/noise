@@ -66,7 +66,7 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 pub const MAX_CONNECTIONS_LIMIT: usize = 4096;
 /// Default limit on API handlers running at once, including handlers whose
 /// client has already disconnected.
-pub const DEFAULT_MAX_IN_FLIGHT: usize = 32;
+pub const DEFAULT_MAX_IN_FLIGHT: usize = 128;
 /// Upper bound accepted for `NOISE_WEB_MAX_IN_FLIGHT`.
 pub const MAX_IN_FLIGHT_LIMIT: usize = 1024;
 
@@ -653,6 +653,7 @@ fn browser_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             include_bytes!("browser/index.html"),
         ),
         "/client/app.mjs" => ("text/javascript", include_bytes!("browser/app.mjs")),
+        "/client/extras.mjs" => ("text/javascript", include_bytes!("browser/extras.mjs")),
         "/client/attachments.mjs" => ("text/javascript", include_bytes!("browser/attachments.mjs")),
         "/client/room-media.mjs" => ("text/javascript", include_bytes!("browser/room-media.mjs")),
         "/client/screen-share.mjs" => (
@@ -714,7 +715,7 @@ where
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
             if parts.uri.path() == "/client/" {
                 response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-                            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+                            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
                         ));
             }
             return response;

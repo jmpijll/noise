@@ -1,3 +1,5 @@
+import { playChime } from './extras.mjs';
+
 function node(tag, text = '', className = '') {
   const el = document.createElement(tag);
   if (text) el.textContent = text;
@@ -133,6 +135,20 @@ export class Peer {
       signal.throwIfAborted();
       this.timer = setTimeout(() => this.fail(Error('Could not reach the host’s media port.')), 15000);
       await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+      for (let i = 0; i < entries.length; i++) {
+        const { track, degradationPreference, sendEncodings } = entries[i];
+        if (!track || (!degradationPreference && !sendEncodings)) continue;
+        try {
+          const sender = transceivers[i].sender;
+          const params = sender.getParameters();
+          if (degradationPreference) params.degradationPreference = degradationPreference;
+          if (sendEncodings?.[0] && params.encodings?.length) {
+            if (sendEncodings[0].maxBitrate) params.encodings[0].maxBitrate = sendEncodings[0].maxBitrate;
+            if (sendEncodings[0].maxFramerate) params.encodings[0].maxFramerate = sendEncodings[0].maxFramerate;
+          }
+          await sender.setParameters(params);
+        } catch {}
+      }
     } catch (error) {
       this.fail(error);
     }
@@ -441,6 +457,23 @@ export class RoomMedia {
     this.theater = false;
     this.outputId = '';
     this.outputs = node('div');
+    this.userVolumesKey = 'noise.web.userVolumes.v1';
+    this.userVolumes = new Map();
+    try {
+      const saved = JSON.parse(localStorage.getItem(this.userVolumesKey) || '{}');
+      for (const [id, pct] of Object.entries(saved)) {
+        const numId = Number(id);
+        if (Number.isInteger(numId) && Number.isInteger(pct) && pct >= 0 && pct <= 200)
+          this.userVolumes.set(numId, pct);
+      }
+    } catch {}
+    this.memberPipes = new Map();
+    this.boostCtx = null;
+    this.soundboardVolume = 1;
+    this.chimesEnabled = true;
+    this.speakingMembers = new Set();
+    this.speakingProbes = new Map(); // key -> { memberId, analyser, source, buf, audioEl? }
+    this.speakingTimer = null;
     this.notice = node('p', '', 'media-notice');
     this.notice.setAttribute('role', 'status');
     this.playButton = button('Enable playback', () => {
@@ -488,12 +521,12 @@ export class RoomMedia {
     await document.createElement('audio').setSinkId(id);
     const previous = this.outputId;
     this.outputId = id;
-    const audio = Array.from(this.outputs.querySelectorAll('audio'));
+    const audio = Array.from(this.outputs.querySelectorAll('audio:not([data-sink-only="true"])'));
     const changes = await Promise.allSettled(audio.map((el) => el.setSinkId(id)));
     const failure = changes.find((change) => change.status === 'rejected');
     if (failure) {
       this.outputId = previous;
-      await Promise.allSettled(Array.from(this.outputs.querySelectorAll('audio'), (el) => el.setSinkId(previous)));
+      await Promise.allSettled(Array.from(this.outputs.querySelectorAll('audio:not([data-sink-only="true"])'), (el) => el.setSinkId(previous)));
       throw failure.reason;
     }
     for (const el of audio) if (el.srcObject && el.paused) this.play(el);
@@ -501,11 +534,118 @@ export class RoomMedia {
     this.rememberVoice('outputId',id);
   }
 
-  setVolumes({ voiceVolume, gameVolume }) {
+  getUserVolume(memberId) {
+    const value = this.userVolumes.get(Number(memberId));
+    return Number.isInteger(value) ? value : 100;
+  }
+
+  setUserVolume(memberId, percent) {
+    const id = Number(memberId);
+    if (!Number.isInteger(id)) return;
+    const pct = Math.max(0, Math.min(200, Math.round(Number(percent) || 0)));
+    if (pct === 100) this.userVolumes.delete(id);
+    else this.userVolumes.set(id, pct);
+    try {
+      localStorage.setItem(this.userVolumesKey, JSON.stringify(Object.fromEntries(this.userVolumes)));
+    } catch {}
+    this.applyMemberAudioVolumes();
+    this.drawStage();
+    this.onStateChange?.();
+  }
+
+  effectiveVoiceGain(memberId) {
+    const master = this.voiceVolume ?? 1;
+    const user = this.getUserVolume(memberId) / 100;
+    return Math.max(0, Math.min(2, master * user));
+  }
+
+  applyMemberAudioVolumes() {
+    for (const audio of this.outputs.querySelectorAll('audio')) {
+      if (audio.dataset.sinkOnly === 'true') {
+        audio.muted = true;
+        continue;
+      }
+      if (audio.dataset.source === 'game') {
+        audio.volume = this.gameVolume ?? 1;
+        continue;
+      }
+      if (audio.dataset.source === 'soundboard') {
+        const gain = Math.max(0, Math.min(2, this.soundboardVolume ?? 1));
+        const pipe = this.memberPipes.get(audio);
+        if (pipe?.gainNode && pipe.ctx?.state !== 'closed') {
+          audio.volume = 1;
+          pipe.gainNode.gain.setTargetAtTime(gain, pipe.ctx.currentTime, 0.01);
+        } else if (gain > 1 && pipe?.rawTrack && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
+          this.enableAudioBoost(audio, pipe, gain);
+        } else {
+          audio.volume = Math.max(0, Math.min(1, gain));
+        }
+        continue;
+      }
+      const memberId = Number(audio.dataset.memberId);
+      const gain = Number.isInteger(memberId) ? this.effectiveVoiceGain(memberId) : (this.voiceVolume ?? 1);
+      const pipe = this.memberPipes.get(audio);
+      if (pipe?.gainNode && pipe.ctx?.state !== 'closed') {
+        audio.volume = 1;
+        pipe.gainNode.gain.setTargetAtTime(gain, pipe.ctx.currentTime, 0.01);
+      } else if (gain > 1 && pipe?.rawTrack && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
+        this.enableAudioBoost(audio, pipe, gain);
+      } else {
+        audio.volume = Math.max(0, Math.min(1, gain));
+      }
+    }
+  }
+
+  enableAudioBoost(audio, pipe, gain) {
+    try {
+      const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!this.boostCtx || this.boostCtx.state === 'closed') this.boostCtx = new Ctx();
+      const ctx = this.boostCtx;
+      const rawStream = new MediaStream([pipe.rawTrack]);
+      // Chrome requires remote WebRTC tracks to stay attached to a muted <audio> sink for Web Audio to pull samples.
+      const sink = node('audio');
+      sink.muted = true;
+      sink.dataset.sinkOnly = 'true';
+      sink.srcObject = rawStream;
+      this.outputs.append(sink);
+      sink.play().catch(() => {});
+      const source = ctx.createMediaStreamSource(rawStream);
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = gain;
+      const dest = ctx.createMediaStreamDestination();
+      source.connect(gainNode).connect(dest);
+      ctx.resume().catch(() => {});
+      pipe.ctx = ctx;
+      pipe.sink = sink;
+      pipe.source = source;
+      pipe.gainNode = gainNode;
+      audio.volume = 1;
+      audio.srcObject = dest.stream;
+      if (this.outputId && audio.setSinkId) {
+        audio.setSinkId(this.outputId).then(() => this.play(audio), () => {});
+      } else {
+        this.play(audio);
+      }
+    } catch {
+      audio.volume = 1;
+    }
+  }
+
+  cleanupAudioPipe(audio) {
+    const pipe = this.memberPipes.get(audio);
+    if (!pipe) return;
+    this.memberPipes.delete(audio);
+    try { pipe.source?.disconnect(); } catch {}
+    try { pipe.gainNode?.disconnect(); } catch {}
+    if (pipe.sink) detach(pipe.sink);
+  }
+
+  setVolumes({ voiceVolume, gameVolume, soundboardVolume, chimes }) {
     this.voiceVolume = voiceVolume / 100;
     this.gameVolume = gameVolume / 100;
-    for (const audio of this.outputs.querySelectorAll('audio'))
-      audio.volume = audio.dataset.source === 'game' ? this.gameVolume : this.voiceVolume;
+    if (Number.isFinite(soundboardVolume)) this.soundboardVolume = Math.max(0, Math.min(2, soundboardVolume / 100));
+    if (typeof chimes === 'boolean') this.chimesEnabled = chimes;
+    this.applyMemberAudioVolumes();
     const pct = Math.round((this.gameVolume ?? 1) * 100);
     for (const view of this.watching.values()) {
       if (view.volSlider) {
@@ -513,6 +653,85 @@ export class RoomMedia {
         syncRangeFill(view.volSlider);
       }
       if (view.volReadout) view.volReadout.textContent = pct + '%';
+    }
+  }
+
+  ensureSpeakingMonitor() {
+    if (this.speakingTimer || this.life.signal.aborted) return;
+    this.speakingTimer = setInterval(() => {
+      if (!this.call) { this.stopSpeakingMonitor(); return; }
+      const next = new Set();
+      for (const probe of this.speakingProbes.values()) {
+        if (probe.memberId === this.memberId) {
+          if (this.deafened || this.call.muted || this.call.listening || (this.call.mode === 'ptt' && !this.call.pressed)) {
+            continue;
+          }
+        }
+        try {
+          probe.analyser.getFloatTimeDomainData(probe.buf);
+          let sum = 0;
+          for (let i = 0; i < probe.buf.length; i++) sum += probe.buf[i] * probe.buf[i];
+          const rms = Math.sqrt(sum / probe.buf.length);
+          if (rms > 0.015) next.add(probe.memberId);
+        } catch {}
+      }
+      let changed = next.size !== this.speakingMembers.size;
+      if (!changed) {
+        for (const id of next) if (!this.speakingMembers.has(id)) { changed = true; break; }
+      }
+      if (changed) {
+        this.speakingMembers = next;
+        this.applySpeakingClasses();
+      }
+    }, 100);
+  }
+
+  stopSpeakingMonitor() {
+    if (this.speakingTimer) {
+      clearInterval(this.speakingTimer);
+      this.speakingTimer = null;
+    }
+    for (const probe of this.speakingProbes.values()) {
+      try { probe.source?.disconnect(); } catch {}
+      try { probe.analyser?.disconnect(); } catch {}
+    }
+    this.speakingProbes.clear();
+    if (this.speakingMembers.size) {
+      this.speakingMembers.clear();
+      this.applySpeakingClasses();
+    }
+  }
+
+  attachSpeakingProbe(key, memberId, track) {
+    this.detachSpeakingProbe(key);
+    const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (!Ctx || !track) return;
+    try {
+      if (!this.boostCtx || this.boostCtx.state === 'closed') this.boostCtx = new Ctx();
+      const ctx = this.boostCtx;
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      const source = ctx.createMediaStreamSource(new MediaStream([track]));
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      this.speakingProbes.set(key, { memberId, source, analyser, buf: new Float32Array(analyser.fftSize) });
+      this.ensureSpeakingMonitor();
+    } catch {}
+  }
+
+  detachSpeakingProbe(key) {
+    const probe = this.speakingProbes.get(key);
+    if (!probe) return;
+    this.speakingProbes.delete(key);
+    try { probe.source?.disconnect(); } catch {}
+    try { probe.analyser?.disconnect(); } catch {}
+  }
+
+  applySpeakingClasses() {
+    const active = this.speakingMembers;
+    for (const el of document.querySelectorAll('.voice-participant[data-member-id], #channels .room-member[data-member-id], #online-members .member[data-member-id]')) {
+      const id = Number(el.dataset.memberId);
+      el.classList.toggle('is-speaking', active.has(id));
     }
   }
 
@@ -582,8 +801,32 @@ export class RoomMedia {
   }
 
   attach(media, track) {
-    if (media.tagName === 'AUDIO') media.volume = (media.dataset.source === 'game' ? this.gameVolume : this.voiceVolume) ?? 1;
-    if (media.tagName === 'AUDIO') media.muted = !!this.deafened;
+    if (media.tagName === 'AUDIO') {
+      media.muted = !!this.deafened;
+      const memberId = Number(media.dataset.memberId);
+      if (media.dataset.source === 'soundboard') {
+        const gain = Math.max(0, Math.min(2, this.soundboardVolume ?? 1));
+        const pipe = { rawTrack: track };
+        this.memberPipes.set(media, pipe);
+        if (gain > 1 && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
+          this.enableAudioBoost(media, pipe, gain);
+          return;
+        }
+        media.volume = Math.max(0, Math.min(1, gain));
+      } else if (media.dataset.source !== 'game' && Number.isInteger(memberId)) {
+        this.attachSpeakingProbe(media, memberId, track);
+        const gain = this.effectiveVoiceGain(memberId);
+        const pipe = { rawTrack: track };
+        this.memberPipes.set(media, pipe);
+        if (gain > 1 && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
+          this.enableAudioBoost(media, pipe, gain);
+          return;
+        }
+        media.volume = Math.max(0, Math.min(1, gain));
+      } else {
+        media.volume = (media.dataset.source === 'game' ? this.gameVolume : this.voiceVolume) ?? 1;
+      }
+    }
     const stream = new MediaStream([track]);
     media.srcObject = stream;
     if (media.tagName === 'AUDIO' && this.outputId) {
@@ -596,6 +839,8 @@ export class RoomMedia {
   }
 
   discard(media) {
+    this.detachSpeakingProbe(media);
+    this.cleanupAudioPipe(media);
     this.blocked.delete(media);
     this.playButton.hidden = !this.blocked.size;
     detach(media);
@@ -708,7 +953,7 @@ export class RoomMedia {
     const channel = room.channel_id;
     controls.hidden = this.selectedRoom === channel;
     const catalog = { channel, name: room.name, tracks: presence.tracks || [], occupants: presence.voice_members ?? presence.members,
-      members, controls, channelButton: group.querySelector('.voice-channel') };
+      soundboard: presence.soundboard || null, members, controls, channelButton: group.querySelector('.voice-channel') };
     this.rooms.set(channel, catalog);
     for (const [key, view] of this.watching) {
       if (view.channel !== channel) continue;
@@ -716,7 +961,10 @@ export class RoomMedia {
       if (!live || live.codec !== view.track.codec) this.stopWatch(key);
       else this.updateGameAudio(view, live, catalog);
     }
-    if (this.call?.channel === channel && this.call.connected) this.syncMics(catalog);
+    if (this.call?.channel === channel && this.call.connected) {
+      this.syncMics(catalog);
+      this.syncSoundboardBar();
+    }
     this.drawRoom(catalog);
     if (this.selectedRoom === channel) this.drawStage();
     this.onStateChange?.();
@@ -856,25 +1104,39 @@ export class RoomMedia {
       const hasMic = room.tracks.some(t => t.kind === 'audio' && t.audio_kind === 'microphone' && t.member_id === id);
       const isDeafened = isSelf && !!this.deafened;
       const isMuted = isSelf && !!(this.call?.muted || this.deafened);
+      const userVol = isSelf ? 100 : this.getUserVolume(id);
+      const isLocalMuted = !isSelf && userVol === 0;
       const isListening = isSelf ? !!this.call?.listening : !hasMic;
       const card = node('article', '', 'voice-participant');
-      if (isMuted || isDeafened) card.classList.add('is-muted');
+      card.dataset.memberId = String(id);
+      card.tabIndex = 0;
+      card.setAttribute('role', 'button');
+      card.setAttribute('aria-label', name + (isSelf ? ' (Your profile)' : ' (Profile and volume)'));
+      card.onclick = (e) => this.onInspectMember?.(id, card, e);
+      card.oncontextmenu = (e) => { e.preventDefault(); this.onInspectMember?.(id, card, e); };
+      card.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.onInspectMember?.(id, card, e); }
+      };
+      if (isMuted || isDeafened || isLocalMuted) card.classList.add('is-muted');
       if (isStreaming) card.classList.add('is-sharing');
+      if (this.speakingMembers.has(id)) card.classList.add('is-speaking');
 
       let stateText = '';
       if (isDeafened) stateText = 'Deafened';
       else if (isMuted) stateText = 'Muted';
+      else if (isLocalMuted) stateText = 'Muted for you';
       else if (isStreaming) stateText = isSelf ? 'You · Sharing' : 'Sharing';
       else if (isListening) stateText = isSelf ? 'Listening' : 'Listen only';
       else if (isSelf) stateText = 'You';
+      else if (userVol !== 100) stateText = userVol + '% vol';
 
       const roleText = this.memberRole?.(id) || '';
 
-      if (isMuted || isDeafened) {
+      if (isMuted || isDeafened || isLocalMuted) {
         const top = node('div', '', 'p-tile-top');
         const pill = node('span', '', 'tile-muted-pill');
-        pill.setAttribute('aria-label', isDeafened ? 'Deafened' : 'Muted');
-        pill.append(svgIcon(isDeafened ? 'headphone-off' : 'mic-off'));
+        pill.setAttribute('aria-label', isDeafened ? 'Deafened' : isLocalMuted ? 'Muted for you' : 'Muted');
+        pill.append(svgIcon(isDeafened ? 'headphone-off' : isLocalMuted ? 'volume-x' : 'mic-off'));
         top.append(pill);
         card.append(top);
       } else if (isStreaming) {
@@ -933,6 +1195,7 @@ export class RoomMedia {
   join(channel, mode = 'mic') {
     if (this.call?.channel === channel) return;
     if (this.call) this.endCall();
+    this.onBeforeJoin?.();
     this.openSetup(channel, mode);
   }
 
@@ -1145,6 +1408,8 @@ export class RoomMedia {
         track: call.sendTrack,
       }], () => {
         call.connected = true;
+        playChime('join', this.chimesEnabled);
+        this.attachSpeakingProbe('self', this.memberId, call.sendTrack);
         this.onRoomChange?.();
         this.drawCall(call);
         this.redraw();
@@ -1189,6 +1454,7 @@ export class RoomMedia {
     const state = this.roomLink(call);
     const mute = iconButton('Mute mic', 'mic', () => {
       call.muted = !call.muted;
+      playChime(call.muted ? 'mute' : 'unmute', this.chimesEnabled);
       this.setSpeaking(call, false);
       update();
       this.drawStage();
@@ -1196,7 +1462,10 @@ export class RoomMedia {
     });
     const deafen = iconButton('Deafen audio', 'headphones', () => {
       this.deafened = !this.deafened;
-      for (const audio of this.outputs.querySelectorAll('audio')) audio.muted = this.deafened;
+      playChime(this.deafened ? 'deafen' : 'undeafen', this.chimesEnabled);
+      for (const audio of this.outputs.querySelectorAll('audio')) {
+        audio.muted = audio.dataset.sinkOnly === 'true' ? true : this.deafened;
+      }
       this.setSpeaking(call, false);
       update();
       this.drawStage();
@@ -1293,13 +1562,20 @@ export class RoomMedia {
     share.dataset.action = 'share-voice-screen';
     if (this.screenShare) this.screenShare.bindDock(call.channel, share);
     else share.hidden = true;
+    const soundboardBtn = iconButton('Soundboard', 'music', () => {
+      this.onOpenSoundboard?.(soundboardBtn);
+    });
+    soundboardBtn.dataset.action = 'open-soundboard';
+    const sbBar = call.soundboardBar = node('div', '', 'soundboard-now-playing');
+    sbBar.hidden = true;
     const topRow = node('div', '', 'voice-dock-room');
     topRow.append(state, leave);
     const controlsRow = node('div', '', 'voice-controls');
     controlsRow.setAttribute('role', 'group');
     controlsRow.setAttribute('aria-label', 'Voice controls');
-    controlsRow.append(mute, deafen, share, toggleSettings);
-    this.voiceBar.replaceChildren(topRow, controlsRow, hold, settings);
+    controlsRow.append(mute, deafen, share, soundboardBtn, toggleSettings);
+    this.voiceBar.replaceChildren(topRow, sbBar, controlsRow, hold, settings);
+    this.syncSoundboardBar();
     if (call.keysInstalled) return;
     call.keysInstalled = true;
     const options = { signal: call.life.signal };
@@ -1360,10 +1636,35 @@ export class RoomMedia {
     return [modeLabel, gainLabel];
   }
 
+  syncSoundboardBar() {
+    const call = this.call;
+    if (!call?.soundboardBar) return;
+    const room = this.rooms.get(call.channel);
+    const active = room?.soundboard;
+    if (!active) {
+      call.soundboardBar.hidden = true;
+      call.soundboardBar.replaceChildren();
+      return;
+    }
+    const label = node('span', `${active.emoji || '🔊'} ${active.name}`, 'sb-playing-label');
+    const stopBtn = button('Stop', async () => {
+      try {
+        await this.store.host('soundboard', { op: 'stop', channel_id: call.channel });
+      } catch {}
+    });
+    stopBtn.classList.add('sb-stop-btn');
+    call.soundboardBar.replaceChildren(label, stopBtn);
+    call.soundboardBar.hidden = false;
+  }
+
   syncMics(room) {
     const call = this.call;
-    const tracks = room.tracks.filter((t) => t.kind === 'audio' && t.audio_kind === 'microphone' &&
-      t.member_id !== this.memberId && t.codec === 'opus').sort((a, b) => a.track - b.track);
+    const tracks = room.tracks.filter((t) =>
+      t.kind === 'audio' && t.codec === 'opus' && (
+        (t.audio_kind === 'microphone' && t.member_id !== this.memberId) ||
+        t.audio_kind === 'soundboard'
+      )
+    ).sort((a, b) => a.track - b.track);
     // The gateway accepts up to sixteen m-lines and closes the receiver if
     // any pinned publication ends. The publisher stays connected throughout.
     const wanted = new Map();
@@ -1379,7 +1680,12 @@ export class RoomMedia {
     }
     for (const [key, batch] of wanted) {
       if (call.listeners.has(key)) continue;
-      const media = batch.map(() => node('audio'));
+      const media = batch.map((track) => {
+        const el = node('audio');
+        el.dataset.memberId = String(track.member_id);
+        if (track.audio_kind === 'soundboard') el.dataset.source = 'soundboard';
+        return el;
+      });
       this.outputs.append(...media);
       const peer = new Peer(this.store, room.channel, (error) => {
         if (this.call !== call) return;
@@ -1398,8 +1704,13 @@ export class RoomMedia {
   endCall() {
     const call = this.call;
     if (!call) return;
+    const wasConnected = call.connected;
     this.call = null;
-    if (call.connected) this.onRoomChange?.();
+    this.stopSpeakingMonitor();
+    if (wasConnected) {
+      playChime('leave', this.chimesEnabled);
+      this.onRoomChange?.();
+    }
     call.life.abort();
     this.stopPreview(call);
     stopStream(call.stream);
@@ -1411,7 +1722,13 @@ export class RoomMedia {
     call.dialog?.remove();
     this.screenShare?.bindDock(null,null);
     this.deafened = false;
-    for (const audio of this.outputs.querySelectorAll('audio')) audio.muted = false;
+    for (const audio of this.outputs.querySelectorAll('audio')) {
+      audio.muted = audio.dataset.sinkOnly === 'true';
+    }
+    if (this.boostCtx && !this.memberPipes.size) {
+      this.boostCtx.close().catch(() => {});
+      this.boostCtx = null;
+    }
     this.voiceBar.replaceChildren();
     this.redraw();
   }
@@ -1476,6 +1793,65 @@ export class RoomMedia {
     volWrap.append(volSlider, volReadout);
     barLeft.append(game, volWrap, state);
 
+    const statsBox = node('div', '', 'stream-stats-overlay tabular');
+    statsBox.hidden = true;
+
+    const statsBtn = button('', () => {
+      const open = statsBox.hidden;
+      statsBox.hidden = !open;
+      statsBtn.classList.toggle('is-active', open);
+      statsBtn.setAttribute('aria-pressed', String(open));
+      if (open) {
+        let prevBytes = 0, prevTs = 0;
+        const sample = async () => {
+          const pc = view.peer?.pc;
+          if (!pc || statsBox.hidden) return;
+          try {
+            const report = await pc.getStats();
+            let inbound = null, codec = null, pair = null;
+            report.forEach((s) => {
+              if (s.type === 'inbound-rtp' && s.kind === 'video') inbound = s;
+              else if (s.type === 'candidate-pair' && (s.selected || s.nominated)) pair = s;
+            });
+            if (inbound?.codecId) codec = report.get(inbound.codecId);
+            const lines = [];
+            const w = video.videoWidth || inbound?.frameWidth || 0;
+            const h = video.videoHeight || inbound?.frameHeight || 0;
+            const fps = inbound?.framesPerSecond ? Math.round(inbound.framesPerSecond) : (track?.format?.fps || 0);
+            if (w && h) lines.push(`Video: ${w}×${h}${fps ? ` @ ${fps} fps` : ''}`);
+            const codecName = codec?.mimeType?.split('/')[1]?.toUpperCase() || String(track?.codec || '').toUpperCase();
+            if (codecName) lines.push(`Codec: ${codecName}`);
+            if (inbound && typeof inbound.bytesReceived === 'number') {
+              if (prevTs > 0 && inbound.timestamp > prevTs) {
+                const mbps = ((inbound.bytesReceived - prevBytes) * 8) / ((inbound.timestamp - prevTs) * 1000);
+                lines.push(`Bitrate: ${mbps.toFixed(2)} Mbps`);
+              }
+              prevBytes = inbound.bytesReceived;
+              prevTs = inbound.timestamp;
+            }
+            if (pair && typeof pair.currentRoundTripTime === 'number') {
+              lines.push(`RTT: ${Math.round(pair.currentRoundTripTime * 1000)} ms`);
+            }
+            if (inbound && typeof inbound.packetsLost === 'number' && typeof inbound.packetsReceived === 'number') {
+              const total = inbound.packetsLost + inbound.packetsReceived;
+              const pct = total > 0 ? ((inbound.packetsLost / total) * 100).toFixed(2) : '0.00';
+              lines.push(`Loss: ${pct}% (${inbound.packetsLost})`);
+            }
+            statsBox.textContent = lines.length ? lines.join('\n') : 'Collecting stats…';
+          } catch {}
+        };
+        sample();
+        view.statsTimer = setInterval(sample, 1000);
+      } else if (view.statsTimer) {
+        clearInterval(view.statsTimer);
+        view.statsTimer = null;
+      }
+    });
+    statsBtn.classList.add('stream-action-btn');
+    statsBtn.dataset.action = 'toggle-stats';
+    statsBtn.setAttribute('aria-pressed', 'false');
+    statsBtn.append(svgIcon('activity'), node('span', 'Stats'));
+
     const theaterBtn = button('', () => this.setTheater(!this.theater));
     theaterBtn.classList.add('stream-action-btn');
     theaterBtn.dataset.action = 'toggle-theater';
@@ -1488,7 +1864,7 @@ export class RoomMedia {
     stop.setAttribute('aria-label', 'Stop watching ' + name + '’s stream');
     stop.append(svgIcon('x'), node('span', 'Stop watching'));
 
-    barRight.append(theaterBtn, stop);
+    barRight.append(statsBtn, theaterBtn, stop);
     caption.append(barLeft, barRight);
     const previewCaption = node('div', '', 'share-offer-footer watched-preview-footer');
     const info = node('div', '', 'share-offer-info');
@@ -1498,8 +1874,8 @@ export class RoomMedia {
     expand.setAttribute('aria-label', 'Open ' + name + '’s stream');
     expand.append(svgIcon('play-solid'), node('span', 'Watch'));
     previewCaption.append(info, expand);
-    figure.append(video, topOverlay, caption, previewCaption);
-    const view = { channel, key, track, figure, video, game, volWrap, volSlider, volReadout, theaterBtn, specPill };
+    figure.append(video, topOverlay, statsBox, caption, previewCaption);
+    const view = { channel, key, track, figure, video, game, volWrap, volSlider, volReadout, theaterBtn, specPill, statsTimer: null };
     this.watching.set(key, view);
     this.tiles.append(figure);
     this.redraw();
@@ -1561,6 +1937,7 @@ export class RoomMedia {
   stopWatch(key) {
     const view = this.watching.get(key);
     if (!view) return;
+    if (view.statsTimer) { clearInterval(view.statsTimer); view.statsTimer = null; }
     this.watching.delete(key);
     if (this.game?.view === view) this.stopGame();
     view.peer?.close();
@@ -1591,6 +1968,10 @@ export class RoomMedia {
   close() {
     this.life.abort();
     this.reset();
+    if (this.boostCtx) {
+      this.boostCtx.close().catch(() => {});
+      this.boostCtx = null;
+    }
     this.mount.replaceChildren();
   }
 }

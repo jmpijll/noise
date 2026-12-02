@@ -142,7 +142,7 @@ namespace Noise.Desktop
             await client.Call<object>(friend,"account",new {op="online_members",client_id="desktop-preview",voice_channel=room.channel_id});
             using(var preview=new ChatForm(probe,Path.Combine(profiles,"layout-check"),playerPath)) {
                 preview.StartPosition=FormStartPosition.Manual; preview.Location=new Point(-16000,-16000);preview.ShowInTaskbar=false;
-                preview.Size=new Size(1190,720); preview.Show();
+                preview.Size=Dpi.Sz(1190,720); preview.Show();
                 await preview.Act(()=>preview.OpenMember(membership));
                 preview.timer.Stop();preview.LayoutPanes(false);preview.PerformLayout();preview.Update();
                 Check(!preview.busy && preview.settingsButton.Enabled && preview.serverRail.Enabled && preview.addServerButton.Visible,
@@ -253,13 +253,14 @@ namespace Noise.Desktop
             string original=currentMember.display_name;
             using(var dialog=new SettingsView(this,"Profile")) {
                 Setting<TextBox>(dialog,"Server nickname").Text="Synthetic captain";
+                Setting<TextBox>(dialog,"About me").Text="Testing 4K audio and profiles";
                 Setting<ImagePicker>(dialog,"Avatar").LoadImage(png);
                 await SubmitSetting(dialog,"Save profile","Profile saved.");
             }
             var who=await client.Call<Member>(owner,"account",new {op="whoami"});
             var visible=await client.Call<ImageReply>(friend,"account",new {op="get_member_avatar",member_id=ownMemberId});
-            Check(who.display_name=="Synthetic captain" && who.avatar_hash==visible.hash && Convert.FromBase64String(visible.rgba).Length==4096 &&
-                  SavedImage(true,ownMemberId,who.avatar_hash)!=null && identity.Text==who.display_name,"nickname and avatar read across memberships");
+            Check(who.display_name=="Synthetic captain" && who.bio=="Testing 4K audio and profiles" && who.avatar_hash==visible.hash && Convert.FromBase64String(visible.rgba).Length==4096 &&
+                  SavedImage(true,ownMemberId,who.avatar_hash)!=null && identity.Text==who.display_name,"nickname, bio and avatar read across memberships");
             using(var dialog=new SettingsView(this,"Sections")) {
                 Setting<TextBox>(dialog,"New section name").Text="Hangout";
                 await SubmitSetting(dialog,"Create section","Section created.");
@@ -429,6 +430,7 @@ namespace Noise.Desktop
             }
             if (args.Length != 1) return 2;
             string link = Console.In.ReadToEnd().Trim();
+            Dpi.EnableAwareness();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             int code = 1;

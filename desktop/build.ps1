@@ -21,13 +21,13 @@ try {
     $source = @('/nologo','/codepage:65001','/optimize+','/warn:4','/nowarn:0649','/reference:System.Windows.Forms.dll',
         '/reference:System.Xaml.dll','/reference:System.Drawing.dll','/reference:System.Web.Extensions.dll',
         "/reference:$(Split-Path $compiler)\WPF\PresentationCore.dll","/reference:$(Split-Path $compiler)\WPF\WindowsBase.dll",
-        "/win32icon:$art\Noise.ico", "/resource:$art\icon.png,icon", "/resource:$art\wordmark.png,wordmark",
+        "/win32icon:$art\Noise.ico", '/win32manifest:desktop\Noise.manifest', "/resource:$art\icon.png,icon", "/resource:$art\wordmark.png,wordmark",
         "/resource:$art\wordmark-light-ink.png,wordmark-light-ink",
         '/resource:assets\portraits.png,default-portraits',
         '/resource:assets\fonts\figtree\Figtree-Regular.ttf,Figtree-Regular.ttf',
         '/resource:assets\fonts\figtree\Figtree-Bold.ttf,Figtree-Bold.ttf',
-        '/resource:assets\fonts\figtree\OFL.txt,Figtree-OFL.txt','desktop\InterfaceFont.cs','desktop\ControlChrome.cs',
-        'desktop\Version.cs','desktop\NativeClient.cs','desktop\Noise.cs','desktop\Entry.cs','desktop\WindowChrome.cs','desktop\Servers.cs','desktop\Hosting.cs','desktop\WorkspaceSettings.cs','desktop\Appearance.cs','desktop\Media.cs','desktop\VoiceDock.cs','desktop\RoomWorkspace.cs','desktop\InviteModeration.cs','desktop\Files.cs','desktop\AttachmentPreviews.cs')
+        '/resource:assets\fonts\figtree\OFL.txt,Figtree-OFL.txt','desktop\Dpi.cs','desktop\InterfaceFont.cs','desktop\ControlChrome.cs',
+        'desktop\Version.cs','desktop\NativeClient.cs','desktop\Noise.cs','desktop\Entry.cs','desktop\WindowChrome.cs','desktop\Servers.cs','desktop\Hosting.cs','desktop\WorkspaceSettings.cs','desktop\Appearance.cs','desktop\Media.cs','desktop\VoiceDock.cs','desktop\RoomWorkspace.cs','desktop\Extras.cs','desktop\InviteModeration.cs','desktop\Files.cs','desktop\AttachmentPreviews.cs')
     & $compiler /target:winexe "/out:$output\Noise.exe" @source
     if ($LASTEXITCODE) { throw 'Could not build the Windows client.' }
     if ($Test) {

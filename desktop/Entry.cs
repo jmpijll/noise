@@ -39,21 +39,21 @@ namespace Noise.Desktop
             center.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             center.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             welcome.Dock = DockStyle.None; welcome.Anchor = AnchorStyles.None;
-            welcome.MinimumSize = new Size(340,0); welcome.MaximumSize = new Size(340,0);
+            welcome.MinimumSize = Dpi.Sz(340, 0); welcome.MaximumSize = Dpi.Sz(340, 0);
             center.Controls.Add(welcome); entry.Controls.Add(center);
             Action fit = () => center.Height = Math.Max(entry.ClientSize.Height, welcome.Height + Font.Height * 2);
             entry.SizeChanged += (s,e) => fit(); welcome.SizeChanged += (s,e) => fit();
 
-            var brand = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0,0,0,20) };
-            var mark = new PictureBox { Size = new Size(36,36), SizeMode = PictureBoxSizeMode.Zoom,
-                Image = ImageResource("icon"), Margin = new Padding(0,0,7,0) };
-            welcomeMark.Size = new Size(102,36); welcomeMark.Margin = Padding.Empty;
+            var brand = new BufferedFlowPanel { AutoSize = true, WrapContents = false, Margin = Dpi.Pad(0, 0, 0, 20) };
+            var mark = new PictureBox { Size = Dpi.Sz(36, 36), SizeMode = PictureBoxSizeMode.Zoom,
+                Image = ImageResource("icon"), Margin = Dpi.Pad(0, 0, 7, 0) };
+            welcomeMark.Size = Dpi.Sz(102, 36); welcomeMark.Margin = Padding.Empty;
             welcomeMark.SizeMode = PictureBoxSizeMode.Zoom; welcomeMark.AccessibleName = "Noise";
             brand.Controls.Add(mark); brand.Controls.Add(welcomeMark); Append(welcome,brand);
             Disposed += (s,e) => mark.Image.Dispose();
             entryTitle.Font = new Font(Font.FontFamily, 19.5f, FontStyle.Bold);
-            entryTitle.Margin = new Padding(0,0,0,10); Append(welcome,entryTitle);
-            entryNote.Tag = "muted"; entryNote.Margin = new Padding(0,0,0,14); Append(welcome,entryNote);
+            entryTitle.Margin = Dpi.Pad(0, 0, 0, 10); Append(welcome,entryTitle);
+            entryNote.Tag = "muted"; entryNote.Margin = Dpi.Pad(0, 0, 0, 14); Append(welcome,entryNote);
 
             var join = EntryPage(EntryMode.Invite);
             invite.UseSystemPasswordChar = true;
@@ -78,8 +78,8 @@ namespace Noise.Desktop
             var host = ButtonFor("Host a server"); host.Tag = "link"; host.Anchor = AnchorStyles.None;
             host.Margin = Padding.Empty; host.Click += (s,e) => ShowLocalHost();
             Append(welcome,host);
-            entryStatus.MaximumSize = new Size(340,0); entryStatus.Tag = "muted";
-            entryStatus.Margin = new Padding(0,8,0,0); Append(welcome,entryStatus);
+            entryStatus.MaximumSize = Dpi.Sz(340, 0); entryStatus.Tag = "muted";
+            entryStatus.Margin = Dpi.Pad(0, 8, 0, 0); Append(welcome,entryStatus);
             status.TextChanged += (s,e) => {
                 if (membership == null) { entryStatus.Text = status.Text; entryStatus.Visible = status.Text.Length > 0; }
                 status.Visible = membership != null && status.Text.Length > 0;
@@ -92,11 +92,11 @@ namespace Noise.Desktop
         void EntryInput(TableLayoutPanel page, string caption, TextBox field, bool browse)
         {
             var label = WorkspaceLabel(caption,false);
-            label.Margin = new Padding(0,0,0,5); Append(page,label);
+            label.Margin = Dpi.Pad(0, 0, 0, 5); Append(page,label);
             field.AccessibleName = caption; field.BorderStyle = BorderStyle.None;
             field.Anchor = AnchorStyles.Left | AnchorStyles.Right; field.Margin = Padding.Empty;
-            var shell = new EntryField { Dock = DockStyle.Top, Height = 40, Padding = new Padding(11,2,8,2),
-                Margin = new Padding(0,0,0,14), ColumnCount = browse ? 2 : 1, RowCount = 1 };
+            var shell = new EntryField { Dock = DockStyle.Top, Height = Dpi.S(40), Padding = Dpi.Pad(11, 2, 8, 2),
+                Margin = Dpi.Pad(0, 0, 0, 14), ColumnCount = browse ? 2 : 1, RowCount = 1 };
             shell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             shell.RowStyles.Add(new RowStyle(SizeType.Percent,100));
             shell.Controls.Add(field,0,0);
@@ -117,15 +117,15 @@ namespace Noise.Desktop
         }
         void EntryAction(TableLayoutPanel page, EntryMode mode, string text, Func<Task> action)
         {
-            var button = new EntryButton { Text = text, Tag = "primary", Height = 40, Dock = DockStyle.Top,
-                Font = new Font(Font,FontStyle.Bold), Margin = new Padding(0,0,0,8) };
+            var button = new EntryButton { Text = text, Tag = "primary", Height = Dpi.S(40), Dock = DockStyle.Top,
+                Font = new Font(Font,FontStyle.Bold), Margin = Dpi.Pad(0, 0, 0, 8) };
             button.Click += async (s,e) => await Act(action);
             entryActions.Add(mode,button); Append(page,button);
         }
         void EntryLink(EntryMode mode, string text)
         {
             var button = ButtonFor(text); button.Tag = "link"; button.Anchor = AnchorStyles.None;
-            button.Padding = new Padding(5,1,5,1); button.Margin = Padding.Empty;
+            button.Padding = Dpi.Pad(5,1,5,1); button.Margin = Padding.Empty;
             button.Click += (s,e) => ShowEntry(mode,true);
             entryLinks.Add(mode,button); Append(welcome,button);
         }
@@ -165,19 +165,20 @@ namespace Noise.Desktop
         {
             public Palette Colors;
             public GainSlider(){
-                AutoSize=false;Height=24;Dock=DockStyle.Top;TickStyle=TickStyle.None;
+                AutoSize=false;Height=Dpi.S(24);Dock=DockStyle.Top;TickStyle=TickStyle.None;
                 SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer,true);
             }
             protected override void OnPaint(PaintEventArgs e){
                 if(Colors==null || Width<20){base.OnPaint(e);return;}
                 var g=e.Graphics;var bg=Parent==null ? BackColor : Parent.BackColor;
                 g.Clear(bg);g.SmoothingMode=SmoothingMode.AntiAlias;
-                int y=Height/2, x=9+(Width-18)*(Value-Minimum)/Math.Max(1,Maximum-Minimum);
-                using(var line=new Pen(Palette.Mix(bg,Colors.Text,.14),4){StartCap=LineCap.Round,EndCap=LineCap.Round})g.DrawLine(line,9,y,Width-9,y);
+                int pad=Dpi.S(9), r=Dpi.S(6);
+                int y=Height/2, x=pad+(Width-pad*2)*(Value-Minimum)/Math.Max(1,Maximum-Minimum);
+                using(var line=new Pen(Palette.Mix(bg,Colors.Text,.14),Dpi.Sf(4)){StartCap=LineCap.Round,EndCap=LineCap.Round})g.DrawLine(line,pad,y,Width-pad,y);
                 var ink=Enabled?Colors.Link:Colors.Muted;
-                using(var line=new Pen(ink,4){StartCap=LineCap.Round,EndCap=LineCap.Round})g.DrawLine(line,9,y,Math.Max(9,x),y);
-                using(var thumb=new SolidBrush(ink))g.FillEllipse(thumb,x-6,y-6,12,12);
-                using(var ring=new Pen(bg,1.5f))g.DrawEllipse(ring,x-6,y-6,12,12);
+                using(var line=new Pen(ink,Dpi.Sf(4)){StartCap=LineCap.Round,EndCap=LineCap.Round})g.DrawLine(line,pad,y,Math.Max(pad,x),y);
+                using(var thumb=new SolidBrush(ink))g.FillEllipse(thumb,x-r,y-r,r*2,r*2);
+                using(var ring=new Pen(bg,Dpi.Sf(1.5f)))g.DrawEllipse(ring,x-r,y-r,r*2,r*2);
                 if(Focused && ShowFocusCues)ControlPaint.DrawFocusRectangle(g,Rectangle.Inflate(ClientRectangle,-1,-1),ForeColor,BackColor);
             }
         }
@@ -218,7 +219,7 @@ namespace Noise.Desktop
             public Palette Colors;
             public ThemedChoice()
             {
-                DropDownStyle=ComboBoxStyle.DropDownList;DrawMode=DrawMode.OwnerDrawFixed;ItemHeight=30;
+                DropDownStyle=ComboBoxStyle.DropDownList;DrawMode=DrawMode.OwnerDrawFixed;ItemHeight=Dpi.S(30);
                 MaxDropDownItems=8;
                 SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer,true);
             }
@@ -374,19 +375,21 @@ namespace Noise.Desktop
                     }
                 }
                 if (isAddServer) {
-                    StudioIcons.Draw(e.Graphics, "plus", new Rectangle((Width - 15) / 2, (Height - 15) / 2, 15, 15), ink, 1.9f);
+                    int sz = Dpi.S(15);
+                    StudioIcons.Draw(e.Graphics, "plus", new Rectangle((Width - sz) / 2, (Height - sz) / 2, sz, sz), ink, 1.9f);
                 } else if (ServerChevron) {
+                    int chev = Dpi.S(13), pad = Dpi.S(4), rightReserve = Dpi.S(22);
                     var textFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
-                    var measured = TextRenderer.MeasureText(e.Graphics, Text, Font, new Size(Math.Max(1, Width - 22), Height), textFlags);
-                    int textW = Math.Min(measured.Width, Math.Max(1, Width - 22));
-                    TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(4, 0, textW + 2, Height), ink, textFlags);
-                    StudioIcons.Draw(e.Graphics, "chevron-down", new Rectangle(4 + textW + 4, (Height - 13) / 2 + 1, 13, 13), theme == null ? ink : theme.Muted, 1.8f);
+                    var measured = TextRenderer.MeasureText(e.Graphics, Text, Font, new Size(Math.Max(1, Width - rightReserve), Height), textFlags);
+                    int textW = Math.Min(measured.Width, Math.Max(1, Width - rightReserve));
+                    TextRenderer.DrawText(e.Graphics, Text, Font, new Rectangle(pad, 0, textW + 2, Height), ink, textFlags);
+                    StudioIcons.Draw(e.Graphics, "chevron-down", new Rectangle(pad + textW + pad, (Height - chev) / 2 + 1, chev, chev), theme == null ? ink : theme.Muted, 1.8f);
                 } else if (LeadingIcon != null || TrailingIcon != null) {
                     var textFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
                     int textW = Text.Length == 0 ? 0 : TextRenderer.MeasureText(e.Graphics, Text, Font, new Size(Width, Height), textFlags).Width;
-                    int iconSize = 13, gap = 5;
+                    int iconSize = Dpi.S(13), gap = Dpi.S(5);
                     int total = textW + (LeadingIcon != null ? iconSize + gap : 0) + (TrailingIcon != null ? iconSize + gap : 0);
-                    int x = Math.Max(6, (Width - total) / 2);
+                    int x = Math.Max(Dpi.S(6), (Width - total) / 2);
                     if (LeadingIcon != null) {
                         StudioIcons.Draw(e.Graphics, LeadingIcon, new Rectangle(x, (Height - iconSize) / 2, iconSize, iconSize), ink, 1.8f);
                         x += iconSize + gap;

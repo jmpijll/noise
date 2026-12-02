@@ -1,7 +1,8 @@
 import { renderInviteManagement } from './invite-management.mjs';
 import { createMicTester, syncRangeFill } from './room-media.mjs';
+import { uploadSoundboardClip, formatDuration } from './extras.mjs';
 const $ = (id) => document.getElementById(id);
-const defaults = { voiceVolume: 100, gameVolume: 100, fps: 120, bitrate: 0, audio: true };
+const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, fps: 120, bitrate: 0, audio: true, resolution: 2160, codec: 'auto' };
 const prefsKey = 'noise.web.media.v1';
 
 function loadPrefs() {
@@ -11,8 +12,14 @@ function loadPrefs() {
   for (const key of ['voiceVolume', 'gameVolume']) {
     if (Number.isInteger(prefs?.[key]) && prefs[key] >= 0 && prefs[key] <= 100) result[key] = prefs[key];
   }
+  if (Number.isInteger(prefs?.soundboardVolume) && prefs.soundboardVolume >= 0 && prefs.soundboardVolume <= 200) {
+    result.soundboardVolume = prefs.soundboardVolume;
+  }
+  if (typeof prefs?.chimes === 'boolean') result.chimes = prefs.chimes;
   if ([30, 60, 120].includes(prefs?.fps)) result.fps = prefs.fps;
   if ([0, 5, 10, 25, 50, 100].includes(prefs?.bitrate)) result.bitrate = prefs.bitrate;
+  if ([720, 1080, 1440, 2160].includes(prefs?.resolution)) result.resolution = prefs.resolution;
+  if (['auto', 'av1', 'vp8'].includes(prefs?.codec)) result.codec = prefs.codec;
   if (typeof prefs?.audio === 'boolean') result.audio = prefs.audio;
   result.joinMode = ['mic','listen','setup'].includes(prefs?.joinMode) ? prefs.joinMode : 'mic';
   result.inputId = typeof prefs?.inputId === 'string' ? prefs.inputId : '';
@@ -108,6 +115,7 @@ export class Settings {
       this.preview();
     });
     on('profile-name', 'input', () => this.preview());
+    on('profile-bio', 'input', () => this.preview());
     on('channel-choose', 'click', () => $('channel-image').click());
     on('channel-kind', 'change', () => this.createChannelPreview());
     on('channel-image', 'change', async () => {
@@ -165,9 +173,13 @@ export class Settings {
     save('profile-form', async () => {
       const name = $('profile-name').value.trim();
       if (!name) throw Error('Enter a nickname.');
+      const bio = $('profile-bio').value.trim();
       const file = $('profile-image').files[0];
       const rgba = file ? await encodePicture(file) : this.avatar;
-      await api('set_profile', { display_name: name, ...(rgba !== undefined && { avatar_rgba: rgba }) });
+      const patch = { display_name: name };
+      if (rgba !== undefined) patch.avatar_rgba = rgba;
+      if (bio !== (this.me.bio || '')) patch.bio = bio;
+      await api('set_profile', patch);
       return () => this.profileFields();
     }, 'Profile saved.');
     save('section-form', async () => {
@@ -387,6 +399,7 @@ export class Settings {
     const volumeReadouts = {
       'voice-volume': ['voice-volume-label', 'Voice volume'],
       'game-volume': ['game-volume-label', 'Game audio volume'],
+      'soundboard-volume': ['soundboard-volume-label', 'Soundboard volume'],
     };
     const updateVolumeReadout = (id, value) => {
       const entry = volumeReadouts[id];
@@ -395,13 +408,14 @@ export class Settings {
       if (labelEl) labelEl.textContent = entry[1] + ' · ' + value + '%';
       syncRangeFill($(id));
     };
-    for (const [id, key] of Object.entries({ 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-audio': 'audio' })) {
+    for (const [id, key] of Object.entries({ 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio' })) {
       const el = $(id);
-      if (key === 'audio') el.checked = this.prefs.audio;
-      else el.value = this.prefs[key];
+      if (!el) continue;
+      if (key === 'audio' || key === 'chimes') el.checked = !!this.prefs[key];
+      else el.value = String(this.prefs[key]);
       updateVolumeReadout(id, el.value);
       const applyPref = () => {
-        this.prefs[key] = key === 'audio' ? el.checked : Number(el.value);
+        this.prefs[key] = (key === 'audio' || key === 'chimes') ? el.checked : key === 'codec' ? el.value : Number(el.value);
         try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); } catch {}
         updateVolumeReadout(id, el.value);
         media.setVolumes(this.prefs);
@@ -409,6 +423,56 @@ export class Settings {
       on(id, 'input', applyPref);
       on(id, 'change', applyPref);
     }
+    on('emoji-upload-form', 'submit', async (e) => {
+      e.preventDefault();
+      if (this.busy) return;
+      const name = $('emoji-upload-name').value.trim();
+      const file = $('emoji-upload-file').files[0];
+      if (!name || !file) return;
+      if (file.size > 256 * 1024) { this.note('Emoji file must be 256 KB or smaller.'); return; }
+      this.busy = true;
+      this.note('Uploading emoji…');
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        await api('create_emoji', { name, content_type: file.type || 'image/png', data_b64: btoa(bin) });
+        if (this.life.signal.aborted) return;
+        $('emoji-upload-form').reset();
+        await this.onExtrasChanged?.();
+        await this.renderEmojiManager();
+        this.note('Emoji :' + name + ': added.');
+      } catch (err) {
+        if (!this.life.signal.aborted) this.note(err.message.replaceAll('_', ' '));
+      } finally { this.busy = false; }
+    });
+    on('soundboard-upload-form', 'submit', async (e) => {
+      e.preventDefault();
+      if (this.busy) return;
+      const name = $('sb-upload-name').value.trim();
+      const emoji = $('sb-upload-emoji').value.trim() || '🔊';
+      const file = $('sb-upload-file').files[0];
+      if (!name || !file) return;
+      this.busy = true;
+      const submit = $('sb-upload-submit');
+      if (submit) submit.disabled = true;
+      try {
+        await uploadSoundboardClip(this.store, file, name, emoji, (msg) => {
+          if (!this.life.signal.aborted) this.note(msg);
+        });
+        if (this.life.signal.aborted) return;
+        $('soundboard-upload-form').reset();
+        $('sb-upload-emoji').value = '🔊';
+        await this.onExtrasChanged?.();
+        await this.renderSoundboardManager();
+        this.note('Soundboard clip "' + name + '" uploaded.');
+      } catch (err) {
+        if (!this.life.signal.aborted) this.note(err.message.replaceAll('_', ' '));
+      } finally {
+        this.busy = false;
+        if (submit && !this.life.signal.aborted) submit.disabled = false;
+      }
+    });
   }
 
   update(channels, sections, members) {
@@ -485,12 +549,14 @@ export class Settings {
     this.avatarName = '';
     $('profile-image').value = '';
     $('profile-name').value = this.me.display_name;
+    if ($('profile-bio')) $('profile-bio').value = this.me.bio || '';
     this.preview();
   }
 
   profileChanged() {
     const name = $('profile-name').value.trim();
-    return !!name && (name !== this.me.display_name || !!this.avatar || (this.avatar === '' && !!this.me.avatar_hash));
+    const bio = $('profile-bio') ? $('profile-bio').value.trim() : (this.me.bio || '');
+    return !!name && (name !== this.me.display_name || bio !== (this.me.bio || '') || !!this.avatar || (this.avatar === '' && !!this.me.avatar_hash));
   }
 
   preview(errorText = '') {
@@ -665,9 +731,92 @@ export class Settings {
       if (!panel.hidden) panel.scrollTop = 0;
     }
     if (page === 'invites') renderInviteManagement($('invite-management'), this.store, this.life.signal);
+    if (page === 'emojis') this.renderEmojiManager();
+    if (page === 'soundboard') this.renderSoundboardManager();
     if (page === 'connection') $('connection-host').textContent = location.host;
     if (page === 'access') $('role-settings').open = true;
     if (page === 'media') this.mediaPage('microphone');
+  }
+
+  async renderEmojiManager() {
+    const list = $('emoji-manager-list');
+    if (!list) return;
+    const isMod = ['owner', 'moderator'].includes(this.me.rank);
+    $('emoji-upload-form').hidden = !isMod;
+    try {
+      const { emojis = [] } = await this.store.host('account', { op: 'list_emojis' });
+      if (this.life.signal.aborted) return;
+      if (!emojis.length) {
+        const empty = document.createElement('p');
+        empty.className = 'empty';
+        empty.textContent = 'No custom emojis yet.';
+        list.replaceChildren(empty);
+        return;
+      }
+      const rows = emojis.map((em) => {
+        const card = document.createElement('div');
+        card.className = 'manager-item';
+        const label = document.createElement('span');
+        label.textContent = ':' + em.name + ':';
+        card.append(label);
+        if (isMod) {
+          const del = document.createElement('button');
+          del.type = 'button';
+          del.className = 'chrome-btn';
+          del.textContent = 'Delete';
+          del.onclick = async () => {
+            try {
+              await this.store.host('account', { op: 'delete_emoji', emoji_id: em.emoji_id });
+              await this.onExtrasChanged?.();
+              await this.renderEmojiManager();
+            } catch (e) { this.note(e.message.replaceAll('_', ' ')); }
+          };
+          card.append(del);
+        }
+        return card;
+      });
+      list.replaceChildren(...rows);
+    } catch {}
+  }
+
+  async renderSoundboardManager() {
+    const list = $('soundboard-manager-list');
+    if (!list) return;
+    const isMod = ['owner', 'moderator'].includes(this.me.rank);
+    try {
+      const { clips = [] } = await this.store.host('account', { op: 'list_soundboard' });
+      if (this.life.signal.aborted) return;
+      if (!clips.length) {
+        const empty = document.createElement('p');
+        empty.className = 'empty';
+        empty.textContent = 'No soundboard clips yet. Upload one above!';
+        list.replaceChildren(empty);
+        return;
+      }
+      const rows = clips.map((clip) => {
+        const card = document.createElement('div');
+        card.className = 'manager-item';
+        const info = document.createElement('span');
+        info.textContent = `${clip.emoji || '🔊'} ${clip.name} · ${formatDuration(clip.duration_ms)}`;
+        card.append(info);
+        if (isMod || clip.uploaded_by === this.me.member_id) {
+          const del = document.createElement('button');
+          del.type = 'button';
+          del.className = 'chrome-btn';
+          del.textContent = 'Delete';
+          del.onclick = async () => {
+            try {
+              await this.store.host('account', { op: 'delete_soundboard_clip', clip_id: clip.clip_id });
+              await this.onExtrasChanged?.();
+              await this.renderSoundboardManager();
+            } catch (e) { this.note(e.message.replaceAll('_', ' ')); }
+          };
+          card.append(del);
+        }
+        return card;
+      });
+      list.replaceChildren(...rows);
+    } catch {}
   }
 
   close() {

@@ -181,6 +181,125 @@ pub async fn call(file: &Path, address: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Persistent multiplexed RPC worker over one pinned QUIC/TCP connection.
+/// Reads compact NDJSON requests `{"id":N,"request":{"area":...,"command":...}}` from stdin
+/// and emits `{"id":N,"ok":true,"result":...}` or `{"id":N,"ok":false,"error":"..."}` on stdout.
+pub async fn session(file: &Path, address: Option<&str>) -> Result<()> {
+    let login = Login::load(file)?;
+    let mode = login.transport.with_env_override()?;
+    let address = address.unwrap_or(&login.address).to_owned();
+    ensure!(invite::valid_address(&address), "expected a host and port");
+    let pin = invite::parse_pin(&login.pin)?;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            let trimmed = line.trim_start_matches('\u{feff}').trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if tx.blocking_send(trimmed.to_owned()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut link: Option<(quinn::Endpoint, quinn::Connection)> = None;
+    let mut stdout = std::io::stdout().lock();
+
+    while let Some(line) = rx.recv().await {
+        let parsed: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                writeln!(stdout, "{}", json!({"id":0,"ok":false,"error":format!("invalid request: {e}")}))?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+        let id = parsed["id"].as_u64().unwrap_or(0);
+        let request = parsed["request"].clone();
+        let envelope = json!({"session": login.session, "request": request});
+        let payload = match serde_json::to_vec(&envelope) {
+            Ok(p) => p,
+            Err(e) => {
+                writeln!(stdout, "{}", json!({"id":id,"ok":false,"error":e.to_string()}))?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+
+        let mut response: Option<Result<Vec<u8>>> = None;
+        for attempt in 0..2 {
+            let need_connect = link
+                .as_ref()
+                .is_none_or(|(_, c)| c.close_reason().is_some());
+            if need_connect {
+                if let Some((ep, _)) = link.take() {
+                    ep.close(0u8.into(), b"reconnect");
+                }
+                match client::connect_with(&address, pin, mode).await {
+                    Ok(pair) => link = Some(pair),
+                    Err(e) => {
+                        response = Some(Err(e));
+                        break;
+                    }
+                }
+            }
+            let Some((_, conn)) = link.as_ref() else {
+                break;
+            };
+            match product::request(conn, &payload).await {
+                Ok(bytes) => {
+                    response = Some(Ok(bytes));
+                    break;
+                }
+                Err(e) => {
+                    if let Some((ep, _)) = link.take() {
+                        ep.close(0u8.into(), b"reset");
+                    }
+                    response = Some(Err(e));
+                    if attempt == 0 && !need_connect {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        let out = match response {
+            Some(Ok(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(mut value) if value["ok"] == true => {
+                    if let Some(token) = value["result"]["invite"].as_str()
+                        && let Ok(inv) = Invite::new(&address, pin, token)
+                    {
+                        value["result"]["url"] = inv.with_transport(mode).link().into();
+                    }
+                    json!({"id": id, "ok": true, "result": value["result"]})
+                }
+                Ok(value) => json!({
+                    "id": id,
+                    "ok": false,
+                    "error": value["error"].as_str().unwrap_or("request failed"),
+                }),
+                Err(e) => json!({"id": id, "ok": false, "error": e.to_string()}),
+            },
+            Some(Err(e)) => json!({"id": id, "ok": false, "error": e.to_string()}),
+            None => json!({"id": id, "ok": false, "error": "connection unavailable"}),
+        };
+        writeln!(stdout, "{out}")?;
+        stdout.flush()?;
+    }
+
+    if let Some((ep, _)) = link.take() {
+        ep.close(0u8.into(), b"session closed");
+        ep.wait_idle().await;
+    }
+    Ok(())
+}
+
 pub async fn media(
     file: &Path,
     channel: i64,

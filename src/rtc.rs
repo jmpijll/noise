@@ -52,8 +52,8 @@ pub const MAX_PUBLISH: usize = 8;
 const UDP_BUFFER: usize = 2048;
 const COMMAND_QUEUE: usize = 1024;
 const PUBLISH_QUEUE: usize = 64;
-const VIDEO_IN_FLIGHT: usize = 4;
-const WATCH_READS: usize = 8;
+const VIDEO_IN_FLIGHT: usize = 16;
+const WATCH_READS: usize = 16;
 const KEYFRAME_REQUESTS: usize = 4;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_DEADLINE: Duration = Duration::from_millis(250);
@@ -133,6 +133,7 @@ pub use media::Codec;
 pub enum AudioSource {
     Microphone,
     Game { video_track: u8 },
+    Soundboard,
 }
 
 /// Maps one m-line of the browser offer to one native relay track.
@@ -413,6 +414,97 @@ impl Gateway {
         }
         Ok(native)
     }
+}
+
+/// Tune Opus `a=fmtp` lines in the SDP answer for low-latency high-quality speech
+/// and full stereo music/game/soundboard fidelity without breaking SDP validity.
+fn tune_opus_sdp(sdp: &str, tracks: &[TrackMap]) -> String {
+    let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut sections: Vec<Vec<String>> = vec![Vec::new()];
+    for line in sdp.split(eol) {
+        if line.starts_with("m=") {
+            sections.push(vec![line.to_owned()]);
+        } else if let Some(last) = sections.last_mut() {
+            last.push(line.to_owned());
+        }
+    }
+    for sec in sections.iter_mut().skip(1) {
+        if !sec.first().is_some_and(|l| l.starts_with("m=audio ")) {
+            continue;
+        }
+        let mid = sec
+            .iter()
+            .find_map(|l| l.strip_prefix("a=mid:"))
+            .map(str::trim);
+        let Some(entry) = mid.and_then(|m| tracks.iter().find(|t| t.mid == m)) else {
+            continue;
+        };
+        let opus_pt = sec.iter().find_map(|l| {
+            let rest = l.strip_prefix("a=rtpmap:")?;
+            let (pt, codec) = rest.split_once(' ')?;
+            codec.to_ascii_lowercase().starts_with("opus/").then(|| pt.to_owned())
+        });
+        let Some(pt) = opus_pt else { continue };
+        let stereo_high = matches!(
+            entry.audio_source,
+            Some(AudioSource::Game { .. } | AudioSource::Soundboard)
+        ) || entry.direction == Direction::Watch;
+        let desired: &[(&str, &str)] = if stereo_high {
+            &[
+                ("minptime", "10"),
+                ("useinbandfec", "1"),
+                ("stereo", "1"),
+                ("sprop-stereo", "1"),
+                ("maxaveragebitrate", "192000"),
+            ]
+        } else {
+            &[
+                ("minptime", "10"),
+                ("useinbandfec", "1"),
+                ("maxaveragebitrate", "128000"),
+            ]
+        };
+        let prefix = format!("a=fmtp:{pt} ");
+        if let Some(line) = sec.iter_mut().find(|l| l.starts_with(&prefix)) {
+            let existing = line[prefix.len()..].trim();
+            let mut params: Vec<(String, String)> = existing
+                .split(';')
+                .filter_map(|p| {
+                    let p = p.trim();
+                    if p.is_empty() {
+                        return None;
+                    }
+                    let (k, v) = p.split_once('=')?;
+                    Some((k.trim().to_owned(), v.trim().to_owned()))
+                })
+                .collect();
+            for &(k, v) in desired {
+                if let Some(slot) = params.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+                    slot.1 = v.to_owned();
+                } else {
+                    params.push((k.to_owned(), v.to_owned()));
+                }
+            }
+            let joined = params
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            *line = format!("{prefix}{joined}");
+        } else {
+            let joined = desired
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            sec.push(format!("{prefix}{joined}"));
+        }
+    }
+    sections
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(eol)
 }
 
 #[derive(Default)]
@@ -788,7 +880,7 @@ impl Session {
                 self.routes.insert(mid, Route::Watch { track: entry.track });
             }
         }
-        Ok(answer.to_sdp_string())
+        Ok(tune_opus_sdp(&answer.to_sdp_string(), tracks))
     }
 
     fn start(
@@ -1619,5 +1711,33 @@ mod tests {
             sdp_sections("v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\n"),
             None
         );
+    }
+
+    #[test]
+    fn opus_sdp_tuning_sets_low_latency_voice_and_stereo_game_fmtp() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=rtpmap:111 opus/48000/2\r\n";
+        let tracks = vec![
+            TrackMap {
+                mid: "0".into(),
+                track: 1,
+                generation: None,
+                direction: Direction::Publish,
+                kind: Kind::Audio,
+                codec: Some(Codec::Opus),
+                audio_source: Some(AudioSource::Microphone),
+            },
+            TrackMap {
+                mid: "1".into(),
+                track: 2,
+                generation: None,
+                direction: Direction::Publish,
+                kind: Kind::Audio,
+                codec: Some(Codec::Opus),
+                audio_source: Some(AudioSource::Game { video_track: 3 }),
+            },
+        ];
+        let tuned = tune_opus_sdp(sdp, &tracks);
+        assert!(tuned.contains("maxaveragebitrate=128000"));
+        assert!(tuned.contains("stereo=1;sprop-stereo=1;maxaveragebitrate=192000"));
     }
 }

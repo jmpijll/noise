@@ -872,6 +872,352 @@ async fn video_budget_is_shared_between_viewers_and_restored() -> Result<()> {
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v13_features_end_to_end() -> Result<()> {
+    bounded(async {
+        let (_temp, dir, owner_invite) = bootstrap()?;
+        let host = Host::start(&dir, None).await?;
+        let client = Client::connect(&host).await?;
+
+        // Redeem owner invite + two members (Bob and Carol)
+        let alice_session = random_secret();
+        let owner_boot = ok(client
+            .call(None, "account", join_command(&owner_invite, &alice_session, "Alice"))
+            .await?);
+        let alice_id = owner_boot["member_id"].as_i64().unwrap();
+
+        let (bob_session, bob_id) = new_member(&host, &client, &alice_session, "Bob").await?;
+        let (carol_session, _carol_id) = new_member(&host, &client, &alice_session, "Carol").await?;
+
+        // Discover default text and voice channels
+        let channels = ok(client
+            .call(Some(&alice_session), "account", json!({"op": "list_channels"}))
+            .await?);
+        let text_ch = channels["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "text")
+            .unwrap()["channel_id"]
+            .as_i64()
+            .unwrap();
+        let voice_ch = channels["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "voice")
+            .unwrap()["channel_id"]
+            .as_i64()
+            .unwrap();
+
+        // 1. Single-active-client takeover + media eviction
+        let p1 = ok(client
+            .call(
+                Some(&alice_session),
+                "account",
+                json!({"op": "online_members", "client_id": "alice-desktop", "takeover": true}),
+            )
+            .await?);
+        assert_eq!(p1["superseded"], false);
+        assert_eq!(p1["evicted_other"], false);
+
+        // Alice publishes a voice track on device 1
+        let alice_media = media(
+            &host,
+            &alice_session,
+            voice_ch,
+            json!({"kind": "audio", "track": 1, "codec": "opus", "audio_source": {"kind": "microphone"}}),
+        )
+        .await?;
+
+        // Alice opens device 2 (web) with takeover: true -> evicts device 1
+        let p2 = ok(client
+            .call(
+                Some(&alice_session),
+                "account",
+                json!({"op": "online_members", "client_id": "alice-web", "takeover": true}),
+            )
+            .await?);
+        assert_eq!(p2["superseded"], false);
+        assert_eq!(p2["evicted_other"], true);
+
+        // Device 1's background heartbeat (takeover: false) now sees superseded: true
+        let p1_after = ok(client
+            .call(
+                Some(&alice_session),
+                "account",
+                json!({"op": "online_members", "client_id": "alice-desktop", "takeover": false}),
+            )
+            .await?);
+        assert_eq!(p1_after["superseded"], true);
+
+        // Device 1's live media connection was closed by eviction
+        let deadline = Instant::now() + WAIT;
+        while alice_media.conn.close_reason().is_none() {
+            ensure!(Instant::now() < deadline, "evicted device media stayed open");
+            sleep(Duration::from_millis(20)).await;
+        }
+
+        // 2. Direct Messages (1-on-1 private DM)
+        let dm = ok(client
+            .call(
+                Some(&alice_session),
+                "account",
+                json!({"op": "open_dm", "member_id": bob_id}),
+            )
+            .await?);
+        let dm_id = dm["channel_id"].as_i64().unwrap();
+        assert_eq!(dm["peer_id"], bob_id);
+
+        // Bob opens DM with Alice -> gets the exact same channel_id
+        let dm_bob = ok(client
+            .call(
+                Some(&bob_session),
+                "account",
+                json!({"op": "open_dm", "member_id": alice_id}),
+            )
+            .await?);
+        assert_eq!(dm_bob["channel_id"].as_i64().unwrap(), dm_id);
+
+        // Bob's list_channels contains the DM in "dms"
+        let bob_ch = ok(client
+            .call(Some(&bob_session), "account", json!({"op": "list_channels"}))
+            .await?);
+        assert!(bob_ch["dms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["channel_id"] == dm_id && d["peer_id"] == alice_id));
+
+        // Carol is denied access to Alice & Bob's DM
+        let carol_dm = client
+            .call(
+                Some(&carol_session),
+                "history",
+                json!({"op": "send_message", "channel_id": dm_id, "client_message_id": "c-dm-1", "body": "spy"}),
+            )
+            .await?;
+        assert_eq!(carol_dm["ok"], false);
+
+        // 3. Rich chat: send, reply, edit, react, moderator delete + events.wait push
+        let ev_before = ok(client
+            .call(
+                Some(&bob_session),
+                "events",
+                json!({"op": "wait", "since": 0, "timeout_ms": 200}),
+            )
+            .await?);
+        let cursor = ev_before["seq"].as_u64().unwrap();
+
+        let wait_client = Client::connect(&host).await?;
+        let wait_task = tokio::spawn({
+            let bob_tok = bob_session.clone();
+            async move {
+                wait_client
+                    .call(
+                        Some(&bob_tok),
+                        "events",
+                        json!({"op": "wait", "since": cursor, "timeout_ms": 5000}),
+                    )
+                    .await
+            }
+        });
+        sleep(Duration::from_millis(50)).await;
+
+        let msg1 = ok(client
+            .call(
+                Some(&bob_session),
+                "history",
+                json!({"op": "send_message", "channel_id": text_ch, "client_message_id": "b-1", "body": "hello world"}),
+            )
+            .await?);
+        let seq1 = msg1["message"]["seq"].as_i64().unwrap();
+        let msg1_id = msg1["message"]["message_id"].as_i64().unwrap();
+
+        let pushed = ok(wait_task.await??);
+        assert!(pushed["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "chat" && e["channel_id"] == text_ch));
+
+        let msg2 = ok(client
+            .call(
+                Some(&alice_session),
+                "history",
+                json!({"op": "send_message", "channel_id": text_ch, "client_message_id": "a-reply", "body": "nice!", "reply_to_seq": seq1}),
+            )
+            .await?);
+        assert_eq!(msg2["message"]["reply_to_seq"], seq1);
+
+        let edited = ok(client
+            .call(
+                Some(&bob_session),
+                "history",
+                json!({"op": "edit_message", "channel_id": text_ch, "message_id": msg1_id, "body": "hello edited"}),
+            )
+            .await?);
+        assert_eq!(edited["message"]["body"], "hello edited");
+        assert!(edited["message"]["edited_at_ms"].as_i64().is_some());
+
+        let reacted = ok(client
+            .call(
+                Some(&alice_session),
+                "history",
+                json!({"op": "toggle_reaction", "channel_id": text_ch, "message_id": msg1_id, "emoji": "🔥"}),
+            )
+            .await?);
+        assert_eq!(reacted["added"], true);
+        assert_eq!(reacted["reactions"][0]["emoji"], "🔥");
+        assert_eq!(reacted["reactions"][0]["count"], 1);
+
+        // Alice (owner) can delete Bob's message
+        let deleted = ok(client
+            .call(
+                Some(&alice_session),
+                "history",
+                json!({"op": "delete_message", "channel_id": text_ch, "message_id": msg1_id}),
+            )
+            .await?);
+        assert_eq!(deleted["deleted"], true);
+
+        // 4. Typing indicators
+        ok(client
+            .call(
+                Some(&bob_session),
+                "typing",
+                json!({"op": "set", "channel_id": text_ch}),
+            )
+            .await?);
+        let typing = ok(client
+            .call(
+                Some(&alice_session),
+                "typing",
+                json!({"op": "list", "channel_id": text_ch}),
+            )
+            .await?);
+        assert!(typing["member_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_i64() == Some(bob_id)));
+
+        // 5. Custom per-server emojis
+        let png_stub = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"\x89PNG\r\n\x1a\nstub-emoji",
+        );
+        let created_emoji = ok(client
+            .call(
+                Some(&alice_session),
+                "account",
+                json!({"op": "create_emoji", "name": "party_parrot", "content_type": "image/png", "data_b64": png_stub}),
+            )
+            .await?);
+        let emoji_id = created_emoji["emoji_id"].as_i64().unwrap();
+        let emoji_list = ok(client
+            .call(Some(&bob_session), "account", json!({"op": "list_emojis"}))
+            .await?);
+        assert_eq!(emoji_list["emojis"].as_array().unwrap().len(), 1);
+        let fetched_emoji = ok(client
+            .call(Some(&bob_session), "account", json!({"op": "get_emoji", "emoji_id": emoji_id}))
+            .await?);
+        assert_eq!(fetched_emoji["data_b64"], png_stub);
+        ok(client
+            .call(Some(&alice_session), "account", json!({"op": "delete_emoji", "emoji_id": emoji_id}))
+            .await?);
+
+        // 6. Per-server Soundboard upload, live voice playback, and stop
+        let mut opus_stream = Vec::new();
+        // 30 frames (600ms) of minimal valid Opus silence TOC frames (0xF8 0xFF 0xFE)
+        for _ in 0..30 {
+            let pkt: [u8; 3] = [0xF8, 0xFF, 0xFE];
+            opus_stream.extend_from_slice(&(pkt.len() as u16).to_le_bytes());
+            opus_stream.extend_from_slice(&pkt);
+        }
+        let chunk_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &opus_stream);
+        let began = ok(client
+            .call(
+                Some(&alice_session),
+                "account",
+                json!({"op": "begin_soundboard_upload", "name": "Airhorn", "emoji": "📯", "duration_ms": 600, "volume": 100}),
+            )
+            .await?);
+        let clip_id = began["clip_id"].as_i64().unwrap();
+        ok(client
+            .call(
+                Some(&alice_session),
+                "account",
+                json!({"op": "upload_soundboard_chunk", "clip_id": clip_id, "chunk_index": 0, "data_b64": chunk_b64}),
+            )
+            .await?);
+        ok(client
+            .call(
+                Some(&alice_session),
+                "account",
+                json!({"op": "commit_soundboard_upload", "clip_id": clip_id, "frame_count": 30, "duration_ms": 600}),
+            )
+            .await?);
+
+        let sb_list = ok(client
+            .call(Some(&bob_session), "account", json!({"op": "list_soundboard"}))
+            .await?);
+        assert_eq!(sb_list["clips"].as_array().unwrap().len(), 1);
+        assert_eq!(sb_list["clips"][0]["name"], "Airhorn");
+
+        // Bob listens in voice channel and triggers soundboard clip
+        let bob_watch = media(&host, &bob_session, voice_ch, json!({"kind": "watch", "tracks": []})).await?;
+        let played = ok(client
+            .call(
+                Some(&bob_session),
+                "soundboard",
+                json!({"op": "play", "channel_id": voice_ch, "clip_id": clip_id}),
+            )
+            .await?);
+        let sb_track = played["track"].as_u64().unwrap() as u8;
+        assert!(sb_track >= 250);
+
+        // Presence reports soundboard track + active soundboard metadata
+        let pres = ok(client
+            .call(Some(&bob_session), "presence", json!({"channel": voice_ch}))
+            .await?);
+        assert_eq!(pres["soundboard"]["clip_id"], clip_id);
+        assert!(pres["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["track"] == sb_track && t["audio_kind"] == "soundboard"));
+
+        // Bob subscribes to soundboard track and receives real audio datagram
+        control::subscribe(&bob_watch.conn, &[sb_track]).await?;
+        let dgram = tokio::time::timeout(Duration::from_secs(2), bob_watch.conn.read_datagram())
+            .await??;
+        assert!(!dgram.is_empty());
+
+        let stopped = ok(client
+            .call(
+                Some(&bob_session),
+                "soundboard",
+                json!({"op": "stop", "channel_id": voice_ch}),
+            )
+            .await?);
+        assert_eq!(stopped["stopped"], true);
+
+        ok(client
+            .call(
+                Some(&alice_session),
+                "account",
+                json!({"op": "delete_soundboard_clip", "clip_id": clip_id}),
+            )
+            .await?);
+
+        bob_watch.close();
+        client.close();
+        host.stop().await
+    })
+    .await
+}
+
 #[path = "product/background.rs"]
 mod background;
 #[path = "product/video.rs"]

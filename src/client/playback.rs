@@ -42,12 +42,16 @@ pub enum AudioWatch {
         audio: Publication,
         video: Publication,
     },
+    #[serde(rename = "soundboard")]
+    Soundboard { audio: Publication },
 }
 
 impl AudioWatch {
     pub fn audio(self) -> Publication {
         match self {
-            Self::Microphone { audio } | Self::Game { audio, .. } => audio,
+            Self::Microphone { audio }
+            | Self::Game { audio, .. }
+            | Self::Soundboard { audio } => audio,
         }
     }
 }
@@ -127,15 +131,24 @@ impl PlaybackCatalog {
             {
                 continue;
             }
-            let pinned = previous
-                .watches
-                .iter()
-                .find(|w| matches!(w, AudioWatch::Microphone{audio} if audio.track == track));
+            let pinned = previous.watches.iter().find(|w| {
+                matches!(
+                    w,
+                    AudioWatch::Microphone { audio } | AudioWatch::Soundboard { audio }
+                        if audio.track == track
+                )
+            });
             watched.push(match pinned {
                 Some(&original) => original,
-                None => AudioWatch::Microphone {
-                    audio: self.microphone(track)?.publication()?,
-                },
+                None => {
+                    let info = self.microphone_or_soundboard(track)?;
+                    let audio = info.publication()?;
+                    if info.audio_kind.as_deref() == Some("soundboard") {
+                        AudioWatch::Soundboard { audio }
+                    } else {
+                        AudioWatch::Microphone { audio }
+                    }
+                }
             });
         }
         // A silent share is still a selection. Pin its video before attaching
@@ -187,6 +200,15 @@ impl PlaybackCatalog {
             "track {id} is not a declared microphone"
         );
         Ok(mic)
+    }
+
+    fn microphone_or_soundboard(&self, id: u8) -> Result<&PlaybackTrack> {
+        let track = self.track(id, Kind::Audio)?;
+        ensure!(
+            matches!(track.audio_kind.as_deref(), Some("microphone" | "soundboard")),
+            "track {id} is not a declared microphone or soundboard"
+        );
+        Ok(track)
     }
 
     fn game_audio(&self, video: &PlaybackTrack) -> Result<Option<&PlaybackTrack>> {

@@ -139,6 +139,8 @@ pub enum Command {
         body: String,
         #[serde(default)]
         upload_ids: Vec<String>,
+        #[serde(default)]
+        reply_to_seq: Option<i64>,
     },
     /// Look up delivery receipt for a caller-authored `client_message_id`.
     GetReceipt {
@@ -195,8 +197,20 @@ pub enum Command {
         #[serde(default)]
         max_bytes: Option<usize>,
     },
-    /// Delete a committed message authored by the caller and free its attachment storage.
+    /// Delete a committed message authored by the caller (or any message for moderators/owners) and free its attachment storage.
     DeleteMessage { channel_id: i64, message_id: i64 },
+    /// Edit a committed message authored by the caller.
+    EditMessage {
+        channel_id: i64,
+        message_id: i64,
+        body: String,
+    },
+    /// Toggle an emoji reaction on a committed message.
+    ToggleReaction {
+        channel_id: i64,
+        message_id: i64,
+        emoji: String,
+    },
     /// Query current host-configured limits, retention policy, and storage usage.
     GetPolicy { channel_id: i64 },
 }
@@ -273,6 +287,13 @@ struct AttachmentRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct ReactionSummary {
+    emoji: String,
+    count: usize,
+    member_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct MessageRecord {
     message_id: i64,
     channel_id: i64,
@@ -281,8 +302,14 @@ struct MessageRecord {
     client_message_id: String,
     body: String,
     created_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edited_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to_seq: Option<i64>,
     expires_at_ms: Option<i64>,
     attachments: Vec<AttachmentRecord>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reactions: Vec<ReactionSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -467,8 +494,18 @@ WHERE NOT EXISTS (SELECT 1 FROM history_usage WHERE id=1);
 
 CREATE TRIGGER IF NOT EXISTS history_message_bytes_added AFTER INSERT ON history_messages
 BEGIN UPDATE history_usage SET committed=committed+NEW.body_bytes WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS history_message_bytes_updated AFTER UPDATE OF body_bytes ON history_messages
+BEGIN UPDATE history_usage SET committed=committed+NEW.body_bytes-OLD.body_bytes WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS history_message_bytes_removed AFTER DELETE ON history_messages
 BEGIN UPDATE history_usage SET committed=committed-OLD.body_bytes WHERE id=1; END;
+CREATE TABLE IF NOT EXISTS history_reactions (
+    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES history_messages(id) ON DELETE CASCADE,
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    emoji TEXT NOT NULL,
+    PRIMARY KEY (message_id, member_id, emoji)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_history_reactions_message ON history_reactions (message_id);
 CREATE TRIGGER IF NOT EXISTS history_file_bytes_added AFTER INSERT ON history_attachments
 BEGIN UPDATE history_usage SET committed=committed+NEW.size_bytes WHERE id=1; END;
 CREATE TRIGGER IF NOT EXISTS history_file_bytes_removed AFTER DELETE ON history_attachments
@@ -499,6 +536,21 @@ pub fn schema(db: &Connection) -> Result<()> {
     }
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(SCHEMA)?;
+    // Idempotent column migrations for databases created prior to v1.3.0.
+    let mut existing_cols = HashSet::new();
+    {
+        let mut stmt = tx.prepare("PRAGMA table_info(history_messages)")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            existing_cols.insert(row.get::<_, String>(1)?);
+        }
+    }
+    if !existing_cols.contains("edited_at_ms") {
+        tx.execute("ALTER TABLE history_messages ADD COLUMN edited_at_ms INTEGER", [])?;
+    }
+    if !existing_cols.contains("reply_to_seq") {
+        tx.execute("ALTER TABLE history_messages ADD COLUMN reply_to_seq INTEGER", [])?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -662,6 +714,7 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             client_message_id,
             body,
             upload_ids,
+            reply_to_seq,
         } => exec_send_message(
             db,
             token,
@@ -669,6 +722,7 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             client_message_id,
             body,
             upload_ids,
+            reply_to_seq,
             now_ms,
         ),
         Command::GetReceipt {
@@ -743,6 +797,16 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             channel_id,
             message_id,
         } => exec_delete_message(db, token, channel_id, message_id, now_ms),
+        Command::EditMessage {
+            channel_id,
+            message_id,
+            body,
+        } => exec_edit_message(db, token, channel_id, message_id, body, now_ms),
+        Command::ToggleReaction {
+            channel_id,
+            message_id,
+            emoji,
+        } => exec_toggle_reaction(db, token, channel_id, message_id, emoji, now_ms),
         Command::GetPolicy { channel_id } => exec_get_policy(db, token, channel_id, now_ms),
     }
 }
@@ -753,6 +817,7 @@ fn authorize_channel(tx: &Transaction<'_>, token: &str, channel_id: i64) -> Resu
     Ok(member_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_send_message(
     db: &mut Connection,
     token: &str,
@@ -760,6 +825,7 @@ fn exec_send_message(
     client_message_id: String,
     body: String,
     upload_ids: Vec<String>,
+    reply_to_seq: Option<i64>,
     now_ms: i64,
 ) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -913,8 +979,8 @@ fn exec_send_message(
     tx.execute(
         "INSERT INTO history_messages (
             channel_id, seq, author_id, client_message_id, payload_hash,
-            body, body_bytes, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            body, body_bytes, created_at_ms, reply_to_seq
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             channel_id,
             seq,
@@ -924,6 +990,7 @@ fn exec_send_message(
             &body,
             body_bytes,
             now_ms,
+            reply_to_seq.filter(|&s| s > 0),
         ],
     )?;
     let message_id = tx.last_insert_rowid();
@@ -992,8 +1059,11 @@ fn exec_send_message(
         client_message_id,
         body,
         created_at_ms: now_ms,
+        edited_at_ms: None,
+        reply_to_seq: reply_to_seq.filter(|&s| s > 0),
         expires_at_ms: message_expires_at(now_ms, cfg.retention_secs),
         attachments,
+        reactions: Vec::new(),
     };
     let storage = build_storage_summary(&tx, &cfg)?;
     tx.commit()?;
@@ -1879,7 +1949,7 @@ fn exec_delete_message(
         return deny(Denied::NotFound);
     };
 
-    if author_id != Some(member_id) {
+    if author_id != Some(member_id) && !crate::accounts::is_moderator_or_owner(&tx, member_id)? {
         return deny(Denied::Forbidden);
     }
 
@@ -1900,6 +1970,104 @@ fn exec_delete_message(
         "change_seq": change_seq,
         "freed_bytes": freed_bytes,
         "storage": storage,
+    }))
+}
+
+fn exec_edit_message(
+    db: &mut Connection,
+    token: &str,
+    channel_id: i64,
+    message_id: i64,
+    body: String,
+    now_ms: i64,
+) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let member_id = authorize_channel(&tx, token, channel_id)?;
+    validate_body(&body)?;
+    if body.trim().is_empty() {
+        return deny(Denied::InvalidInput("empty_message"));
+    }
+    let cfg = load_config(&tx)?;
+    purge_expired_and_stale(&tx, &cfg, now_ms)?;
+    let Some(author_id) = tx
+        .query_row(
+            "SELECT author_id FROM history_messages WHERE id = ?1 AND channel_id = ?2",
+            params![message_id, channel_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+    else {
+        return deny(Denied::NotFound);
+    };
+    if author_id != Some(member_id) {
+        return deny(Denied::Forbidden);
+    }
+    let body_bytes = body.len() as i64;
+    tx.execute(
+        "UPDATE history_messages SET body = ?1, body_bytes = ?2, edited_at_ms = ?3 WHERE id = ?4",
+        params![&body, body_bytes, now_ms, message_id],
+    )?;
+    let message = load_message_by_id(&tx, message_id, cfg.retention_secs)?
+        .ok_or_else(|| anyhow!("edited message missing"))?;
+    tx.commit()?;
+    Ok(json!({"message": message}))
+}
+
+fn exec_toggle_reaction(
+    db: &mut Connection,
+    token: &str,
+    channel_id: i64,
+    message_id: i64,
+    emoji: String,
+    now_ms: i64,
+) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let member_id = authorize_channel(&tx, token, channel_id)?;
+    let clean = emoji.trim();
+    if clean.is_empty()
+        || clean.len() > 48
+        || clean.chars().any(|c| c.is_control())
+    {
+        return deny(Denied::InvalidInput("emoji"));
+    }
+    let cfg = load_config(&tx)?;
+    purge_expired_and_stale(&tx, &cfg, now_ms)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history_messages WHERE id = ?1 AND channel_id = ?2)",
+        params![message_id, channel_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return deny(Denied::NotFound);
+    }
+    let removed = tx.execute(
+        "DELETE FROM history_reactions WHERE message_id = ?1 AND member_id = ?2 AND emoji = ?3",
+        params![message_id, member_id, clean],
+    )?;
+    let added = removed == 0;
+    if added {
+        let distinct: i64 = tx.query_row(
+            "SELECT COUNT(DISTINCT emoji) FROM history_reactions WHERE message_id = ?1",
+            [message_id],
+            |r| r.get(0),
+        )?;
+        if distinct >= 24 {
+            return deny(Denied::Conflict("reaction_limit"));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO history_reactions(channel_id, message_id, member_id, emoji)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![channel_id, message_id, member_id, clean],
+        )?;
+    }
+    let reactions = load_reactions(&tx, message_id)?;
+    tx.commit()?;
+    Ok(json!({
+        "channel_id": channel_id,
+        "message_id": message_id,
+        "emoji": clean,
+        "added": added,
+        "reactions": reactions,
     }))
 }
 
@@ -2073,14 +2241,42 @@ fn load_channel_cursors(tx: &Transaction<'_>, channel_id: i64) -> Result<(i64, i
     }
 }
 
+fn load_reactions(tx: &Transaction<'_>, message_id: i64) -> Result<Vec<ReactionSummary>> {
+    let mut stmt = tx.prepare(
+        "SELECT emoji, member_id FROM history_reactions WHERE message_id = ?1 ORDER BY emoji, member_id",
+    )?;
+    let mut map: std::collections::BTreeMap<String, Vec<i64>> = std::collections::BTreeMap::new();
+    let mut rows = stmt.query([message_id])?;
+    while let Some(row) = rows.next()? {
+        map.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    Ok(map
+        .into_iter()
+        .map(|(emoji, member_ids)| ReactionSummary {
+            emoji,
+            count: member_ids.len(),
+            member_ids,
+        })
+        .collect())
+}
+
 fn load_message_by_id(
     tx: &Transaction<'_>,
     message_id: i64,
     retention_secs: Option<u64>,
 ) -> Result<Option<MessageRecord>> {
-    let Some((channel_id, seq, author_id, client_message_id, body, created_at_ms)) = tx
+    let Some((
+        channel_id,
+        seq,
+        author_id,
+        client_message_id,
+        body,
+        created_at_ms,
+        edited_at_ms,
+        reply_to_seq,
+    )) = tx
         .query_row(
-            "SELECT channel_id, seq, author_id, client_message_id, body, created_at_ms
+            "SELECT channel_id, seq, author_id, client_message_id, body, created_at_ms, edited_at_ms, reply_to_seq
              FROM history_messages
              WHERE id = ?1",
             [message_id],
@@ -2092,6 +2288,8 @@ fn load_message_by_id(
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<i64>>(7)?,
                 ))
             },
         )
@@ -2121,6 +2319,7 @@ fn load_message_by_id(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let reactions = load_reactions(tx, message_id)?;
     Ok(Some(MessageRecord {
         message_id,
         channel_id,
@@ -2129,8 +2328,11 @@ fn load_message_by_id(
         client_message_id,
         body,
         created_at_ms,
+        edited_at_ms,
+        reply_to_seq,
         expires_at_ms: message_expires_at(created_at_ms, retention_secs),
         attachments,
+        reactions,
     }))
 }
 

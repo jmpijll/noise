@@ -21,6 +21,7 @@ pub(super) fn heartbeat(
     session: &str,
     client: &str,
     channel: Option<i64>,
+    takeover: Option<bool>,
 ) -> Result<Value> {
     validate_client(client)?;
     if let Some(channel) = channel {
@@ -33,19 +34,70 @@ pub(super) fn heartbeat(
         [time - LEASE_SECONDS],
     )?;
     tx.execute(
-        "INSERT INTO workspace_presence(token_hash, client_id, seen_at, voice_channel)
-         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(token_hash, client_id) DO UPDATE SET
-         seen_at=excluded.seen_at, voice_channel=excluded.voice_channel
-         WHERE voice_channel IS NOT excluded.voice_channel OR seen_at!=excluded.seen_at",
-        params![token, client, time, channel],
+        "DELETE FROM active_member_clients WHERE updated_at <= ?1",
+        [time - LEASE_SECONDS],
     )?;
-    // Keep frequent reloads or fabricated client IDs from growing one session indefinitely.
-    tx.execute(
-        "DELETE FROM workspace_presence WHERE token_hash=?1 AND client_id IN (
-            SELECT client_id FROM workspace_presence WHERE token_hash=?1 AND client_id!=?2
-            ORDER BY seen_at DESC,client_id LIMIT -1 OFFSET 15)",
-        params![token, client],
-    )?;
+
+    // Single active client enforcement across Web & Desktop for the same identity.
+    // Callers that omit `takeover` retain legacy behavior; v1.3+ clients send `takeover: true`
+    // on connect/voice-join/"Switch here" and `takeover: false` on background heartbeats.
+    let mut superseded = false;
+    let mut evicted_other = false;
+    if let Some(wants_takeover) = takeover {
+        let current_active: Option<(Vec<u8>, String)> = tx
+            .query_row(
+                "SELECT token_hash, client_id FROM active_member_clients WHERE member_id = ?1",
+                [member],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let another_active = current_active
+            .as_ref()
+            .is_some_and(|(t, c)| t.as_slice() != token.as_slice() || c != client);
+        if another_active && !wants_takeover && channel.is_none() {
+            superseded = true;
+            tx.execute(
+                "DELETE FROM workspace_presence WHERE token_hash=?1 AND client_id=?2",
+                params![token, client],
+            )?;
+        } else {
+            if another_active {
+                evicted_other = true;
+                tx.execute(
+                    "DELETE FROM workspace_presence WHERE token_hash IN (
+                        SELECT token_hash FROM sessions WHERE member_id = ?1
+                     ) AND NOT (token_hash = ?2 AND client_id = ?3)",
+                    params![member, token, client],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO active_member_clients(member_id, token_hash, client_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(member_id) DO UPDATE SET
+                   token_hash = excluded.token_hash,
+                   client_id = excluded.client_id,
+                   updated_at = excluded.updated_at",
+                params![member, token, client, time],
+            )?;
+        }
+    }
+
+    if !superseded {
+        tx.execute(
+            "INSERT INTO workspace_presence(token_hash, client_id, seen_at, voice_channel)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(token_hash, client_id) DO UPDATE SET
+             seen_at=excluded.seen_at, voice_channel=excluded.voice_channel
+             WHERE voice_channel IS NOT excluded.voice_channel OR seen_at!=excluded.seen_at",
+            params![token, client, time, channel],
+        )?;
+        // Keep frequent reloads or fabricated client IDs from growing one session indefinitely.
+        tx.execute(
+            "DELETE FROM workspace_presence WHERE token_hash=?1 AND client_id IN (
+                SELECT client_id FROM workspace_presence WHERE token_hash=?1 AND client_id!=?2
+                ORDER BY seen_at DESC,client_id LIMIT -1 OFFSET 15)",
+            params![token, client],
+        )?;
+    }
     let mut query = tx.prepare(
         "WITH active AS (
             SELECT DISTINCT s.member_id FROM workspace_presence p JOIN sessions s USING(token_hash)
@@ -75,14 +127,23 @@ pub(super) fn heartbeat(
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!({"members":members}))
+    Ok(json!({
+        "members": members,
+        "superseded": superseded,
+        "evicted_other": evicted_other,
+    }))
 }
 
 pub(super) fn leave(tx: &Transaction<'_>, session: &str, client: &str) -> Result<Value> {
     validate_client(client)?;
+    let token = hash(SESSION, session);
     tx.execute(
         "DELETE FROM workspace_presence WHERE token_hash=?1 AND client_id=?2",
-        params![hash(SESSION, session), client],
+        params![token, client],
+    )?;
+    tx.execute(
+        "DELETE FROM active_member_clients WHERE token_hash=?1 AND client_id=?2",
+        params![token, client],
     )?;
     Ok(json!({"left": true}))
 }
@@ -135,6 +196,7 @@ mod tests {
                 accounts::Command::OnlineMembers {
                     client_id: "browser".into(),
                     voice_channel: ch,
+                    takeover: None,
                 },
             )
         };

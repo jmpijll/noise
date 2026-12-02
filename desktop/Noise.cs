@@ -20,8 +20,8 @@ namespace Noise.Desktop
         readonly Label identity = LabelFor("");
         readonly Label heading = LabelFor("");
         readonly Label chatHeaderMeta = LabelFor("");
-        readonly Panel chatHeaderSep = new Panel { Size = new Size(1, 13), Margin = new Padding(0, 15, 8, 15), Visible = false, Tag = "hairline" };
-        readonly TreeView channels = new TreeView();
+        readonly Panel chatHeaderSep = new Panel { Size = Dpi.Sz(1, 13), Margin = Dpi.Pad(0, 15, 8, 15), Visible = false, Tag = "hairline" };
+        readonly TreeView channels = new BufferedTreeView();
         TableLayoutPanel mainGrid;
         Channel mediaRoom;
         Member[] roomMembers = new Member[0];
@@ -52,7 +52,7 @@ namespace Noise.Desktop
         Channel selected;
         Page page;
         long before = long.MaxValue;
-        bool busy, binding;
+        bool busy, binding, backgroundRefreshing;
 
         sealed class Draft
         {
@@ -65,23 +65,25 @@ namespace Noise.Desktop
             this.playerPath = playerPath ?? probe;
             this.recent = Path.Combine(profiles, "recent.txt");
             client = new NativeClient(probe, profiles);
-            AutoScaleMode = AutoScaleMode.Font;
+            DoubleBuffered = true;
+            AutoScaleMode = AutoScaleMode.None;
             Font = InterfaceFont.Create();
             InitStudioFonts();
             Text = "Noise";
-            MinimumSize = new Size(820, 480);
-            ClientSize = new Size(1200, 720);
+            MinimumSize = Dpi.Sz(820, 480);
+            ClientSize = Dpi.Sz(1200, 720);
             StartPosition = FormStartPosition.CenterScreen;
             var root = Grid(1, 3);
             root.Margin = Padding.Empty;
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, Dpi.S(40)));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.Controls.Add(BuildHeader(), 0, 0);
-            var surface = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var surface = new BufferedPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
             surface.Controls.Add(entry); surface.Controls.Add(chat);
+            surface.Controls.Add(BuildSupersededBanner());
             var workspace = Grid(2, 1); workspace.Margin = Padding.Empty;
-            workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52));
+            workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Dpi.S(52)));
             workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             workspace.Controls.Add(BuildServerRail(), 0, 0);
             workspace.Controls.Add(surface, 1, 0);
@@ -105,41 +107,44 @@ namespace Noise.Desktop
             ShowEntry(File.Exists(memberFile.Text) ? EntryMode.Saved : EntryMode.Invite, false);
             timer.Tick += async (s, e) => {
                 if (membership == null) return;
+                UpdateDesktopTypingBar();
+                if (desktopSuperseded) return;
                 if (page != null && page.messages.Any(m => m.expires_at_ms.HasValue)) RenderPage();
-                if (!busy && !settingsOpen && sinceRefresh.ElapsedMilliseconds >= (voiceConnected || screenShare != null ? 2500 : 10000))
-                    await Act(() => RefreshHost());
-                else if (sinceRoster.ElapsedMilliseconds >= 10000 && rosterRequest.IsCompleted)
-                    await RefreshOnlineMembers();
+                if (!busy && !backgroundRefreshing && !settingsOpen && sinceRefresh.ElapsedMilliseconds >= (voiceConnected || screenShare != null ? 5000 : 20000))
+                    await BackgroundRefresh();
+                else if (sinceRoster.ElapsedMilliseconds >= 15000 && rosterRequest.IsCompleted)
+                    await RefreshOnlineMembers(false);
             };
+            InitDesktopEnhancements();
             Shown += (s, e) => { LayoutPanes(false); timer.Start(); };
-            FormClosed += (s, e) => { timer.Dispose(); previewScope.Cancel(); EndRoomMedia(); StopPlayer(); };
+            FormClosed += (s, e) => { timer.Dispose(); previewScope.Cancel(); EndRoomMedia(); StopPlayer(); DisposeDesktopEnhancements(); };
             Disposed += (s, e) => ReleaseWorkspace();
             Disposed += (s, e) => { DisposeWorkspaceImages(); voiceGlyph.Dispose(); };
         }
 
         static TableLayoutPanel Grid(int cols, int rows)
         {
-            return new TableLayoutPanel { ColumnCount = cols, RowCount = rows, Dock = DockStyle.Fill };
+            return new BufferedTablePanel { ColumnCount = cols, RowCount = rows, Dock = DockStyle.Fill };
         }
         static SplitContainer Divider(string label)
         {
             return new SplitContainer { Dock = DockStyle.Fill, Margin = Padding.Empty,
-                AccessibleName = label, Size = new Size(760, 500), SplitterWidth = 2, Tag = "stage" };
+                AccessibleName = label, Size = Dpi.Sz(760, 500), SplitterWidth = Math.Max(2, Dpi.S(2)), Tag = "stage" };
         }
         void LayoutPanes(bool equal)
         {
-            if (chat.Width < 600) return;
-            chat.SplitterDistance = Math.Max(chat.Panel1MinSize, Math.Min(chat.Width - chat.Panel2MinSize - chat.SplitterWidth, 228));
+            if (chat.Width < Dpi.S(600)) return;
+            chat.SplitterDistance = Math.Max(chat.Panel1MinSize, Math.Min(chat.Width - chat.Panel2MinSize - chat.SplitterWidth, Dpi.S(228)));
         }
         static Label LabelFor(string text)
         {
             return new Label { Text = text, AutoSize = true, UseMnemonic = false,
-                Anchor = AnchorStyles.Left, Margin = new Padding(4, 6, 4, 6) };
+                Anchor = AnchorStyles.Left, Margin = Dpi.Pad(4, 6, 4, 6) };
         }
         static Button ButtonFor(string text)
         {
             return new EntryButton { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Padding = new Padding(6, 2, 6, 2), UseVisualStyleBackColor = true };
+                Padding = Dpi.Pad(6, 2, 6, 2), UseVisualStyleBackColor = true };
         }
 
         async Task JoinHost()
@@ -168,22 +173,22 @@ namespace Noise.Desktop
         }
         void BuildChat()
         {
-            chat.Panel1MinSize = 200; chat.Panel2MinSize = 470;
+            chat.Panel1MinSize = Dpi.S(200); chat.Panel2MinSize = Dpi.S(470);
             chat.Paint += (s, e) => {
                 if (palette == null) return;
                 using (var pen = new Pen(palette.Hairline))
                     e.Graphics.DrawLine(pen, chat.SplitterDistance, 0, chat.SplitterDistance, chat.Height);
             };
             conversation.Tag = "stage"; conversation.Padding = Padding.Empty; conversation.Margin = Padding.Empty;
-            conversation.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            conversation.RowStyles.Add(new RowStyle(SizeType.Absolute, Dpi.S(44)));
             conversation.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             conversation.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             conversation.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             mainGrid = Grid(2, 1); mainGrid.Margin = Padding.Empty; mainGrid.Tag = "stage";
             mainGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            mainGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 208));
-            var center = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Tag = "stage" };
+            mainGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Dpi.S(208)));
+            var center = new BufferedPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, Tag = "stage" };
             center.Controls.Add(conversation);
             center.Controls.Add(BuildVoiceRoom());
             mainGrid.Controls.Add(center, 0, 0);
@@ -193,7 +198,7 @@ namespace Noise.Desktop
 
             // 44px Chat Channel Header (aligned with sidebar server header and right roster header)
             var bar = Grid(2, 1); bar.Tag = "subbar"; bar.Margin = Padding.Empty;
-            bar.Padding = new Padding(16, 0, 16, 1);
+            bar.Padding = Dpi.Pad(16, 0, 16, 1);
             bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -201,16 +206,16 @@ namespace Noise.Desktop
                 if (palette == null) return;
                 using (var pen = new Pen(palette.Hairline)) e.Graphics.DrawLine(pen, 0, bar.Height - 1, bar.Width, bar.Height - 1);
             };
-            var barLeft = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty, Tag = "subbar" };
-            var hashIcon = new Panel { Size = new Size(16, 16), Margin = new Padding(0, 14, 8, 13), Tag = "subbar" };
+            var barLeft = new BufferedFlowPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty, Tag = "subbar" };
+            var hashIcon = new BufferedPanel { Size = Dpi.Sz(16, 16), Margin = Dpi.Pad(0, 14, 8, 13), Tag = "subbar" };
             hashIcon.Paint += (s, e) => {
                 if (palette == null) return;
                 e.Graphics.Clear(palette.Canvas);
-                StudioIcons.Draw(e.Graphics, "hash", new Rectangle(0, 0, 16, 16), palette.Muted, 1.75f);
+                StudioIcons.Draw(e.Graphics, "hash", new Rectangle(0, 0, hashIcon.Width, hashIcon.Height), palette.Muted, 1.75f);
             };
-            heading.Font = fontTitle; heading.AutoSize = true; heading.Margin = new Padding(0, 11, 8, 10);
+            heading.Font = fontTitle; heading.AutoSize = true; heading.Margin = Dpi.Pad(0, 11, 8, 10);
             heading.Tag = "channel";
-            chatHeaderMeta.Font = fontSmall; chatHeaderMeta.Tag = "muted"; chatHeaderMeta.Margin = new Padding(0, 13, 8, 11);
+            chatHeaderMeta.Font = fontSmall; chatHeaderMeta.Tag = "muted"; chatHeaderMeta.Margin = Dpi.Pad(0, 13, 8, 11);
             chatHeaderMeta.Visible = false;
             barLeft.Controls.Add(hashIcon);
             barLeft.Controls.Add(heading);
@@ -218,7 +223,7 @@ namespace Noise.Desktop
             barLeft.Controls.Add(chatHeaderMeta);
             bar.Controls.Add(barLeft, 0, 0);
 
-            var barRight = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Anchor = AnchorStyles.Right, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty, Tag = "subbar" };
+            var barRight = new BufferedFlowPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Anchor = AnchorStyles.Right, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty, Tag = "subbar" };
             older.FitWidth(fontSmall); latest.FitWidth(fontSmall);
             older.Visible = false; latest.Visible = false;
             returnToVoice.Margin = Padding.Empty;
@@ -231,35 +236,45 @@ namespace Noise.Desktop
 
             feed.Dock = DockStyle.Fill; feed.ReadOnly = true; feed.DetectUrls = false; feed.HideSelection = false;
             feed.BackColor = SystemColors.Window; feed.AccessibleName = "Channel history";
-            feed.Margin = new Padding(16, 8, 16, 4);
+            feed.Margin = Dpi.Pad(16, 8, 16, 4);
             feed.BorderStyle = channels.BorderStyle = BorderStyle.None;
             feed.HandleCreated += (s, e) => { if (palette != null) ThemeScroll(feed.Handle, palette); };
             conversation.Controls.Add(feed, 0, 1);
 
-            var composerWrap = new Panel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(16, 6, 16, 12), Margin = Padding.Empty, Tag = "stage" };
-            var editor = new EntryField { ColumnCount = 3, RowCount = 1, AutoSize = false, Height = 40, Dock = DockStyle.Top, Padding = new Padding(6, 5, 6, 5), Margin = Padding.Empty };
+            var composerWrap = new BufferedPanel { Dock = DockStyle.Top, AutoSize = true, Padding = Dpi.Pad(16, 4, 16, 12), Margin = Padding.Empty, Tag = "stage" };
+            var editor = new EntryField { ColumnCount = 5, RowCount = 1, AutoSize = false, Height = Dpi.S(40), Dock = DockStyle.Top, Padding = Dpi.Pad(6, 5, 6, 5), Margin = Padding.Empty };
+            editor.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            editor.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             editor.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             editor.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             editor.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             editor.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            filesButton.Tag = "quiet"; filesButton.AutoSize = false; filesButton.Height = 28; filesButton.Width = 28;
+            filesButton.Tag = "quiet"; filesButton.AutoSize = false; filesButton.Height = Dpi.S(28); filesButton.Width = Dpi.S(28);
             filesButton.Anchor = AnchorStyles.Left;
-            filesButton.Margin = new Padding(0, 0, 6, 0); filesButton.Padding = Padding.Empty;
+            filesButton.Margin = Dpi.Pad(0, 0, 4, 0); filesButton.Padding = Padding.Empty;
             filesButton.Font = fontSmallBold; filesButton.AccessibleName = "Attach files";
-            compose.Multiline = true; compose.Height = 20; compose.Dock = DockStyle.Fill; compose.BorderStyle = BorderStyle.None;
-            compose.Margin = new Padding(2, 6, 6, 2);
+            var emojiBtn = new EntryButton { Text = "☺", Tag = "quiet", AutoSize = false, Size = Dpi.Sz(28, 28), Anchor = AnchorStyles.Left, Margin = Dpi.Pad(0, 0, 4, 0), Padding = Padding.Empty, Font = fontSmallBold, AccessibleName = "Insert emoji" };
+            emojiBtn.Click += (s, e) => ToggleDesktopEmojiPicker(emojiBtn);
+            var gifBtn = new EntryButton { Text = "GIF", Tag = "quiet", AutoSize = false, Size = Dpi.Sz(34, 28), Anchor = AnchorStyles.Left, Margin = Dpi.Pad(0, 0, 6, 0), Padding = Padding.Empty, Font = fontMicroBold, AccessibleName = "Send GIF" };
+            gifBtn.Click += (s, e) => ToggleDesktopGifPicker(gifBtn);
+            compose.Multiline = true; compose.Height = Dpi.S(20); compose.Dock = DockStyle.Fill; compose.BorderStyle = BorderStyle.None;
+            compose.Margin = Dpi.Pad(2, 6, 6, 2);
             compose.ScrollBars = ScrollBars.None; compose.AccessibleName = "Message";
             compose.MaxLength = 32768;
             compose.Enter += (s, e) => editor.Invalidate();
             compose.Leave += (s, e) => editor.Invalidate();
-            send.AutoSize = false; send.Size = new Size(76, 28); send.Anchor = AnchorStyles.Right; send.Margin = Padding.Empty;
+            send.AutoSize = false; send.Size = Dpi.Sz(76, 28); send.Anchor = AnchorStyles.Right; send.Margin = Padding.Empty;
             send.Font = fontSmallBold; send.Cursor = Cursors.Hand;
             editor.Controls.Add(filesButton, 0, 0);
-            editor.Controls.Add(compose, 1, 0);
-            editor.Controls.Add(send, 2, 0);
+            editor.Controls.Add(emojiBtn, 1, 0);
+            editor.Controls.Add(gifBtn, 2, 0);
+            editor.Controls.Add(compose, 3, 0);
+            editor.Controls.Add(send, 4, 0);
             filesButton.Click += (s, e) => BuildFileMenu();
             SetupFileInput();
+            SetupFeedExtras();
             composerWrap.Controls.Add(editor);
+            composerWrap.Controls.Add(BuildChatExtrasStrip());
             conversation.Controls.Add(draftShelf, 0, 2);
             conversation.Controls.Add(composerWrap, 0, 3);
 
@@ -269,6 +284,10 @@ namespace Noise.Desktop
                 await Act(() => OpenTextChannel(chosen));
             };
             channels.NodeMouseClick += async (s, e) => {
+                if (e.Button == MouseButtons.Right && e.Node != null && e.Node.Tag is Member) {
+                    ShowMemberProfile((Member)e.Node.Tag, channels, channels.PointToScreen(e.Location));
+                    return;
+                }
                 if (e.Button != MouseButtons.Left) return;
                 if (e.Node != null && e.Node.Tag is Member) {
                     var occupant = (Member)e.Node.Tag;
@@ -304,7 +323,7 @@ namespace Noise.Desktop
                     if (send.Enabled) await Act(() => SendMessage());
                 }
             };
-            compose.TextChanged += (s, e) => UpdateControls();
+            compose.TextChanged += (s, e) => { UpdateControls(); if (compose.TextLength > 0) NotifyDesktopTyping(); };
         }
 
         async Task ActivateVoiceNode(TreeNode node)
@@ -320,6 +339,25 @@ namespace Noise.Desktop
             try { await LoadPage(); }
             catch (SessionEnded) { throw; }
             catch (IOException ex) { ClearPage(); status.Text = ex.Message; }
+        }
+
+        async Task BackgroundRefresh()
+        {
+            if (busy || backgroundRefreshing || membership == null) return;
+            backgroundRefreshing = true;
+            try { await RefreshHost(); }
+            catch (Exception ex) {
+                if (IsDisposed) return;
+                if (ex is SessionEnded) CloseMember();
+                else if (ex is IOException) {
+                    SetOnlineMembers(null);
+                    status.Text = ex.Message;
+                }
+            }
+            finally {
+                backgroundRefreshing = false;
+                sinceRefresh.Restart();
+            }
         }
 
         async Task Act(Func<Task> action)
@@ -369,11 +407,11 @@ namespace Noise.Desktop
         {
             if (membership == null || busy) return;
             var issuingMember = membership;
-            using (var dialog = new Form { Text = "Invite a friend", Font = Font, ClientSize = new Size(440, 205),
+            using (var dialog = new Form { Text = "Invite a friend", Font = Font, AutoScaleMode = AutoScaleMode.None, ClientSize = Dpi.Sz(440, 205),
                 StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
                 MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false }) {
                 var grid = Grid(2, 5);
-                grid.Padding = new Padding(12);
+                grid.Padding = Dpi.Pad(12);
                 grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                 var expiry = new DateTimePicker { Format = DateTimePickerFormat.Custom, CustomFormat = "yyyy-MM-dd HH:mm",
@@ -430,12 +468,27 @@ namespace Noise.Desktop
             try { Directory.CreateDirectory(profiles); File.WriteAllText(recent, membership); }
             catch (IOException) {}
             catch (UnauthorizedAccessException) {}
-            await RefreshHost();
+            desktopSuperseded = false;
+            if (supersededBanner != null) supersededBanner.Visible = false;
+            unreadChannelIds.Clear();
+            desktopTyping.Clear();
+            SetDesktopReply(null);
+            await RefreshHost(true);
+            if (!desktopSuperseded && membership != null) StartDesktopEventLoop(membership, rosterSession);
         }
         void CloseMember()
         {
+            string oldPath = membership;
+            StopDesktopEventLoop();
+            desktopSuperseded = false;
+            if (supersededBanner != null) supersededBanner.Visible = false;
+            unreadChannelIds.Clear();
+            desktopTyping.Clear();
+            SetDesktopReply(null);
+            CloseExtrasPopovers();
             ReleaseWorkspace();
             membership = null; currentMember = null; UpdateServerRail(); ClearWorkspace(); selected = null; drafts.Clear(); members.Clear(); ClearFiles();
+            client.CloseSession(oldPath);
             binding = true; channels.Nodes.Clear(); binding = false; ClearRoom();
             sinceRoster.Reset(); SetOnlineMembers(null);
             ClearPage(); compose.Clear(); identity.Text = identityRole.Text = heading.Text = "";
@@ -460,22 +513,31 @@ namespace Noise.Desktop
                 return;
             }
             SaveDraft(); selected = next; before = long.MaxValue; ClearPage();
+            if (next != null) unreadChannelIds.Remove(next.channel_id);
+            SetDesktopReply(null);
+            UpdateDesktopTypingBar();
             heading.Text = next == null ? "No text channels" : next.name;
             var placeholder = compose as PlaceholderTextBox;
-            if (placeholder != null) { placeholder.Placeholder = next == null ? "" : "Message #" + next.name; placeholder.Invalidate(); }
+            if (placeholder != null) { placeholder.Placeholder = next == null ? "" : (next.is_dm ? "Message @" : "Message #") + next.name; placeholder.Invalidate(); }
             Draft draft;
             compose.Text = next != null && drafts.TryGetValue(next.channel_id, out draft) ? draft.Body : "";
             UpdateChatHeaderMeta();
             UpdateBreadcrumbs();
         }
-        async Task RefreshHost()
+        Task RefreshHost() { return RefreshHost(false); }
+        async Task RefreshHost(bool takeover)
         {
             int session = rosterSession;
             string path = membership;
             var listing = await client.Call<ChannelReply>(path, "account", new { op = "list_channels" });
             if (session != rosterSession || IsDisposed) return;
             availableChannels = listing.channels; sections = listing.sections ?? new ChannelSection[0];
-            var accessible = listing.channels.Where(c => c.kind == "text" && c.accessible).ToArray();
+            dmChannels = listing.dms ?? new DmChannel[0];
+            var dmAsChannels = dmChannels.Select(d => new Channel {
+                channel_id = d.channel_id, kind = "text", name = d.peer_name ?? "Direct Message",
+                accessible = true, @private = true, is_dm = true, peer_id = d.peer_id
+            }).ToArray();
+            var accessible = listing.channels.Where(c => c.kind == "text" && c.accessible).Concat(dmAsChannels).ToArray();
             var next = accessible.FirstOrDefault(c => selected != null && c.channel_id == selected.channel_id)
                        ?? accessible.FirstOrDefault();
             binding = true;
@@ -495,17 +557,23 @@ namespace Noise.Desktop
             members = names.members.ToDictionary(m => m.member_id, m => m.display_name);
             Member refreshed;
             if (directory.TryGetValue(ownMemberId, out refreshed)) {
+                bool selfChanged = currentMember.display_name != refreshed.display_name || currentMember.rank != refreshed.rank ||
+                    currentMember.avatar_hash != refreshed.avatar_hash || currentMember.bio != refreshed.bio;
                 currentMember.display_name = refreshed.display_name; currentMember.rank = refreshed.rank;
-                currentMember.avatar_hash = refreshed.avatar_hash;
+                currentMember.avatar_hash = refreshed.avatar_hash; currentMember.bio = refreshed.bio;
+                currentMember.joined_at = refreshed.joined_at; currentMember.account = refreshed.account; currentMember.roles = refreshed.roles;
                 identity.Text = refreshed.display_name;
                 UpdateSelfDetails();
+                if (selfChanged) identityAvatar.Invalidate();
             }
-            await RefreshOnlineMembers();
+            await RefreshOnlineMembers(takeover);
             if (session != rosterSession || IsDisposed) return;
-            await RefreshWorkspaceImages();
+            bool imagesChanged = await RefreshWorkspaceImages();
             if (session != rosterSession || IsDisposed) return;
-            onlineTree.Invalidate(); tiles.Invalidate(true);
-            identityAvatar.Invalidate(); channels.Invalidate();
+            if (imagesChanged) {
+                onlineTree.Invalidate(); tiles.Invalidate(true);
+                identityAvatar.Invalidate(); channels.Invalidate();
+            }
             await SyncQueuedFiles();
             if (session != rosterSession || IsDisposed) return;
             await LoadPage();
@@ -530,6 +598,8 @@ namespace Noise.Desktop
                 if (session != rosterSession || room != mediaRoom || IsDisposed) return;
                 if (live.channel != room.channel_id || live.members == null) throw new IOException("Presence unavailable.");
                 roomMembers = (live.voice_members ?? live.members).Select(id => directory.ContainsKey(id) ? directory[id] : new Member { member_id = id, display_name = "Member #" + id }).ToArray();
+                activeSoundboard = live.soundboard;
+                RefreshSoundboardDockBar();
                 SetStreams(live.tracks ?? new Track[0]);
                 MediaPresence(live.tracks);
             }
@@ -549,15 +619,19 @@ namespace Noise.Desktop
             if (player != null && !watchedSources.Any(source => videos.Any(source.Matches))) {
                 StopPlayer(); playbackStatus.Text = "The selected streams have ended.";
             }
-            streams.Height = Math.Min(4, Math.Max(1, videos.Length)) * streams.ItemHeight + 8;
+            foreach (var t in videos) {
+                string name = members.ContainsKey(t.member_id) ? members[t.member_id] : "Member #" + t.member_id;
+                t.Label = name + " / " + t.codec.ToUpperInvariant() + " / " + t.track;
+            }
+            if (streams.Items.Count == videos.Length && videos.Select((t, i) => {
+                var old = streams.Items[i] as Track;
+                return old != null && old.Matches(t) && old.Label == t.Label && old.game_audio_track == t.game_audio_track;
+            }).All(same => same)) return;
+            streams.Height = Math.Min(4, Math.Max(1, videos.Length)) * streams.ItemHeight + Dpi.S(8);
             streams.BeginUpdate(); settingStreams = true;
             try {
                 streams.Items.Clear();
-                foreach (var t in videos) {
-                    string name = members.ContainsKey(t.member_id) ? members[t.member_id] : "Member #" + t.member_id;
-                    t.Label = name + " / " + t.codec.ToUpperInvariant() + " / " + t.track;
-                    streams.Items.Add(t, previous.Any(t.Matches));
-                }
+                foreach (var t in videos) streams.Items.Add(t, previous.Any(t.Matches));
             }
             finally { settingStreams = false; streams.EndUpdate(); }
         }
@@ -577,7 +651,7 @@ namespace Noise.Desktop
             var start = new ProcessStartInfo(playerPath, String.Join(" ", args.Select(NativeClient.Quote))) {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
             };
-            var opened = Process.Start(start); player = opened; focusStream = true;
+            var opened = Process.Start(start); player = opened; focusStream = true; streamWatchStartedUtc = DateTime.UtcNow;
             if (streamHero != null) streamHero.Show();
             playbackStage.Show();
             watchedSources = chosen;
@@ -660,7 +734,8 @@ namespace Noise.Desktop
             var draft = drafts[selected.channel_id];
             compose.ReadOnly = true;
             try {
-                await client.Send(membership, selected.channel_id, draft.Id, draft.Body);
+                await client.Send(membership, selected.channel_id, draft.Id, draft.Body, replyingToSeq);
+                SetDesktopReply(null);
                 drafts.Remove(selected.channel_id); compose.Clear(); before = long.MaxValue;
                 await LoadPage();
             }
@@ -674,9 +749,13 @@ namespace Noise.Desktop
         [STAThread]
         static void Main()
         {
+            Dpi.EnableAwareness();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            string profiles = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Noise", "Memberships");
+            string noiseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Noise");
+            DesktopLog.Init(noiseDir);
+            DesktopLog.Write("app", "Startup dpiScale=" + Dpi.Factor.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture));
+            string profiles = Path.Combine(noiseDir, "Memberships");
             Application.Run(new ChatForm(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "noise-probe.exe"), profiles));
         }
     }

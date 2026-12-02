@@ -169,6 +169,19 @@ async fn main() -> Result<()> {
         )
         .await;
     }
+    if let [cmd, file, address @ ..] = args.as_slice()
+        && cmd == "session"
+        && address.len() <= 1
+    {
+        return native::session(
+            Path::new(file),
+            address
+                .first()
+                .map(|s| s.to_str().context("invalid address"))
+                .transpose()?,
+        )
+        .await;
+    }
     if let [cmd, pin, addr] = args.as_slice()
         && cmd == "rpc"
     {

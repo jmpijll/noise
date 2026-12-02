@@ -20,8 +20,10 @@ namespace Noise.Desktop
     internal sealed class MediaWorker : IDisposable
     {
         Process child;
+        readonly string tag;
         public MediaWorker(string helper, string[] arguments, Control ui, Action<MediaWorker,string> changed)
         {
+            tag = String.Join(" ", arguments.Take(2));
             var start = new ProcessStartInfo(helper, String.Join(" ", arguments.Select(NativeClient.Quote))) {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
                 RedirectStandardOutput = true, RedirectStandardError = true };
@@ -33,15 +35,29 @@ namespace Noise.Desktop
             };
             child.OutputDataReceived += (s,e) => {
                 int peak;
-                if (e.Data == "ready" || e.Data == "audio-unavailable"
-                    || (e.Data!=null && e.Data.StartsWith("peak ") && Int32.TryParse(e.Data.Substring(5),out peak) && peak>=0 && peak<=100))
+                if (e.Data == "ready" || e.Data == "audio-unavailable" || e.Data == "aec-unavailable"
+                    || (e.Data!=null && e.Data.StartsWith("speaking "))
+                    || (e.Data!=null && e.Data.StartsWith("peak ") && Int32.TryParse(e.Data.Substring(5),out peak) && peak>=0 && peak<=100)) {
+                    if (e.Data == "ready" || e.Data == "audio-unavailable" || e.Data == "aec-unavailable")
+                        DesktopLog.Write("media", tag + " -> " + e.Data);
                     post(e.Data);
+                }
+            };
+            child.ErrorDataReceived += (s,e) => {
+                if (!String.IsNullOrWhiteSpace(e.Data)) DesktopLog.Write("media-err", tag + ": " + e.Data);
             };
             child.Exited += (s,e) => {
-                try { post(((Process)s).ExitCode == 0 ? "ended" : "failed"); } catch (InvalidOperationException) {}
+                try {
+                    int code = ((Process)s).ExitCode;
+                    DesktopLog.Write("media", tag + " exited code=" + code);
+                    post(code == 0 ? "ended" : "failed");
+                } catch (InvalidOperationException) {}
             };
-            try { child.Start(); child.BeginOutputReadLine(); child.BeginErrorReadLine(); }
-            catch { Dispose(); throw; }
+            try {
+                DesktopLog.Write("media", "start " + tag);
+                child.Start(); child.BeginOutputReadLine(); child.BeginErrorReadLine();
+            }
+            catch (Exception ex) { DesktopLog.Write("media-err", "start failed " + tag + ": " + ex.Message); Dispose(); throw; }
         }
         public void Command(string line)
         {
@@ -66,7 +82,11 @@ namespace Noise.Desktop
     internal sealed partial class ChatForm
     {
         readonly VoiceIconButton voiceButton = new VoiceIconButton("leave"), muteButton = new VoiceIconButton("mic"),
-            shareButton = new VoiceIconButton("share"), deafenButton = new VoiceIconButton("headset"), audioOptionsButton = new VoiceIconButton("settings");
+            shareButton = new VoiceIconButton("share"), deafenButton = new VoiceIconButton("headset"),
+            soundboardButton = new VoiceIconButton("music"), audioOptionsButton = new VoiceIconButton("settings");
+        readonly HashSet<long> speakingMembers = new HashSet<long>();
+        ActiveSoundboard activeSoundboard;
+        int micReconnectAttempts, outputReconnectAttempts;
         readonly Label mediaStatus = LabelFor("");
         readonly ComboBox gameFocus = Choice("Game audio");
         bool echoCancellation;
@@ -97,10 +117,18 @@ namespace Noise.Desktop
                         if (inputDevice==null) inputDevice="default";
                         muted=false; StartMicrophone();
                     } catch { status.Text="Could not open the microphone."; }
-                } else if (!pushToTalk) { muted=!muted; TransmitVoice(); }
+                } else if (!pushToTalk) {
+                    muted=!muted;
+                    PlayDesktopChime(muted ? "mute" : "unmute");
+                    TransmitVoice();
+                }
                 RefreshMediaButtons();
             };
             deafenButton.Click += (s,e) => SetDeafened(!deafened);
+            soundboardButton.Click += (s,e) => {
+                try { ToggleSoundboardPopover(soundboardButton); }
+                catch (Exception ex) { status.Text=ex.Message; }
+            };
             audioOptionsButton.Click += (s,e) => {
                 try { ToggleVoiceOptions(audioOptionsButton); }
                 catch (Exception ex) { status.Text=ex.Message; }
@@ -127,7 +155,9 @@ namespace Noise.Desktop
         void SetDeafened(bool next)
         {
             if (!voiceConnected || deafened==next) return;
-            deafened=next; talking=false; TransmitVoice();
+            deafened=next; talking=false;
+            PlayDesktopChime(next ? "deafen" : "undeafen");
+            TransmitVoice();
             if(output!=null) output.Command(next?"deafen":"undeafen");
             RefreshMediaButtons();
         }
@@ -138,6 +168,7 @@ namespace Noise.Desktop
             shareButton.Enabled=room && (!busy || screenShare!=null);
             muteButton.Enabled=voiceConnected && !deafened;
             deafenButton.Enabled=voiceConnected;
+            soundboardButton.Enabled=voiceConnected;
             SyncStreamAudioControls();
             RefreshVoiceDock();
             onlineTree.Invalidate();
@@ -154,39 +185,107 @@ namespace Noise.Desktop
             }
             throw new IOException("This room has no free media tracks.");
         }
-        void MediaPresence(Track[] tracks) { liveMedia = tracks ?? new Track[0]; RefreshGameChoices(); }
-        void ClearGameChoice() { watchedSources = new Track[0]; RefreshGameChoices(); }
-        void RefreshGameChoices()
+        static bool SameTracks(Track[] a, Track[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) {
+                if (a[i].track != b[i].track || a[i].generation != b[i].generation || a[i].member_id != b[i].member_id ||
+                    a[i].kind != b[i].kind || a[i].codec != b[i].codec || a[i].audio_kind != b[i].audio_kind ||
+                    a[i].game_audio_track != b[i].game_audio_track || a[i].rendition_of != b[i].rendition_of)
+                    return false;
+            }
+            return true;
+        }
+        void MediaPresence(Track[] tracks)
+        {
+            var next = tracks ?? new Track[0];
+            bool changed = !SameTracks(liveMedia, next);
+            liveMedia = next;
+            RefreshGameChoices(changed);
+        }
+        void ClearGameChoice() { watchedSources = new Track[0]; RefreshGameChoices(true); }
+        void RefreshGameChoices(bool forceUiRefresh = true)
         {
             var prior = gameFocus.SelectedItem as GameChoice;
-            changingGame = true;
-            try {
-                gameFocus.Items.Clear(); gameFocus.Items.Add(new GameChoice { Name="Game audio off" });
-                gameFocus.SelectedIndex = 0;
-                foreach (var opened in watchedSources) {
-                    var source = liveMedia.FirstOrDefault(opened.Matches);
-                    if (source == null || !liveMedia.Any(t => t.track == source.game_audio_track && t.member_id == source.member_id &&
-                        t.kind == "audio" && t.audio_kind == "game" && t.codec == "opus")) continue;
-                    string name;
-                    if (!members.TryGetValue(source.member_id,out name)) name = "Member " + source.member_id;
-                    var item = new GameChoice { Name="Hear " + name + " / " + source.track, Source=source };
-                    gameFocus.Items.Add(item);
-                    if (prior != null && prior.Source != null && source.Matches(prior.Source)) gameFocus.SelectedItem = item;
-                }
+            var next = new List<GameChoice> { new GameChoice { Name="Game audio off" } };
+            foreach (var opened in watchedSources) {
+                var source = liveMedia.FirstOrDefault(opened.Matches);
+                if (source == null || !liveMedia.Any(t => t.track == source.game_audio_track && t.member_id == source.member_id &&
+                    t.kind == "audio" && t.audio_kind == "game" && t.codec == "opus")) continue;
+                string name;
+                if (!members.TryGetValue(source.member_id,out name)) name = "Member " + source.member_id;
+                next.Add(new GameChoice { Name="Hear " + name + " / " + source.track, Source=source });
             }
-            finally { changingGame = false; }
-            RefreshOutput(); RefreshMediaButtons();
+            bool unchanged = gameFocus.Items.Count == next.Count && next.Select((item, i) => {
+                var old = gameFocus.Items[i] as GameChoice;
+                if (old == null || old.Name != item.Name) return false;
+                return old.Source == null ? item.Source == null : (item.Source != null && old.Source.Matches(item.Source));
+            }).All(same => same);
+            if (!unchanged) {
+                changingGame = true;
+                try {
+                    gameFocus.Items.Clear();
+                    foreach (var item in next) gameFocus.Items.Add(item);
+                    var keep = prior == null || prior.Source == null ? next[0]
+                        : next.FirstOrDefault(x => x.Source != null && x.Source.Matches(prior.Source)) ?? next[0];
+                    gameFocus.SelectedItem = keep;
+                }
+                finally { changingGame = false; }
+            }
+            string prevOut = outputSelection;
+            RefreshOutput();
+            if (forceUiRefresh || !unchanged || outputSelection != prevOut) RefreshMediaButtons();
         }
         static object Publication(Track t) { return new { track=t.track, generation=t.generation }; }
+        string UserVolumeKey(long memberId)
+        {
+            var server = DescribeServer(membership);
+            return (server == null ? "local" : server.Pin) + ":" + memberId;
+        }
+        internal int GetUserVolume(long memberId)
+        {
+            if (voicePrefs.UserVolumes == null) return 100;
+            int value;
+            if (voicePrefs.UserVolumes.TryGetValue(UserVolumeKey(memberId), out value))
+                return Math.Max(0, Math.Min(200, value));
+            return 100;
+        }
+        internal void SetUserVolume(long memberId, int percent)
+        {
+            percent = Math.Max(0, Math.Min(200, percent));
+            if (voicePrefs.UserVolumes == null) voicePrefs.UserVolumes = new Dictionary<string, int>();
+            string key = UserVolumeKey(memberId);
+            if (percent == 100) voicePrefs.UserVolumes.Remove(key);
+            else voicePrefs.UserVolumes[key] = percent;
+            if (output != null) {
+                foreach (var mic in liveMedia.Where(t => t.audio_kind == "microphone" && t.member_id == memberId))
+                    output.Command("track-volume " + mic.track + " " + percent);
+            }
+            QueueVoiceSave();
+            tiles.Invalidate(true);
+            onlineTree.Invalidate();
+        }
         void RefreshOutput()
         {
             var room = mediaRoom;
             var focus = gameFocus.SelectedItem as GameChoice;
             if (membership == null || room == null || (!voiceConnected && (focus == null || focus.Source == null))) { StopOutput(); return; }
             var watches = new List<object>();
+            var customTracks = new List<string>();
             int microphoneLimit = focus == null || focus.Source == null ? 16 : 15;
-            if (voiceConnected) foreach (var mic in liveMedia.Where(t => t.audio_kind == "microphone" && t.member_id != ownMemberId).OrderBy(t => t.track).Take(microphoneLimit))
-                watches.Add(new { microphone = new { audio=Publication(mic) } });
+            if (voiceConnected) {
+                var sbTracks = liveMedia.Where(t => t.audio_kind == "soundboard").OrderBy(t => t.track).Take(1).ToArray();
+                int micSlots = Math.Max(0, microphoneLimit - sbTracks.Length);
+                foreach (var mic in liveMedia.Where(t => t.audio_kind == "microphone" && t.member_id != ownMemberId).OrderBy(t => t.track).Take(micSlots)) {
+                    watches.Add(new { microphone = new { audio=Publication(mic) } });
+                    int userVol = GetUserVolume(mic.member_id);
+                    if (userVol != 100) customTracks.Add(mic.track + "=" + userVol);
+                }
+                foreach (var sb in sbTracks) {
+                    watches.Add(new { soundboard = new { audio=Publication(sb) } });
+                    if (voicePrefs.SoundboardVolume != 100) customTracks.Add(sb.track + "=" + voicePrefs.SoundboardVolume);
+                }
+            }
             if (focus != null && focus.Source != null) {
                 var src = focus.Source;
                 var game = liveMedia.FirstOrDefault(t => t.track == src.game_audio_track && t.member_id == src.member_id && t.audio_kind == "game");
@@ -199,13 +298,20 @@ namespace Noise.Desktop
             if(deafened) args.Add("--deafened");
             if(voicePrefs.GameVolume!=100 || voicePrefs.VoiceVolume!=100)
                 args.AddRange(new[]{"--volumes",voicePrefs.VoiceVolume.ToString(),voicePrefs.GameVolume.ToString()});
+            if(customTracks.Count>0)
+                args.AddRange(new[]{"--track-volumes",String.Join(",",customTracks)});
             output = new MediaWorker(playerPath,args.ToArray(),this,MediaEvent);
         }
         void StopOutput() { playbackReady=false; if (output != null) output.Dispose(); output = null; outputSelection = null; }
         void LeaveVoice()
         {
+            bool wasConnected = voiceConnected;
             if (microphone != null) microphone.Dispose();
-            microphone = null; voiceConnected = false; deafened=false; ownMic = null; talking = false; microphoneUsed=false;
+            microphone = null; voiceConnected = false; deafened=false; muted=false; ownMic = null; talking = false; microphoneUsed=false;
+            micReconnectAttempts = outputReconnectAttempts = 0;
+            activeSoundboard = null;
+            if (speakingMembers.Count > 0) { speakingMembers.Clear(); RepaintSpeakingIndicators(); }
+            if (wasConnected) PlayDesktopChime("leave");
             StopOutput(); RefreshOutput(); RefreshMediaButtons();
         }
         void StopShare()
@@ -224,31 +330,62 @@ namespace Noise.Desktop
         }
         void MediaEvent(MediaWorker worker, string value)
         {
+            if (value != null && value.StartsWith("speaking ")) {
+                HandleSpeakingEvent(worker, value.Substring(9));
+                return;
+            }
             bool failed = value == "failed";
             if (worker == microphone) {
-                if (value == "ready") { microphone.Command("gain "+microphoneGain); TransmitVoice(); mediaStatus.Text = "In voice."; }
+                if (value == "ready") {
+                    micReconnectAttempts = 0;
+                    microphone.Command("gain "+microphoneGain);
+                    microphone.Command("dsp " + (voicePrefs.NoiseSuppression ? "1 " : "0 ") + voicePrefs.NoiseGateDb);
+                    TransmitVoice();
+                    mediaStatus.Text = "In voice.";
+                    PlayDesktopChime("join");
+                }
+                else if (value == "aec-unavailable") { mediaStatus.Text = "In voice · Echo cancellation unavailable on this mic."; }
                 else {
-                    microphone.Dispose(); microphone=null; ownMic=null; talking=false; muted=true;
-                    mediaStatus.Text=failed ? "Microphone unavailable. Choose another device in Voice settings." : "Microphone ended.";
-                    status.Text=mediaStatus.Text;
+                    microphone.Dispose(); microphone=null; ownMic=null; talking=false;
+                    speakingMembers.Remove(ownMemberId); RepaintSpeakingIndicators();
+                    if (failed && voiceConnected && !desktopSuperseded && micReconnectAttempts < 3) {
+                        int delayMs = micReconnectAttempts == 0 ? 1000 : micReconnectAttempts == 1 ? 2000 : 5000;
+                        micReconnectAttempts++;
+                        mediaStatus.Text = "Microphone reconnecting (" + micReconnectAttempts + "/3)…";
+                        ScheduleMediaReconnect(true, delayMs);
+                    } else {
+                        muted=true;
+                        mediaStatus.Text=failed ? "Microphone unavailable. Choose another device in Voice settings." : "Microphone ended.";
+                        status.Text=mediaStatus.Text;
+                    }
                 }
             } else if (worker == screenShare) {
                 if (value == "ready") mediaStatus.Text = "Sharing with this room.";
                 else if (value == "audio-unavailable") mediaStatus.Text = "Sharing video. Selected app audio is unavailable.";
                 else { StopShare(); mediaStatus.Text = failed ? "Share unavailable. Check Windows capture and AV1 encoder support." : "Sharing ended."; }
-            } else if (worker == output && value == "ready") { playbackReady=true; }
+            } else if (worker == output && value == "ready") {
+                outputReconnectAttempts = 0;
+                playbackReady=true;
+            }
             else if (worker == output) {
-                output.Dispose(); output = null; playbackReady=false;
-                mediaStatus.Text = failed ? "Playback unavailable. Check the output device in Voice settings." : "Playback ended."; status.Text=mediaStatus.Text;
+                output.Dispose(); output = null; outputSelection = null; playbackReady=false;
+                if (failed && voiceConnected && !desktopSuperseded && outputReconnectAttempts < 3) {
+                    int delayMs = outputReconnectAttempts == 0 ? 1000 : outputReconnectAttempts == 1 ? 2000 : 5000;
+                    outputReconnectAttempts++;
+                    mediaStatus.Text = "Audio output reconnecting (" + outputReconnectAttempts + "/3)…";
+                    ScheduleMediaReconnect(false, delayMs);
+                } else {
+                    mediaStatus.Text = failed ? "Playback unavailable. Check the output device in Voice settings." : "Playback ended."; status.Text=mediaStatus.Text;
+                }
             }
             RefreshMediaButtons();
         }
         static Form OptionsForm(string title, Font font, TableLayoutPanel fields) {
-            var d = new Form { Text=title, Font=font, StartPosition=FormStartPosition.CenterParent,
+            var d = new Form { Text=title, Font=font, AutoScaleMode=AutoScaleMode.None, StartPosition=FormStartPosition.CenterParent,
                 FormBorderStyle=FormBorderStyle.FixedDialog, MaximizeBox=false, MinimizeBox=false, ShowInTaskbar=false,
-                AutoSize=true, AutoSizeMode=AutoSizeMode.GrowAndShrink, Padding=new Padding(12) };
+                AutoSize=true, AutoSizeMode=AutoSizeMode.GrowAndShrink, Padding=Dpi.Pad(12) };
             fields.AutoSize=true; fields.AutoSizeMode=AutoSizeMode.GrowAndShrink; fields.Dock=DockStyle.None;
-            fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,300));
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,Dpi.S(300)));
             d.Controls.Add(fields); return d;
         }
         static void Option(TableLayoutPanel fields,int row,string name, Control value) {
@@ -287,13 +424,13 @@ namespace Noise.Desktop
         }
         PopoverForm BuildVoiceOptions(Control anchor,AudioDevice[] devices) {
             var d=new PopoverForm(this) {Text="Voice controls",Font=Font};
-            var box=Stack();box.Dock=DockStyle.None;box.Location=new Point(14,10);
-            box.MinimumSize=new Size(VoiceFields.Column,0);box.MaximumSize=new Size(VoiceFields.Column,0);
+            var box=Stack();box.Dock=DockStyle.None;box.Location=new Point(Dpi.S(14),Dpi.S(10));
+            box.MinimumSize=new Size(Dpi.S(VoiceFields.Column),0);box.MaximumSize=new Size(Dpi.S(VoiceFields.Column),0);
             var title=WorkspaceLabel("Voice controls",true);title.Font=new Font(Font.FontFamily,11.25f,FontStyle.Bold);
-            title.Margin=new Padding(0,4,0,0);Append(box,title);
+            title.Margin=Dpi.Pad(0,4,0,0);Append(box,title);
             var fields=new VoiceFields(this,devices);fields.View.Tag=fields;Append(box,fields.View);
             if(anchor==audioOptionsButton && membership!=null) {
-                var more=ButtonFor("Voice & sharing settings");more.UseMnemonic=false;more.Dock=DockStyle.Top;more.Margin=new Padding(0,8,0,0);
+                var more=ButtonFor("Voice & sharing settings");more.UseMnemonic=false;more.Dock=DockStyle.Top;more.Margin=Dpi.Pad(0,8,0,0);
                 more.Click+=(s,e)=>{ d.Close(); BeginInvoke(new Action(()=>OpenSettings("Voice & sharing"))); };
                 Append(box,more);
             }
@@ -314,11 +451,14 @@ namespace Noise.Desktop
         Control BuildVoiceFields() { return new VoiceFields(this,null,true).View; }
         sealed class VoicePreferences
         {
+            public int Schema=3;
             public string Input, Output;
             public int Gain=100;
             public bool PushToTalk, Echo;
-            public int Join=0, VoiceVolume=100, GameVolume=100, Fps=60, Bitrate=0;
-            public bool SourceAudio=true;
+            public int Join=1, VoiceVolume=100, GameVolume=100, SoundboardVolume=100, Fps=60, Bitrate=0;
+            public bool SourceAudio=true, NoiseSuppression=true, Chimes=true, MinimizeToTray=false;
+            public int NoiseGateDb=-48, PttKey=(int)Keys.RControlKey;
+            public Dictionary<string,int> UserVolumes=new Dictionary<string,int>();
         }
         VoicePreferences voicePrefs=new VoicePreferences();
         static readonly string[] JoinOptions={"Listen only","Use microphone","Choose devices before joining"};
@@ -353,6 +493,19 @@ namespace Noise.Desktop
             LoadOutputs(device);
             VolumeField(box,"Voice volume",voicePrefs.VoiceVolume,v=>voicePrefs.VoiceVolume=v);
             VolumeField(box,"Game audio volume",voicePrefs.GameVolume,v=>voicePrefs.GameVolume=v);
+            VolumeField(box,"Soundboard volume",voicePrefs.SoundboardVolume,v=>{
+                voicePrefs.SoundboardVolume=v;
+                if(output!=null) foreach(var sb in liveMedia.Where(t=>t.audio_kind=="soundboard")) output.Command("track-volume "+sb.track+" "+v);
+            }, 200);
+            var chimesCheck=new ThemedCheck {Text="Play join, leave & mute chimes",AutoSize=true,Checked=voicePrefs.Chimes,Margin=Dpi.Pad(0,10,0,0)};
+            chimesCheck.CheckedChanged+=(s,e)=>{voicePrefs.Chimes=chimesCheck.Checked;QueueVoiceSave();};
+            Append(box,chimesCheck);
+            var trayCheck=new ThemedCheck {Text="Minimize to system tray when closing",AutoSize=true,Checked=voicePrefs.MinimizeToTray,Margin=Dpi.Pad(0,6,0,0)};
+            trayCheck.CheckedChanged+=(s,e)=>{voicePrefs.MinimizeToTray=trayCheck.Checked;QueueVoiceSave();};
+            Append(box,trayCheck);
+            var startupCheck=new ThemedCheck {Text="Launch Noise when Windows starts",AutoSize=true,Checked=IsLaunchOnStartupEnabled(),Margin=Dpi.Pad(0,6,0,0)};
+            startupCheck.CheckedChanged+=(s,e)=>SetLaunchOnStartup(startupCheck.Checked);
+            Append(box,startupCheck);
             return box;
         }
         async void LoadOutputs(ComboBox field){
@@ -365,9 +518,9 @@ namespace Noise.Desktop
                 field.SelectedItem=field.Items.Cast<AudioDevice>().FirstOrDefault(d=>d.id==outputDevice);
             }catch(IOException){/* Keep the saved output and system default available. */}
         }
-        void VolumeField(TableLayoutPanel box,string name,int level,Action<int> assign){
+        void VolumeField(TableLayoutPanel box,string name,int level,Action<int> assign,int max=100){
             var label=WorkspaceLabel(name+" · "+level+"%",false);Append(box,label);
-            var slider=new GainSlider {AccessibleName=name,Colors=palette,Minimum=0,Maximum=100,Value=level,LargeChange=10,SmallChange=1,Dock=DockStyle.Top};
+            var slider=new GainSlider {AccessibleName=name,Colors=palette,Minimum=0,Maximum=max,Value=Math.Max(0,Math.Min(max,level)),LargeChange=10,SmallChange=1,Dock=DockStyle.Top};
             slider.ValueChanged+=(s,e)=>{label.Text=name+" · "+slider.Value+"%";assign(slider.Value);SendVolumes();QueueVoiceSave();};
             Append(box,slider);
         }
@@ -376,7 +529,7 @@ namespace Noise.Desktop
             var box=Stack();var hint=LabelFor("Defaults for your next share.");hint.Tag="muted";Append(box,hint);
             PreferenceChoice(box,"Frame rate",ShareFrameRates.Select(f=>f+" fps").ToArray(),Array.IndexOf(ShareFrameRates,voicePrefs.Fps),i=>voicePrefs.Fps=ShareFrameRates[i]);
             PreferenceChoice(box,"Maximum bitrate",ShareRates.Select(r=>r==0?"Automatic":r+" Mbps").ToArray(),Array.IndexOf(ShareRates,voicePrefs.Bitrate),i=>voicePrefs.Bitrate=ShareRates[i]);
-            var audio=new ThemedCheck {Text="Include source audio when available",AutoSize=true,Checked=voicePrefs.SourceAudio,Margin=new Padding(0,12,0,0)};
+            var audio=new ThemedCheck {Text="Include source audio when available",AutoSize=true,Checked=voicePrefs.SourceAudio,Margin=Dpi.Pad(0,12,0,0)};
             audio.CheckedChanged+=(s,e)=>{voicePrefs.SourceAudio=audio.Checked;QueueVoiceSave();};Append(box,audio);
             return box;
         }
@@ -388,9 +541,16 @@ namespace Noise.Desktop
                 if(File.Exists(VoiceSettingsPath) && new FileInfo(VoiceSettingsPath).Length<=65536){
                     var p=new JavaScriptSerializer().Deserialize<VoicePreferences>(File.ReadAllText(VoiceSettingsPath));
                     if(p!=null){inputDevice=p.Input;outputDevice=p.Output??"default";microphoneGain=Math.Max(0,Math.Min(200,p.Gain));pushToTalk=p.PushToTalk;echoCancellation=p.Echo;
-                        p.Join=p.Join>=0 && p.Join<JoinOptions.Length?p.Join:0;
+                        if(p.Schema<2 && p.Join==0) p.Join=1;
+                        if(p.Schema<3) { p.SoundboardVolume=100; p.NoiseSuppression=true; p.NoiseGateDb=-48; p.Chimes=true; p.PttKey=(int)Keys.RControlKey; }
+                        p.Schema=3;
+                        p.Join=p.Join>=0 && p.Join<JoinOptions.Length?p.Join:1;
                         p.VoiceVolume=Math.Max(0,Math.Min(100,p.VoiceVolume));p.GameVolume=Math.Max(0,Math.Min(100,p.GameVolume));
-                        if(!ShareFrameRates.Contains(p.Fps))p.Fps=60;if(!ShareRates.Contains(p.Bitrate))p.Bitrate=0;voicePrefs=p;}
+                        p.SoundboardVolume=Math.Max(0,Math.Min(200,p.SoundboardVolume));
+                        p.NoiseGateDb=Math.Max(-80,Math.Min(-10,p.NoiseGateDb));
+                        if(!ShareFrameRates.Contains(p.Fps))p.Fps=60;if(!ShareRates.Contains(p.Bitrate))p.Bitrate=0;
+                        if(p.UserVolumes==null)p.UserVolumes=new Dictionary<string,int>();
+                        voicePrefs=p;}
                 }
             }catch(IOException){}catch(UnauthorizedAccessException){}catch(ArgumentException){}catch(InvalidOperationException){}
             voiceSaveTimer.Tick+=(s,e)=>SaveVoicePreferences();
@@ -401,7 +561,7 @@ namespace Noise.Desktop
         void SaveVoicePreferences()
         {
             voiceSaveTimer.Stop();
-            var p=voicePrefs;p.Input=inputDevice;p.Output=outputDevice;p.Gain=microphoneGain;p.PushToTalk=pushToTalk;p.Echo=echoCancellation;
+            var p=voicePrefs;p.Schema=3;p.Input=inputDevice;p.Output=outputDevice;p.Gain=microphoneGain;p.PushToTalk=pushToTalk;p.Echo=echoCancellation;
             try{SaveLocalJson(VoiceSettingsPath,p);}
             catch(IOException){status.Text="Voice settings apply for this session. Could not save them on this device.";}
             catch(UnauthorizedAccessException){status.Text="Voice settings apply for this session. Could not save them on this device.";}
@@ -415,17 +575,17 @@ namespace Noise.Desktop
         void ApplyVoiceOptions(string newInput,string newOutput,bool push,bool echo,int level)
         {
             bool outputChanged=newOutput!=outputDevice, modeChanged=pushToTalk!=push;
-            bool inputChanged=inputDevice!=newInput || echoCancellation!=echo || (echo && outputChanged);
+            bool deviceChanged=inputDevice!=newInput;
+            bool inputChanged=deviceChanged || echoCancellation!=echo || (echo && outputChanged);
             inputDevice=newInput;outputDevice=newOutput;pushToTalk=push;echoCancellation=echo;microphoneGain=level;
             QueueVoiceSave();
             if(!voiceConnected)return;
             if(outputChanged || output==null){StopOutput();RefreshOutput();}
             if(modeChanged){talking=false; muted=!pushToTalk;}
-            // A preference never opens a microphone on its own: only one this voice session
-            // already used is reopened. Otherwise the choice waits for the microphone button.
-            if(newInput==null || (inputChanged && microphone!=null) || (microphone==null && microphoneUsed)) {
+            // Picking a microphone while already in voice activates it; picking Listen only closes it.
+            if(newInput==null || (inputChanged && microphone!=null) || (microphone==null && (microphoneUsed || deviceChanged))) {
                 if(microphone!=null)microphone.Dispose();microphone=null;ownMic=null;
-                if(newInput!=null)StartMicrophone();
+                if(newInput!=null){if(!modeChanged && !pushToTalk)muted=false; StartMicrophone();}
             }
             if(microphone!=null)microphone.Command("gain "+microphoneGain);
             TransmitVoice();RefreshMediaButtons();
@@ -452,6 +612,8 @@ namespace Noise.Desktop
             var args=new List<string> { "audio","mic",membership,room.channel_id.ToString(),ownMic.ToString(),"86400",inputDevice };
             if (echoCancellation) args.AddRange(new[] { "--aec",outputDevice });
             args.Add("--controlled");
+            if (voicePrefs.NoiseSuppression) args.Add("--noise-suppress");
+            args.AddRange(new[] { "--noise-gate", voicePrefs.NoiseGateDb.ToString() });
             microphone=new MediaWorker(playerPath,args.ToArray(),this,MediaEvent);
             mediaStatus.Text="Connecting microphone…";
         }

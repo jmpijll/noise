@@ -11,9 +11,9 @@ namespace Noise.Desktop
 {
     internal sealed partial class ChatForm
     {
-        readonly FlowLayoutPanel serverRail=new FlowLayoutPanel {
+        readonly FlowLayoutPanel serverRail=new BufferedFlowPanel {
             Dock=DockStyle.Fill, Tag="server-rail", AutoScroll=true, WrapContents=false, FlowDirection=FlowDirection.TopDown,
-            Margin=Padding.Empty,Padding=new Padding(0,10,0,12),AccessibleName="Servers"
+            Margin=Padding.Empty,Padding=Dpi.Pad(0,10,0,12),AccessibleName="Servers"
         };
         readonly Button addServerButton=ButtonFor("+");
         sealed class ServerEntry
@@ -98,8 +98,8 @@ namespace Noise.Desktop
                     }
             };
             addServerButton.AccessibleName="Add a server";addServerButton.Tag="add-server";
-            addServerButton.AutoSize=false;addServerButton.Size=new Size(34,34);addServerButton.Padding=Padding.Empty;
-            addServerButton.Margin=new Padding(9,6,9,4);addServerButton.Font=fontSmallBold;
+            addServerButton.AutoSize=false;addServerButton.Size=Dpi.Sz(34,34);addServerButton.Padding=Padding.Empty;
+            addServerButton.Margin=Dpi.Pad(9,6,9,4);addServerButton.Font=fontSmallBold;
             shellTips.SetToolTip(addServerButton,"Add a server");
             addServerButton.Click+=(s,e)=>ShowAddServerMenu();
             return serverRail;
@@ -134,9 +134,9 @@ namespace Noise.Desktop
                 bool current=active!=null && target.Pin==active.Pin;
                 var tile=ButtonFor(ServerInitials(target.Name));tile.Name=target.Pin;
                 tile.AccessibleName=target.Name+(current ? ", current server" : ", switch server");
-                tile.Tag=current?"active-server":"server";tile.AutoSize=false;tile.Size=new Size(34,34);
+                tile.Tag=current?"active-server":"server";tile.AutoSize=false;tile.Size=Dpi.Sz(34,34);
                 tile.Font=fontMetaBold;tile.Padding=Padding.Empty;
-                tile.Margin=new Padding(9,0,9,8);
+                tile.Margin=Dpi.Pad(9,0,9,8);
                 shellTips.SetToolTip(tile,target.Name+(target.Alias==null?"":" · "+target.Address));
                 tile.Click+=async(s,e)=>{
                     if(current){ShowCurrentServerMenu(tile);return;}
@@ -223,9 +223,9 @@ namespace Noise.Desktop
         {
             if(busy)return;
             if(membership==null){ShowEntry(EntryMode.Invite,true);return;}
-            using(var dialog=new Form {Text="Join a server",Font=Font,ClientSize=new Size(424,316),
+            using(var dialog=new Form {Text="Join a server",Font=Font,AutoScaleMode=AutoScaleMode.None,ClientSize=Dpi.Sz(424,316),
                 FormBorderStyle=FormBorderStyle.None,ShowInTaskbar=false,StartPosition=FormStartPosition.CenterParent}) {
-                var layout=Stack();layout.Padding=new Padding(24,12,24,16);
+                var layout=Stack();layout.Padding=Dpi.Pad(24,12,24,16);
                 Append(layout,WorkspaceLabel("Join a server",true));
                 var link=new TextBox{UseSystemPasswordChar=true};
                 var nick=new TextBox{Text=currentMember.display_name,MaxLength=32};
@@ -234,7 +234,7 @@ namespace Noise.Desktop
                 var join=ButtonFor("Join server");join.Tag="primary";
                 var cancel=ButtonFor("Cancel");cancel.DialogResult=DialogResult.Cancel;
                 actions.Controls.Add(join);actions.Controls.Add(cancel);Append(layout,actions);
-                var note=LabelFor("");note.MaximumSize=new Size(375,55);Append(layout,note);
+                var note=LabelFor("");note.MaximumSize=Dpi.Sz(375,55);Append(layout,note);
                 dialog.Controls.Add(layout);dialog.AcceptButton=join;dialog.CancelButton=cancel;
                 PaintControls(dialog,palette.Canvas);
                 string path=null;
@@ -257,9 +257,9 @@ namespace Noise.Desktop
         }
         void RenameServer(ServerEntry active)
         {
-            using (var dialog = new Form { Text="Server name", Font=Font, StartPosition=FormStartPosition.CenterParent,
-                FormBorderStyle=FormBorderStyle.FixedDialog, MaximizeBox=false, MinimizeBox=false, ClientSize=new Size(340,132) }) {
-                var grid=Stack(); grid.Padding=new Padding(16);
+            using (var dialog = new Form { Text="Server name", Font=Font, AutoScaleMode=AutoScaleMode.None, StartPosition=FormStartPosition.CenterParent,
+                FormBorderStyle=FormBorderStyle.FixedDialog, MaximizeBox=false, MinimizeBox=false, ClientSize=Dpi.Sz(340,132) }) {
+                var grid=Stack(); grid.Padding=Dpi.Pad(16);
                 var input=new TextBox { Text=active.Alias ?? active.Address, MaxLength=48, Dock=DockStyle.Top, AccessibleName="Server name on this device" };
                 Append(grid,LabelFor("Server name on this device")); Append(grid,input);
                 var save=ButtonFor("Save"); save.DialogResult=DialogResult.OK; Append(grid,save);

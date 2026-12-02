@@ -180,6 +180,7 @@ impl Drop for Stream {
 pub struct Microphone {
     capture: IAudioCaptureClient,
     _stream: Stream,
+    aec_active: bool,
 }
 pub struct MicrophonePacket {
     pub first_frame: u64,
@@ -188,45 +189,65 @@ pub struct MicrophonePacket {
     pub discontinuity: bool,
 }
 impl Microphone {
-    /// Enable Windows communications AEC only on a deliberate speaker-mode join.
-    /// A device without verifiable AEC returns an error when cancellation is requested.
+    /// Enable Windows communications AEC when requested and supported by the endpoint.
+    /// If the device exposes no controllable AEC effect, fall back cleanly to raw capture
+    /// so the microphone remains usable and report `echo_cancellation_active() == false`.
     pub fn open(
         device_id: Option<&str>,
         echo_cancellation: bool,
         render_id: Option<&str>,
     ) -> Result<Self> {
-        let stream = Stream::open(Direction::Microphone, device_id, echo_cancellation)?;
-        if echo_cancellation {
-            let manager: IAudioEffectsManager = unsafe { stream.client.GetService() }
-                .context("microphone exposes no controllable audio effects")?;
-            let effect =
-                aec(&manager)?.context("microphone does not offer acoustic echo cancellation")?;
-            if effect.state != AUDIO_EFFECT_STATE_ON {
-                ensure!(
-                    effect.canSetState.as_bool(),
-                    "microphone echo cancellation cannot be enabled"
-                );
-                unsafe { manager.SetAudioEffectState(AEC, AUDIO_EFFECT_STATE_ON) }?;
-            }
-            if let Some(id) = render_id {
-                let selected = endpoint(Direction::Playback, Some(id))?;
-                let render_id = owned_string(unsafe { selected.GetId() }?)?;
-                let control: IAcousticEchoCancellationControl =
-                    unsafe { stream.client.GetService() }
-                        .context("cannot select echo reference on this device")?;
-                unsafe { control.SetEchoCancellationRenderEndpoint(&HSTRING::from(render_id)) }?;
-            }
-            ensure!(
-                aec(&manager)?.is_some_and(|e| e.state == AUDIO_EFFECT_STATE_ON),
-                "echo cancellation did not activate"
-            );
+        if echo_cancellation
+            && let Ok(stream) = Self::open_with_aec(device_id, render_id)
+        {
+            return Ok(stream);
         }
+        let stream = Stream::open(Direction::Microphone, device_id, false)?;
         let capture = unsafe { stream.client.GetService() }?;
         unsafe { stream.client.Start() }?;
         Ok(Self {
             capture,
             _stream: stream,
+            aec_active: false,
         })
+    }
+
+    fn open_with_aec(device_id: Option<&str>, render_id: Option<&str>) -> Result<Self> {
+        let stream = Stream::open(Direction::Microphone, device_id, true)?;
+        let manager: IAudioEffectsManager = unsafe { stream.client.GetService() }
+            .context("microphone exposes no controllable audio effects")?;
+        let effect =
+            aec(&manager)?.context("microphone does not offer acoustic echo cancellation")?;
+        if effect.state != AUDIO_EFFECT_STATE_ON {
+            ensure!(
+                effect.canSetState.as_bool(),
+                "microphone echo cancellation cannot be enabled"
+            );
+            unsafe { manager.SetAudioEffectState(AEC, AUDIO_EFFECT_STATE_ON) }?;
+        }
+        if let Some(id) = render_id {
+            let selected = endpoint(Direction::Playback, Some(id))?;
+            let render_id = owned_string(unsafe { selected.GetId() }?)?;
+            let control: IAcousticEchoCancellationControl =
+                unsafe { stream.client.GetService() }
+                    .context("cannot select echo reference on this device")?;
+            unsafe { control.SetEchoCancellationRenderEndpoint(&HSTRING::from(render_id)) }?;
+        }
+        ensure!(
+            aec(&manager)?.is_some_and(|e| e.state == AUDIO_EFFECT_STATE_ON),
+            "echo cancellation did not activate"
+        );
+        let capture = unsafe { stream.client.GetService() }?;
+        unsafe { stream.client.Start() }?;
+        Ok(Self {
+            capture,
+            _stream: stream,
+            aec_active: true,
+        })
+    }
+
+    pub fn echo_cancellation_active(&self) -> bool {
+        self.aec_active
     }
     pub fn read(&mut self) -> Result<Option<MicrophonePacket>> {
         unsafe {

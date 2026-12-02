@@ -18,7 +18,7 @@ namespace Noise.Desktop
         readonly EntryButton serverPaneMenu = new EntryButton { Text = "Server", ServerChevron = true, UseMnemonic = false };
         readonly Label serverOnlineCount = LabelFor("");
         readonly Label identityRole = LabelFor("");
-        readonly PictureBox identityAvatar = new PictureBox { Size = new Size(30, 30), Anchor = AnchorStyles.Left, Margin = Padding.Empty, AccessibleName = "Your avatar" };
+        readonly PictureBox identityAvatar = new PictureBox { Size = Dpi.Sz(30, 30), Anchor = AnchorStyles.Left, Margin = Padding.Empty, AccessibleName = "Your avatar" };
         TreeNode hoveredChannelNode;
         ChannelSection[] sections = new ChannelSection[0];
         Channel[] availableChannels = new Channel[0];
@@ -37,7 +37,7 @@ namespace Noise.Desktop
             var face = new Font(Font.FontFamily, headingStyle ? 11.5f : 8.5f, FontStyle.Bold);
             label.Font = face;
             label.Disposed += (s, e) => face.Dispose();
-            label.Margin = new Padding(0, headingStyle ? 5 : 12, 0, 6);
+            label.Margin = Dpi.Pad(0, headingStyle ? 5 : 12, 0, 6);
             if (!headingStyle) label.Tag = "muted";
             return label;
         }
@@ -63,13 +63,13 @@ namespace Noise.Desktop
             var side = Grid(1, 4);
             side.Tag = "sidebar"; side.Padding = Padding.Empty; side.Margin = Padding.Empty;
             side.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            side.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            side.RowStyles.Add(new RowStyle(SizeType.Absolute, Dpi.S(44)));
             side.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             side.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             side.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             var serverHeader = Grid(2, 1);
-            serverHeader.Tag = "sidebar"; serverHeader.Margin = Padding.Empty; serverHeader.Padding = new Padding(8, 0, 12, 1);
+            serverHeader.Tag = "sidebar"; serverHeader.Margin = Padding.Empty; serverHeader.Padding = Dpi.Pad(8, 0, 12, 1);
             serverHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             serverHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             serverHeader.Paint += (s, e) => {
@@ -78,20 +78,20 @@ namespace Noise.Desktop
                     e.Graphics.DrawLine(pen, 0, serverHeader.Height - 1, serverHeader.Width, serverHeader.Height - 1);
             };
             serverPaneMenu.TextAlign = ContentAlignment.MiddleLeft; serverPaneMenu.Tag = "switch";
-            serverPaneMenu.Dock = DockStyle.Fill; serverPaneMenu.AutoSize = false; serverPaneMenu.Height = 30;
-            serverPaneMenu.Margin = new Padding(0, 6, 4, 6); serverPaneMenu.Padding = Padding.Empty;
+            serverPaneMenu.Dock = DockStyle.Fill; serverPaneMenu.AutoSize = false; serverPaneMenu.Height = Dpi.S(30);
+            serverPaneMenu.Margin = Dpi.Pad(0, 6, 4, 6); serverPaneMenu.Padding = Padding.Empty;
             serverPaneMenu.Font = fontSubTitle; serverPaneMenu.Cursor = Cursors.Hand;
             serverPaneMenu.Click += (s, e) => ShowCurrentServerMenu(serverPaneMenu);
             serverOnlineCount.Font = fontMicro; serverOnlineCount.Tag = "muted";
-            serverOnlineCount.Anchor = AnchorStyles.Right; serverOnlineCount.Margin = new Padding(4, 0, 0, 0);
+            serverOnlineCount.Anchor = AnchorStyles.Right; serverOnlineCount.Margin = Dpi.Pad(4, 0, 0, 0);
             serverHeader.Controls.Add(serverPaneMenu, 0, 0);
             serverHeader.Controls.Add(serverOnlineCount, 1, 0);
             side.Controls.Add(serverHeader, 0, 0);
 
-            var channelWrap = new Panel { Dock = DockStyle.Fill, Tag = "sidebar", Padding = new Padding(8, 8, 8, 4), Margin = Padding.Empty };
+            var channelWrap = new BufferedPanel { Dock = DockStyle.Fill, Tag = "sidebar", Padding = Dpi.Pad(8, 8, 8, 4), Margin = Padding.Empty };
             channels.Dock = DockStyle.Fill; channels.Tag = "sidebar";
             channels.ShowLines = false; channels.ShowRootLines = false;
-            channels.HideSelection = false; channels.FullRowSelect = true; channels.Indent = 12; channels.ItemHeight = 30;
+            channels.HideSelection = false; channels.FullRowSelect = true; channels.Indent = Dpi.S(12); channels.ItemHeight = Dpi.S(30);
             channels.AccessibleName = "Channels grouped by section"; channels.DrawMode = TreeViewDrawMode.OwnerDrawAll;
             channels.DrawNode += DrawChannel;
             channels.MouseMove += (s, e) => {
@@ -101,36 +101,40 @@ namespace Noise.Desktop
             channels.MouseLeave += (s, e) => {
                 if (hoveredChannelNode != null) { hoveredChannelNode = null; channels.Invalidate(); }
             };
-            channels.HandleCreated += (s, e) => { if (palette != null) ThemeScroll(channels.Handle, palette); };
+            channels.HandleCreated += (s, e) => {
+                Dpi.EnableTreeDoubleBuffer(channels);
+                if (palette != null) ThemeScroll(channels.Handle, palette);
+            };
             channelWrap.Controls.Add(channels);
             side.Controls.Add(channelWrap, 0, 1);
 
             side.Controls.Add(BuildVoiceDock(), 0, 2);
 
             var me = Grid(3, 1); me.Tag = "self-strip"; me.AutoSize = true;
-            me.Margin = Padding.Empty; me.Padding = new Padding(10, 8, 8, 8);
+            me.Margin = Padding.Empty; me.Padding = Dpi.Pad(10, 8, 8, 8);
             me.Paint += (s, e) => {
                 if (palette == null) return;
                 using (var pen = new Pen(palette.Hairline)) e.Graphics.DrawLine(pen, 0, 0, me.Width, 0);
             };
-            me.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36));
+            me.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Dpi.S(36)));
             me.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            me.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 30));
+            me.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Dpi.S(30)));
             identityAvatar.Paint += (s, e) => {
                 if (palette == null) return;
                 e.Graphics.Clear(palette.SelfStrip);
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                DrawAvatar(e.Graphics, new Rectangle(0, 1, 28, 28), currentMember);
+                int avD = Dpi.S(28);
+                DrawAvatar(e.Graphics, new Rectangle(0, Dpi.S(1), avD, avD), currentMember);
                 if (currentMember != null) {
-                    using (var ring = new SolidBrush(palette.SelfStrip)) e.Graphics.FillEllipse(ring, 19, 20, 11, 11);
-                    using (var dot = new SolidBrush(palette.Voice)) e.Graphics.FillEllipse(dot, 21, 22, 7, 7);
+                    using (var ring = new SolidBrush(palette.SelfStrip)) e.Graphics.FillEllipse(ring, Dpi.S(19), Dpi.S(20), Dpi.S(11), Dpi.S(11));
+                    using (var dot = new SolidBrush(palette.Voice)) e.Graphics.FillEllipse(dot, Dpi.S(21), Dpi.S(22), Dpi.S(7), Dpi.S(7));
                 }
             };
             var selfMeta = Grid(1, 2); selfMeta.Tag = "self-strip"; selfMeta.AutoSize = true;
-            selfMeta.Dock = DockStyle.Fill; selfMeta.Margin = Padding.Empty; selfMeta.Padding = new Padding(0, 0, 4, 0);
+            selfMeta.Dock = DockStyle.Fill; selfMeta.Margin = Padding.Empty; selfMeta.Padding = Dpi.Pad(0, 0, 4, 0);
             selfMeta.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            selfMeta.RowStyles.Add(new RowStyle(SizeType.Absolute, 17));
-            selfMeta.RowStyles.Add(new RowStyle(SizeType.Absolute, 16));
+            selfMeta.RowStyles.Add(new RowStyle(SizeType.Absolute, Dpi.S(17)));
+            selfMeta.RowStyles.Add(new RowStyle(SizeType.Absolute, Dpi.S(16)));
             identity.AutoEllipsis = true; identity.AutoSize = false; identity.Dock = DockStyle.Fill;
             identity.Margin = Padding.Empty; identity.TextAlign = ContentAlignment.BottomLeft; identity.Font = fontCompactBold;
             identityRole.AutoEllipsis = true; identityRole.AutoSize = false; identityRole.Dock = DockStyle.Fill;
@@ -138,6 +142,11 @@ namespace Noise.Desktop
             identityRole.Font = fontMicro; identityRole.Tag = "muted";
             selfMeta.Controls.Add(identity, 0, 0);
             selfMeta.Controls.Add(identityRole, 0, 1);
+            identityAvatar.Cursor = identity.Cursor = identityRole.Cursor = Cursors.Hand;
+            EventHandler openSelfProfile = (s, e) => { if (currentMember != null) ShowMemberProfile(currentMember, identityAvatar); };
+            identityAvatar.Click += openSelfProfile;
+            identity.Click += openSelfProfile;
+            identityRole.Click += openSelfProfile;
             me.Controls.Add(identityAvatar, 0, 0);
             me.Controls.Add(selfMeta, 1, 0);
             ConfigureGear(settingsButton);
@@ -168,32 +177,36 @@ namespace Noise.Desktop
             using (var brush = new SolidBrush(channels.BackColor)) e.Graphics.FillRectangle(brush, row);
 
             if (participant != null) {
-                int guideX = 16;
+                int guideX = Dpi.S(16);
                 using (var guide = new Pen(palette.Hairline)) e.Graphics.DrawLine(guide, guideX, row.Top, guideX, row.Bottom);
-                var pill = new Rectangle(guideX + 7, row.Top + 2, Math.Max(1, row.Width - guideX - 9), row.Height - 4);
-                if (hovered && pill.Width > 12)
-                    using (var path = Rounded(pill, 10))
+                var pill = new Rectangle(guideX + Dpi.S(7), row.Top + Dpi.S(2), Math.Max(1, row.Width - guideX - Dpi.S(9)), row.Height - Dpi.S(4));
+                if (hovered && pill.Width > Dpi.S(12))
+                    using (var path = Rounded(pill, Dpi.S(10)))
                     using (var fill = new SolidBrush(Palette.Mix(channels.BackColor, palette.Text, .04))) e.Graphics.FillPath(fill, path);
-                int avX = guideX + 12, avY = y + (row.Height - 18) / 2;
+                int avD = Dpi.S(18);
+                int avX = guideX + Dpi.S(12), avY = y + (row.Height - avD) / 2;
                 bool streaming = MemberIsStreaming(participant.member_id);
-                bool selfMuted = participant.member_id == ownMemberId && (muted || deafened);
-                DrawAvatar(e.Graphics, new Rectangle(avX, avY, 18, 18), participant);
+                bool isSelf = participant.member_id == ownMemberId;
+                bool selfMuted = isSelf && (muted || deafened);
+                bool localMuted = !isSelf && GetUserVolume(participant.member_id) == 0;
+                DrawAvatar(e.Graphics, new Rectangle(avX, avY, avD, avD), participant);
                 if (streaming) {
-                    using (var ring = new Pen(palette.Voice, 1.5f)) e.Graphics.DrawEllipse(ring, avX - 1, avY - 1, 20, 20);
+                    using (var ring = new Pen(palette.Voice, Dpi.Sf(1.5f))) e.Graphics.DrawEllipse(ring, avX - 1, avY - 1, avD + 2, avD + 2);
                 }
-                int rightSpace = streaming ? 42 : selfMuted ? 22 : 6;
+                int rightSpace = streaming ? Dpi.S(42) : (selfMuted || localMuted) ? Dpi.S(22) : Dpi.S(6);
                 TextRenderer.DrawText(e.Graphics, participant.display_name, fontSmall,
-                    new Rectangle(avX + 25, y, Math.Max(1, row.Width - (avX + 25) - rightSpace), row.Height),
+                    new Rectangle(avX + Dpi.S(25), y, Math.Max(1, row.Width - (avX + Dpi.S(25)) - rightSpace), row.Height),
                     streaming ? palette.Text : palette.TextSecondary,
                     TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
                 if (streaming) {
-                    var badge = new Rectangle(row.Right - 38, y + (row.Height - 15) / 2, 32, 15);
-                    using (var bp = Rounded(badge, 6))
+                    var badge = new Rectangle(row.Right - Dpi.S(38), y + (row.Height - Dpi.S(15)) / 2, Dpi.S(32), Dpi.S(15));
+                    using (var bp = Rounded(badge, Dpi.S(6)))
                     using (var bf = new SolidBrush(Palette.Mix(channels.BackColor, palette.Stream, .18))) e.Graphics.FillPath(bf, bp);
                     TextRenderer.DrawText(e.Graphics, "LIVE", fontTag, badge, palette.Stream,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-                } else if (selfMuted) {
-                    StudioIcons.Draw(e.Graphics, "mic-off", new Rectangle(row.Right - 19, y + (row.Height - 12) / 2, 12, 12), palette.Danger, 1.8f);
+                } else if (localMuted || selfMuted) {
+                    int ic = Dpi.S(12);
+                    StudioIcons.Draw(e.Graphics, localMuted ? "speaker-off" : "mic-off", new Rectangle(row.Right - ic - Dpi.S(7), y + (row.Height - ic) / 2, ic, ic), palette.Danger, Dpi.Sf(1.8f));
                 }
                 if (focused) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(row, -1, -1), palette.Muted, channels.BackColor);
                 return;
@@ -201,7 +214,7 @@ namespace Noise.Desktop
 
             if (channel == null) {
                 // Section header (uppercase group label like TEXT / VOICE)
-                var textRect = new Rectangle(8, y + 6, Math.Max(1, row.Width - 12), Math.Max(1, row.Height - 8));
+                var textRect = new Rectangle(Dpi.S(8), y + Dpi.S(6), Math.Max(1, row.Width - Dpi.S(12)), Math.Max(1, row.Height - Dpi.S(8)));
                 string title = e.Node.Text.ToUpperInvariant();
                 if (!e.Node.IsExpanded) title = "› " + title;
                 TextRenderer.DrawText(e.Graphics, title, fontSection, textRect, palette.Muted,
@@ -211,30 +224,30 @@ namespace Noise.Desktop
             }
 
             var itemRect = new Rectangle(0, y + 1, Math.Max(1, row.Width - 1), row.Height - 2);
-            if (chosen && itemRect.Width > 14) {
-                using (var path = Rounded(itemRect, 10))
+            if (chosen && itemRect.Width > Dpi.S(14)) {
+                using (var path = Rounded(itemRect, Dpi.S(10)))
                 using (var brush = new SolidBrush(palette.Elevated)) e.Graphics.FillPath(brush, path);
                 using (var bar = new SolidBrush(palette.Accent))
-                using (var pill = Rounded(new Rectangle(0, itemRect.Top + 5, 3, Math.Max(6, itemRect.Height - 10)), 3))
+                using (var pill = Rounded(new Rectangle(0, itemRect.Top + Dpi.S(5), Dpi.S(3), Math.Max(Dpi.S(6), itemRect.Height - Dpi.S(10))), Dpi.S(3)))
                     e.Graphics.FillPath(bar, pill);
-            } else if (hovered && itemRect.Width > 14) {
-                using (var path = Rounded(itemRect, 10))
+            } else if (hovered && itemRect.Width > Dpi.S(14)) {
+                using (var path = Rounded(itemRect, Dpi.S(10)))
                 using (var brush = new SolidBrush(Palette.Mix(channels.BackColor, palette.Text, .045))) e.Graphics.FillPath(brush, path);
             }
 
-            int x = 9;
+            int x = Dpi.S(9), chIcon = Dpi.S(15);
             Color iconColor = inVoice ? palette.Voice : chosen ? palette.Text : palette.Muted;
-            DrawChannelIcon(e.Graphics, new Rectangle(x, y + (row.Height - 15) / 2, 15, 15), channel, iconColor);
-            x += 23;
+            DrawChannelIcon(e.Graphics, new Rectangle(x, y + (row.Height - chIcon) / 2, chIcon, chIcon), channel, iconColor);
+            x += Dpi.S(23);
             int voiceOccupants = inVoice ? VoiceParticipants().Count : 0;
-            int right = voiceOccupants > 0 ? 24 : 8;
+            int right = voiceOccupants > 0 ? Dpi.S(24) : Dpi.S(8);
             TextRenderer.DrawText(e.Graphics, e.Node.Text, chosen ? fontBodyBold : Font,
                 new Rectangle(x, y, Math.Max(1, row.Width - x - right), row.Height),
                 chosen || inVoice ? palette.Text : palette.TextSecondary,
                 TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
             if (voiceOccupants > 0) {
                 TextRenderer.DrawText(e.Graphics, voiceOccupants.ToString(), fontMicro,
-                    new Rectangle(row.Right - 22, y, 16, row.Height), palette.Muted,
+                    new Rectangle(row.Right - Dpi.S(22), y, Dpi.S(16), row.Height), palette.Muted,
                     TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             }
             if (focused) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(row, -1, -1), palette.Muted, channels.BackColor);
@@ -266,7 +279,8 @@ namespace Noise.Desktop
             // Keep selection, expansion and scroll positions during periodic presence refresh.
             string signature=new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(new {
                 sections=sections.Select(s=>new {s.section_id,s.name}),
-                channels=listing.channels.Where(c=>c.accessible).Select(c=>new {c.channel_id,c.name,c.kind,c.section_id,c.icon_hash})
+                channels=listing.channels.Where(c=>c.accessible).Select(c=>new {c.channel_id,c.name,c.kind,c.section_id,c.icon_hash}),
+                dms=(listing.dms ?? new DmChannel[0]).Select(d=>new {d.channel_id,d.peer_id,d.peer_name})
             });
             if(signature==navSignature)return;
             var collapsed=new HashSet<string>(channels.Nodes.Cast<TreeNode>().Where(n=>n.Tag==null && !n.IsExpanded).Select(n=>n.Name));
@@ -287,6 +301,15 @@ namespace Noise.Desktop
                 add(group.Nodes,inSection);
                 if(!collapsed.Contains(group.Name)) group.Expand();
             }
+            if(listing.dms!=null && listing.dms.Length>0) {
+                var dmGroup=channels.Nodes.Add("dms","Direct Messages");
+                var dmItems=listing.dms.Select(d=>new Channel {
+                    channel_id=d.channel_id, kind="text", name=d.peer_name ?? "Direct Message",
+                    accessible=true, @private=true, is_dm=true, peer_id=d.peer_id
+                });
+                add(dmGroup.Nodes,dmItems);
+                if(!collapsed.Contains(dmGroup.Name)) dmGroup.Expand();
+            }
             navSignature=signature;
         }
         static string ImageKey(bool member,long id,string hash) {
@@ -295,7 +318,7 @@ namespace Noise.Desktop
         Bitmap SavedImage(bool member,long id,string hash) {
             Bitmap found; return hash!=null && images.TryGetValue(ImageKey(member,id,hash),out found) ? found : null;
         }
-        async Task RefreshWorkspaceImages()
+        async Task<bool> RefreshWorkspaceImages()
         {
             var wanted=new Dictionary<string,object>();
             foreach(var m in directory.Values.OrderByDescending(m=>m.member_id==ownMemberId))
@@ -303,21 +326,24 @@ namespace Noise.Desktop
                     wanted[ImageKey(true,m.member_id,m.avatar_hash)]=new {op="get_member_avatar",member_id=m.member_id};
             foreach(var c in availableChannels.Where(c=>c.accessible && !String.IsNullOrEmpty(c.icon_hash)))
                 wanted[ImageKey(false,c.channel_id,c.icon_hash)]=new {op="get_channel_icon",channel_id=c.channel_id};
+            bool changed=false;
             foreach(var key in images.Keys.Where(key=>!wanted.ContainsKey(key)).ToArray()) {
-                images[key].Dispose(); images.Remove(key);
+                images[key].Dispose(); images.Remove(key); changed=true;
             }
             var path=membership;
             foreach(var pair in wanted.Where(p=>!images.ContainsKey(p.Key)).Take(12)) {
-                if(path!=membership || IsDisposed) return;
+                if(path!=membership || IsDisposed) return changed;
                 ImageReply reply;
                 try {reply=await client.Call<ImageReply>(path,"account",pair.Value);}
                 catch(SessionEnded){throw;}
                 catch(IOException){continue;} // Fall back to the default icon if access or connectivity changed during refresh.
-                if(path!=membership || IsDisposed) return;
-                if(reply!=null && reply.hash!=null && pair.Key.EndsWith("/"+reply.hash,StringComparison.Ordinal) && reply.rgba!=null)
-                    images[pair.Key]=FromRgba(reply.rgba);
+                if(path!=membership || IsDisposed) return changed;
+                if(reply!=null && reply.hash!=null && pair.Key.EndsWith("/"+reply.hash,StringComparison.Ordinal) && reply.rgba!=null) {
+                    images[pair.Key]=FromRgba(reply.rgba); changed=true;
+                }
             }
-            rtfAvatars.Clear();
+            if(changed) rtfAvatars.Clear();
+            return changed;
         }
         static Bitmap FromRgba(string rgba) {
             byte[] data=Convert.FromBase64String(rgba);
@@ -340,8 +366,9 @@ namespace Noise.Desktop
             images.Clear(); rtfAvatars.Clear();
         }
         void ClearWorkspace() {
+            CloseMemberProfile();
             DisposeWorkspaceImages(); sections=new ChannelSection[0]; availableChannels=new Channel[0]; directory.Clear();
-            navSignature=null; identityAvatar.Invalidate();
+            navSignature=null; lastStageSignature=null; lastRosterVisualSignature=null; identityAvatar.Invalidate();
         }
         void RefreshWorkspaceColors() {
             rtfAvatars.Clear(); lastHistoryRtf=null; channels.Invalidate(); onlineTree.Invalidate(); tiles.Invalidate(true); identityAvatar.Invalidate();
@@ -376,6 +403,10 @@ namespace Noise.Desktop
                 g.InterpolationMode=InterpolationMode.HighQualityBicubic;
                 g.DrawImage(img??portraits,bounds,sourceRect,GraphicsUnit.Pixel);
             } finally { g.Restore(state); }
+            if(speakingMembers.Contains(member.member_id) && bounds.Width>=14) {
+                using(var ring=new Pen(Color.FromArgb(59,165,93),Dpi.Sf(2f)))
+                    g.DrawEllipse(ring, bounds.X+1, bounds.Y+1, Math.Max(1,bounds.Width-2), Math.Max(1,bounds.Height-2));
+            }
         }
         static string RtfText(string text) {
             var result=new StringBuilder();
@@ -394,14 +425,15 @@ namespace Noise.Desktop
             if(member==null) return "";
             string key=member.member_id+"/"+member.display_name+"/"+member.avatar_hash, pic;
             if(rtfAvatars.TryGetValue(key,out pic)) return pic;
-            using(var bmp=new Bitmap(32,32,PixelFormat.Format24bppRgb))
+            int px=Dpi.S(32);
+            using(var bmp=new Bitmap(px,px,PixelFormat.Format24bppRgb))
             using(var g=Graphics.FromImage(bmp))
             using(var stream=new MemoryStream()) {
-                g.Clear(palette.Canvas); DrawAvatar(g,new Rectangle(0,0,32,32),member);
+                g.Clear(palette.Canvas); DrawAvatar(g,new Rectangle(0,0,px,px),member);
                 bmp.Save(stream,ImageFormat.Bmp);
                 // RTF expects a DIB without the 14-byte BMP file header.
                 var data=stream.ToArray();
-                pic=@"{\pict\dibitmap0\picw32\pich32\picwgoal420\pichgoal420 "+
+                pic=@"{\pict\dibitmap0\picw"+px+@"\pich"+px+@"\picwgoal420\pichgoal420 "+
                     BitConverter.ToString(data,14).Replace("-","")+"} ";
                 rtfAvatars[key]=pic; return pic;
             }
@@ -420,6 +452,7 @@ namespace Noise.Desktop
             var fileLabels = new List<Attachment>();
             int count=0;
             DateTime? lastDay=null;
+            var msgBySeq = page.messages.ToDictionary(m => m.seq);
             foreach(var m in page.messages) {
                 if(m.expires_at_ms<=page.server_time_ms+checkedPage.ElapsedMilliseconds)continue;
                 var created=DateTimeOffset.FromUnixTimeMilliseconds(m.created_at_ms).LocalDateTime;
@@ -433,13 +466,24 @@ namespace Noise.Desktop
                     rtf.Append(@"\par ");
                 }
                 count++;
+                if(m.reply_to_seq.HasValue) {
+                    Message quoted;
+                    string qWho="Message", qTxt="#"+m.reply_to_seq.Value;
+                    if(msgBySeq.TryGetValue(m.reply_to_seq.Value, out quoted)) {
+                        Member qa=null; if(quoted.author_id.HasValue) directory.TryGetValue(quoted.author_id.Value, out qa);
+                        qWho=qa==null ? "Former member" : qa.display_name;
+                        qTxt=String.IsNullOrEmpty(quoted.body) ? "[attachment]" : (quoted.body.Length>70 ? quoted.body.Substring(0,70)+"…" : quoted.body);
+                    }
+                    rtf.Append(@"\pard\ql\li600\sa20\cf2\fs16 ").Append(RtfText("↩ " + qWho + ": " + qTxt)).Append(@"\par ");
+                }
                 Member author=null;if(m.author_id.HasValue)directory.TryGetValue(m.author_id.Value,out author);
                 string role=FormatRoleLabel(author);
                 rtf.Append(@"\pard\ql\tx600\sa20\cf1\fs20 ").Append(RtfAvatar(author)).Append(@"\tab\b ")
                     .Append(RtfText(author==null ? "Former member" : author.display_name)).Append(@"\b0 ");
                 if(!String.IsNullOrEmpty(role)) rtf.Append(@" \cf2\fs17 ").Append(RtfText(role));
-                rtf.Append(@"  \cf3\fs17 ").Append(RtfText(created.ToString("HH:mm")))
-                    .Append(@"\par\pard\ql\li600\sa180\cf4\fs20 ").Append(RtfText(m.body));
+                rtf.Append(@"  \cf3\fs17 ").Append(RtfText(created.ToString("HH:mm")));
+                if(m.edited_at_ms.HasValue) rtf.Append(@" \cf2\fs16 (edited)");
+                rtf.Append(@"\par\pard\ql\li600\sa140\cf4\fs20 ").Append(RtfText(m.body));
                 foreach(var file in m.attachments) {
                     ChatPreview preview;
                     if(chatPreviews.TryGetValue(file.attachment_id, out preview) && !String.IsNullOrEmpty(preview.Rtf))
@@ -448,6 +492,12 @@ namespace Noise.Desktop
                         .Append(FileLabelToken(fileLabels.Count)).Append(@"}   \cf3 ")
                         .Append(RtfText(FormatBytes(file.size_bytes))).Append(" }");
                     fileLabels.Add(file);
+                }
+                if(m.reactions!=null && m.reactions.Length>0) {
+                    rtf.Append(@"\line ");
+                    foreach(var r in m.reactions) {
+                        rtf.Append(@"{\highlight5\cf1\fs17  ").Append(RtfText(r.emoji + " " + r.count)).Append(" } ");
+                    }
                 }
             }
             if(count==0)rtf.Append(@"\pard\ql\cf2\fs20 No messages on this page.");
@@ -474,7 +524,7 @@ namespace Noise.Desktop
         {
             readonly ChatForm app;
             readonly TableLayoutPanel rail=Stack(), page=Stack();
-            readonly Panel scroll=new Panel { Dock=DockStyle.Fill, AutoScroll=true, Padding=new Padding(20,12,22,18) };
+            readonly Panel scroll=new BufferedPanel { Dock=DockStyle.Fill, AutoScroll=true, Padding=Dpi.Pad(20,12,22,18) };
             readonly Label feedback=LabelFor("");
             readonly Dictionary<string,Button> links=new Dictionary<string,Button>();
             string active;
@@ -488,19 +538,20 @@ namespace Noise.Desktop
             {
                 this.app=app; Font=app.Font; Text="Settings · Noise"; Icon=app.Icon;
                 FormBorderStyle=FormBorderStyle.None; ShowInTaskbar=false; StartPosition=FormStartPosition.CenterParent;
-                ClientSize=new Size(680,484); AutoScaleMode=AutoScaleMode.Font; Padding=new Padding(1);
+                AutoScaleMode=AutoScaleMode.None; ClientSize=Dpi.Sz(680,484); Padding=new Padding(1);
+                DoubleBuffered=true;
                 var layout=Grid(2,3);
-                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,145)); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-                layout.RowStyles.Add(new RowStyle(SizeType.Absolute,52));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-                layout.RowStyles.Add(new RowStyle(SizeType.Absolute,27));
-                var top=Grid(2,1); top.Tag="bar";top.Margin=Padding.Empty;top.Padding=new Padding(15,4,8,4);
-                top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100)); top.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,38));
+                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,Dpi.S(145))); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute,Dpi.S(52)));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute,Dpi.S(27)));
+                var top=Grid(2,1); top.Tag="bar";top.Margin=Padding.Empty;top.Padding=Dpi.Pad(15,4,8,4);
+                top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100)); top.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,Dpi.S(38)));
                 top.Controls.Add(app.WorkspaceLabel("Settings",true),0,0);
                 var done=WindowButton("Close settings","\uE8BB");
-                done.Click+=(s,e)=>Close();done.Size=new Size(32,32);done.Dock=DockStyle.None;done.Anchor=AnchorStyles.Right;
+                done.Click+=(s,e)=>Close();done.Size=Dpi.Sz(32,32);done.Dock=DockStyle.None;done.Anchor=AnchorStyles.Right;
                 top.Controls.Add(done,1,0);CancelButton=done;
                 layout.Controls.Add(top,0,0);layout.SetColumnSpan(top,2);
-                var side=new Panel {Dock=DockStyle.Fill, Tag="rail",Padding=new Padding(10,8,8,10),Margin=Padding.Empty,AutoScroll=true};
+                var side=new BufferedPanel {Dock=DockStyle.Fill, Tag="rail",Padding=Dpi.Pad(10,8,8,10),Margin=Padding.Empty,AutoScroll=true};
                 side.Controls.Add(rail); layout.Controls.Add(side,0,1); layout.SetRowSpan(side,2);
                 if(app.currentMember!=null)AddLink("Profile");
                 AddLink("Themes");
@@ -513,7 +564,7 @@ namespace Noise.Desktop
                 }
                 scroll.HandleCreated+=(s,e)=>ThemeScroll(scroll.Handle,app.palette);
                 scroll.Controls.Add(page); layout.Controls.Add(scroll,1,1);
-                feedback.AutoSize=false; feedback.Dock=DockStyle.Fill;feedback.Margin=new Padding(20,0,12,1);
+                feedback.AutoSize=false; feedback.Dock=DockStyle.Fill;feedback.Margin=Dpi.Pad(20,0,12,1);
                 feedback.TextAlign=ContentAlignment.MiddleLeft;feedback.AccessibleName="Settings status";feedback.Tag="muted";
                 layout.Controls.Add(feedback,1,2);
                 Controls.Add(layout); FormClosing+=(s,e)=>{if(saving)e.Cancel=true;};
@@ -523,19 +574,19 @@ namespace Noise.Desktop
             }
             void RoundCorners() {
                 if(Width<20||Height<20)return;
-                using(var path=Rounded(new Rectangle(0,0,Width,Height),18)) {
+                using(var path=Rounded(new Rectangle(0,0,Width,Height),Dpi.S(18))) {
                     var previous=Region;Region=new Region(path);if(previous!=null)previous.Dispose();
                 }
             }
             protected override void OnPaint(PaintEventArgs e) {
                 base.OnPaint(e);
                 if(Width<20||Height<20)return;
-                using(var path=Rounded(new Rectangle(0,0,Width-1,Height-1),18))
+                using(var path=Rounded(new Rectangle(0,0,Width-1,Height-1),Dpi.S(18)))
                 using(var pen=new Pen(app.palette.Line)) e.Graphics.DrawPath(pen,path);
             }
             void AddLink(string name)
             {
-                var b=ButtonFor(name); b.UseMnemonic=false; b.AutoSize=false; b.Height=32; b.Dock=DockStyle.Top;
+                var b=ButtonFor(name); b.UseMnemonic=false; b.AutoSize=false; b.Height=Dpi.S(32); b.Dock=DockStyle.Top;
                 b.TextAlign=ContentAlignment.MiddleLeft;b.Click+=(s,e)=>ShowPage(name); links[name]=b; Append(rail,b);
             }
             void ShowPage(string name)
@@ -558,11 +609,11 @@ namespace Noise.Desktop
                 page.ResumeLayout(true); app.PaintControls(this,app.palette.Canvas);
             }
             void MediaPage() {
-                var sections=new FlowLayoutPanel {AutoSize=true,Dock=DockStyle.Top,Margin=new Padding(0,0,0,8),AccessibleName="Voice and sharing categories"};
+                var sections=new BufferedFlowPanel {AutoSize=true,Dock=DockStyle.Top,Margin=Dpi.Pad(0,0,0,8),AccessibleName="Voice and sharing categories"};
                 foreach(string item in new[]{"Microphone","Playback","Screen sharing"}){
                     var b=ButtonFor(item);b.Tag=item==mediaPage?"media-selected":"media-tab";
                     b.AccessibleDescription=item==mediaPage?"Current category":null;
-                    b.Margin=new Padding(0,0,4,0);b.Padding=new Padding(8,3,8,3);
+                    b.Margin=Dpi.Pad(0,0,4,0);b.Padding=Dpi.Pad(8,3,8,3);
                     b.Click+=(s,e)=>{if(mediaPage==item)return;mediaPage=item;ShowPage("Voice & sharing");
                         page.Controls.OfType<FlowLayoutPanel>().First().Controls.Cast<Button>().First(x=>x.Text==item).Focus();};
                     sections.Controls.Add(b);
@@ -578,7 +629,7 @@ namespace Noise.Desktop
                 Append(page,app.WorkspaceLabel(name,false)); c.AccessibleName=name; c.Dock=DockStyle.Top; Append(page,c);
             }
             Button ActionButton(string name,bool primary) {
-                var b=ButtonFor(name); b.Margin=new Padding(0,8,4,5);if(primary)b.Tag="primary";Append(page,b);return b;
+                var b=ButtonFor(name); b.Margin=Dpi.Pad(0,8,4,5);if(primary)b.Tag="primary";Append(page,b);return b;
             }
             void Save(Button b,Func<Task> write,string message) {
                 b.Click+=(s,e)=>WriteSetting(write,message,()=>ShowPage(active),null);
@@ -608,20 +659,26 @@ namespace Noise.Desktop
             void Profile()
             {
                 var nickname=new TextBox {Text=app.currentMember.display_name,MaxLength=32};
+                string currentBio=app.currentMember.bio??"";
+                var bio=new TextBox {Text=currentBio,MaxLength=160,Multiline=true,Height=Dpi.S(64),AcceptsReturn=false};
                 var picture=new ImagePicker(app,true);
                 picture.Set(app.currentMember,null);Field("Avatar",picture);
                 Field("Server nickname",nickname);
+                Field("About me",bio);
                 var saveProfile=ActionButton("Save profile",true);
                 Action dirty=()=>{
                     bool changedImage=picture.Payload!=null && (picture.Payload.Length>0 || !String.IsNullOrEmpty(app.currentMember.avatar_hash));
-                    saveProfile.Enabled=nickname.Text.Trim().Length>0 && (nickname.Text.Trim()!=app.currentMember.display_name || changedImage);
+                    bool changedBio=bio.Text.Trim()!=currentBio.Trim();
+                    saveProfile.Enabled=nickname.Text.Trim().Length>0 && (nickname.Text.Trim()!=app.currentMember.display_name || changedImage || changedBio);
                 };
-                nickname.TextChanged+=(s,e)=>dirty();picture.ImageChanged+=(s,e)=>dirty();dirty();
+                nickname.TextChanged+=(s,e)=>dirty();bio.TextChanged+=(s,e)=>dirty();picture.ImageChanged+=(s,e)=>dirty();dirty();
                 Save(saveProfile,async()=>{
                     var patch=new Dictionary<string,object>{{"op","set_profile"}};
                     string name=NameOf(nickname);
                     if(name!=app.currentMember.display_name)patch["display_name"]=name;
                     if(picture.Payload!=null)patch["avatar_rgba"]=picture.Payload;
+                    string nextBio=bio.Text.Trim();
+                    if(nextBio!=currentBio.Trim())patch["bio"]=nextBio;
                     if(patch.Count>1)await app.client.Call<object>(app.membership,"account",patch);
                 },"Profile saved.");
             }
@@ -651,7 +708,7 @@ namespace Noise.Desktop
                     var custom=app.appearance.Themes.FirstOrDefault(t=>t.Name==name);
                     var card=new ThemeCard(app,name,Palette.For(name,custom));
                     card.TabIndex=index;card.Checked=app.appearance.Selected==name;
-                    if(index%2==0){cards.RowCount++;cards.RowStyles.Add(new RowStyle(SizeType.Absolute,98));}
+                    if(index%2==0){cards.RowCount++;cards.RowStyles.Add(new RowStyle(SizeType.Absolute,Dpi.S(98)));}
                     cards.Controls.Add(card,index%2,index/2);index++;
                     card.CheckedChanged+=(s,e)=>{
                         if(!card.Checked)return;
@@ -714,7 +771,7 @@ namespace Noise.Desktop
             void Sections()
             {
                 if(app.sections.Length>0) {
-                    var existing=new ListBox {IntegralHeight=false,Height=Math.Min(130,app.sections.Length*23+10)};
+                    var existing=new ListBox {IntegralHeight=false,Height=Math.Min(Dpi.S(130),app.sections.Length*Dpi.S(23)+Dpi.S(10))};
                     existing.Items.AddRange(app.sections);Field("Server sections",existing);
                 }
                 var name=new TextBox {MaxLength=64}; Field("New section name",name);
@@ -779,7 +836,7 @@ namespace Noise.Desktop
                     AccessibleDescription="Follow this device’s light or dark appearance";
                 }
                 Appearance=System.Windows.Forms.Appearance.Button;AutoSize=false;Dock=DockStyle.Fill;
-                Margin=new Padding(0,0,9,9);Cursor=Cursors.Hand;
+                Margin=Dpi.Pad(0,0,9,9);Cursor=Cursors.Hand;
                 SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer,true);
             }
             static void Shape(Graphics g,Rectangle bounds,Color fill,int radius, Color? stroke) {
@@ -789,24 +846,24 @@ namespace Noise.Desktop
                 }
             }
             protected override void OnPaint(PaintEventArgs e) {
-                if(Width<60||Height<70)return;
+                if(Width<Dpi.S(60)||Height<Dpi.S(70))return;
                 var g=e.Graphics;var p=app.palette;g.SmoothingMode=SmoothingMode.AntiAlias;g.Clear(Parent.BackColor);
-                Shape(g,new Rectangle(2,2,Width-5,Height-5),p.Raised,8,Checked?p.Link:p.Line);
-                if(Focused && ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(5,5,Width-11,Height-11),p.Text,p.Raised);
-                int x=11,y=11,w=Width-22,h=48;
+                Shape(g,new Rectangle(Dpi.S(2),Dpi.S(2),Width-Dpi.S(5),Height-Dpi.S(5)),p.Raised,Dpi.S(8),Checked?p.Link:p.Line);
+                if(Focused && ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(Dpi.S(5),Dpi.S(5),Width-Dpi.S(11),Height-Dpi.S(11)),p.Text,p.Raised);
+                int x=Dpi.S(11),y=Dpi.S(11),w=Width-Dpi.S(22),h=Dpi.S(48);
                 if(systemLight!=null){
-                    int half=(w-4)/2;
-                    DrawSample(g,x,y,half,h,systemLight);DrawSample(g,x+half+4,y,w-half-4,h,systemDark);
+                    int gap=Dpi.S(4), half=(w-gap)/2;
+                    DrawSample(g,x,y,half,h,systemLight);DrawSample(g,x+half+gap,y,w-half-gap,h,systemDark);
                 }else DrawSample(g,x,y,w,h,sample);
-                var caption=new Rectangle(x,y+h+3,w-20,Height-y-h-8);
+                var caption=new Rectangle(x,y+h+Dpi.S(3),w-Dpi.S(20),Height-y-h-Dpi.S(8));
                 TextRenderer.DrawText(g,Text,Font,caption,p.Text,TextFormatFlags.NoPadding|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
-                if(Checked)using(var pen=new Pen(p.Link,2)){
-                    int dx=Width-27,dy=caption.Top+caption.Height/2;g.DrawLines(pen,new[]{new Point(dx,dy),new Point(dx+3,dy+3),new Point(dx+10,dy-4)});
+                if(Checked)using(var pen=new Pen(p.Link,Dpi.Sf(2f))){
+                    int dx=Width-Dpi.S(27),dy=caption.Top+caption.Height/2;g.DrawLines(pen,new[]{new Point(dx,dy),new Point(dx+Dpi.S(3),dy+Dpi.S(3)),new Point(dx+Dpi.S(10),dy-Dpi.S(4))});
                 }
             }
             static void DrawSample(Graphics g,int x,int y,int w,int h,Palette sample) {
                 var rect=new Rectangle(x,y,w,h);
-                using(var clip=Rounded(rect,8)){
+                using(var clip=Rounded(rect,Dpi.S(8))){
                     var state=g.Save();g.SetClip(clip);
                     using(var body=new SolidBrush(sample.Canvas))g.FillRectangle(body,rect);
                     using(var side=new SolidBrush(sample.Bar))g.FillRectangle(side,x,y,w*24/100,h);
@@ -816,14 +873,15 @@ namespace Noise.Desktop
                 int[] left={5,5,29,29,29},top={11,21,11,23,33},width={14,14,28,55,37};
                 var faded=Palette.Mix(sample.Canvas,sample.Text,.24);
                 Color[] ink={sample.Accent,Palette.Mix(sample.Bar,sample.Text,.28),Palette.Mix(sample.Canvas,sample.Text,.62),faded,faded};
-                for(int i=0;i<ink.Length;i++)Shape(g,new Rectangle(x+w*left[i]/100,y+top[i],w*width[i]/100,4),ink[i],2,null);
+                int barH=Dpi.S(4), barR=Dpi.S(2);
+                for(int i=0;i<ink.Length;i++)Shape(g,new Rectangle(x+w*left[i]/100,y+Dpi.S(top[i]),w*width[i]/100,barH),ink[i],barR,null);
             }
         }
         sealed class ImagePicker : TableLayoutPanel
         {
             readonly ChatForm app;
             readonly bool avatar;
-            readonly PictureBox preview=new PictureBox {Size=new Size(40,40),Margin=new Padding(0,0,9,0)};
+            readonly PictureBox preview=new PictureBox {Size=Dpi.Sz(40,40),Margin=Dpi.Pad(0,0,9,0)};
             readonly Label error=LabelFor("");
             readonly Button clear=ButtonFor("Use default");
             Bitmap replacement;
@@ -838,10 +896,10 @@ namespace Noise.Desktop
                 ColumnCount=2;RowCount=2;Margin=Padding.Empty;AutoSizeMode=AutoSizeMode.GrowAndShrink;
                 RowStyles.Add(new RowStyle(SizeType.AutoSize));RowStyles.Add(new RowStyle(SizeType.AutoSize));
                 ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-                var actions=new FlowLayoutPanel {AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,Dock=DockStyle.Top,Margin=Padding.Empty};
+                var actions=new BufferedFlowPanel {AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,Dock=DockStyle.Top,Margin=Padding.Empty};
                 actions.Controls.Add(pick);actions.Controls.Add(clear);
                 Controls.Add(preview,0,0);SetRowSpan(preview,2);Controls.Add(actions,1,0);
-                error.AutoSize=true;error.Anchor=AnchorStyles.Left|AnchorStyles.Top;error.Tag="muted";error.Margin=new Padding(0,0,0,3);Controls.Add(error,1,1);
+                error.AutoSize=true;error.Anchor=AnchorStyles.Left|AnchorStyles.Top;error.Tag="muted";error.Margin=Dpi.Pad(0,0,0,3);Controls.Add(error,1,1);
             }
             public void Set(Member m,Channel c) {member=m;channel=c;Change(null,null);}
             public void SetKind(string kind) {if(channel!=null){channel.kind=kind;preview.Invalidate();}}
@@ -861,10 +919,11 @@ namespace Noise.Desktop
                 var bounds=preview.ClientRectangle;
                 bounds.Width--;bounds.Height--;
                 e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
-                using(var path=Rounded(bounds,12))
+                using(var path=Rounded(bounds,Dpi.S(12)))
                 using(var fill=new SolidBrush(app.palette.Raised))
                 using(var pen=new Pen(app.palette.Line)){e.Graphics.FillPath(fill,path);e.Graphics.DrawPath(pen,path);}
-                bounds.Inflate(-5,-5);
+                int pad=-Dpi.S(5);
+                bounds.Inflate(pad,pad);
                 if(replacement!=null){e.Graphics.DrawImage(replacement,bounds);return;}
                 if(avatar && member!=null) app.DrawAvatar(e.Graphics,bounds,Payload=="" ?
                     new Member {member_id=member.member_id,display_name=member.display_name}:member);

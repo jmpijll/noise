@@ -1,19 +1,40 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace Noise.Desktop
 {
     // Field names match the native product protocol.
-    internal sealed class Member { public long member_id; public long? role_id; public string display_name, username, rank, avatar_hash, role_name; public override string ToString() { return display_name; } }
+    internal sealed class Member {
+        public long member_id, joined_at;
+        public long? role_id;
+        public bool account;
+        public string display_name, username, rank, avatar_hash, role_name, bio;
+        public string[] roles;
+        public override string ToString() { return display_name; }
+    }
     internal sealed class CreatedInvite { public string url; }
-    internal sealed class DirectoryReply { public Member[] members; }
-    internal sealed class PresenceReply { public long channel; public long[] members, voice_members; public Track[] tracks; }
+    internal sealed class DirectoryReply { public Member[] members; public bool superseded, evicted_other; }
+    internal sealed class ActiveSoundboard {
+        public long clip_id, triggered_by;
+        public string name, emoji;
+        public byte track;
+        public ulong generation;
+    }
+    internal sealed class PresenceReply {
+        public long channel;
+        public long[] members, voice_members;
+        public Track[] tracks;
+        public ActiveSoundboard soundboard;
+    }
     internal sealed class VideoFormat { public int width, height, fps; }
     internal sealed class Track {
         public byte track;
@@ -35,13 +56,19 @@ namespace Noise.Desktop
         public string Label { get; set; }
         public bool Matches(Track t) { return track == t.track && generation == t.generation && member_id == t.member_id; }
     }
+    internal sealed class DmChannel {
+        public long channel_id, peer_id;
+        public string peer_name, peer_rank, peer_avatar_hash;
+    }
     internal sealed class Channel
     {
         public long channel_id;
         public string kind, name, icon_hash;
         public long? section_id;
         public bool accessible, @private;
-        public override string ToString() { return (kind == "voice" ? "Voice / " : "# ") + name; }
+        public bool is_dm;
+        public long? peer_id;
+        public override string ToString() { return (kind == "voice" ? "Voice / " : is_dm ? "@ " : "# ") + name; }
     }
     internal sealed class ChannelSection {
         public long section_id;
@@ -56,7 +83,19 @@ namespace Noise.Desktop
     }
     internal sealed class RolesReply { public ServerRole[] roles; }
     internal sealed class ImageReply { public string hash, rgba; }
-    internal sealed class ChannelReply { public Channel[] channels; public ChannelSection[] sections; }
+    internal sealed class ChannelReply { public Channel[] channels; public ChannelSection[] sections; public DmChannel[] dms; }
+    internal sealed class ServerEmoji { public long emoji_id; public string name, content_type, hash, data_b64; }
+    internal sealed class EmojiListReply { public ServerEmoji[] emojis; }
+    internal sealed class SoundboardClip {
+        public long clip_id, duration_ms;
+        public long? uploaded_by;
+        public string name, emoji;
+        public int volume;
+    }
+    internal sealed class SoundboardListReply { public SoundboardClip[] clips; }
+    internal sealed class SoundboardBeginReply { public long clip_id; }
+    internal sealed class ServerEventDto { public string kind; public long? channel_id, member_id, clip_id; }
+    internal sealed class EventsWaitReply { public ulong seq; public ServerEventDto[] events; }
     internal sealed class Attachment { public string attachment_id, filename, content_type, sha256; public long size_bytes; public bool inline; }
     internal sealed class AttachmentPolicy { public int max_attachments_per_message; public long max_file_bytes; }
     internal sealed class QueuedFile { public long id, size; public string name; }
@@ -69,12 +108,19 @@ namespace Noise.Desktop
     internal sealed class CacheNotReady : IOException {
         public CacheNotReady() : base("Connect to the host to check access to this channel.") {}
     }
+    internal sealed class ReactionSummary {
+        public string emoji;
+        public int count;
+        public long[] member_ids;
+    }
     internal sealed class Message
     {
-        public long? author_id, expires_at_ms;
+        public long message_id, seq;
+        public long? author_id, expires_at_ms, edited_at_ms, reply_to_seq;
         public long created_at_ms;
         public string body;
         public Attachment[] attachments;
+        public ReactionSummary[] reactions;
     }
     internal sealed class Page
     {
@@ -90,9 +136,119 @@ namespace Noise.Desktop
         public SessionEnded() : base("Your membership session has ended. Sign in again.") {}
     }
 
-    internal sealed class NativeClient
+    internal sealed class NativeClient : IDisposable
     {
+        sealed class ProbeReply<T>
+        {
+            public long id;
+            public bool ok;
+            public string error;
+            public T result;
+        }
+
+        sealed class ProbeSession : IDisposable
+        {
+            readonly string probe, membershipPath;
+            readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1);
+            Process child;
+            long nextId;
+            bool disposed;
+
+            public ProbeSession(string probe, string membershipPath)
+            {
+                this.probe = probe;
+                this.membershipPath = membershipPath;
+            }
+
+            void EnsureStarted()
+            {
+                if (child != null && !child.HasExited) return;
+                KillChild();
+                var start = new ProcessStartInfo(probe, "session " + Quote(membershipPath)) {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+                };
+                child = Process.Start(start);
+                child.ErrorDataReceived += (s, e) => {
+                    if (!String.IsNullOrWhiteSpace(e.Data)) DesktopLog.Write("rpc-err", e.Data);
+                };
+                child.BeginErrorReadLine();
+            }
+
+            void KillChild()
+            {
+                var p = child;
+                child = null;
+                if (p == null) return;
+                try {
+                    try { p.StandardInput.Close(); } catch {}
+                    if (!p.HasExited) { p.Kill(); p.WaitForExit(500); }
+                } catch {}
+                finally { p.Dispose(); }
+            }
+
+            public async Task<T> Send<T>(string area, object command, int timeoutMs, CancellationToken ct)
+            {
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                try {
+                    if (disposed) throw new ObjectDisposedException("ProbeSession");
+                    var ser = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        EnsureStarted();
+                        long id = Interlocked.Increment(ref nextId);
+                        string line = ser.Serialize(new { id, request = new { area, command } }) + "\n";
+                        byte[] bytes = Encoding.UTF8.GetBytes(line);
+                        try {
+                            await child.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
+                            await child.StandardInput.BaseStream.FlushAsync(ct).ConfigureAwait(false);
+                            var readTask = child.StandardOutput.ReadLineAsync();
+                            using (var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct)) {
+                                var delayTask = Task.Delay(timeoutMs, delayCts.Token);
+                                var winner = await Task.WhenAny(readTask, delayTask).ConfigureAwait(false);
+                                if (winner != readTask) {
+                                    KillChild();
+                                    ct.ThrowIfCancellationRequested();
+                                    throw new IOException("The host timed out. Check the connection and retry.");
+                                }
+                                delayCts.Cancel();
+                            }
+                            string replyLine = await readTask.ConfigureAwait(false);
+                            if (replyLine == null) {
+                                KillChild();
+                                if (attempt == 0) continue;
+                                throw new IOException("The persistent host connection closed unexpectedly.");
+                            }
+                            var envelope = ser.Deserialize<ProbeReply<T>>(replyLine);
+                            if (envelope == null) throw new IOException("Invalid response from host.");
+                            if (!envelope.ok) throw RequestError(envelope.error ?? "request failed");
+                            return envelope.result;
+                        } catch (IOException) {
+                            KillChild();
+                            if (attempt != 0 || ct.IsCancellationRequested) throw;
+                        } catch (InvalidOperationException) {
+                            KillChild();
+                            if (attempt != 0 || ct.IsCancellationRequested) throw;
+                        } finally {
+                            Array.Clear(bytes, 0, bytes.Length);
+                        }
+                    }
+                    throw new IOException("The pinned host could not complete the request. Check the membership and connection.");
+                } finally {
+                    gate.Release();
+                }
+            }
+
+            public void Dispose()
+            {
+                disposed = true;
+                KillChild();
+                gate.Dispose();
+            }
+        }
+
         readonly string probe, profiles;
+        readonly ConcurrentDictionary<string, ProbeSession> sessions = new ConcurrentDictionary<string, ProbeSession>(StringComparer.OrdinalIgnoreCase);
         static NativeClient()
         {
             // Framework's Process starts its stdin writer using the console encoding.
@@ -219,10 +375,61 @@ namespace Noise.Desktop
             return path;
         }
 
-        public Task<T> Call<T>(string path, string area, object command)
+        ProbeSession SessionFor(string key, string path)
         {
-            var request = new JavaScriptSerializer().Serialize(new { area, command });
-            return Run<T>(request, "call", path);
+            return sessions.GetOrAdd(key, _ => new ProbeSession(probe, path));
+        }
+
+        public void CloseSession(string path)
+        {
+            if (String.IsNullOrEmpty(path)) return;
+            ProbeSession s;
+            if (sessions.TryRemove(path, out s)) s.Dispose();
+            if (sessions.TryRemove(path + "::events", out s)) s.Dispose();
+        }
+
+        public void Dispose()
+        {
+            foreach (var key in sessions.Keys.ToArray()) {
+                ProbeSession s;
+                if (sessions.TryRemove(key, out s)) s.Dispose();
+            }
+        }
+
+        public async Task<T> Call<T>(string path, string area, object command)
+        {
+            if (!File.Exists(probe))
+                throw new IOException("Place noise-probe.exe beside Noise.exe and retry.");
+            bool fallback = false;
+            try {
+                return await SessionFor(path, path).Send<T>(area, command, 20000, CancellationToken.None).ConfigureAwait(false);
+            } catch (SessionEnded) {
+                throw;
+            } catch (IOException ex) {
+                if (!ex.Message.Contains("persistent host connection closed")) throw;
+                fallback = true;
+            }
+            if (fallback) {
+                var request = new JavaScriptSerializer().Serialize(new { area, command });
+                return await Run<T>(request, "call", path).ConfigureAwait(false);
+            }
+            return default(T);
+        }
+
+        public Task<EventsWaitReply> WaitEvents(string path, ulong since, int timeoutMs, CancellationToken ct)
+        {
+            if (!File.Exists(probe))
+                throw new IOException("Place noise-probe.exe beside Noise.exe and retry.");
+            return SessionFor(path + "::events", path).Send<EventsWaitReply>(
+                "events", new { op = "wait", since, timeout_ms = timeoutMs }, timeoutMs + 5000, ct);
+        }
+
+        public async Task<byte[]> EncodeSoundboardWav(string wavPath)
+        {
+            using (var ms = new MemoryStream()) {
+                await Run<object>("", 120000, ms, CancellationToken.None, "audio", "encode-clip", wavPath).ConfigureAwait(false);
+                return ms.ToArray();
+            }
         }
 
         public async Task<string> CreateInvite(string path, DateTimeOffset expires, int uses)
@@ -292,10 +499,12 @@ namespace Noise.Desktop
             return Offline<object>(member, "save-draft", "", id.ToString(), destination);
         }
 
-        public Task<object> Send(string path, long channel, string id, string body)
+        public Task<object> Send(string path, long channel, string id, string body, long? replyToSeq = null)
         {
             if (Encoding.UTF8.GetByteCount(body) > 32768)
                 throw new ArgumentException("Messages can contain up to 32 KiB of UTF-8 text.");
+            if (replyToSeq.HasValue)
+                return Call<object>(path, "history", new { op = "send_message", channel_id = channel, client_message_id = id, body, reply_to_seq = replyToSeq.Value });
             return Call<object>(path, "history", new { op = "send_message", channel_id = channel, client_message_id = id, body });
         }
     }

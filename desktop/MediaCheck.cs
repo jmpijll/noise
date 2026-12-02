@@ -86,14 +86,20 @@ namespace Noise.Desktop
         }
         async Task CheckMediaControls() {
             var conversation=selected;
+            var room=mediaRoom;
+            Check(voiceConnected && microphone!=null && ownMic.HasValue,"joining voice with default setting opens the microphone");
+            LeaveVoice();
+            ApplyVoiceOptions(null,"default",false,false,100);
             await CheckVoiceSettings();
             ApplyVoiceOptions("synthetic-steady","default",false,false,71);
             SaveVoicePreferences();
             var savedPrefs=new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<VoicePreferences>(File.ReadAllText(VoiceSettingsPath));
-            Check(savedPrefs.Input=="synthetic-steady" && savedPrefs.Gain==71,"voice settings persist on this device");
-            await JoinVoiceChannel(mediaRoom);
+            Check(savedPrefs.Input=="synthetic-steady" && savedPrefs.Gain==71 && savedPrefs.Join==1,"voice settings persist on this device with microphone join default");
+            voicePrefs.Join=0;
+            await JoinVoiceChannel(room);
             await MediaLog("mix",s=>s.Contains("[]"));
-            Check(voiceConnected && microphone==null && selected==conversation && viewingVoice, "clicking the joined room preserves chat and microphone choice");
+            Check(voiceConnected && microphone==null && selected==conversation && viewingVoice, "listen-only join preserves chat and keeps microphone off");
+            voicePrefs.Join=1;
             using (var settings=new SettingsView(this,"Voice & sharing")) {
                 Press(Descendants(settings).OfType<Button>().Single(b=>b.Text=="Playback"));
                 Setting<TrackBar>(settings,"Voice volume").Value=75;
@@ -109,23 +115,44 @@ namespace Noise.Desktop
                 Descendants(settings).OfType<CheckBox>().Single().Checked=false;
                 SaveVoicePreferences();
                 savedPrefs=new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<VoicePreferences>(File.ReadAllText(VoiceSettingsPath));
-                Check(savedPrefs.Fps==120 && !savedPrefs.SourceAudio && microphone==null,"next-share preferences persist without starting capture");
+                Check(savedPrefs.Fps==120 && !savedPrefs.SourceAudio,"next-share preferences persist without starting capture");
             }
             ApplyVoiceOptions(null,"default",false,false,100);
+            Check(microphone==null && ownMic==null,"choosing Listen only closes the microphone");
             var popup=BuildVoiceOptions(audioOptionsButton,new AudioDevice[0]);
             var quick=(VoiceFields)Descendants(popup).Single(c=>c.Tag is VoiceFields).Tag;
             var names=Descendants(popup).OfType<Button>().Select(b=>b.Text).ToArray();
+            int expectedPopupW=Dpi.S(VoiceFields.Column)+Dpi.S(14)*2;
             Check(!names.Contains("Apply") && !names.Contains("Cancel") && names.Contains("Voice & sharing settings") &&
-                popup.PreferredSize.Width==280,"quick voice popover is one 280 pixel column without confirm buttons ("+popup.PreferredSize.Width+")");
+                popup.PreferredSize.Width==expectedPopupW,"quick voice popover is one scaled column without confirm buttons ("+popup.PreferredSize.Width+" vs "+expectedPopupW+")");
             Setting<ComboBox>(popup,"Microphone").SelectedIndex=1;quick.Flush();
-            Check(inputDevice=="default" && microphone==null && ownMic==null,"a microphone choice waits for the microphone button");
+            Check(inputDevice=="default" && microphone!=null && ownMic.HasValue,"picking a microphone while in voice activates it immediately");
             Setting<ComboBox>(popup,"Microphone").SelectedIndex=0;
             popup.Dispose();
-            Check(inputDevice==null && voiceOptions==null,"closing the popover applies the pending choice");
+            Check(inputDevice==null && microphone==null && voiceOptions==null,"closing the popover applies the pending choice");
             SetDeafened(true);
             await MediaLog("mix",s=>s.Contains("\ndeafen\n"));
             SetDeafened(false);
             await MediaLog("mix",s=>s.Contains("\ndeafen\nundeafen\n"));
+            var remotePeer=new Member { member_id=888, display_name="Remote peer", rank="member", bio="Plays late night co-op", joined_at=1700000000, account=true };
+            directory[888]=remotePeer;
+            MediaPresence(new[] { new Track { track=44, generation=201, member_id=888, kind="audio", codec="opus", audio_kind="microphone" } });
+            await MediaLog("mix",s=>s.Contains("\"track\":44"));
+            using (var profile=BuildMemberProfilePopover(remotePeer)) {
+                Check(Setting<Label>(profile,"Member bio").Text=="Plays late night co-op","member profile shows bio");
+                var userSlider=Setting<TrackBar>(profile,"User volume");
+                userSlider.Value=165;
+                Check(GetUserVolume(888)==165,"member profile slider updates per-user volume");
+                await MediaLog("mix",s=>s.Contains("\ntrack-volume 44 165\n"));
+                Press(Descendants(profile).OfType<Button>().Single(b=>b.Text=="Mute"));
+                Check(GetUserVolume(888)==0,"member profile mute sets volume to 0");
+                await MediaLog("mix",s=>s.Contains("\ntrack-volume 44 0\n"));
+                Press(Descendants(profile).OfType<Button>().Single(b=>b.Text=="Reset 100%"));
+                Check(GetUserVolume(888)==100,"member profile reset restores 100%");
+                await MediaLog("mix",s=>s.Contains("\ntrack-volume 44 100\n"));
+            }
+            directory.Remove(888);
+            MediaPresence(new Track[0]);
             LeaveVoice();
             StartVoice("default","default",true,false);
             await MediaLog("mic",s=>s.Contains("mute\n"));

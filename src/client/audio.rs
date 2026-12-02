@@ -161,13 +161,151 @@ impl Transmit {
         matches!(self, Self::Open | Self::PushToTalk { pressed: true })
     }
 }
+/// Low-latency 10 ms voice DSP: soft-knee peak limiter, adaptive noise gate /
+/// background noise suppression, and speech activity detection.
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceDspConfig {
+    pub noise_suppression: bool,
+    /// Threshold in dBFS (-100 = off, typical -48..-32 dBFS).
+    pub noise_gate_db: i8,
+}
+impl Default for VoiceDspConfig {
+    fn default() -> Self {
+        Self {
+            noise_suppression: false,
+            noise_gate_db: -100,
+        }
+    }
+}
+
+#[derive(Default)]
+struct VoiceDspState {
+    noise_floor: f32,
+    gate_gain: f32,
+    gate_hold: u8,
+    speaking_hold: u8,
+    speaking: bool,
+    hp_prev_in: f32,
+    hp_prev_out: f32,
+}
+
+impl VoiceDspState {
+    fn process_frame(&mut self, samples: &mut [i16], gain: f32, cfg: VoiceDspConfig) -> bool {
+        // 1. Apply gain + gentle 75 Hz high-pass when noise suppression is active to remove desk rumble/hum.
+        let mut energy = 0.0f64;
+        let mut work = [0.0f32; FRAMES];
+        let hp_alpha = 0.9902f32; // ~75 Hz @ 48 kHz
+        for (i, &s) in samples.iter().enumerate() {
+            let mut v = (f32::from(s) / 32768.0) * gain;
+            if cfg.noise_suppression {
+                let y = hp_alpha * (self.hp_prev_out + v - self.hp_prev_in);
+                self.hp_prev_in = v;
+                self.hp_prev_out = y;
+                v = y;
+            }
+            work[i] = v;
+            energy += f64::from(v) * f64::from(v);
+        }
+        let rms = (energy / samples.len().max(1) as f64).sqrt() as f32;
+
+        // 2. Adaptive noise floor & gate/suppression envelope.
+        if self.noise_floor == 0.0 {
+            self.noise_floor = rms.min(0.015);
+        } else if rms < self.noise_floor * 1.8 {
+            self.noise_floor = self.noise_floor * 0.96 + rms * 0.04;
+        } else {
+            self.noise_floor = (self.noise_floor * 0.999 + rms * 0.001).min(0.03);
+        }
+
+        let gate_active = cfg.noise_gate_db > -95;
+        let gate_thresh = if gate_active {
+            10.0f32.powf(f32::from(cfg.noise_gate_db) / 20.0)
+        } else {
+            0.0
+        };
+        let suppress_thresh = if cfg.noise_suppression {
+            (self.noise_floor * 2.4).max(0.0028)
+        } else {
+            0.0
+        };
+        let open_thresh = gate_thresh.max(suppress_thresh);
+
+        let target_env = if open_thresh > 0.0 {
+            if rms >= open_thresh {
+                self.gate_hold = 14; // 140 ms hold so word endings stay natural
+                1.0
+            } else if self.gate_hold > 0 {
+                self.gate_hold -= 1;
+                1.0
+            } else if gate_active && rms < gate_thresh {
+                0.0
+            } else {
+                // Smooth expander attenuation for background noise suppression (-18 dB floor).
+                let ratio = (rms / open_thresh.max(1e-6)).clamp(0.0, 1.0);
+                (0.12 + 0.88 * ratio * ratio).min(1.0)
+            }
+        } else {
+            1.0
+        };
+
+        let start_env = if self.gate_gain == 0.0 && open_thresh == 0.0 {
+            1.0
+        } else {
+            self.gate_gain
+        };
+        let env_step = (target_env - start_env) / samples.len().max(1) as f32;
+        let mut env = start_env;
+        let mut post_energy = 0.0f64;
+
+        // 3. Soft-knee peak limiter above 0.85 full scale so boosted speech never harshly clips.
+        for (out, &v) in samples.iter_mut().zip(work.iter()) {
+            env += env_step;
+            let mut x = v * env;
+            let ax = x.abs();
+            if ax > 0.85 {
+                let excess = (ax - 0.85) / 0.15;
+                let shaped = 0.85 + 0.145 * excess.tanh();
+                x = shaped.copysign(x);
+            }
+            post_energy += f64::from(x) * f64::from(x);
+            *out = (x * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+        }
+        self.gate_gain = target_env;
+
+        // 4. Speaking detector (> -44 dBFS with 220 ms hangover).
+        let post_rms = (post_energy / samples.len().max(1) as f64).sqrt() as f32;
+        if post_rms > 0.0063 {
+            self.speaking_hold = 22;
+            self.speaking = true;
+        } else if self.speaking_hold > 0 {
+            self.speaking_hold -= 1;
+            self.speaking = true;
+        } else {
+            self.speaking = false;
+        }
+        self.speaking
+    }
+}
+
 /// Reframe arbitrary WASAPI packet sizes. Muting drops the incomplete packet and preserves the source clock.
 #[derive(Default)]
 pub struct VoiceInput {
     pcm: Vec<i16>,
     next: u64,
+    next_qpc: Option<u64>,
+    started: bool,
+    dsp_cfg: VoiceDspConfig,
+    dsp: VoiceDspState,
 }
 impl VoiceInput {
+    pub fn set_dsp(&mut self, cfg: VoiceDspConfig) {
+        self.dsp_cfg = cfg;
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.dsp.speaking
+    }
+
     pub fn process_at(
         &mut self,
         first_frame: u64,
@@ -180,6 +318,40 @@ impl VoiceInput {
         let gap = discontinuity || first_frame != self.next;
         self.next = first_frame;
         self.process(input, transmit, gain, gap, send)
+    }
+
+    /// Reframe live WASAPI microphone packets using a strictly monotonic 48 kHz RTP clock.
+    /// Under `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` or virtual/APO drivers, `first_frame` can
+    /// stay zero, use the device's native sample rate, or jitter by a few samples. Rely on QPC
+    /// wall-clock deltas for genuine capture gaps so partial packets are never dropped.
+    pub fn process_capture(
+        &mut self,
+        qpc_100ns: Option<u64>,
+        input: &[i16],
+        transmit: Transmit,
+        gain: f32,
+        discontinuity: bool,
+        send: impl FnMut(u64, &[i16]) -> Result<()>,
+    ) -> Result<()> {
+        let mut real_gap = false;
+        if self.started {
+            if let (Some(expected), Some(actual)) = (self.next_qpc, qpc_100ns) {
+                let forward = actual.saturating_sub(expected);
+                let threshold = if discontinuity { 200_000 } else { 400_000 }; // 20 ms / 40 ms
+                if forward > threshold {
+                    let skipped =
+                        (u128::from(forward) * u128::from(RATE)).div_ceil(10_000_000) as u64;
+                    self.next = self.next.saturating_add(skipped);
+                    real_gap = true;
+                }
+            } else if discontinuity {
+                real_gap = true;
+            }
+        }
+        self.started = true;
+        self.next_qpc =
+            qpc_100ns.map(|t| t.saturating_add(input.len() as u64 * 10_000_000 / u64::from(RATE)));
+        self.process(input, transmit, gain, real_gap, send)
     }
 
     pub fn process(
@@ -195,13 +367,50 @@ impl VoiceInput {
             self.pcm.clear();
         }
         if !transmit.active() {
+            self.dsp.speaking = false;
+            self.dsp.speaking_hold = 0;
             self.next += input.len() as u64;
             return Ok(());
         }
+        let use_dsp = self.dsp_cfg.noise_suppression || self.dsp_cfg.noise_gate_db > -95;
         for &sample in input {
-            self.pcm.push((f32::from(sample) * gain).round() as i16);
+            if use_dsp {
+                self.pcm.push(sample);
+            } else {
+                // Soft-limit only above 0.90 when gain > 1.0; keep unity pass-through bit-exact for tests.
+                let scaled = f32::from(sample) * gain;
+                let clamped = if gain > 1.0 && scaled.abs() > 29_490.0 {
+                    let excess = (scaled.abs() - 29_490.0) / 3277.0;
+                    (29_490.0 + 3200.0 * excess.tanh()).copysign(scaled)
+                } else {
+                    scaled.clamp(-32768.0, 32767.0)
+                };
+                self.pcm.push(clamped.round() as i16);
+            }
             self.next += 1;
             if self.pcm.len() == FRAMES {
+                if use_dsp {
+                    self.dsp.process_frame(&mut self.pcm, gain, self.dsp_cfg);
+                } else {
+                    let energy: f64 = self
+                        .pcm
+                        .iter()
+                        .map(|&s| {
+                            let f = f64::from(s) / 32768.0;
+                            f * f
+                        })
+                        .sum();
+                    let rms = (energy / FRAMES as f64).sqrt();
+                    if rms > 0.0063 {
+                        self.dsp.speaking_hold = 22;
+                        self.dsp.speaking = true;
+                    } else if self.dsp.speaking_hold > 0 {
+                        self.dsp.speaking_hold -= 1;
+                        self.dsp.speaking = true;
+                    } else {
+                        self.dsp.speaking = false;
+                    }
+                }
                 let result = send(self.next - FRAMES as u64, &self.pcm);
                 self.pcm.clear();
                 result?;
@@ -218,6 +427,7 @@ struct Lane {
     pcm: VecDeque<i16>,
     last: Option<Instant>,
     play_at: Option<Instant>,
+    speaking_until: Option<Instant>,
 }
 impl Lane {
     fn new() -> Result<Self> {
@@ -228,6 +438,7 @@ impl Lane {
             pcm: VecDeque::new(),
             last: None,
             play_at: None,
+            speaking_until: None,
         })
     }
     fn packet(&mut self, rtp: u32, bytes: Bytes, now: Instant) -> Result<()> {
@@ -256,7 +467,7 @@ impl Lane {
         }
         Ok(())
     }
-    fn render(&mut self, sum: &mut [i32; FRAMES * 2], now: Instant, percent: u8) -> Result<()> {
+    fn render(&mut self, sum: &mut [i32; FRAMES * 2], now: Instant, percent: u16) -> Result<()> {
         if self
             .last
             .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(250))
@@ -283,10 +494,21 @@ impl Lane {
         }
         self.next = Some(next);
         self.packets.retain(|t, _| t.wrapping_sub(next) as i32 >= 0);
-        for out in sum {
-            *out += i32::from(self.pcm.pop_front().unwrap_or(0)) * i32::from(percent) / 100;
+        let mut energy = 0.0f64;
+        for out in sum.iter_mut() {
+            let s = self.pcm.pop_front().unwrap_or(0);
+            let f = f64::from(s) / 32768.0;
+            energy += f * f;
+            *out += i32::from(s) * i32::from(percent) / 100;
+        }
+        let rms = (energy / sum.len().max(1) as f64).sqrt();
+        if rms > 0.0055 {
+            self.speaking_until = Some(now + Duration::from_millis(240));
         }
         Ok(())
+    }
+    fn is_speaking(&self, now: Instant) -> bool {
+        self.speaking_until.is_some_and(|until| now < until)
     }
 }
 pub struct Mixer {
@@ -323,6 +545,16 @@ impl Mixer {
         }
         Ok(())
     }
+    pub fn active_speakers(&self, now: Instant, exclude_track: Option<u8>) -> Vec<u8> {
+        let mut tracks: Vec<u8> = self
+            .lanes
+            .iter()
+            .filter(|&(&id, lane)| Some(id) != exclude_track && lane.is_speaking(now))
+            .map(|(&id, _)| id)
+            .collect();
+        tracks.sort_unstable();
+        tracks
+    }
     pub fn render(&mut self, now: Instant) -> Result<[i16; FRAMES * 2]> {
         self.render_with_volumes(now, None, 100, 100)
     }
@@ -333,14 +565,26 @@ impl Mixer {
         voice: u8,
         game: u8,
     ) -> Result<[i16; FRAMES * 2]> {
+        let empty = HashMap::new();
+        self.render_with_track_volumes(now, game_track, voice, game, &empty)
+    }
+    pub fn render_with_track_volumes(
+        &mut self,
+        now: Instant,
+        game_track: Option<u8>,
+        voice: u8,
+        game: u8,
+        track_volumes: &HashMap<u8, u16>,
+    ) -> Result<[i16; FRAMES * 2]> {
         let mut sum = [0; FRAMES * 2];
         for (&track, lane) in &mut self.lanes {
             let percent = if Some(track) == game_track {
-                game
+                u16::from(game.min(100))
             } else {
-                voice
+                let user = track_volumes.get(&track).copied().unwrap_or(100).min(200);
+                ((u32::from(voice.min(100)) * u32::from(user)) / 100) as u16
             };
-            if lane.render(&mut sum, now, percent.min(100)).is_err() {
+            if lane.render(&mut sum, now, percent).is_err() {
                 self.malformed += 1;
                 *lane = Lane::new()?;
             }
@@ -653,6 +897,49 @@ mod tests {
         assert_eq!(play(25, 75), [3000; FRAMES * 2]);
     }
     #[test]
+    fn per_track_voice_volumes_scale_mute_and_boost_independently() {
+        let now = Instant::now();
+        let mut mixer = Mixer::new(&[1, 2]).unwrap();
+        for (&track, lane) in &mut mixer.lanes {
+            lane.last = Some(now);
+            lane.next = Some(0);
+            lane.pcm.extend(std::iter::repeat_n(
+                if track == 1 { 4000 } else { 1500 },
+                FRAMES * 2,
+            ));
+        }
+        let mut levels = HashMap::new();
+        levels.insert(1, 0);
+        levels.insert(2, 200);
+        let out = mixer
+            .render_with_track_volumes(now, None, 100, 100, &levels)
+            .unwrap();
+        assert_eq!(out, [3000; FRAMES * 2]);
+    }
+    #[test]
+    fn capture_reframing_survives_partial_packets_and_initial_discontinuity() {
+        let mut input = VoiceInput::default();
+        let mut emitted = Vec::new();
+        // Simulate a 44.1 kHz resampled mic delivering 448-sample buffers with an initial discontinuity flag.
+        for i in 0..4 {
+            let qpc = 1_000_000 + i * 93_333;
+            input
+                .process_capture(
+                    Some(qpc),
+                    &vec![(i as i16 + 1) * 100; 448],
+                    Transmit::Open,
+                    1.0,
+                    i == 0,
+                    |rtp, samples| {
+                        emitted.push((rtp, samples.len()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(emitted, vec![(0, 480), (480, 480), (960, 480)]);
+    }
+    #[test]
     fn unselected_audio_is_silent_and_reordering_handles_wrapped_rtp() {
         let mut enc = Encoder::new(RATE, Channels::Mono, Application::Voip).unwrap();
         let mut mix = Mixer::new(&[3]).unwrap();
@@ -683,5 +970,43 @@ mod tests {
         mix.select(&[4]).unwrap();
         mix.packet(packets[0].clone(), now).unwrap();
         assert_eq!(mix.render(now).unwrap(), [0; 960]);
+    }
+    #[test]
+    fn voice_dsp_gates_silence_passes_speech_and_tracks_speaking() {
+        let mut input = VoiceInput::default();
+        input.set_dsp(VoiceDspConfig {
+            noise_suppression: true,
+            noise_gate_db: -35,
+        });
+        let quiet = vec![40i16; FRAMES];
+        let mut out_quiet = Vec::new();
+        for _ in 0..20 {
+            input
+                .process(&quiet, Transmit::Open, 1.0, false, |_, s| {
+                    out_quiet = s.to_vec();
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            out_quiet.iter().all(|&s| s.unsigned_abs() < 10),
+            "sub-threshold noise should be gated"
+        );
+        assert!(!input.is_speaking());
+
+        let speech: Vec<i16> = (0..FRAMES)
+            .map(|i| ((i as f32 * 0.08).sin() * 9000.0) as i16)
+            .collect();
+        let mut out_speech = Vec::new();
+        for _ in 0..3 {
+            input
+                .process(&speech, Transmit::Open, 1.0, false, |_, s| {
+                    out_speech = s.to_vec();
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(out_speech.iter().any(|&s| s.unsigned_abs() > 4000));
+        assert!(input.is_speaking());
     }
 }

@@ -1,7 +1,60 @@
 import { Peer, allocateTracks } from './room-media.mjs';
 
+function senderCodecs(kind, codec) {
+  return globalThis.RTCRtpSender?.getCapabilities?.(kind)?.codecs.filter(
+    (c) => c.mimeType.toLowerCase() === kind + '/' + codec,
+  ) || [];
+}
+
+async function chooseVideoCodec(preferred, resolution, fps) {
+  const canAv1 = senderCodecs('video', 'av1').length > 0;
+  const canVp8 = senderCodecs('video', 'vp8').length > 0;
+  if (preferred === 'av1' && canAv1) return 'av1';
+  if (preferred === 'vp8' && canVp8) return 'vp8';
+  if (!canAv1) return 'vp8';
+  // Prefer AV1 in auto mode only when hardware/power-efficient encoding is available;
+  // CPU-only software libaom-av1 at 4K is slower than VP8 on older GPUs.
+  try {
+    if (navigator.mediaCapabilities?.encodingInfo) {
+      const height = Number(resolution) || 2160;
+      const width = Math.round((height * 16) / 9);
+      const info = await navigator.mediaCapabilities.encodingInfo({
+        type: 'webrtc',
+        video: {
+          contentType: 'video/AV1',
+          width,
+          height,
+          bitrate: autoBitrateBps(height, fps),
+          framerate: Number(fps) || 60,
+        },
+      });
+      if (info && info.supported && !info.powerEfficient && canVp8) return 'vp8';
+    }
+  } catch {}
+  return 'av1';
+}
+
+function resolutionConstraints(resolution) {
+  switch (Number(resolution)) {
+    case 720:
+      return { width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 } };
+    case 1080:
+      return { width: { ideal: 1920, max: 1920 }, height: { ideal: 1080, max: 1080 } };
+    case 1440:
+      return { width: { ideal: 2560, max: 2560 }, height: { ideal: 1440, max: 1440 } };
+    default:
+      return { width: { ideal: 3840 }, height: { ideal: 2160 } };
+  }
+}
+
+function autoBitrateBps(resolution, fps) {
+  const height = Number(resolution) || 2160;
+  const base = height <= 720 ? 6_000_000 : height <= 1080 ? 10_000_000 : height <= 1440 ? 16_000_000 : 25_000_000;
+  return fps >= 60 ? base : Math.round(base * 0.7);
+}
+
 export class ScreenShare {
-  constructor(store, preferences = { fps: 120, audio: true, bitrate: 0 }) {
+  constructor(store, preferences = { fps: 60, audio: true, bitrate: 0, resolution: 2160, codec: 'auto' }) {
     this.preferences = preferences;
     this.store = store;
     this.rooms = new Map();
@@ -62,9 +115,11 @@ export class ScreenShare {
     const active = (this.active = { channel, status: 'Choose what to share…' });
     this.draw();
     try {
+      const res = resolutionConstraints(this.preferences.resolution);
+      const fps = Number(this.preferences.fps) || 60;
       // The chooser must open in the original click event. It can return video alone.
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: this.preferences.fps, max: this.preferences.fps } },
+        video: { ...res, frameRate: { ideal: fps, max: fps } },
         audio: this.preferences.audio,
         selfBrowserSurface: 'exclude',
         systemAudio: 'exclude',
@@ -78,6 +133,8 @@ export class ScreenShare {
         [audio] = stream.getAudioTracks();
       if (!video || video.readyState === 'ended')
         throw Error('There is no active picture to share.');
+      // Prefer smooth motion over Chrome's default detail mode which drops 4K desktop shares to low FPS.
+      try { if ('contentHint' in video) video.contentHint = 'motion'; } catch {}
       video.onended = () => this.stop();
       if (audio)
         audio.onended = () => {
@@ -90,30 +147,53 @@ export class ScreenShare {
       const presence = await this.store.host('presence', { channel });
       if (this.active !== active) return;
       const [v, a] = allocateTracks(presence.tracks, audio ? 2 : 1);
-      const entries = [
-        { track: video, sendEncodings: [{ maxFramerate: this.preferences.fps,
-            ...(this.preferences.bitrate && { maxBitrate: this.preferences.bitrate * 1000000 }) }], map: { kind: 'video', direction: 'publish', track: v, codec: 'vp8' } },
-      ];
-      if (audio)
-        entries.push({
-          track: audio,
-          map: {
-            kind: 'audio',
-            direction: 'publish',
-            track: a,
-            codec: 'opus',
-            audio_source: { kind: 'game', video_track: v },
+      const videoCodec = await chooseVideoCodec(this.preferences.codec, this.preferences.resolution, fps);
+      if (this.active !== active) return;
+      const maxBitrate = this.preferences.bitrate
+        ? this.preferences.bitrate * 1_000_000
+        : autoBitrateBps(this.preferences.resolution, fps);
+      const buildEntries = (codec) => {
+        const list = [
+          {
+            track: video,
+            sendEncodings: [{ maxFramerate: fps, maxBitrate }],
+            degradationPreference: 'maintain-framerate',
+            map: { kind: 'video', direction: 'publish', track: v, codec },
           },
-        });
-      active.peer = new Peer(this.store, channel, (err) => this.failed(active, err));
-      await active.peer.start(entries, () => {
+        ];
+        if (audio)
+          list.push({
+            track: audio,
+            map: {
+              kind: 'audio',
+              direction: 'publish',
+              track: a,
+              codec: 'opus',
+              audio_source: { kind: 'game', video_track: v },
+            },
+          });
+        return list;
+      };
+      const onConnected = () => {
         if (this.active !== active) return;
         active.status =
           audio?.readyState === 'live'
             ? 'Sharing picture and source audio'
             : 'Sharing picture only';
         this.draw();
-      });
+      };
+      active.peer = new Peer(this.store, channel, (err) => this.failed(active, err));
+      try {
+        await active.peer.start(buildEntries(videoCodec), onConnected);
+      } catch (err) {
+        if (this.active === active && this.preferences.codec === 'auto' && videoCodec === 'av1' && err.message === 'unsupported_codec') {
+          active.peer.close();
+          active.peer = new Peer(this.store, channel, (e) => this.failed(active, e));
+          await active.peer.start(buildEntries('vp8'), onConnected);
+        } else {
+          throw err;
+        }
+      }
     } catch (e) {
       this.failed(active, e);
     }

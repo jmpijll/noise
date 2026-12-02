@@ -134,6 +134,10 @@ mod accounts {
         }
         Ok(())
     }
+
+    pub fn is_moderator_or_owner(_db: &Connection, _member: i64) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[path = "../src/history.rs"]
@@ -1773,6 +1777,7 @@ fn wire_bounds_persistence_and_fk_safety() -> Result<()> {
             client_message_id: "huge-body".into(),
             body: "z".repeat(MAX_MESSAGE_BODY_BYTES + 1),
             upload_ids: vec![],
+            reply_to_seq: None,
         };
         let err = history::execute(&mut db, Some("tok-alice"), huge_cmd).unwrap_err();
         assert_eq!(err.downcast_ref::<Denied>(), Some(&Denied::PayloadTooLarge));

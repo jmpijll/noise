@@ -64,7 +64,8 @@ function uploadSize(reply) {
 
 async function rpc(token, area, command, pin, cancel, keepalive = false) {
   const background =
-    area === 'history' && ['sync', 'upload_chunk', 'download_chunk'].includes(command.op);
+    area === 'events' ||
+    (area === 'history' && ['sync', 'upload_chunk', 'download_chunk'].includes(command.op));
   const response = await fetch('/api/v1/request', {
     method: 'POST',
     redirect: 'error',
@@ -347,11 +348,12 @@ export class NoiseOffline extends EventTarget {
   async sync() {
     return this.serial(async () => {
       if ((await this.verify()).paused) return;
-      const { channels } = await this.host('account', { op: 'list_channels' });
+      const { channels, dms = [] } = await this.host('account', { op: 'list_channels' });
       if (!Array.isArray(channels)) throw new Error('invalid channel discovery');
-      const active = new Set(
-        channels.filter((c) => c.accessible && c.kind === 'text').map((c) => c.channel_id),
-      );
+      const active = new Set([
+        ...channels.filter((c) => c.accessible && c.kind === 'text').map((c) => c.channel_id),
+        ...(Array.isArray(dms) ? dms.map((d) => d.channel_id) : []),
+      ]);
       await this.write(async (t) => {
         for (const ch of await localRows(t.channels, this.p)) {
           if (!active.has(ch.c)) await purgeChannel(t, this.p, ch.c);
@@ -363,7 +365,7 @@ export class NoiseOffline extends EventTarget {
         for (const c of active) {
           try {
             await this.permission(c);
-            await this.syncChannel(c);
+            await this.syncChannel(c, { refreshRecent: true });
           } catch (err) {
             if (!(err instanceof HostError && ['forbidden', 'not_found'].includes(err.message)))
               throw err;
@@ -377,16 +379,36 @@ export class NoiseOffline extends EventTarget {
     });
   }
 
-  async syncChannel(c) {
+  async syncOne(c, refreshRecent = true) {
+    return this.serial(async () => {
+      if ((await this.verify()).paused) return;
+      try {
+        await this.deliver();
+        await this.permission(c);
+        await this.syncChannel(c, { refreshRecent });
+      } catch (err) {
+        if (!(err instanceof HostError && ['forbidden', 'not_found'].includes(err.message)))
+          throw err;
+      } finally {
+        await this.sweep();
+        this.changed();
+      }
+    });
+  }
+
+  async syncChannel(c, { refreshRecent = false } = {}) {
     let again = true;
+    let firstPass = true;
     while (again) {
       const ch = await this.read((t) => result(t.channels.get([this.p, c])));
       if (!ch) return;
       const began = now();
+      const afterSeq = firstPass && refreshRecent && ch.seq > 0 ? Math.max(0, ch.seq - 50) : ch.seq;
+      firstPass = false;
       const page = await this.host('history', {
         op: 'sync',
         channel_id: c,
-        after_seq: ch.seq,
+        after_seq: afterSeq,
         ...(ch.change != null ? { after_change_seq: ch.change } : {}),
       });
       if (
@@ -442,7 +464,7 @@ export class NoiseOffline extends EventTarget {
             }
             t.messages.put(m);
           }
-          ch.seq = page.next_after_seq ?? ch.seq;
+          ch.seq = Math.max(ch.seq, page.next_after_seq ?? ch.seq);
           ch.change = page.next_change_seq;
           ch.lastSync = began;
           ch.attachmentPolicy = {bytes:page.policy.max_file_bytes, count:page.policy.max_attachments_per_message};
@@ -664,7 +686,7 @@ export class NoiseOffline extends EventTarget {
 
   // Only the author's text and immutable file bytes enter the outbox. A
   // cached reply preview must stay in the channel's evictable history.
-  async queue(c, body, files = []) {
+  async queue(c, body, files = [], opts = {}) {
     if (
       typeof body !== 'string' ||
       !Array.isArray(files) ||
@@ -678,6 +700,7 @@ export class NoiseOffline extends EventTarget {
       id: crypto.randomUUID(),
       c,
       body,
+      ...(opts?.reply_to_seq != null ? { reply_to_seq: opts.reply_to_seq } : {}),
       created,
       state: 'pending',
       files: files.map((f) => {
@@ -782,6 +805,7 @@ export class NoiseOffline extends EventTarget {
             ...key,
             body: item.body,
             upload_ids: uploads,
+            ...(item.reply_to_seq != null ? { reply_to_seq: item.reply_to_seq } : {}),
           });
         } else if (!['delivered', 'deleted'].includes(receipt.status)) {
           throw new Error('invalid delivery receipt');

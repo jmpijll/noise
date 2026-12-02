@@ -4,6 +4,17 @@ import { RoomMedia, syncRangeFill } from './room-media.mjs';
 import { ScreenShare } from './screen-share.mjs';
 import { AttachmentList, fileSize } from './attachments.mjs';
 import { rememberedGuest, forgetGuest, inviteParts, redeemInvite, makeInvite } from './invites.mjs';
+import {
+  CustomEmojiCache,
+  EMOJI_CATEGORIES,
+  QUICK_REACTIONS,
+  renderRichBody,
+  loadFavoriteGifs,
+  saveFavoriteGif,
+  removeFavoriteGif,
+  uploadSoundboardClip,
+  formatDuration,
+} from './extras.mjs';
 
 const $ = (id) => document.getElementById(id);
 const sessionKey = 'noise.web.session.v1';
@@ -12,11 +23,20 @@ const mediaPrefsKey = 'noise.web.media.v1';
 let presenceClient, pageHidden = false;
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const dayLabel = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const joinedDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+const rememberedUserVolume = new Map();
 let store,
   media,
   share,
   channel,
   settings,
+  emojiCache,
+  superseded = false,
+  eventLoopCancel = null,
+  soundboardClips = [],
+  dmList = [],
+  replyingTo = null,
+  lastTypingSent = 0,
   profiles = new Map(),
   members = new Map(),
   lastOnlineMembers = [],
@@ -26,6 +46,9 @@ let store,
   rosterRequest,
   renderVersion = 0,
   sending = false;
+const typingByChannel = new Map();
+const unreadChannels = new Set();
+const serverSeenGifs = new Map();
 const drafts = new Map();
 const fileDrafts = new Map(),
   attachmentPolicy = new Map();
@@ -67,6 +90,24 @@ function status(text) {
 function loginScreen(message = '') {
   if ($('invite-editor').open) $('invite-editor').close();
   if ($('account-editor').open) $('account-editor').close();
+  try { if ($('member-card')?.matches(':popover-open')) $('member-card').hidePopover(); } catch {}
+  for (const id of ['emoji-popover', 'gif-popover', 'soundboard-popover']) {
+    try { if ($(id)?.matches(':popover-open')) $(id).hidePopover(); } catch {}
+  }
+  eventLoopCancel?.abort();
+  eventLoopCancel = null;
+  superseded = false;
+  if ($('superseded-banner')) $('superseded-banner').hidden = true;
+  emojiCache?.dispose();
+  emojiCache = null;
+  soundboardClips = [];
+  dmList = [];
+  replyingTo = null;
+  if ($('reply-bar')) $('reply-bar').hidden = true;
+  if ($('typing-bar')) $('typing-bar').hidden = true;
+  typingByChannel.clear();
+  unreadChannels.clear();
+  serverSeenGifs.clear();
   $('account-password').value = $('recovery-code').value = '';
   $('share-link').value = '';
   const closingStore = store;
@@ -350,6 +391,15 @@ function drawOnlineMembers(online, emptyMessage = 'No members online.') {
     // Keep exact display_name as the last child for existing test assertions; CSS grid positions it above activity.
     const nameEl = element('span', member.display_name, 'member-name');
     if (member.member_id === myId) nameEl.dataset.self = 'true';
+    row.dataset.memberId = String(member.member_id);
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-label', member.display_name + ' profile');
+    row.onclick = (e) => openMemberCard(member.member_id, row, e);
+    row.oncontextmenu = (e) => { e.preventDefault(); openMemberCard(member.member_id, row, e); };
+    row.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openMemberCard(member.member_id, row, e); }
+    };
     row.append(nameEl);
     group.append(row);
   }
@@ -361,22 +411,232 @@ function drawOnlineMembers(online, emptyMessage = 'No members online.') {
   $('online-members').replaceChildren(...(groups.size ? groups.values() : [element('p', emptyMessage, 'empty')]));
 }
 
-function refreshOnline(current) {
+function openMemberCard(memberId, anchor, event) {
+  const card = $('member-card');
+  if (!card || !store || !settings) return;
+  const profile = profiles.get(memberId) || lastOnlineMembers.find((m) => m.member_id === memberId);
+  const name = profile?.display_name || members.get(memberId);
+  if (!name) return;
+  const isSelf = memberId === settings.me?.member_id;
+  const online = lastOnlineMembers.find((m) => m.member_id === memberId);
+  const voiceInfo = media?.memberVoiceInfo(memberId);
+
+  const head = element('div', '', 'member-card-head');
+  const avatarWrap = element('span', '', 'member-card-avatar');
+  avatarWrap.append(settings.badge('member', profile || { member_id: memberId, display_name: name }, name));
+  const dot = element('span', '', 'member-card-dot' + (online || voiceInfo ? ' is-online' : ''));
+  avatarWrap.append(dot);
+  const identity = element('div', '', 'member-card-identity');
+  const nameRow = element('div', '', 'member-card-name-row');
+  nameRow.append(element('strong', name, 'member-card-name'));
+  if (isSelf) nameRow.append(element('span', 'You', 'member-card-chip is-self'));
+  identity.append(nameRow);
+
+  let statusText = online ? 'Online' : 'Offline';
+  if (voiceInfo) {
+    if (voiceInfo.isStreaming) statusText = 'Streaming in ' + voiceInfo.roomName;
+    else if (voiceInfo.isDeafened) statusText = 'In ' + voiceInfo.roomName + ' · Deafened';
+    else if (voiceInfo.isMuted) statusText = 'In ' + voiceInfo.roomName + ' · Muted';
+    else if (voiceInfo.isListening) statusText = 'In ' + voiceInfo.roomName + ' · Listening';
+    else statusText = 'In ' + voiceInfo.roomName;
+  }
+  identity.append(element('span', statusText, 'member-card-status' + (voiceInfo ? ' is-voice' : '')));
+  head.append(avatarWrap, identity);
+
+  const badges = element('div', '', 'member-card-roles');
+  const rank = profile?.rank || online?.rank;
+  if (rank === 'owner') badges.append(element('span', 'Owner', 'member-card-chip is-accent'));
+  else if (rank === 'moderator') badges.append(element('span', 'Moderator', 'member-card-chip is-accent'));
+  const customRoles = Array.isArray(profile?.roles) ? profile.roles : [];
+  for (const r of customRoles) badges.append(element('span', r, 'member-card-chip'));
+  if (!badges.childElementCount) badges.append(element('span', 'Member', 'member-card-chip'));
+  if (profile && profile.account === false && rank !== 'owner') badges.append(element('span', 'Guest', 'member-card-chip is-muted'));
+
+  const sections = [head, badges];
+
+  if (profile?.bio) {
+    const bioBox = element('div', '', 'member-card-section');
+    bioBox.append(element('h4', 'About'), element('p', profile.bio, 'member-card-bio'));
+    sections.push(bioBox);
+  }
+
+  if (profile?.joined_at) {
+    const meta = element('p', 'Member since ' + joinedDate.format(profile.joined_at * 1000), 'member-card-meta');
+    sections.push(meta);
+  }
+
+  if (!isSelf && media) {
+    const volSection = element('div', '', 'member-card-section member-card-volume');
+    const volHead = element('div', '', 'member-card-vol-head');
+    const currentVol = media.getUserVolume(memberId);
+    const volLabel = element('span', 'User volume · ' + currentVol + '%', 'member-card-vol-label tabular');
+    const volControls = element('div', '', 'member-card-vol-actions');
+    const muteBtn = element('button', '', 'chrome-btn chrome-icon-btn');
+    muteBtn.type = 'button';
+    const resetBtn = element('button', 'Reset', 'member-card-reset');
+    resetBtn.type = 'button';
+
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = '200';
+    slider.step = '5';
+    slider.value = String(currentVol);
+    slider.className = 'studio-range member-vol-slider';
+    slider.setAttribute('aria-label', 'Volume for ' + name);
+    syncRangeFill(slider);
+
+    const syncVolUi = (pct) => {
+      slider.value = String(pct);
+      syncRangeFill(slider);
+      volLabel.textContent = pct === 0 ? 'User volume · Muted' : 'User volume · ' + pct + '%';
+      muteBtn.replaceChildren(svgUse(pct === 0 ? 'volume-x' : 'volume-2'));
+      muteBtn.title = pct === 0 ? 'Unmute ' + name : 'Mute ' + name;
+      muteBtn.setAttribute('aria-label', muteBtn.title);
+      muteBtn.classList.toggle('is-danger', pct === 0);
+      resetBtn.hidden = pct === 100;
+    };
+    syncVolUi(currentVol);
+
+    slider.oninput = () => {
+      const pct = Number(slider.value);
+      if (pct > 0) rememberedUserVolume.set(memberId, pct);
+      media.setUserVolume(memberId, pct);
+      syncVolUi(pct);
+    };
+    muteBtn.onclick = () => {
+      const nowVol = media.getUserVolume(memberId);
+      const next = nowVol === 0 ? (rememberedUserVolume.get(memberId) || 100) : 0;
+      if (nowVol > 0) rememberedUserVolume.set(memberId, nowVol);
+      media.setUserVolume(memberId, next);
+      syncVolUi(next);
+    };
+    resetBtn.onclick = () => {
+      rememberedUserVolume.set(memberId, 100);
+      media.setUserVolume(memberId, 100);
+      syncVolUi(100);
+    };
+
+    volControls.append(resetBtn, muteBtn);
+    volHead.append(volLabel, volControls);
+    volSection.append(volHead, slider);
+    sections.push(volSection);
+
+    const dmActions = element('div', '', 'member-card-actions');
+    const msgBtn = element('button', 'Message', 'chrome-btn is-active');
+    msgBtn.type = 'button';
+    msgBtn.onclick = async () => {
+      try { card.hidePopover(); } catch {}
+      await openDirectMessage(memberId);
+    };
+    dmActions.append(msgBtn);
+    sections.push(dmActions);
+  } else if (isSelf) {
+    const actions = element('div', '', 'member-card-actions');
+    const edit = element('button', 'Edit profile', 'chrome-btn');
+    edit.type = 'button';
+    edit.onclick = () => {
+      try { card.hidePopover(); } catch {}
+      settings.open('profile');
+    };
+    actions.append(edit);
+    sections.push(actions);
+  }
+
+  card.dataset.memberId = String(memberId);
+  card.replaceChildren(...sections);
+  try {
+    if (card.matches(':popover-open')) card.hidePopover();
+  } catch {}
+  card.showPopover();
+
+  const width = card.offsetWidth || 276;
+  const height = card.offsetHeight || 220;
+  const rect = anchor?.getBoundingClientRect?.();
+  let left = event?.clientX ? event.clientX + 10 : rect ? rect.left - width - 10 : 20;
+  let top = event?.clientY ? event.clientY - 12 : rect ? rect.top : 60;
+  if (rect && !event?.clientX) {
+    if (left < 10) left = rect.right + 10;
+  }
+  left = Math.max(10, Math.min(window.innerWidth - width - 10, left));
+  top = Math.max(10, Math.min(window.innerHeight - height - 10, top));
+  card.style.left = left + 'px';
+  card.style.top = top + 'px';
+}
+
+function enterSuperseded() {
+  if (superseded) return;
+  superseded = true;
+  eventLoopCancel?.abort();
+  eventLoopCancel = null;
+  media?.endCall();
+  share?.stop();
+  if ($('superseded-banner')) $('superseded-banner').hidden = false;
+  status('Active on another device.');
+}
+
+async function takeOverHere() {
+  const current = store;
+  if (!current) return;
+  superseded = false;
+  if ($('superseded-banner')) $('superseded-banner').hidden = true;
+  await refreshOnline(current, true);
+  if (store === current && !superseded) {
+    startEventLoop(current);
+    await refresh();
+  }
+}
+
+$('takeover-btn')?.addEventListener('click', () => { takeOverHere().catch(() => {}); });
+
+async function openDirectMessage(memberId) {
+  const current = store;
+  if (!current || superseded) return;
+  try {
+    const dm = await current.host('account', { op: 'open_dm', member_id: memberId });
+    if (store !== current) return;
+    await refresh();
+    const target = dmList.find((d) => d.channel_id === dm.channel_id) || {
+      channel_id: dm.channel_id,
+      kind: 'text',
+      name: dm.peer_name || members.get(memberId) || 'Direct Message',
+      accessible: true,
+      isDm: true,
+      peer_id: memberId,
+    };
+    selectChannel(target);
+    setDrawer();
+  } catch (err) {
+    handleError(err, current);
+  }
+}
+
+function refreshOnline(current, takeover = false) {
   if (!current || current !== store || !navigator.onLine || pageHidden) return;
+  if (superseded && !takeover) return;
   const voice = media?.call?.connected ? media.call.channel : null;
-  if (rosterRequest?.current === current && rosterRequest.voice === voice) return rosterRequest.task;
+  if (!takeover && rosterRequest?.current === current && rosterRequest.voice === voice) return rosterRequest.task;
   const previous = rosterRequest?.task;
-  const request = {current, voice};
+  const request = { current, voice, takeover };
   rosterRequest = request;
   request.task = (async () => {
     try {
       await previous;
       if (rosterRequest !== request || current !== store || !navigator.onLine || pageHidden) return;
       presenceClient ??= crypto.randomUUID();
-      const {members: online} = await current.host('account', {
-        op: 'online_members', client_id: presenceClient, voice_channel: voice,
+      const res = await current.host('account', {
+        op: 'online_members', client_id: presenceClient, voice_channel: voice, takeover,
       });
       if (rosterRequest === request && navigator.onLine) {
+        if (res.superseded) {
+          enterSuperseded();
+          return;
+        }
+        if (takeover && superseded) {
+          superseded = false;
+          if ($('superseded-banner')) $('superseded-banner').hidden = true;
+        }
+        const online = res.members || [];
         lastOnlineMembers = online;
         drawOnlineMembers(online);
         syncWorkspaceChrome();
@@ -393,17 +653,495 @@ function refreshOnline(current) {
   return request.task;
 }
 
-function post(name, body, time, files, state, memberId) {
+function setReply(msg) {
+  replyingTo = msg ? {
+    seq: msg.seq,
+    author: members.get(msg.author_id) || 'Member',
+    preview: (msg.body || '[attachment]').slice(0, 80),
+  } : null;
+  const bar = $('reply-bar');
+  if (!bar) return;
+  if (!replyingTo) {
+    bar.hidden = true;
+    return;
+  }
+  $('reply-bar-text').textContent = `Replying to ${replyingTo.author}: ${replyingTo.preview}`;
+  bar.hidden = false;
+  $('message')?.focus();
+}
+$('reply-cancel')?.addEventListener('click', () => setReply(null));
+
+function renderTypingBar() {
+  const bar = $('typing-bar');
+  if (!bar) return;
+  if (!channel || channel.kind !== 'text') { bar.hidden = true; return; }
+  const map = typingByChannel.get(channel.channel_id);
+  const nowMs = Date.now();
+  const names = [];
+  if (map) {
+    for (const [id, until] of map) {
+      if (until <= nowMs) { map.delete(id); continue; }
+      if (id !== settings?.me?.member_id) names.push(members.get(id) || 'Someone');
+    }
+  }
+  if (!names.length) {
+    bar.hidden = true;
+    bar.textContent = '';
+  } else {
+    bar.hidden = false;
+    bar.textContent = names.length === 1
+      ? `${names[0]} is typing…`
+      : names.length === 2
+        ? `${names[0]} and ${names[1]} are typing…`
+        : `${names.slice(0, 2).join(', ')} and ${names.length - 2} more are typing…`;
+  }
+}
+
+function positionPopover(pop, anchor) {
+  try { if (pop.matches(':popover-open')) pop.hidePopover(); } catch {}
+  pop.showPopover();
+  const w = pop.offsetWidth || 320;
+  const h = pop.offsetHeight || 340;
+  const r = anchor?.getBoundingClientRect?.();
+  let left = r ? r.left : 24;
+  let top = r ? r.top - h - 8 : 100;
+  if (top < 10 && r) top = r.bottom + 8;
+  left = Math.max(10, Math.min(window.innerWidth - w - 10, left));
+  top = Math.max(10, Math.min(window.innerHeight - h - 10, top));
+  pop.style.left = left + 'px';
+  pop.style.top = top + 'px';
+}
+
+function openEmojiPicker(anchor, onPick) {
+  const pop = $('emoji-popover');
+  if (!pop) return;
+  const wrap = element('div', '', 'picker-shell');
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.placeholder = 'Search emojis…';
+  search.className = 'picker-search';
+  const body = element('div', '', 'picker-body');
+
+  const renderGrid = (query = '') => {
+    const q = query.trim().toLowerCase();
+    body.replaceChildren();
+    const custom = (emojiCache?.list || []).filter((e) => !q || e.name.toLowerCase().includes(q));
+    if (custom.length) {
+      const sec = element('div', '', 'picker-section');
+      sec.append(element('h4', 'Server Emojis'));
+      const grid = element('div', '', 'emoji-grid');
+      for (const em of custom) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'emoji-cell';
+        btn.title = ':' + em.name + ':';
+        const img = document.createElement('img');
+        img.className = 'custom-emoji';
+        img.alt = ':' + em.name + ':';
+        const url = emojiCache.urls.get(em.hash);
+        if (url) img.src = url;
+        else emojiCache.ensureUrl(em).then((u) => { if (u) img.src = u; }).catch(() => {});
+        btn.append(img);
+        btn.onclick = () => {
+          try { pop.hidePopover(); } catch {}
+          onPick(':' + em.name + ':');
+        };
+        grid.append(btn);
+      }
+      sec.append(grid);
+      body.append(sec);
+    }
+    for (const cat of EMOJI_CATEGORIES) {
+      const matches = cat.items.filter(([glyph, code]) => !q || code.includes(q) || glyph.includes(q));
+      if (!matches.length) continue;
+      const sec = element('div', '', 'picker-section');
+      sec.append(element('h4', cat.name));
+      const grid = element('div', '', 'emoji-grid');
+      for (const [glyph, code] of matches) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'emoji-cell';
+        btn.textContent = glyph;
+        btn.title = ':' + code + ':';
+        btn.onclick = () => {
+          try { pop.hidePopover(); } catch {}
+          onPick(glyph);
+        };
+        grid.append(btn);
+      }
+      sec.append(grid);
+      body.append(sec);
+    }
+    if (!body.childElementCount) body.append(element('p', 'No matching emojis.', 'empty'));
+  };
+  search.oninput = () => renderGrid(search.value);
+  renderGrid('');
+  wrap.append(search, body);
+  pop.replaceChildren(wrap);
+  positionPopover(pop, anchor);
+  search.focus();
+}
+
+function openGifPicker(anchor) {
+  const pop = $('gif-popover');
+  if (!pop || !store || channel?.kind !== 'text') return;
+  const wrap = element('div', '', 'picker-shell');
+  const head = element('div', '', 'picker-head-row');
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.placeholder = 'Filter GIFs…';
+  search.className = 'picker-search';
+  const uploadInput = document.createElement('input');
+  uploadInput.type = 'file';
+  uploadInput.accept = 'image/gif,image/webp';
+  uploadInput.hidden = true;
+  const uploadBtn = element('button', 'Upload GIF', 'chrome-btn');
+  uploadBtn.type = 'button';
+  uploadBtn.onclick = () => uploadInput.click();
+  uploadInput.onchange = async () => {
+    const file = uploadInput.files[0];
+    uploadInput.value = '';
+    if (!file) return;
+    try { pop.hidePopover(); } catch {}
+    addFiles([file]);
+    $('compose-form').requestSubmit();
+  };
+  head.append(search, uploadBtn, uploadInput);
+
+  const urlForm = document.createElement('form');
+  urlForm.className = 'gif-url-form';
+  const urlInput = document.createElement('input');
+  urlInput.type = 'url';
+  urlInput.placeholder = 'Paste HTTPS .gif URL…';
+  urlInput.required = true;
+  const sendUrlBtn = element('button', 'Send', 'chrome-btn is-active');
+  sendUrlBtn.type = 'submit';
+  urlForm.append(urlInput, sendUrlBtn);
+  urlForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const u = urlInput.value.trim();
+    if (!/^https:\/\/.+/.test(u)) return;
+    saveFavoriteGif(u);
+    try { pop.hidePopover(); } catch {}
+    await sendQuickMessage(u);
+  };
+
+  const body = element('div', '', 'picker-body');
+  const renderGifs = (query = '') => {
+    const q = query.trim().toLowerCase();
+    body.replaceChildren();
+    const favs = loadFavoriteGifs().filter((g) => !q || g.label.toLowerCase().includes(q) || g.url.toLowerCase().includes(q));
+    if (favs.length) {
+      const sec = element('div', '', 'picker-section');
+      sec.append(element('h4', 'Favorite GIFs'));
+      const grid = element('div', '', 'gif-grid');
+      for (const item of favs) {
+        const card = element('div', '', 'gif-tile');
+        const img = document.createElement('img');
+        img.src = item.url;
+        img.alt = item.label;
+        img.loading = 'lazy';
+        img.referrerPolicy = 'no-referrer';
+        img.onclick = async () => {
+          try { pop.hidePopover(); } catch {}
+          await sendQuickMessage(item.url);
+        };
+        const rm = element('button', '×', 'gif-remove-btn');
+        rm.type = 'button';
+        rm.title = 'Remove favorite';
+        rm.onclick = (e) => { e.stopPropagation(); removeFavoriteGif(item.url); renderGifs(search.value); };
+        card.append(img, rm);
+        grid.append(card);
+      }
+      sec.append(grid);
+      body.append(sec);
+    }
+    const recent = [...serverSeenGifs.entries()]
+      .filter(([url, label]) => !favs.some((f) => f.url === url) && (!q || label.toLowerCase().includes(q) || url.toLowerCase().includes(q)));
+    if (recent.length) {
+      const sec = element('div', '', 'picker-section');
+      sec.append(element('h4', 'Seen in Server'));
+      const grid = element('div', '', 'gif-grid');
+      for (const [url, label] of recent) {
+        const card = element('div', '', 'gif-tile');
+        const img = document.createElement('img');
+        img.src = url;
+        img.alt = label;
+        img.loading = 'lazy';
+        img.referrerPolicy = 'no-referrer';
+        img.onclick = async () => {
+          try { pop.hidePopover(); } catch {}
+          await sendQuickMessage(url);
+        };
+        card.append(img);
+        grid.append(card);
+      }
+      sec.append(grid);
+      body.append(sec);
+    }
+    if (!body.childElementCount) {
+      body.append(element('p', 'Paste a GIF URL above or upload a .gif file to build your favorites.', 'empty'));
+    }
+  };
+  search.oninput = () => renderGifs(search.value);
+  renderGifs('');
+  wrap.append(head, urlForm, body);
+  pop.replaceChildren(wrap);
+  positionPopover(pop, anchor);
+  search.focus();
+}
+
+async function sendQuickMessage(text) {
+  const current = store, selected = channel;
+  if (!current || selected?.kind !== 'text' || superseded || sending) return;
+  try {
+    await current.queue(selected.channel_id, text, [], replyingTo ? { reply_to_seq: replyingTo.seq } : {});
+    setReply(null);
+    if (navigator.onLine) await current.syncOne(selected.channel_id);
+  } catch (err) {
+    handleError(err, current);
+  }
+}
+
+async function refreshExtras(current) {
+  if (!current || current !== store) return;
+  try {
+    await emojiCache?.refresh();
+    const { clips = [] } = await current.host('account', { op: 'list_soundboard' });
+    if (current === store) soundboardClips = Array.isArray(clips) ? clips : [];
+  } catch {}
+}
+
+async function openSoundboardPopover(anchor) {
+  const pop = $('soundboard-popover');
+  const current = store;
+  const voiceCh = media?.call?.channel;
+  if (!pop || !current || !voiceCh) return;
+  await refreshExtras(current);
+  const wrap = element('div', '', 'picker-shell');
+  const head = element('div', '', 'picker-head-row');
+  head.append(element('strong', 'Soundboard'));
+  const stopBtn = element('button', 'Stop audio', 'chrome-btn');
+  stopBtn.type = 'button';
+  stopBtn.onclick = async () => {
+    try { await current.host('soundboard', { op: 'stop', channel_id: voiceCh }); } catch {}
+  };
+  const manageBtn = element('button', 'Manage / Upload', 'chrome-btn');
+  manageBtn.type = 'button';
+  manageBtn.onclick = () => {
+    try { pop.hidePopover(); } catch {}
+    settings?.open('soundboard');
+  };
+  head.append(stopBtn, manageBtn);
+
+  const body = element('div', '', 'picker-body');
+  if (!soundboardClips.length) {
+    body.append(element('p', 'No soundboard clips yet. Click Manage / Upload to add any audio file (no time limit).', 'empty'));
+  } else {
+    const grid = element('div', '', 'soundboard-grid');
+    for (const clip of soundboardClips) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sb-clip-btn';
+      btn.append(
+        element('span', clip.emoji || '🔊', 'sb-clip-emoji'),
+        element('span', clip.name, 'sb-clip-name'),
+        element('small', formatDuration(clip.duration_ms), 'sb-clip-dur tabular'),
+      );
+      btn.onclick = async () => {
+        try {
+          await current.host('soundboard', { op: 'play', channel_id: voiceCh, clip_id: clip.clip_id });
+        } catch (err) {
+          handleError(err, current);
+        }
+      };
+      grid.append(btn);
+    }
+    body.append(grid);
+  }
+  wrap.append(head, body);
+  pop.replaceChildren(wrap);
+  positionPopover(pop, anchor);
+}
+
+$('emoji-btn')?.addEventListener('click', (e) => {
+  openEmojiPicker(e.currentTarget, (token) => {
+    const input = $('message');
+    if (!input || input.disabled) return;
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    input.value = input.value.slice(0, start) + token + input.value.slice(end);
+    input.selectionStart = input.selectionEnd = start + token.length;
+    input.focus();
+  });
+});
+$('gif-btn')?.addEventListener('click', (e) => openGifPicker(e.currentTarget));
+
+function post(name, body, time, files, state, memberId, msg = null, messageBySeq = null) {
   const row = element('article', '', 'post');
   const content = element('div', '', 'post-main');
+
+  if (msg?.reply_to_seq != null) {
+    const target = messageBySeq?.get(msg.reply_to_seq);
+    const quote = element('div', '', 'post-reply-quote');
+    const qWho = target ? (members.get(target.author_id) || 'Former member') : 'Message';
+    const qBody = target ? (target.body || '[attachment]').slice(0, 90) : `#${msg.reply_to_seq}`;
+    quote.append(svgUse('reply', 'reply-quote-icon'), element('strong', qWho), element('span', qBody));
+    content.append(quote);
+  }
+
   const header = element('div', '', 'post-head');
-  header.append(element('strong', name, 'post-who'));
+  const whoEl = element('strong', name, 'post-who');
+  header.append(whoEl);
   const roleNote = memberId ? roleLabelFor(memberId) : '';
   if (roleNote) header.append(element('span', roleNote, 'post-role-note'));
   header.append(element('small', state || clock.format(time), 'post-time'));
-  content.append(header, element('p', body, 'post-text'));
+  if (msg?.edited_at_ms) header.append(element('small', '(edited)', 'post-edited'));
+  content.append(header);
+
+  // Index GIF URLs seen in server messages for GIF picker reuse
+  const gifMatches = typeof body === 'string' ? body.match(/https:\/\/[^\s<>()]+\.gif(?:\?[^\s<>()]*)?/gi) : null;
+  if (gifMatches) {
+    for (const u of gifMatches) {
+      if (!serverSeenGifs.has(u)) {
+        const label = u.split('/').pop()?.split('?')[0]?.replace(/\.gif$/i, '') || 'GIF';
+        serverSeenGifs.set(u, label);
+      }
+    }
+  }
+
+  const { fragment, hasMention } = renderRichBody(body || '', {
+    emojiCache,
+    myName: settings?.me?.display_name || '',
+    onFavoriteGif: (u) => saveFavoriteGif(u),
+  });
+  if (hasMention) row.classList.add('is-mention');
+  content.append(fragment);
+
   for (const file of files) content.append(historyFiles.row(file, { pending: !!state }));
-  row.append(settings.badge('member', profiles.get(memberId), name), content);
+
+  // Reactions chips
+  if (msg && Array.isArray(msg.reactions) && msg.reactions.length) {
+    const reactBar = element('div', '', 'post-reactions');
+    const myId = settings?.me?.member_id;
+    for (const r of msg.reactions) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'reaction-chip' + (Array.isArray(r.member_ids) && r.member_ids.includes(myId) ? ' is-mine' : '');
+      chip.append(element('span', r.emoji, 'reaction-glyph'), element('span', String(r.count), 'reaction-count tabular'));
+      chip.onclick = async () => {
+        const current = store;
+        if (!current || !channel) return;
+        try {
+          await current.host('history', { op: 'toggle_reaction', channel_id: channel.channel_id, message_id: msg.message_id, emoji: r.emoji });
+          await current.syncOne(channel.channel_id);
+        } catch (err) { handleError(err, current); }
+      };
+      reactBar.append(chip);
+    }
+    content.append(reactBar);
+  }
+
+  // Hover action bar for committed messages
+  if (msg && !state && store) {
+    const actions = element('div', '', 'post-actions');
+    for (const glyph of QUICK_REACTIONS.slice(0, 3)) {
+      const qBtn = element('button', glyph, 'post-action-btn');
+      qBtn.type = 'button';
+      qBtn.title = 'React ' + glyph;
+      qBtn.onclick = async () => {
+        const current = store;
+        if (!current || !channel) return;
+        try {
+          await current.host('history', { op: 'toggle_reaction', channel_id: channel.channel_id, message_id: msg.message_id, emoji: glyph });
+          await current.syncOne(channel.channel_id);
+        } catch (err) { handleError(err, current); }
+      };
+      actions.append(qBtn);
+    }
+    const moreReact = element('button', '', 'post-action-btn');
+    moreReact.type = 'button';
+    moreReact.title = 'Add reaction';
+    moreReact.append(svgUse('smile'));
+    moreReact.onclick = (e) => openEmojiPicker(e.currentTarget, async (picked) => {
+      const current = store;
+      if (!current || !channel) return;
+      try {
+        await current.host('history', { op: 'toggle_reaction', channel_id: channel.channel_id, message_id: msg.message_id, emoji: picked });
+        await current.syncOne(channel.channel_id);
+      } catch (err) { handleError(err, current); }
+    });
+    actions.append(moreReact);
+
+    const replyBtn = element('button', '', 'post-action-btn');
+    replyBtn.type = 'button';
+    replyBtn.title = 'Reply';
+    replyBtn.append(svgUse('reply'));
+    replyBtn.onclick = () => setReply(msg);
+    actions.append(replyBtn);
+
+    const isOwn = msg.author_id === settings?.me?.member_id;
+    const isMod = ['owner', 'moderator'].includes(settings?.me?.rank);
+    if (isOwn) {
+      const editBtn = element('button', '', 'post-action-btn');
+      editBtn.type = 'button';
+      editBtn.title = 'Edit message';
+      editBtn.append(svgUse('edit'));
+      editBtn.onclick = () => {
+        if (content.querySelector('.inline-edit-form')) return;
+        const form = document.createElement('form');
+        form.className = 'inline-edit-form';
+        const input = document.createElement('input');
+        input.value = msg.body || '';
+        input.maxLength = 32768;
+        const saveBtn = element('button', 'Save', 'chrome-btn is-active');
+        saveBtn.type = 'submit';
+        const cancelBtn = element('button', 'Cancel', 'chrome-btn');
+        cancelBtn.type = 'button';
+        cancelBtn.onclick = () => form.remove();
+        form.append(input, saveBtn, cancelBtn);
+        form.onsubmit = async (ev) => {
+          ev.preventDefault();
+          const nextBody = input.value;
+          if (!nextBody.trim()) return;
+          const current = store;
+          try {
+            await current.host('history', { op: 'edit_message', channel_id: channel.channel_id, message_id: msg.message_id, body: nextBody });
+            await current.syncOne(channel.channel_id);
+          } catch (err) { handleError(err, current); }
+        };
+        content.append(form);
+        input.focus();
+      };
+      actions.append(editBtn);
+    }
+    if (isOwn || isMod) {
+      const delBtn = element('button', '', 'post-action-btn is-danger');
+      delBtn.type = 'button';
+      delBtn.title = 'Delete message';
+      delBtn.append(svgUse('trash'));
+      delBtn.onclick = async () => {
+        const current = store;
+        if (!current || !channel) return;
+        try {
+          await current.host('history', { op: 'delete_message', channel_id: channel.channel_id, message_id: msg.message_id });
+          await current.syncOne(channel.channel_id);
+        } catch (err) { handleError(err, current); }
+      };
+      actions.append(delBtn);
+    }
+    row.append(actions);
+  }
+
+  const avatar = settings.badge('member', profiles.get(memberId), name);
+  if (memberId && profiles.has(memberId)) {
+    whoEl.classList.add('is-clickable');
+    avatar.classList.add('is-clickable');
+    const inspect = (e) => openMemberCard(memberId, e.currentTarget, e);
+    whoEl.onclick = avatar.onclick = inspect;
+    whoEl.oncontextmenu = avatar.oncontextmenu = (e) => { e.preventDefault(); inspect(e); };
+  }
+  row.append(avatar, content);
   return row;
 }
 function dayStamp(ms) {
@@ -446,6 +1184,7 @@ async function renderFeed() {
         rows.push(div);
       }
     };
+    const messageBySeq = new Map(history.messages.map((m) => [m.seq, m]));
     for (const message of history.messages) {
       maybeDivider(message.created_at_ms);
       rows.push(
@@ -453,7 +1192,7 @@ async function renderFeed() {
           members.get(message.author_id) || 'Former member',
           message.body,
           message.created_at_ms,
-          message.attachments, undefined, message.author_id,
+          message.attachments, undefined, message.author_id, message, messageBySeq,
         ),
       );
     }
@@ -503,41 +1242,117 @@ async function renderFeed() {
 function selectChannel(next) {
   if (channel?.kind === 'text') drafts.set(channel.channel_id, $('message').value);
   channel = next;
+  if (next?.channel_id != null) unreadChannels.delete(next.channel_id);
+  setReply(null);
   historyFiles.clear();
   drawDraftFiles();
   $('attach').disabled = true;
   const voice = next?.kind === 'voice';
   $('channel-name').textContent = next?.name ?? 'No channels';
-  $('channel-symbol').setAttribute('href', voice ? '#i-volume-2' : '#i-hash');
+  $('channel-symbol').setAttribute('href', voice ? '#i-volume-2' : next?.isDm ? '#i-at-sign' : '#i-hash');
   if (!voice && lastStatusText) $('channel-description').textContent = lastStatusText;
   for (const id of ['feed', 'draft-files', 'compose-form']) $(id).hidden = voice;
+  if (voice && $('typing-bar')) $('typing-bar').hidden = true;
   media.selectRoom(voice ? next.channel_id : null);
   $('message').value = drafts.get(next?.channel_id) || '';
-  $('message').placeholder = next ? 'Message #' + next.name : 'Write a message';
+  $('message').placeholder = next ? (next.isDm ? 'Message @' + next.name : 'Message #' + next.name) : 'Write a message';
   for (const button of $('channels').querySelectorAll('button[data-id]')) {
-    if (Number(button.dataset.id) === next?.channel_id) button.setAttribute('aria-current', 'page');
-    else button.removeAttribute('aria-current');
+    const id = Number(button.dataset.id);
+    if (id === next?.channel_id) {
+      button.setAttribute('aria-current', 'page');
+      button.classList.remove('has-unread');
+    } else button.removeAttribute('aria-current');
   }
+  renderTypingBar();
   syncWorkspaceChrome();
   $('feed').replaceChildren();
   const current = store;
   renderFeed().catch((e) => handleError(e, current));
 }
-async function refresh() {
-  if (!store || refreshing) return refreshing;
+async function startEventLoop(current) {
+  eventLoopCancel?.abort();
+  const ctrl = new AbortController();
+  eventLoopCancel = ctrl;
+  let seq = 0;
+  while (!ctrl.signal.aborted && store === current && !superseded && !pageHidden) {
+    if (!navigator.onLine) {
+      await new Promise((r) => setTimeout(r, 1500));
+      continue;
+    }
+    try {
+      const res = await current.host('events', { op: 'wait', since: seq, timeout_ms: 10000 });
+      if (ctrl.signal.aborted || store !== current || superseded) break;
+      if (typeof res.seq === 'number') seq = res.seq;
+      const events = Array.isArray(res.events) ? res.events : [];
+      let needFullRefresh = false;
+      const chatChannels = new Set();
+      let presenceChanged = false;
+      for (const ev of events) {
+        if (!ev || typeof ev !== 'object') continue;
+        if (ev.kind === 'chat' && typeof ev.channel_id === 'number') {
+          chatChannels.add(ev.channel_id);
+        } else if (ev.kind === 'presence' || ev.kind === 'soundboard') {
+          presenceChanged = true;
+        } else if (ev.kind === 'channels' || ev.kind === 'members') {
+          needFullRefresh = true;
+        } else if (ev.kind === 'typing' && typeof ev.channel_id === 'number' && typeof ev.member_id === 'number') {
+          let map = typingByChannel.get(ev.channel_id);
+          if (!map) { map = new Map(); typingByChannel.set(ev.channel_id, map); }
+          map.set(ev.member_id, Date.now() + 5000);
+          if (ev.channel_id === channel?.channel_id) renderTypingBar();
+          setTimeout(() => renderTypingBar(), 5100);
+        } else if (ev.kind === 'superseded' && ev.member_id === settings?.me?.member_id) {
+          refreshOnline(current, false);
+        }
+      }
+      if (needFullRefresh || presenceChanged) {
+        refresh();
+      } else if (chatChannels.size) {
+        for (const chId of chatChannels) {
+          if (chId === channel?.channel_id) {
+            current.syncOne(chId, true).catch(() => {});
+          } else {
+            unreadChannels.add(chId);
+            const btn = $('channels')?.querySelector(`button[data-id="${chId}"]`);
+            if (btn) btn.classList.add('has-unread');
+          }
+        }
+      }
+    } catch (err) {
+      if (ctrl.signal.aborted || store !== current) break;
+      if (['unauthenticated', 'member_removed', 'session revoked', 'signed out'].includes(err.message)) {
+        handleError(err, current);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+}
+
+async function refresh(takeover = false) {
+  if (!store || refreshing || (superseded && !takeover)) return refreshing;
   const current = store;
   const task = (async () => {
     try {
-      const [{ channels, sections = [] }, directory] = await Promise.all([
+      const [{ channels, sections = [], dms = [] }, directory] = await Promise.all([
         current.host('account', { op: 'list_channels' }),
         current.host('account', { op: 'list_members' }),
-        refreshOnline(current),
+        refreshOnline(current, takeover),
       ]);
-      if (current !== store || !navigator.onLine) return;
+      if (current !== store || !navigator.onLine || superseded) return;
       profiles = new Map(directory.members.map((m) => [m.member_id, m]));
       settings.update(channels, sections, directory.members);
       members = new Map(directory.members.map((m) => [m.member_id, m.display_name]));
       const accessible = channels.filter((c) => c.accessible);
+      dmList = (Array.isArray(dms) ? dms : []).map((d) => ({
+        channel_id: d.channel_id,
+        kind: 'text',
+        name: d.peer_name || members.get(d.peer_id) || 'Direct Message',
+        accessible: true,
+        isDm: true,
+        peer_id: d.peer_id,
+        peer_avatar_hash: d.peer_avatar_hash || null,
+      }));
       media.retainRooms(accessible.filter((c) => c.kind === 'voice').map((c) => c.channel_id));
       share.retainRooms(accessible.filter((c) => c.kind === 'voice').map((c) => c.channel_id));
       const text = accessible.filter((c) => c.kind === 'text');
@@ -553,14 +1368,26 @@ async function refresh() {
           entries: accessible.filter((c) => c.section_id === s.section_id),
           showEmpty: true,
         })),
+        ...(dmList.length ? [{ name: 'Direct Messages', entries: dmList, showEmpty: false }] : []),
       ];
       const groups = sectionSpecs.map((section) => {
         const node = element('section', '', 'channel-section');
         if (section.entries.length || section.showEmpty) node.append(element('h2', section.name));
         for (const c of section.entries) {
           const button = element('button', '');
-          button.append(settings.badge('channel', c), element('span', c.name, 'channel-name'));
+          if (c.isDm) {
+            button.className = 'dm-channel';
+            button.append(
+              settings.badge('member', profiles.get(c.peer_id) || { member_id: c.peer_id, display_name: c.name, avatar_hash: c.peer_avatar_hash }, c.name),
+              element('span', c.name, 'channel-name'),
+            );
+          } else {
+            button.append(settings.badge('channel', c), element('span', c.name, 'channel-name'));
+          }
           button.dataset.id = c.channel_id;
+          if (unreadChannels.has(c.channel_id) && channel?.channel_id !== c.channel_id) {
+            button.classList.add('has-unread');
+          }
           if (c.kind === 'text') {
             button.onclick = () => { selectChannel(c); setDrawer(); };
             node.append(button);
@@ -600,6 +1427,7 @@ async function refresh() {
           for (const id of occupants) {
             const member = element('span', '', 'room-member');
             member.dataset.memberId = String(id);
+            if (media?.speakingMembers?.has(id)) member.classList.add('is-speaking');
             member.append(
               settings.badge('member', profiles.get(id), members.get(id) || 'Member'),
               element('span', members.get(id) || 'Member', 'occupant-name'),
@@ -610,6 +1438,7 @@ async function refresh() {
               member.append(svgUse(media.deafened ? 'headphone-off' : 'mic-off', 'occupant-muted-icon'));
             }
             member.onclick = () => { selectChannel(room); setDrawer(); };
+            member.oncontextmenu = (e) => { e.preventDefault(); openMemberCard(id, member, e); };
             people.append(member);
           }
           if (people.childElementCount) group.append(people);
@@ -633,12 +1462,13 @@ async function refresh() {
       $('channels').replaceChildren(...groups);
       if (focusedId) document.getElementById(focusedId)?.querySelector('[data-action="' + focused.dataset.action + '"]')?.focus({preventScroll:true});
       else if (focused?.dataset.id) $('channels').querySelector('[data-id="' + focused.dataset.id + '"]')?.focus({preventScroll:true});
-      const selected = accessible.find(c => c.channel_id === channel?.channel_id && (c.kind === 'text' || visibleRooms.has(c.channel_id)));
-      if (!selected) selectChannel(text[0] ?? rooms.find(c => visibleRooms.has(c.channel_id)));
+      const allSelectable = [...accessible, ...dmList];
+      const selected = allSelectable.find(c => c.channel_id === channel?.channel_id && (c.kind === 'text' || visibleRooms.has(c.channel_id)));
+      if (!selected) selectChannel(text[0] ?? dmList[0] ?? rooms.find(c => visibleRooms.has(c.channel_id)));
       else {
         channel = selected;
         $('channel-name').textContent = selected.name;
-        $('channels').querySelector('[data-id="' + selected.channel_id + '"]').setAttribute('aria-current','page');
+        $('channels').querySelector('[data-id="' + selected.channel_id + '"]')?.setAttribute('aria-current','page');
       }
       await current.sync();
       if (current !== store) return;
@@ -674,11 +1504,19 @@ async function connect(token, pin) {
   }
   store = current;
   media = new RoomMedia(current, who.member_id, $('room-media'), (e) => handleError(e, current));
+  emojiCache = new CustomEmojiCache(current);
   settings = new Settings(current, who, async () => { await refreshing; if (store === current) await refresh(); },
     media);
+  settings.onExtrasChanged = async () => {
+    await refreshExtras(current);
+    if (store === current) renderFeed().catch(() => {});
+  };
   media.openPreferences = () => settings.open('media');
+  media.onOpenSoundboard = (btn) => { openSoundboardPopover(btn).catch(() => {}); };
+  media.onBeforeJoin = () => { if (store === current) refreshOnline(current, true); };
   media.memberBadge = id => settings.badge('member', profiles.get(id), members.get(id) || 'Member');
   media.memberRole = id => roleLabelFor(id);
+  media.onInspectMember = (id, el, e) => openMemberCard(id, el, e);
   media.serverName = serverName;
   media.openRoom = id => {
     const room = settings.channels.find(c => c.channel_id === id && c.accessible);
@@ -737,7 +1575,9 @@ async function connect(token, pin) {
   setDrawer();
   syncWorkspaceChrome();
   status('Loading channels…');
-  await refresh();
+  await refreshExtras(current);
+  await refresh(true);
+  if (store === current && !superseded) startEventLoop(current);
 }
 let joining = false;
 function entryMode(guest) {
@@ -937,8 +1777,9 @@ $('compose-form').onsubmit = async (e) => {
     body = $('message').value;
   sending = $('send').disabled = true;
   try {
-    await current.queue(selected.channel_id, body, files);
+    await current.queue(selected.channel_id, body, files, replyingTo ? { reply_to_seq: replyingTo.seq } : {});
     if (current !== store) return;
+    setReply(null);
     const remaining = fileDrafts.get(selected.channel_id)?.filter((f) => !files.includes(f));
     if (remaining?.length) fileDrafts.set(selected.channel_id, remaining);
     else fileDrafts.delete(selected.channel_id);
@@ -948,14 +1789,20 @@ $('compose-form').onsubmit = async (e) => {
     }
     if (drafts.get(selected.channel_id) === body) drafts.delete(selected.channel_id);
     if (navigator.onLine) {
-      await refreshing;
-      await refresh();
+      await current.syncOne(selected.channel_id, true);
     }
   } catch (err) {
     handleError(err, current);
   } finally {
     sending = false;
     if (store === current) $('send').disabled = $('message').disabled;
+  }
+};
+$('message').oninput = () => {
+  const nowMs = Date.now();
+  if (store && channel?.kind === 'text' && !superseded && navigator.onLine && nowMs - lastTypingSent > 3000) {
+    lastTypingSent = nowMs;
+    store.host('typing', { op: 'set', channel_id: channel.channel_id }).catch(() => {});
   }
 };
 $('message').onkeydown = (e) => {
@@ -1025,12 +1872,15 @@ window.addEventListener('offline', () => {
   }
 });
 setInterval(() => {
-  if (!store || !navigator.onLine) return;
-  if (document.hidden || refreshing) refreshOnline(store);
-  else refresh();
-}, 10000);
+  if (!store || !navigator.onLine || superseded) return;
+  if (document.hidden || refreshing) refreshOnline(store, false);
+  else refresh(false);
+}, 20000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && store && navigator.onLine) refresh();
+  if (!document.hidden && store && navigator.onLine && !superseded) {
+    refresh(false);
+    if (!eventLoopCancel) startEventLoop(store);
+  }
 });
 if (!$('host-name').textContent) $('host-name').textContent = $('server-heading')?.textContent || location.host;
 loginScreen();

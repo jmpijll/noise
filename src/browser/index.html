@@ -85,7 +85,14 @@
 <symbol id="i-screen-share" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="10.5" rx="2"/><path d="M7 16.8h6M10 14v2.8M10 11.2V6.8m0 0-2 2m2-2 2 2"/></symbol>
 <symbol id="i-volume-x" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.75h2.6l3.9-3.25v11l-3.9-3.25H3.5a1 1 0 0 1-1-1v-2.5a1 1 0 0 1 1-1Z"/><path d="m13.2 7.8 4.2 4.2m0-4.2-4.2 4.2"/></symbol>
 <symbol id="i-theater" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="M13 4v12"/></symbol>
-<symbol id="i-play-solid" viewBox="0 0 20 20" fill="currentColor"><path d="M6.2 4.6a1 1 0 0 1 1.5-.86l8.6 5.4a1 1 0 0 1 0 1.72l-8.6 5.4a1 1 0 0 1-1.5-.86V4.6Z"/></symbol></defs></svg>
+<symbol id="i-play-solid" viewBox="0 0 20 20" fill="currentColor"><path d="M6.2 4.6a1 1 0 0 1 1.5-.86l8.6 5.4a1 1 0 0 1 0 1.72l-8.6 5.4a1 1 0 0 1-1.5-.86V4.6Z"/></symbol>
+<symbol id="i-smile" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><path d="M8.5 14.5s1.4 2 3.5 2 3.5-2 3.5-2"/><line x1="9" y1="9.5" x2="9.01" y2="9.5"/><line x1="15" y1="9.5" x2="15.01" y2="9.5"/></symbol>
+<symbol id="i-music" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
+<symbol id="i-reply" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></symbol>
+<symbol id="i-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+<symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+<symbol id="i-activity" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></symbol>
+<symbol id="i-at-sign" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></symbol></defs></svg>
   <div class="workspace">
     <header class="titlebar">
       <div class="topbar-left">
@@ -117,6 +124,10 @@
       <button id="submit-login">Sign in</button><button type="button" id="entry-mode">Join with an invite</button>
       <p id="login-status" role="status"></p>
     </form></main>
+    <div id="superseded-banner" class="superseded-banner" hidden role="alert">
+      <span>Noise is active on another device. Voice and live updates are paused here.</span>
+      <button type="button" id="takeover-btn" class="chrome-btn is-active">Switch here</button>
+    </div>
     <div class="panes" id="panes" hidden>
       <nav class="server-rail" aria-label="Servers"><div id="server-list"></div><div class="rail-divider" aria-hidden="true"></div><button id="add-server" class="server-mark add" aria-label="Add server" title="Add server"><svg aria-hidden="true"><use href="#i-plus"/></svg></button></nav>
       <aside class="navpane" id="navigation" aria-label="Channels">
@@ -144,8 +155,10 @@
         </header>
         <div id="room-media"></div>
         <div id="feed" role="log" aria-label="Channel messages" aria-live="polite"></div>
+        <div id="typing-bar" class="typing-bar" hidden aria-live="polite"></div>
+        <div id="reply-bar" class="reply-bar" hidden><span id="reply-bar-text"></span><button type="button" id="reply-cancel" class="icon-button" aria-label="Cancel reply"><svg><use href="#i-x"/></svg></button></div>
         <div id="draft-files"></div>
-        <form id="compose-form"><button type="button" id="attach" disabled aria-label="Attach files" title="Attach file"><svg aria-hidden="true"><use href="#i-plus"/></svg></button><input id="attach-files" type="file" multiple hidden><label class="sr-only" for="message">Message</label><textarea rows="1" id="message" placeholder="Write a message" maxlength="32768"></textarea><button type="submit" id="send" aria-label="Send message" title="Send message"><span>Send</span><svg aria-hidden="true"><use href="#i-arrow-right"/></svg></button></form>
+        <form id="compose-form"><button type="button" id="attach" disabled aria-label="Attach files" title="Attach file"><svg aria-hidden="true"><use href="#i-plus"/></svg></button><input id="attach-files" type="file" multiple hidden><button type="button" id="emoji-btn" class="composer-tool-btn" aria-label="Insert emoji" title="Emoji"><svg aria-hidden="true"><use href="#i-smile"/></svg></button><button type="button" id="gif-btn" class="composer-tool-btn composer-gif-btn" aria-label="Send GIF" title="GIF">GIF</button><label class="sr-only" for="message">Message</label><textarea rows="1" id="message" placeholder="Write a message" maxlength="32768"></textarea><button type="submit" id="send" aria-label="Send message" title="Send message"><span>Send</span><svg aria-hidden="true"><use href="#i-arrow-right"/></svg></button></form>
       </main>
       <aside class="peoplepane" id="people" aria-labelledby="people-heading">
         <header class="pane-title"><h2 id="people-heading">Online</h2><span class="roster-count tabular" id="roster-count"></span><button type="button" id="people-close" class="icon-button" aria-label="Close online members"><svg><use href="#i-x"/></svg></button></header>
@@ -159,6 +172,10 @@
     <button id="server-settings" type="button" aria-label="Settings for this server">Settings</button>
     <button id="server-disconnect" type="button">Sign out of this server</button>
   </div>
+  <div id="member-card" class="member-card" popover="auto" role="dialog" aria-label="Member profile"></div>
+  <div id="emoji-popover" class="picker-popover" popover="auto" role="dialog" aria-label="Emoji picker"></div>
+  <div id="gif-popover" class="picker-popover" popover="auto" role="dialog" aria-label="GIF picker"></div>
+  <div id="soundboard-popover" class="picker-popover" popover="auto" role="dialog" aria-label="Soundboard"></div>
   <dialog id="server-picker" aria-labelledby="add-server-title"><header class="settings-head"><h2 id="add-server-title">Add a server</h2><button id="close-picker" aria-label="Close">×</button></header>
     <form id="open-server-form"><label>Server address or web invite<input id="server-address" required placeholder="https://noise.example.org/client/" autocomplete="off"></label><button type="submit">Open server</button><p id="picker-error" role="status"></p></form>
     <a class="host-link" href="https://github.com/jmpijll/noise/releases/latest/download/Noise-Windows-x64.msi" target="_blank" rel="noopener noreferrer">Host a server with Noise for Windows ↗</a>
@@ -168,6 +185,7 @@
     <nav class="settings-pages" aria-label="Settings pages">
       <button type="button" data-page="profile">Profile</button><button type="button" data-page="appearance">Themes</button>
       <button type="button" data-page="media">Voice &amp; sharing</button><button type="button" data-page="connection">Connection</button>
+      <button type="button" data-page="emojis">Emojis</button><button type="button" data-page="soundboard">Soundboard</button>
       <span id="settings-server-label" hidden>Server</span><button type="button" data-page="server" hidden>Channels</button>
       <button type="button" data-page="sections" hidden>Sections</button><button type="button" data-page="access" hidden>Access</button>
       <button type="button" data-page="invites" hidden>Invites</button>
@@ -185,13 +203,36 @@
           <p class="picture-state" id="profile-image-state" role="status"></p>
         </div>
       </div>
-      <label>Server nickname<input id="profile-name" required autocomplete="nickname" maxlength="32"></label><button type="submit">Save profile</button>
+      <label>Server nickname<input id="profile-name" required autocomplete="nickname" maxlength="32"></label>
+      <label>About me<textarea id="profile-bio" rows="2" maxlength="160" placeholder="A short note shown on your profile"></textarea></label>
+      <button type="submit">Save profile</button>
     </form></section>
     <section data-settings="connection" hidden><h3>Connection</h3><label>Server name on this device<input id="connection-alias" maxlength="40" autocomplete="off"></label><span id="connection-host"></span><div class="settings-session"><button id="create-account" type="button" hidden>Create an account</button><button id="logout" type="button">Sign out of this server</button></div></section>
     <section data-settings="appearance" hidden><h3 id="appearance-heading">Themes</h3>
       <div id="theme-library" role="radiogroup" aria-labelledby="appearance-heading"></div>
       <div class="settings-actions"><button type="button" id="settings-create-theme">New theme</button><button type="button" id="settings-edit-theme">Edit theme</button></div></section>
     <section data-settings="invites" hidden><h3>Server invites</h3><div id="invite-management"></div></section>
+    <section data-settings="emojis" hidden><h3>Custom emojis</h3>
+      <p class="media-hint">Upload PNG, WebP, or GIF emojis usable as <code>:name:</code> in chat.</p>
+      <form id="emoji-upload-form" class="inline-upload-form">
+        <label>Shortcode<input id="emoji-upload-name" required pattern="[A-Za-z0-9_]{2,32}" maxlength="32" placeholder="party_parrot" autocomplete="off"></label>
+        <label>Image (max 256 KB)<input id="emoji-upload-file" type="file" accept="image/png,image/webp,image/gif" required></label>
+        <button type="submit">Add emoji</button>
+      </form>
+      <div id="emoji-manager-list" class="manager-grid"></div>
+    </section>
+    <section data-settings="soundboard" hidden><h3>Server soundboard</h3>
+      <p class="media-hint">Upload any audio clip (MP3, WAV, OGG, FLAC, M4A) — no duration limit. Clips stream live into voice channels.</p>
+      <form id="soundboard-upload-form" class="inline-upload-form">
+        <div class="settings-pair">
+          <label>Clip name<input id="sb-upload-name" required maxlength="48" placeholder="Airhorn" autocomplete="off"></label>
+          <label>Icon emoji<input id="sb-upload-emoji" maxlength="8" value="🔊" autocomplete="off"></label>
+        </div>
+        <label>Audio file<input id="sb-upload-file" type="file" accept="audio/*" required></label>
+        <button type="submit" id="sb-upload-submit">Upload clip</button>
+      </form>
+      <div id="soundboard-manager-list" class="manager-grid"></div>
+    </section>
     <section data-settings="media" hidden><h3>Voice &amp; sharing</h3>
       <div class="media-pages" role="group" aria-label="Voice and sharing categories">
         <button type="button" data-media-page="microphone" aria-controls="prefs-microphone" aria-pressed="true">Microphone</button>
@@ -211,7 +252,12 @@
       <label id="output-field" hidden>Audio output<select id="audio-output"><option value="">System default</option></select></label><button type="button" id="choose-output" hidden>Choose another output</button>
       <label class="range-field"><span id="voice-volume-label">Voice volume · 100%</span><input id="voice-volume" type="range" min="0" max="100" value="100"></label>
       <label class="range-field"><span id="game-volume-label">Game audio volume · 100%</span><input id="game-volume" type="range" min="0" max="100" value="100"></label>
-      </div><div class="media-fields" id="prefs-sharing" hidden><p class="media-hint">Defaults for your next share.</p><label>Frame rate<select id="share-fps"><option value="30">30 fps</option><option value="60">60 fps</option><option value="120" selected>120 fps</option></select></label>
+      <label class="range-field"><span id="soundboard-volume-label">Soundboard volume · 100%</span><input id="soundboard-volume" type="range" min="0" max="200" step="5" value="100"></label>
+      <label class="inline-check"><input id="prefs-chimes" type="checkbox" checked>Play join, leave &amp; mute chimes</label>
+      </div><div class="media-fields" id="prefs-sharing" hidden><p class="media-hint">Defaults for your next share.</p>
+      <label>Resolution<select id="share-resolution"><option value="2160">4K / Source (2160p)</option><option value="1440">1440p</option><option value="1080">1080p</option><option value="720">720p</option></select></label>
+      <label>Frame rate<select id="share-fps"><option value="30">30 fps</option><option value="60">60 fps</option><option value="120" selected>120 fps</option></select></label>
+      <label>Video codec<select id="share-codec"><option value="auto">Automatic (AV1 when supported)</option><option value="av1">AV1</option><option value="vp8">VP8</option></select></label>
       <label>Maximum bitrate<select id="share-bitrate"><option value="0">Automatic</option><option value="5">5 Mbps</option><option value="10">10 Mbps</option><option value="25">25 Mbps</option><option value="50">50 Mbps</option><option value="100">100 Mbps</option></select></label>
       <label class="inline-check"><input id="share-audio" type="checkbox" checked>Include source audio when available</label></div></section>
     <section data-settings="server" hidden><h3>Channels</h3><form id="channel-form">

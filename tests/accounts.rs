@@ -767,7 +767,7 @@ fn nicknames_avatars_and_channel_icons_are_bounded_and_authorized() {
     let (id, member) = guest(&mut db, &owner, "Guest");
     let rgba = BASE64.encode((0..4096).map(|i| (i % 251) as u8).collect::<Vec<_>>());
 
-    let edit = json!({"op":"set_profile","display_name":" Riley ","avatar_rgba":rgba});
+    let edit = json!({"op":"set_profile","display_name":" Riley ","avatar_rgba":rgba,"bio":"  Building Noise  "});
     assert_eq!(
         denied(run(&mut db, None, edit.clone())),
         Denied::Unauthenticated
@@ -780,6 +780,7 @@ fn nicknames_avatars_and_channel_icons_are_bounded_and_authorized() {
     );
     let me = run(&mut db, Some(&member), edit).unwrap();
     assert_eq!(me["display_name"], "Riley");
+    assert_eq!(me["bio"], "Building Noise");
     assert!(me["avatar_hash"].as_str().unwrap().len() < 64);
     let directory = run(&mut db, Some(&owner), json!({"op":"list_members"})).unwrap();
     assert!(!directory.to_string().contains(&rgba));
@@ -790,6 +791,8 @@ fn nicknames_avatars_and_channel_icons_are_bounded_and_authorized() {
         .find(|m| m["member_id"] == id)
         .unwrap();
     assert_eq!(entry["avatar_hash"], me["avatar_hash"]);
+    assert_eq!(entry["bio"], "Building Noise");
+    assert_eq!(entry["roles"], json!([]));
     let get = json!({"op":"get_member_avatar","member_id":id});
     assert_eq!(
         run(&mut db, Some(&owner), get.clone()).unwrap(),

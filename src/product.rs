@@ -1,8 +1,11 @@
 //! Native account, history and media requests on the pinned Noise QUIC endpoint.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -31,6 +34,7 @@ mod background;
 mod browser_media;
 mod password_work;
 mod renditions;
+mod soundboard;
 
 pub const MAX_REQUEST: usize = 128 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -101,6 +105,88 @@ enum Request {
     },
     Rtc(browser_media::Signal),
     Rendition(renditions::Request),
+    Soundboard(SoundboardRequest),
+    Typing(TypingRequest),
+    Events(EventsRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum SoundboardRequest {
+    Play { channel_id: i64, clip_id: i64 },
+    Stop { channel_id: i64 },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum TypingRequest {
+    Set { channel_id: i64 },
+    List { channel_id: i64 },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum EventsRequest {
+    Wait {
+        #[serde(default)]
+        since: u64,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ServerEvent {
+    Chat { channel_id: i64 },
+    Presence { channel_id: i64 },
+    Channels,
+    Members,
+    Soundboard { channel_id: i64, clip_id: Option<i64> },
+    Typing { channel_id: i64, member_id: i64 },
+    Superseded { member_id: i64 },
+}
+
+struct EventBus {
+    seq: AtomicU64,
+    ring: Mutex<VecDeque<(u64, ServerEvent)>>,
+    tx: tokio::sync::broadcast::Sender<(u64, ServerEvent)>,
+}
+
+impl EventBus {
+    fn new() -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(256);
+        Self {
+            seq: AtomicU64::new(0),
+            ring: Mutex::new(VecDeque::with_capacity(128)),
+            tx,
+        }
+    }
+
+    fn emit(&self, event: ServerEvent) -> u64 {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut ring = self.ring.lock().unwrap();
+            if ring.len() >= 128 {
+                ring.pop_front();
+            }
+            ring.push_back((seq, event.clone()));
+        }
+        let _ = self.tx.send((seq, event));
+        seq
+    }
+
+    fn latest(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
+    }
+
+    fn since(&self, after: u64) -> Vec<(u64, ServerEvent)> {
+        let ring = self.ring.lock().unwrap();
+        ring.iter()
+            .filter(|(seq, _)| *seq > after)
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -262,6 +348,7 @@ impl Live {
             value["audio_kind"] = json!(match source {
                 crate::rtc::AudioSource::Microphone => "microphone",
                 crate::rtc::AudioSource::Game { .. } => "game",
+                crate::rtc::AudioSource::Soundboard => "soundboard",
             });
         }
         Some(value)
@@ -309,6 +396,13 @@ fn resolve_audio(
             );
             Some(published)
         }
+        AudioWatch::Soundboard { .. } => {
+            ensure!(
+                audio.audio_source == Some(crate::rtc::AudioSource::Soundboard),
+                accounts::Denied::InvalidInput("audio_source")
+            );
+            None
+        }
     };
     Ok((audio, video))
 }
@@ -328,6 +422,8 @@ struct Product {
     shutdown: tokio::sync::Notify,
     server_pin: String,
     host_lock: Arc<std::fs::File>,
+    directory: PathBuf,
+    local_addr: std::net::SocketAddr,
     path: PathBuf,
     jobs: Arc<Semaphore>,
     passwords: password_work::PasswordWork,
@@ -340,9 +436,60 @@ struct Product {
     backfill_kbps: u32,
     admin_key: String,
     renditions: Option<renditions::Service>,
+    events: EventBus,
+    typing: Mutex<HashMap<i64, HashMap<i64, Instant>>>,
+    soundboard: soundboard::SoundboardState,
 }
 
 impl Product {
+    pub(crate) fn emit(&self, event: ServerEvent) {
+        self.events.emit(event);
+    }
+
+    fn typing_members(&self, channel: i64) -> Vec<i64> {
+        let now = Instant::now();
+        let mut map = self.typing.lock().unwrap();
+        let Some(entries) = map.get_mut(&channel) else {
+            return Vec::new();
+        };
+        entries.retain(|_, until| *until > now);
+        let mut ids: Vec<i64> = entries.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn mark_typing(&self, channel: i64, member: i64) -> Vec<i64> {
+        let now = Instant::now();
+        let mut map = self.typing.lock().unwrap();
+        let entries = map.entry(channel).or_default();
+        entries.retain(|_, until| *until > now);
+        entries.insert(member, now + Duration::from_secs(5));
+        let mut ids: Vec<i64> = entries.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn clear_typing(&self, channel: i64, member: i64) {
+        let mut map = self.typing.lock().unwrap();
+        if let Some(entries) = map.get_mut(&channel) {
+            entries.remove(&member);
+        }
+    }
+
+    fn evict_member_media(&self, member: i64) {
+        let peers: Vec<_> = self
+            .live
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.member == member)
+            .cloned()
+            .collect();
+        for peer in peers {
+            peer.connection
+                .close(4u8.into(), b"active on another device");
+        }
+    }
     async fn with_db<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Db) -> Result<T> + Send + 'static,
@@ -689,6 +836,7 @@ impl Drop for LiveRegistration<'_> {
         // Close bound viewers before another admission can reuse this track.
         let mut peers = self.product.live.lock().unwrap();
         let ended = peers.remove(&self.id);
+        let ended_channel = ended.as_ref().map(|p| p.channel);
         if ended.is_some_and(|p| p.track.is_some()) {
             for peer in peers.values().filter(|peer| {
                 peer.source_registration == Some(self.id)
@@ -696,6 +844,10 @@ impl Drop for LiveRegistration<'_> {
             }) {
                 peer.connection.close(0u8.into(), b"source ended");
             }
+        }
+        drop(peers);
+        if let Some(channel_id) = ended_channel {
+            self.product.emit(ServerEvent::Presence { channel_id });
         }
     }
 }
@@ -849,7 +1001,7 @@ async fn peer(
 }
 
 async fn dispatch(
-    product: &Product,
+    product: &Arc<Product>,
     Envelope { session, request }: Envelope,
     local_admin: bool,
     origin: std::net::IpAddr,
@@ -875,22 +1027,92 @@ async fn dispatch(
                     | DeleteRole { .. }
                     | RemoveMember { .. }
             );
+            let is_heartbeat = matches!(command, OnlineMembers { .. });
+            let heartbeat_voice = match &command {
+                OnlineMembers { voice_channel, .. } => *voice_channel,
+                _ => None,
+            };
+            let channel_mut = matches!(
+                command,
+                CreateChannel { .. }
+                    | CreateSection { .. }
+                    | SetChannelSection { .. }
+                    | SetChannelIcon { .. }
+                    | GrantChannel { .. }
+                    | RevokeChannel { .. }
+                    | OpenDm { .. }
+                    | CreateEmoji { .. }
+                    | DeleteEmoji { .. }
+                    | CommitSoundboardUpload { .. }
+                    | DeleteSoundboardClip { .. }
+            );
+            let member_mut = matches!(
+                command,
+                SetProfile { .. }
+                    | SetModerator { .. }
+                    | AssignRole { .. }
+                    | UnassignRole { .. }
+                    | RemoveMember { .. }
+                    | Join { .. }
+            );
             let whoami = matches!(command, Whoami);
             let server_pin = whoami.then(|| product.server_pin.clone());
             let execute = move |db: &mut Db| {
                 let _permit = password_slot;
+                let actor_for_evict = if is_heartbeat {
+                    session
+                        .as_deref()
+                        .and_then(|s| accounts::authenticate(db, s).ok())
+                } else {
+                    None
+                };
                 let mut result = accounts::execute(db, session.as_deref(), command)?;
                 if let Some(pin) = server_pin {
                     result["server_pin"] = pin.into();
                     result["media_audio_sources"] = true.into();
+                    result["features"] = json!([
+                        "single_active_client",
+                        "soundboard",
+                        "emojis",
+                        "dms",
+                        "reactions",
+                        "edit_message",
+                        "typing",
+                        "events"
+                    ]);
+                }
+                if let Some(actor_id) = actor_for_evict
+                    && result["evicted_other"] == true
+                {
+                    result["_evicted_member_id"] = actor_id.into();
                 }
                 Ok(result)
             };
-            if revokes {
+            let mut reply = if revokes {
                 product.change(execute).await
             } else {
                 product.with_db(execute).await
+            }?;
+            if let Some(evicted_member) = reply
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_evicted_member_id"))
+                .and_then(|v| v.as_i64())
+            {
+                product.evict_member_media(evicted_member);
+                product.emit(ServerEvent::Superseded {
+                    member_id: evicted_member,
+                });
             }
+            if channel_mut {
+                product.emit(ServerEvent::Channels);
+            }
+            if member_mut {
+                product.emit(ServerEvent::Members);
+            }
+            if let Some(ch) = heartbeat_voice {
+                product.emit(ServerEvent::Presence { channel_id: ch });
+            }
+            Ok(reply)
         }
         Request::Admin(command) => {
             if local_admin
@@ -976,8 +1198,9 @@ async fn dispatch(
                             Some(track)
                         })
                         .collect();
+                    let active_soundboard = product.soundboard.active_json(channel);
                     Ok(
-                        json!({"channel":channel,"members":members,"voice_members":voice_members,"tracks":tracks}),
+                        json!({"channel":channel,"members":members,"voice_members":voice_members,"tracks":tracks,"soundboard":active_soundboard}),
                     )
                 }
             }
@@ -1009,9 +1232,25 @@ async fn dispatch(
             } else {
                 0
             };
+            let chat_event_channel = match &command {
+                history::Command::SendMessage { channel_id, .. }
+                | history::Command::EditMessage { channel_id, .. }
+                | history::Command::DeleteMessage { channel_id, .. }
+                | history::Command::ToggleReaction { channel_id, .. } => Some(*channel_id),
+                _ => None,
+            };
+            let clear_typing_send = matches!(command, history::Command::SendMessage { .. });
             let mut value = product
                 .with_db(move |db| history::execute(db, session.as_deref(), command))
                 .await?;
+            if let Some(channel_id) = chat_event_channel {
+                if clear_typing_send
+                    && let Some(author) = value["message"]["author_id"].as_i64()
+                {
+                    product.clear_typing(channel_id, author);
+                }
+                product.emit(ServerEvent::Chat { channel_id });
+            }
             if chunk_hint {
                 value["max_chunk_bytes"] = if live {
                     background::LIVE_CHUNK
@@ -1035,6 +1274,90 @@ async fn dispatch(
             format,
         } => renditions::update_source_format(product, session, channel, source, format).await,
         Request::Rendition(request) => renditions::request(product, session, request).await,
+        Request::Soundboard(cmd) => {
+            let token = session
+                .clone()
+                .ok_or_else(|| anyhow::Error::from(accounts::Denied::Unauthenticated))?;
+            match cmd {
+                SoundboardRequest::Play {
+                    channel_id,
+                    clip_id,
+                } => {
+                    let t = token.clone();
+                    let member = product
+                        .with_db(move |db| access(db, &t, channel_id))
+                        .await?;
+                    soundboard::play(product, token, member, channel_id, clip_id).await
+                }
+                SoundboardRequest::Stop { channel_id } => {
+                    product
+                        .with_db(move |db| access(db, &token, channel_id))
+                        .await?;
+                    let stopped = product.soundboard.stop(product, channel_id);
+                    Ok(json!({"stopped": stopped, "channel_id": channel_id}))
+                }
+            }
+        }
+        Request::Typing(cmd) => {
+            let token = session
+                .ok_or_else(|| anyhow::Error::from(accounts::Denied::Unauthenticated))?;
+            let (channel_id, set) = match cmd {
+                TypingRequest::Set { channel_id } => (channel_id, true),
+                TypingRequest::List { channel_id } => (channel_id, false),
+            };
+            let member = product
+                .with_db(move |db| {
+                    let m = accounts::authenticate(db, &token)?;
+                    accounts::require_channel(db, m, channel_id, "text")?;
+                    Ok(m)
+                })
+                .await?;
+            let members = if set {
+                let list = product.mark_typing(channel_id, member);
+                product.emit(ServerEvent::Typing {
+                    channel_id,
+                    member_id: member,
+                });
+                list
+            } else {
+                product.typing_members(channel_id)
+            };
+            Ok(json!({"channel_id": channel_id, "member_ids": members}))
+        }
+        Request::Events(EventsRequest::Wait { since, timeout_ms }) => {
+            let token = session
+                .ok_or_else(|| anyhow::Error::from(accounts::Denied::Unauthenticated))?;
+            let _member = product
+                .with_db(move |db| accounts::authenticate(db, &token))
+                .await?;
+            let wait_ms = timeout_ms.unwrap_or(10_000).clamp(100, 15_000);
+            let mut rx = product.events.tx.subscribe();
+            let missed = product.events.since(since);
+            if !missed.is_empty() {
+                let latest = missed.last().map(|(s, _)| *s).unwrap_or(since);
+                let events: Vec<_> = missed.into_iter().map(|(_, e)| e).collect();
+                return Ok(json!({"seq": latest, "events": events}));
+            }
+            let current = product.events.latest();
+            if since == 0 || since > current {
+                return Ok(json!({"seq": current, "events": []}));
+            }
+            match timeout(Duration::from_millis(wait_ms), rx.recv()).await {
+                Ok(Ok((seq, ev))) => {
+                    let mut events = vec![ev];
+                    let mut latest = seq;
+                    while let Ok((s, e)) = rx.try_recv() {
+                        latest = s;
+                        events.push(e);
+                        if events.len() >= 32 {
+                            break;
+                        }
+                    }
+                    Ok(json!({"seq": latest, "events": events}))
+                }
+                _ => Ok(json!({"seq": product.events.latest(), "events": []})),
+            }
+        }
         Request::Media(_) | Request::Rtc(_) => Err(accounts::Denied::Forbidden.into()),
     }
 }
@@ -1079,6 +1402,7 @@ pub async fn serve_until(
     let db = open_store(directory, false)
         .context("opening Noise store; run bootstrap once before hosting")?;
     db.execute("DELETE FROM workspace_presence", [])?;
+    db.execute("DELETE FROM active_member_clients", [])?;
     let backfill_kbps = std::env::var("NOISE_BACKGROUND_KBPS")
         .ok()
         .map(|s| s.parse::<u32>())
@@ -1136,6 +1460,8 @@ pub async fn serve_until(
             &directory.join("client"),
         )?),
         host_lock: Arc::new(lock),
+        directory: directory.to_path_buf(),
+        local_addr: local.local_addr()?,
         path: directory.join("noise.sqlite3"),
         jobs: Arc::new(Semaphore::new(4)),
         passwords: password_work::PasswordWork::new(),
@@ -1148,6 +1474,9 @@ pub async fn serve_until(
         backfill_kbps,
         admin_key: admin_key(directory)?,
         renditions,
+        events: EventBus::new(),
+        typing: Mutex::default(),
+        soundboard: soundboard::SoundboardState::default(),
     });
     let web_product = product.clone();
     let web_listener = async move {
@@ -1215,6 +1544,7 @@ pub async fn serve_until(
         () = product.shutdown.notified() => {},
         result = shutdown => result?,
     }
+    product.soundboard.stop_all();
     endpoint.close(5u8.into(), b"server stopping");
     local.close(5u8.into(), b"server stopping");
     tokio::join!(endpoint.wait_idle(), local.wait_idle());

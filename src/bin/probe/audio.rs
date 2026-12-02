@@ -4,7 +4,7 @@ use noise_relay::client::playback::AudioWatch;
 use noise_relay::{
     client::{
         Login,
-        audio::{FRAMES, Listener, Publisher, Source, Transmit, VoiceInput},
+        audio::{FRAMES, Listener, Publisher, Source, Transmit, VoiceDspConfig, VoiceInput},
     },
     native_audio::{
         self,
@@ -26,6 +26,11 @@ pub async fn run(args: &[OsString]) -> Result<()> {
         );
         return Ok(());
     }
+    if let [cmd, path] = args
+        && cmd == "encode-clip"
+    {
+        return encode_wav_to_opus_json(Path::new(path));
+    }
     if let [cmd, input, output, processing] = args
         && cmd == "check-mic"
     {
@@ -46,6 +51,9 @@ pub async fn run(args: &[OsString]) -> Result<()> {
         let mut last = Instant::now();
         let mut peak = 0u16;
         println!("ready");
+        if processing == "aec" && !microphone.echo_cancellation_active() {
+            println!("aec-unavailable");
+        }
         loop {
             tokio::select! {
                 _ = &mut timeout => break,
@@ -85,17 +93,40 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             let (device, options) = opts
                 .split_first()
                 .context("mix requires an output device or default")?;
-            let mut deafened = options.first().is_some_and(|s| s == "--deafened");
-            let (mut voice_volume, mut game_volume) = match &options[usize::from(deafened)..] {
-                [] => (100, 100),
-                [flag, voice, game] if flag == "--volumes" => {
-                    let v = text(voice)?.parse::<u8>()?;
-                    let g = text(game)?.parse::<u8>()?;
-                    ensure!(v <= 100 && g <= 100, "volume must be between 0 and 100");
-                    (v, g)
+            let mut deafened = false;
+            let (mut voice_volume, mut game_volume) = (100u8, 100u8);
+            let mut track_volumes = std::collections::HashMap::<u8, u16>::new();
+            let mut idx = 0;
+            while idx < options.len() {
+                match options[idx].to_str() {
+                    Some("--deafened") => {
+                        deafened = true;
+                        idx += 1;
+                    }
+                    Some("--volumes") if idx + 2 < options.len() => {
+                        let v = text(&options[idx + 1])?.parse::<u8>()?;
+                        let g = text(&options[idx + 2])?.parse::<u8>()?;
+                        ensure!(v <= 100 && g <= 100, "volume must be between 0 and 100");
+                        voice_volume = v;
+                        game_volume = g;
+                        idx += 3;
+                    }
+                    Some("--track-volumes") if idx + 1 < options.len() => {
+                        let raw = text(&options[idx + 1])?;
+                        for pair in raw.split(',').filter(|s| !s.is_empty()) {
+                            let (t, pct) = pair
+                                .split_once('=')
+                                .context("invalid track volume pair")?;
+                            let track = t.parse::<u8>()?;
+                            let percent = pct.parse::<u16>()?;
+                            ensure!(percent <= 200, "track volume must be between 0 and 200");
+                            track_volumes.insert(track, percent);
+                        }
+                        idx += 2;
+                    }
+                    _ => bail!("invalid playback options"),
                 }
-                _ => bail!("invalid playback options"),
-            };
+            }
             let watches: Vec<AudioWatch> = serde_json::from_str(&tracks)?;
             ensure!(
                 watches.len() <= noise_relay::control::MAX_TRACKS,
@@ -104,9 +135,14 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             let mut mics = Vec::new();
             let mut game = None;
             let mut game_track = None;
+            let mut soundboard_track = None;
             for selection in &watches {
                 match selection {
                     AudioWatch::Microphone { audio } => mics.push(audio.track),
+                    AudioWatch::Soundboard { audio } => {
+                        soundboard_track = Some(audio.track);
+                        mics.push(audio.track);
+                    }
                     AudioWatch::Game { video, audio } => {
                         game_track = Some(audio.track);
                         ensure!(
@@ -128,6 +164,8 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             tokio::pin!(end);
             let mut frame = [0i16; FRAMES * 2];
             let mut offset = FRAMES;
+            let mut last_speakers = Vec::<u8>::new();
+            let mut last_speaker_report = Instant::now();
             println!("ready");
             loop {
                 tokio::select! {
@@ -141,14 +179,32 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                                 && let (Ok(v),Ok(g))=(voice.parse::<u8>(),game.parse::<u8>())
                                 && v<=100 && g<=100 {voice_volume=v;game_volume=g;}
                         }
+                        Some(line) if line.starts_with("track-volume ") => {
+                            if let Some((track,pct))=line[13..].split_once(' ')
+                                && let (Ok(t),Ok(p))=(track.parse::<u8>(),pct.parse::<u16>())
+                                && p<=200 {track_volumes.insert(t,p);}
+                        }
                         _ => break,
                     },
                     result = listener.receive() => result?,
                     _ = tick.tick() => {
                         if offset == FRAMES {
-                            frame = listener.mixer.render_with_volumes(Instant::now(),game_track,voice_volume,game_volume)?;
+                            let now = Instant::now();
+                            frame = listener.mixer.render_with_track_volumes(now,game_track,voice_volume,game_volume,&track_volumes)?;
                             if deafened { frame.fill(0); }
                             offset = 0;
+                            if last_speaker_report.elapsed() >= Duration::from_millis(90) {
+                                let mut speakers = if deafened { Vec::new() } else { listener.mixer.active_speakers(now, game_track) };
+                                if let Some(sb) = soundboard_track {
+                                    speakers.retain(|&t| t != sb);
+                                }
+                                if speakers != last_speakers {
+                                    let joined: Vec<String> = speakers.iter().map(u8::to_string).collect();
+                                    println!("speaking {}", joined.join(","));
+                                    last_speakers = speakers;
+                                }
+                                last_speaker_report = now;
+                            }
                         }
                         offset += output.write(&frame[offset*2..])?;
                     }
@@ -177,20 +233,40 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             println!("dropped_capture_packets={dropped}");
         }
         Some("mic") => {
-            let controlled = opts.last().is_some_and(|s| s == "--controlled");
-            let opts = if controlled {
-                &opts[..opts.len() - 1]
-            } else {
-                opts
-            };
-            let (device, echo, reference) = match opts {
-                [] => (None, false, None),
-                [id] => (id.to_str(), false, None),
-                [id, flag, out] if flag == "--aec" => (id.to_str(), true, out.to_str()),
-                _ => {
-                    bail!("mic accepts [input-device-id|default] [--aec output-device-id|default]")
+            let mut controlled = false;
+            let mut device: Option<&str> = None;
+            let mut echo = false;
+            let mut reference: Option<&str> = None;
+            let mut dsp_cfg = VoiceDspConfig::default();
+            let mut idx = 0;
+            while idx < opts.len() {
+                match opts[idx].to_str() {
+                    Some("--controlled") => {
+                        controlled = true;
+                        idx += 1;
+                    }
+                    Some("--aec") if idx + 1 < opts.len() => {
+                        echo = true;
+                        reference = opts[idx + 1].to_str();
+                        idx += 2;
+                    }
+                    Some("--noise-suppress") => {
+                        dsp_cfg.noise_suppression = true;
+                        idx += 1;
+                    }
+                    Some("--noise-gate") if idx + 1 < opts.len() => {
+                        dsp_cfg.noise_gate_db = text(&opts[idx + 1])?.parse::<i8>()?.clamp(-100, -10);
+                        idx += 2;
+                    }
+                    Some(id) if !id.starts_with("--") && device.is_none() => {
+                        device = Some(id);
+                        idx += 1;
+                    }
+                    _ => bail!(
+                        "mic accepts [input-device-id|default] [--aec output-device-id|default] [--noise-suppress] [--noise-gate db] [--controlled]"
+                    ),
                 }
-            };
+            }
             let mut publisher =
                 Publisher::open(&login, channel, tracks.parse()?, Source::Microphone).await?;
             let mut microphone = Microphone::open(
@@ -199,6 +275,7 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                 reference.filter(|v| *v != "default"),
             )?;
             let mut input = VoiceInput::default();
+            input.set_dsp(dsp_cfg);
             let mut commands = controlled.then(desktop_commands);
             let mut transmit = if controlled {
                 Transmit::Muted
@@ -206,8 +283,12 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                 Transmit::Open
             };
             let mut gain = 1.;
+            let mut last_speaking = false;
             if controlled {
                 println!("ready");
+                if echo && !microphone.echo_cancellation_active() {
+                    println!("aec-unavailable");
+                }
             }
             let end = Instant::now() + duration;
             while Instant::now() < end {
@@ -221,6 +302,15 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                                 ensure!(percent <= 200, "invalid microphone gain");
                                 gain = f32::from(percent) / 100.;
                             }
+                            Ok(s) if s.starts_with("dsp ") => {
+                                if let Some((sup, gate)) = s[4..].split_once(' ')
+                                    && let (Ok(sp), Ok(db)) = (sup.parse::<u8>(), gate.parse::<i8>())
+                                {
+                                    dsp_cfg.noise_suppression = sp != 0;
+                                    dsp_cfg.noise_gate_db = db.clamp(-100, -10);
+                                    input.set_dsp(dsp_cfg);
+                                }
+                            }
                             Ok(_) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                                 return Ok(());
                             }
@@ -230,15 +320,26 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                 }
                 ensure!(!publisher.disconnected(), "voice connection closed");
                 if let Some(packet) = microphone.read()? {
-                    input.process_at(
-                        packet.first_frame,
+                    input.process_capture(
+                        packet.qpc_100ns,
                         &packet.samples,
                         transmit,
                         gain,
                         packet.discontinuity,
                         |rtp, s| publisher.send(rtp, s),
                     )?;
+                    if controlled {
+                        let speaking = input.is_speaking();
+                        if speaking != last_speaking {
+                            println!("speaking {}", if speaking { 1 } else { 0 });
+                            last_speaking = speaking;
+                        }
+                    }
                 } else {
+                    if controlled && !transmit.active() && last_speaking {
+                        println!("speaking 0");
+                        last_speaking = false;
+                    }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
@@ -325,12 +426,133 @@ pub async fn run(args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+fn encode_wav_to_opus_json(path: &Path) -> Result<()> {
+    use opus::{Application, Bitrate, Channels, Encoder};
+
+    let bytes = std::fs::read(path).context("reading audio file")?;
+    ensure!(
+        bytes.len() >= 44 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+        "only uncompressed PCM WAV files are supported natively here (use Web client for MP3/OGG/FLAC)"
+    );
+    let mut pos = 12usize;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut audio_format = 0u16;
+    let mut pcm_data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if pos + size > bytes.len() {
+            break;
+        }
+        if id == b"fmt " && size >= 16 {
+            audio_format = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]);
+            bits_per_sample = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
+        } else if id == b"data" {
+            pcm_data = Some(&bytes[pos..pos + size]);
+        }
+        pos += size + (size & 1);
+    }
+    ensure!(
+        (audio_format == 1 || audio_format == 3)
+            && (channels == 1 || channels == 2)
+            && sample_rate >= 8000,
+        "unsupported WAV format"
+    );
+    let raw = pcm_data.context("missing WAV data chunk")?;
+    let mut stereo_in: Vec<[f32; 2]> = Vec::new();
+    match (audio_format, bits_per_sample) {
+        (1, 16) => {
+            let step = usize::from(channels) * 2;
+            for frame in raw.chunks_exact(step) {
+                let l = f32::from(i16::from_le_bytes([frame[0], frame[1]])) / 32768.0;
+                let r = if channels == 2 {
+                    f32::from(i16::from_le_bytes([frame[2], frame[3]])) / 32768.0
+                } else {
+                    l
+                };
+                stereo_in.push([l, r]);
+            }
+        }
+        (3, 32) => {
+            let step = usize::from(channels) * 4;
+            for frame in raw.chunks_exact(step) {
+                let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]).clamp(-1.0, 1.0);
+                let r = if channels == 2 {
+                    f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]).clamp(-1.0, 1.0)
+                } else {
+                    l
+                };
+                stereo_in.push([l, r]);
+            }
+        }
+        _ => bail!("expected 16-bit PCM or 32-bit float WAV"),
+    }
+    ensure!(!stereo_in.is_empty(), "empty WAV audio");
+    let out_len = ((stereo_in.len() as u128 * 48_000) / u128::from(sample_rate)) as usize;
+    let mut resampled = Vec::with_capacity(out_len * 2);
+    let ratio = sample_rate as f64 / 48_000.0;
+    for i in 0..out_len {
+        let src = i as f64 * ratio;
+        let idx = (src as usize).min(stereo_in.len() - 1);
+        let next = (idx + 1).min(stereo_in.len() - 1);
+        let frac = (src - idx as f64) as f32;
+        let l = stereo_in[idx][0] + (stereo_in[next][0] - stereo_in[idx][0]) * frac;
+        let r = stereo_in[idx][1] + (stereo_in[next][1] - stereo_in[idx][1]) * frac;
+        resampled.push((l * 32767.0).round().clamp(-32768.0, 32767.0) as i16);
+        resampled.push((r * 32767.0).round().clamp(-32768.0, 32767.0) as i16);
+    }
+
+    let mut enc = Encoder::new(48_000, Channels::Stereo, Application::Audio)?;
+    enc.set_bitrate(Bitrate::Bits(128_000))?;
+    let frame_samples = 960 * 2; // 20 ms stereo
+    let mut framed = Vec::new();
+    let mut packet = [0u8; 1024];
+    let mut frame_count = 0u32;
+    for chunk in resampled.chunks(frame_samples) {
+        let mut buf = [0i16; 960 * 2];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let n = enc.encode(&buf, &mut packet)?;
+        framed.extend_from_slice(&(n as u16).to_le_bytes());
+        framed.extend_from_slice(&packet[..n]);
+        frame_count += 1;
+    }
+    let duration_ms = u64::from(frame_count) * 20;
+    let out_path = path.with_extension("noiseopus");
+    std::fs::write(&out_path, &framed)?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "opus_path": out_path.to_string_lossy(),
+            "frame_count": frame_count,
+            "duration_ms": duration_ms,
+            "size_bytes": framed.len(),
+        })
+    );
+    Ok(())
+}
+
 pub(super) fn desktop_commands() -> tokio::sync::mpsc::Receiver<String> {
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     std::thread::spawn(move || {
         use std::io::BufRead;
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if tx.blocking_send(line).is_err() {
+            let clean = line.trim_start_matches('\u{feff}').trim_end_matches('\r').to_owned();
+            if tx.blocking_send(clean).is_err() {
                 break;
             }
         }

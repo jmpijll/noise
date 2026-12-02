@@ -51,8 +51,8 @@ namespace Noise.Desktop
             bool hot, pressed;
             public VoiceIconButton(string icon)
             {
-                this.icon=icon; AutoSize=false; Size=new Size(34,30);
-                FlatStyle=FlatStyle.Flat; FlatAppearance.BorderSize=0; Margin=new Padding(0,0,5,0);
+                this.icon=icon; AutoSize=false; Size=Dpi.Sz(34,30);
+                FlatStyle=FlatStyle.Flat; FlatAppearance.BorderSize=0; Margin=Dpi.Pad(0,0,5,0);
                 Cursor=Cursors.Hand;
                 SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer,true);
                 fade.Tick+=(s,e)=>{
@@ -103,19 +103,32 @@ namespace Noise.Desktop
                 }
                 if(pressed && hot && Enabled)fill=Palette.Mix(fill,Color.Black,.15);
                 var rect=new Rectangle(0,0,Width-1,Height-1);
-                using(var path=Rounded(rect,10))
+                using(var path=Rounded(rect,Dpi.S(10)))
                 using(var brush=new SolidBrush(fill))
                 using(var pen=new Pen(border)) {
                     g.FillPath(brush,path); g.DrawPath(pen,path);
-                    if(Focused && ShowFocusCues)using(var ring=new Pen(theme.Link,1.5f))g.DrawPath(ring,path);
+                    if(Focused && ShowFocusCues)using(var ring=new Pen(theme.Link,Dpi.Sf(1.5f)))g.DrawPath(ring,path);
+                }
+                int sz=Dpi.S(icon=="leave" ? 14 : 15);
+                var box=new Rectangle((Width-sz)/2,(Height-sz)/2,sz,sz);
+                if(icon=="music") {
+                    using(var pen=new Pen(ink,Dpi.Sf(1.65f)) { StartCap=LineCap.Round, EndCap=LineCap.Round, LineJoin=LineJoin.Round })
+                    using(var brush=new SolidBrush(ink)) {
+                        float x=box.X, y=box.Y, w=box.Width, h=box.Height;
+                        g.DrawLine(pen, x+w*0.38f, y+h*0.76f, x+w*0.38f, y+h*0.20f);
+                        g.DrawLine(pen, x+w*0.84f, y+h*0.68f, x+w*0.84f, y+h*0.14f);
+                        g.DrawLine(pen, x+w*0.38f, y+h*0.20f, x+w*0.84f, y+h*0.14f);
+                        g.FillEllipse(brush, x+w*0.14f, y+h*0.64f, w*0.28f, h*0.24f);
+                        g.FillEllipse(brush, x+w*0.60f, y+h*0.56f, w*0.28f, h*0.24f);
+                    }
+                    return;
                 }
                 string glyph=icon=="mic" ? (Slashed ? "mic-off" : "mic")
                     : icon=="headset" ? (Slashed ? "headset-off" : "headset")
                     : icon=="share" ? "share"
                     : icon=="leave" ? "leave"
                     : "sliders";
-                int sz=icon=="leave" ? 14 : 15;
-                StudioIcons.Draw(g,glyph,new Rectangle((Width-sz)/2,(Height-sz)/2,sz,sz),ink,1.7f);
+                StudioIcons.Draw(g,glyph,box,ink,Dpi.Sf(1.7f));
             }
         }
 
@@ -126,7 +139,7 @@ namespace Noise.Desktop
             bool hot;
             public VoiceDockRoomButton()
             {
-                AutoSize=false; Height=34; FlatStyle=FlatStyle.Flat; FlatAppearance.BorderSize=0;
+                AutoSize=false; Height=Dpi.S(36); FlatStyle=FlatStyle.Flat; FlatAppearance.BorderSize=0;
                 Margin=Padding.Empty; Cursor=Cursors.Hand;
                 SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer,true);
             }
@@ -140,17 +153,19 @@ namespace Noise.Desktop
                 var bg=Parent==null ? p.Dock : Parent.BackColor;
                 g.Clear(bg); g.SmoothingMode=SmoothingMode.AntiAlias;
                 if(hot && Enabled) {
-                    using(var path=Rounded(new Rectangle(0,0,Width-1,Height-1),10))
+                    using(var path=Rounded(new Rectangle(0,0,Width-1,Height-1),Dpi.S(10)))
                     using(var fill=new SolidBrush(Palette.Mix(bg,p.Text,.05))) g.FillPath(fill,path);
                 }
-                StudioIcons.Draw(g,"signal",new Rectangle(4,(Height-14)/2,14,14),StatusLive ? p.Voice : p.Muted,1.6f);
-                int x=24, w=Math.Max(1,Width-x-4);
+                int sig=Dpi.S(14);
+                StudioIcons.Draw(g,"signal",new Rectangle(Dpi.S(4),(Height-sig)/2,sig,sig),StatusLive ? p.Voice : p.Muted,Dpi.Sf(1.6f));
+                int x=Dpi.S(24), w=Math.Max(1,Width-x-Dpi.S(4));
                 var flags=TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis;
-                TextRenderer.DrawText(g,Text,app.fontCompactBold,new Rectangle(x,2,w,16),p.Text,flags);
-                int statusW=TextRenderer.MeasureText(g,StatusText,app.fontMicro,new Size(w,15),flags).Width;
-                TextRenderer.DrawText(g,StatusText,app.fontMicro,new Rectangle(x,18,Math.Min(w,statusW+2),15),StatusLive ? p.Voice : p.Muted,flags);
-                if(!String.IsNullOrEmpty(ServerName) && statusW+8<w) {
-                    TextRenderer.DrawText(g," · "+ServerName,app.fontMicro,new Rectangle(x+statusW,18,Math.Max(1,w-statusW),15),p.Muted,flags);
+                int topH=Dpi.S(17), subY=Dpi.S(19), subH=Math.Max(1,Height-subY);
+                TextRenderer.DrawText(g,Text,app.fontCompactBold,new Rectangle(x,Dpi.S(2),w,topH),p.Text,flags);
+                int statusW=TextRenderer.MeasureText(g,StatusText,app.fontMicro,new Size(w,subH),flags).Width;
+                TextRenderer.DrawText(g,StatusText,app.fontMicro,new Rectangle(x,subY,Math.Min(w,statusW+Dpi.S(2)),subH),StatusLive ? p.Voice : p.Muted,flags);
+                if(!String.IsNullOrEmpty(ServerName) && statusW+Dpi.S(8)<w) {
+                    TextRenderer.DrawText(g," · "+ServerName,app.fontMicro,new Rectangle(x+statusW,subY,Math.Max(1,w-statusW),subH),p.Muted,flags);
                 }
                 if(Focused && ShowFocusCues)ControlPaint.DrawFocusRectangle(g,Rectangle.Inflate(ClientRectangle,-2,-2),p.Text,bg);
             }
@@ -162,10 +177,11 @@ namespace Noise.Desktop
             readonly ChatForm app;
             public PopoverForm(ChatForm app)
             {
-                this.app=app; FormBorderStyle=FormBorderStyle.None; StartPosition=FormStartPosition.Manual;
+                this.app=app; AutoScaleMode=AutoScaleMode.None;
+                FormBorderStyle=FormBorderStyle.None; StartPosition=FormStartPosition.Manual;
                 ShowInTaskbar=false; AutoSize=true; AutoSizeMode=AutoSizeMode.GrowAndShrink;
-                Padding=new Padding(14,10,14,14); KeyPreview=true; Tag="popover";
-                SetStyle(ControlStyles.ResizeRedraw,true); RoundSurface(this,10);
+                Padding=Dpi.Pad(14,10,14,14); KeyPreview=true; Tag="popover";
+                SetStyle(ControlStyles.ResizeRedraw|ControlStyles.OptimizedDoubleBuffer,true); RoundSurface(this,Dpi.S(10));
             }
             protected override CreateParams CreateParams { get {
                 var p=base.CreateParams; p.ClassStyle|=0x20000; return p; // CS_DROPSHADOW
@@ -175,7 +191,7 @@ namespace Noise.Desktop
                 base.OnPaint(e);
                 if(Width<22 || Height<22 || app.palette==null)return;
                 e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
-                using(var path=Rounded(new Rectangle(0,0,Width-1,Height-1),20))
+                using(var path=Rounded(new Rectangle(0,0,Width-1,Height-1),Dpi.S(20)))
                 using(var pen=new Pen(app.palette.Line))e.Graphics.DrawPath(pen,path);
             }
         }
@@ -201,7 +217,7 @@ namespace Noise.Desktop
             public int Percent { get { return (int)Math.Round(goal*100); } }
             public LevelMeter(ChatForm app)
             {
-                this.app=app; Height=14; Dock=DockStyle.Top; Margin=new Padding(0,8,0,0); TabStop=false;
+                this.app=app; Height=Dpi.S(14); Dock=DockStyle.Top; Margin=Dpi.Pad(0,8,0,0); TabStop=false;
                 AccessibleName="Microphone level";
                 SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);
                 SetStyle(ControlStyles.Selectable,false);
@@ -233,7 +249,7 @@ namespace Noise.Desktop
                 g.Clear(back);
                 if(Width<12)return;
                 g.SmoothingMode=SmoothingMode.AntiAlias;
-                const int thick=6; int y=(Height-thick)/2;
+                int thick=Dpi.S(6); int y=(Height-thick)/2;
                 var track=new Rectangle(0,y,Width-1,thick);
                 Color danger=contrast ? SystemColors.Highlight : theme.Danger;
                 Color ink=contrast ? SystemColors.Highlight : theme.Voice;
@@ -246,7 +262,7 @@ namespace Noise.Desktop
                     using(var fill=new SolidBrush(State==MeterState.Loud ? danger : ink))g.FillPath(fill,path);
                 if(held>.03 && held-shown>.02)
                     using(var mark=new SolidBrush(contrast ? SystemColors.ControlText : theme.Muted))
-                        g.FillRectangle(mark,(int)Math.Round((Width-3)*held),y-2,2,thick+4);
+                        g.FillRectangle(mark,(int)Math.Round((Width-Dpi.S(3))*held),y-Dpi.S(2),Dpi.S(2),thick+Dpi.S(4));
             }
         }
         // Screen readers hear a status when it changes, not only when they visit it.
@@ -272,11 +288,11 @@ namespace Noise.Desktop
             readonly ChatForm app;
             readonly ComboBox input=Choice("Microphone"), playback=Choice("Audio output"), transmit=Choice("Transmit");
             readonly bool full;
-            readonly ThemedCheck echo=new ThemedCheck {Text="Echo cancellation",AutoSize=true,Margin=new Padding(0,8,0,0)};
+            readonly ThemedCheck echo=new ThemedCheck {Text="Echo cancellation",AutoSize=true,Margin=Dpi.Pad(0,8,0,0)};
             readonly GainSlider gain=new GainSlider {Minimum=0,Maximum=200,SmallChange=5,LargeChange=10,AccessibleName="Microphone gain"};
             readonly Label gainText;
             readonly LiveLabel note=new LiveLabel {AutoSize=false,Dock=DockStyle.Top,UseMnemonic=false,Tag="muted",
-                Margin=new Padding(0,3,0,0),AccessibleName="Microphone test status"};
+                Margin=Dpi.Pad(0,3,0,0),AccessibleName="Microphone test status"};
             readonly Button test=ButtonFor("Test microphone");
             readonly Timer settle=new Timer {Interval=250};
             readonly EventHandler voiceChanged;
@@ -297,25 +313,50 @@ namespace Noise.Desktop
                 transmit.Items.AddRange(new object[]{"Open mic","Push to talk"});
                 gain.Colors=app.palette; gain.Value=Math.Max(0,Math.Min(200,app.microphoneGain));
                 gainText=app.WorkspaceLabel("",false);
-                gainText.Margin=new Padding(0,8,0,4);
+                gainText.Margin=Dpi.Pad(0,8,0,4);
                 if(full) {
-                    var pair=new TableLayoutPanel {ColumnCount=2,RowCount=1,AutoSize=true,Dock=DockStyle.Top,Margin=Padding.Empty};
+                    var pair=new BufferedTablePanel {ColumnCount=2,RowCount=1,AutoSize=true,Dock=DockStyle.Top,Margin=Padding.Empty};
                     pair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,55));
                     pair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,45));
                     var left=Stack();var right=Stack();
-                    left.Margin=new Padding(0,0,6,0);right.Margin=new Padding(6,0,0,0);
+                    left.Margin=Dpi.Pad(0,0,6,0);right.Margin=Dpi.Pad(6,0,0,0);
                     Field(left,"Microphone",input);Field(right,"Transmit",transmit);
                     pair.Controls.Add(left,0,0);pair.Controls.Add(right,1,0);Append(View,pair);
                 } else {
                     Field(View,"Microphone",input);Field(View,"Audio output",playback);Field(View,"Transmit",transmit);
                 }
                 Append(View,gainText);Append(View,gain);Append(View,echo);
-                var testRow=new TableLayoutPanel {ColumnCount=2,RowCount=1,AutoSize=true,Dock=DockStyle.Top,Margin=new Padding(0,8,0,0)};
+                if(full) {
+                    var noiseSupp=new ThemedCheck {Text="Noise suppression & limiter",AutoSize=true,Checked=app.voicePrefs.NoiseSuppression,Margin=Dpi.Pad(0,4,0,0)};
+                    noiseSupp.CheckedChanged+=(s,e)=>{
+                        if(filling)return;
+                        app.voicePrefs.NoiseSuppression=noiseSupp.Checked;
+                        app.ApplyVoiceDsp();
+                        app.QueueVoiceSave();
+                    };
+                    Append(View,noiseSupp);
+                    var gateLabel=app.WorkspaceLabel("Noise gate · "+app.voicePrefs.NoiseGateDb+" dB",false);
+                    gateLabel.Margin=Dpi.Pad(0,8,0,2);
+                    var gateSlider=new GainSlider {AccessibleName="Noise gate",Colors=app.palette,Minimum=10,Maximum=80,Value=Math.Max(10,Math.Min(80,-app.voicePrefs.NoiseGateDb)),LargeChange=6,SmallChange=2,Dock=DockStyle.Top};
+                    gateSlider.ValueChanged+=(s,e)=>{
+                        app.voicePrefs.NoiseGateDb=-gateSlider.Value;
+                        gateLabel.Text="Noise gate · "+app.voicePrefs.NoiseGateDb+" dB";
+                        app.ApplyVoiceDsp();
+                        app.QueueVoiceSave();
+                    };
+                    Append(View,gateLabel); Append(View,gateSlider);
+                    var pttChoices=new[] { "Right Ctrl", "Mouse 4 (Side)", "V", "Right Alt", "Caps Lock" };
+                    var pttKeys=new[] { (int)Keys.RControlKey, (int)Keys.XButton1, (int)Keys.V, (int)Keys.RMenu, (int)Keys.CapsLock };
+                    int pttIdx=Array.IndexOf(pttKeys, app.voicePrefs.PttKey);
+                    if(pttIdx<0) pttIdx=0;
+                    app.PreferenceChoice(View,"Global Push-to-Talk key",pttChoices,pttIdx,i=>app.voicePrefs.PttKey=pttKeys[i]);
+                }
+                var testRow=new BufferedTablePanel {ColumnCount=2,RowCount=1,AutoSize=true,Dock=DockStyle.Top,Margin=Dpi.Pad(0,8,0,0)};
                 testRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 testRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-                test.Margin=Padding.Empty;Meter.Dock=DockStyle.Fill;Meter.Margin=new Padding(10,0,0,0);
+                test.Margin=Padding.Empty;Meter.Dock=DockStyle.Fill;Meter.Margin=Dpi.Pad(10,0,0,0);
                 testRow.Controls.Add(test,0,0);testRow.Controls.Add(Meter,1,0);Append(View,testRow);
-                note.Height=app.Font.Height*(full?1:2)+2;Append(View,note);
+                note.Height=app.Font.Height*(full?1:2)+Dpi.S(4);Append(View,note);
                 if(full)app.PreferenceChoice(View,"When joining voice",JoinOptions,app.voicePrefs.Join,i=>app.voicePrefs.Join=i);
                 Fill(devices ?? new AudioDevice[0]);
 
@@ -349,7 +390,7 @@ namespace Noise.Desktop
                 ShowGain(); Refresh(); Say(Idle(),false);
                 if(devices==null)LoadDevices();
             }
-            void Field(TableLayoutPanel parent,string name,Control c){var label=app.WorkspaceLabel(name,false);label.Margin=new Padding(0,8,0,4);Append(parent,label);c.Dock=DockStyle.Top;c.Margin=Padding.Empty;Append(parent,c);}
+            void Field(TableLayoutPanel parent,string name,Control c){var label=app.WorkspaceLabel(name,false);label.Margin=Dpi.Pad(0,8,0,4);Append(parent,label);c.Dock=DockStyle.Top;c.Margin=Padding.Empty;Append(parent,c);}
             public void FocusFirst(){ if(input.CanFocus)input.Focus(); }
             async void LoadDevices()
             {
@@ -436,6 +477,7 @@ namespace Noise.Desktop
             {
                 if(worker!=preview || View.IsDisposed)return;
                 if(value=="ready"){heardAt=Environment.TickCount;Say("Waiting for the first sample…",false);}
+                else if(value=="aec-unavailable"){Say("Hardware echo cancellation unavailable; using direct input.",false);}
                 else if(value.StartsWith("peak ")){lastPeak=Int32.Parse(value.Substring(5));Draw();}
                 else if(value=="failed")Fail();
                 else if(value=="ended")StopTest("Test finished.");
@@ -481,7 +523,7 @@ namespace Noise.Desktop
         Control BuildVoiceDock()
         {
             voiceDock=Grid(1,2); voiceDock.Tag="dock"; voiceDock.AutoSize=true;
-            voiceDock.Dock=DockStyle.Top; voiceDock.Padding=new Padding(10,9,10,9); voiceDock.Margin=Padding.Empty;
+            voiceDock.Dock=DockStyle.Top; voiceDock.Padding=Dpi.Pad(10,9,10,9); voiceDock.Margin=Padding.Empty;
             voiceDock.Paint+=(s,e)=>{
                 if(palette==null)return;
                 using(var pen=new Pen(palette.Hairline))e.Graphics.DrawLine(pen,0,0,voiceDock.Width,0);
@@ -491,39 +533,42 @@ namespace Noise.Desktop
             voiceDock.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             var roomRow=Grid(2,1); roomRow.Tag="dock"; roomRow.AutoSize=true; roomRow.Dock=DockStyle.Top;
-            roomRow.Margin=new Padding(0,0,0,6);
+            roomRow.Margin=Dpi.Pad(0,0,0,6);
             roomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            roomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,32));
+            roomRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,Dpi.S(34)));
             dockChannel.Dock=DockStyle.Fill; dockChannel.Click+=(s,e)=>ShowJoinedRoom();
-            voiceButton.Size=new Size(28,28); voiceButton.Dock=DockStyle.None; voiceButton.Anchor=AnchorStyles.Right;
-            voiceButton.Margin=new Padding(4,3,0,3); voiceButton.DangerState=true;
+            voiceButton.Size=Dpi.Sz(28,28); voiceButton.Dock=DockStyle.None; voiceButton.Anchor=AnchorStyles.Right;
+            voiceButton.Margin=Dpi.Pad(4,3,0,3); voiceButton.DangerState=true;
             roomRow.Controls.Add(dockChannel,0,0);
             roomRow.Controls.Add(voiceButton,1,0);
             voiceDock.Controls.Add(roomRow,0,0);
 
-            var actions=new TableLayoutPanel{Dock=DockStyle.Top,AutoSize=true,Margin=Padding.Empty,ColumnCount=4,RowCount=1,Tag="dock"};
-            var ctrls=new[]{muteButton,deafenButton,shareButton,audioOptionsButton};
+            var actions=new BufferedTablePanel{Dock=DockStyle.Top,AutoSize=true,Margin=Padding.Empty,ColumnCount=5,RowCount=1,Tag="dock"};
+            var ctrls=new[]{muteButton,deafenButton,shareButton,soundboardButton,audioOptionsButton};
             for(int i=0;i<ctrls.Length;i++) {
-                actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,25));
-                ctrls[i].Dock=DockStyle.Fill; ctrls[i].Height=30;
-                ctrls[i].Margin=new Padding(0,0,i<ctrls.Length-1?5:0,0);
+                actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,20));
+                ctrls[i].Dock=DockStyle.Fill; ctrls[i].Height=Dpi.S(30);
+                ctrls[i].Margin=Dpi.Pad(0,0,i<ctrls.Length-1?4:0,0);
                 actions.Controls.Add(ctrls[i],i,0);
             }
-            voiceDock.Controls.Add(actions,0,1);
+            voiceDock.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            voiceDock.Controls.Add(BuildSoundboardDockBar(),0,1);
+            voiceDock.Controls.Add(actions,0,2);
             BindRoomMedia();
-            Disposed+=(s,e)=>{CloseVoiceOptions();voiceTips.Dispose();};
+            Disposed+=(s,e)=>{CloseVoiceOptions();CloseMemberProfile();CloseExtrasPopovers();voiceTips.Dispose();};
             return voiceDock;
         }
         static void AnchorVoicePopover(Form popup,Control anchor)
         {
             Rectangle area=Screen.FromControl(anchor).WorkingArea;
             var top=anchor.PointToScreen(Point.Empty);
+            int gap=Dpi.S(6);
             if(!area.IntersectsWith(anchor.FindForm().Bounds)){
-                popup.Location=new Point(top.X,top.Y-popup.Height-6);return;
+                popup.Location=new Point(top.X,top.Y-popup.Height-gap);return;
             }
             int x=Math.Max(area.Left,Math.Min(area.Right-popup.Width,top.X));
-            int y=top.Y-popup.Height-6;
-            if(y<area.Top)y=Math.Min(area.Bottom-popup.Height,top.Y+anchor.Height+6);
+            int y=top.Y-popup.Height-gap;
+            if(y<area.Top)y=Math.Min(area.Bottom-popup.Height,top.Y+anchor.Height+gap);
             popup.Location=new Point(x,Math.Max(area.Top,y));
         }
         void SetVoiceIcon(VoiceIconButton button,string label,bool active,bool slash,bool danger=false)
@@ -557,8 +602,10 @@ namespace Noise.Desktop
             SetVoiceIcon(muteButton,mic,false,micMuted,micDanger);
             SetVoiceIcon(deafenButton,deafened?"Undeafen":"Deafen",false,deafened,deafened);
             SetVoiceIcon(shareButton,screenShare==null?"Share screen":"Stop sharing",screenShare!=null,false,false);
+            SetVoiceIcon(soundboardButton,"Soundboard",soundboardPopover!=null && soundboardPopover.Visible,false,false);
             SetVoiceIcon(audioOptionsButton,"Voice settings",voiceOptions!=null && voiceOptions.Visible,false,false);
             SetVoiceIcon(voiceButton,"Leave voice channel",false,false,true);
+            RefreshSoundboardDockBar();
         }
 
         async Task JoinVoiceChannel(Channel chosen)
@@ -576,6 +623,8 @@ namespace Noise.Desktop
                 }else keepMicrophone=voicePrefs.Join==1;
             }
             ClearRoom();mediaRoom=target;
+            if (desktopSuperseded) { desktopSuperseded = false; if (supersededBanner != null) supersededBanner.Visible = false; }
+            await RefreshOnlineMembers(true);
             await LoadRoom();
             if(roomCount.Text=="Presence unavailable."){status.Text=roomCount.Text;return;}
             if (mediaRoom==null) return;

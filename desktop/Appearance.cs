@@ -245,11 +245,11 @@ namespace Noise.Desktop
         static readonly string[] builtIns = { "System", "Dark", "Light", "Nord" };
         readonly Button welcomeGear = ButtonFor("\uE713");
         readonly Label currentServerLabel = LabelFor("");
-        readonly Panel crumbSep = new Panel { Size = new Size(1, 14), Margin = new Padding(4, 13, 6, 13), Visible = false };
-        readonly Label crumbSlash = new Label { Text = "/", AutoSize = true, UseMnemonic = false, Visible = false, Margin = new Padding(2, 0, 2, 0) };
-        readonly Panel crumbRoom = new Panel { Height = 24, AutoSize = false, Width = 220, Margin = new Padding(2, 8, 4, 8), Visible = false };
+        readonly Panel crumbSep = new Panel { Size = Dpi.Sz(1, 14), Margin = Dpi.Pad(4, 13, 6, 13), Visible = false };
+        readonly Label crumbSlash = new Label { Text = "/", AutoSize = true, UseMnemonic = false, Visible = false, Margin = Dpi.Pad(2, 0, 2, 0) };
+        readonly Panel crumbRoom = new BufferedPanel { Height = Dpi.S(24), AutoSize = false, Width = Dpi.S(220), Margin = Dpi.Pad(2, 8, 4, 8), Visible = false };
         readonly ChromeButton membersToggle = new ChromeButton("Members", "members") { AccessibleName = "Toggle member roster", Visible = false };
-        readonly Panel captionSep = new Panel { Size = new Size(1, 16), Margin = new Padding(4, 12, 4, 12) };
+        readonly Panel captionSep = new Panel { Size = Dpi.Sz(1, 16), Margin = Dpi.Pad(4, 12, 4, 12) };
         readonly ToolTip shellTips = new ToolTip();
         readonly PictureBox wordmark = new PictureBox();
         readonly Bitmap lightMark = ImageResource("wordmark-light-ink"), darkMark = ImageResource("wordmark");
@@ -292,7 +292,7 @@ namespace Noise.Desktop
             public ChromeButton(string text, string icon = null)
             {
                 Text = text; IconName = icon; UseMnemonic = false;
-                AutoSize = false; Height = 26; Margin = new Padding(0, 0, 6, 0);
+                AutoSize = false; Height = Dpi.S(26); Margin = Dpi.Pad(0, 0, 6, 0);
                 FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0;
                 Cursor = Cursors.Hand;
                 SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
@@ -300,9 +300,9 @@ namespace Noise.Desktop
             public void FitWidth(Font font)
             {
                 Font = font;
-                int textW = Text.Length == 0 ? 0 : TextRenderer.MeasureText(Text, font, new Size(400, Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
-                int extra = (IconName != null ? 19 : 0) + (DotAccent ? 12 : 0);
-                Width = Math.Max(30, textW + extra + 18);
+                int textW = Text.Length == 0 ? 0 : TextRenderer.MeasureText(Text, font, new Size(Dpi.S(400), Height), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+                int extra = (IconName != null ? Dpi.S(19) : 0) + (DotAccent ? Dpi.S(12) : 0);
+                Width = Math.Max(Dpi.S(30), textW + extra + Dpi.S(18));
             }
             protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hot = true; Invalidate(); }
             protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hot = pressed = false; Invalidate(); }
@@ -355,18 +355,20 @@ namespace Noise.Desktop
                     g.DrawPath(pen, path);
                 }
 
-                int x = 9;
+                int x = Dpi.S(9);
                 if (DotAccent) {
+                    int dotSz = Dpi.S(6);
                     using (var dot = new SolidBrush(Enabled ? p.Stream : p.TextDim))
-                        g.FillEllipse(dot, x, (Height - 6) / 2, 6, 6);
-                    x += 11;
+                        g.FillEllipse(dot, x, (Height - dotSz) / 2, dotSz, dotSz);
+                    x += Dpi.S(11);
                 }
                 if (IconName != null) {
-                    StudioIcons.Draw(g, IconName, new Rectangle(x, (Height - 14) / 2, 14, 14), iconInk, 1.7f);
-                    x += 19;
+                    int iconSz = Dpi.S(14);
+                    StudioIcons.Draw(g, IconName, new Rectangle(x, (Height - iconSz) / 2, iconSz, iconSz), iconInk, 1.7f);
+                    x += Dpi.S(19);
                 }
                 if (Text.Length > 0) {
-                    TextRenderer.DrawText(g, Text, Font, new Rectangle(x, 0, Math.Max(1, Width - x - 8), Height), ink,
+                    TextRenderer.DrawText(g, Text, Font, new Rectangle(x, 0, Math.Max(1, Width - x - Dpi.S(8)), Height), ink,
                         TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
                 }
                 if (Focused && ShowFocusCues)
@@ -382,7 +384,7 @@ namespace Noise.Desktop
         {
             var header = Grid(7, 1);
             header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            header.Tag = "bar"; header.Margin = Padding.Empty; header.Padding = new Padding(14, 0, 0, 1);
+            header.Tag = "bar"; header.Margin = Padding.Empty; header.Padding = Dpi.Pad(14, 0, 0, 1);
             header.Paint += (s, e) => {
                 if (palette == null) return;
                 using (var pen = new Pen(palette.Hairline))
@@ -392,34 +394,35 @@ namespace Noise.Desktop
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            for (int i = 0; i < 3; i++) header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 42));
+            for (int i = 0; i < 3; i++) header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Dpi.S(42)));
 
             var logo = new PictureBox {
                 Image = ImageResource("icon"), SizeMode = PictureBoxSizeMode.Zoom,
-                Size = new Size(20, 20), Anchor = AnchorStyles.Left, Margin = new Padding(0, 9, 6, 9), AccessibleName = "Noise logo"
+                Size = Dpi.Sz(20, 20), Anchor = AnchorStyles.Left, Margin = Dpi.Pad(0, 9, 6, 9), AccessibleName = "Noise logo"
             };
-            wordmark.SizeMode = PictureBoxSizeMode.Zoom; wordmark.Size = new Size(50, 14);
-            wordmark.Anchor = AnchorStyles.Left; wordmark.Margin = new Padding(0, 12, 8, 12); wordmark.AccessibleName = "Noise";
+            wordmark.SizeMode = PictureBoxSizeMode.Zoom; wordmark.Size = Dpi.Sz(50, 14);
+            wordmark.Anchor = AnchorStyles.Left; wordmark.Margin = Dpi.Pad(0, 12, 8, 12); wordmark.AccessibleName = "Noise";
             header.Controls.Add(logo, 0, 0); header.Controls.Add(wordmark, 1, 0);
 
-            var crumbs = new FlowLayoutPanel {
+            var crumbs = new BufferedFlowPanel {
                 Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty, Tag = "bar"
             };
             crumbSep.Tag = "hairline";
             currentServerLabel.AutoSize = true; currentServerLabel.AutoEllipsis = true;
-            currentServerLabel.MaximumSize = new Size(220, 39);
+            currentServerLabel.MaximumSize = Dpi.Sz(220, 39);
             currentServerLabel.TextAlign = ContentAlignment.MiddleLeft;
-            currentServerLabel.Margin = new Padding(4, 11, 4, 10);
+            currentServerLabel.Margin = Dpi.Pad(4, 11, 4, 10);
             currentServerLabel.Font = fontCompactBold;
-            crumbSlash.Font = fontSmall; crumbSlash.Tag = "dim"; crumbSlash.Margin = new Padding(2, 11, 3, 10);
+            crumbSlash.Font = fontSmall; crumbSlash.Tag = "dim"; crumbSlash.Margin = Dpi.Pad(2, 11, 3, 10);
             crumbRoom.Tag = "bar";
             crumbRoom.Paint += (s, e) => {
                 if (palette == null || String.IsNullOrEmpty(crumbRoomName)) return;
                 e.Graphics.Clear(palette.Bar);
+                int iconSz = Dpi.S(13), textX = Dpi.S(18);
                 StudioIcons.Draw(e.Graphics, crumbRoomKind == "voice" ? "speaker" : "hash",
-                    new Rectangle(0, (crumbRoom.Height - 13) / 2, 13, 13), palette.Muted, 1.7f);
+                    new Rectangle(0, (crumbRoom.Height - iconSz) / 2, iconSz, iconSz), palette.Muted, 1.7f);
                 TextRenderer.DrawText(e.Graphics, crumbRoomName, fontCompact,
-                    new Rectangle(18, 0, Math.Max(1, crumbRoom.Width - 18), crumbRoom.Height), palette.TextSecondary,
+                    new Rectangle(textX, 0, Math.Max(1, crumbRoom.Width - textX), crumbRoom.Height), palette.TextSecondary,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
             };
             crumbs.Controls.Add(crumbSep);
@@ -428,13 +431,24 @@ namespace Noise.Desktop
             crumbs.Controls.Add(crumbRoom);
             header.Controls.Add(crumbs, 2, 0);
 
-            var actions = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Anchor = AnchorStyles.Right, WrapContents = false, Margin = new Padding(0, 6, 4, 6), Tag = "bar" };
+            var actions = new BufferedFlowPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Anchor = AnchorStyles.Right, WrapContents = false, Margin = Dpi.Pad(0, 6, 4, 6), Tag = "bar" };
             ConfigureGear(welcomeGear); welcomeGear.Click += (s, e) => OpenSettings("Themes");
             inviteFriend.FitWidth(fontSmall);
             membersToggle.FitWidth(fontSmall);
-            membersToggle.Margin = new Padding(0, 0, 4, 0);
+            membersToggle.Margin = Dpi.Pad(0, 0, 4, 0);
             membersToggle.Click += (s, e) => ToggleRoster();
-            captionSep.Tag = "hairline"; captionSep.Margin = new Padding(4, 5, 4, 5);
+            captionSep.Tag = "hairline"; captionSep.Margin = Dpi.Pad(4, 5, 4, 5);
+            updateBadge = new LinkLabel {
+                Text = "", AutoSize = true, Visible = false, Font = fontMicroBold,
+                Margin = Dpi.Pad(0, 6, 8, 0), LinkBehavior = LinkBehavior.HoverUnderline
+            };
+            updateBadge.LinkClicked += (s, e) => {
+                var url = updateBadge.Tag as string;
+                if (!String.IsNullOrEmpty(url) && url.StartsWith("https://github.com/", StringComparison.OrdinalIgnoreCase)) {
+                    try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); } catch {}
+                }
+            };
+            actions.Controls.Add(updateBadge);
             actions.Controls.Add(welcomeGear);
             actions.Controls.Add(inviteFriend);
             actions.Controls.Add(membersToggle);
@@ -466,16 +480,16 @@ namespace Noise.Desktop
                 if (!String.IsNullOrEmpty(who)) text = active.name + " · " + who;
             }
             crumbRoomName = text;
-            int needed = TextRenderer.MeasureText(text, fontCompact, new Size(340, 24), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + 24;
-            crumbRoom.Width = Math.Min(340, Math.Max(60, needed));
+            int needed = TextRenderer.MeasureText(text, fontCompact, Dpi.Sz(340, 24), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + Dpi.S(24);
+            crumbRoom.Width = Math.Min(Dpi.S(340), Math.Max(Dpi.S(60), needed));
             crumbSlash.Visible = crumbRoom.Visible = true;
             crumbRoom.Invalidate();
         }
         void ConfigureGear(Button gear)
         {
             gear.AccessibleName = "Settings"; gear.Tag = "quiet"; gear.Font = new Font("Segoe MDL2 Assets", 11.5f);
-            gear.AutoSize = false; gear.Size = new Size(26, 26); gear.Padding = Padding.Empty;
-            gear.Anchor = AnchorStyles.Right; gear.Margin = new Padding(0, 0, 2, 0);
+            gear.AutoSize = false; gear.Size = Dpi.Sz(26, 26); gear.Padding = Padding.Empty;
+            gear.Anchor = AnchorStyles.Right; gear.Margin = Dpi.Pad(0, 0, 2, 0);
             shellTips.SetToolTip(gear, "Settings");
         }
         void LoadAppearance()
@@ -575,8 +589,8 @@ namespace Noise.Desktop
         void EditTheme(CustomTheme custom, IWin32Window owner = null)
         {
             using (var editor = new Form { Text = custom == null ? "Create a theme" : "Edit theme", StartPosition = FormStartPosition.CenterParent,
-                    FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, ClientSize = new Size(440, 335), Font = Font }) {
-                var layout = Grid(2, 6); layout.Padding = new Padding(18); RoundSurface(editor, 10);
+                    AutoScaleMode = AutoScaleMode.None, FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, ClientSize = Dpi.Sz(440, 335), Font = Font }) {
+                var layout = Grid(2, 6); layout.Padding = Dpi.Pad(18); RoundSurface(editor, Dpi.S(10));
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                 var titleBar = WorkspaceLabel(editor.Text, true); layout.Controls.Add(titleBar, 0, 0); layout.SetColumnSpan(titleBar, 2);
                 var name = new TextBox { Text = custom == null ? "" : custom.Name, MaxLength = 40, Dock = DockStyle.Fill, AccessibleName = "Theme name" };

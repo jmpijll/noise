@@ -71,8 +71,8 @@ namespace Noise.Desktop
             }
         }
 
-        readonly FlowLayoutPanel draftShelf = new FlowLayoutPanel {
-            Dock = DockStyle.Top, Height = 86, AutoScroll = true, WrapContents = false, Margin = new Padding(16, 3, 16, 0),
+        readonly FlowLayoutPanel draftShelf = new BufferedFlowPanel {
+            Dock = DockStyle.Top, Height = Dpi.S(86), AutoScroll = true, WrapContents = false, Margin = Dpi.Pad(16, 3, 16, 0),
             Tag = "stage", AccessibleName = "Attachments to send", Visible = false
         };
         string[] shownDraftFiles = new string[0];
@@ -87,12 +87,12 @@ namespace Noise.Desktop
                 while (draftShelf.Controls.Count > 0) draftShelf.Controls[0].Dispose();
                 foreach (var path in paths) {
                     var name = Path.GetFileName(path);
-                    var card = new Panel { Width = 204, Height = 64, Margin = new Padding(0, 0, 6, 0), Tag = "card" };
-                    var image = new PictureBox { SizeMode = PictureBoxSizeMode.Zoom, Bounds = new Rectangle(4, 4, 60, 56),
+                    var card = new BufferedPanel { Width = Dpi.S(204), Height = Dpi.S(64), Margin = Dpi.Pad(0, 0, 6, 0), Tag = "card" };
+                    var image = new PictureBox { SizeMode = PictureBoxSizeMode.Zoom, Bounds = new Rectangle(Dpi.S(4), Dpi.S(4), Dpi.S(60), Dpi.S(56)),
                         AccessibleName = "Preview of " + name, Visible = false };
                     var label = new Label { Text = name, UseMnemonic = false, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft,
-                        Bounds = new Rectangle(8, 5, 151, 54), AccessibleName = name };
-                    var remove = new ChromeButton("","close") { AccessibleName = "Remove " + name, Bounds = new Rectangle(168, 19, 28, 26) };
+                        Bounds = new Rectangle(Dpi.S(8), Dpi.S(5), Dpi.S(151), Dpi.S(54)), AccessibleName = name };
+                    var remove = new ChromeButton("","close") { AccessibleName = "Remove " + name, Bounds = new Rectangle(Dpi.S(168), Dpi.S(19), Dpi.S(28), Dpi.S(26)) };
                     remove.Click += (sender, args) => {
                         if (selected == null || busy) return;
                         stagedFiles[selected.channel_id].Remove(path);
@@ -117,13 +117,13 @@ namespace Noise.Desktop
             try {
                 var thumb = await Task.Run(() => {
                     using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
-                        return Thumbnail.Read(stream, type, 96, 60);
+                        return Thumbnail.Read(stream, type, Dpi.S(96), Dpi.S(60));
                 });
                 if (thumb == null || image.IsDisposed || image.Disposing) return;
                 using (var bytes = new MemoryStream(thumb.Png))
                 using (var decoded = Image.FromStream(bytes)) image.Image = new Bitmap(decoded);
                 image.Show();
-                label.SetBounds(69, 5, 94, 54);
+                label.SetBounds(Dpi.S(69), Dpi.S(5), Dpi.S(94), Dpi.S(54));
             } catch (Exception ex) {
                 if (!PreviewError(ex)) throw;
             }
