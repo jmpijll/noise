@@ -39,13 +39,13 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
-    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_FOUND,
     DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
     DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice1, IDXGIFactory2,
     IDXGIFactory5, IDXGIOutput6, IDXGISwapChain1, IDXGISwapChain3,
@@ -435,6 +435,25 @@ pub(super) struct PresenterMetadata {
     pub(super) allow_tearing_supported: bool,
 }
 
+struct BackBuffer {
+    view: ID3D11RenderTargetView,
+    texture: ID3D11Texture2D,
+}
+
+impl BackBuffer {
+    fn new(device: &ID3D11Device, swap_chain: &IDXGISwapChain1) -> Result<Self> {
+        // SAFETY: buffer 0 exists on a flip-model swap chain.
+        let texture: ID3D11Texture2D =
+            unsafe { swap_chain.GetBuffer(0) }.context("IDXGISwapChain1::GetBuffer(0)")?;
+        let mut view = None;
+        // SAFETY: valid backbuffer texture.
+        unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut view)) }
+            .context("CreateRenderTargetView")?;
+        let view = view.ok_or_else(|| anyhow!("CreateRenderTargetView returned no RTV"))?;
+        Ok(Self { view, texture })
+    }
+}
+
 pub(super) struct PresenterD3D {
     color: PresentationColor,
     tile_colors: [PresentationColor; 2],
@@ -446,14 +465,14 @@ pub(super) struct PresenterD3D {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
-    back_buffer: ID3D11Texture2D,
-    rtv: ID3D11RenderTargetView,
-    staging_row: ID3D11Texture2D,
+    back_buffer: Option<BackBuffer>,
+    staging_row: Option<ID3D11Texture2D>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cbuffer: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     viewport: D3D11_VIEWPORT,
+    tiles: u32,
     tile_size: (u32, u32),
     window_size: (u32, u32),
     marker_width: u32,
@@ -543,16 +562,14 @@ impl PresenterD3D {
         hwnd: HWND,
         config: super::PresentationConfig,
         window_size: (u32, u32),
+        window: super::PresentationWindow,
         tile_colors: [PresentationColor; 2],
         device: super::PresentationDevice,
         startup: &mut super::PresentationStartup,
     ) -> Result<Self> {
-        let super::PresentationConfig {
-            tile_size,
-            vsync,
-            color,
-            ..
-        } = config;
+        let super::PresentationConfig { vsync, color, .. } = config;
+        let tiles = window.tiles();
+        let tile_size = (window_size.0 / tiles, window_size.1);
         // Shader bytecode is independent of the adapter and can be compiled
         // on this thread while D3D11CreateDevice is still running.
         let start = Instant::now();
@@ -599,7 +616,7 @@ impl PresenterD3D {
         } else {
             DXGI_FORMAT_B8G8R8A8_UNORM
         };
-        if color == PresentationColor::Pq2020 {
+        if color == PresentationColor::Pq2020 && window.panel().is_none() {
             move_to_active_hdr_output(&dxgi_device, hwnd)?;
         }
         let (swap_chain, use_tearing_present) = create_swap_chain(
@@ -634,14 +651,7 @@ impl PresenterD3D {
             unsafe { chain.SetColorSpace1(space)? };
         }
 
-        // SAFETY: buffer 0 exists on flip-model swap chain.
-        let back_buffer: ID3D11Texture2D =
-            unsafe { swap_chain.GetBuffer(0) }.context("IDXGISwapChain1::GetBuffer(0)")?;
-        let mut rtv = None;
-        // SAFETY: valid back buffer texture.
-        unsafe { device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv)) }
-            .context("CreateRenderTargetView")?;
-        let rtv = rtv.ok_or_else(|| anyhow!("CreateRenderTargetView returned no RTV"))?;
+        let back_buffer = BackBuffer::new(&device, &swap_chain)?;
 
         // Single-row staging texture spanning BOTH tiles for post-render backbuffer marker readback.
         let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -664,11 +674,15 @@ impl PresenterD3D {
             MiscFlags: 0,
         };
         let mut staging_row = None;
-        // SAFETY: valid 1-row CPU-readable staging texture descriptor.
-        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging_row)) }
-            .context("CreateTexture2D(marker staging row)")?;
-        let staging_row =
-            staging_row.ok_or_else(|| anyhow!("CreateTexture2D returned no staging row"))?;
+        if matches!(window, super::PresentationWindow::Fixture) {
+            // SAFETY: valid CPU-readable staging texture descriptor.
+            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging_row)) }
+                .context("CreateTexture2D(marker staging row)")?;
+            ensure!(
+                staging_row.is_some(),
+                "CreateTexture2D returned no staging row"
+            );
+        }
 
         startup.configure_swap_chain_us = start.elapsed().as_micros() as u64;
         let start = Instant::now();
@@ -760,14 +774,14 @@ impl PresenterD3D {
             device,
             context,
             swap_chain,
-            back_buffer,
-            rtv,
+            back_buffer: Some(back_buffer),
             staging_row,
             vs,
             ps,
             cbuffer,
             sampler,
             viewport,
+            tiles,
             tile_size,
             window_size,
             marker_width,
@@ -783,6 +797,43 @@ impl PresenterD3D {
             display_name,
             display_refresh_hz,
         })
+    }
+
+    pub(super) fn resize_embedded(&mut self, size: (u32, u32)) -> Result<()> {
+        if size == self.window_size {
+            return Ok(());
+        }
+        let desc = unsafe { self.swap_chain.GetDesc1()? };
+        // DXGI requires both the texture and all views to be released, including
+        // the immediate context's reference to a bound render target.
+        unsafe { self.context.OMSetRenderTargets(None, None) };
+        drop(self.back_buffer.take());
+        unsafe {
+            self.context.Flush();
+            self.swap_chain.ResizeBuffers(
+                0,
+                size.0,
+                size.1,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(desc.Flags as i32),
+            )
+        }
+        .context("ResizeBuffers(embedded playback)")?;
+        if self.color != PresentationColor::Sdr709 {
+            let chain: IDXGISwapChain3 = self.swap_chain.cast()?;
+            let space = if self.color == PresentationColor::Pq2020 {
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+            } else {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            };
+            unsafe { chain.SetColorSpace1(space) }.context("SetColorSpace1 after resize")?;
+        }
+        self.back_buffer = Some(BackBuffer::new(&self.device, &self.swap_chain)?);
+        self.window_size = size;
+        self.tile_size = (size.0 / self.tiles, size.1);
+        self.viewport.Width = size.0 as f32;
+        self.viewport.Height = size.1 as f32;
+        Ok(())
     }
 
     pub(super) fn metadata(&self) -> PresenterMetadata {
@@ -854,6 +905,10 @@ impl PresenterD3D {
         markers: bool,
         panel: Option<(i32, i32)>,
     ) -> Result<()> {
+        let back_buffer = self
+            .back_buffer
+            .as_ref()
+            .context("missing DXGI backbuffer")?;
         if let Some((hwnd, monitor)) = self.pq_target {
             ensure!(
                 unsafe {
@@ -879,21 +934,30 @@ impl PresenterD3D {
             marker_height: self.marker_height,
             idle_marker_word: INVALID_MARKER_WORD,
             color_mode: left | (right << 4),
-            image_rect: self.slots.each_ref().map(|slot| {
-                let coded = slot
+            image_rect: std::array::from_fn(|index| {
+                let mut tile = self.tile_size;
+                if index == 1 && self.tiles == 2 {
+                    tile.0 = self.window_size.0 - self.tile_size.0;
+                }
+                let coded = self.slots[index]
                     .as_ref()
                     .filter(|_| !markers)
-                    .map_or(self.tile_size, |image| image.coded);
+                    .map_or(tile, |image| image.coded);
                 match panel {
                     Some((w, h)) => {
-                        let tiles = self.window_size.0 / self.tile_size.0;
-                        playback_rect(
-                            self.tile_size,
-                            (w.max(0) as u32 / tiles, h.max(0) as u32),
-                            coded,
-                        )
+                        let width = w.max(0) as u32;
+                        let left = width / self.tiles;
+                        let display = (
+                            if index == 1 && self.tiles == 2 {
+                                width - left
+                            } else {
+                                left
+                            },
+                            h.max(0) as u32,
+                        );
+                        playback_rect(tile, display, coded)
                     }
-                    None => image_rect(self.tile_size, coded),
+                    None => image_rect(tile, coded),
                 }
             }),
         };
@@ -925,7 +989,7 @@ impl PresenterD3D {
             self.context.Unmap(&self.cbuffer, 0);
 
             self.context
-                .OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
+                .OMSetRenderTargets(Some(&[Some(back_buffer.view.clone())]), None);
             self.context.RSSetViewports(Some(&[self.viewport]));
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -948,6 +1012,14 @@ impl PresenterD3D {
     }
 
     fn read_backbuffer(&self) -> Result<RenderedSamples> {
+        let back_buffer = self
+            .back_buffer
+            .as_ref()
+            .context("missing DXGI backbuffer")?;
+        let staging_row = self
+            .staging_row
+            .as_ref()
+            .context("missing marker staging row")?;
         // Read back the single marker row from the actual rendered swap-chain backbuffer.
         let region = D3D11_BOX {
             left: 0,
@@ -962,12 +1034,12 @@ impl PresenterD3D {
         // `region` is within `window_size`.
         unsafe {
             self.context.CopySubresourceRegion(
-                &self.staging_row,
+                staging_row,
                 0,
                 0,
                 0,
                 0,
-                &self.back_buffer,
+                &back_buffer.texture,
                 0,
                 Some(&region),
             );
@@ -979,24 +1051,18 @@ impl PresenterD3D {
                     ..region
                 };
                 self.context.CopySubresourceRegion(
-                    &self.staging_row,
+                    staging_row,
                     0,
                     0,
                     1,
                     0,
-                    &self.back_buffer,
+                    &back_buffer.texture,
                     0,
                     Some(&patch_row),
                 );
             }
             self.context
-                .Map(
-                    &self.staging_row,
-                    0,
-                    D3D11_MAP_READ,
-                    0,
-                    Some(&mut mapped_row),
-                )
+                .Map(staging_row, 0, D3D11_MAP_READ, 0, Some(&mut mapped_row))
                 .context("Map(marker staging row)")?;
         }
 
@@ -1033,7 +1099,7 @@ impl PresenterD3D {
         });
         // SAFETY: balances the successful Map above.
         unsafe {
-            self.context.Unmap(&self.staging_row, 0);
+            self.context.Unmap(staging_row, 0);
         }
         Ok(RenderedSamples {
             markers: [left, right],

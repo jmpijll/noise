@@ -733,6 +733,7 @@ pub struct PresentationSink {
     pub startup: PresentationStartup,
     config: PresentationConfig,
     buffer_size: (u32, u32),
+    tile_size: (u32, u32),
     hwnd_raw: usize,
     shared: Arc<SinkShared>,
     taps: [Option<SurfaceTap>; 2],
@@ -748,12 +749,18 @@ enum PresentationWindow {
 }
 
 impl PresentationWindow {
-    fn buffer_size(self, tile: (u32, u32)) -> (u32, u32) {
-        let tiles = match self {
+    fn tiles(self) -> u32 {
+        match self {
             Self::Embedded { tiles, .. } => tiles,
             _ => 2,
-        };
-        (tile.0 * tiles, tile.1)
+        }
+    }
+
+    fn buffer_size(self, tile: (u32, u32), panel: Option<(i32, i32)>) -> (u32, u32) {
+        if let Some((width, height)) = panel {
+            return (width.clamp(64, 3840) as u32, height.clamp(64, 2160) as u32);
+        }
+        (tile.0 * self.tiles(), tile.1)
     }
 
     fn panel(self) -> Option<HWND> {
@@ -892,13 +899,14 @@ impl PresentationSink {
         let _ = slots_tx.send(Arc::clone(&shared));
 
         match init_rx.recv() {
-            Ok(Ok((hwnd_raw, startup))) => Ok(Self {
+            Ok(Ok((hwnd_raw, startup, buffer_size))) => Ok(Self {
                 startup: PresentationStartup {
                     slot_cuda_context_us,
                     ..startup
                 },
                 config,
-                buffer_size: window.buffer_size(config.tile_size),
+                buffer_size,
+                tile_size: (buffer_size.0 / window.tiles(), buffer_size.1),
                 hwnd_raw,
                 shared,
                 taps,
@@ -948,12 +956,12 @@ impl PresentationSink {
         self.config
     }
 
-    /// Physical pixel dimensions `(width, height)` of one side-by-side tile.
+    /// Initial backbuffer dimensions of the left tile, in pixels.
     pub fn tile_size(&self) -> (u32, u32) {
-        self.config.tile_size
+        self.tile_size
     }
 
-    /// Backbuffer size in pixels, before fitting embedded playback to its panel.
+    /// Initial backbuffer size in pixels.
     pub fn window_size(&self) -> (u32, u32) {
         self.buffer_size
     }
@@ -1005,27 +1013,35 @@ fn run_presentation_thread(
     config: PresentationConfig,
     device: PresentationDevice,
     slots_rx: mpsc::Receiver<Arc<SinkShared>>,
-    init_tx: mpsc::SyncSender<Result<(usize, PresentationStartup)>>,
+    init_tx: mpsc::SyncSender<Result<(usize, PresentationStartup, (u32, u32))>>,
     window: PresentationWindow,
     colors: [PresentationColor; 2],
 ) -> Result<PresentationReport> {
     d3d::set_thread_dpi_aware();
     let readback = matches!(window, PresentationWindow::Fixture);
-    let window_size = window.buffer_size(config.tile_size);
+    let mut buffer_size = window.buffer_size(config.tile_size, None);
     let mut previous_panel_size = None;
 
     let mut startup = PresentationStartup::default();
     let setup = (|| -> Result<(WindowGuard, PresenterD3D, PresenterMetadata)> {
         let start = Instant::now();
         let window_guard =
-            d3d::create_presentation_hwnd(window_size.0, window_size.1, !readback, window.panel())?;
+            d3d::create_presentation_hwnd(buffer_size.0, buffer_size.1, !readback, window.panel())?;
         let hwnd = window_guard.hwnd;
         if let Some(panel) = window.panel() {
             d3d::fit_to_panel(hwnd, panel, &mut previous_panel_size)?;
         }
+        buffer_size = window.buffer_size(config.tile_size, previous_panel_size);
         startup.create_window_us = start.elapsed().as_micros() as u64;
-        let mut presenter =
-            PresenterD3D::new(hwnd, config, window_size, colors, device, &mut startup)?;
+        let mut presenter = PresenterD3D::new(
+            hwnd,
+            config,
+            buffer_size,
+            window,
+            colors,
+            device,
+            &mut startup,
+        )?;
         let start = Instant::now();
 
         // Warm up the pipeline with an initial idle frame carrying invalid markers.
@@ -1064,7 +1080,7 @@ fn run_presentation_thread(
             };
             let hwnd_raw = window_guard.hwnd.0 as usize;
             shared.hwnd_raw.store(hwnd_raw, AtomicOrdering::Release);
-            if init_tx.send(Ok((hwnd_raw, startup))).is_err() {
+            if init_tx.send(Ok((hwnd_raw, startup, buffer_size))).is_err() {
                 shared.hwnd_raw.store(0, AtomicOrdering::Release);
                 drop(presenter);
                 return Ok(PresentationReport::default());
@@ -1077,7 +1093,8 @@ fn run_presentation_thread(
         }
     };
 
-    let mut accountant = PresentationAccountant::new(config, window_size, &meta);
+    let mut accountant = PresentationAccountant::new(config, buffer_size, &meta);
+    accountant.tile_size = (buffer_size.0 / window.tiles(), buffer_size.1);
     let mut fatal_error: Option<anyhow::Error> = None;
     let wait_timer = (config.pace_buffer_ms > 0)
         .then(WaitableTimer::create)
@@ -1093,6 +1110,15 @@ fn run_presentation_thread(
         {
             fatal_error = Some(error);
             break;
+        }
+        if old_panel_size != previous_panel_size {
+            let buffer_size = window.buffer_size(config.tile_size, previous_panel_size);
+            if let Err(error) = presenter.resize_embedded(buffer_size) {
+                fatal_error = Some(error);
+                break;
+            }
+            accountant.window_size = buffer_size;
+            accountant.tile_size = (buffer_size.0 / window.tiles(), buffer_size.1);
         }
         let closed = shared.closed.load(AtomicOrdering::Acquire);
         if !readback && d3d::CLOSE_REQUESTED.get() {
@@ -1927,6 +1953,19 @@ mod tests {
         assert_eq!(acc.slots[1].failed_updates, 1);
         assert_eq!(acc.slots[0].distinct_presented_ids, 2);
         assert_eq!(acc.slots[1].distinct_presented_ids, 2);
+    }
+
+    #[test]
+    fn embedded_backbuffer_tracks_panel_pixels_within_bounds() {
+        let tile = PresentationConfig::default().tile_size;
+        let embedded = PresentationWindow::Embedded { panel: 1, tiles: 2 };
+        assert_eq!(embedded.buffer_size(tile, Some((1919, 1080))), (1919, 1080));
+        assert_eq!(embedded.buffer_size(tile, Some((7680, 4320))), (3840, 2160));
+        assert_eq!(embedded.buffer_size(tile, Some((0, 0))), (64, 64));
+        assert_eq!(
+            PresentationWindow::Fixture.buffer_size(tile, None),
+            (tile.0 * 2, tile.1)
+        );
     }
 
     #[test]

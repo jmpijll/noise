@@ -18,6 +18,31 @@ use std::{
 };
 use tokio::time::{MissedTickBehavior, interval};
 
+fn refill_playback(
+    output: &mut Playback,
+    frame: &mut [i16; FRAMES * 2],
+    offset: &mut usize,
+    mut render: impl FnMut() -> Result<[i16; FRAMES * 2]>,
+) -> Result<()> {
+    // Keep 20 ms queued when the endpoint has room. Take one padding snapshot
+    // so this wake has a bounded amount of work even as WASAPI consumes it.
+    let mut remaining = output.frames_to_fill(FRAMES * 2)?;
+    while remaining > 0 {
+        if *offset == FRAMES {
+            *frame = render()?;
+            *offset = 0;
+        }
+        let count = remaining.min(FRAMES - *offset);
+        let written = output.write(&frame[*offset * 2..(*offset + count) * 2])?;
+        if written == 0 {
+            break;
+        }
+        *offset += written;
+        remaining -= written;
+    }
+    Ok(())
+}
+
 pub async fn run(args: &[OsString]) -> Result<()> {
     if matches!(args,[cmd] if cmd=="devices") {
         println!(
@@ -59,7 +84,7 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                 _ = &mut timeout => break,
                 _ = commands.recv() => break,
                 _ = tick.tick() => {
-                    if let Some(packet) = microphone.read()? {
+                    while let Some(packet) = microphone.read()? {
                         peak = peak.max(packet.samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0));
                     }
                     if last.elapsed() >= Duration::from_millis(100) {
@@ -188,25 +213,26 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                     },
                     result = listener.receive() => result?,
                     _ = tick.tick() => {
-                        if offset == FRAMES {
-                            let now = Instant::now();
-                            frame = listener.mixer.render_with_track_volumes(now,game_track,voice_volume,game_volume,&track_volumes)?;
-                            if deafened { frame.fill(0); }
-                            offset = 0;
-                            if last_speaker_report.elapsed() >= Duration::from_millis(90) {
-                                let mut speakers = if deafened { Vec::new() } else { listener.mixer.active_speakers(now, game_track) };
-                                if let Some(sb) = soundboard_track {
-                                    speakers.retain(|&t| t != sb);
-                                }
-                                if speakers != last_speakers {
-                                    let joined: Vec<String> = speakers.iter().map(u8::to_string).collect();
-                                    println!("speaking {}", joined.join(","));
-                                    last_speakers = speakers;
-                                }
-                                last_speaker_report = now;
+                        let now = Instant::now();
+                        refill_playback(&mut output, &mut frame, &mut offset, || {
+                            let mut pcm = listener.mixer.render_with_track_volumes(
+                                now, game_track, voice_volume, game_volume, &track_volumes,
+                            )?;
+                            if deafened { pcm.fill(0); }
+                            Ok(pcm)
+                        })?;
+                        if last_speaker_report.elapsed() >= Duration::from_millis(90) {
+                            let mut speakers = if deafened { Vec::new() } else { listener.mixer.active_speakers(now, game_track) };
+                            if let Some(sb) = soundboard_track {
+                                speakers.retain(|&t| t != sb);
                             }
+                            if speakers != last_speakers {
+                                let joined: Vec<String> = speakers.iter().map(u8::to_string).collect();
+                                println!("speaking {}", joined.join(","));
+                                last_speakers = speakers;
+                            }
+                            last_speaker_report = now;
                         }
-                        offset += output.write(&frame[offset*2..])?;
                     }
                 }
             }
@@ -319,7 +345,9 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                     }
                 }
                 ensure!(!publisher.disconnected(), "voice connection closed");
-                if let Some(packet) = microphone.read()? {
+                let mut captured_audio = false;
+                while let Some(packet) = microphone.read()? {
+                    captured_audio = true;
                     input.process_capture(
                         packet.qpc_100ns,
                         &packet.samples,
@@ -328,20 +356,15 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                         packet.discontinuity,
                         |rtp, s| publisher.send(rtp, s),
                     )?;
-                    if controlled {
-                        let speaking = input.is_speaking();
-                        if speaking != last_speaking {
-                            println!("speaking {}", if speaking { 1 } else { 0 });
-                            last_speaking = speaking;
-                        }
-                    }
-                } else {
-                    if controlled && !transmit.active() && last_speaking {
-                        println!("speaking 0");
-                        last_speaking = false;
-                    }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
+                if controlled && (captured_audio || !transmit.active()) {
+                    let speaking = transmit.active() && input.is_speaking();
+                    if speaking != last_speaking {
+                        println!("speaking {}", if speaking { 1 } else { 0 });
+                        last_speaking = speaking;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
         }
         Some("listen" | "focus") => {
@@ -415,8 +438,8 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                         Err(error)=>eprintln!("focus unchanged: {error}"),
                     },
                     _=tick.tick()=>{
-                        if offset==FRAMES {frame=listener.mixer.render(Instant::now())?;offset=0;}
-                        offset+=output.write(&frame[offset*2..])?;
+                        let now = Instant::now();
+                        refill_playback(&mut output, &mut frame, &mut offset, || listener.mixer.render(now))?;
                     }
                 }
             }

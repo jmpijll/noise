@@ -1141,10 +1141,9 @@ async fn expect_remb(browser: &mut Browser, kbps: u64) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn browser_video_rate_follows_the_host_budget() -> Result<()> {
     bounded(async {
-        // 3000 kbps for video: one viewer gets the full allocation, two
-        // viewers share it at 1500 each.
-        let host = Host::start_with(Some(3_000)).await?;
-        let gateway = host.gateway(|c| c.video_budget_kbps = Some(3_000)).await?;
+        // One viewer gets the full video allocation, and two viewers split it.
+        let host = Host::start_with(Some(8_000)).await?;
+        let gateway = host.gateway(|c| c.video_budget_kbps = Some(8_000)).await?;
         let alice = host.member("Alice").await?;
         let bob = host.member("Bob").await?;
         let mut publisher = browser(
@@ -1159,24 +1158,24 @@ async fn browser_video_rate_follows_the_host_budget() -> Result<()> {
         publisher.wait_connected().await?;
         let feeder = feed_camera(&publisher);
 
-        // Nobody watches: the cap is the floor (150) plus the audio allowance.
-        expect_remb(&mut publisher, 150 + 128).await?;
-        // One viewer: the host grants the full request, so the cap is lifted.
+        // Nobody watches: keep the startup rate within the host's budget.
+        expect_remb(&mut publisher, 6_000 + 128).await?;
+        // One viewer: the host grants the full request.
         let first = host
             .native(&host.owner_session, json!({"kind":"watch","tracks":[40]}))
             .await?;
-        expect_remb(&mut publisher, 3_000 + 128).await?;
+        expect_remb(&mut publisher, 8_000 + 128).await?;
         // A second viewer halves the budget per copy.
         let second = host
             .native(&bob, json!({"kind":"watch","tracks":[40]}))
             .await?;
-        expect_remb(&mut publisher, 1_500 + 128).await?;
+        expect_remb(&mut publisher, 4_000 + 128).await?;
         // The viewer leaves and the rate is restored.
         second.close(0u8.into(), b"leaving");
-        expect_remb(&mut publisher, 3_000 + 128).await?;
-        // And again when the last viewer leaves.
+        expect_remb(&mut publisher, 8_000 + 128).await?;
+        // The last viewer leaves, so the browser returns to its startup rate.
         first.close(0u8.into(), b"leaving");
-        expect_remb(&mut publisher, 150 + 128).await?;
+        expect_remb(&mut publisher, 6_000 + 128).await?;
         feeder.abort();
         host.endpoint.close(0u8.into(), b"done");
         Ok(())

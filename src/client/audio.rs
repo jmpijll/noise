@@ -16,6 +16,9 @@ use std::{
 
 pub const FRAMES: usize = 480;
 pub const RATE: u32 = 48_000;
+const OPUS_QUANTUM: usize = 120; // 2.5 ms at 48 kHz
+const MAX_OPUS_FRAMES: usize = 5760;
+const RECOVERY_WINDOW: usize = 9600; // 200 ms at 48 kHz
 #[derive(Clone, Copy)]
 pub enum Source {
     Microphone,
@@ -99,6 +102,11 @@ impl Publisher {
         };
         let mut encoder = Encoder::new(RATE, format, app)?;
         encoder.set_bitrate(Bitrate::Bits(bitrate))?;
+        if matches!(app, Application::Voip) {
+            encoder.set_signal(opus::Signal::Voice)?;
+            encoder.set_inband_fec(true)?;
+            encoder.set_packet_loss_perc(5)?;
+        }
         let mut role = json!({"kind":"audio","codec":"opus","track":track,"audio_source":tag});
         if let Some(parent) = video {
             role["video_generation"] = parent.generation.into();
@@ -444,14 +452,14 @@ impl Lane {
     fn packet(&mut self, rtp: u32, bytes: Bytes, now: Instant) -> Result<()> {
         let samples = self.decoder.get_nb_samples(&bytes)?;
         ensure!(
-            samples > 0 && samples <= 5760,
+            samples > 0 && samples <= MAX_OPUS_FRAMES,
             "invalid Opus packet duration"
         );
         let distance = self.next.map(|n| rtp.wrapping_sub(n) as i32).unwrap_or(0);
         let restart = self
             .last
             .is_none_or(|t| now.duration_since(t) > Duration::from_millis(250))
-            || distance > 9600;
+            || distance > RECOVERY_WINDOW as i32;
         if restart {
             self.decoder.reset_state()?;
             self.next = Some(rtp);
@@ -480,13 +488,42 @@ impl Lane {
         let Some(mut next) = self.next else {
             return Ok(());
         };
-        let mut work = [0i16; 5760 * 2];
+        let mut work = [0i16; MAX_OPUS_FRAMES * 2];
         while self.pcm.len() < sum.len() {
             let count = if let Some(packet) = self.packets.remove(&next) {
                 self.decoder.decode(&packet, &mut work, false)?
             } else {
-                // Opus packet lengths and PLC requests are multiples of 2.5 ms.
-                self.decoder.decode(&[], &mut work[..240], false)?
+                let upcoming = self
+                    .packets
+                    .iter()
+                    .map(|(&rtp, packet)| (rtp.wrapping_sub(next) as usize, packet))
+                    .filter(|(distance, _)| *distance <= RECOVERY_WINDOW)
+                    .min_by_key(|(distance, _)| *distance);
+                let needed = (sum.len() - self.pcm.len()) / 2;
+                let step = needed.next_multiple_of(OPUS_QUANTUM);
+                let gap = upcoming.map_or(step, |(distance, _)| distance);
+                let recovered = upcoming.and_then(|(_, packet)| {
+                    // The immediately following packet may carry a copy of the lost
+                    // frame. Keep that packet queued for normal decoding at its RTP time.
+                    if gap.is_multiple_of(OPUS_QUANTUM)
+                        && (gap <= step || self.decoder.get_nb_samples(packet).ok() == Some(gap))
+                    {
+                        self.decoder.decode(packet, &mut work[..gap * 2], true).ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(count) = recovered {
+                    count
+                } else {
+                    // QPC gaps and discarded partial frames can shift the RTP grid.
+                    // Request legal PLC and retain only the samples before the packet.
+                    let conceal = step.min(gap);
+                    let plc = conceal.next_multiple_of(OPUS_QUANTUM);
+                    self.decoder
+                        .decode(&[], &mut work[..plc * 2], false)?
+                        .min(conceal)
+                }
             };
             ensure!(count > 0, "empty decoded audio");
             self.pcm.extend(&work[..count * 2]);
@@ -589,8 +626,21 @@ impl Mixer {
                 *lane = Lane::new()?;
             }
         }
-        Ok(sum.map(|s| s.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16))
+        Ok(sum.map(limit_mix_sample))
     }
+}
+
+fn limit_mix_sample(sample: i32) -> i16 {
+    const FULL_SCALE: f32 = 32768.0;
+    const KNEE: f32 = 0.85;
+    const HEADROOM: f32 = 0.99 - KNEE;
+    let normalized = sample as f32 / FULL_SCALE;
+    let magnitude = normalized.abs();
+    if magnitude <= KNEE {
+        return sample as i16;
+    }
+    let limited = KNEE + HEADROOM * ((magnitude - KNEE) / HEADROOM).tanh();
+    (limited.copysign(normalized) * FULL_SCALE).round() as i16
 }
 
 /// A receive-only signed-in audio connection. Switching drops decoder state for removed tracks.
@@ -939,6 +989,143 @@ mod tests {
         }
         assert_eq!(emitted, vec![(0, 480), (480, 480), (960, 480)]);
     }
+    #[test]
+    fn playback_reanchors_after_an_off_grid_capture_gap() -> Result<()> {
+        let mut input = VoiceInput::default();
+        let mut enc = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
+        let mut lane = Lane::new()?;
+        let now = Instant::now();
+        let mut buffer = [0; 1000];
+        let mut queue = |rtp: u64, pcm: &[i16]| {
+            let size = enc.encode(pcm, &mut buffer)?;
+            lane.packet(rtp as u32, Bytes::copy_from_slice(&buffer[..size]), now)
+        };
+        let tone =
+            std::array::from_fn::<_, FRAMES, _>(|i| ((i as f32 * 0.12).sin() * 6000.) as i16);
+        input.process_capture(
+            Some(1_000_000),
+            &tone,
+            Transmit::Open,
+            1.,
+            false,
+            &mut queue,
+        )?;
+        input.process_capture(
+            Some(1_100_000),
+            &tone[..35],
+            Transmit::Open,
+            1.,
+            false,
+            &mut queue,
+        )?;
+        input.process_capture(Some(1_327_292), &tone, Transmit::Open, 1., true, &mut queue)?;
+
+        let resumed = 1572;
+        assert!(lane.packets.contains_key(&resumed));
+        let mut frame = [0; FRAMES * 2];
+        let start = now + Duration::from_millis(20);
+        for offset in 0..4 {
+            frame.fill(0);
+            lane.render(&mut frame, start + Duration::from_millis(offset * 10), 100)?;
+        }
+        assert!(lane.packets.is_empty(), "resumed packet must be decoded");
+        assert_eq!(lane.next, Some(resumed + FRAMES as u32));
+        assert_eq!(lane.pcm.len(), (resumed as usize - 3 * FRAMES) * 2);
+        assert!(
+            frame[(resumed as usize - 3 * FRAMES) * 2..]
+                .iter()
+                .any(|s| s.abs() > 256)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn playback_uses_fec_from_the_next_buffered_packet() -> Result<()> {
+        const PACKET_FRAMES: usize = FRAMES * 2;
+        let mut enc = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
+        enc.set_bitrate(Bitrate::Bits(32_000))?;
+        enc.set_signal(opus::Signal::Voice)?;
+        enc.set_max_bandwidth(opus::Bandwidth::Wideband)?;
+        enc.set_inband_fec(true)?;
+        enc.set_packet_loss_perc(20)?;
+        let mut packets = Vec::new();
+        for frame in 0..5 {
+            let pcm: [i16; PACKET_FRAMES] = std::array::from_fn(|i| {
+                let phase = (frame * PACKET_FRAMES + i) as f32 * 0.0236;
+                ((phase.sin() + (phase * 2.0).sin() * 0.5) * 9000.0) as i16
+            });
+            let mut buffer = [0; 1000];
+            let size = enc.encode(&pcm, &mut buffer)?;
+            packets.push(Bytes::copy_from_slice(&buffer[..size]));
+        }
+        let recover = |fec| -> Result<_> {
+            let mut decoder = Decoder::new(RATE, Channels::Stereo)?;
+            let mut pcm = [0; PACKET_FRAMES * 2];
+            for packet in &packets[..3] {
+                decoder.decode(packet, &mut pcm, false)?;
+            }
+            let donor = if fec { &packets[4][..] } else { &[] };
+            decoder.decode(donor, &mut pcm, fec)?;
+            Ok(pcm.map(i32::from))
+        };
+        let expected = recover(true)?;
+        assert!(
+            expected != recover(false)?,
+            "fixture must carry in-band FEC"
+        );
+
+        let now = Instant::now();
+        let playout = now + Duration::from_millis(20);
+        let mut lane = Lane::new()?;
+        for index in [0, 1, 2, 4] {
+            lane.packet((index * PACKET_FRAMES) as u32, packets[index].clone(), now)?;
+        }
+        for tick in 0..6 {
+            lane.render(
+                &mut [0; FRAMES * 2],
+                playout + Duration::from_millis(tick * 10),
+                100,
+            )?;
+        }
+        let mut recovered = [0; FRAMES * 2];
+        lane.render(&mut recovered, playout + Duration::from_millis(60), 100)?;
+        assert!(recovered == expected[..FRAMES * 2], "expected decoded FEC");
+        assert!(lane.packets.contains_key(&(4 * PACKET_FRAMES as u32)));
+        Ok(())
+    }
+
+    #[test]
+    fn final_mix_limits_boosted_voice_and_game_audio_smoothly() -> Result<()> {
+        let now = Instant::now();
+        let mix = |voice, game| -> Result<i16> {
+            let mut mixer = Mixer::new(&[1, 2])?;
+            for (track, sample) in [(1, voice), (2, game)] {
+                let lane = mixer.lanes.get_mut(&track).unwrap();
+                lane.last = Some(now);
+                lane.next = Some(0);
+                lane.pcm.extend(std::iter::repeat_n(sample, FRAMES * 2));
+            }
+            let out = mixer.render_with_track_volumes(
+                now,
+                Some(2),
+                100,
+                100,
+                &HashMap::from([(1, 200)]),
+            )?;
+            Ok(out[0])
+        };
+        assert_eq!(mix(10_000, 7_000)?, 27_000);
+        assert_eq!(mix(11_000, 5_850)?, 27_850);
+        assert_eq!(mix(11_000, 5_860)?, 27_860);
+        let moderate = mix(15_000, 5_000)?;
+        let loud = mix(16_000, 6_000)?;
+        assert!(30_000 < moderate && moderate < loud);
+        assert!(f32::from(loud) <= 0.99 * 32768.);
+        assert!(f32::from(mix(i16::MAX, i16::MAX)?) <= 0.99 * 32768.);
+        assert_eq!(mix(-16_000, -6_000)?, -loud);
+        Ok(())
+    }
+
     #[test]
     fn unselected_audio_is_silent_and_reordering_handles_wrapped_rtp() {
         let mut enc = Encoder::new(RATE, Channels::Mono, Application::Voip).unwrap();

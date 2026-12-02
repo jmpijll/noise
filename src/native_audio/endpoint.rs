@@ -14,12 +14,36 @@ use windows::{
     },
     core::{GUID, HSTRING, Interface, PWSTR},
 };
+#[cfg(windows)]
+use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 
 const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 14,
 };
 const AEC: GUID = GUID::from_u128(0x6f64adbe_8211_11e2_8c70_2c27d7f001fa);
+
+#[cfg(windows)]
+struct TimerResolution;
+
+#[cfg(windows)]
+impl TimerResolution {
+    fn one_millisecond() -> Option<Self> {
+        // Only pair successful requests with timeEndPeriod.
+        if unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        unsafe { timeEndPeriod(1) };
+    }
+}
 
 struct Apartment {
     initialized: bool,
@@ -125,6 +149,8 @@ fn endpoint(dir: Direction, id: Option<&str>) -> Result<IMMDevice> {
 struct Stream {
     client: IAudioClient,
     _apt: Apartment,
+    #[cfg(windows)]
+    _timer: Option<TimerResolution>,
 }
 impl Stream {
     fn open(dir: Direction, id: Option<&str>, communications: bool) -> Result<Self> {
@@ -166,7 +192,12 @@ impl Stream {
                 None,
             )?;
         }
-        Ok(Self { client, _apt: apt })
+        Ok(Self {
+            client,
+            _apt: apt,
+            #[cfg(windows)]
+            _timer: TimerResolution::one_millisecond(),
+        })
     }
 }
 impl Drop for Stream {
@@ -317,21 +348,27 @@ impl Playback {
             started: false,
         })
     }
+    /// Number of frames needed to return to the requested padding, within the endpoint capacity.
+    pub fn frames_to_fill(&self, target_padding: usize) -> Result<usize> {
+        let padding = unsafe { self.stream.client.GetCurrentPadding() }? as usize;
+        Ok(target_padding
+            .min(self.capacity as usize)
+            .saturating_sub(padding))
+    }
+
     /// Write up to the available endpoint space, returning the number of stereo frames accepted.
     pub fn write(&mut self, interleaved: &[i16]) -> Result<usize> {
         ensure!(
             interleaved.len().is_multiple_of(2),
             "incomplete stereo frame"
         );
+        let count = self
+            .frames_to_fill(self.capacity as usize)?
+            .min(interleaved.len() / 2);
+        if count == 0 {
+            return Ok(0);
+        }
         unsafe {
-            let available = self
-                .capacity
-                .saturating_sub(self.stream.client.GetCurrentPadding()?)
-                as usize;
-            let count = available.min(interleaved.len() / 2);
-            if count == 0 {
-                return Ok(0);
-            }
             let dest = self.render.GetBuffer(count as u32)?;
             if dest.is_null() {
                 self.render.ReleaseBuffer(0, 0)?;

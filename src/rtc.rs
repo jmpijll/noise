@@ -71,9 +71,7 @@ const KEYFRAME_RETRY: Duration = Duration::from_millis(150);
 const TARGET_POLL: Duration = Duration::from_millis(500);
 /// Repeat an unchanged cap this often: RTCP can be lost.
 const REMB_REFRESH: Duration = Duration::from_secs(1);
-/// Lowest video cap sent, also for a track nobody watches, so a source that
-/// gains a viewer resumes from a usable rate instead of the encoder floor.
-const MIN_VIDEO_KBPS: u32 = 150;
+const DEFAULT_VIDEO_START_KBPS: u32 = 6_000;
 /// Room left for each published audio track: REMB caps the whole connection.
 const AUDIO_ALLOWANCE_KBPS: u32 = 128;
 
@@ -315,9 +313,15 @@ impl Gateway {
             .map_err(|_| Error::ServerBusy)?;
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         // Negotiate first: an incompatible browser registers no native track.
-        let video_target = offer
+        let host_budget = self.inner.config.video_budget_kbps;
+        let video_target = match (offer.video_target_kbps, host_budget) {
+            (Some(request), Some(budget)) => Some(request.min(budget)),
+            (request, budget) => request.or(budget),
+        };
+        let startup_target = offer
             .video_target_kbps
-            .or(self.inner.config.video_budget_kbps);
+            .unwrap_or(DEFAULT_VIDEO_START_KBPS)
+            .min(host_budget.unwrap_or(u32::MAX));
         let mut session = Session::new(id, permit, &offer.tracks);
         let sdp = session.negotiate(
             self.inner.config.public,
@@ -327,7 +331,14 @@ impl Gateway {
         )?;
         let native = self.join_all(&offer).await?;
         // From here on the session owns the connections and closes them on drop.
-        session.start(native, &offer.tracks, &self.inner.commands, video_target);
+        session.start(
+            native,
+            &offer.tracks,
+            &self.inner.commands,
+            video_target,
+            startup_target,
+            host_budget,
+        );
         self.inner
             .commands
             .send(Command::Add(Box::new(session)))
@@ -452,21 +463,24 @@ fn merge_fmtp(sec: &mut Vec<String>, pt: &str, desired: &[(&str, String)]) {
             .join(";");
         *line = format!("{prefix}{joined}");
     } else {
+        let rtpmap = format!("a=rtpmap:{pt} ");
+        let Some(at) = sec.iter().position(|line| line.starts_with(&rtpmap)) else {
+            return;
+        };
         let joined = desired
             .iter()
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join(";");
-        sec.push(format!("{prefix}{joined}"));
+        sec.insert(at + 1, format!("{prefix}{joined}"));
     }
 }
 
 /// Tune Opus and video `a=fmtp` lines in the SDP answer for low-latency high-quality
 /// speech, full stereo music/game/soundboard fidelity, and crisp high-bitrate screen shares.
 fn tune_sdp(sdp: &str, tracks: &[TrackMap], video_target_kbps: Option<u32>) -> String {
-    let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
     let mut sections: Vec<Vec<String>> = vec![Vec::new()];
-    for line in sdp.split(eol) {
+    for line in sdp.lines().filter(|line| !line.is_empty()) {
         if line.starts_with("m=") {
             sections.push(vec![line.to_owned()]);
         } else if let Some(last) = sections.last_mut() {
@@ -526,11 +540,11 @@ fn tune_sdp(sdp: &str, tracks: &[TrackMap], video_target_kbps: Option<u32>) -> S
             let Some(pt) = video_pt else { continue };
             let (start_kbps, min_kbps, max_kbps) = match video_target_kbps {
                 Some(budget) => (
-                    budget.clamp(300, 6_000),
+                    budget.clamp(300, DEFAULT_VIDEO_START_KBPS),
                     (budget / 4).clamp(150, 1_500),
                     budget.max(300),
                 ),
-                None => (6_000, 1_500, 100_000),
+                None => (DEFAULT_VIDEO_START_KBPS, 1_500, 100_000),
             };
             let desired = vec![
                 ("x-google-start-bitrate", start_kbps.to_string()),
@@ -540,11 +554,13 @@ fn tune_sdp(sdp: &str, tracks: &[TrackMap], video_target_kbps: Option<u32>) -> S
             merge_fmtp(sec, &pt, &desired);
         }
     }
-    sections
+    let mut tuned = sections
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
-        .join(eol)
+        .join("\r\n");
+    tuned.push_str("\r\n");
+    tuned
 }
 
 #[derive(Default)]
@@ -930,6 +946,8 @@ impl Session {
         tracks: &[TrackMap],
         commands: &mpsc::Sender<Command>,
         request_kbps: Option<u32>,
+        startup_kbps: u32,
+        host_budget_kbps: Option<u32>,
     ) {
         let id = self.id;
         if request_kbps.is_none() {
@@ -937,6 +955,8 @@ impl Session {
         }
         if let (Some(cap), Some(request)) = (&mut self.cap, request_kbps) {
             cap.request = request;
+            cap.startup = startup_kbps;
+            cap.host_budget = host_budget_kbps;
             cap.audio = AUDIO_ALLOWANCE_KBPS
                 * tracks
                     .iter()
@@ -1131,9 +1151,6 @@ impl Session {
                     let track = *track;
                     // The browser lost a picture: it needs a key frame even if
                     // this gateway forwarded everything in order.
-                    if let Some(out) = self.outgoing.get_mut(&track) {
-                        out.last_request = None;
-                    }
                     self.want_keyframe(track);
                 }
             }
@@ -1379,6 +1396,9 @@ struct RateCap {
     feedback_mid: Option<Mid>,
     /// Requested kbps per video track.
     request: u32,
+    /// Startup kbps per unwatched video track.
+    startup: u32,
+    host_budget: Option<u32>,
     /// Allowance for the session's published audio.
     audio: u32,
     /// The host's effective kbps per video mid.
@@ -1393,18 +1413,19 @@ impl RateCap {
         if self.targets.len() != self.mids.len() || self.mids.is_empty() {
             return None;
         }
-        let total = self
-            .mids
-            .iter()
-            .map(|mid| {
-                let kbps = self.targets.get(mid).copied().unwrap_or(self.request);
-                if kbps == 0 {
-                    self.request.min(MIN_VIDEO_KBPS)
-                } else {
-                    kbps
-                }
-            })
-            .fold(self.audio, u32::saturating_add);
+        let mut granted = 0u32;
+        let mut startup = 0u32;
+        for &kbps in self.targets.values() {
+            if kbps == 0 {
+                startup = startup.saturating_add(self.startup);
+            } else {
+                granted = granted.saturating_add(kbps);
+            }
+        }
+        let room = self.host_budget.unwrap_or(u32::MAX).saturating_sub(granted);
+        let total = granted
+            .saturating_add(startup.min(room))
+            .saturating_add(self.audio);
         match self.sent {
             Some((last, at)) if last == total && now - at < REMB_REFRESH => None,
             _ => Some(total),
@@ -1703,12 +1724,43 @@ mod tests {
     }
 
     #[test]
+    fn browser_plis_coalesce_per_track() {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let mut session = Session::new(0, permit, &[]);
+        let (control, mut requests) = mpsc::channel(4);
+        session.watch_control = Some(control);
+        for (mid, track) in [(Mid::from("a"), 1), (Mid::from("b"), 2)] {
+            session.routes.insert(mid, Route::Watch { track });
+            session.outgoing.insert(
+                track,
+                Outgoing {
+                    mid,
+                    pt: Pt::from(96),
+                    order: Order::new(Kind::Video),
+                    codec: Codec::Vp8,
+                    last_request: None,
+                },
+            );
+            let request = str0m::media::KeyframeRequest {
+                mid,
+                rid: None,
+                kind: KeyframeRequestKind::Pli,
+            };
+            session.event(Event::KeyframeRequest(request));
+            session.event(Event::KeyframeRequest(request));
+            assert_eq!(requests.try_recv(), Ok(track));
+            assert_eq!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        }
+    }
+
+    #[test]
     fn rate_cap_follows_the_host_allocation() {
         let start = Instant::now();
         let (a, b) = (Mid::from("a"), Mid::from("b"));
         let mut cap = RateCap {
             mids: vec![a, b],
             request: 2_000,
+            startup: 2_000,
             audio: 128,
             ..Default::default()
         };
@@ -1724,10 +1776,9 @@ mod tests {
         cap.sent = Some((2_728, start));
         assert_eq!(cap.decide(start + REMB_REFRESH / 2), None);
         assert_eq!(cap.decide(start + REMB_REFRESH), Some(2_728));
-        // Nobody watching (0) keeps a usable floor.
+        // An unwatched track keeps its startup rate.
         cap.targets.insert(a, 0);
-        assert_eq!(cap.decide(start), Some(MIN_VIDEO_KBPS + 600 + 128));
-        cap.sent = Some((MIN_VIDEO_KBPS + 600 + 128, start));
+        assert_eq!(cap.decide(start + REMB_REFRESH), Some(2_728));
         // Update and periodically refresh the restored grant.
         cap.targets.insert(a, 2_000);
         cap.targets.insert(b, 2_000);
@@ -1752,6 +1803,40 @@ mod tests {
             sdp_sections("v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\n"),
             None
         );
+    }
+
+    #[test]
+    fn sdp_tuning_inserts_vp8_fmtp_before_candidates_in_the_last_section() {
+        let tracks = [TrackMap {
+            mid: "1".into(),
+            track: 1,
+            generation: None,
+            direction: Direction::Publish,
+            kind: Kind::Video,
+            codec: Some(Codec::Vp8),
+            audio_source: None,
+        }];
+        let lines = [
+            "v=0",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+            "a=mid:0",
+            "a=rtpmap:111 opus/48000/2",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96",
+            "a=mid:1",
+            "a=rtpmap:96 VP8/90000",
+            "a=candidate:1 1 UDP 1 127.0.0.1 9000 typ host",
+            "a=end-of-candidates",
+            "",
+            "",
+        ];
+        for eol in ["\r\n", "\n"] {
+            let tuned = tune_sdp(&lines.join(eol), &tracks, None);
+            assert!(tuned.ends_with("\r\n"));
+            let mut expected = lines[..9].to_vec();
+            expected.insert(7, "a=fmtp:96 x-google-start-bitrate=6000;x-google-min-bitrate=1500;x-google-max-bitrate=100000");
+            expected.push("");
+            assert_eq!(tuned, expected.join("\r\n"));
+        }
     }
 
     #[test]
