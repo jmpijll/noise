@@ -145,6 +145,9 @@ export class Peer {
           if (sendEncodings?.[0] && params.encodings?.length) {
             if (sendEncodings[0].maxBitrate) params.encodings[0].maxBitrate = sendEncodings[0].maxBitrate;
             if (sendEncodings[0].maxFramerate) params.encodings[0].maxFramerate = sendEncodings[0].maxFramerate;
+            if (sendEncodings[0].scaleResolutionDownBy) params.encodings[0].scaleResolutionDownBy = sendEncodings[0].scaleResolutionDownBy;
+            if (sendEncodings[0].priority) params.encodings[0].priority = sendEncodings[0].priority;
+            if (sendEncodings[0].networkPriority) params.encodings[0].networkPriority = sendEncodings[0].networkPriority;
           }
           await sender.setParameters(params);
         } catch {}

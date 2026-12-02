@@ -407,28 +407,35 @@ namespace Noise.Desktop
         {
             if (membership == null || busy) return;
             var issuingMember = membership;
-            using (var dialog = new Form { Text = "Invite a friend", Font = Font, AutoScaleMode = AutoScaleMode.None, ClientSize = Dpi.Sz(440, 205),
-                StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
-                MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false }) {
+            using (var dialog = new Form { Text = "Invite a friend", Font = Font, AutoScaleMode = AutoScaleMode.None, ClientSize = Dpi.Sz(460, 290),
+                StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false }) {
+                var layout = Stack(); layout.Padding = Dpi.Pad(20, 14, 20, 16);
+                var head = Grid(2, 1); head.AutoSize = true; head.Dock = DockStyle.Top; head.Margin = Dpi.Pad(0, 0, 0, 10);
+                head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); head.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                head.Controls.Add(WorkspaceLabel("Invite a friend", true), 0, 0);
+                var closeBtn = WindowButton("Close", "\uE8BB"); closeBtn.Size = Dpi.Sz(28, 28); closeBtn.Dock = DockStyle.None; closeBtn.Click += (s, e) => dialog.Close();
+                head.Controls.Add(closeBtn, 1, 0); Append(layout, head);
                 var grid = Grid(2, 5);
-                grid.Padding = Dpi.Pad(12);
+                grid.AutoSize = true; grid.Dock = DockStyle.Top; grid.Margin = Padding.Empty;
                 grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
                 grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                 var expiry = new DateTimePicker { Format = DateTimePickerFormat.Custom, CustomFormat = "yyyy-MM-dd HH:mm",
-                    Value = DateTime.Now.AddDays(1), AccessibleName = "Invite expiry", Dock = DockStyle.Fill };
-                var uses = new NumericUpDown { Minimum = 1, Maximum = 10000, Value = 1, AccessibleName = "Maximum uses" };
-                var link = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, AccessibleName = "Native invite link" };
-                var note = LabelFor("");
-                var create = ButtonFor("Create link");
+                    Value = DateTime.Now.AddDays(1), AccessibleName = "Invite expiry", Dock = DockStyle.Fill, Margin = Dpi.Pad(8, 2, 0, 8) };
+                var uses = new NumericUpDown { Minimum = 1, Maximum = 10000, Value = 1, AccessibleName = "Maximum uses", Margin = Dpi.Pad(8, 2, 0, 8) };
+                var link = new TextBox { ReadOnly = true, Dock = DockStyle.Fill, AccessibleName = "Native invite link", Margin = Dpi.Pad(0, 6, 0, 4) };
+                var note = LabelFor(""); note.Tag = "muted"; note.Margin = Dpi.Pad(0, 4, 0, 0);
+                var create = ButtonFor("Create link"); create.Tag = "primary";
                 var copy = ButtonFor("Copy link"); copy.Enabled = false;
-                var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true };
+                var actions = new BufferedFlowPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = Dpi.Pad(8, 4, 0, 4) };
                 actions.Controls.Add(create); actions.Controls.Add(copy);
                 grid.Controls.Add(LabelFor("Expires"), 0, 0); grid.Controls.Add(expiry, 1, 0);
                 grid.Controls.Add(LabelFor("Maximum uses"), 0, 1); grid.Controls.Add(uses, 1, 1);
                 grid.Controls.Add(actions, 1, 2);
                 grid.Controls.Add(link, 0, 3); grid.SetColumnSpan(link, 2);
                 grid.Controls.Add(note, 0, 4); grid.SetColumnSpan(note, 2);
-                dialog.Controls.Add(grid); dialog.AcceptButton = create; PaintControls(dialog, palette.Canvas);
+                Append(layout, grid);
+                dialog.Controls.Add(layout); dialog.AcceptButton = create; dialog.CancelButton = closeBtn;
+                PaintControls(dialog, palette.Canvas);
                 create.Click += async (s, e) => {
                     create.Enabled = expiry.Enabled = uses.Enabled = false;
                     try {
@@ -448,7 +455,7 @@ namespace Noise.Desktop
                         link.Focus(); link.SelectAll(); note.Text = "Press Ctrl+C to copy.";
                     }
                 };
-                dialog.ShowDialog(this);
+                ShowWorkspaceDialog(dialog);
             }
         }
         async Task OpenMember(string path)

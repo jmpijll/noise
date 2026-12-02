@@ -256,7 +256,7 @@
       <label class="inline-check"><input id="prefs-chimes" type="checkbox" checked>Play join, leave &amp; mute chimes</label>
       </div><div class="media-fields" id="prefs-sharing" hidden><p class="media-hint">Defaults for your next share.</p>
       <label>Resolution<select id="share-resolution"><option value="2160">4K / Source (2160p)</option><option value="1440">1440p</option><option value="1080">1080p</option><option value="720">720p</option></select></label>
-      <label>Frame rate<select id="share-fps"><option value="30">30 fps</option><option value="60">60 fps</option><option value="120" selected>120 fps</option></select></label>
+      <label>Frame rate<select id="share-fps"><option value="30">30 fps</option><option value="60" selected>60 fps</option><option value="120">120 fps</option></select></label>
       <label>Video codec<select id="share-codec"><option value="auto">Automatic (AV1 when supported)</option><option value="av1">AV1</option><option value="vp8">VP8</option></select></label>
       <label>Maximum bitrate<select id="share-bitrate"><option value="0">Automatic</option><option value="5">5 Mbps</option><option value="10">10 Mbps</option><option value="25">25 Mbps</option><option value="50">50 Mbps</option><option value="100">100 Mbps</option></select></label>
       <label class="inline-check"><input id="share-audio" type="checkbox" checked>Include source audio when available</label></div></section>
@@ -331,6 +331,21 @@
       <div class="palette-fields"><label>Canvas<input type="color" id="theme-canvas"></label><label>Accent<input type="color" id="theme-accent"></label></div>
       <div class="dialog-actions"><button type="button" id="delete-theme" hidden>Delete</button><button type="button" id="cancel-theme">Cancel</button><button type="submit" id="save-theme">Save theme</button></div>
     </form>
+  </dialog>
+  <dialog id="image-lightbox" class="image-lightbox" aria-label="Image viewer">
+    <header class="lightbox-bar">
+      <strong id="lightbox-title" class="lightbox-title"></strong>
+      <div class="lightbox-controls">
+        <button type="button" id="lightbox-zoom-out" class="chrome-btn" aria-label="Zoom out" title="Zoom out (-)">−</button>
+        <button type="button" id="lightbox-zoom-reset" class="chrome-btn tabular" aria-label="Reset zoom" title="Reset zoom (0)">100%</button>
+        <button type="button" id="lightbox-zoom-in" class="chrome-btn" aria-label="Zoom in" title="Zoom in (+)">+</button>
+        <a id="lightbox-download" class="chrome-btn" target="_blank" rel="noopener noreferrer">Download</a>
+        <button type="button" id="lightbox-close" class="icon-button" aria-label="Close viewer" title="Close (Esc)"><svg><use href="#i-x"/></svg></button>
+      </div>
+    </header>
+    <div id="lightbox-stage" class="lightbox-stage">
+      <img id="lightbox-img" alt="">
+    </div>
   </dialog>
   <div class="sr-only" aria-live="polite" id="notice"></div>
   <script src="/client/themes.js" defer></script><script src="/client/shell.js" defer></script>

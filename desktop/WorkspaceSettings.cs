@@ -450,6 +450,7 @@ namespace Noise.Desktop
             var rtf=new StringBuilder(@"{\rtf1\ansi\uc1{\fonttbl{\f0 ").Append(RtfText(Font.Name)).Append(@";}}{\colortbl;");
             rtf.Append(RtfColor(palette.Text)).Append(RtfColor(palette.Muted)).Append(RtfColor(palette.TextDim)).Append(RtfColor(bodyInk)).Append(RtfColor(palette.Tile)).Append(@"}\f0 ");
             var fileLabels = new List<Attachment>();
+            var fileHasPreview = new List<bool>();
             int count=0;
             DateTime? lastDay=null;
             var msgBySeq = page.messages.ToDictionary(m => m.seq);
@@ -486,12 +487,14 @@ namespace Noise.Desktop
                 rtf.Append(@"\par\pard\ql\li600\sa140\cf4\fs20 ").Append(RtfText(m.body));
                 foreach(var file in m.attachments) {
                     ChatPreview preview;
-                    if(chatPreviews.TryGetValue(file.attachment_id, out preview) && !String.IsNullOrEmpty(preview.Rtf))
+                    bool hasPrev = chatPreviews.TryGetValue(file.attachment_id, out preview) && !String.IsNullOrEmpty(preview.Rtf);
+                    if(hasPrev)
                         rtf.Append(@"\line ").Append(preview.Rtf);
                     rtf.Append(@"\line {\highlight5\cf2\fs17  {\ul ")
                         .Append(FileLabelToken(fileLabels.Count)).Append(@"}   \cf3 ")
                         .Append(RtfText(FormatBytes(file.size_bytes))).Append(" }");
                     fileLabels.Add(file);
+                    fileHasPreview.Add(hasPrev);
                 }
                 if(m.reactions!=null && m.reactions.Length>0) {
                     rtf.Append(@"\line ");
@@ -510,7 +513,7 @@ namespace Noise.Desktop
             int start = feed.SelectionStart, length = feed.SelectionLength;
             if (reading) HistoryScroll(feed.Handle, 0x4dd, IntPtr.Zero, ref scroll); // EM_GETSCROLLPOS
             feed.Rtf=value;lastHistoryRtf=value;
-            BindFileLabels(fileLabels);
+            BindFileLabels(fileLabels, fileHasPreview);
             if (reading) {
                 feed.Select(Math.Min(start, feed.TextLength), Math.Min(length, Math.Max(0, feed.TextLength - start)));
                 HistoryScroll(feed.Handle, 0x4de, IntPtr.Zero, ref scroll); // EM_SETSCROLLPOS
@@ -533,18 +536,19 @@ namespace Noise.Desktop
             long selectedRole;
             int accessRequest;
             bool saving;
+            bool dwmSurface;
 
             public SettingsView(ChatForm app,string first)
             {
                 this.app=app; Font=app.Font; Text="Settings · Noise"; Icon=app.Icon;
                 FormBorderStyle=FormBorderStyle.None; ShowInTaskbar=false; StartPosition=FormStartPosition.CenterParent;
-                AutoScaleMode=AutoScaleMode.None; ClientSize=Dpi.Sz(680,484); Padding=new Padding(1);
+                AutoScaleMode=AutoScaleMode.None; ClientSize=Dpi.Sz(680,500); Padding=Padding.Empty;
                 DoubleBuffered=true;
                 var layout=Grid(2,3);
-                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,Dpi.S(145))); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-                layout.RowStyles.Add(new RowStyle(SizeType.Absolute,Dpi.S(52)));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,Dpi.S(152))); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute,Dpi.S(50)));layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
                 layout.RowStyles.Add(new RowStyle(SizeType.Absolute,Dpi.S(27)));
-                var top=Grid(2,1); top.Tag="bar";top.Margin=Padding.Empty;top.Padding=Dpi.Pad(15,4,8,4);
+                var top=Grid(2,1); top.Tag="bar";top.Margin=Padding.Empty;top.Padding=Dpi.Pad(16,4,8,4);
                 top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100)); top.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,Dpi.S(38)));
                 top.Controls.Add(app.WorkspaceLabel("Settings",true),0,0);
                 var done=WindowButton("Close settings","\uE8BB");
@@ -557,6 +561,7 @@ namespace Noise.Desktop
                 AddLink("Themes");
                 if(app.currentMember!=null) {
                     AddLink("Voice & sharing");AddLink("Connection");
+                    AddLink("Emojis");AddLink("Soundboard");
                     bool moderate=app.IsOwner || app.currentMember.rank=="moderator";
                     if(moderate)Append(rail,app.WorkspaceLabel("Server",false));
                     if(app.IsOwner){AddLink("Channels");AddLink("Sections");AddLink("Access");}
@@ -568,19 +573,26 @@ namespace Noise.Desktop
                 feedback.TextAlign=ContentAlignment.MiddleLeft;feedback.AccessibleName="Settings status";feedback.Tag="muted";
                 layout.Controls.Add(feedback,1,2);
                 Controls.Add(layout); FormClosing+=(s,e)=>{if(saving)e.Cancel=true;};
-                Resize+=(s,e)=>RoundCorners();RoundCorners();
+                Resize+=(s,e)=>{ if(!dwmSurface) RoundCorners(); };
                 if(Motion.Enabled){Opacity=0;Shown+=(s,e)=>Motion.Reveal(this);}
+                app.PaintControls(this,app.palette.Canvas);
                 ShowPage(links.ContainsKey(first) ? first : app.currentMember!=null ? "Profile" : "Themes");
             }
+            protected override void OnHandleCreated(EventArgs e) {
+                base.OnHandleCreated(e);
+                dwmSurface = ApplyDwmSurface(this, app.palette, false);
+                if (!dwmSurface) { Padding = new Padding(1); RoundCorners(); }
+            }
             void RoundCorners() {
-                if(Width<20||Height<20)return;
+                if(dwmSurface || Width<20||Height<20)return;
                 using(var path=Rounded(new Rectangle(0,0,Width,Height),Dpi.S(18))) {
                     var previous=Region;Region=new Region(path);if(previous!=null)previous.Dispose();
                 }
             }
             protected override void OnPaint(PaintEventArgs e) {
                 base.OnPaint(e);
-                if(Width<20||Height<20)return;
+                if(dwmSurface || Width<20||Height<20)return;
+                e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
                 using(var path=Rounded(new Rectangle(0,0,Width-1,Height-1),Dpi.S(18)))
                 using(var pen=new Pen(app.palette.Line)) e.Graphics.DrawPath(pen,path);
             }
@@ -593,20 +605,33 @@ namespace Noise.Desktop
             {
                 if(active!=name)mediaPage="Microphone";
                 accessRequest++; active=name; feedback.Text=""; scroll.AutoScrollPosition=Point.Empty;
+                FreezeRedraw(scroll, true);
+                FreezeRedraw(rail, true);
+                scroll.SuspendLayout();
                 page.SuspendLayout();
-                foreach(Control c in page.Controls.Cast<Control>().ToArray())c.Dispose();
-                page.RowStyles.Clear();page.RowCount=0;
-                foreach(var link in links)link.Value.Tag=link.Key==name ? "current-page":"switch";
-                var heading=app.WorkspaceLabel(name,true);heading.Font=new Font(Font.FontFamily,11.25f,FontStyle.Bold);Append(page,heading);
-                if(name=="Profile")Profile();
-                if(name=="Themes")Themes();
-                if(name=="Channels")Channels();
-                if(name=="Sections")Sections();
-                if(name=="Access")LoadAccess();
-                if(name=="Invites")InviteModeration();
-                if(name=="Connection")Connection();
-                if(name=="Voice & sharing")MediaPage();
-                page.ResumeLayout(true); app.PaintControls(this,app.palette.Canvas);
+                try {
+                    foreach(Control c in page.Controls.Cast<Control>().ToArray())c.Dispose();
+                    page.RowStyles.Clear();page.RowCount=0;
+                    foreach(var link in links)link.Value.Tag=link.Key==name ? "current-page":"switch";
+                    var heading=app.WorkspaceLabel(name,true);heading.Font=new Font(Font.FontFamily,11.25f,FontStyle.Bold);Append(page,heading);
+                    if(name=="Profile")Profile();
+                    if(name=="Themes")Themes();
+                    if(name=="Channels")Channels();
+                    if(name=="Sections")Sections();
+                    if(name=="Access")LoadAccess();
+                    if(name=="Invites")InviteModeration();
+                    if(name=="Connection")Connection();
+                    if(name=="Voice & sharing")MediaPage();
+                    if(name=="Emojis")LoadEmojis();
+                    if(name=="Soundboard")LoadSoundboard();
+                    app.PaintControls(page,app.palette.Canvas);
+                    app.PaintControls(rail,app.palette.Rail);
+                } finally {
+                    page.ResumeLayout(true);
+                    scroll.ResumeLayout(true);
+                    FreezeRedraw(rail, false);
+                    FreezeRedraw(scroll, false);
+                }
             }
             void MediaPage() {
                 var sections=new BufferedFlowPanel {AutoSize=true,Dock=DockStyle.Top,Margin=Dpi.Pad(0,0,0,8),AccessibleName="Voice and sharing categories"};
@@ -713,10 +738,150 @@ namespace Noise.Desktop
                     card.CheckedChanged+=(s,e)=>{
                         if(!card.Checked)return;
                         app.ApplyTheme(card.Text,true);ThemeScroll(scroll.Handle,app.palette);
+                        if(IsHandleCreated) ApplyDwmSurface(this,app.palette,false);
                         app.PaintControls(this,app.palette.Canvas);edit.Visible=custom!=null;
                         Invalidate(true);
                     };
                 }
+            }
+            async void LoadEmojis()
+            {
+                int request = accessRequest;
+                var hint = LabelFor("Upload PNG, WebP, or GIF emojis usable as :name: in chat.");
+                hint.Tag = "muted"; hint.MaximumSize = new Size(Dpi.S(460), 0); hint.Margin = Dpi.Pad(0, 0, 0, 8);
+                Append(page, hint);
+                bool isMod = app.currentMember != null && (app.currentMember.rank == "owner" || app.currentMember.rank == "moderator");
+                if (isMod) {
+                    var codeInput = new TextBox { MaxLength = 32 };
+                    Field("Shortcode (letters, numbers, underscore)", codeInput);
+                    var addBtn = ActionButton("Choose image & add emoji…", true);
+                    addBtn.Click += async (s, e) => {
+                        string code = codeInput.Text.Trim();
+                        if (code.Length < 2 || !System.Text.RegularExpressions.Regex.IsMatch(code, "^[A-Za-z0-9_]{2,32}$")) {
+                            feedback.Text = "Enter a 2–32 character shortcode using letters, numbers, or _.";
+                            codeInput.Focus(); return;
+                        }
+                        using (var ofd = new OpenFileDialog { Title = "Choose emoji image (max 256 KB)", Filter = "Images (*.png;*.webp;*.gif)|*.png;*.webp;*.gif" }) {
+                            if (ofd.ShowDialog(this) != DialogResult.OK) return;
+                            try {
+                                byte[] bytes = File.ReadAllBytes(ofd.FileName);
+                                if (bytes.Length == 0 || bytes.Length > 256 * 1024) { feedback.Text = "Emoji file must be 256 KB or smaller."; return; }
+                                string ext = Path.GetExtension(ofd.FileName).ToLowerInvariant();
+                                string ct = ext == ".gif" ? "image/gif" : ext == ".webp" ? "image/webp" : "image/png";
+                                feedback.Text = "Uploading emoji…";
+                                await app.client.Call<object>(app.membership, "account", new { op = "create_emoji", name = code, content_type = ct, data_b64 = Convert.ToBase64String(bytes) });
+                                if (!IsDisposed && request == accessRequest) { ShowPage("Emojis"); feedback.Text = "Emoji :" + code + ": added."; }
+                            } catch (Exception ex) { if (!IsDisposed) feedback.Text = ex.Message; }
+                        }
+                    };
+                }
+                try {
+                    var res = await app.client.Call<EmojiListReply>(app.membership, "account", new { op = "list_emojis" });
+                    if (IsDisposed || request != accessRequest) return;
+                    var list = res != null && res.emojis != null ? res.emojis : new ServerEmoji[0];
+                    app.serverEmojis = list;
+                    FreezeRedraw(scroll, true);
+                    page.SuspendLayout();
+                    try {
+                        if (list.Length == 0) {
+                            var empty = LabelFor("No custom emojis yet."); empty.Tag = "muted"; empty.Margin = Dpi.Pad(0, 8, 0, 0);
+                            Append(page, empty);
+                        } else {
+                            Append(page, app.WorkspaceLabel("Server emojis (" + list.Length + ")", false));
+                            foreach (var em in list) {
+                                var item = em;
+                                var row = new BufferedTablePanel { ColumnCount = isMod ? 2 : 1, RowCount = 1, AutoSize = true, Dock = DockStyle.Top, Padding = Dpi.Pad(10, 6, 10, 6), Margin = Dpi.Pad(0, 0, 0, 6), Tag = "card" };
+                                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                                if (isMod) row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                                var lbl = LabelFor(":" + item.name + ":"); lbl.Margin = Padding.Empty; lbl.TextAlign = ContentAlignment.MiddleLeft;
+                                row.Controls.Add(lbl, 0, 0);
+                                if (isMod) {
+                                    var del = ButtonFor("Delete"); del.Tag = "danger"; del.Margin = Padding.Empty;
+                                    del.Click += async (s, e) => {
+                                        try {
+                                            await app.client.Call<object>(app.membership, "account", new { op = "delete_emoji", emoji_id = item.emoji_id });
+                                            if (!IsDisposed && request == accessRequest) { ShowPage("Emojis"); feedback.Text = "Emoji deleted."; }
+                                        } catch (Exception ex) { if (!IsDisposed) feedback.Text = ex.Message; }
+                                    };
+                                    row.Controls.Add(del, 1, 0);
+                                }
+                                Append(page, row);
+                            }
+                        }
+                        app.PaintControls(page, app.palette.Canvas);
+                    } finally {
+                        page.ResumeLayout(true);
+                        FreezeRedraw(scroll, false);
+                    }
+                } catch (SessionEnded ex) { if (!IsDisposed) { Close(); app.CloseMember(); app.status.Text = ex.Message; } }
+                  catch (Exception ex) { if (!IsDisposed && request == accessRequest) feedback.Text = ex.Message; }
+            }
+            async void LoadSoundboard()
+            {
+                int request = accessRequest;
+                var hint = LabelFor("Upload any WAV audio clip (no duration limit). Clips stream live into voice channels.");
+                hint.Tag = "muted"; hint.MaximumSize = new Size(Dpi.S(460), 0); hint.Margin = Dpi.Pad(0, 0, 0, 8);
+                Append(page, hint);
+                var uploadBtn = ActionButton("Upload WAV clip…", true);
+                uploadBtn.Click += async (s, e) => {
+                    await app.UploadSoundboardWavAsync();
+                    if (!IsDisposed && request == accessRequest) { ShowPage("Soundboard"); feedback.Text = app.status.Text; }
+                };
+                try {
+                    var res = await app.client.Call<SoundboardListReply>(app.membership, "account", new { op = "list_soundboard" });
+                    if (IsDisposed || request != accessRequest) return;
+                    var clips = res != null && res.clips != null ? res.clips : new SoundboardClip[0];
+                    app.soundboardClips = clips;
+                    bool isMod = app.currentMember != null && (app.currentMember.rank == "owner" || app.currentMember.rank == "moderator");
+                    FreezeRedraw(scroll, true);
+                    page.SuspendLayout();
+                    try {
+                        if (clips.Length == 0) {
+                            var empty = LabelFor("No soundboard clips yet. Upload one above!"); empty.Tag = "muted"; empty.Margin = Dpi.Pad(0, 8, 0, 0);
+                            Append(page, empty);
+                        } else {
+                            Append(page, app.WorkspaceLabel("Clips (" + clips.Length + ")", false));
+                            foreach (var clip in clips) {
+                                var c = clip;
+                                int secs = (int)Math.Max(0, Math.Round(c.duration_ms / 1000.0));
+                                string dur = secs >= 60 ? (secs / 60) + ":" + (secs % 60).ToString("00") : secs + "s";
+                                bool canDelete = isMod || c.uploaded_by == app.ownMemberId;
+                                var row = new BufferedTablePanel { ColumnCount = 2, RowCount = 1, AutoSize = true, Dock = DockStyle.Top, Padding = Dpi.Pad(10, 6, 10, 6), Margin = Dpi.Pad(0, 0, 0, 6), Tag = "card" };
+                                row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                                row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                                var lbl = LabelFor((c.emoji ?? "🔊") + "  " + c.name + "  ·  " + dur);
+                                lbl.Margin = Padding.Empty; lbl.TextAlign = ContentAlignment.MiddleLeft;
+                                row.Controls.Add(lbl, 0, 0);
+                                var acts = new BufferedFlowPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty };
+                                if (app.voiceConnected && app.mediaRoom != null) {
+                                    var play = ButtonFor("Play"); play.Margin = Dpi.Pad(0, 0, 4, 0);
+                                    play.Click += async (s, e) => {
+                                        try { await app.client.Call<object>(app.membership, "soundboard", new { op = "play", channel_id = app.mediaRoom.channel_id, clip_id = c.clip_id }); }
+                                        catch (Exception ex) { if (!IsDisposed) feedback.Text = ex.Message; }
+                                    };
+                                    acts.Controls.Add(play);
+                                }
+                                if (canDelete) {
+                                    var del = ButtonFor("Delete"); del.Tag = "danger"; del.Margin = Padding.Empty;
+                                    del.Click += async (s, e) => {
+                                        try {
+                                            await app.client.Call<object>(app.membership, "account", new { op = "delete_soundboard", clip_id = c.clip_id });
+                                            if (!IsDisposed && request == accessRequest) { ShowPage("Soundboard"); feedback.Text = "Clip deleted."; }
+                                        } catch (Exception ex) { if (!IsDisposed) feedback.Text = ex.Message; }
+                                    };
+                                    acts.Controls.Add(del);
+                                }
+                                row.Controls.Add(acts, 1, 0);
+                                Append(page, row);
+                            }
+                        }
+                        app.PaintControls(page, app.palette.Canvas);
+                    } finally {
+                        page.ResumeLayout(true);
+                        FreezeRedraw(scroll, false);
+                    }
+                } catch (SessionEnded ex) { if (!IsDisposed) { Close(); app.CloseMember(); app.status.Text = ex.Message; } }
+                  catch (Exception ex) { if (!IsDisposed && request == accessRequest) feedback.Text = ex.Message; }
             }
             async void LoadAccess()
             {
@@ -724,13 +889,20 @@ namespace Noise.Desktop
                 try {
                     var found=await app.client.Call<RolesReply>(app.membership,"account",new {op="list_roles"});
                     if(IsDisposed || request!=accessRequest)return;
-                    var name=new TextBox {MaxLength=32}; Field("New role name",name);
-                    Save(ActionButton("Create role",true),async()=>{
-                        var role=await app.client.Call<ServerRole>(app.membership,"account",new {op="create_role",name=NameOf(name)});
-                        selectedRole=role.role_id;
-                    },"Role created.");
-                    if(found.roles.Length>0)BuildRoleEditor(found.roles);
-                    app.PaintControls(this,app.palette.Canvas);
+                    FreezeRedraw(scroll, true);
+                    page.SuspendLayout();
+                    try {
+                        var name=new TextBox {MaxLength=32}; Field("New role name",name);
+                        Save(ActionButton("Create role",true),async()=>{
+                            var role=await app.client.Call<ServerRole>(app.membership,"account",new {op="create_role",name=NameOf(name)});
+                            selectedRole=role.role_id;
+                        },"Role created.");
+                        if(found.roles.Length>0)BuildRoleEditor(found.roles);
+                        app.PaintControls(page,app.palette.Canvas);
+                    } finally {
+                        page.ResumeLayout(true);
+                        FreezeRedraw(scroll, false);
+                    }
                 }catch(SessionEnded ex){if(!IsDisposed){Close();app.CloseMember();app.status.Text=ex.Message;}}
                  catch(Exception ex){if(!IsDisposed && request==accessRequest)feedback.Text=ex.Message;}
             }
@@ -967,8 +1139,12 @@ namespace Noise.Desktop
             finally{settingsOpen=false;}
         }
         void ShowWorkspaceDialog(Form dialog) {
+            dialog.HandleCreated += (s, e) => ApplyDwmSurface(dialog, palette, false);
+            if (dialog.IsHandleCreated) ApplyDwmSurface(dialog, palette, false);
+            var bounds = RectangleToScreen(ClientRectangle);
             using(var backdrop=new Form {FormBorderStyle=FormBorderStyle.None,ShowInTaskbar=false,StartPosition=FormStartPosition.Manual,
-                Bounds=RectangleToScreen(ClientRectangle),BackColor=Color.Black,Opacity=.38}) {
+                Bounds=bounds,BackColor=Color.Black,Opacity=.46}) {
+                backdrop.MouseDown += (s, e) => { if (!dialog.IsDisposed && dialog.Visible) dialog.Close(); };
                 backdrop.Show(this);
                 dialog.ShowDialog(backdrop);
             }

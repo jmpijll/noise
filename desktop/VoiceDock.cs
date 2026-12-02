@@ -171,25 +171,37 @@ namespace Noise.Desktop
             }
         }
 
-        // A borderless popover with the web surface's radius, hairline and shadow.
+        // A borderless popover with Windows 11 DWM anti-aliased rounding, border and shadow.
         sealed class PopoverForm : Form
         {
             readonly ChatForm app;
+            bool dwmSurface;
             public PopoverForm(ChatForm app)
             {
                 this.app=app; AutoScaleMode=AutoScaleMode.None;
                 FormBorderStyle=FormBorderStyle.None; StartPosition=FormStartPosition.Manual;
                 ShowInTaskbar=false; AutoSize=true; AutoSizeMode=AutoSizeMode.GrowAndShrink;
                 Padding=Dpi.Pad(14,10,14,14); KeyPreview=true; Tag="popover";
-                SetStyle(ControlStyles.ResizeRedraw|ControlStyles.OptimizedDoubleBuffer,true); RoundSurface(this,Dpi.S(10));
+                SetStyle(ControlStyles.ResizeRedraw|ControlStyles.OptimizedDoubleBuffer,true);
+            }
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                dwmSurface = ApplyDwmSurface(this, app.palette, false);
+                if (!dwmSurface) RoundSurface(this, Dpi.S(10));
             }
             protected override CreateParams CreateParams { get {
                 var p=base.CreateParams; p.ClassStyle|=0x20000; return p; // CS_DROPSHADOW
             } }
+            protected override void OnKeyDown(KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape) { e.Handled = true; Close(); return; }
+                base.OnKeyDown(e);
+            }
             protected override void OnPaint(PaintEventArgs e)
             {
                 base.OnPaint(e);
-                if(Width<22 || Height<22 || app.palette==null)return;
+                if(dwmSurface || Width<22 || Height<22 || app.palette==null)return;
                 e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
                 using(var path=Rounded(new Rectangle(0,0,Width-1,Height-1),Dpi.S(20)))
                 using(var pen=new Pen(app.palette.Line))e.Graphics.DrawPath(pen,path);

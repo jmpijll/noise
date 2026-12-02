@@ -977,6 +977,99 @@ $('emoji-btn')?.addEventListener('click', (e) => {
 });
 $('gif-btn')?.addEventListener('click', (e) => openGifPicker(e.currentTarget));
 
+// --- Full-size Image & GIF Lightbox with Zoom & Pan ---
+const lightboxState = { scale: 1, x: 0, y: 0, dragging: false, startX: 0, startY: 0, originX: 0, originY: 0 };
+function applyLightboxTransform() {
+  const img = $('lightbox-img');
+  const stage = $('lightbox-stage');
+  const readout = $('lightbox-zoom-reset');
+  if (!img || !stage) return;
+  if (lightboxState.scale <= 1.01) { lightboxState.x = 0; lightboxState.y = 0; }
+  img.style.transform = `translate3d(${lightboxState.x}px, ${lightboxState.y}px, 0) scale(${lightboxState.scale})`;
+  stage.classList.toggle('is-zoomed', lightboxState.scale > 1.01);
+  if (readout) readout.textContent = Math.round(lightboxState.scale * 100) + '%';
+}
+function setLightboxZoom(nextScale) {
+  lightboxState.scale = Math.max(0.5, Math.min(5, Math.round(nextScale * 20) / 20));
+  applyLightboxTransform();
+}
+function openImageLightbox({ src, title = 'Image', downloadUrl = null, downloadName = '', external = false } = {}) {
+  const dlg = $('image-lightbox');
+  const img = $('lightbox-img');
+  const dl = $('lightbox-download');
+  if (!dlg || !img || !src) return;
+  lightboxState.scale = 1;
+  lightboxState.x = 0;
+  lightboxState.y = 0;
+  img.src = src;
+  img.alt = title;
+  img.referrerPolicy = external ? 'no-referrer' : '';
+  $('lightbox-title').textContent = title;
+  if (dl) {
+    if (downloadUrl) {
+      dl.hidden = false;
+      dl.href = downloadUrl;
+      if (downloadName) { dl.setAttribute('download', downloadName); dl.textContent = 'Download'; }
+      else { dl.removeAttribute('download'); dl.textContent = 'Open original'; }
+    } else {
+      dl.hidden = true;
+    }
+  }
+  applyLightboxTransform();
+  if (!dlg.open) dlg.showModal();
+  $('lightbox-close')?.focus();
+}
+(() => {
+  const dlg = $('image-lightbox');
+  const stage = $('lightbox-stage');
+  const img = $('lightbox-img');
+  if (!dlg || !stage || !img) return;
+  $('lightbox-close')?.addEventListener('click', () => dlg.close());
+  $('lightbox-zoom-in')?.addEventListener('click', () => setLightboxZoom(lightboxState.scale * 1.25));
+  $('lightbox-zoom-out')?.addEventListener('click', () => setLightboxZoom(lightboxState.scale / 1.25));
+  $('lightbox-zoom-reset')?.addEventListener('click', () => setLightboxZoom(1));
+  dlg.addEventListener('click', (e) => { if (e.target === dlg || e.target === stage) dlg.close(); });
+  dlg.addEventListener('close', () => { img.removeAttribute('src'); });
+  dlg.addEventListener('keydown', (e) => {
+    if (e.key === '+' || e.key === '=') { e.preventDefault(); setLightboxZoom(lightboxState.scale * 1.25); }
+    else if (e.key === '-') { e.preventDefault(); setLightboxZoom(lightboxState.scale / 1.25); }
+    else if (e.key === '0') { e.preventDefault(); setLightboxZoom(1); }
+  });
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    setLightboxZoom(lightboxState.scale * factor);
+  }, { passive: false });
+  img.addEventListener('dblclick', (e) => {
+    e.stopPropagation();
+    setLightboxZoom(lightboxState.scale > 1.05 ? 1 : 2);
+  });
+  img.addEventListener('pointerdown', (e) => {
+    if (lightboxState.scale <= 1.01) return;
+    e.preventDefault();
+    lightboxState.dragging = true;
+    lightboxState.startX = e.clientX;
+    lightboxState.startY = e.clientY;
+    lightboxState.originX = lightboxState.x;
+    lightboxState.originY = lightboxState.y;
+    img.setPointerCapture?.(e.pointerId);
+    stage.classList.add('is-dragging');
+  });
+  img.addEventListener('pointermove', (e) => {
+    if (!lightboxState.dragging) return;
+    lightboxState.x = lightboxState.originX + (e.clientX - lightboxState.startX);
+    lightboxState.y = lightboxState.originY + (e.clientY - lightboxState.startY);
+    applyLightboxTransform();
+  });
+  const endDrag = () => {
+    if (!lightboxState.dragging) return;
+    lightboxState.dragging = false;
+    stage.classList.remove('is-dragging');
+  };
+  img.addEventListener('pointerup', endDrag);
+  img.addEventListener('pointercancel', endDrag);
+})();
+
 function post(name, body, time, files, state, memberId, msg = null, messageBySeq = null) {
   const row = element('article', '', 'post');
   const content = element('div', '', 'post-main');
@@ -1014,11 +1107,12 @@ function post(name, body, time, files, state, memberId, msg = null, messageBySeq
     emojiCache,
     myName: settings?.me?.display_name || '',
     onFavoriteGif: (u) => saveFavoriteGif(u),
+    onPreviewImage: openImageLightbox,
   });
   if (hasMention) row.classList.add('is-mention');
   content.append(fragment);
 
-  for (const file of files) content.append(historyFiles.row(file, { pending: !!state }));
+  for (const file of files) content.append(historyFiles.row(file, { pending: !!state, onPreview: openImageLightbox }));
 
   // Reactions chips
   if (msg && Array.isArray(msg.reactions) && msg.reactions.length) {

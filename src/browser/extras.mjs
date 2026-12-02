@@ -164,7 +164,7 @@ const SHORTCODE_RE = /:([a-zA-Z0-9_]{2,32}):/g;
 const IMAGE_URL_RE = /\.(gif|webp|png|jpe?g)(\?[^#\s]*)?(#.*)?$/i;
 const YOUTUBE_RE = /^https:\/\/(?:www\.|m\.)?(?:youtube\.com\/watch\?[^\s]*v=([A-Za-z0-9_-]{11})|youtu\.be\/([A-Za-z0-9_-]{11}))/i;
 
-export function renderRichBody(text, { emojiCache, myName, onFavoriteGif } = {}) {
+export function renderRichBody(text, { emojiCache, myName, onFavoriteGif, onPreviewImage } = {}) {
   const fragment = document.createDocumentFragment();
   const previews = [];
   const p = document.createElement('p');
@@ -248,8 +248,17 @@ export function renderRichBody(text, { emojiCache, myName, onFavoriteGif } = {})
         img.alt = 'Embedded media';
         img.loading = 'lazy';
         img.referrerPolicy = 'no-referrer';
-        img.className = 'inline-media-preview';
+        img.className = 'inline-media-preview' + (onPreviewImage ? ' is-zoomable' : '');
         img.onerror = () => wrap.remove();
+        if (onPreviewImage) {
+          const title = rawUrl.split('/').pop()?.split('?')[0] || 'Image';
+          img.tabIndex = 0;
+          img.setAttribute('role', 'button');
+          img.setAttribute('aria-label', 'View ' + title + ' full size');
+          const open = () => onPreviewImage({ src: rawUrl, title, downloadUrl: rawUrl, external: true });
+          img.onclick = open;
+          img.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } };
+        }
         wrap.append(img);
         if (/\.gif(\?|$)/i.test(rawUrl) && onFavoriteGif) {
           const fav = document.createElement('button');

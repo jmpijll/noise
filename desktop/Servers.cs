@@ -139,11 +139,13 @@ namespace Noise.Desktop
                 tile.Margin=Dpi.Pad(9,0,9,8);
                 shellTips.SetToolTip(tile,target.Name+(target.Alias==null?"":" · "+target.Address));
                 tile.Click+=async(s,e)=>{
-                    if(current){ShowCurrentServerMenu(tile);return;}
+                    if(current){ShowServerPopover(target,true,tile);return;}
                     if(busy || !CanLeaveServer())return;
                     await Act(()=>TrySwitchServer(target));
                 };
-                var menu=ServerMenu(target,current);tile.ContextMenuStrip=menu;
+                var menu=ServerMenu(target,current);
+                menu.Opening+=(s,e)=>{ e.Cancel=true; BeginInvoke(new Action(()=>ShowServerPopover(target,current,tile))); };
+                tile.ContextMenuStrip=menu;
                 tile.Disposed+=(s,e)=>menu.Dispose();
                 serverRail.Controls.Add(tile);
             }
@@ -151,10 +153,74 @@ namespace Noise.Desktop
             if(palette!=null)PaintControls(serverRail,palette.ServerRail);
             RefreshVoiceDock();
         }
+        PopoverForm serverMenuPopover;
+        void CloseServerMenuPopover()
+        {
+            if (serverMenuPopover != null && !serverMenuPopover.IsDisposed) serverMenuPopover.Close();
+            serverMenuPopover = null;
+        }
+        Button PopoverMenuItem(string text, bool accent, Action click)
+        {
+            var b = new EntryButton {
+                Text = text, UseMnemonic = false, AutoSize = false, Height = Dpi.S(34),
+                Dock = DockStyle.Top, TextAlign = ContentAlignment.MiddleLeft,
+                Padding = Dpi.Pad(10, 0, 10, 0), Margin = Dpi.Pad(0, 1, 0, 1),
+                Tag = accent ? "link" : "switch", CompactRadius = true, Font = Font, Cursor = Cursors.Hand
+            };
+            b.Click += (s, e) => { CloseServerMenuPopover(); click(); };
+            return b;
+        }
+        void ShowServerPopover(ServerEntry target, bool current, Control anchor)
+        {
+            if (target == null || anchor == null || anchor.IsDisposed || IsDisposed) return;
+            CloseServerMenuPopover();
+            var d = new PopoverForm(this) { Text = target.Name, Font = Font, Padding = Dpi.Pad(8, 8, 8, 8) };
+            var box = Stack();
+            box.Dock = DockStyle.None;
+            box.Location = new Point(Dpi.S(8), Dpi.S(8));
+            box.MinimumSize = new Size(Dpi.S(216), 0);
+            box.MaximumSize = new Size(Dpi.S(236), 0);
+            var title = LabelFor(target.Name);
+            title.Tag = "muted"; title.Font = fontSmallBold; title.AutoEllipsis = true;
+            title.AutoSize = false; title.Height = Dpi.S(24); title.Dock = DockStyle.Top;
+            title.Padding = Dpi.Pad(10, 2, 10, 4); title.Margin = Dpi.Pad(0, 0, 0, 2);
+            Append(box, title);
+            if (current && currentMember != null && (IsOwner || currentMember.rank == "moderator" || !String.IsNullOrEmpty(currentMember.username))) {
+                Append(box, PopoverMenuItem("Invite a friend", true, () => InviteFriend()));
+            }
+            if (current) {
+                Append(box, PopoverMenuItem("Settings", false, () => OpenSettings("Profile")));
+            }
+            Append(box, PopoverMenuItem("Rename on this device…", false, () => RenameServer(target)));
+            if (current) {
+                Append(box, PopoverMenuItem("Sign out of this server", false, () => DisconnectFromServer()));
+            }
+            d.Controls.Add(box);
+            PaintControls(d, palette.Raised);
+            foreach (Control c in box.Controls) {
+                var btn = c as Button;
+                if (btn != null && ((btn.Tag as string) == "switch" || (btn.Tag as string) == "link")) {
+                    btn.BackColor = palette.Raised;
+                    btn.FlatAppearance.MouseOverBackColor = palette.ControlHover;
+                }
+            }
+            d.Deactivate += (s, e) => { if (d.Visible) d.Close(); };
+            d.Disposed += (s, e) => { if (serverMenuPopover == d) serverMenuPopover = null; };
+            serverMenuPopover = d;
+            var handle = d.Handle;
+            d.PerformLayout();
+            d.ClientSize = new Size(box.Width + Dpi.S(16), box.Height + Dpi.S(16));
+            var pt = anchor.PointToScreen(new Point(0, anchor.Height + Dpi.S(4)));
+            var area = Screen.FromControl(anchor).WorkingArea;
+            int x = Math.Max(area.Left + Dpi.S(6), Math.Min(pt.X, area.Right - d.Width - Dpi.S(6)));
+            int y = Math.Max(area.Top + Dpi.S(6), Math.Min(pt.Y, area.Bottom - d.Height - Dpi.S(6)));
+            d.Location = new Point(x, y);
+            d.Show(this);
+        }
         void ShowCurrentServerMenu(Control anchor)
         {
-            var tile=serverRail.Controls.Cast<Control>().FirstOrDefault(c=>c.Tag as string=="active-server");
-            if(tile!=null && tile.ContextMenuStrip!=null)tile.ContextMenuStrip.Show(anchor,new Point(0,anchor.Height));
+            var active = DescribeServer(membership);
+            if (active != null) ShowServerPopover(active, true, anchor);
         }
         ContextMenuStrip ServerMenu(ServerEntry target,bool current)
         {
@@ -212,12 +278,42 @@ namespace Noise.Desktop
         }
         void ShowAddServerMenu()
         {
-            if(busy)return;
-            var menu=ShellMenu();
-            menu.Closed+=(s,e)=>BeginInvoke(new Action(menu.Dispose));
-            menu.Items.Add("Join a server…",null,async(s,e)=>await ShowJoinServer());
-            menu.Items.Add("Host a server…",null,(s,e)=>ShowLocalHost());
-            menu.Show(addServerButton,addServerButton.Width,0);
+            if(busy || IsDisposed)return;
+            CloseServerMenuPopover();
+            var d = new PopoverForm(this) { Text = "Add a server", Font = Font, Padding = Dpi.Pad(8, 8, 8, 8) };
+            var box = Stack();
+            box.Dock = DockStyle.None;
+            box.Location = new Point(Dpi.S(8), Dpi.S(8));
+            box.MinimumSize = new Size(Dpi.S(190), 0);
+            box.MaximumSize = new Size(Dpi.S(210), 0);
+            var title = LabelFor("Add a server");
+            title.Tag = "muted"; title.Font = fontSmallBold;
+            title.AutoSize = false; title.Height = Dpi.S(24); title.Dock = DockStyle.Top;
+            title.Padding = Dpi.Pad(10, 2, 10, 4); title.Margin = Dpi.Pad(0, 0, 0, 2);
+            Append(box, title);
+            Append(box, PopoverMenuItem("Join a server…", true, async () => await ShowJoinServer()));
+            Append(box, PopoverMenuItem("Host a server…", false, () => ShowLocalHost()));
+            d.Controls.Add(box);
+            PaintControls(d, palette.Raised);
+            foreach (Control c in box.Controls) {
+                var btn = c as Button;
+                if (btn != null && ((btn.Tag as string) == "switch" || (btn.Tag as string) == "link")) {
+                    btn.BackColor = palette.Raised;
+                    btn.FlatAppearance.MouseOverBackColor = palette.ControlHover;
+                }
+            }
+            d.Deactivate += (s, e) => { if (d.Visible) d.Close(); };
+            d.Disposed += (s, e) => { if (serverMenuPopover == d) serverMenuPopover = null; };
+            serverMenuPopover = d;
+            var handle = d.Handle;
+            d.PerformLayout();
+            d.ClientSize = new Size(box.Width + Dpi.S(16), box.Height + Dpi.S(16));
+            var pt = addServerButton.PointToScreen(new Point(addServerButton.Width + Dpi.S(6), 0));
+            var area = Screen.FromControl(addServerButton).WorkingArea;
+            int x = Math.Max(area.Left + Dpi.S(6), Math.Min(pt.X, area.Right - d.Width - Dpi.S(6)));
+            int y = Math.Max(area.Top + Dpi.S(6), Math.Min(pt.Y, area.Bottom - d.Height - Dpi.S(6)));
+            d.Location = new Point(x, y);
+            d.Show(this);
         }
         async Task ShowJoinServer()
         {
@@ -258,16 +354,26 @@ namespace Noise.Desktop
         void RenameServer(ServerEntry active)
         {
             using (var dialog = new Form { Text="Server name", Font=Font, AutoScaleMode=AutoScaleMode.None, StartPosition=FormStartPosition.CenterParent,
-                FormBorderStyle=FormBorderStyle.FixedDialog, MaximizeBox=false, MinimizeBox=false, ClientSize=Dpi.Sz(340,132) }) {
-                var grid=Stack(); grid.Padding=Dpi.Pad(16);
-                var input=new TextBox { Text=active.Alias ?? active.Address, MaxLength=48, Dock=DockStyle.Top, AccessibleName="Server name on this device" };
-                Append(grid,LabelFor("Server name on this device")); Append(grid,input);
-                var save=ButtonFor("Save"); save.DialogResult=DialogResult.OK; Append(grid,save);
-                dialog.Controls.Add(grid); dialog.AcceptButton=save; PaintControls(dialog,palette.Canvas);
-                if (dialog.ShowDialog(this)!=DialogResult.OK) return;
+                FormBorderStyle=FormBorderStyle.None, ShowInTaskbar=false, ClientSize=Dpi.Sz(380,180) }) {
+                var layout=Stack(); layout.Padding=Dpi.Pad(20,14,20,16);
+                var head=Grid(2,1); head.AutoSize=true; head.Dock=DockStyle.Top; head.Margin=Dpi.Pad(0,0,0,10);
+                head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100)); head.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                head.Controls.Add(WorkspaceLabel("Rename server",true),0,0);
+                var closeBtn=WindowButton("Close","\uE8BB"); closeBtn.Size=Dpi.Sz(28,28); closeBtn.Dock=DockStyle.None; closeBtn.DialogResult=DialogResult.Cancel;
+                head.Controls.Add(closeBtn,1,0); Append(layout,head);
+                var input=new TextBox { Text=active.Alias ?? active.Address, MaxLength=48 };
+                EntryInput(layout,"Server name on this device",input,false);
+                var actions=new BufferedFlowPanel { AutoSize=true, Dock=DockStyle.Top, WrapContents=false, Margin=Dpi.Pad(0,2,0,0) };
+                var save=ButtonFor("Save"); save.Tag="primary"; save.DialogResult=DialogResult.OK;
+                var cancel=ButtonFor("Cancel"); cancel.DialogResult=DialogResult.Cancel;
+                actions.Controls.Add(save); actions.Controls.Add(cancel); Append(layout,actions);
+                dialog.Controls.Add(layout); dialog.AcceptButton=save; dialog.CancelButton=cancel;
+                PaintControls(dialog,palette.Canvas);
+                ShowWorkspaceDialog(dialog);
+                if (dialog.DialogResult!=DialogResult.OK) return;
                 try { RememberServer(active,input.Text); UpdateServerRail(); }
-                catch (IOException ex) { MessageBox.Show(this,ex.Message,"Server name"); }
-                catch (UnauthorizedAccessException) { MessageBox.Show(this,"Windows denied access to the server list.","Server name"); }
+                catch (IOException ex) { status.Text=ex.Message; }
+                catch (UnauthorizedAccessException) { status.Text="Windows denied access to the server list."; }
             }
         }
     }

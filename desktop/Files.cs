@@ -43,6 +43,12 @@ namespace Noise.Desktop
                 StageFiles(new[] { path });
             } catch { ReleaseImage(path); throw; }
         }
+        static bool IsPreviewableImageType(string contentType)
+        {
+            if (String.IsNullOrEmpty(contentType)) return false;
+            string ct = contentType.ToLowerInvariant();
+            return ct == "image/png" || ct == "image/jpeg" || ct == "image/gif" || ct == "image/webp";
+        }
         void SetupFileInput()
         {
             FormClosed += (s,e) => ClearFiles();
@@ -50,14 +56,17 @@ namespace Noise.Desktop
             feed.MouseUp += async (s, e) => {
                 if (e.Button != MouseButtons.Left || feed.SelectionLength != 0) return;
                 var file = FileAtPoint(e.Location);
-                if (file != null && selected != null) await SaveAttachment(membership, selected.channel_id, file);
+                if (file == null || selected == null) return;
+                if (IsPreviewableImageType(file.content_type)) await OpenAttachmentLightbox(membership, selected.channel_id, file);
+                else await SaveAttachment(membership, selected.channel_id, file);
             };
             feed.KeyDown += async (s, e) => {
                 if (e.KeyCode != Keys.Enter || selected == null) return;
                 var file = FileAtIndex(feed.SelectionStart);
                 if (file == null) return;
                 e.SuppressKeyPress = true;
-                await SaveAttachment(membership, selected.channel_id, file);
+                if (IsPreviewableImageType(file.content_type)) await OpenAttachmentLightbox(membership, selected.channel_id, file);
+                else await SaveAttachment(membership, selected.channel_id, file);
             };
             compose.KeyDown += (s,e) => {
                 if (!e.Control || e.KeyCode != Keys.V || selected == null || busy) return;
@@ -140,12 +149,12 @@ namespace Noise.Desktop
                 }));
             }
         }
-        sealed class FileLabel { public int Start, End; public Attachment File; }
+        sealed class FileLabel { public int Start, End, PicStart, PicEnd; public Attachment File; }
         readonly List<FileLabel> fileLabelsInFeed = new List<FileLabel>();
         readonly string fileLabelPrefix = Guid.NewGuid().ToString("N");
         string FileLabelToken(int index) { return fileLabelPrefix + "_" + index + "_"; }
 
-        void BindFileLabels(List<Attachment> files)
+        void BindFileLabels(List<Attachment> files, List<bool> hasPreview = null)
         {
             // RichEdit counts embedded pictures in its character positions. Locate each unique
             // placeholder in the control itself, then substitute the real filename in order.
@@ -156,13 +165,21 @@ namespace Noise.Desktop
                 if (start < 0) continue;
                 feed.SelectedText = files[i].filename;
                 from = feed.SelectionStart;
-                fileLabelsInFeed.Add(new FileLabel { Start = start, End = from, File = files[i] });
+                int picStart = -1, picEnd = -1;
+                if (hasPreview != null && i < hasPreview.Count && hasPreview[i]) {
+                    int labelLine = feed.GetLineFromCharIndex(start);
+                    if (labelLine > 0) {
+                        picStart = feed.GetFirstCharIndexFromLine(labelLine - 1);
+                        picEnd = feed.GetFirstCharIndexFromLine(labelLine);
+                    }
+                }
+                fileLabelsInFeed.Add(new FileLabel { Start = start, End = from, PicStart = picStart, PicEnd = picEnd, File = files[i] });
             }
         }
 
         Attachment FileAtIndex(int index)
         {
-            var label = fileLabelsInFeed.FirstOrDefault(l => index >= l.Start && index < l.End);
+            var label = fileLabelsInFeed.FirstOrDefault(l => (index >= l.Start && index < l.End) || (l.PicStart >= 0 && index >= l.PicStart && index < l.PicEnd));
             if (label == null || page == null) return null;
             return page.messages.Where(m => !m.expires_at_ms.HasValue || m.expires_at_ms > page.server_time_ms + checkedPage.ElapsedMilliseconds)
                 .SelectMany(m => m.attachments).FirstOrDefault(f => f.attachment_id == label.File.attachment_id);
@@ -171,9 +188,16 @@ namespace Noise.Desktop
         {
             if (!feed.ClientRectangle.Contains(point)) return null;
             int index = feed.GetCharIndexFromPosition(point);
-            var file = FileAtIndex(index);
+            var label = fileLabelsInFeed.FirstOrDefault(l => (index >= l.Start && index < l.End) || (l.PicStart >= 0 && index >= l.PicStart && index < l.PicEnd));
+            if (label == null || page == null) return null;
+            var file = page.messages.Where(m => !m.expires_at_ms.HasValue || m.expires_at_ms > page.server_time_ms + checkedPage.ElapsedMilliseconds)
+                .SelectMany(m => m.attachments).FirstOrDefault(f => f.attachment_id == label.File.attachment_id);
             if (file == null) return null;
             var at = feed.GetPositionFromCharIndex(index);
+            if (label.PicStart >= 0 && index >= label.PicStart && index < label.PicEnd) {
+                var labelPos = feed.GetPositionFromCharIndex(label.Start);
+                return point.Y >= at.Y && point.Y <= labelPos.Y + feed.Font.Height + 4 && point.X >= at.X - 4 && point.X <= at.X + Dpi.S(360) ? file : null;
+            }
             var next = feed.GetPositionFromCharIndex(index + 1);
             // RichEdit also returns the closest character for clicks past the line end.
             return point.Y >= at.Y && point.Y < at.Y + feed.Font.Height + 4 &&

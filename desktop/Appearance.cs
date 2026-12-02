@@ -288,6 +288,7 @@ namespace Noise.Desktop
         {
             public string IconName;
             public bool Active, Danger, AccentActive, LiveIcon, DotAccent;
+            public Palette CustomPalette;
             bool hot, pressed;
             public ChromeButton(string text, string icon = null)
             {
@@ -311,8 +312,8 @@ namespace Noise.Desktop
             protected override void OnPaint(PaintEventArgs e)
             {
                 var app = FindForm() as ChatForm;
-                if (app == null || app.palette == null || Width < 10 || Height < 10) { base.OnPaint(e); return; }
-                var p = app.palette;
+                var p = CustomPalette ?? (app == null ? null : app.palette);
+                if (p == null || Width < 10 || Height < 10) { base.OnPaint(e); return; }
                 var g = e.Graphics;
                 var outside = Parent == null ? p.Bar : Parent.BackColor;
                 g.Clear(outside);
@@ -571,9 +572,15 @@ namespace Noise.Desktop
                 b.FlatAppearance.MouseOverBackColor = palette.Elevated; background = palette.Rail;
             }
             if (c is ComboBox) ((ComboBox)c).FlatStyle = FlatStyle.Flat;
-            if (c is ThemedChoice) ((ThemedChoice)c).Colors = palette;
+            if (c is ThemedChoice) {
+                var tc = (ThemedChoice)c;
+                tc.Colors = palette;
+                if (tc.IsHandleCreated) ThemeListWindow(tc, palette);
+            }
             if (c is ThemedCheck) ((ThemedCheck)c).Colors = palette;
             if (c is GainSlider) ((GainSlider)c).Colors = palette;
+            if (c is ChromeButton) ((ChromeButton)c).CustomPalette = palette;
+            if (c is EntryButton) ((EntryButton)c).CustomPalette = palette;
             if (c is EntryField) { ((EntryField)c).Colors = palette; background = palette.Field; }
             c.BackColor = background;
             c.ForeColor = c == send || role == "primary" || role == "active-server" ? palette.BrandInk
@@ -590,7 +597,8 @@ namespace Noise.Desktop
         {
             using (var editor = new Form { Text = custom == null ? "Create a theme" : "Edit theme", StartPosition = FormStartPosition.CenterParent,
                     AutoScaleMode = AutoScaleMode.None, FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, ClientSize = Dpi.Sz(440, 335), Font = Font }) {
-                var layout = Grid(2, 6); layout.Padding = Dpi.Pad(18); RoundSurface(editor, Dpi.S(10));
+                var layout = Grid(2, 6); layout.Padding = Dpi.Pad(18);
+                editor.HandleCreated += (s, e) => ApplyDwmSurface(editor, palette, false);
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
                 var titleBar = WorkspaceLabel(editor.Text, true); layout.Controls.Add(titleBar, 0, 0); layout.SetColumnSpan(titleBar, 2);
                 var name = new TextBox { Text = custom == null ? "" : custom.Name, MaxLength = 40, Dock = DockStyle.Fill, AccessibleName = "Theme name" };

@@ -4,6 +4,17 @@
 
 Maximum performance, highest audio/video quality, and lowest possible latency — with dynamic adaptive defaults.
 
+## v1.3.1 — Released
+
+### Stream Quality, UI Polish & Lightbox Parity
+
+- [x] Fix WebRTC screen-share resolution & bitrate collapse (`maintain-resolution`, remove camera-mode `contentHint='motion'`, probe hardware AV1 at 1080p60, default 60 fps, SDP `x-google-start/min/max-bitrate` hints respecting host video budget)
+- [x] Full-size clickable Image & GIF Lightbox with zoom (`50%–500%`), drag-to-pan, mouse wheel, keyboard shortcuts, and download/save on both Web and Windows Desktop (with animated GIF support)
+- [x] Windows 11 DWM hardware-composited rounded corners and hairline borders for Settings, modals, and popovers (eliminating cut-off `Region` corners)
+- [x] Zero-flash Settings tab switching (`WM_SETREDRAW` atomic layout + paint-before-resume) and glitch-free themed dropdowns
+- [x] Web-parity rounded Server Menu & Add-Server popovers, borderless dark modals (`Invite`, `Rename`, `Prompt`), and fixed superseded banner layout
+- [x] Native Windows Settings parity: `Emojis` and `Soundboard` management pages
+
 ## v1.3.0 — Released
 
 ### Audio, Video & Latency

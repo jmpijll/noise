@@ -153,13 +153,24 @@ namespace Noise.Desktop
             path.CloseFigure(); return path;
         }
         static void RoundSurface(Form surface,int radius) {
+            bool dwmRounded = false;
             Action resize=()=>{
+                if (dwmRounded) return;
+                if(surface.IsHandleCreated && ApplyDwmSurface(surface, null, radius <= 8)) {
+                    dwmRounded = true;
+                    return;
+                }
                 if(surface.Width<=radius*2 || surface.Height<=radius*2)return;
                 using(var path=Rounded(new Rectangle(0,0,surface.Width,surface.Height),radius*2)){
                     var old=surface.Region;surface.Region=new Region(path);if(old!=null)old.Dispose();
                 }
             };
-            surface.SizeChanged+=(s,e)=>resize();resize();
+            surface.HandleCreated+=(s,e)=>{
+                if(ApplyDwmSurface(surface, null, radius <= 8)) dwmRounded = true;
+                else resize();
+            };
+            surface.SizeChanged+=(s,e)=>resize();
+            if(surface.IsHandleCreated) resize();
         }
         sealed class GainSlider : TrackBar
         {
@@ -239,9 +250,16 @@ namespace Noise.Desktop
                 if(FinishBrowse(keyData))return true;
                 return base.ProcessCmdKey(ref msg,keyData);
             }
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                if (Colors != null) ThemeListWindow(this, Colors);
+            }
             protected override void WndProc(ref System.Windows.Forms.Message msg)
             {
+                const int WM_ERASEBKGND = 0x0014;
                 const int WM_KEYDOWN=0x100;
+                if(msg.Msg==WM_ERASEBKGND) { msg.Result=new IntPtr(1); return; }
                 if(msg.Msg==WM_KEYDOWN && FinishBrowse((Keys)msg.WParam.ToInt32()))return;
                 base.WndProc(ref msg);
             }
@@ -299,6 +317,7 @@ namespace Noise.Desktop
         {
             public string LeadingIcon, TrailingIcon;
             public bool CompactRadius, SoftWhenDisabled, ServerChevron;
+            public Palette CustomPalette;
             bool hot, pressed;
             Timer hoverTimer;
             readonly System.Diagnostics.Stopwatch hoverTime = new System.Diagnostics.Stopwatch();
@@ -332,7 +351,7 @@ namespace Noise.Desktop
             {
                 if (Width < 16 || Height < 16) { base.OnPaint(e); return; }
                 var app = FindForm() as ChatForm;
-                var theme = app == null ? null : app.palette;
+                var theme = CustomPalette ?? (app == null ? null : app.palette);
                 var role = Tag as string;
                 var outside = Parent == null ? BackColor : Parent.BackColor;
                 bool isServer = role == "server", isActiveServer = role == "active-server", isAddServer = role == "add-server";

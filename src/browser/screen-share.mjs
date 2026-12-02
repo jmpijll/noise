@@ -6,26 +6,24 @@ function senderCodecs(kind, codec) {
   ) || [];
 }
 
-async function chooseVideoCodec(preferred, resolution, fps) {
+async function chooseVideoCodec(preferred) {
   const canAv1 = senderCodecs('video', 'av1').length > 0;
   const canVp8 = senderCodecs('video', 'vp8').length > 0;
   if (preferred === 'av1' && canAv1) return 'av1';
   if (preferred === 'vp8' && canVp8) return 'vp8';
   if (!canAv1) return 'vp8';
-  // Prefer AV1 in auto mode only when hardware/power-efficient encoding is available;
-  // CPU-only software libaom-av1 at 4K is slower than VP8 on older GPUs.
+  // Probe hardware AV1 capability at 1080p60 rather than 4K120 so modern GPUs
+  // aren't misclassified as software-only and forced onto CPU VP8.
   try {
     if (navigator.mediaCapabilities?.encodingInfo) {
-      const height = Number(resolution) || 2160;
-      const width = Math.round((height * 16) / 9);
       const info = await navigator.mediaCapabilities.encodingInfo({
         type: 'webrtc',
         video: {
           contentType: 'video/AV1',
-          width,
-          height,
-          bitrate: autoBitrateBps(height, fps),
-          framerate: Number(fps) || 60,
+          width: 1920,
+          height: 1080,
+          bitrate: 10_000_000,
+          framerate: 60,
         },
       });
       if (info && info.supported && !info.powerEfficient && canVp8) return 'vp8';
@@ -133,8 +131,6 @@ export class ScreenShare {
         [audio] = stream.getAudioTracks();
       if (!video || video.readyState === 'ended')
         throw Error('There is no active picture to share.');
-      // Prefer smooth motion over Chrome's default detail mode which drops 4K desktop shares to low FPS.
-      try { if ('contentHint' in video) video.contentHint = 'motion'; } catch {}
       video.onended = () => this.stop();
       if (audio)
         audio.onended = () => {
@@ -147,7 +143,7 @@ export class ScreenShare {
       const presence = await this.store.host('presence', { channel });
       if (this.active !== active) return;
       const [v, a] = allocateTracks(presence.tracks, audio ? 2 : 1);
-      const videoCodec = await chooseVideoCodec(this.preferences.codec, this.preferences.resolution, fps);
+      const videoCodec = await chooseVideoCodec(this.preferences.codec);
       if (this.active !== active) return;
       const maxBitrate = this.preferences.bitrate
         ? this.preferences.bitrate * 1_000_000
@@ -156,8 +152,8 @@ export class ScreenShare {
         const list = [
           {
             track: video,
-            sendEncodings: [{ maxFramerate: fps, maxBitrate }],
-            degradationPreference: 'maintain-framerate',
+            sendEncodings: [{ maxFramerate: fps, maxBitrate, scaleResolutionDownBy: 1.0, priority: 'high', networkPriority: 'high' }],
+            degradationPreference: 'maintain-resolution',
             map: { kind: 'video', direction: 'publish', track: v, codec },
           },
         ];

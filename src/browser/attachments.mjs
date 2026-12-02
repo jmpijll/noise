@@ -18,7 +18,7 @@ export class AttachmentList {
     this.urls.push(result);
     return result;
   }
-  row(file, { remove, pending = false } = {}) {
+  row(file, { remove, pending = false, onPreview = null } = {}) {
     const row = document.createElement('div');
     row.className = 'attachment';
     const name = file.filename ?? file.name,
@@ -26,22 +26,33 @@ export class AttachmentList {
     const type = file.content_type ?? file.type,
       size = file.size_bytes ?? blob?.size ?? 0;
     const isImage = !!(blob && images.has(type) && (file.inline || pending));
+    const downloadUrl = !remove && blob ? this.url(blob.slice(0, blob.size, 'application/octet-stream')) : null;
     if (isImage) {
       row.classList.add('attachment-image-card');
       const image = document.createElement('img');
       image.className = 'post-image';
       image.alt = name;
-      image.src = this.url(blob);
+      const previewUrl = this.url(blob);
+      image.src = previewUrl;
+      if (onPreview) {
+        image.classList.add('is-zoomable');
+        image.tabIndex = 0;
+        image.setAttribute('role', 'button');
+        image.setAttribute('aria-label', 'View ' + name + ' full size');
+        const open = () => onPreview({ src: previewUrl, title: name, downloadUrl: downloadUrl || previewUrl, downloadName: name });
+        image.onclick = open;
+        image.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } };
+      }
       row.append(image);
     }
     const meta = document.createElement('div');
     meta.className = 'attachment-meta';
     const sizeText = fileSize(size);
-    if (!remove && blob) {
+    if (downloadUrl) {
       const a = document.createElement('a');
       a.textContent = name;
       a.download = name;
-      a.href = this.url(blob.slice(0, blob.size, 'application/octet-stream'));
+      a.href = downloadUrl;
       const sizeSpan = document.createElement('span');
       sizeSpan.className = 'attachment-size tabular';
       sizeSpan.textContent = sizeText;

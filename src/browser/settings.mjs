@@ -2,7 +2,7 @@ import { renderInviteManagement } from './invite-management.mjs';
 import { createMicTester, syncRangeFill } from './room-media.mjs';
 import { uploadSoundboardClip, formatDuration } from './extras.mjs';
 const $ = (id) => document.getElementById(id);
-const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, fps: 120, bitrate: 0, audio: true, resolution: 2160, codec: 'auto' };
+const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, fps: 60, bitrate: 0, audio: true, resolution: 2160, codec: 'auto' };
 const prefsKey = 'noise.web.media.v1';
 
 function loadPrefs() {

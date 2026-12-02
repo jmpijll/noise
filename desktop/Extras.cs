@@ -371,13 +371,21 @@ namespace Noise.Desktop
         // --- Superseded Takeover Banner + Real-Time Push Event Loop ---
         Panel BuildSupersededBanner()
         {
-            var bar = new BufferedPanel { Dock = DockStyle.Top, Height = Dpi.S(38), Visible = false, Padding = Dpi.Pad(14, 4, 14, 4) };
+            var bar = new BufferedPanel { Dock = DockStyle.Top, Height = Dpi.S(38), Visible = false, Padding = Dpi.Pad(14, 4, 14, 5) };
+            bar.Paint += (s, e) => {
+                if (palette == null) return;
+                using (var pen = new Pen(Palette.Mix(palette.Canvas, palette.Danger, 0.35)))
+                    e.Graphics.DrawLine(pen, 0, bar.Height - 1, bar.Width, bar.Height - 1);
+            };
             var flow = new BufferedTablePanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
             flow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             flow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            var msg = LabelFor("Noise is active on another device. Voice and live updates are paused here.");
-            msg.Font = fontSmall;
-            var btn = new EntryButton { Text = "Switch here", Tag = "primary", AutoSize = true, Padding = Dpi.Pad(10, 2, 10, 2) };
+            var msg = new Label {
+                Text = "Active on another device · Voice and live updates are paused here.",
+                AutoSize = false, Dock = DockStyle.Fill, AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false, Font = fontSmall, Margin = Dpi.Pad(0, 0, 10, 0)
+            };
+            var btn = new EntryButton { Text = "Switch here", Tag = "primary", AutoSize = true, Padding = Dpi.Pad(10, 2, 10, 2), Margin = Padding.Empty, CompactRadius = true };
             btn.Click += async (s, e) => await TakeOverDesktop();
             flow.Controls.Add(msg, 0, 0);
             flow.Controls.Add(btn, 1, 0);
@@ -393,7 +401,8 @@ namespace Noise.Desktop
             StopDesktopEventLoop();
             ClearRoom();
             if (supersededBanner != null) {
-                supersededBanner.BackColor = palette == null ? Color.DarkRed : Palette.Mix(palette.Canvas, palette.Danger, 0.24);
+                var tint = palette == null ? Color.DarkRed : Palette.Mix(palette.Canvas, palette.Danger, 0.20);
+                PaintControls(supersededBanner, tint);
                 supersededBanner.Visible = true;
             }
             status.Text = "Active on another device. Click Switch here to resume.";
@@ -560,6 +569,7 @@ namespace Noise.Desktop
 
         void CloseExtrasPopovers()
         {
+            CloseServerMenuPopover();
             if (soundboardPopover != null && !soundboardPopover.IsDisposed) soundboardPopover.Close();
             if (emojiPopover != null && !emojiPopover.IsDisposed) emojiPopover.Close();
             if (gifPopover != null && !gifPopover.IsDisposed) gifPopover.Close();
@@ -759,10 +769,13 @@ namespace Noise.Desktop
         void SetupFeedExtras()
         {
             feed.DetectUrls = true;
-            feed.LinkClicked += (s, e) => {
-                if (!String.IsNullOrEmpty(e.LinkText) && e.LinkText.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) {
-                    try { Process.Start(new ProcessStartInfo(e.LinkText) { UseShellExecute = true }); } catch {}
+            feed.LinkClicked += async (s, e) => {
+                if (String.IsNullOrEmpty(e.LinkText) || !e.LinkText.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return;
+                if (System.Text.RegularExpressions.Regex.IsMatch(e.LinkText, @"\.(gif|webp|png|jpe?g)(\?[^#\s]*)?(#.*)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) {
+                    await OpenUrlLightbox(e.LinkText);
+                    return;
                 }
+                try { Process.Start(new ProcessStartInfo(e.LinkText) { UseShellExecute = true }); } catch {}
             };
             var ctx = new ContextMenuStrip();
             ctx.Opening += (s, e) => {
@@ -957,22 +970,329 @@ namespace Noise.Desktop
 
         string PromptText(string title, string label, string initial)
         {
-            var fields = Grid(1, 3);
-            using (var d = OptionsForm(title, Font, fields)) {
-                var tb = new TextBox { Text = initial ?? "", Dock = DockStyle.Fill };
-                fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-                fields.Controls.Add(LabelFor(label), 0, 0);
-                fields.Controls.Add(tb, 0, 1);
-                var btns = new FlowLayoutPanel { AutoSize = true };
-                var ok = ButtonFor("OK"); ok.DialogResult = DialogResult.OK;
+            using (var d = new Form { Text = title, Font = Font, AutoScaleMode = AutoScaleMode.None, StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, ClientSize = Dpi.Sz(390, 184) }) {
+                var layout = Stack(); layout.Padding = Dpi.Pad(20, 14, 20, 16);
+                var head = Grid(2, 1); head.AutoSize = true; head.Dock = DockStyle.Top; head.Margin = Dpi.Pad(0, 0, 0, 10);
+                head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); head.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                head.Controls.Add(WorkspaceLabel(title, true), 0, 0);
+                var closeBtn = WindowButton("Close", "\uE8BB"); closeBtn.Size = Dpi.Sz(28, 28); closeBtn.Dock = DockStyle.None; closeBtn.DialogResult = DialogResult.Cancel;
+                head.Controls.Add(closeBtn, 1, 0); Append(layout, head);
+                var tb = new TextBox { Text = initial ?? "" };
+                EntryInput(layout, label, tb, false);
+                var btns = new BufferedFlowPanel { AutoSize = true, Dock = DockStyle.Top, WrapContents = false, Margin = Dpi.Pad(0, 2, 0, 0) };
+                var ok = ButtonFor("OK"); ok.Tag = "primary"; ok.DialogResult = DialogResult.OK;
                 var cancel = ButtonFor("Cancel"); cancel.DialogResult = DialogResult.Cancel;
                 d.AcceptButton = ok; d.CancelButton = cancel;
                 btns.Controls.Add(ok); btns.Controls.Add(cancel);
-                fields.Controls.Add(btns, 0, 2);
+                Append(layout, btns);
+                d.Controls.Add(layout);
                 PaintControls(d, palette.Canvas);
-                return d.ShowDialog(this) == DialogResult.OK ? tb.Text : null;
+                ShowWorkspaceDialog(d);
+                return d.DialogResult == DialogResult.OK ? tb.Text : null;
+            }
+        }
+
+        // --- Full-Size Image & GIF Lightbox with Zoom & Pan ---
+        sealed class ZoomableImageCanvas : Control
+        {
+            Image image;
+            bool animated;
+            double zoom = 1.0;
+            float panX, panY;
+            bool dragging;
+            Point dragStart;
+            float dragOriginX, dragOriginY;
+            public event Action<double> ZoomChanged;
+
+            public ZoomableImageCanvas()
+            {
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                Cursor = Cursors.Hand;
+            }
+
+            public double Zoom { get { return zoom; } }
+
+            public void SetImage(Image next)
+            {
+                StopAnimation();
+                image = next;
+                zoom = 1.0;
+                panX = panY = 0;
+                if (image != null && ImageAnimator.CanAnimate(image)) {
+                    animated = true;
+                    ImageAnimator.Animate(image, OnFrameChanged);
+                }
+                NotifyZoom();
+                Invalidate();
+            }
+
+            public void SetZoom(double next)
+            {
+                double clamped = Math.Max(0.5, Math.Min(5.0, Math.Round(next * 20.0) / 20.0));
+                zoom = clamped;
+                if (zoom <= 1.01) { panX = 0; panY = 0; }
+                Cursor = zoom > 1.01 ? Cursors.SizeAll : Cursors.Hand;
+                NotifyZoom();
+                Invalidate();
+            }
+
+            void NotifyZoom() { if (ZoomChanged != null) ZoomChanged(zoom); }
+
+            void OnFrameChanged(object sender, EventArgs e)
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                try { BeginInvoke(new Action(Invalidate)); } catch {}
+            }
+
+            void StopAnimation()
+            {
+                if (animated && image != null) {
+                    try { ImageAnimator.StopAnimate(image, OnFrameChanged); } catch {}
+                }
+                animated = false;
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing) StopAnimation();
+                base.Dispose(disposing);
+            }
+
+            protected override void OnMouseWheel(MouseEventArgs e)
+            {
+                base.OnMouseWheel(e);
+                if (image == null) return;
+                double factor = e.Delta > 0 ? 1.15 : (1.0 / 1.15);
+                SetZoom(zoom * factor);
+            }
+
+            protected override void OnDoubleClick(EventArgs e)
+            {
+                base.OnDoubleClick(e);
+                if (image == null) return;
+                SetZoom(zoom > 1.05 ? 1.0 : 2.0);
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                Focus();
+                if (e.Button == MouseButtons.Left && zoom > 1.01) {
+                    dragging = true;
+                    dragStart = e.Location;
+                    dragOriginX = panX;
+                    dragOriginY = panY;
+                }
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (!dragging) return;
+                panX = dragOriginX + (e.X - dragStart.X);
+                panY = dragOriginY + (e.Y - dragStart.Y);
+                Invalidate();
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                dragging = false;
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.Clear(BackColor);
+                if (image == null || Width < 8 || Height < 8) return;
+                if (animated) ImageAnimator.UpdateFrames(image);
+                int pad = Dpi.S(16);
+                float availW = Math.Max(1, Width - pad * 2);
+                float availH = Math.Max(1, Height - pad * 2);
+                float fit = Math.Min(availW / Math.Max(1, image.Width), availH / Math.Max(1, image.Height));
+                if (fit > 1.0f && image.Width < availW && image.Height < availH) {
+                    fit = Math.Min(fit, 1.5f);
+                }
+                float drawW = (float)(image.Width * fit * zoom);
+                float drawH = (float)(image.Height * fit * zoom);
+                float drawX = (Width - drawW) / 2f + panX;
+                float drawY = (Height - drawH) / 2f + panY;
+                e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                e.Graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                e.Graphics.DrawImage(image, new RectangleF(drawX, drawY, drawW, drawH));
+            }
+        }
+
+        static Image DecodeLightboxImage(byte[] bytes, string contentType)
+        {
+            if (bytes == null || bytes.Length == 0) return null;
+            bool isWebp = String.Equals(contentType, "image/webp", StringComparison.OrdinalIgnoreCase) ||
+                (bytes.Length >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' &&
+                 bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P');
+            if (!isWebp) {
+                try {
+                    // Keep the MemoryStream alive by cloning non-GIF images, or attach stream for animated GIFs.
+                    var ms = new MemoryStream(bytes, false);
+                    var img = Image.FromStream(ms, false, true);
+                    if (ImageAnimator.CanAnimate(img)) return img; // caller disposes img
+                    using (ms) using (img) return new Bitmap(img);
+                } catch {}
+            }
+            // Fallback via WIC (supports WebP, AVIF, etc.)
+            using (var input = new MemoryStream(bytes, false)) {
+                var frame = new System.Windows.Media.Imaging.BitmapImage();
+                frame.BeginInit();
+                frame.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                frame.CreateOptions = System.Windows.Media.Imaging.BitmapCreateOptions.IgnoreColorProfile;
+                frame.StreamSource = input;
+                frame.EndInit();
+                var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+                encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(frame));
+                using (var png = new MemoryStream()) {
+                    encoder.Save(png);
+                    png.Position = 0;
+                    using (var decoded = Image.FromStream(png)) return new Bitmap(decoded);
+                }
+            }
+        }
+
+        async Task OpenAttachmentLightbox(string owner, long channelId, Attachment file)
+        {
+            if (busy || membership != owner || selected == null || selected.channel_id != channelId || file == null) return;
+            status.Text = "Opening " + file.filename + "…";
+            string tempPath = Path.Combine(profiles, ".lightbox-" + Guid.NewGuid().ToString("N"));
+            try {
+                byte[] bytes;
+                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.DeleteOnClose)) {
+                    await client.FetchPreview(owner, channelId, file, fs, CancellationToken.None);
+                    fs.Position = 0;
+                    using (var ms = new MemoryStream()) {
+                        await fs.CopyToAsync(ms);
+                        bytes = ms.ToArray();
+                    }
+                }
+                if (IsDisposed || membership != owner) return;
+                status.Text = "";
+                ShowImageLightbox(file.filename, bytes, file.content_type, owner, channelId, file, null);
+            } catch (Exception ex) {
+                if (!IsDisposed) status.Text = ex.Message;
+            }
+        }
+
+        async Task OpenUrlLightbox(string url)
+        {
+            if (String.IsNullOrEmpty(url) || IsDisposed) return;
+            status.Text = "Loading image…";
+            try {
+                byte[] bytes = await Task.Run(() => {
+                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                    var req = (HttpWebRequest)WebRequest.Create(url);
+                    req.UserAgent = "Noise-Desktop/" + Application.ProductVersion;
+                    req.Timeout = 10000;
+                    req.ReadWriteTimeout = 10000;
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var stream = resp.GetResponseStream())
+                    using (var ms = new MemoryStream()) {
+                        var buf = new byte[16384];
+                        int read, total = 0;
+                        while ((read = stream.Read(buf, 0, buf.Length)) > 0) {
+                            total += read;
+                            if (total > 20 * 1024 * 1024) throw new IOException("Image exceeds 20 MiB preview limit.");
+                            ms.Write(buf, 0, read);
+                        }
+                        return ms.ToArray();
+                    }
+                });
+                if (IsDisposed) return;
+                status.Text = "";
+                string title = url.Split('/').LastOrDefault() ?? "Image";
+                int q = title.IndexOf('?');
+                if (q >= 0) title = title.Substring(0, q);
+                ShowImageLightbox(title, bytes, "", null, 0, null, url);
+            } catch {
+                if (!IsDisposed) {
+                    status.Text = "";
+                    try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch {}
+                }
+            }
+        }
+
+        void ShowImageLightbox(string title, byte[] bytes, string contentType, string owner, long channelId, Attachment attachment, string externalUrl)
+        {
+            Image decoded;
+            try { decoded = DecodeLightboxImage(bytes, contentType); }
+            catch { status.Text = "Could not decode image."; return; }
+            if (decoded == null) { status.Text = "Could not decode image."; return; }
+
+            int w = Math.Max(Dpi.S(540), Math.Min(Dpi.S(1120), (int)(ClientSize.Width * 0.90)));
+            int h = Math.Max(Dpi.S(400), Math.Min(Dpi.S(780), (int)(ClientSize.Height * 0.88)));
+
+            using (decoded)
+            using (var dialog = new Form {
+                Text = title ?? "Image viewer", Font = Font, AutoScaleMode = AutoScaleMode.None,
+                FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, StartPosition = FormStartPosition.CenterParent,
+                ClientSize = new Size(w, h), KeyPreview = true
+            }) {
+                var layout = Grid(1, 2);
+                layout.Margin = Padding.Empty;
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, Dpi.S(44)));
+                layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+                var top = Grid(2, 1);
+                top.Tag = "bar"; top.Margin = Padding.Empty; top.Padding = Dpi.Pad(14, 6, 8, 6);
+                top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+                var heading = new Label {
+                    Text = title ?? "Image", AutoSize = false, Dock = DockStyle.Fill, AutoEllipsis = true,
+                    TextAlign = ContentAlignment.MiddleLeft, Font = fontCompactBold, UseMnemonic = false
+                };
+                var controls = new BufferedFlowPanel { AutoSize = true, WrapContents = false, Anchor = AnchorStyles.Right, Margin = Padding.Empty, Tag = "bar" };
+                var zoomOut = new ChromeButton("−") { AccessibleName = "Zoom out" }; zoomOut.FitWidth(fontSmallBold);
+                var zoomReset = new ChromeButton("100%") { AccessibleName = "Reset zoom" }; zoomReset.FitWidth(fontSmall); zoomReset.Width = Dpi.S(54);
+                var zoomIn = new ChromeButton("+") { AccessibleName = "Zoom in" }; zoomIn.FitWidth(fontSmallBold);
+                var saveOrOpen = new ChromeButton(attachment != null ? "Save as…" : "Open in browser"); saveOrOpen.FitWidth(fontSmall);
+                var closeBtn = WindowButton("Close viewer", "\uE8BB"); closeBtn.Size = Dpi.Sz(28, 28); closeBtn.Dock = DockStyle.None;
+                closeBtn.Click += (s, e) => dialog.Close();
+
+                controls.Controls.Add(zoomOut);
+                controls.Controls.Add(zoomReset);
+                controls.Controls.Add(zoomIn);
+                if (attachment != null || !String.IsNullOrEmpty(externalUrl)) controls.Controls.Add(saveOrOpen);
+                controls.Controls.Add(closeBtn);
+                top.Controls.Add(heading, 0, 0);
+                top.Controls.Add(controls, 1, 0);
+
+                var canvas = new ZoomableImageCanvas { Dock = DockStyle.Fill, BackColor = palette.IsDark ? Color.FromArgb(11, 13, 17) : palette.Bar };
+                canvas.ZoomChanged += z => { zoomReset.Text = ((int)Math.Round(z * 100)) + "%"; zoomReset.Invalidate(); };
+                canvas.SetImage(decoded);
+
+                zoomIn.Click += (s, e) => canvas.SetZoom(canvas.Zoom * 1.25);
+                zoomOut.Click += (s, e) => canvas.SetZoom(canvas.Zoom / 1.25);
+                zoomReset.Click += (s, e) => canvas.SetZoom(1.0);
+                saveOrOpen.Click += async (s, e) => {
+                    if (attachment != null) {
+                        dialog.Close();
+                        await SaveAttachment(owner, channelId, attachment);
+                    } else if (!String.IsNullOrEmpty(externalUrl)) {
+                        try { Process.Start(new ProcessStartInfo(externalUrl) { UseShellExecute = true }); } catch {}
+                    }
+                };
+                dialog.KeyDown += (s, e) => {
+                    if (e.KeyCode == Keys.Escape) { e.Handled = true; dialog.Close(); }
+                    else if (e.KeyCode == Keys.Add || e.KeyCode == Keys.Oemplus) { e.Handled = true; canvas.SetZoom(canvas.Zoom * 1.25); }
+                    else if (e.KeyCode == Keys.Subtract || e.KeyCode == Keys.OemMinus) { e.Handled = true; canvas.SetZoom(canvas.Zoom / 1.25); }
+                    else if (e.KeyCode == Keys.D0 || e.KeyCode == Keys.NumPad0) { e.Handled = true; canvas.SetZoom(1.0); }
+                };
+
+                layout.Controls.Add(top, 0, 0);
+                layout.Controls.Add(canvas, 0, 1);
+                dialog.Controls.Add(layout);
+                dialog.CancelButton = closeBtn;
+                PaintControls(dialog, palette.Canvas);
+                canvas.BackColor = palette.IsDark ? Color.FromArgb(11, 13, 17) : palette.Bar;
+                ShowWorkspaceDialog(dialog);
             }
         }
 
