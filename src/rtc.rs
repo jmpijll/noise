@@ -72,7 +72,7 @@ const KEYFRAME_RETRY: Duration = Duration::from_millis(150);
 const TARGET_POLL: Duration = Duration::from_millis(500);
 /// Repeat an unchanged cap this often: RTCP can be lost.
 const REMB_REFRESH: Duration = Duration::from_secs(1);
-const DEFAULT_VIDEO_START_KBPS: u32 = 6_000;
+const DEFAULT_VIDEO_START_KBPS: u32 = 15_000;
 /// Room left for each published audio track: REMB caps the whole connection.
 const AUDIO_ALLOWANCE_KBPS: u32 = 128;
 
@@ -491,6 +491,25 @@ fn merge_fmtp(sec: &mut Vec<String>, pt: &str, desired: &[(&str, String)]) {
     }
 }
 
+fn set_bandwidth(sec: &mut Vec<String>, max_kbps: u32) {
+    let line = format!("b=AS:{max_kbps}");
+    if let Some(existing) = sec.iter_mut().find(|l| l.starts_with("b=AS:")) {
+        *existing = line;
+        return;
+    }
+    let at = sec
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take_while(|(_, l)| {
+            l.starts_with("i=") || l.starts_with("c=") || l.starts_with("b=")
+        })
+        .last()
+        .map(|(i, _)| i + 1)
+        .unwrap_or(1);
+    sec.insert(at, line);
+}
+
 /// Tune Opus and video `a=fmtp` lines in the SDP answer for low-latency high-quality
 /// speech, full stereo music/game/soundboard fidelity, and crisp high-bitrate screen shares.
 fn tune_sdp(sdp: &str, tracks: &[TrackMap], video_target_kbps: Option<u32>) -> String {
@@ -559,13 +578,15 @@ fn tune_sdp(sdp: &str, tracks: &[TrackMap], video_target_kbps: Option<u32>) -> S
                 continue;
             }
             let (start_kbps, min_kbps, max_kbps) = match video_target_kbps {
-                Some(budget) => (
-                    budget.clamp(300, DEFAULT_VIDEO_START_KBPS),
-                    (budget / 4).clamp(150, 1_500),
-                    budget.max(300),
-                ),
-                None => (DEFAULT_VIDEO_START_KBPS, 1_500, 100_000),
+                Some(budget) => {
+                    let max_kbps = budget.max(300);
+                    let start_kbps = max_kbps.clamp(300, DEFAULT_VIDEO_START_KBPS);
+                    let min_kbps = (max_kbps / 4).clamp(150, 6_000).min(start_kbps);
+                    (start_kbps, min_kbps, max_kbps)
+                }
+                None => (DEFAULT_VIDEO_START_KBPS, 4_000, 100_000),
             };
+            set_bandwidth(sec, max_kbps);
             let desired = vec![
                 ("x-google-start-bitrate", start_kbps.to_string()),
                 ("x-google-min-bitrate", min_kbps.to_string()),
@@ -1977,7 +1998,8 @@ mod tests {
             let tuned = tune_sdp(&lines.join(eol), &tracks, None);
             assert!(tuned.ends_with("\r\n"));
             let mut expected = lines[..9].to_vec();
-            expected.insert(7, "a=fmtp:96 x-google-start-bitrate=6000;x-google-min-bitrate=1500;x-google-max-bitrate=100000");
+            expected.insert(5, "b=AS:100000");
+            expected.insert(8, "a=fmtp:96 x-google-start-bitrate=15000;x-google-min-bitrate=4000;x-google-max-bitrate=100000");
             expected.push("");
             assert_eq!(tuned, expected.join("\r\n"));
         }
@@ -2018,9 +2040,15 @@ mod tests {
         let tuned = tune_sdp(sdp, &tracks, None);
         assert!(tuned.contains("maxaveragebitrate=128000"));
         assert!(tuned.contains("stereo=1;sprop-stereo=1;maxaveragebitrate=192000"));
-        assert!(tuned.contains("a=fmtp:96 profile=0;x-google-start-bitrate=6000;x-google-min-bitrate=1500;x-google-max-bitrate=100000"));
+        assert!(tuned.contains("b=AS:100000\r\n"));
+        assert!(tuned.contains("a=fmtp:96 profile=0;x-google-start-bitrate=15000;x-google-min-bitrate=4000;x-google-max-bitrate=100000"));
 
         let budgeted = tune_sdp(sdp, &tracks, Some(2_000));
+        assert!(budgeted.contains("b=AS:2000\r\n"));
         assert!(budgeted.contains("a=fmtp:96 profile=0;x-google-start-bitrate=2000;x-google-min-bitrate=500;x-google-max-bitrate=2000"));
+
+        let uhd = tune_sdp(sdp, &tracks, Some(30_000));
+        assert!(uhd.contains("b=AS:30000\r\n"));
+        assert!(uhd.contains("a=fmtp:96 profile=0;x-google-start-bitrate=15000;x-google-min-bitrate=6000;x-google-max-bitrate=30000"));
     }
 }

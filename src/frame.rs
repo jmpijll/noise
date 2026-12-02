@@ -3,7 +3,7 @@ use bytes::Bytes;
 use quinn::Connection;
 use tokio::time::{Instant, timeout_at};
 
-pub const MAX_FRAME: usize = 1024 * 1024;
+pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const CALIBRATION_AV1_V1: u8 = 1;
 pub const FIRST_KEYFRAME_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
 
@@ -24,10 +24,12 @@ pub async fn accept(
 // Unstructured frame streams are also supported. Only interpret flags on
 // recognized envelopes, and never use the publisher's hints for authorization.
 pub(crate) fn video_keyframe(data: &[u8]) -> Option<bool> {
-    use crate::rtc::media::{AV1, FLAG_KEYFRAME, VIDEO_HEADER, VP8};
+    use crate::rtc::media::{AV1, FLAG_KEYFRAME, H264, H265, VIDEO_HEADER, VP8, VP9};
     let flags = *data.get(2)?;
     let valid = match data[1] {
-        VP8 | AV1 => data.len() > VIDEO_HEADER && flags & !FLAG_KEYFRAME == 0,
+        VP8 | AV1 | H264 | H265 | VP9 => {
+            data.len() > VIDEO_HEADER && flags & !FLAG_KEYFRAME == 0
+        }
         CALIBRATION_AV1_V1 => {
             data.len() > 32
                 && data[3] == 0
@@ -131,7 +133,7 @@ mod tests {
 
     #[test]
     fn recognizes_only_complete_video_headers_and_valid_calibration_lengths() {
-        for codec in [media::AV1, media::VP8] {
+        for codec in [media::AV1, media::VP8, media::H264, media::H265, media::VP9] {
             let mut frame = [4, codec, 1, 20, 0, 0, 0, 8, 42];
             assert_eq!(video_keyframe(&frame), Some(true));
             frame[2] = 0;

@@ -201,20 +201,35 @@ export class Peer {
     await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
     signal.throwIfAborted();
     for (let i = 0; i < entries.length; i++) {
-      const { track, degradationPreference, sendEncodings } = entries[i];
-      if (!track || (!degradationPreference && !sendEncodings)) continue;
-      try {
+      const { track, degradationPreference, sendEncodings, scalabilityMode } = entries[i];
+      if (!track || (!degradationPreference && !sendEncodings && !scalabilityMode)) continue;
+      const applyParams = async (useScalability) => {
         const sender = transceivers[i].sender;
         const params = sender.getParameters();
         if (degradationPreference) params.degradationPreference = degradationPreference;
         const wanted = sendEncodings?.[0];
         const encoding = params.encodings?.[0];
-        if (wanted && encoding) {
-          for (const key of ['maxBitrate', 'maxFramerate', 'scaleResolutionDownBy', 'priority', 'networkPriority'])
-            if (wanted[key]) encoding[key] = wanted[key];
+        if (encoding) {
+          if (wanted) {
+            for (const key of ['maxBitrate', 'maxFramerate', 'scaleResolutionDownBy', 'priority', 'networkPriority'])
+              if (wanted[key]) encoding[key] = wanted[key];
+          }
+          if (useScalability && scalabilityMode) encoding.scalabilityMode = scalabilityMode;
         }
         await sender.setParameters(params);
+      };
+      try {
+        await applyParams(!!scalabilityMode);
       } catch (error) {
+        if (scalabilityMode) {
+          try {
+            await applyParams(false);
+            continue;
+          } catch (fallbackError) {
+            console.warn('Noise: could not apply sender parameters', fallbackError);
+            continue;
+          }
+        }
         console.warn('Noise: could not apply sender parameters', error);
       }
     }
@@ -1983,7 +1998,7 @@ export class RoomMedia {
     const name = room.members.get(track.member_id) || 'Member';
     const figure = node('figure', '', 'media-tile');
     const video = node('video');
-    video.muted = video.playsInline = true;
+    video.muted = video.playsInline = video.disableRemotePlayback = true;
     video.setAttribute('aria-label', name + '’s stream');
     video.ondblclick = () => {
       if (document.fullscreenElement === figure) document.exitFullscreen?.().catch(() => {});
@@ -2090,8 +2105,10 @@ export class RoomMedia {
             }
             const limit = qualityLimit(outbound);
             if (limit) lines.push(`Limited by: ${limit}`);
-            const ownLimit = this.screenShare?.active?.channel === channel && this.screenShare.active.limit;
-            if (ownLimit && track.member_id === this.memberId) lines.push(`Your share limited by: ${ownLimit === 'cpu' ? 'CPU' : 'bandwidth'}`);
+            if (track.member_id === this.memberId && this.screenShare?.active?.channel === channel) {
+              if (this.screenShare.active.statsSummary) lines.push(`Send: ${this.screenShare.active.statsSummary}`);
+              if (this.screenShare.active.limit) lines.push(`Your share limited by: ${this.screenShare.active.limit === 'cpu' ? 'CPU' : 'bandwidth'}`);
+            }
             statsBox.textContent = lines.length ? lines.join('\n') : 'Collecting stats…';
           } catch (error) {
             console.warn('Noise: could not read stream stats', error);

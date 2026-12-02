@@ -1142,8 +1142,8 @@ async fn expect_remb(browser: &mut Browser, kbps: u64) -> Result<()> {
 async fn browser_video_rate_follows_the_host_budget() -> Result<()> {
     bounded(async {
         // One viewer gets the full video allocation, and two viewers split it.
-        let host = Host::start_with(Some(8_000)).await?;
-        let gateway = host.gateway(|c| c.video_budget_kbps = Some(8_000)).await?;
+        let host = Host::start_with(Some(20_000)).await?;
+        let gateway = host.gateway(|c| c.video_budget_kbps = Some(20_000)).await?;
         let alice = host.member("Alice").await?;
         let bob = host.member("Bob").await?;
         let mut publisher = browser(
@@ -1159,23 +1159,23 @@ async fn browser_video_rate_follows_the_host_budget() -> Result<()> {
         let feeder = feed_camera(&publisher);
 
         // Nobody watches: keep the startup rate within the host's budget.
-        expect_remb(&mut publisher, 6_000 + 128).await?;
+        expect_remb(&mut publisher, 15_000 + 128).await?;
         // One viewer: the host grants the full request.
         let first = host
             .native(&host.owner_session, json!({"kind":"watch","tracks":[40]}))
             .await?;
-        expect_remb(&mut publisher, 8_000 + 128).await?;
+        expect_remb(&mut publisher, 20_000 + 128).await?;
         // A second viewer halves the budget per copy.
         let second = host
             .native(&bob, json!({"kind":"watch","tracks":[40]}))
             .await?;
-        expect_remb(&mut publisher, 4_000 + 128).await?;
+        expect_remb(&mut publisher, 10_000 + 128).await?;
         // The viewer leaves and the rate is restored.
         second.close(0u8.into(), b"leaving");
-        expect_remb(&mut publisher, 8_000 + 128).await?;
+        expect_remb(&mut publisher, 20_000 + 128).await?;
         // The last viewer leaves, so the browser returns to its startup rate.
         first.close(0u8.into(), b"leaving");
-        expect_remb(&mut publisher, 6_000 + 128).await?;
+        expect_remb(&mut publisher, 15_000 + 128).await?;
         feeder.abort();
         host.endpoint.close(0u8.into(), b"done");
         Ok(())

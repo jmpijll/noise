@@ -4,6 +4,15 @@
 
 Maximum performance, highest audio/video quality, and lowest possible latency — with dynamic adaptive defaults.
 
+## v1.4.3 — Released
+
+### High-FPS 4K60/120 Game-Share Bitrate Unlock & H.264/H.265/VP9 Relay Keyframe Priority
+
+- [x] **Unlocked full 60/120 fps & high-bitrate hardware game encoding on real `getDisplayMedia()` captures** ([src/browser/screen-share.mjs](src/browser/screen-share.mjs), [src/browser/room-media.mjs](src/browser/room-media.mjs)): sets `video.contentHint = 'motion'` for `>= 60 fps` shares (switching Chromium out of throttled `kScreensharing` mode into full-rate `kRealtimeVideo` NVENC/D3D12 encoding) paired with `degradationPreference: 'maintain-resolution'`, `scaleResolutionDownBy: 1.0`, and `scalabilityMode: 'L1T1'` (with safe fallback retry so temporal SVC never halves 60 → 30 fps)
+- [x] **Higher default bitrates & SDP startup/floor hints** ([src/browser/screen-share.mjs](src/browser/screen-share.mjs), [src/rtc.rs](src/rtc.rs)): raised auto defaults (`720p60: 8 Mbps`, `1080p60: 14 Mbps`, `1440p60: 20 Mbps`, `2160p60: 30 Mbps`, `2160p120: 40 Mbps`), raised SDP `x-google-start-bitrate` from `6 → 15 Mbps` and `x-google-min-bitrate` up to `6 Mbps`, and added explicit `b=AS:<kbps>` bandwidth lines on published video sections
+- [x] **Fixed H.264 / H.265 / VP9 keyframe recognition & 2 MiB max frame size in the QUIC relay** ([src/frame.rs](src/frame.rs)): recognized `H264`, `H265`, and `VP9` wire headers in `frame::video_keyframe()` so keyframes get QUIC send priority, RTT ACK grace, and startup keyframe gating alongside VP8/AV1, and raised `MAX_FRAME` from 1 MiB → 2 MiB for high-bitrate 4K IDR keyframes
+- [x] **Self-monitoring stats & clean playback** ([src/browser/room-media.mjs](src/browser/room-media.mjs)): displays live outbound `Send:` telemetry inside the Stats overlay when viewing your own share and sets `disableRemotePlayback = true` on live `<video>` elements
+
 ## v1.4.2 — Released
 
 ### Real-World 4K60 Hardware Auto-Selection & 4 MB WebRTC Socket Buffers

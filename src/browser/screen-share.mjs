@@ -80,7 +80,8 @@ function resolutionConstraints(resolution) {
 
 function autoBitrateBps(resolution, fps) {
   const height = Number(resolution) || 2160;
-  const base = height <= 720 ? 6_000_000 : height <= 1080 ? 10_000_000 : height <= 1440 ? 16_000_000 : 25_000_000;
+  const base = height <= 720 ? 8_000_000 : height <= 1080 ? 14_000_000 : height <= 1440 ? 20_000_000 : 30_000_000;
+  if (fps >= 120) return Math.round(base * 1.35);
   return fps >= 60 ? base : Math.round(base * 0.7);
 }
 
@@ -164,6 +165,13 @@ export class ScreenShare {
         [audio] = stream.getAudioTracks();
       if (!video || video.readyState === 'ended')
         throw Error('There is no active picture to share.');
+      // Real getDisplayMedia() tracks default to WebRTC's "detail" (screensharing)
+      // mode, which caps FPS/bitrate on 3D games and enables 2-layer temporal SVC.
+      // Hint "motion" for 60/120 fps shares to unlock full-rate hardware encoding
+      // while degradationPreference='maintain-resolution' preserves native sharpness.
+      try {
+        if ('contentHint' in video) video.contentHint = fps >= 60 ? 'motion' : 'detail';
+      } catch {}
       video.onended = () => this.stop();
       if (audio)
         audio.onended = () => {
@@ -188,6 +196,7 @@ export class ScreenShare {
           {
             track: video,
             sendEncodings: [{ maxFramerate: fps, maxBitrate, scaleResolutionDownBy: 1.0, priority: 'high', networkPriority: 'high' }],
+            scalabilityMode: 'L1T1',
             degradationPreference: 'maintain-resolution',
             map: { kind: 'video', direction: 'publish', track: v, codec },
           },
