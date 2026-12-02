@@ -92,11 +92,27 @@ function gather(pc, signal) {
   });
 }
 
+const SUPPORTED_VIDEO_CODECS = ['av1', 'h265', 'h264', 'vp9', 'vp8'];
+
+function h264Rank(sdpFmtpLine = '') {
+  const f = sdpFmtpLine.toLowerCase();
+  let score = f.includes('packetization-mode=1') ? 0 : 100;
+  if (f.includes('profile-level-id=6400')) score += 1;      // High (CABAC)
+  else if (f.includes('profile-level-id=4d00')) score += 2; // Main
+  else if (f.includes('profile-level-id=42e0')) score += 3; // Constrained Baseline
+  else if (f.includes('profile-level-id=4200')) score += 4; // Baseline
+  else score += 5;
+  return score;
+}
+
 // Sender/receiver codec preferences for one transceiver. Video keeps the
 // matching `video/rtx` entries so NACK retransmission stays negotiated.
 function preferredCodecs(kind, codec, sending = false) {
-  const chosen = codecs(kind, codec, sending);
+  let chosen = codecs(kind, codec, sending);
   if (!chosen.length || kind !== 'video') return chosen;
+  if (codec === 'h264' && chosen.length > 1) {
+    chosen = [...chosen].sort((a, b) => h264Rank(a.sdpFmtpLine) - h264Rank(b.sdpFmtpLine));
+  }
   const rtp = sending ? globalThis.RTCRtpSender : globalThis.RTCRtpReceiver;
   const rtx = rtp?.getCapabilities?.(kind)?.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/rtx') || [];
   return [...chosen, ...rtx];
@@ -161,6 +177,15 @@ export class Peer {
       return tx;
     });
     pc.ontrack = (event) => {
+      const receiver = event.receiver;
+      if (receiver) {
+        const isVideo = event.track?.kind === 'video';
+        const targetMs = isVideo ? 20 : 15;
+        try {
+          if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = targetMs;
+          if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = targetMs / 1000;
+        } catch {}
+      }
       const entry = entries[transceivers.indexOf(event.transceiver)];
       if (entry?.receive) entry.receive(event.track);
     };
@@ -923,7 +948,7 @@ export class RoomMedia {
     if (!room) return [];
     return room.tracks.filter(
       (t) => t.kind === 'video' && t.rendition_of == null &&
-        ['av1', 'vp8'].includes(t.codec) && codecs('video', t.codec).length,
+        SUPPORTED_VIDEO_CODECS.includes(t.codec) && codecs('video', t.codec).length,
     );
   }
 
@@ -1069,7 +1094,7 @@ export class RoomMedia {
     watch.dataset.action = 'watch-stream';
     watch.setAttribute('aria-label', (selected ? 'Stop watching ' : 'Watch ') + name + '’s stream');
     watch.setAttribute('aria-pressed', String(selected));
-    const supported = ['av1', 'vp8'].includes(track.codec) && codecs('video', track.codec).length;
+    const supported = SUPPORTED_VIDEO_CODECS.includes(track.codec) && codecs('video', track.codec).length;
     watch.disabled = !selected && (!supported || this.watching.size >= 2);
     watch.textContent = selected ? 'Stop watching' : 'Watch stream';
     row.append(node('span', name + '’s stream'), watch);
@@ -1123,7 +1148,7 @@ export class RoomMedia {
       current.track = track;
       const name = room.members.get(track.member_id) || 'Member';
       const selected = this.watching.has(key);
-      const supported = ['av1', 'vp8'].includes(track.codec) && codecs('video', track.codec).length > 0;
+      const supported = SUPPORTED_VIDEO_CODECS.includes(track.codec) && codecs('video', track.codec).length > 0;
       const state = selected ? 'stop' : 'watch';
       if (watch.dataset.state !== state) {
         watch.dataset.state = state;
@@ -1135,7 +1160,8 @@ export class RoomMedia {
       watch.disabled = !selected && (!supported || this.watching.size >= 2);
       if (supported && watch.disabled) watch.title = 'Stop a stream to watch another.';
       else watch.removeAttribute('title');
-      const specText = formatSpec(track);
+      const ownStats = preview && this.screenShare?.active?.statsSummary;
+      const specText = ownStats || formatSpec(track);
       setText(spec, specText);
       spec.hidden = !specText;
       setText(title, name + '’s stream');
@@ -2035,7 +2061,10 @@ export class RoomMedia {
             const fps = inbound?.framesPerSecond ? Math.round(inbound.framesPerSecond) : (track?.format?.fps || 0);
             if (w && h) lines.push(`Video: ${w}×${h}${fps ? ` @ ${fps} fps` : ''}`);
             const codecName = codec?.mimeType?.split('/')[1]?.toUpperCase() || String(track?.codec || '').toUpperCase();
-            if (codecName) lines.push(`Codec: ${codecName}`);
+            const decImpl = String(inbound?.decoderImplementation || '').toLowerCase();
+            const decTag = !decImpl ? ''
+              : (decImpl.includes('libvpx') || decImpl.includes('dav1d') || decImpl.includes('ffmpeg') || decImpl.includes('openh264') || decImpl.includes('software')) ? ' (SW)' : ' (HW)';
+            if (codecName) lines.push(`Codec: ${codecName}${decTag}`);
             if (inbound && typeof inbound.bytesReceived === 'number') {
               if (prevTs > 0 && inbound.timestamp > prevTs) {
                 const mbps = ((inbound.bytesReceived - prevBytes) * 8) / ((inbound.timestamp - prevTs) * 1000);
@@ -2044,13 +2073,20 @@ export class RoomMedia {
               prevBytes = inbound.bytesReceived;
               prevTs = inbound.timestamp;
             }
+            const netParts = [];
             if (pair && typeof pair.currentRoundTripTime === 'number') {
-              lines.push(`RTT: ${Math.round(pair.currentRoundTripTime * 1000)} ms`);
+              netParts.push(`RTT: ${Math.round(pair.currentRoundTripTime * 1000)} ms`);
             }
+            if (inbound && typeof inbound.jitterBufferDelay === 'number' && inbound.jitterBufferEmittedCount > 0) {
+              const jbMs = Math.round((inbound.jitterBufferDelay / inbound.jitterBufferEmittedCount) * 1000);
+              netParts.push(`Buffer: ${jbMs} ms`);
+            }
+            if (netParts.length) lines.push(netParts.join(' · '));
             if (inbound && typeof inbound.packetsLost === 'number' && typeof inbound.packetsReceived === 'number') {
               const total = inbound.packetsLost + inbound.packetsReceived;
               const pct = total > 0 ? ((inbound.packetsLost / total) * 100).toFixed(2) : '0.00';
-              lines.push(`Loss: ${pct}% (${inbound.packetsLost})`);
+              const dropped = typeof inbound.framesDropped === 'number' ? ` · Dropped: ${inbound.framesDropped}` : '';
+              lines.push(`Loss: ${pct}% (${inbound.packetsLost})${dropped}`);
             }
             const limit = qualityLimit(outbound);
             if (limit) lines.push(`Limited by: ${limit}`);

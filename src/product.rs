@@ -284,7 +284,9 @@ enum VideoCodec {
     Vp8,
     Av1,
     H264,
+    #[serde(alias = "h265")]
     Hevc,
+    Vp9,
 }
 
 impl MediaRole {
@@ -300,7 +302,8 @@ impl MediaRole {
                 VideoCodec::Vp8 => "vp8",
                 VideoCodec::Av1 => "av1",
                 VideoCodec::H264 => "h264",
-                VideoCodec::Hevc => "hevc",
+                VideoCodec::Hevc => "h265",
+                VideoCodec::Vp9 => "vp9",
             }),
             _ => None,
         }
@@ -314,7 +317,7 @@ impl MediaRole {
             Self::Audio { track, .. } => Role::Publish(track),
             Self::Video {
                 track,
-                codec: Some(VideoCodec::Vp8 | VideoCodec::Av1),
+                codec: Some(VideoCodec::Vp8 | VideoCodec::Av1 | VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Vp9),
                 ..
             } => Role::PublishVideo(track),
             Self::Video { track, .. } => Role::PublishFrames(track),

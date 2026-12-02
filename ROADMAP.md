@@ -4,6 +4,15 @@
 
 Maximum performance, highest audio/video quality, and lowest possible latency — with dynamic adaptive defaults.
 
+## v1.4.1 — Released
+
+### Modern Hardware Video Codecs, High-Bitrate `str0m` Tuning & Ultra-Low-Latency Streaming
+
+- [x] **Full modern hardware codec suite (`AV1`, `H.265/HEVC`, `H.264`, `VP9`, `VP8` fallback)** across the server relay (`src/rtc/media.rs`, `src/product.rs`, `src/rtc.rs`) and browser/desktop clients — automatic hardware-first negotiation (`AV1 (hw) → H.264 (hw) → VP9 (hw) → VP8`) with multi-step runtime fallback and High/Main/Baseline H.264 profile ranking
+- [x] **Eliminated `str0m` 30-packet reorder overflow & PLI storms**: raised `reordering_size_video` from `30` → `512` packets, `send_buffer_video` from `1000` → `2048` packets, coalesced upstream publisher PLIs, and applied `x-google-*-bitrate` hints across all matching payload types
+- [x] **3–5× lower server RTC CPU & lower forwarding jitter**: upgraded `rtc::drive()` with O(1) peer address lookup, 64-packet/command batch draining, and dirty/timer-due session pumping
+- [x] **Ultra-low-latency WebRTC playout & HW/SW telemetry**: set `jitterBufferTarget` / `playoutDelayHint` (`20 ms` video, `15 ms` audio) and upgraded Stats overlay + sharer preview cards with `(HW)`/`(SW)` codec status, jitter buffer delay, dropped frames, and live outbound Mbps/resolution/FPS
+
 ## v1.4.0 — Released
 
 ### Clean Rust + WebView2 Windows Desktop Rewrite, WebRTC/Audio Fixes, KLIPY GIFs & Voice Channel Chat

@@ -19,7 +19,7 @@ function loadPrefs() {
   if ([30, 60, 120].includes(prefs?.fps)) result.fps = prefs.fps;
   if ([0, 5, 10, 25, 50, 100].includes(prefs?.bitrate)) result.bitrate = prefs.bitrate;
   if ([720, 1080, 1440, 2160].includes(prefs?.resolution)) result.resolution = prefs.resolution;
-  if (['auto', 'av1', 'vp8'].includes(prefs?.codec)) result.codec = prefs.codec;
+  if (['auto', 'av1', 'h265', 'h264', 'vp9', 'vp8'].includes(prefs?.codec)) result.codec = prefs.codec;
   if (typeof prefs?.audio === 'boolean') result.audio = prefs.audio;
   result.joinMode = ['mic','listen','setup'].includes(prefs?.joinMode) ? prefs.joinMode : 'mic';
   result.inputId = typeof prefs?.inputId === 'string' ? prefs.inputId : '';

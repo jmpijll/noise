@@ -1,36 +1,66 @@
 import { Peer, allocateTracks } from './room-media.mjs';
 
+const ALL_VIDEO_CODECS = ['av1', 'h265', 'h264', 'vp9', 'vp8'];
+// Universal-decode hardware-first priority order for Automatic mode.
+const AUTO_VIDEO_ORDER = ['av1', 'h264', 'vp9', 'vp8'];
+
 function senderCodecs(kind, codec) {
   return globalThis.RTCRtpSender?.getCapabilities?.(kind)?.codecs.filter(
     (c) => c.mimeType.toLowerCase() === kind + '/' + codec,
   ) || [];
 }
 
-// Probe the encoder at what this share will actually send (capped at
-// 1080p so capable GPUs are not misclassified by a 4K probe). AV1 is kept only
-// when the browser explicitly reports hardware-efficient support.
+function capabilityContentTypes(codec) {
+  switch (codec) {
+    case 'av1': return ['video/AV1'];
+    case 'h265': return ['video/H265'];
+    case 'h264': return ['video/H264; profile-level-id=640032', 'video/H264; profile-level-id=42e01f'];
+    case 'vp9': return ['video/VP9; profile-id=0'];
+    case 'vp8': return ['video/VP8'];
+    default: return [];
+  }
+}
+
+async function isHardwareEfficient(codec, { width, height, framerate, bitrate }) {
+  if (!navigator.mediaCapabilities?.encodingInfo) return null;
+  for (const contentType of capabilityContentTypes(codec)) {
+    try {
+      const info = await navigator.mediaCapabilities.encodingInfo({
+        type: 'webrtc',
+        video: { contentType, width, height, bitrate, framerate },
+      });
+      if (info?.supported && info?.powerEfficient) return true;
+    } catch {}
+  }
+  return false;
+}
+
+// Pick the highest-performance hardware-accelerated codec available.
+// Auto priority: Hardware AV1 -> Hardware H.264 -> Hardware VP9 -> H.264 -> VP9 -> VP8.
 async function chooseVideoCodec(preferred, target = {}) {
-  const canAv1 = senderCodecs('video', 'av1').length > 0;
-  const canVp8 = senderCodecs('video', 'vp8').length > 0;
-  if (preferred === 'av1' && canAv1) return 'av1';
-  if (preferred === 'vp8' && canVp8) return 'vp8';
-  if (!canAv1) return 'vp8';
-  if (!canVp8) return 'av1';
+  const available = ALL_VIDEO_CODECS.filter((c) => senderCodecs('video', c).length > 0);
+  if (preferred && preferred !== 'auto' && available.includes(preferred)) return preferred;
+  const candidates = AUTO_VIDEO_ORDER.filter((c) => available.includes(c));
+  if (!candidates.length) return 'vp8';
   const targetHeight = Number(target.height) || 2160;
   const height = Math.min(1080, targetHeight);
   const width = Math.round((height * 16) / 9);
   const framerate = Number(target.fps) || 60;
   const bitrate = Math.min(Number(target.bitrate) || 10_000_000, 10_000_000);
-  try {
-    if (navigator.mediaCapabilities?.encodingInfo) {
-      const info = await navigator.mediaCapabilities.encodingInfo({
-        type: 'webrtc',
-        video: { contentType: 'video/AV1', width, height, bitrate, framerate },
-      });
-      if (info && (!info.supported || !info.powerEfficient)) return 'vp8';
-    }
-  } catch {}
-  return 'av1';
+  const probeCfg = { width, height, framerate, bitrate };
+
+  // First pass: prefer dedicated GPU hardware encoding (AV1 -> H.264 -> VP9).
+  for (const codec of candidates) {
+    if (codec === 'vp8') continue;
+    const hw = await isHardwareEfficient(codec, probeCfg);
+    if (hw === true) return codec;
+  }
+  // Second pass: if MediaCapabilities didn't confirm HW for any codec, H.264
+  // still uses GPU NVENC/AMF/QSV on virtually all desktop systems and beats CPU VP8.
+  for (const fallback of ['h264', 'vp9', 'av1', 'vp8']) {
+    if (candidates.includes(fallback)) return fallback;
+  }
+  return candidates[0];
 }
 
 function resolutionConstraints(resolution) {
@@ -190,17 +220,29 @@ export class ScreenShare {
           throw err;
         }
       };
-      try {
-        await connect(videoCodec);
-      } catch (err) {
-        const retry = this.active === active && this.preferences.codec === 'auto' &&
-          videoCodec === 'av1' && err?.message === 'unsupported_codec';
-        if (!retry) throw err;
-        console.warn('Noise: AV1 screen share was refused; retrying with VP8', err);
-        active.status = 'Connecting share (VP8)…';
-        this.draw();
-        await connect('vp8');
+      const available = AUTO_VIDEO_ORDER.filter((c) => senderCodecs('video', c).length > 0);
+      const tryList = this.preferences.codec === 'auto'
+        ? [videoCodec, ...available.filter((c) => c !== videoCodec)]
+        : [videoCodec];
+      let lastErr = null;
+      for (let i = 0; i < tryList.length; i++) {
+        const candidate = tryList[i];
+        try {
+          if (i > 0) {
+            active.status = `Connecting share (${candidate.toUpperCase()})…`;
+            this.draw();
+          }
+          await connect(candidate);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          const canRetry = this.active === active && i + 1 < tryList.length && err?.message === 'unsupported_codec';
+          if (!canRetry) throw err;
+          console.warn(`Noise: ${candidate.toUpperCase()} screen share was refused; trying next codec`, err);
+        }
       }
+      if (lastErr) throw lastErr;
     } catch (e) {
       this.failed(active, e);
     }
@@ -209,14 +251,16 @@ export class ScreenShare {
   sharingStatus(active) {
     const [audio] = active.stream?.getAudioTracks() || [];
     let text = audio?.readyState === 'live' ? 'Sharing picture and source audio' : 'Sharing picture only';
+    if (active.statsSummary) text += ' · ' + active.statsSummary;
     if (active.limit) text += ' · Limited by ' + (active.limit === 'cpu' ? 'CPU' : 'bandwidth');
     return text;
   }
 
-  // Sample the sender's stats so the sharer can see when the encoder is
-  // throttled by CPU or bandwidth.
+  // Sample the sender's stats so the sharer can see live resolution, FPS,
+  // bitrate, hardware/software encoder status, and any CPU/bandwidth throttling.
   watchQuality(active) {
     clearInterval(active.qualityTimer);
+    let prevBytes = 0, prevTs = 0;
     active.qualityTimer = setInterval(async () => {
       const pc = active.peer?.pc;
       if (this.active !== active || !pc) return;
@@ -226,10 +270,31 @@ export class ScreenShare {
         report.forEach((s) => {
           if (s.type === 'outbound-rtp' && s.kind === 'video') outbound = s;
         });
-        const reason = outbound?.qualityLimitationReason;
+        if (this.active !== active || !outbound) return;
+        const reason = outbound.qualityLimitationReason;
         const limit = reason === 'cpu' || reason === 'bandwidth' ? reason : null;
-        if (this.active !== active || limit === (active.limit ?? null)) return;
+        const w = outbound.frameWidth || 0;
+        const h = outbound.frameHeight || 0;
+        const fps = outbound.framesPerSecond ? Math.round(outbound.framesPerSecond) : 0;
+        let mbps = '';
+        if (typeof outbound.bytesSent === 'number') {
+          if (prevTs > 0 && outbound.timestamp > prevTs) {
+            mbps = (((outbound.bytesSent - prevBytes) * 8) / ((outbound.timestamp - prevTs) * 1000)).toFixed(1) + ' Mbps';
+          }
+          prevBytes = outbound.bytesSent;
+          prevTs = outbound.timestamp;
+        }
+        const impl = String(outbound.encoderImplementation || '').toLowerCase();
+        const hwTag = !impl ? ''
+          : (impl.includes('libvpx') || impl.includes('libaom') || impl.includes('openh264') || impl.includes('software')) ? ' SW' : ' HW';
+        const parts = [];
+        if (w && h) parts.push(`${h}p${fps || ''}`);
+        if (active.codec) parts.push(active.codec.toUpperCase() + hwTag);
+        if (mbps) parts.push(mbps);
+        const summary = parts.join(' · ');
+        if (limit === (active.limit ?? null) && summary === (active.statsSummary || '')) return;
         active.limit = limit;
+        active.statsSummary = summary;
         active.status = this.sharingStatus(active);
         this.draw();
       } catch (error) {

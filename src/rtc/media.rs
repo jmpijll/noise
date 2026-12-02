@@ -22,6 +22,12 @@ pub const OPUS: u8 = 0x10;
 pub const VP8: u8 = 0x11;
 /// AV1 temporal unit (OBU stream, as in IVF), same layout as VP8.
 pub const AV1: u8 = 0x12;
+/// H.264 Annex-B access unit.
+pub const H264: u8 = 0x13;
+/// H.265 / HEVC Annex-B access unit.
+pub const H265: u8 = 0x14;
+/// VP9 frame.
+pub const VP9: u8 = 0x15;
 pub const AUDIO_HEADER: usize = 6;
 pub const VIDEO_HEADER: usize = 8;
 pub const FLAG_KEYFRAME: u8 = 1;
@@ -34,6 +40,10 @@ pub enum Codec {
     Opus,
     Vp8,
     Av1,
+    H264,
+    #[serde(alias = "hevc")]
+    H265,
+    Vp9,
 }
 
 impl Codec {
@@ -43,6 +53,9 @@ impl Codec {
             Self::Opus => "opus",
             Self::Vp8 => "vp8",
             Self::Av1 => "av1",
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+            Self::Vp9 => "vp9",
         }
     }
 }
@@ -94,6 +107,25 @@ pub fn encode_av1(
     encode_frame(AV1, track, sequence, rtp_time, keyframe, av1)
 }
 
+pub fn encode_video_codec(
+    codec: Codec,
+    track: u8,
+    sequence: u8,
+    rtp_time: u32,
+    keyframe: bool,
+    frame: &[u8],
+) -> Result<Bytes> {
+    let tag = match codec {
+        Codec::Vp8 => VP8,
+        Codec::Av1 => AV1,
+        Codec::H264 => H264,
+        Codec::H265 => H265,
+        Codec::Vp9 => VP9,
+        Codec::Opus => bail!("opus is not a video codec"),
+    };
+    encode_frame(tag, track, sequence, rtp_time, keyframe, frame)
+}
+
 fn encode_frame(
     codec: u8,
     track: u8,
@@ -134,16 +166,24 @@ pub fn decode(raw: Bytes) -> Result<Media> {
                 payload: raw.slice(AUDIO_HEADER..),
             })
         }
-        Some(&codec) if codec == VP8 || codec == AV1 => {
+        Some(&codec) if matches!(codec, VP8 | AV1 | H264 | H265 | VP9) => {
             ensure!(
                 raw.len() > VIDEO_HEADER && raw.len() <= MAX_FRAME,
                 "invalid video length"
             );
             ensure!(raw[2] & !FLAG_KEYFRAME == 0, "invalid flags");
+            let decoded_codec = match codec {
+                VP8 => Codec::Vp8,
+                AV1 => Codec::Av1,
+                H264 => Codec::H264,
+                H265 => Codec::H265,
+                VP9 => Codec::Vp9,
+                _ => unreachable!(),
+            };
             Ok(Media {
                 track: raw[0],
                 kind: Kind::Video,
-                codec: if codec == VP8 { Codec::Vp8 } else { Codec::Av1 },
+                codec: decoded_codec,
                 keyframe: raw[2] & FLAG_KEYFRAME != 0,
                 sequence: raw[3],
                 rtp_time: u32::from_be_bytes(raw[4..8].try_into()?),
@@ -177,6 +217,14 @@ mod tests {
         assert_eq!(m.codec, Codec::Vp8);
         let m = decode(encode_av1(3, 8, 9000, false, &[0x12, 0]).unwrap()).unwrap();
         assert_eq!((m.codec, m.sequence, m.keyframe), (Codec::Av1, 8, false));
+        for (codec, seq, kf) in [
+            (Codec::H264, 9, true),
+            (Codec::H265, 10, true),
+            (Codec::Vp9, 11, false),
+        ] {
+            let m = decode(encode_video_codec(codec, 3, seq, 9000, kf, &[0, 0, 0, 1, 0x65]).unwrap()).unwrap();
+            assert_eq!((m.codec, m.sequence, m.keyframe), (codec, seq, kf));
+        }
 
         assert!(encode_audio(1, 0, &[0; MAX_AUDIO_PAYLOAD + 1]).is_err());
         assert!(encode_audio(1, 0, &[]).is_err());
