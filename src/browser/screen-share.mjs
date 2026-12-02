@@ -36,7 +36,10 @@ async function isHardwareEfficient(codec, { width, height, framerate, bitrate })
 }
 
 // Pick the highest-performance hardware-accelerated codec available.
-// Auto priority: Hardware AV1 -> Hardware H.264 -> Hardware VP9 -> H.264 -> VP9 -> VP8.
+// Chrome's MediaCapabilities often reports H.264 as !powerEfficient on Windows even
+// when D3D12VideoEncodeAccelerator/NVENC runs full 4K60 hardware H.264, while
+// reporting VP9 as powerEfficient via a slower Intel iGPU MFT that stalls at 4K.
+// Auto priority: verified HW AV1 -> H.264 (universal GPU HW) -> VP9 -> VP8.
 async function chooseVideoCodec(preferred, target = {}) {
   const available = ALL_VIDEO_CODECS.filter((c) => senderCodecs('video', c).length > 0);
   if (preferred && preferred !== 'auto' && available.includes(preferred)) return preferred;
@@ -49,17 +52,16 @@ async function chooseVideoCodec(preferred, target = {}) {
   const bitrate = Math.min(Number(target.bitrate) || 10_000_000, 10_000_000);
   const probeCfg = { width, height, framerate, bitrate };
 
-  // First pass: prefer dedicated GPU hardware encoding (AV1 -> H.264 -> VP9).
-  for (const codec of candidates) {
-    if (codec === 'vp8') continue;
-    const hw = await isHardwareEfficient(codec, probeCfg);
-    if (hw === true) return codec;
+  // Use AV1 in Auto only when the browser confirms real hardware AV1 encoding
+  // (avoids falling into software libaom at ~20 fps on 4K shares).
+  if (candidates.includes('av1')) {
+    const hwAv1 = await isHardwareEfficient('av1', probeCfg);
+    if (hwAv1 === true) return 'av1';
   }
-  // Second pass: if MediaCapabilities didn't confirm HW for any codec, H.264
-  // still uses GPU NVENC/AMF/QSV on virtually all desktop systems and beats CPU VP8.
-  for (const fallback of ['h264', 'vp9', 'av1', 'vp8']) {
-    if (candidates.includes(fallback)) return fallback;
-  }
+  // H.264 uses dedicated GPU hardware encode (D3D12/NVENC/AMF/QSV/VideoToolbox)
+  // and hardware decode across all modern GPUs and browsers.
+  if (candidates.includes('h264')) return 'h264';
+  if (candidates.includes('vp9')) return 'vp9';
   return candidates[0];
 }
 

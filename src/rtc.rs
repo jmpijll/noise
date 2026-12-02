@@ -273,7 +273,19 @@ enum Command {
 impl Gateway {
     pub async fn bind(config: RtcConfig, upstream: Upstream) -> Result<Gateway> {
         anyhow::ensure!(config.max_sessions > 0, "max_sessions must be positive");
-        let socket = UdpSocket::bind(config.listen).await?;
+        let raw = socket2::Socket::new(
+            socket2::Domain::for_address(config.listen),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        raw.set_nonblocking(true)?;
+        if config.listen.is_ipv6() && config.listen.ip().is_unspecified() {
+            let _ = raw.set_only_v6(false);
+        }
+        let _ = raw.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = raw.set_send_buffer_size(4 * 1024 * 1024);
+        raw.bind(&config.listen.into())?;
+        let socket = UdpSocket::from_std(raw.into())?;
         let local = socket.local_addr()?;
         let mut config = config;
         if config.public.port() == 0 {

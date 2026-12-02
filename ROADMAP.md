@@ -4,6 +4,13 @@
 
 Maximum performance, highest audio/video quality, and lowest possible latency — with dynamic adaptive defaults.
 
+## v1.4.2 — Released
+
+### Real-World 4K60 Hardware Auto-Selection & 4 MB WebRTC Socket Buffers
+
+- [x] **Fixed `Automatic` codec selection on dual-GPU Windows systems** ([src/browser/screen-share.mjs](src/browser/screen-share.mjs)): Chrome's `mediaCapabilities` falsely reports `H.264` as `!powerEfficient` while marking weak Intel iGPU `VP9` as `powerEfficient` (which stalls at 4K). `Automatic` now uses confirmed HW AV1 → **H.264** (`D3D12VideoEncodeAccelerator` / NVENC / AMF / QSV, verified **4K @ 55–60 fps @ 14–20 Mbps** on RTX 5090 with hardware D3D11 decode!) → VP9 → VP8
+- [x] **4 MB `SO_RCVBUF` / `SO_SNDBUF` on the WebRTC UDP socket** (`src/rtc.rs`, up from Linux's 212 KB default) to eliminate kernel drops on high-bitrate 4K60 WAN bursts
+
 ## v1.4.1 — Released
 
 ### Modern Hardware Video Codecs, High-Bitrate `str0m` Tuning & Ultra-Low-Latency Streaming
