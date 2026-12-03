@@ -8,6 +8,7 @@
 pub mod config;
 pub mod hotkeys;
 pub mod icon;
+mod native_share;
 pub mod updater;
 
 use std::{
@@ -62,6 +63,8 @@ const BRIDGE_JS: &str = r#"(function () {
     platform: 'windows',
     invoke,
     getState: () => invoke('getState'),
+    startNativeShare: (opts) => invoke('startNativeShare', opts),
+    stopNativeShare: () => invoke('stopNativeShare'),
     setPrefs: (prefs) => invoke('setPrefs', prefs),
     openLauncher: () => invoke('openLauncher'),
     openServer: (url, name) => invoke('openServer', { url, name }),
@@ -86,6 +89,8 @@ const BRIDGE_JS: &str = r#"(function () {
 enum UserEvent {
     Ipc { origin_url: String, body: String },
     IpcReply { id: u64, ok: bool, value: Value },
+    ShareStatus { id: u64, state: &'static str },
+    ShareExit(u64),
     Hotkey(HotkeyEvent),
     TrayShow,
     TrayToggleMute,
@@ -284,6 +289,8 @@ pub fn run() {
 
     let mut active_url = initial_url;
     let mut really_exit = false;
+    let mut share: Option<native_share::NativeShare> = None;
+    let mut next_share_id = 0u64;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -316,6 +323,7 @@ pub fn run() {
                     window.set_visible(true);
                     window.set_minimized(false);
                     window.set_focus();
+                    share.take();
                     active_url = LAUNCHER_URL.to_owned();
                     let _ = webview.load_url(LAUNCHER_URL);
                 }
@@ -351,6 +359,22 @@ pub fn run() {
                         }
                     }
                 },
+                UserEvent::ShareStatus { id, state } => {
+                    if share.as_ref().is_some_and(|s| s.id == id) {
+                        dispatch_window_event(&webview, "noise-desktop-share", &json!({ "shareId": id, "state": state }));
+                    }
+                }
+                UserEvent::ShareExit(id) => {
+                    if share.as_ref().is_some_and(|s| s.id == id) {
+                        let mut child = share.take().unwrap();
+                        let detail = if child.wait() {
+                            json!({ "shareId": id, "state": "ended" })
+                        } else {
+                            json!({ "shareId": id, "state": "error", "message": "Native capture stopped. Check GPU support and the relay connection." })
+                        };
+                        dispatch_window_event(&webview, "noise-desktop-share", &detail);
+                    }
+                }
                 UserEvent::IpcReply { id, ok, value } => {
                     resolve_ipc(&webview, id, ok, &value);
                 }
@@ -372,11 +396,18 @@ pub fn run() {
                         &shared_cfg,
                         &pending_capture_id,
                         &mut active_url,
+                        &origin_url,
+                        &mut share,
+                        &mut next_share_id,
                         &proxy,
                     );
                 }
             },
+            Event::LoopDestroyed => { share.take(); }
             _ => {}
+        }
+        if *control_flow == ControlFlow::Exit {
+            share.take();
         }
     });
 }
@@ -388,6 +419,9 @@ fn handle_ipc(
     shared_cfg: &Arc<Mutex<DesktopConfig>>,
     pending_capture_id: &Arc<Mutex<Option<u64>>>,
     active_url: &mut String,
+    origin_url: &str,
+    share: &mut Option<native_share::NativeShare>,
+    next_share_id: &mut u64,
     proxy: &EventLoopProxy<UserEvent>,
 ) {
     match msg.cmd.as_str() {
@@ -401,6 +435,7 @@ fn handle_ipc(
                     "version": env!("CARGO_PKG_VERSION"),
                     "servers": cfg.servers,
                     "activeUrl": active_url,
+                    "nativeShareAvailable": native_share::helper().is_some(),
                     "prefs": cfg.prefs,
                 }),
             );
@@ -420,7 +455,50 @@ fn handle_ipc(
             dispatch_window_event(webview, "noise-desktop-prefs", &json!(updated));
             resolve_ipc(webview, msg.id, true, &json!(updated));
         }
+        "startNativeShare" => {
+            if share.is_some() {
+                resolve_ipc(
+                    webview,
+                    msg.id,
+                    false,
+                    &json!("Native capture is already running"),
+                );
+                return;
+            }
+            *next_share_id += 1;
+            match native_share::NativeShare::start(
+                *next_share_id,
+                &msg.payload,
+                active_url,
+                origin_url,
+                proxy.clone(),
+            ) {
+                Ok(child) => {
+                    let id = child.id;
+                    *share = Some(child);
+                    resolve_ipc(webview, msg.id, true, &json!({ "shareId": id }));
+                }
+                Err(error) => resolve_ipc(webview, msg.id, false, &json!(error.to_string())),
+            }
+        }
+        "stopNativeShare" => {
+            if config::url_origin(origin_url) != config::url_origin(active_url) {
+                resolve_ipc(webview, msg.id, false, &json!("Inactive server"));
+                return;
+            }
+            if let Some(child) = share.take() {
+                let id = child.id;
+                drop(child);
+                dispatch_window_event(
+                    webview,
+                    "noise-desktop-share",
+                    &json!({ "shareId": id, "state": "ended" }),
+                );
+            }
+            resolve_ipc(webview, msg.id, true, &json!(true));
+        }
         "openLauncher" => {
+            share.take();
             *active_url = LAUNCHER_URL.to_owned();
             let _ = webview.load_url(LAUNCHER_URL);
             resolve_ipc(webview, msg.id, true, &json!(true));
@@ -442,6 +520,7 @@ fn handle_ipc(
                     cfg.upsert_server(url.clone(), name.or(Some(default_name)));
                     let _ = cfg.save();
                     drop(cfg);
+                    share.take();
                     *active_url = url.clone();
                     let _ = webview.load_url(&url);
                     resolve_ipc(webview, msg.id, true, &json!({ "url": url }));

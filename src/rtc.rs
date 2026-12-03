@@ -72,7 +72,7 @@ const KEYFRAME_RETRY: Duration = Duration::from_millis(150);
 const TARGET_POLL: Duration = Duration::from_millis(500);
 /// Repeat an unchanged cap this often: RTCP can be lost.
 const REMB_REFRESH: Duration = Duration::from_secs(1);
-const DEFAULT_VIDEO_START_KBPS: u32 = 15_000;
+const DEFAULT_VIDEO_START_KBPS: u32 = 8_000;
 /// Room left for each published audio track: REMB caps the whole connection.
 const AUDIO_ALLOWANCE_KBPS: u32 = 128;
 
@@ -581,10 +581,10 @@ fn tune_sdp(sdp: &str, tracks: &[TrackMap], video_target_kbps: Option<u32>) -> S
                 Some(budget) => {
                     let max_kbps = budget.max(300);
                     let start_kbps = max_kbps.clamp(300, DEFAULT_VIDEO_START_KBPS);
-                    let min_kbps = (max_kbps / 4).clamp(150, 6_000).min(start_kbps);
+                    let min_kbps = (max_kbps / 4).clamp(150, 1_500).min(start_kbps);
                     (start_kbps, min_kbps, max_kbps)
                 }
-                None => (DEFAULT_VIDEO_START_KBPS, 4_000, 100_000),
+                None => (DEFAULT_VIDEO_START_KBPS, 1_500, 100_000),
             };
             set_bandwidth(sec, max_kbps);
             let desired = vec![
@@ -863,6 +863,10 @@ struct Session {
     cap: Option<RateCap>,
     /// Coalesce upstream PLI requests sent to a browser publisher per mid.
     last_publish_pli: HashMap<Mid, Instant>,
+    pending_repair: Vec<Mid>,
+    send_blocked: u64,
+    send_errors: u64,
+    last_send_warning: Option<Instant>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -886,7 +890,7 @@ impl Session {
                 .iter()
                 .any(|t| t.kind == Kind::Video && t.selected_codec() == codec)
         };
-        let rtc = str0m::RtcConfig::new()
+        let mut config = str0m::RtcConfig::new()
             .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
             .set_ice_lite(true)
             .set_reordering_size_video(512)
@@ -897,10 +901,25 @@ impl Session {
             .enable_opus(true, false)
             .enable_vp8(video(Codec::Vp8))
             .enable_vp9(video(Codec::Vp9))
-            .enable_h264(video(Codec::H264))
             .enable_h265(video(Codec::H265))
-            .enable_av1(video(Codec::Av1))
-            .build(now);
+            .enable_av1(video(Codec::Av1));
+        if video(Codec::H264) {
+            for (pt, rtx, mode, profile) in [
+                (114, 115, true, 0x640034),
+                (37, 38, false, 0x640034),
+                (123, 119, true, 0x4d0034),
+                (35, 36, false, 0x4d0034),
+                (108, 109, true, 0x42e034),
+                (124, 120, false, 0x42e034),
+                (127, 121, true, 0x420034),
+                (125, 107, false, 0x420034),
+            ] {
+                config
+                    .codec_config()
+                    .add_h264(pt.into(), Some(rtx.into()), mode, profile);
+            }
+        }
+        let rtc = config.build(now);
         Self {
             id,
             rtc,
@@ -916,6 +935,10 @@ impl Session {
             dead: false,
             cap: None,
             last_publish_pli: HashMap::new(),
+            pending_repair: Vec::new(),
+            send_blocked: 0,
+            send_errors: 0,
+            last_send_warning: None,
             _permit: permit,
         }
     }
@@ -1082,8 +1105,14 @@ impl Session {
         {
             return false;
         }
-        if self.next <= now && self.rtc.handle_input(Input::Timeout(now)).is_err() {
-            return false;
+        if self.next <= now {
+            if self.rtc.handle_input(Input::Timeout(now)).is_err() {
+                return false;
+            }
+            self.drain(socket);
+            if self.dead || !self.rtc.is_alive() {
+                return false;
+            }
         }
         if self.connected {
             self.apply_cap(now);
@@ -1123,11 +1152,32 @@ impl Session {
                 }
                 Ok(Output::Timeout(at)) => {
                     self.next = at;
+                    if let Some(mid) = self.pending_repair.pop() {
+                        self.request_keyframe(mid);
+                        continue;
+                    }
                     break;
                 }
                 Ok(Output::Transmit(t)) => {
                     // Drop on a full socket buffer, as the network would.
-                    let _ = socket.try_send_to(&t.contents, t.destination);
+                    if let Err(error) = socket.try_send_to(&t.contents, t.destination) {
+                        if error.kind() == std::io::ErrorKind::WouldBlock {
+                            self.send_blocked += 1;
+                        } else {
+                            self.send_errors += 1;
+                        }
+                        let now = Instant::now();
+                        if self
+                            .last_send_warning
+                            .is_none_or(|at| now - at >= Duration::from_secs(5))
+                        {
+                            eprintln!(
+                                "RTC session {} UDP send failed ({error}), blocked={}, other={}",
+                                self.id, self.send_blocked, self.send_errors
+                            );
+                            self.last_send_warning = Some(now);
+                        }
+                    }
                 }
                 Ok(Output::Event(event)) => self.event(event),
             }
@@ -1194,11 +1244,11 @@ impl Session {
                 };
                 // Late media is worthless: drop rather than queue without bound.
                 // A dropped frame leaves a sequence gap that viewers detect.
-                if encoded.is_ok_and(|unit| tx.try_send(unit).is_err()) && *kind == Kind::Video {
+                if !encoded.is_ok_and(|unit| tx.try_send(unit).is_ok()) && *kind == Kind::Video {
                     repair = true;
                 }
-                if repair {
-                    self.request_keyframe(data.mid);
+                if repair && !self.pending_repair.contains(&data.mid) {
+                    self.pending_repair.push(data.mid);
                 }
             }
             Event::KeyframeRequest(request) => {
@@ -1306,19 +1356,30 @@ impl Session {
 async fn drive(socket: UdpSocket, config: RtcConfig, mut commands: mpsc::Receiver<Command>) {
     let mut sessions: HashMap<u64, Session> = HashMap::new();
     let mut peer_index: HashMap<SocketAddr, u64> = HashMap::new();
-    let mut dirty: HashSet<u64> = HashSet::new();
     let mut buffer = vec![0u8; UDP_BUFFER];
     let mut next_housekeeping = Instant::now() + HOUSEKEEPING;
 
-    let handle_datagram = |buf: &[u8],
-                           source: SocketAddr,
-                           now: Instant,
-                           sessions: &mut HashMap<u64, Session>,
-                           peer_index: &mut HashMap<SocketAddr, u64>,
-                           dirty: &mut HashSet<u64>| {
-        let Ok(contents) = buf.try_into() else {
-            return;
+    let remove =
+        |id, sessions: &mut HashMap<u64, Session>, peers: &mut HashMap<SocketAddr, u64>| {
+            if let Some(mut session) = sessions.remove(&id) {
+                session.finish(&socket);
+                peers.retain(|_, owner| *owner != id);
+            }
         };
+    let drain = |id, sessions: &mut HashMap<u64, Session>, peers: &mut HashMap<SocketAddr, u64>| {
+        if let Some(session) = sessions.get_mut(&id) {
+            session.drain(&socket);
+            if session.dead || !session.rtc.is_alive() {
+                remove(id, sessions, peers);
+            }
+        }
+    };
+    let handle_datagram = |buf: &[u8],
+                           source,
+                           sessions: &mut HashMap<u64, Session>,
+                           peers: &mut HashMap<SocketAddr, u64>| {
+        let now = Instant::now();
+        let Ok(contents) = buf.try_into() else { return };
         let input = Input::Receive(
             now,
             Receive {
@@ -1328,65 +1389,57 @@ async fn drive(socket: UdpSocket, config: RtcConfig, mut commands: mpsc::Receive
                 contents,
             },
         );
-        if let Some(&id) = peer_index.get(&source)
-            && let Some(session) = sessions.get_mut(&id)
-            && session.rtc.accepts(&input)
-        {
+        let owner = peers
+            .get(&source)
+            .copied()
+            .filter(|id| sessions.get(id).is_some_and(|s| s.rtc.accepts(&input)))
+            .or_else(|| {
+                sessions
+                    .iter()
+                    .find(|(_, s)| s.rtc.accepts(&input))
+                    .map(|(&id, _)| id)
+            });
+        if let Some(id) = owner {
+            let session = sessions.get_mut(&id).unwrap();
+            peers.insert(source, id);
             session.last_input = now;
             if session.rtc.handle_input(input).is_err() {
-                session.dead = true;
-            }
-            dirty.insert(id);
-            return;
-        }
-        if let Some((&id, session)) = sessions.iter_mut().find(|(_, s)| s.rtc.accepts(&input)) {
-            peer_index.insert(source, id);
-            session.last_input = now;
-            if session.rtc.handle_input(input).is_err() {
-                session.dead = true;
-            }
-            dirty.insert(id);
-        }
-    };
-
-    let handle_command = |cmd: Command,
-                          sessions: &mut HashMap<u64, Session>,
-                          peer_index: &mut HashMap<SocketAddr, u64>,
-                          dirty: &mut HashSet<u64>,
-                          socket: &UdpSocket| {
-        match cmd {
-            Command::Add(session) => {
-                let id = session.id;
-                sessions.insert(id, *session);
-                dirty.insert(id);
-            }
-            Command::Media { id, media } => {
-                if let Some(session) = sessions.get_mut(&id) {
-                    session.send(media);
-                    dirty.insert(id);
-                }
-            }
-            Command::Target { id, mid, kbps } => {
-                if let Some(session) = sessions.get_mut(&id) {
-                    session.set_target(mid, kbps);
-                    dirty.insert(id);
-                }
-            }
-            Command::Keyframe { id, mid } => {
-                if let Some(session) = sessions.get_mut(&id) {
-                    session.request_keyframe(mid);
-                    dirty.insert(id);
-                }
-            }
-            Command::Close { id } => {
-                if let Some(mut session) = sessions.remove(&id) {
-                    session.finish(socket);
-                }
-                peer_index.retain(|_, v| *v != id);
-                dirty.remove(&id);
+                remove(id, sessions, peers);
+            } else {
+                drain(id, sessions, peers);
             }
         }
     };
+    let handle_command =
+        |cmd, sessions: &mut HashMap<u64, Session>, peers: &mut HashMap<SocketAddr, u64>| {
+            let id = match cmd {
+                Command::Add(session) => {
+                    let id = session.id;
+                    sessions.insert(id, *session);
+                    id
+                }
+                Command::Media { id, media } => {
+                    if let Some(s) = sessions.get_mut(&id) {
+                        s.send(media);
+                    }
+                    id
+                }
+                Command::Target { id, mid, kbps } => {
+                    if let Some(s) = sessions.get_mut(&id) {
+                        s.set_target(mid, kbps);
+                    }
+                    id
+                }
+                Command::Keyframe { id, mid } => {
+                    if let Some(s) = sessions.get_mut(&id) {
+                        s.request_keyframe(mid);
+                    }
+                    id
+                }
+                Command::Close { id } => return remove(id, sessions, peers),
+            };
+            drain(id, sessions, peers);
+        };
 
     loop {
         let now = Instant::now();
@@ -1394,34 +1447,14 @@ async fn drive(socket: UdpSocket, config: RtcConfig, mut commands: mpsc::Receive
         if full_sweep {
             next_housekeeping = now + HOUSEKEEPING;
         }
-        let mut dead_ids = Vec::new();
-        if full_sweep {
-            for (&id, s) in sessions.iter_mut() {
-                if !s.pump(&socket, &config) {
-                    dead_ids.push(id);
-                }
+        sessions.retain(|id, session| {
+            if (full_sweep || session.next <= now) && !session.pump(&socket, &config) {
+                session.finish(&socket);
+                peer_index.retain(|_, owner| owner != id);
+                return false;
             }
-            dirty.clear();
-        } else {
-            for (&id, s) in sessions.iter() {
-                if s.next <= now {
-                    dirty.insert(id);
-                }
-            }
-            for id in dirty.drain() {
-                if let Some(s) = sessions.get_mut(&id)
-                    && !s.pump(&socket, &config)
-                {
-                    dead_ids.push(id);
-                }
-            }
-        }
-        for id in dead_ids {
-            if let Some(mut s) = sessions.remove(&id) {
-                s.finish(&socket);
-            }
-            peer_index.retain(|_, v| *v != id);
-        }
+            true
+        });
 
         let now = Instant::now();
         let wake = sessions
@@ -1450,37 +1483,21 @@ async fn drive(socket: UdpSocket, config: RtcConfig, mut commands: mpsc::Receive
             Step::Stop => break,
             Step::Timer => {}
             Step::Datagram(n, source) => {
-                let now = Instant::now();
-                handle_datagram(
-                    &buffer[..n],
-                    source,
-                    now,
-                    &mut sessions,
-                    &mut peer_index,
-                    &mut dirty,
-                );
-                // Batch-drain ready UDP packets before pumping sessions.
+                handle_datagram(&buffer[..n], source, &mut sessions, &mut peer_index);
                 for _ in 1..BATCH_LIMIT {
                     match socket.try_recv_from(&mut buffer) {
-                        Ok((n, src)) => handle_datagram(
-                            &buffer[..n],
-                            src,
-                            now,
-                            &mut sessions,
-                            &mut peer_index,
-                            &mut dirty,
-                        ),
+                        Ok((n, src)) => {
+                            handle_datagram(&buffer[..n], src, &mut sessions, &mut peer_index)
+                        }
                         Err(_) => break,
                     }
                 }
             }
             Step::Command(cmd) => {
-                handle_command(cmd, &mut sessions, &mut peer_index, &mut dirty, &socket);
+                handle_command(cmd, &mut sessions, &mut peer_index);
                 for _ in 1..BATCH_LIMIT {
                     match commands.try_recv() {
-                        Ok(c) => {
-                            handle_command(c, &mut sessions, &mut peer_index, &mut dirty, &socket)
-                        }
+                        Ok(c) => handle_command(c, &mut sessions, &mut peer_index),
                         Err(_) => break,
                     }
                 }
@@ -1971,6 +1988,53 @@ mod tests {
     }
 
     #[test]
+    fn h264_level_52_offer_negotiates_all_profiles_and_packetization_modes() {
+        let mut config = str0m::RtcConfig::new()
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .clear_codecs();
+        for (i, profile) in [0x640034, 0x4d0034, 0x42e034, 0x420034]
+            .into_iter()
+            .enumerate()
+        {
+            for mode in [false, true] {
+                let pt = 96 + i as u8 * 4 + u8::from(mode) * 2;
+                config
+                    .codec_config()
+                    .add_h264(pt.into(), Some((pt + 1).into()), mode, profile);
+            }
+        }
+        let mut browser = config.build(Instant::now());
+        let addr = "127.0.0.1:9000".parse().unwrap();
+        browser.add_local_candidate(Candidate::host(addr, "udp").unwrap());
+        let mut api = browser.sdp_api();
+        let mid = api.add_media(MediaKind::Video, Flow::SendOnly, None, None, None);
+        let (offer, _) = api.apply().unwrap();
+        let tracks = [TrackMap {
+            mid: mid.to_string(),
+            track: 1,
+            generation: None,
+            direction: Direction::Publish,
+            kind: Kind::Video,
+            codec: Some(Codec::H264),
+            audio_source: None,
+        }];
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let mut session = Session::new(1, permit, &tracks);
+        let answer = session.negotiate(addr, offer, &tracks, None).unwrap();
+        for profile in ["640034", "4d0034", "42e034", "420034"] {
+            for mode in [0, 1] {
+                assert!(
+                    answer
+                        .lines()
+                        .any(|line| line.contains(&format!("profile-level-id={profile}"))
+                            && line.contains(&format!("packetization-mode={mode}"))),
+                    "{answer}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sdp_tuning_inserts_vp8_fmtp_before_candidates_in_the_last_section() {
         let tracks = [TrackMap {
             mid: "1".into(),
@@ -1999,7 +2063,7 @@ mod tests {
             assert!(tuned.ends_with("\r\n"));
             let mut expected = lines[..9].to_vec();
             expected.insert(5, "b=AS:100000");
-            expected.insert(8, "a=fmtp:96 x-google-start-bitrate=15000;x-google-min-bitrate=4000;x-google-max-bitrate=100000");
+            expected.insert(8, "a=fmtp:96 x-google-start-bitrate=8000;x-google-min-bitrate=1500;x-google-max-bitrate=100000");
             expected.push("");
             assert_eq!(tuned, expected.join("\r\n"));
         }
@@ -2041,7 +2105,7 @@ mod tests {
         assert!(tuned.contains("maxaveragebitrate=128000"));
         assert!(tuned.contains("stereo=1;sprop-stereo=1;maxaveragebitrate=192000"));
         assert!(tuned.contains("b=AS:100000\r\n"));
-        assert!(tuned.contains("a=fmtp:96 profile=0;x-google-start-bitrate=15000;x-google-min-bitrate=4000;x-google-max-bitrate=100000"));
+        assert!(tuned.contains("a=fmtp:96 profile=0;x-google-start-bitrate=8000;x-google-min-bitrate=1500;x-google-max-bitrate=100000"));
 
         let budgeted = tune_sdp(sdp, &tracks, Some(2_000));
         assert!(budgeted.contains("b=AS:2000\r\n"));
@@ -2049,6 +2113,6 @@ mod tests {
 
         let uhd = tune_sdp(sdp, &tracks, Some(30_000));
         assert!(uhd.contains("b=AS:30000\r\n"));
-        assert!(uhd.contains("a=fmtp:96 profile=0;x-google-start-bitrate=15000;x-google-min-bitrate=6000;x-google-max-bitrate=30000"));
+        assert!(uhd.contains("a=fmtp:96 profile=0;x-google-start-bitrate=8000;x-google-min-bitrate=1500;x-google-max-bitrate=30000"));
     }
 }

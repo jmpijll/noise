@@ -89,6 +89,8 @@ pub struct ShareRateControl {
     pub mode: ShareRateMode,
     /// Optional subscriber for active encoder targets and a sender uplink warning.
     pub status: Option<watch::Sender<ShareRateStatus>>,
+    /// Signal that WGC delivered the first picture to the initialized GPU pipeline.
+    pub ready: Option<tokio::sync::oneshot::Sender<()>>,
     /// Identify the selected video to a same-session process-audio publisher.
     pub publication: Option<tokio::sync::oneshot::Sender<crate::client::playback::Publication>>,
 }
@@ -182,8 +184,7 @@ impl SelectedSource {
             joined = join => Arc::new(joined?),
         };
         let close = CloseConnection(publisher.connection.clone());
-        if let (Some(tx), Some(publication)) = (control.publication.take(), publisher.publication())
-        {
+        if let (Some(tx), Some(publication)) = (control.publication.take(), publisher.publication()) {
             let _ = tx.send(publication);
         }
         let granted = control::video_target(&publisher.connection, settings.requested_kbps).await?;
@@ -200,8 +201,9 @@ impl SelectedSource {
         let (tx, mut rx) = mpsc::channel(2);
         let source = self.clone();
         let request = idr.clone();
+        let ready = control.ready.take();
         let worker = tokio::task::spawn_blocking(move || {
-            produce(source, settings, format, rate_rx, request, tx)
+            produce(source, settings, format, rate_rx, request, tx, ready)
         });
         let mut sends = JoinSet::new();
         let mut uplink = Uplink::default();
@@ -387,6 +389,7 @@ fn produce(
     rate: watch::Receiver<u32>,
     idr: Arc<AtomicBool>,
     tx: mpsc::Sender<Output>,
+    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Rates> {
     let _timer_period = super::generated::TimerPeriodGuard::acquire();
     let mut rates = Rates::default();
@@ -450,6 +453,9 @@ fn produce(
                 CaptureEvent::Resized(..) => break,
                 CaptureEvent::Frame(f) => {
                     encoder.retain_frame(&f)?;
+                    if let Some(tx) = ready.take() {
+                        let _ = tx.send(());
+                    }
                     have_picture = true;
                     capture_time_100ns =
                         u64::try_from(f.system_relative_100ns).context("invalid capture clock")?;

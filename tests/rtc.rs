@@ -1159,7 +1159,7 @@ async fn browser_video_rate_follows_the_host_budget() -> Result<()> {
         let feeder = feed_camera(&publisher);
 
         // Nobody watches: keep the startup rate within the host's budget.
-        expect_remb(&mut publisher, 15_000 + 128).await?;
+        expect_remb(&mut publisher, 8_000 + 128).await?;
         // One viewer: the host grants the full request.
         let first = host
             .native(&host.owner_session, json!({"kind":"watch","tracks":[40]}))
@@ -1175,7 +1175,7 @@ async fn browser_video_rate_follows_the_host_budget() -> Result<()> {
         expect_remb(&mut publisher, 20_000 + 128).await?;
         // The last viewer leaves, so the browser returns to its startup rate.
         first.close(0u8.into(), b"leaving");
-        expect_remb(&mut publisher, 15_000 + 128).await?;
+        expect_remb(&mut publisher, 8_000 + 128).await?;
         feeder.abort();
         host.endpoint.close(0u8.into(), b"done");
         Ok(())

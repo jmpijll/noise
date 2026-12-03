@@ -86,10 +86,20 @@ function autoBitrateBps(resolution, fps) {
 }
 
 export class ScreenShare {
-  constructor(store, preferences = { fps: 60, audio: true, bitrate: 0, resolution: 2160, codec: 'auto' }) {
+  constructor(store, preferences = { fps: 60, audio: true, bitrate: 0, resolution: 2160, codec: 'auto' }, getNativeCredentials) {
     this.preferences = preferences;
     this.store = store;
     this.rooms = new Map();
+    this.getNativeCredentials = getNativeCredentials;
+    const desktop = window.__noiseDesktop;
+    if (desktop?.startNativeShare && getNativeCredentials) {
+      desktop.getState().then((state) => {
+        if (store.cancel.signal.aborted) return;
+        this.nativeAvailable = state.nativeShareAvailable === true;
+        this.draw();
+      }).catch(() => {});
+      window.addEventListener('noise-desktop-share', (event) => this.nativeStatus(event.detail), { signal: store.cancel.signal });
+    }
     window.addEventListener('pagehide', () => this.stop(), { signal: store.cancel.signal });
     this.store.cancel.signal.addEventListener('abort', () => this.close(), { once: true });
   }
@@ -120,11 +130,13 @@ export class ScreenShare {
 
   updateControl(channel, control) {
     const current = this.active?.channel === channel;
-    control.title = current ? 'Stop sharing' : 'Share screen';
+    control.title = current ? 'Stop sharing' : this.browserRetry === channel ? 'Choose a screen in the browser' : 'Share screen';
     control.setAttribute('aria-label',control.title);
     control.setAttribute('aria-pressed',String(!!current));
     control.classList.toggle('is-active', !!current);
-    control.disabled = !!(this.active && !current) || !navigator.mediaDevices?.getDisplayMedia || !globalThis.RTCPeerConnection;
+    control.disabled = !!(this.active && !current) ||
+      (!(this.nativeAvailable && this.preferences.nativeGpu !== false) &&
+        (!navigator.mediaDevices?.getDisplayMedia || !globalThis.RTCPeerConnection));
   }
 
   draw() {
@@ -146,6 +158,69 @@ export class ScreenShare {
     this.error = null;
     const active = (this.active = { channel, status: 'Choose what to share…' });
     this.draw();
+    const browserRetry = this.browserRetry === channel;
+    this.browserRetry = null;
+    if (this.nativeAvailable && this.preferences.nativeGpu !== false && !browserRetry) {
+      try {
+        active.status = 'Choose a screen or window (Native NVENC)…';
+        this.draw();
+        const presence = await this.store.host('presence', { channel });
+        if (this.active !== active) return;
+        const [track] = allocateTracks(presence.tracks, 1);
+        active.track = track;
+        active.fps = Number(this.preferences.fps) || 60;
+        const bitrate = Number(this.preferences.bitrate);
+        active.kbps = bitrate ? bitrate * 1000 : Math.round(autoBitrateBps(this.preferences.resolution, active.fps) / 1000);
+        active.nativePending = true;
+        const result = await window.__noiseDesktop.startNativeShare({
+          channel, track, fps: active.fps, kbps: active.kbps, mode: bitrate ? 'manual' : 'auto',
+          color: 'sdr', ...this.getNativeCredentials(),
+        });
+        if (this.active !== active) return;
+        active.nativeId = result.shareId;
+        for (const detail of active.earlyEvents || []) this.nativeStatus(detail);
+        delete active.earlyEvents;
+        return;
+      } catch {
+        if (this.active !== active) return;
+        active.nativePending = false;
+        active.fallback = true;
+      }
+    }
+    await this.startBrowser(active);
+  }
+
+  nativeStatus(detail) {
+    const active = this.active;
+    if (!active?.nativePending || !detail) return;
+    if (active.nativeId == null) {
+      (active.earlyEvents ||= []).push(detail);
+      return;
+    }
+    if (detail.shareId !== active.nativeId) return;
+    if (detail.state === 'ready') {
+      active.nativeReady = true;
+      active.status = `Sharing via Native NVENC AV1 · ${active.fps} fps · ${active.kbps / 1000} Mbps`;
+      this.draw();
+    } else if (['cancelled', 'ended', 'error'].includes(detail.state)) {
+      active.nativePending = false;
+      if (detail.state === 'cancelled' || (detail.state === 'ended' && active.nativeReady)) {
+        this.stop();
+      } else if (active.nativeReady) {
+        this.failed(active, Error(detail.message || 'Native capture ended.'));
+      } else {
+        active.fallback = true;
+        void this.startBrowser(active);
+      }
+    }
+  }
+
+  async startBrowser(active) {
+    const { channel } = active;
+    if (active.fallback) {
+      active.status = 'Choose what to share in the browser…';
+      this.draw();
+    }
     try {
       const res = resolutionConstraints(this.preferences.resolution);
       const fps = Number(this.preferences.fps) || 60;
@@ -165,13 +240,6 @@ export class ScreenShare {
         [audio] = stream.getAudioTracks();
       if (!video || video.readyState === 'ended')
         throw Error('There is no active picture to share.');
-      // Real getDisplayMedia() tracks default to WebRTC's "detail" (screensharing)
-      // mode, which caps FPS/bitrate on 3D games and enables 2-layer temporal SVC.
-      // Hint "motion" for 60/120 fps shares to unlock full-rate hardware encoding
-      // while degradationPreference='maintain-resolution' preserves native sharpness.
-      try {
-        if ('contentHint' in video) video.contentHint = fps >= 60 ? 'motion' : 'detail';
-      } catch {}
       video.onended = () => this.stop();
       if (audio)
         audio.onended = () => {
@@ -184,6 +252,7 @@ export class ScreenShare {
       const presence = await this.store.host('presence', { channel });
       if (this.active !== active) return;
       const [v, a] = allocateTracks(presence.tracks, audio ? 2 : 1);
+      active.track = v;
       const maxBitrate = this.preferences.bitrate
         ? this.preferences.bitrate * 1_000_000
         : autoBitrateBps(this.preferences.resolution, fps);
@@ -255,7 +324,13 @@ export class ScreenShare {
       }
       if (lastErr) throw lastErr;
     } catch (e) {
-      this.failed(active, e);
+      if (active.fallback && !active.stream && e.name === 'InvalidStateError' && this.active === active) {
+        // Chromium can require a fresh click after the native picker used up transient activation.
+        this.browserRetry = channel;
+        this.failed(active, Error('Select Share screen to open the browser picker.'));
+      } else {
+        this.failed(active, e);
+      }
     }
   }
 
@@ -271,41 +346,49 @@ export class ScreenShare {
   // bitrate, hardware/software encoder status, and any CPU/bandwidth throttling.
   watchQuality(active) {
     clearInterval(active.qualityTimer);
-    let prevBytes = 0, prevTs = 0;
+    let previous;
     active.qualityTimer = setInterval(async () => {
       const pc = active.peer?.pc;
       if (this.active !== active || !pc) return;
       try {
         const report = await pc.getStats();
-        let outbound = null;
-        report.forEach((s) => {
-          if (s.type === 'outbound-rtp' && s.kind === 'video') outbound = s;
-        });
-        if (this.active !== active || !outbound) return;
+        if (this.active !== active || pc !== active.peer?.pc) return;
+        const stats = Array.from(report.values());
+        const outbound = stats.find((s) => s.type === 'outbound-rtp' && s.kind === 'video' && !s.isRemote);
+        if (!outbound || (previous?.id === outbound.id && previous.timestamp >= outbound.timestamp)) return;
+        const source = report.get(outbound.mediaSourceId) || stats.find((s) => s.type === 'media-source' && s.kind === 'video');
+        const transport = report.get(outbound.transportId);
+        const pair = report.get(transport?.selectedCandidatePairId);
+        const remote = report.get(outbound.remoteId) ||
+          stats.find((s) => s.type === 'remote-inbound-rtp' && s.kind === 'video' && s.localId === outbound.id);
+        const prev = previous?.id === outbound.id ? previous : {};
+        previous = outbound;
+        const dt = outbound.timestamp - prev.timestamp;
+        const frames = outbound.framesEncoded - prev.framesEncoded;
+        const bytes = outbound.bytesSent - prev.bytesSent;
+        const mbps = dt > 0 && bytes >= 0 ? bytes * 8 / (dt * 1000) : NaN;
+        const encMs = frames > 0 ? (outbound.totalEncodeTime - prev.totalEncodeTime) * 1000 / frames : NaN;
+        const fps = outbound.framesPerSecond ?? (dt > 0 ? frames * 1000 / dt : NaN);
+        const fmt = (n, digits = 0) => Number.isFinite(n) ? n.toFixed(digits) : '—';
+        const impl = outbound.encoderImplementation || '';
+        const efficient = outbound.powerEfficientEncoder;
+        const tag = efficient === true || /nvenc|videotoolbox|accelerator|quick.?sync/i.test(impl) ? ' HW'
+          : efficient === false || /libvpx|libaom|openh264|software/i.test(impl) ? ' SW' : '';
+        const summary = [
+          outbound.frameHeight && `${outbound.frameHeight}p${fmt(fps)}`,
+          active.codec && active.codec.toUpperCase() + tag,
+          Number.isFinite(mbps) && `${fmt(mbps, 1)} Mbps`,
+        ].filter(Boolean).join(' · ');
         const reason = outbound.qualityLimitationReason;
-        const limit = reason === 'cpu' || reason === 'bandwidth' ? reason : null;
-        const w = outbound.frameWidth || 0;
-        const h = outbound.frameHeight || 0;
-        const fps = outbound.framesPerSecond ? Math.round(outbound.framesPerSecond) : 0;
-        let mbps = '';
-        if (typeof outbound.bytesSent === 'number') {
-          if (prevTs > 0 && outbound.timestamp > prevTs) {
-            mbps = (((outbound.bytesSent - prevBytes) * 8) / ((outbound.timestamp - prevTs) * 1000)).toFixed(1) + ' Mbps';
-          }
-          prevBytes = outbound.bytesSent;
-          prevTs = outbound.timestamp;
-        }
-        const impl = String(outbound.encoderImplementation || '').toLowerCase();
-        const hwTag = !impl ? ''
-          : (impl.includes('libvpx') || impl.includes('libaom') || impl.includes('openh264') || impl.includes('software')) ? ' SW' : ' HW';
-        const parts = [];
-        if (w && h) parts.push(`${h}p${fps || ''}`);
-        if (active.codec) parts.push(active.codec.toUpperCase() + hwTag);
-        if (mbps) parts.push(mbps);
-        const summary = parts.join(' · ');
-        if (limit === (active.limit ?? null) && summary === (active.statsSummary || '')) return;
-        active.limit = limit;
+        active.limit = reason === 'cpu' || reason === 'bandwidth' ? reason : null;
         active.statsSummary = summary;
+        active.diagnostics = [
+          `Capture ${fmt(source?.framesPerSecond)} fps · Encoded ${fmt(fps)} fps · ${fmt(outbound.frameWidth)}×${fmt(outbound.frameHeight)}`,
+          `Encoder ${impl || '—'}${tag} · ${fmt(encMs, 2)} ms/frame · Limitation ${reason || '—'}`,
+          `Payload ${fmt(mbps, 1)} Mbps · Target ${fmt(outbound.targetBitrate / 1e6, 1)} Mbps`,
+          `BWE ${fmt(pair?.availableOutgoingBitrate / 1e6, 1)} Mbps · RTT ${fmt(pair?.currentRoundTripTime * 1000)} ms`,
+          `Remote loss ${fmt(remote?.fractionLost * 100, 2)}% · ${fmt(remote?.packetsLost)} packets lost`,
+        ].join('\n');
         active.status = this.sharingStatus(active);
         this.draw();
       } catch (error) {
@@ -331,6 +414,7 @@ export class ScreenShare {
   stop() {
     const active = this.active;
     this.active = null;
+    if (active?.nativePending) window.__noiseDesktop.stopNativeShare().catch(() => {});
     clearInterval(active?.qualityTimer);
     active?.peer?.close();
     for (const t of active?.stream?.getTracks() || []) {

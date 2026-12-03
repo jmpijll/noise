@@ -1864,7 +1864,7 @@ async function connect(token, pin) {
     if (store === current && navigator.onLine && !pageHidden) refresh();
   };
   media.setVolumes(settings.prefs);
-  share = new ScreenShare(current, settings.prefs);
+  share = new ScreenShare(current, settings.prefs, () => ({ pin: current.pin, session: token }));
   share.onStateChange = () => {
     if (store === current) {
       media.drawStage();

@@ -15,6 +15,7 @@ use crate::{identity, transport};
 pub struct Login {
     pub address: String,
     pub pin: String,
+    #[serde(default)]
     pub invite_hash: String,
     pub session: String,
     #[serde(default)]

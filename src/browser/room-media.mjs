@@ -1028,7 +1028,7 @@ export class RoomMedia {
         (isSelf && this.call?.channel === room.channel && this.call.connected);
       if (!inRoom) continue;
       const isStreaming = room.tracks.some((t) => t.kind === 'video' && t.rendition_of == null && t.member_id === memberId) ||
-        (isSelf && this.screenShare?.active?.channel === room.channel && !!this.screenShare?.active?.stream);
+        (isSelf && this.screenShare?.active?.channel === room.channel && !!(this.screenShare.active.stream || this.screenShare.active.nativeReady));
       const hasMic = room.tracks.some((t) => t.kind === 'audio' && t.audio_kind === 'microphone' && t.member_id === memberId);
       return {
         channelId: room.channel,
@@ -1043,7 +1043,7 @@ export class RoomMedia {
       return {
         channelId: this.call.channel,
         roomName: this.call.name,
-        isStreaming: this.screenShare?.active?.channel === this.call.channel && !!this.screenShare?.active?.stream,
+        isStreaming: this.screenShare?.active?.channel === this.call.channel && !!(this.screenShare.active.stream || this.screenShare.active.nativeReady),
         isDeafened: !!this.deafened,
         isMuted: !!(this.call.muted || this.deafened),
         isListening: !!this.call.listening,
@@ -1276,7 +1276,7 @@ export class RoomMedia {
       const name = room.members.get(id) || 'Member';
       const isSelf = id === this.memberId;
       const isStreaming = videos.some(t => t.member_id === id) ||
-        (isSelf && this.screenShare?.active?.channel === room.channel && !!this.screenShare?.active?.stream);
+        (isSelf && this.screenShare?.active?.channel === room.channel && !!(this.screenShare.active.stream || this.screenShare.active.nativeReady));
       const hasMic = room.tracks.some(t => t.kind === 'audio' && t.audio_kind === 'microphone' && t.member_id === id);
       const isDeafened = isSelf && !!this.deafened;
       const isMuted = isSelf && !!(this.call?.muted || this.deafened);
@@ -1959,6 +1959,7 @@ export class RoomMedia {
   endCall() {
     const call = this.call;
     if (!call) return;
+    if (this.screenShare?.active?.channel === call.channel) this.screenShare.stop();
     const wasConnected = call.connected;
     this.call = null;
     this.stopSpeakingMonitor();
@@ -2105,9 +2106,10 @@ export class RoomMedia {
             }
             const limit = qualityLimit(outbound);
             if (limit) lines.push(`Limited by: ${limit}`);
-            if (track.member_id === this.memberId && this.screenShare?.active?.channel === channel) {
-              if (this.screenShare.active.statsSummary) lines.push(`Send: ${this.screenShare.active.statsSummary}`);
-              if (this.screenShare.active.limit) lines.push(`Your share limited by: ${this.screenShare.active.limit === 'cpu' ? 'CPU' : 'bandwidth'}`);
+            const ownShare = this.screenShare?.active;
+            if (track.member_id === this.memberId && ownShare?.channel === channel && ownShare.track === track.track) {
+              if (ownShare.statsSummary) lines.push(`Send: ${ownShare.statsSummary}`);
+              if (ownShare.diagnostics) lines.push(ownShare.diagnostics);
             }
             statsBox.textContent = lines.length ? lines.join('\n') : 'Collecting stats…';
           } catch (error) {

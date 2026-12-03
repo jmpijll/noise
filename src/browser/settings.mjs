@@ -2,7 +2,7 @@ import { renderInviteManagement } from './invite-management.mjs';
 import { createMicTester, syncRangeFill } from './room-media.mjs';
 import { uploadSoundboardClip, formatDuration } from './extras.mjs';
 const $ = (id) => document.getElementById(id);
-const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, fps: 60, bitrate: 0, audio: true, resolution: 2160, codec: 'auto' };
+const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, fps: 60, bitrate: 0, audio: true, resolution: 2160, codec: 'auto', nativeGpu: true };
 const prefsKey = 'noise.web.media.v1';
 
 function loadPrefs() {
@@ -20,6 +20,7 @@ function loadPrefs() {
   if ([0, 5, 10, 25, 50, 100].includes(prefs?.bitrate)) result.bitrate = prefs.bitrate;
   if ([720, 1080, 1440, 2160].includes(prefs?.resolution)) result.resolution = prefs.resolution;
   if (['auto', 'av1', 'h265', 'h264', 'vp9', 'vp8'].includes(prefs?.codec)) result.codec = prefs.codec;
+  if (typeof prefs?.nativeGpu === 'boolean') result.nativeGpu = prefs.nativeGpu;
   if (typeof prefs?.audio === 'boolean') result.audio = prefs.audio;
   result.joinMode = ['mic','listen','setup'].includes(prefs?.joinMode) ? prefs.joinMode : 'mic';
   result.inputId = typeof prefs?.inputId === 'string' ? prefs.inputId : '';
@@ -409,14 +410,14 @@ export class Settings {
       if (labelEl) labelEl.textContent = entry[1] + ' · ' + value + '%';
       syncRangeFill($(id));
     };
-    for (const [id, key] of Object.entries({ 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio' })) {
+    for (const [id, key] of Object.entries({ 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio', 'share-native-gpu': 'nativeGpu' })) {
       const el = $(id);
       if (!el) continue;
-      if (key === 'audio' || key === 'chimes') el.checked = !!this.prefs[key];
+      if (el.type === 'checkbox') el.checked = !!this.prefs[key];
       else el.value = String(this.prefs[key]);
       updateVolumeReadout(id, el.value);
       const applyPref = () => {
-        this.prefs[key] = (key === 'audio' || key === 'chimes') ? el.checked : key === 'codec' ? el.value : Number(el.value);
+        this.prefs[key] = (el.type === 'checkbox') ? el.checked : key === 'codec' ? el.value : Number(el.value);
         try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); } catch {}
         updateVolumeReadout(id, el.value);
         media.setVolumes(this.prefs);
@@ -773,6 +774,7 @@ export class Settings {
     const prefs = state?.prefs && typeof state.prefs === 'object' ? { ...state, ...state.prefs } : state;
     if (!prefs || typeof prefs !== 'object') return;
     this.desktop = { ...(this.desktop || {}), ...prefs };
+    $('share-native-gpu').parentElement.hidden = this.desktop.nativeShareAvailable !== true;
     for (const input of document.querySelectorAll('[data-desktop-pref]')) {
       const value = this.desktop[input.dataset.desktopPref];
       if (typeof value === 'boolean') input.checked = value;

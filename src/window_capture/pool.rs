@@ -849,7 +849,34 @@ fn verify_geometry(hwnd: HWND, width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "native-nvidia")]
+fn cuda_adapter() -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let luid = crate::native_video::adapter_luid().ok()?;
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    for index in 0.. {
+        let adapter = unsafe { factory.EnumAdapters1(index) }.ok()?;
+        let id = unsafe { adapter.GetDesc1() }.ok()?.AdapterLuid;
+        if ((i64::from(id.HighPart) << 32) | i64::from(id.LowPart)) == luid {
+            return adapter.cast().ok();
+        }
+    }
+    None
+}
+
 pub(super) fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    #[cfg(feature = "native-nvidia")]
+    if let Some(adapter) = cuda_adapter()
+        && let Ok(device) = create_on_adapter(Some(&adapter))
+    {
+        return Ok(device);
+    }
+    create_on_adapter(None)
+}
+
+fn create_on_adapter(
+    adapter: Option<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let levels = [
         D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
@@ -861,8 +888,12 @@ pub(super) fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     // SAFETY: standard hardware device creation with out-pointers to locals.
     unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter,
+            if adapter.is_some() {
+                windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN
+            } else {
+                D3D_DRIVER_TYPE_HARDWARE
+            },
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&levels),

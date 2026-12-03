@@ -11,6 +11,24 @@ pub(super) fn check(code: CUresult, operation: &str) -> Result<()> {
     Ok(())
 }
 
+/// Windows DXGI identifier for the same CUDA ordinal used by the encoder.
+#[cfg(feature = "windows-capture")]
+pub(crate) fn adapter_luid() -> Result<i64> {
+    let api = mini_cuda::require_driver()?;
+    let mut device = 0;
+    let mut luid = [0; 8];
+    let mut mask = 0;
+    unsafe {
+        check((api.cuInit)(0), "cuInit")?;
+        check((api.cuDeviceGet)(&mut device, 0), "cuDeviceGet")?;
+        check(
+            (api.cuDeviceGetLuid)(luid.as_mut_ptr(), &mut mask, device),
+            "cuDeviceGetLuid",
+        )?;
+    }
+    Ok(i64::from_le_bytes(luid))
+}
+
 pub(super) struct Primary {
     pub(super) api: &'static DriverApi,
     device: i32,

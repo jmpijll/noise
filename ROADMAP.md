@@ -4,6 +4,15 @@
 
 Maximum performance, highest audio/video quality, and lowest possible latency — with dynamic adaptive defaults.
 
+## v1.4.4 — Released
+
+### `str0m` TWCC/Drain Fix, H.264 Level 5.2, Full Capture/BWE Diagnostics & Native NVENC AV1 Desktop Sharing
+
+- [x] **Fixed `str0m` run-loop contract, per-datagram TWCC timestamps, UDP send error accounting & oversize-frame repair** ([src/rtc.rs](src/rtc.rs)): every received UDP datagram gets its own `Instant::now()` (fixing zero-span TWCC bursts that caused Chromium GCC probe rejection), each `Rtc` mutation drains to `Output::Timeout` before the next, `try_send_to` errors are counted with rate-limited warnings, and oversize frames trigger keyframe repair instead of silently dropping
+- [x] **Upgraded server H.264 SDP advertisement from Level 3.1 → Level 5.2** ([src/rtc.rs](src/rtc.rs)): advertises High/Main/Constrained-Baseline/Baseline Level 5.2 (`0x640034` / `0x4d0034` / `0x42e034` / `0x420034`) with RTX for proper 4K60/120 negotiation, and sets balanced SDP hints (`8 Mbps` start, `1.5 Mbps` floor, `30–40 Mbps` max + `b=AS:`)
+- [x] **Reverted `contentHint = 'motion'` 2 fps collapse & upgraded live Stats diagnostics** ([src/browser/screen-share.mjs](src/browser/screen-share.mjs), [src/browser/room-media.mjs](src/browser/room-media.mjs)): removed the `'motion'` hint that triggered WebRTC's webcam QP scaler under `maintain-resolution`, while keeping `L1T1` and adding capture FPS, encoded FPS, encode ms/frame, selected-pair BWE Mbps, RTT, and remote packet loss to the self-view Stats overlay
+- [x] **Wired native zero-copy GPU WGC + CUDA + NVENC AV1 sharing into `Noise.exe`** ([src/desktop/native_share.rs](src/desktop/native_share.rs), [src/desktop/mod.rs](src/desktop/mod.rs), [src/bin/probe/share_picker.rs](src/bin/probe/share_picker.rs), [src/window_capture/pool.rs](src/window_capture/pool.rs), [src/browser/screen-share.mjs](src/browser/screen-share.mjs)): Windows Desktop now defaults to native GPU capture (`Native GPU capture (NVENC AV1)` toggle in Settings) using stdin-only credentials (never written to disk), LUID-matched NVIDIA adapter selection on dual-GPU PCs, clean child teardown on stop/exit, and automatic fallback to browser `getDisplayMedia()` when unsupported
+
 ## v1.4.3 — Released
 
 ### High-FPS 4K60/120 Game-Share Bitrate Unlock & H.264/H.265/VP9 Relay Keyframe Priority

@@ -83,7 +83,24 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             "share-picker <membership> <channel> <video-track> <sdr|hdr> <fps> <kbps> <auto|manual> [audio-track process-id]"
         );
     };
-    let login = Login::load(Path::new(member))?;
+    let login = if member == "-" {
+        use std::io::{BufRead, Read};
+        // Stdin owns its shared line buffer. The command reader can consume any
+        // bytes already buffered after the login line.
+        let mut line = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(4097)
+            .read_until(b'\n', &mut line)?;
+        ensure!(
+            line.len() <= 4096 && line.ends_with(b"\n"),
+            "invalid stdin login line"
+        );
+        serde_json::from_slice::<Login>(&line)
+            .map_err(|_| anyhow::anyhow!("invalid stdin login JSON"))?
+    } else {
+        Login::load(Path::new(member))?
+    };
     fn number<T: std::str::FromStr>(v: &OsString) -> Result<T> {
         v.to_str()
             .and_then(|s| s.parse().ok())
@@ -124,10 +141,13 @@ pub async fn run(args: &[OsString]) -> Result<()> {
     }
     let _apartment = Apartment;
     let mut commands = super::audio::desktop_commands();
+    println!("picking");
     let Some(source) = pick(&mut commands).await? else {
+        println!("cancelled");
         return Ok(());
     };
     let (stop, cancelled) = watch::channel(false);
+    let (ready, initialized) = oneshot::channel();
     let (announce, announced) = oneshot::channel();
     let sharing = source.publish_with_control(
         &login,
@@ -139,15 +159,17 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             mode,
             status: None,
             publication: Some(announce),
+            ready: Some(ready),
         },
     );
     tokio::pin!(sharing);
     let sound = async {
-        let publication = announced
-            .await
-            .context("video ended before audio could start")?;
+        if initialized.await.is_err() {
+            return Ok(());
+        }
         println!("ready");
         if let Some((track, pid)) = game {
+            let publication = announced.await.context("missing game audio publication")?;
             native_audio::publish_game(
                 &login,
                 channel,
