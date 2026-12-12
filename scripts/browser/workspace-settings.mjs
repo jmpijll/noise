@@ -200,7 +200,7 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
   await click(owner, '#open-settings');
   await click(owner, '[data-page=server]');
   await waitFor(owner, 'server settings entry', q('[data-settings=server]') + '.checkVisibility()');
-  await checkPrivateRole(owner, member, {click, waitFor, until, submit, saved});
+  await checkPrivateRole(owner, member, {click, waitFor, until, nudged, submit, saved});
   await click(owner, '#settings-close');
   await click(member, '#open-settings');
   await click(member, '#profile-default');
@@ -215,7 +215,7 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
   console.log('Passed signed-in profile and avatar, channel sections and icons, owner/member settings, theme persistence and oversized-file feedback.');
 }
 
-async function checkPrivateRole(owner, member, {click, waitFor, until, submit, saved}) {
+async function checkPrivateRole(owner, member, {click, waitFor, until, nudged, submit, saved}) {
   await setValue(owner, '#channel-create-name', 'Private studio');
   await click(owner, '#channel-private');
   await submit(owner, '#channel-form');
@@ -237,13 +237,16 @@ async function checkPrivateRole(owner, member, {click, waitFor, until, submit, s
   };
   await selectByLabel('[data-ctl="role:add-member"]', 'Indigo Pilot');
   await click(owner, '[data-ctl="role:add"]');
-  // Members are grouped by activity; a custom role shows on the member's row.
-  await until('member row shows the assigned role', async () => {
+  // Verify the mutation on the owner's side, then read the online roster.
+  // Role labels come from online_members on heartbeat. Use the same refresh
+  // as the other roster checks. Access grants below still require events.
+  await waitFor(owner, 'owner sees the role holder', "Array.from(document.querySelectorAll('.role-holders .role-chip')).some(el => el.textContent.includes('Indigo Pilot'))");
+  await nudged(member, 'member row shows the assigned role', async () => {
     return member.evaluate(`Array.from(document.querySelectorAll('.member-group')).some(g =>
       g.querySelector('h3').textContent === 'Online' && Array.from(g.querySelectorAll('.member')).some(m =>
         m.lastChild.textContent === 'Indigo Pilot' && m.querySelector('.member-activity')?.textContent === 'Studio editors')) &&
       Array.from(document.querySelectorAll('#online-members .member')).filter(m => m.textContent.includes('Indigo Pilot')).length === 1`);
-  }, 30000);
+  });
   // The private channel's permissions: the role may see it, then not.
   await click(owner, '[data-page=server]');
   await setValue(owner, '#manage-channel', channelId);
