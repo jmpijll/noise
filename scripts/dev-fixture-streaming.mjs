@@ -256,7 +256,7 @@ export function streamingFixture(h,voice) {
 
 // Material used by the desktop simulator, sourced from the reference art.
 export function bridgeScript() {
-  const art = fs.readFileSync(new URL('../docs/ux-hillclimb/mockup.src.html',import.meta.url),'utf8');
+  const art = fs.readFileSync(new URL('./browser/stream-fixture.svg',import.meta.url),'utf8');
   const start = art.indexOf('<linearGradient id="sky"'), end = art.indexOf('</defs>',start);
   return '(' + installBridge.toString() + ')(' + JSON.stringify(art.slice(start,end)) + ',__STREAM_FIXTURE_ORIGIN__);\n';
 }
