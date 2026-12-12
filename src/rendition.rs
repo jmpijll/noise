@@ -654,7 +654,7 @@ impl<'a> Worker<'a> {
                     }
                 }
                 Some((generation, pts, payload)) = out_rx.recv() => {
-                    self.publish_frame(generation, pts, payload, &mut sends)?;
+                    self.publish_frame(generation, pts, &payload, &mut sends)?;
                 }
                 Some(_) = sends.join_next(), if !sends.is_empty() => {}
                 Some(_) = requests.join_next(), if !requests.is_empty() => {}
@@ -893,13 +893,13 @@ impl<'a> Worker<'a> {
         &mut self,
         generation: u32,
         pts: u64,
-        payload: Bytes,
+        payload: &Bytes,
         sends: &mut JoinSet<Result<()>>,
     ) -> Result<()> {
-        let info = av1::analyze_av1_temporal_unit(&payload);
+        let info = av1::analyze_av1_temporal_unit(payload);
         let output = self.config.output;
         let verify = |child: &Child| -> Result<()> {
-            let header = SequenceHeader::find(&payload)
+            let header = SequenceHeader::find(payload)
                 .ok_or_else(|| anyhow!("first encoded frame lacks a sequence header"))??;
             check_output(&header, &child.sequence_header, output)
         };
@@ -952,7 +952,7 @@ impl<'a> Worker<'a> {
             return Ok(());
         }
         let rtp_time = (self.base.unwrap_or(0) + pts) as u32;
-        let data = media::encode_av1(output.track, sequence, rtp_time, info.is_keyframe, &payload)?;
+        let data = media::encode_av1(output.track, sequence, rtp_time, info.is_keyframe, payload)?;
         let publish = self.publish.clone();
         sends.spawn(async move {
             frame::send_video(&publish, data, Instant::now() + SEND_DEADLINE).await

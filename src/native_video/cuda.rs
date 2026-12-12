@@ -1,14 +1,15 @@
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use mini_cuda::{CUcontext, CUresult, DriverApi};
 use std::ptr;
 
 pub(super) fn check(code: CUresult, operation: &str) -> Result<()> {
-    ensure!(
-        code == CUresult::CUDA_SUCCESS,
-        "{operation} returned CUDA error {}",
-        code.0
-    );
-    Ok(())
+    if code == CUresult::CUDA_SUCCESS {
+        return Ok(());
+    }
+    match code.name() {
+        Some(name) => bail!("{operation} returned CUDA error {} ({name})", code.0),
+        None => bail!("{operation} returned CUDA error {}", code.0),
+    }
 }
 
 /// Windows DXGI identifier for the same CUDA ordinal used by the encoder.
@@ -53,6 +54,10 @@ impl Primary {
                 "cuDevicePrimaryCtxRetain",
             )?;
         }
+        ensure!(
+            !handle.is_null(),
+            "cuDevicePrimaryCtxRetain returned a null context"
+        );
         Ok(Self {
             api,
             device,
@@ -86,5 +91,28 @@ impl Drop for Current {
         unsafe {
             (self.0.cuCtxPopCurrent)(&mut previous);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_formats_known_and_unknown_cuda_errors_without_masking_code() {
+        check(CUresult::CUDA_SUCCESS, "cuInit").unwrap();
+
+        let known = check(CUresult::CUDA_ERROR_OUT_OF_MEMORY, "cuMemAlloc")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            known,
+            "cuMemAlloc returned CUDA error 2 (CUDA_ERROR_OUT_OF_MEMORY)"
+        );
+
+        let unknown = check(CUresult(4242), "cuDevicePrimaryCtxRetain")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(unknown, "cuDevicePrimaryCtxRetain returned CUDA error 4242");
     }
 }

@@ -1,0 +1,90 @@
+// Windows app bridge (src/desktop/mod.rs BRIDGE_JS), WP8 v1 streaming API:
+// evaluate the injected script in a fake page and check that it exposes the
+// full API the client tests for (src/browser/screen-share.mjs), that the
+// picker opens and a source is chosen only from a user gesture in the
+// top-level page, and the IPC payload shapes.
+// Run: node scripts/test-desktop-bridge.mjs (no browser, no window).
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+
+const rust = fs.readFileSync(new URL('../src/desktop/mod.rs', import.meta.url), 'utf8');
+const match = rust.match(/const BRIDGE_JS: &str = r#"([\s\S]*?)"#;/);
+assert.ok(match, 'BRIDGE_JS not found');
+const source = match[1];
+
+function install(top) {
+  const posted = [];
+  const win = { ipc: { postMessage: (m) => posted.push(JSON.parse(m)) } };
+  win.top = top || win;
+  const nav = { userActivation: { isActive: false } };
+  new Function('window', 'navigator', source)(win, nav);
+  return { bridge: win.__noiseDesktop, posted, nav };
+}
+
+const { bridge, posted, nav } = install();
+const api = ['getState', 'startNativeShare', 'stopNativeShare', 'openSharePicker', 'closeSharePicker',
+  'listShareSources', 'selectShareSource', 'updateNativeShare', 'cancelShareUpdate', 'retireShares'];
+for (const name of api) assert.equal(typeof bridge[name], 'function', name);
+
+await assert.rejects(bridge.openSharePicker(), /click/);
+await assert.rejects(bridge.selectShareSource('p', '1'), /click/);
+await assert.rejects(bridge.capturePttKey(), /click/);
+await assert.rejects(bridge.captureHotkey({ allowModifiers: true }), /click/);
+await assert.rejects(bridge.openExternal('https://example.com'), /click/);
+assert.equal(posted.length, 0, 'nothing posted without a gesture');
+
+nav.userActivation.isActive = true;
+bridge.openSharePicker();
+bridge.selectShareSource('p', '3');
+bridge.listShareSources('p');
+bridge.closeSharePicker('p');
+bridge.stopNativeShare({ startId: 's' });
+bridge.stopNativeShare();
+bridge.updateNativeShare({ shareId: 'x', requestId: 'r', change: 'audio' });
+bridge.cancelShareUpdate({ shareId: 'x', requestId: 'r' });
+bridge.retireShares();
+bridge.retireShares({ keepShareId: 'n1' });
+bridge.capturePttKey();
+bridge.captureHotkey({ allowModifiers: true });
+bridge.openExternal('https://example.com');
+assert.deepEqual(posted.map(({ cmd, payload }) => [cmd, payload]), [
+  ['openSharePicker', {}],
+  ['selectShareSource', { pickerId: 'p', id: '3' }],
+  ['listShareSources', { pickerId: 'p' }],
+  ['closeSharePicker', { pickerId: 'p' }],
+  ['stopNativeShare', { startId: 's' }],
+  ['stopNativeShare', {}],
+  ['updateNativeShare', { shareId: 'x', requestId: 'r', change: 'audio' }],
+  ['cancelShareUpdate', { shareId: 'x', requestId: 'r' }],
+  // Sign-out or a lost room in place retires the document's native state.
+  ['retireNativeShares', {}],
+  // A share live in a room the page keeps goes on.
+  ['retireNativeShares', { keepShareId: 'n1' }],
+  ['capturePttKey', {}],
+  ['captureHotkey', { allowModifiers: true }],
+  ['openExternal', { url: 'https://example.com' }],
+]);
+assert.ok(posted.every((m, i) => m.id === i + 1), 'call IDs count up');
+
+// Several servers open at once (P8-M): unread counts and voice keys handed
+// on to the server in voice are fire-and-forget (no call ID).
+posted.length = 0;
+bridge.reportUnread({ dms: 1, mentions: 2 });
+bridge.voiceKey({ ptt: true });
+bridge.voiceKey({ action: 'toggle-mute' });
+assert.deepEqual(posted.map(({ id, cmd, payload }) => [id, cmd, payload]), [
+  [0, 'reportUnread', { dms: 1, mentions: 2 }],
+  [0, 'voiceKey', { ptt: true }],
+  [0, 'voiceKey', { action: 'toggle-mute' }],
+]);
+
+// A frame never opens the picker, captures global keys, or opens external URLs, even with a gesture.
+const frame = install({});
+frame.nav.userActivation.isActive = true;
+await assert.rejects(frame.bridge.openSharePicker(), /click/);
+await assert.rejects(frame.bridge.capturePttKey(), /click/);
+await assert.rejects(frame.bridge.captureHotkey({ allowModifiers: true }), /click/);
+await assert.rejects(frame.bridge.openExternal('https://example.com'), /click/);
+assert.equal(frame.posted.length, 0);
+
+console.log('desktop bridge: 9 checks passed');

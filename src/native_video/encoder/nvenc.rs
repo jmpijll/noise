@@ -40,6 +40,22 @@ enum InputBackend {
     },
 }
 
+/// Distinguishes fundamental driver/device/codec open failures from
+/// HDR-precision-specific setup failures where falling back to standard
+/// NVENC rate control can succeed.
+pub(super) enum OpenError {
+    Fatal(anyhow::Error),
+    HdrPrecision(anyhow::Error),
+}
+
+impl OpenError {
+    pub(super) fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Fatal(err) | Self::HdrPrecision(err) => err,
+        }
+    }
+}
+
 pub(super) struct Session {
     // Function pointers from the exact API version accepted by this session.
     api: Box<NV_ENCODE_API_FUNCTION_LIST>,
@@ -66,12 +82,13 @@ impl Session {
         input_pref: InputPathPreference,
         preset: EncoderPreset,
         profile: Option<HdrBlockProfile>,
-    ) -> Result<Session> {
+    ) -> std::result::Result<Session, OpenError> {
         let precise_hdr = profile.is_some();
-        let primary = Primary::retain()?;
+        let primary = Primary::retain().map_err(OpenError::Fatal)?;
         let (encoder, rung, api) = {
-            let _current = primary.enter()?;
-            open_session(mini_nvcodec::require_nvenc()?, primary.handle.cast())?
+            let _current = primary.enter().map_err(OpenError::Fatal)?;
+            let nvenc = mini_nvcodec::require_nvenc().map_err(|e| OpenError::Fatal(e.into()))?;
+            open_session(nvenc, primary.handle.cast()).map_err(OpenError::Fatal)?
         };
         // From here on, `Drop` cleans up whatever has been created.
         let mut session = Session {
@@ -91,22 +108,31 @@ impl Session {
             frame_index: 0,
             last_timing: EncodeTiming::default(),
         };
-        let _current = session.primary.enter()?;
-        session.require_av1()?;
-        session.check_av1_caps(config)?;
-        session.configure(config, false)?;
-        session.create_buffers(input_pref)?;
+        let _current = session.primary.enter().map_err(OpenError::Fatal)?;
+        session.require_av1().map_err(OpenError::Fatal)?;
+        session.check_av1_caps(config).map_err(OpenError::Fatal)?;
+        let stage_err = if precise_hdr {
+            OpenError::HdrPrecision
+        } else {
+            OpenError::Fatal
+        };
+        session.configure(config, false).map_err(stage_err)?;
+        session.create_buffers(input_pref).map_err(stage_err)?;
         if let Some(profile) = profile {
-            ensure!(
-                matches!(session.input, InputBackend::Cuda(_)),
-                "HDR precision allocation requires a registered CUDA input surface"
+            if !matches!(session.input, InputBackend::Cuda(_)) {
+                return Err(OpenError::HdrPrecision(anyhow!(
+                    "HDR precision allocation requires a registered CUDA input surface"
+                )));
+            }
+            session.flat_blocks = Some(
+                super::flat_blocks::FlatBlocks::new(
+                    session.primary.api,
+                    config.width,
+                    config.height,
+                    profile,
+                )
+                .map_err(OpenError::HdrPrecision)?,
             );
-            session.flat_blocks = Some(super::flat_blocks::FlatBlocks::new(
-                session.primary.api,
-                config.width,
-                config.height,
-                profile,
-            )?);
         }
         Ok(session)
     }

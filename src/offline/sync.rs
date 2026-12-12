@@ -566,12 +566,7 @@ async fn receive_file(
         output.write_all(&bytes)?;
         offset = next;
         if next == size {
-            let digest = hash
-                .finish()
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
+            let digest = crate::hex_lower(hash.finish().as_ref());
             ensure!(
                 got["eof"] == true && got["sha256"] == digest,
                 "attachment integrity check failed"

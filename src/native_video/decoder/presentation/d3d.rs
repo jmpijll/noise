@@ -4,16 +4,17 @@
 //! Device creation can start before Watch. Its immediate context, swap chain
 //! and interop resources are used only on the presentation thread.
 
+use crate::window_capture::texture::tex2d;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use mini_cuda::{CUDA_MEMCPY2D_st, CUarray, CUdeviceptr, CUmemorytype, CUresult, CUstream};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HMODULE, HWND,
+    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HMODULE, HWND,
     LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -26,7 +27,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ,
     D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
     D3D11_USAGE_STAGING, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
     ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource,
     ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
@@ -55,10 +56,6 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET, SetWaitableTimer,
-    TIMER_ALL_ACCESS,
-};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -197,44 +194,30 @@ impl SlotTextures {
         color: PresentationColor,
     ) -> Result<Self> {
         let (w, h) = coded;
-        let y_desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: if color == PresentationColor::Sdr709 {
+        let y_desc = tex2d(
+            w,
+            h,
+            if color == PresentationColor::Sdr709 {
                 DXGI_FORMAT_R8_UNORM
             } else {
                 DXGI_FORMAT_R16_UNORM
             },
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        let uv_desc = D3D11_TEXTURE2D_DESC {
-            Width: w / 2,
-            Height: h / 2,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: if color == PresentationColor::Sdr709 {
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            0,
+        );
+        let uv_desc = tex2d(
+            w / 2,
+            h / 2,
+            if color == PresentationColor::Sdr709 {
                 DXGI_FORMAT_R8G8_UNORM
             } else {
                 DXGI_FORMAT_R16G16_UNORM
             },
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            0,
+        );
 
         let mut y_tex = None;
         let mut uv_tex = None;
@@ -501,11 +484,25 @@ pub(super) struct GraphicsDevice {
 impl GraphicsDevice {
     pub(super) fn create() -> Result<Self> {
         let start = Instant::now();
-        let cuda_luid = query_cuda_device_luid()?;
+        let cuda_luid = cuda::adapter_luid()?;
         // SAFETY: creates DXGI 1.2 factory.
         let factory: IDXGIFactory2 =
             unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1")?;
         let (adapter, matched_cuda_adapter) = select_adapter_by_luid(&factory, cuda_luid);
+        let adapter_label = adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| {
+                let luid = ((d.AdapterLuid.HighPart as i64) << 32) | (d.AdapterLuid.LowPart as i64);
+                format!(
+                    "adapter \"{}\" (luid=0x{:016x}, matched_cuda={matched_cuda_adapter})",
+                    utf16_z_to_string(&d.Description),
+                    luid as u64,
+                )
+            })
+            .unwrap_or_else(|| {
+                format!("default hardware adapter (matched_cuda={matched_cuda_adapter})")
+            });
 
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device = None;
@@ -536,7 +533,12 @@ impl GraphicsDevice {
                 Some(&mut context),
             )
         }
-        .context("D3D11CreateDevice(presentation)")?;
+        .map_err(|err| {
+            anyhow!(
+                "D3D11CreateDevice(presentation) failed on {adapter_label} with HRESULT 0x{:08x}: {err}",
+                err.code().0 as u32
+            )
+        })?;
 
         let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned no device"))?;
         let context = context.ok_or_else(|| anyhow!("D3D11CreateDevice returned no context"))?;
@@ -548,6 +550,36 @@ impl GraphicsDevice {
             matched_cuda_adapter,
             select_adapter_us,
             create_device_us: start.elapsed().as_micros() as u64,
+        })
+    }
+}
+
+/// Shaders compiled in parallel with hardware D3D11 device creation. Completing
+/// this stage before creating the presentation window or retaining CUDA primary
+/// contexts ensures a D3D11 failure surfaces cleanly with no ghost HWND or
+/// unnecessary CUDA primary-context retain.
+pub(super) struct PreparedDevice {
+    graphics: GraphicsDevice,
+    vs_blob: ID3DBlob,
+    ps_blob: ID3DBlob,
+}
+
+impl PreparedDevice {
+    pub(super) fn prepare(
+        device: super::PresentationDevice,
+        startup: &mut super::PresentationStartup,
+    ) -> Result<Self> {
+        let start = Instant::now();
+        let vs_blob = compile_shader("vs_main", s!("vs_main"), s!("vs_5_0"))?;
+        let ps_blob = compile_shader("ps_main", s!("ps_main"), s!("ps_5_0"))?;
+        startup.compile_shaders_us = start.elapsed().as_micros() as u64;
+        let graphics = device.take()?;
+        startup.select_adapter_us = graphics.select_adapter_us;
+        startup.create_d3d_device_us = graphics.create_device_us;
+        Ok(Self {
+            graphics,
+            vs_blob,
+            ps_blob,
         })
     }
 }
@@ -564,28 +596,24 @@ impl PresenterD3D {
         window_size: (u32, u32),
         window: super::PresentationWindow,
         tile_colors: [PresentationColor; 2],
-        device: super::PresentationDevice,
+        prepared: PreparedDevice,
         startup: &mut super::PresentationStartup,
     ) -> Result<Self> {
         let super::PresentationConfig { vsync, color, .. } = config;
         let tiles = window.tiles();
         let tile_size = (window_size.0 / tiles, window_size.1);
-        // Shader bytecode is independent of the adapter and can be compiled
-        // on this thread while D3D11CreateDevice is still running.
-        let start = Instant::now();
-        let vs_blob = compile_shader("vs_main", s!("vs_main"), s!("vs_5_0"))?;
-        let ps_blob = compile_shader("ps_main", s!("ps_main"), s!("ps_5_0"))?;
-        startup.compile_shaders_us = start.elapsed().as_micros() as u64;
-        let GraphicsDevice {
-            factory,
-            device,
-            context,
-            matched_cuda_adapter,
-            select_adapter_us,
-            create_device_us,
-        } = device.take()?;
-        startup.select_adapter_us = select_adapter_us;
-        startup.create_d3d_device_us = create_device_us;
+        let PreparedDevice {
+            graphics:
+                GraphicsDevice {
+                    factory,
+                    device,
+                    context,
+                    matched_cuda_adapter,
+                    ..
+                },
+            vs_blob,
+            ps_blob,
+        } = prepared;
         let start = Instant::now();
         let primary = Primary::retain()?;
         let interop = CudaD3D11Interop::load()?;
@@ -654,25 +682,14 @@ impl PresenterD3D {
         let back_buffer = BackBuffer::new(&device, &swap_chain)?;
 
         // Single-row staging texture spanning BOTH tiles for post-render backbuffer marker readback.
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: window_size.0,
-            Height: if color == PresentationColor::Sdr709 {
-                1
-            } else {
-                2
-            },
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
+        let staging_desc = tex2d(
+            window_size.0,
+            if color == PresentationColor::Sdr709 { 1 } else { 2 },
+            format,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        );
         let mut staging_row = None;
         if matches!(window, super::PresentationWindow::Fixture) {
             // SAFETY: valid CPU-readable staging texture descriptor.
@@ -1132,6 +1149,13 @@ impl PresenterD3D {
     pub(super) fn used_tearing_present(&self) -> bool {
         self.use_tearing_present
     }
+
+    pub(super) fn device_removed_reason(&self) -> Option<u32> {
+        // SAFETY: read-only D3D11 device health query on the owning render thread.
+        unsafe { self.device.GetDeviceRemovedReason() }
+            .err()
+            .map(|err| err.code().0 as u32)
+    }
 }
 
 impl Drop for PresenterD3D {
@@ -1348,94 +1372,6 @@ pub(super) fn wait_for_message(timeout_ms: u32) {
     }
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateWaitableTimerExW(
-        timer_attributes: *const c_void,
-        timer_name: *const u16,
-        flags: u32,
-        desired_access: u32,
-    ) -> *mut c_void;
-}
-
-/// High-resolution one-shot Win32 waitable timer for sub-millisecond paced
-/// presentation wakeups without altering global process timer resolution.
-pub(super) struct WaitableTimer {
-    handle: HANDLE,
-}
-
-impl WaitableTimer {
-    pub(super) fn create() -> Option<Self> {
-        // SAFETY: null security attributes and unnamed kernel timer handle; returns null on error.
-        let raw = unsafe {
-            let hi_res = CreateWaitableTimerExW(
-                ptr::null(),
-                ptr::null(),
-                CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS.0,
-            );
-            if !hi_res.is_null() {
-                hi_res
-            } else {
-                CreateWaitableTimerExW(
-                    ptr::null(),
-                    ptr::null(),
-                    CREATE_WAITABLE_TIMER_MANUAL_RESET,
-                    TIMER_ALL_ACCESS.0,
-                )
-            }
-        };
-        let handle = HANDLE(raw);
-        if handle.is_invalid() {
-            None
-        } else {
-            Some(Self { handle })
-        }
-    }
-
-    /// Block until EITHER `duration` elapses on the high-resolution timer OR any
-    /// Win32 message (including `WM_APP_WAKE` from a newly decoded frame) arrives.
-    pub(super) fn wait_for_message_or_duration(&self, duration: Duration) {
-        if duration.is_zero() {
-            return;
-        }
-        let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
-        let due_time = -ticks_100ns;
-        let fallback_ms = duration
-            .as_millis()
-            .saturating_add(2)
-            .min(u128::from(u32::MAX - 1)) as u32;
-        // SAFETY: valid owned timer handle; negative `due_time` requests a relative one-shot timer.
-        let armed =
-            unsafe { SetWaitableTimer(self.handle, &due_time, 0, None, None, false) }.is_ok();
-        if armed {
-            let handles = [self.handle];
-            // SAFETY: waits for either the armed timer handle or any queued Win32 thread message.
-            unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(
-                    Some(&handles),
-                    fallback_ms,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                );
-            }
-        } else {
-            wait_for_message(fallback_ms);
-        }
-    }
-}
-
-impl Drop for WaitableTimer {
-    fn drop(&mut self) {
-        if !self.handle.is_invalid() {
-            // SAFETY: closes the kernel timer handle created by `CreateWaitableTimerExW`.
-            unsafe {
-                let _ = CloseHandle(self.handle);
-            }
-        }
-    }
-}
-
 fn ensure_window_class_registered(hinstance: HINSTANCE) -> Result<()> {
     let mut registered = CLASS_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
     if *registered {
@@ -1509,20 +1445,6 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-fn query_cuda_device_luid() -> Result<i64> {
-    let api = mini_cuda::require_driver()?;
-    // Device identification requires the driver, but no current CUDA context.
-    cuda::check(unsafe { (api.cuInit)(0) }, "cuInit(presentation)")?;
-    let mut luid = [0u8; 8];
-    let mut node_mask = 0u32;
-    // SAFETY: writes 8-byte Windows LUID and 4-byte node mask for CUDA device 0.
-    cuda::check(
-        unsafe { (api.cuDeviceGetLuid)(luid.as_mut_ptr(), &mut node_mask, 0) },
-        "cuDeviceGetLuid(0)",
-    )?;
-    Ok(i64::from_le_bytes(luid))
-}
-
 fn select_adapter_by_luid(
     factory: &IDXGIFactory2,
     target_luid: i64,
@@ -1572,7 +1494,7 @@ fn check_allow_tearing(factory: &IDXGIFactory2) -> bool {
 
 pub(super) fn active_hdr_output_available() -> Result<bool> {
     let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1()? };
-    let (adapter, matched) = select_adapter_by_luid(&factory, query_cuda_device_luid()?);
+    let (adapter, matched) = select_adapter_by_luid(&factory, cuda::adapter_luid()?);
     let Some(adapter) = adapter.filter(|_| matched) else {
         return Ok(false);
     };

@@ -2,6 +2,11 @@ name: Public playtest smoke
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published tag to validate, including the v prefix
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -24,9 +29,11 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = 'v1.3.0'
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v\d+\.\d+\.\d+(-rc\.\d+)?$') { throw 'Expected a release or RC tag.' }
           $name = 'Noise-Windows-x64.msi'
           $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Release lookup failed.' }
@@ -45,6 +52,10 @@ jobs:
           $expanded = Join-Path $work 'expanded'
           $proc = Start-Process msiexec.exe -ArgumentList @('/a', ('"' + $msi + '"'), '/qn', ('TARGETDIR="' + $expanded + '"')) -WindowStyle Hidden -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw 'Cannot extract release MSI.' }
+          $desktop = @(Get-ChildItem -LiteralPath $expanded -Recurse -File -Filter 'Noise.exe')
+          if ($desktop.Count -ne 1 -or $desktop[0].VersionInfo.ProductVersion -cne $tag.Substring(1)) {
+            throw "The desktop version inside the MSI does not match $tag."
+          }
           $probe = @(Get-ChildItem -LiteralPath $expanded -Recurse -File -Filter 'noise-probe.exe')
           if ($probe.Count -ne 1) { throw 'Expected one released native probe.' }
           "NOISE_SMOKE_PROBE=$($probe[0].FullName)" >> $env:GITHUB_ENV

@@ -1,3 +1,4 @@
+use super::texture::tex2d;
 use super::{
     SourcePixels,
     generated::{blob_bytes, compile_source},
@@ -5,6 +6,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use windows::Win32::Graphics::{
     Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Direct3D11::*, Dxgi::Common::*,
+    Dxgi::DXGI_ERROR_WAS_STILL_DRAWING,
 };
 use windows::core::s;
 
@@ -33,20 +35,7 @@ fn texture(
     format: DXGI_FORMAT,
     bind: u32,
 ) -> Result<ID3D11Texture2D> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: size.0,
-        Height: size.1,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: bind,
-        ..Default::default()
-    };
+    let desc = tex2d(size.0, size.1, format, D3D11_USAGE_DEFAULT, bind, 0);
     let mut output = None;
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut output))? };
     output.context("creating D3D11 capture texture")
@@ -69,18 +58,29 @@ impl Retained {
     pub fn scales(&self) -> bool {
         self.scaler.is_some()
     }
+    /// Retain `source`-sized pictures at `output`, which is the even
+    /// top-left crop of `source` (a device copy) or smaller (scaled).
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         source: (u32, u32),
+        output: (u32, u32),
         pixels: SourcePixels,
     ) -> Result<Self> {
-        let output = fitted_size(source)?;
+        ensure!(
+            output.0 >= 2
+                && output.1 >= 2
+                && output.0.is_multiple_of(2)
+                && output.1.is_multiple_of(2)
+                && output.0 <= source.0
+                && output.1 <= source.1,
+            "retained output {output:?} does not fit the source {source:?}"
+        );
         let format = match pixels {
             SourcePixels::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
             SourcePixels::ScRgb16 => DXGI_FORMAT_R16G16B16A16_FLOAT,
         };
-        let scaling = source.0 > MAX.0 || source.1 > MAX.1;
+        let scaling = output != (source.0 & !1, source.1 & !1);
         let texture = texture(
             device,
             output,
@@ -92,7 +92,7 @@ impl Retained {
             },
         )?;
         let scaler = if scaling {
-            Some(Scaler::new(device, source, &texture, format)?)
+            Some(Scaler::new(device, source, &texture, format, s!("ps_main"))?)
         } else {
             None
         };
@@ -143,6 +143,162 @@ impl Retained {
     }
 }
 
+/// Tightly-packed RGBA8 preview bytes and `(width, height)`.
+pub(super) type PreviewPixels = (Vec<u8>, (u32, u32));
+
+/// A downscaled RGBA8 copy of the encoder's retained texture (SDR BGRA8 or
+/// HDR scRGB16 tone-mapped to sRGB) for the sharer's local preview: downscaled
+/// and converted to RGBA8 on the GPU in one pass, then read back via
+/// double-buffered staging textures with `DO_NOT_WAIT` so the capture/encode
+/// loop never stalls on a GPU flush and the background JPEG encoder needs zero
+/// CPU channel swizzle.
+pub(super) struct Preview {
+    target: ID3D11Texture2D,
+    scaler: Scaler,
+    staging: [ID3D11Texture2D; 2],
+    /// Slot currently holding an in-flight GPU→staging copy waiting for `poll`.
+    pending: Option<usize>,
+    /// Next slot to copy into.
+    write_idx: usize,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    input_format: DXGI_FORMAT,
+    source: (u32, u32),
+    size: (u32, u32),
+}
+
+impl Preview {
+    /// For encoder pictures of `source` size and pixel format `pixels`.
+    pub fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        source: (u32, u32),
+        pixels: SourcePixels,
+    ) -> Result<Self> {
+        let size = super::live::preview_size(source);
+        let (input_format, ps_entry) = match pixels {
+            SourcePixels::Bgra8 => (DXGI_FORMAT_B8G8R8A8_UNORM, s!("ps_main")),
+            SourcePixels::ScRgb16 => (DXGI_FORMAT_R16G16B16A16_FLOAT, s!("ps_hdr_preview")),
+        };
+        let target = texture(
+            device,
+            size,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+        )?;
+        let scaler = Scaler::new(device, source, &target, input_format, ps_entry)?;
+        let desc = tex2d(
+            size.0,
+            size.1,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        );
+        let make_staging = || -> Result<ID3D11Texture2D> {
+            let mut staging = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+            staging.context("creating the preview staging texture")
+        };
+        Ok(Self {
+            target,
+            scaler,
+            staging: [make_staging()?, make_staging()?],
+            pending: None,
+            write_idx: 0,
+            device: device.clone(),
+            context: context.clone(),
+            input_format,
+            source,
+            size,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Non-blockingly read back the pending staging texture if its GPU copy
+    /// completed (`DO_NOT_WAIT`). Returns `Ok(None)` if no copy is pending or
+    /// the GPU is still working on it.
+    pub fn poll(&mut self) -> Result<Option<PreviewPixels>> {
+        let Some(slot) = self.pending else {
+            return Ok(None);
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let map_res = unsafe {
+            self.context.Map(
+                &self.staging[slot],
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            )
+        };
+        match map_res {
+            Ok(()) => {
+                self.pending = None;
+                let pitch = mapped.RowPitch as usize;
+                let row_bytes = self.size.0 as usize * 4;
+                let h = self.size.1 as usize;
+                let mut rgba = Vec::with_capacity(row_bytes * h);
+                // SAFETY: the mapped staging texture has `h` rows of `pitch`
+                // bytes until the Unmap below.
+                unsafe {
+                    let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h);
+                    if pitch == row_bytes {
+                        rgba.extend_from_slice(&bytes[..row_bytes * h]);
+                    } else {
+                        for row in bytes.chunks_exact(pitch).take(h) {
+                            rgba.extend_from_slice(&row[..row_bytes]);
+                        }
+                    }
+                    self.context.Unmap(&self.staging[slot], 0);
+                }
+                Ok(Some((rgba, self.size)))
+            }
+            Err(err) if err.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(None),
+            Err(err) => {
+                self.pending = None;
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Downscale `input` (the encoder's retained BGRA8 texture) into an RGBA8
+    /// staging slot asynchronously without blocking. Does nothing if a prior
+    /// copy is still pending readback.
+    pub fn enqueue(&mut self, input: &ID3D11Texture2D) -> Result<bool> {
+        if self.pending.is_some() {
+            return Ok(false);
+        }
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { input.GetDesc(&mut desc) };
+        ensure!(
+            desc.Format == self.input_format
+                && desc.Width >= self.source.0
+                && desc.Height >= self.source.1
+                && unsafe { input.GetDevice()? } == self.device,
+            "preview input texture changed format, geometry or device"
+        );
+        let slot = self.write_idx;
+        self.scaler.draw(&self.context, input, self.source, self.size);
+        unsafe {
+            self.context
+                .CopyResource(&self.staging[slot], &self.target);
+            self.context.Flush();
+        }
+        self.pending = Some(slot);
+        self.write_idx = 1 - slot;
+        Ok(true)
+    }
+}
+
 struct Scaler {
     strip: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
@@ -160,6 +316,7 @@ impl Scaler {
         source: (u32, u32),
         output: &ID3D11Texture2D,
         format: DXGI_FORMAT,
+        ps_entry: windows::core::PCSTR,
     ) -> Result<Self> {
         let source_code = include_str!("resize.hlsl");
         let vertex = compile_source(
@@ -173,7 +330,7 @@ impl Scaler {
             source_code,
             s!("resize.hlsl"),
             "resize pixel",
-            s!("ps_main"),
+            ps_entry,
             s!("ps_5_0"),
         )?;
         // One extra pixel on each side for bilinear filtering, plus roundoff at the far boundary.
@@ -342,7 +499,7 @@ mod tests {
             unsafe {
                 context.UpdateSubresource(&input, 0, None, data.as_ptr().cast(), w * step, 0);
             }
-            let mut retained = Retained::new(&device, &context, size, pixels)?;
+            let mut retained = Retained::new(&device, &context, size, fitted_size(size)?, pixels)?;
             retained.update(&input)?;
             let (dw, dh) = retained.output;
             let check_texture = {
@@ -425,6 +582,93 @@ mod tests {
                 context.Unmap(&check_texture, 0);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn preview_gpu_pipeline_delivers_smooth_qhd() -> Result<()> {
+        use base64::Engine;
+        let _timer = crate::window_capture::generated::TimerPeriodGuard::acquire();
+        let Ok((device, context)) = crate::window_capture::pool::create_device() else {
+            return Ok(());
+        };
+        let (w, h) = (2560u32, 1440u32);
+        let input = texture(&device, (w, h), DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                // Smooth gradient + crisp UI-like blocks (representative of real screen content)
+                data[off] = ((x / 10) & 255) as u8;
+                data[off + 1] = ((y / 6) & 255) as u8;
+                data[off + 2] = if (x / 64 + y / 64) % 2 == 0 { 220 } else { 40 };
+                data[off + 3] = 255;
+            }
+        }
+        unsafe {
+            context.UpdateSubresource(&input, 0, None, data.as_ptr().cast(), w * 4, 0);
+        }
+        let mut preview = Preview::new(&device, &context, (w, h), SourcePixels::Bgra8)?;
+        assert_eq!(preview.size(), (960, 540));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let encoder = super::super::live::PreviewEncoder::new(tx);
+        let mut pacer = super::super::live::PreviewPacer::new(super::super::live::PREVIEW_INTERVAL);
+        let started = std::time::Instant::now();
+        let mut read_samples = 0u32;
+        let mut total_read = std::time::Duration::ZERO;
+        while started.elapsed() < std::time::Duration::from_secs(1) {
+            let now = std::time::Instant::now();
+            let t0 = std::time::Instant::now();
+            if let Some((rgba, size)) = preview.poll()? {
+                total_read += t0.elapsed();
+                read_samples += 1;
+                encoder.submit_rgba(rgba, size);
+            }
+            if !preview.has_pending() && pacer.due(now, true) {
+                preview.enqueue(&input)?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        drop(encoder);
+        let elapsed_s = started.elapsed().as_secs_f64();
+        let mut delivered = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let super::super::live::Event::Preview(jpeg) = ev {
+                delivered.push(jpeg);
+            }
+        }
+        let fps = delivered.len() as f64 / elapsed_s;
+        let avg_read_ms = if read_samples > 0 {
+            total_read.as_secs_f64() * 1000.0 / f64::from(read_samples)
+        } else {
+            0.0
+        };
+        let first_raw = base64::engine::general_purpose::STANDARD.decode(&delivered[0])?;
+        let decoded = image::load_from_memory(&first_raw)?;
+        eprintln!(
+            "preview GPU pipeline: {}x{} @ {:.1} fps (delivered={}, read_samples={}, avg_readback={:.2} ms, jpeg_b64_len={})",
+            decoded.width(),
+            decoded.height(),
+            fps,
+            delivered.len(),
+            read_samples,
+            avg_read_ms,
+            delivered[0].len()
+        );
+        assert_eq!((decoded.width(), decoded.height()), (960, 540));
+        assert!(
+            (15.0..=32.0).contains(&fps),
+            "expected 15-30 fps preview, got {fps:.1} fps"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resize_hlsl_shaders_compile() -> Result<()> {
+        let source_code = include_str!("resize.hlsl");
+        compile_source(source_code, s!("resize.hlsl"), "resize vertex", s!("vs_main"), s!("vs_5_0"))?;
+        compile_source(source_code, s!("resize.hlsl"), "resize pixel", s!("ps_main"), s!("ps_5_0"))?;
+        compile_source(source_code, s!("resize.hlsl"), "hdr preview pixel", s!("ps_hdr_preview"), s!("ps_5_0"))?;
         Ok(())
     }
 }

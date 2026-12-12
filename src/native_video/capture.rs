@@ -1,5 +1,6 @@
 //! Windows Graphics Capture texture to a registered NVENC NV12 or P010 surface.
 //! Only the marker row leaves the GPU in the capture probe.
+use crate::window_capture::texture::tex2d;
 use super::cuda::{self, Primary};
 use crate::window_capture::SourcePixels;
 use anyhow::{Context, Result, ensure};
@@ -12,7 +13,7 @@ use windows::{
         Graphics::{
             Direct3D11::*,
             Dxgi::Common::{
-                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
             },
         },
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
@@ -88,20 +89,7 @@ impl TextureBridge {
         let row_bytes = width as usize * bytes_per_pixel;
         let primary = Primary::retain()?;
         let interop = Interop::load()?;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            ..Default::default()
-        };
+        let desc = tex2d(width, height, format, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0);
         let mut texture = None;
         unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
         let mut bridge = Self {
@@ -218,7 +206,8 @@ impl TextureBridge {
         cuda::check(
             unsafe { (self.interop.map)(1, &mut resource, stream) },
             "cuGraphicsMapResources",
-        )?;
+        )
+        .map_err(|err| attach_device_removed_reason(&self.device, err))?;
         let api = self.primary.api;
         let copied = (|| -> Result<()> {
             let mut array = ptr::null_mut();
@@ -253,8 +242,8 @@ impl TextureBridge {
             unsafe { (self.interop.unmap)(1, &mut resource, stream) },
             "cuGraphicsUnmapResources",
         );
-        copied?;
-        unmapped?;
+        copied.map_err(|err| attach_device_removed_reason(&self.device, err))?;
+        unmapped.map_err(|err| attach_device_removed_reason(&self.device, err))?;
         let (mut src, mut stride, mut dst, mut pitch, mut w, mut h) = (
             self.staging,
             self.stride as u64,
@@ -288,11 +277,24 @@ impl TextureBridge {
                 )
             },
             "cuLaunchKernel(capture colour conversion)",
-        )?;
+        )
+        .map_err(|err| attach_device_removed_reason(&self.device, err))?;
         cuda::check(
             unsafe { (api.cuStreamSynchronize)(stream) },
             "cuStreamSynchronize(capture colour conversion)",
         )
+        .map_err(|err| attach_device_removed_reason(&self.device, err))
+    }
+}
+
+fn attach_device_removed_reason(device: &ID3D11Device, err: anyhow::Error) -> anyhow::Error {
+    // SAFETY: read-only D3D11 device health query on a live device reference.
+    match unsafe { device.GetDeviceRemovedReason() } {
+        Ok(()) => err,
+        Err(reason) => err.context(format!(
+            "D3D11 capture device removed (GetDeviceRemovedReason=0x{:08x})",
+            reason.code().0 as u32
+        )),
     }
 }
 

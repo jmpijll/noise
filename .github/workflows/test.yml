@@ -17,3 +17,17 @@ jobs:
       - run: rustup toolchain install 1.94.0 --profile minimal
       - run: rustup override set 1.94.0
       - run: ./desktop/build.ps1 -Configuration release -Test
+      - name: Web and desktop bridge regressions with synthetic media
+        shell: pwsh
+        run: ./scripts/test-rc-client.ps1 -Binary target/release/noise-server.exe
+  concurrency:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: rustup toolchain install 1.94.0 --profile minimal
+      - name: Repeat chat and media admission together
+        run: |
+          for trial in 1 2 3; do
+            cargo +1.94.0 test --locked --test product -- concurrent_fifty_clients four_waiting_presence --test-threads=2 --nocapture
+          done

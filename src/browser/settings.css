@@ -1,0 +1,614 @@
+/* Full-screen Settings (UX work package 10). Tokens only.
+   The frame is the modal <dialog id="settings-editor">: it covers the whole
+   window, so focus stays inside, Esc closes it and the app behind it is
+   inert. Wide screens follow the mockup's `.set` grid (left nav, a centred
+   840 px column, a gutter that holds the ESC chip); 820 px wide keeps the nav
+   beside a fluid column; phones stack the ESC bar, a scrolling page strip
+   and the page. The health page (health.css) adds only its own padding. */
+
+#settings-editor[open] {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--bg2);
+  color: var(--fg);
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+#settings-editor::backdrop { background: var(--bg2); }
+#settings-editor h2, #settings-editor h6 { letter-spacing: normal; }
+
+/* ------------------------------------------------------------ ESC chip */
+.settings-head { display: flex; align-items: center; justify-content: space-between; }
+#settings-heading { margin: 0; font-size: var(--fs-9); font-weight: 650; }
+#settings-close {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: var(--tap);
+  min-height: var(--tap);
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: var(--r-md);
+  color: var(--fg3);
+  font: 600 var(--fs-2) var(--ui);
+  justify-content: center;
+}
+#settings-close:hover { background: none; color: var(--fg); }
+#settings-close:hover .esc-ring { border-color: var(--fg3); background: var(--bg4); }
+.esc-ring {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1.5px solid var(--fg4);
+  display: grid;
+  place-items: center;
+}
+
+/* ------------------------------------------------------------ left nav */
+.settings-pages {
+  background: var(--bg1);
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  display: flex;
+  justify-content: flex-end;
+}
+.set-nav-in { width: 100%; min-width: 0; }
+.set-search {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  height: var(--field-h, 32px);
+  min-height: 32px;
+  margin: 0 0 var(--sp-5);
+  padding: 0 var(--sp-3) 0 var(--sp-5);
+  border-radius: var(--r-lg);
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  color: var(--fg3);
+  font-size: var(--fs-6);
+}
+.set-search:hover { color: var(--fg2); border-color: var(--line2); }
+.set-search:focus-within { border-color: var(--focus); }
+.set-search:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: -1px; }
+#settings-editor .set-search input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  min-height: 0;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  color: var(--fg);
+  font: inherit;
+  outline: none;
+}
+#settings-editor .set-search input::placeholder { color: var(--fg3); opacity: 1; text-overflow: clip; }
+#settings-editor .set-search input { text-overflow: clip; }
+#settings-editor .set-search input::-webkit-search-cancel-button { display: none; }
+.set-groups h6, .set-nav-in h6 {
+  margin: var(--sp-8) var(--sp-5) var(--sp-2);
+  font-size: var(--fs-3);
+  color: var(--fg3);
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+}
+.set-groups h6 span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.set-groups [role="group"] { display: block; }
+.settings-pages button[data-page], .set-results button {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  width: 100%;
+  height: 32px;
+  padding: 0 var(--sp-5);
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--fg2);
+  font-size: var(--fs-8);
+  text-align: left;
+  box-shadow: none;
+}
+.settings-pages button[data-page]:hover, .set-results button:hover { background: var(--bg3); color: var(--fg); }
+.settings-pages button[data-page] svg { color: var(--fg3); }
+.settings-pages button[data-page][aria-pressed="true"] { background: var(--bg4); color: var(--fg); }
+.settings-pages button[data-page][aria-pressed="true"] svg { color: var(--amber); }
+.settings-pages .cnt { margin-left: auto; font: 500 var(--fs-2) var(--mono); color: var(--fg3); }
+.settings-pages .gd {
+  margin-left: auto;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.set-results { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-1); }
+.set-results li { margin: 0; }
+.set-results button { height: auto; min-height: 44px; flex-direction: column; align-items: flex-start; justify-content: center; gap: 0; padding: var(--sp-3) var(--sp-5); }
+.set-results button b { font-weight: 600; font-size: var(--fs-7); color: var(--fg); }
+.set-results button small { font-size: var(--fs-3); color: var(--fg3); }
+.set-results .none { padding: var(--sp-5); color: var(--fg3); font-size: var(--fs-6); }
+.set-results mark { background: none; color: var(--amber); font-weight: 700; }
+
+/* ------------------------------------------------------------ main page */
+#settings-editor [data-settings] {
+  display: block;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  align-content: normal;
+  padding: var(--sp-10);
+}
+.set-title {
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-5);
+}
+.scope {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2-5);
+  font: 500 var(--fs-3) var(--ui);
+  color: var(--fg3);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-sm);
+  padding: var(--sp-0-5) var(--sp-3-5);
+  white-space: nowrap;
+  vertical-align: 2px;
+}
+/* A chip hugs its text wherever it sits: a grid label's own row, a flex
+   title or a line of small text (owner feedback rc.4: "This device" ran the
+   full width under "Server name on this device"). */
+.scope { justify-self: start; align-self: center; width: max-content; max-width: 100%; }
+.scope svg { width: 12px; height: 12px; flex: none; }
+#settings-editor label > .label-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); min-width: 0; }
+#settings-editor label > .label-line .scope.sm { margin-left: 0; }
+.scope.sm { margin-left: var(--sp-3); font-size: var(--fs-2); padding: 0 var(--sp-3); vertical-align: 1px; }
+.set-sub { margin: 0 0 var(--sp-9-5); color: var(--fg3); font-size: var(--fs-8); }
+#settings-editor .set-sub { color: var(--fg3); }
+
+.card { border: 1px solid var(--line); border-radius: 12px; background: var(--bg1); margin-bottom: var(--sp-7); min-width: 0; }
+.card.pad { padding: var(--sp-8); display: grid; gap: var(--sp-6); }
+.card-h {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-6) var(--sp-8);
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+  font-size: var(--fs-7);
+}
+.card-h small { margin-left: auto; color: var(--fg3); font: 500 var(--fs-3) var(--mono); }
+#settings-editor .card-t { margin: 0; font-size: var(--fs-7); font-weight: 600; color: var(--fg); padding: 0; border: 0; }
+#settings-editor .card.pad > .card-t:not(:first-child) { margin-top: var(--sp-5); padding-top: var(--sp-7); border-top: 1px solid var(--line); }
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--sp-9);
+  align-items: center;
+  padding: var(--sp-7) var(--sp-8);
+  border-top: 1px solid var(--line);
+}
+.row:first-child { border-top: 0; }
+.row > div:first-child { min-width: 0; }
+.row b { display: block; font-weight: 600; font-size: var(--fs-8); }
+.row small { display: block; color: var(--fg3); font-size: var(--fs-5); margin-top: var(--sp-0-5); }
+.row .ctl { display: flex; align-items: center; gap: var(--sp-4); min-width: 0; }
+.row-meter { row-gap: var(--sp-7); }
+.mic-slot:empty { display: none; }
+.mic-slot .mic-test-status, .mic-slot p { margin: var(--sp-2) 0 0; font-size: var(--fs-4); }
+.mic-slot p:empty { display: none; }
+#settings-editor [data-settings] .link-btn { display: inline; min-height: 0; height: auto; line-height: inherit; vertical-align: baseline; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: none; text-underline-offset: 2px; cursor: pointer; }
+#settings-editor [data-settings] .link-btn:hover { background: none; color: var(--amber); }
+.row small .kbd { vertical-align: 1px; }
+
+/* controls */
+#settings-editor .sel {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  height: 34px;
+  min-width: 220px;
+  margin: 0;
+  padding: 0;
+  border-radius: var(--r-lg);
+  background: var(--bg2);
+  border: 1px solid var(--line2);
+  font-size: var(--fs-7);
+  font-weight: 400;
+  white-space: nowrap;
+  color: var(--fg);
+}
+#settings-editor .sel select {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 0 34px 0 var(--sp-5);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-overflow: ellipsis;
+}
+#settings-editor .sel svg { position: absolute; right: var(--sp-5); pointer-events: none; color: var(--fg3); }
+#settings-editor .sel:focus-within { border-color: var(--focus); }
+#settings-editor .sel select:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: var(--r-lg); }
+#settings-editor [data-settings] .btn {
+  height: var(--ctl-h);
+  min-height: 0;
+  padding: 0 var(--sp-5-5);
+  border-radius: var(--r-md);
+  background: var(--bg4);
+  border: 1px solid var(--line2);
+  font-size: var(--fs-5);
+  font-weight: 600;
+  justify-self: auto;
+}
+#settings-editor [data-settings] .btn:hover { background: var(--bg5); }
+#settings-editor [data-settings] .btn.ghost { background: none; }
+#settings-editor [data-settings] .btn.ghost:hover { background: var(--bg4); }
+#settings-editor [data-settings] .mic-test-toggle { height: var(--ctl-h); min-height: 0; padding: 0 var(--sp-5-5); border-radius: var(--r-md); background: var(--bg4); border: 1px solid var(--line2); font-size: var(--fs-5); font-weight: 600; justify-self: auto; }
+#settings-editor [data-settings] .mic-test-toggle[aria-pressed="true"] { border-color: var(--amber-line); }
+
+#settings-editor .seg2 {
+  display: flex;
+  margin: 0;
+  background: var(--bg2);
+  border: 1px solid var(--line2);
+  border-radius: 9px;
+  padding: var(--sp-1-5);
+  gap: 0;
+  width: auto;
+  min-width: 0;
+}
+#settings-editor .seg2 label {
+  display: block;
+  position: relative;
+  margin: 0;
+  gap: 0;
+  font-size: inherit;
+  color: inherit;
+}
+#settings-editor .seg2 input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+  appearance: none;
+  border: 0;
+}
+#settings-editor .seg2 span {
+  display: block;
+  padding: var(--sp-2-5) var(--sp-6);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-6);
+  color: var(--fg3);
+  font-weight: 500;
+  white-space: nowrap;
+}
+#settings-editor .wrap-segments { flex-wrap:wrap; max-width:100%; }
+#settings-editor .seg2 label:hover span { color: var(--fg); }
+#settings-editor .seg2 label:has(:checked) span { background: var(--bg5); color: var(--fg); }
+#settings-editor .seg2 label:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: var(--r-sm); }
+#settings-editor .seg2[aria-disabled="true"] { opacity: 0.45; }
+#settings-editor .seg2[aria-disabled="true"] input { cursor: not-allowed; }
+/* The density control keeps its radios; it now draws like every other segmented control. */
+#settings-editor .density-choice { display: flex; justify-self: auto; padding: var(--sp-1-5); border-radius: 9px; background: var(--bg2); gap: 0; }
+
+#settings-editor input.sw {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: var(--bg5);
+  cursor: pointer;
+  transition: background-color var(--motion-fast, 120ms) var(--ease-out, ease-out);
+}
+#settings-editor input.sw::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--fg3);
+  transition: left var(--motion-fast, 120ms) var(--ease-out, ease-out), background-color var(--motion-fast, 120ms) var(--ease-out, ease-out);
+}
+#settings-editor input.sw:checked { background: var(--amber); }
+#settings-editor input.sw:checked::after { left: 18px; background: var(--amber-ink); }
+#settings-editor input.sw:disabled { opacity: 0.45; cursor: not-allowed; }
+#settings-editor input.sw:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+#settings-editor .row .range-field {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  width: 240px;
+  margin: 0;
+}
+#settings-editor .row .range-field input[type="range"] { flex: 1; min-width: 0; width: auto; }
+#settings-editor .row .range-field output { min-width: 4ch; text-align: right; color: var(--fg2); font: 500 var(--fs-4) var(--mono); }
+
+/* ------------------------------------------------------------ the sensitivity meter */
+.meter {
+  grid-column: 1 / -1;
+  position: relative;
+  height: 28px;
+  border-radius: var(--r-md);
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+}
+.meter:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.meter[aria-disabled="true"] { cursor: default; }
+/* The level and its shading are clipped to the bar; the threshold handle is
+   not, so at −60 dB and 0 dB it shows whole at the bar's end. */
+.meter-track { position: absolute; inset: 0; overflow: hidden; border-radius: calc(var(--r-md) - 1px); }
+.meter .lv {
+  position: absolute;
+  inset: 0 calc(100% - var(--level, 0%)) 0 0;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--green) 62%, var(--bg0)), var(--green));
+}
+.meter .below { position: absolute; inset: 0 calc(100% - var(--gate, 33.3%)) 0 0; background: color-mix(in srgb, var(--bg0) 45%, transparent); }
+.meter .gate {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  left: var(--gate, 33.3%);
+  width: 2px;
+  background: var(--amber);
+}
+.meter .gate::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--amber);
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 0 3px var(--bg1);
+}
+.meter[aria-disabled="true"] .gate::after { background: var(--fg3); }
+.meter .tk {
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(90deg, transparent 0 23px, color-mix(in srgb, var(--bg0) 35%, transparent) 23px 24px);
+}
+.meter-l {
+  grid-column: 1 / -1;
+  position: relative;
+  /* Captions only: the slider above keeps its whole 44 px touch area. */
+  pointer-events: none;
+  /* One fixed line: the captions move along it (Settings.paintMeter), never
+     onto another line, so the page never changes height while you talk. */
+  height: 14px;
+  margin-top: -12px;
+  color: var(--fg3);
+  font: 500 var(--fs-2)/14px var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.meter-l span { position: absolute; top: 0; white-space: nowrap; }
+.meter-l .ml-min { left: 0; }
+.meter-l .ml-max { right: 0; }
+/* Fixed widths (the longest value each can show), centred on their mark. */
+.meter-l .ml-thr { left: var(--gate, 33.3%); min-width: 16ch; text-align: center; color: var(--amber); }
+.meter-l .ml-you { left: var(--level, 61.7%); min-width: 10ch; text-align: center; color: var(--green); }
+
+/* ------------------------------------------------------------ save states, toast, lists */
+.sst { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); font-size: var(--fs-4); color: var(--fg3); margin-top: var(--sp-1); }
+.sst:empty { display: none; }
+.sst.err { color: var(--red); }
+.sst.ok { color: var(--green); }
+.sst .btn { margin-left: var(--sp-3); }
+.sst-actions { display: flex; gap: var(--sp-3); margin-top: var(--sp-4); }
+.sst-box > .sst + .sst-actions { margin-top: var(--sp-4); }
+#settings-editor [data-settings] [aria-invalid="true"] { border-color: color-mix(in srgb, var(--red) 50%, transparent); }
+.sst-actions:empty { display: none; }
+/* In a form the grid already spaces its children by 12 px; the mockup holds the message 6 px and the actions 8 px from the field. */
+#settings-editor form > .sst { margin-top: calc(-1 * var(--sp-3)); }
+#settings-editor form > .sst-actions, #settings-editor form > .sst-box { margin-top: calc(-1 * var(--sp-2)); }
+.set-toast {
+  position: fixed;
+  right: 24px;
+  bottom: 42px;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  padding: var(--sp-5) var(--sp-7);
+  border-radius: 10px;
+  background: var(--bg4);
+  border: 1px solid var(--line3);
+  box-shadow: var(--shadow-2);
+  font-size: var(--fs-6);
+  z-index: 30;
+  max-width: calc(100vw - 48px);
+}
+.set-toast .ok { width: 20px; height: 20px; border-radius: 50%; background: var(--green-soft); color: var(--green); display: grid; place-items: center; flex: none; }
+.set-toast .ok svg { width: 12px; height: 12px; stroke-width: 3; }
+.set-toast[data-tone="err"] .ok { background: var(--red-soft); color: var(--red); }
+.member-list { list-style: none; margin: 0; padding: 0; }
+.member-list li { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; gap: var(--sp-6); align-items: center; padding: var(--sp-5) var(--sp-8); border-top: 1px solid var(--line); }
+.member-list li:first-child { border-top: 0; }
+.member-list .avatar { width: 32px; height: 32px; }
+.member-list b { font-weight: 600; font-size: var(--fs-8); }
+.member-list small { display: block; color: var(--fg3); font-size: var(--fs-4); }
+.member-list .rank { font: 500 var(--fs-3) var(--ui); color: var(--fg2); border: 1px solid var(--line2); border-radius: var(--r-sm); padding: 0 var(--sp-3); }
+.diag-list { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr); margin: 0; }
+.diag-list dt, .diag-list dd { margin: 0; padding: var(--sp-5) var(--sp-8); border-top: 1px solid var(--line); font-size: var(--fs-6); }
+.diag-list dt { color: var(--fg2); font-weight: 600; }
+.diag-list dd { color: var(--fg); overflow-wrap: anywhere; }
+.diag-list dd[data-state="no"] { color: var(--fg3); }
+.diag-list dt:first-of-type, .diag-list dt:first-of-type + dd { border-top: 0; }
+#settings-editor .card > details { margin: 0; }
+#settings-editor .card details > summary { display: none; }
+
+/* ------------------------------------------------------------ wide: the mockup grid */
+@media (min-width: 651px) {
+  #settings-editor[open] { grid-template-columns: 188px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .settings-head { position: fixed; top: var(--sp-10-5); right: var(--sp-10); z-index: 3; width: auto; padding: 0; background: transparent; border: 0; }
+  #settings-heading { position: fixed; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .settings-pages { grid-column: 1; grid-row: 1; padding: var(--sp-10) var(--sp-3) var(--sp-8) var(--sp-3); }
+  #settings-editor [data-settings] { grid-column: 2; grid-row: 1; padding: var(--sp-10) var(--sp-8); }
+  .set-sub { padding-right: 56px; }
+}
+/* The nav column never scrolls sideways (owner feedback rc.4: a sideways
+   bar under the nav and the Ctrl chip cut off in the Windows app). It is a
+   size container: whatever width the window, the device scale or a vertical
+   scrollbar leaves it, the field and its rows shrink with it, and the
+   shortcut chip shows only where the whole 236 px nav fits beside it (Ctrl F
+   still works without it). */
+@media (min-width: 651px) {
+  .settings-pages { overflow-x: hidden; container: set-nav / inline-size; }
+  .set-nav-in, .set-search { max-width: 100%; }
+  .set-search { min-width: 0; }
+  .set-search .kbd { flex: none; }
+  .settings-pages button[data-page] { min-width: 0; }
+  .settings-pages button[data-page] .jl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+@container set-nav (max-width: 235.9px) { .set-search .kbd { display: none; } }
+/* Below 1140 px the page reaches the fixed Esc button: keep the rows clear of it. */
+@media (min-width: 651px) and (max-width: 1139px) { #settings-editor [data-settings] { padding-right: calc(var(--sp-10) + var(--tap) + var(--sp-4)); } }
+@media (min-width: 1140px) {
+  #settings-editor[open] { grid-template-columns: minmax(0, 1fr) 840px minmax(0, 1fr); }
+  .settings-pages { padding: 40px 12px 20px 20px; }
+  .set-nav-in { width: 236px; max-width: 100%; }
+  /* The mockup's column is 752 px wide inside 40 px of right padding; a page that scrolls keeps its 10 px bar inside that padding. */
+  #settings-editor [data-settings]:not([data-settings="health"]) { padding: 40px 30px 40px 48px; scrollbar-gutter: stable; }
+  .set-search { width: 192px; max-width: 100%; }
+  .set-sub { padding-right: 0; }
+}
+/* The Windows app's native caption buttons sit over the top right corner
+   (as tall as the page's header, --caption-h from shell.js): Settings' Esc
+   goes wholly below them, never less than its usual offset. */
+@media (min-width: 651px) {
+  body[data-chrome="custom"] .settings-head { top: max(var(--sp-10-5), calc(var(--caption-h, 48px) + var(--sp-4))); }
+}
+
+/* ------------------------------------------------------------ phone: ESC bar, page strip, page */
+@media (max-width: 650px) {
+  .set-search .kbd { display: none; }
+  .settings-head { padding: var(--sp-2) var(--sp-6); background: var(--bg0); border-bottom: 1px solid var(--line); }
+  #settings-close { flex-direction: row; gap: var(--sp-3); }
+  .esc-label { font-size: var(--fs-3); }
+  .settings-pages { border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; overflow-y: visible; scrollbar-width: none; padding: var(--sp-2) var(--sp-6); justify-content: flex-start; }
+  .set-nav-in { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--sp-2); width: max-content; min-width: 100%; }
+  .set-groups, .set-groups [role="group"] { display: contents; }
+  .set-groups h6, .set-nav-in h6 { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .settings-pages { scroll-padding-inline:var(--sp-6); }
+  .settings-pages :is(button,input):focus-visible { outline-offset:-2px; }
+  .settings-pages .set-search:focus-within { outline:2px solid var(--focus); outline-offset:-2px; }
+  .set-search { flex: none; width: 168px; margin: 0; height: var(--tap); }
+  .settings-pages button[data-page] { width: auto; flex: none; min-height: var(--tap); white-space: nowrap; padding: 0 var(--sp-5); }
+  .settings-pages button[data-page] .jl { overflow: visible; }
+  .set-results { position: fixed; z-index: 5; left: var(--sp-4); right: var(--sp-4); top: calc(var(--tap) * 2 + var(--sp-6)); max-height: 50dvh; overflow-y: auto; padding: var(--sp-3); background: var(--bg1); border: 1px solid var(--line2); border-radius: var(--r-lg); box-shadow: var(--shadow-2); }
+  .set-results[hidden] { display: none; }
+  #settings-editor [data-settings] { padding: var(--sp-6); }
+  .set-title { font-size: var(--fs-11); }
+  .row { grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); padding: var(--sp-6) var(--sp-7); }
+  .row > .sw { justify-self: start; }
+  #settings-editor .sel { min-width: 0; width: 100%; }
+  .row .ctl { flex-wrap: wrap; }
+  .row .ctl .sel { flex: 1 1 100%; }
+  #settings-editor .seg2 { max-width: 100%; overflow-x: auto; }
+  #settings-editor .seg2 label { display: grid; align-content: center; min-height: var(--tap); }
+  #settings-editor .seg2 span { padding: var(--sp-5) var(--sp-5); min-height: 34px; display: grid; place-items: center; }
+  #settings-editor [data-settings] .btn, #settings-editor [data-settings] .mic-test-toggle { height: var(--tap); }
+  #settings-editor .row .range-field { width: 100%; }
+  #settings-editor input.sw { width: 44px; height: 26px; border-radius: 13px; }
+  #settings-editor input.sw::after { width: 22px; height: 22px; }
+  #settings-editor input.sw:checked::after { left: 20px; }
+  .set-toast { right: var(--sp-6); left: var(--sp-6); bottom: var(--sp-6); }
+  .diag-list { grid-template-columns: minmax(0, 1fr); }
+  .diag-list dt { border-bottom: 0; padding-bottom: 0; }
+  .diag-list dd { border-top: 0; padding-top: var(--sp-1); }
+  .meter { height: 36px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #settings-editor input.sw, #settings-editor input.sw::after { transition: none; }
+}
+
+#settings-editor #more-voice {
+  padding: 0; min-height: 0; height: auto; border: 0; background: none; color: inherit; font: inherit;
+}
+#server-name-group:has(.sst.err) {
+  width: min(346px, 100%); background: var(--bg2); border: 1px solid var(--line);
+  padding: var(--sp-6); border-radius: 14px;
+}
+#server-name-group h4 { margin: 0 0 var(--sp-4); font-size: var(--fs-4); color: var(--fg3); font-weight: 600; }
+#server-name-group label { font-size: var(--fs-7); font-weight: 600; color: var(--fg); }
+#server-name-group input { width: 100%; }
+#server-name-group .sst { margin: var(--sp-3) 0 0; gap: var(--sp-3); display: block; }
+#server-name-group .sst svg { vertical-align: middle; margin-right: var(--sp-3); }
+#server-name-group .sst:empty { display: none; }
+#server-name-group .sst-actions { margin-top: var(--sp-4); }
+@media (min-width: 1140px) {
+  #settings-editor section[data-settings=media]:not([hidden]) { padding-bottom: 12px; }
+  #prefs-advanced { margin-bottom: 0; }
+}
+@media (max-width: 650px) {
+  #settings-editor :is(button, select, textarea, input:not(.sr-only), [role=slider], summary, a[href], .seg2 label) {
+    min-height: var(--tap); min-width: var(--tap);
+  }
+  #settings-editor .sel { height: calc(var(--tap) + 2px); }
+  #settings-editor .set-search { height: calc(var(--tap) + 2px); }
+  #settings-editor #more-voice, #settings-editor [data-settings] .link-btn { min-height: var(--tap); }
+  #settings-editor input.sw { background-clip: content-box; border: solid transparent; border-width: 10px 0; }
+  #settings-editor input.sw::after { top: 1px; }
+  #settings-editor .row .range-field input { min-height: var(--tap); }
+}
+
+@media (min-width: 651px) { .row .ctl { align-items: flex-start; } }
+
+#settings-editor #server-name-group label { gap: var(--sp-3); }
+
+.role-chip { display: inline-flex; align-items: center; gap: var(--sp-2); height: 24px; padding: 0 var(--sp-4) 0 var(--sp-1); border: 1px solid var(--line2); border-radius: var(--r-pill); background: var(--bg2); color: var(--fg2); font-size: var(--fs-4); max-width: 100%; }
+.role-chip .avatar { width: 18px; height: 18px; font-size: 9px; }
+.role-chip.is-none { padding-left: var(--sp-4); }
+.role-chip.is-none { color: var(--fg3); border-style: dashed; }

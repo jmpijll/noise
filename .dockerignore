@@ -1,6 +1,7 @@
 **
 !Cargo.toml
 !Cargo.lock
+!LICENSE
 !build.rs
 !src/
 !src/**
@@ -11,6 +12,14 @@
 !assets/fonts/
 !assets/fonts/figtree/
 !assets/fonts/figtree/*
+!assets/fonts/jetbrains-mono/
+!assets/fonts/jetbrains-mono/*
+!assets/pwa/
+!assets/pwa/*
+!assets/voice-ns/
+!assets/voice-ns/*
+!Dockerfile
+!.dockerignore
 !tests/
 !tests/**
 !examples/

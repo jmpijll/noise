@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
 
 const q = (selector) => 'document.querySelector(' + JSON.stringify(selector) + ')';
+// The centre pixel of a 32 × 32 canvas (the host's RGBA avatar) or of a
+// full-size avatar image (an <img>, lossy WebP: within 4 per channel).
 const pixel = (selector, rgb) =>
-  `((canvas) => canvas && Array.from(canvas.getContext('2d').getImageData(16, 16, 1, 1).data).join(',') === ${JSON.stringify(rgb)})(${q(selector)})`;
+  `((el) => { if (!el) return false; let data;
+    if (el.tagName === 'CANVAS') data = el.getContext('2d').getImageData(16, 16, 1, 1).data;
+    else { if (!el.complete || !el.naturalWidth) return false; const c = document.createElement('canvas'); c.width = c.height = 32; const x = c.getContext('2d'); x.drawImage(el, 0, 0, 32, 32); data = x.getImageData(16, 16, 1, 1).data; }
+    const want = ${JSON.stringify(rgb)}.split(',').map(Number);
+    return Array.from(data).every((v, i) => Math.abs(v - want[i]) <= (el.tagName === 'CANVAS' ? 0 : 4)); })(${q(selector)})`;
 
 async function setValue(browser, selector, value) {
   await browser.evaluate(`${q(selector)}.value=${JSON.stringify(value)};
@@ -32,14 +38,38 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
       width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
     });
   }
-  const saved = (b, text) => waitFor(b, text, q('#settings-status') + '.textContent===' + JSON.stringify(text));
+  // A save whose follow-up refresh the host delayed says so after the message.
+  const saved = (b, text) => waitFor(b, text, q('#settings-status') + '.textContent.startsWith(' + JSON.stringify(text) + ')');
   const submit = (b, form) => b.evaluate(q(form) + '.requestSubmit()');
-  await until('chat-only members grouped by role', async () => {
-    await click(member, '#refresh');
-    return member.evaluate(`['Owners','Members'].every((name,i) => {
-      const group = Array.from(document.querySelectorAll('.member-group')).find(g => g.querySelector('h3').textContent === name);
-      return group?.textContent.includes(['Amber','Blue'][i]);
-    })`);
+  // The waits below without a refresh prove event delivery only if the
+  // page's 20 s fallback refresh is off (test-web-rooms sets the switch, and
+  // its host serves the page with the test-hooks mark the client requires).
+  for (const b of [owner, member]) {
+    assert.equal(await b.evaluate('window.__noiseTest?.periodicRefresh'), false, 'fallback refresh still on');
+    assert.equal(await b.evaluate(`!!document.querySelector('meta[name="noise-test-hooks"][content="on"]')`), true, 'page served without test hooks');
+  }
+  // Who is online is not an event: it follows each page's heartbeat (every
+  // 20 s, or a refresh). Waits on it ask that page for a refresh at most
+  // every 2 s; everything else (channels, roles, profiles) follows the
+  // host's events with no refresh asked for.
+  const nudged = (b, label, fn) => {
+    let last = 0;
+    return until(label, async () => {
+      if (Date.now() - last > 2000) {
+        last = Date.now();
+        await b.evaluate("window.dispatchEvent(new Event('noise:refresh'))");
+      }
+      return fn();
+    }, 30000);
+  };
+  await nudged(member, 'chat-only members grouped by activity, owner crowned', async () => {
+    return member.evaluate(`(() => {
+      const group = Array.from(document.querySelectorAll('.member-group')).find(g => g.querySelector('h3').textContent === 'Online');
+      const rows = Array.from(group?.querySelectorAll('.member') || []);
+      const amber = rows.find(r => r.lastChild.textContent === 'Amber');
+      const blue = rows.find(r => r.lastChild.textContent === 'Blue');
+      return !!(amber && blue && amber.querySelector('.member-crown') && !blue.querySelector('.member-crown'));
+    })()`);
   });
 
   await click(member, '#server-actions');
@@ -68,29 +98,28 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
   await member.evaluate("window.open = window.originalWindowOpen; delete window.originalWindowOpen; delete window.openedServer");
   await click(member, '#open-settings');
   await waitFor(member, 'member profile settings', q('#settings-editor') + '.open');
-  for (const selector of ['[data-page=invites]', '[data-page=server]', '[data-page=sections]', '[data-page=access]']) {
+  for (const selector of ['[data-page=invites]', '[data-page=server]', '[data-page=overview]', '[data-page=health]', '[data-page=access]']) {
     assert.equal(await member.evaluate(q(selector) + '.hidden'), true, selector);
   }
   assert.equal(await member.evaluate(q('#profile-default') + '.disabled'), true);
   assert.match(await member.evaluate(q('#profile-image-state') + '.textContent'), /Using default/);
   await setValue(member, '#profile-name', 'Indigo Pilot');
   await attachPicture(member, '#profile-image', '#2244cc');
-  await waitFor(member, 'profile picker previews selected image', pixel('#profile-preview canvas', '34,68,204,255') + ' && !' + q('#profile-default') + '.disabled');
+  await waitFor(member, 'profile picker previews selected image', pixel('#profile-preview .avatar-image', '34,68,204,255') + ' && !' + q('#profile-default') + '.disabled');
   await submit(member, '#profile-form');
   await saved(member, 'Profile saved.');
-  await waitFor(member, 'uploaded avatar on signed-in identity', pixel('#my-avatar canvas', '34,68,204,255'));
+  await waitFor(member, 'uploaded avatar on signed-in identity', pixel('#my-avatar :is(canvas, img.avatar-image)', '34,68,204,255'));
   assert.equal(await member.evaluate(q('#profile-default') + '.disabled'), false);
 
   await click(member, '[data-page=media]');
   assert.equal(await member.evaluate(q('#prefs-microphone')+'.checkVisibility()'),true);
+  await click(member, '#more-voice');
   await setValue(member,'#prefs-gain','85');
-  await setValue(member,'#prefs-transmit','ptt');
-  await click(member, '[data-media-page=playback]');
-  assert.equal(await member.evaluate(q('#prefs-microphone')+'.checkVisibility()'),false);
+  await click(member, '#prefs-transmit input[value=ptt]');
   await setValue(member, '#voice-volume', '75');
   assert.equal(await member.evaluate(q('#voice-volume-label') + '.textContent'), 'Voice volume · 75%');
-  await click(member, '[data-media-page=sharing]');
-  await setValue(member, '#share-fps', '60');
+  await click(member, '[data-page=stream]');
+  await member.evaluate("document.querySelector('#share-fps input[value=\"60\"]').click()");
   await click(member, '[data-page=appearance]');
   assert.deepEqual(await member.evaluate("Array.from(document.querySelectorAll('#theme-library input'), o => o.value).slice(0,4)"), ['system','dark','light','nord']);
   await click(member, '#theme-library label:has(input[value=nord])');
@@ -101,18 +130,18 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
   await click(member, '#save-theme');
   await member.navigate(base + '/client/');
   await waitFor(member, 'restored server nickname', q('#user-name') + ".textContent==='Indigo Pilot'");
-  await waitFor(member, 'stored avatar pixels', pixel('#my-avatar canvas', '34,68,204,255'));
+  await waitFor(member, 'stored avatar pixels', pixel('#my-avatar :is(canvas, img.avatar-image)', '34,68,204,255'));
   await waitFor(member, 'custom theme survives reload', "document.body.dataset.theme === 'custom' && document.querySelector('#theme-library input:checked').parentElement.textContent === 'Synthetic storm'");
   await click(member, '#open-settings');
   await click(member, '[data-page=media]');
+  await click(member, '#more-voice');
   assert.equal(await member.evaluate(q('#prefs-gain')+'.value'),'85');
-  assert.equal(await member.evaluate(q('#prefs-transmit')+'.value'),'ptt');
+  assert.equal(await member.evaluate(q('#prefs-transmit input:checked')+'.value'),'ptt');
   await setValue(member,'#prefs-gain','100');
-  await setValue(member,'#prefs-transmit','open');
-  await click(member, '[data-media-page=playback]');
+  await click(member, '#prefs-transmit input[value=vad]');
   assert.equal(await member.evaluate(q('#voice-volume') + '.value'), '75');
-  await click(member, '[data-media-page=sharing]');
-  assert.equal(await member.evaluate(q('#share-fps') + '.value'), '60');
+  await click(member, '[data-page=stream]');
+  assert.equal(await member.evaluate(q('#share-fps input:checked') + '.value'), '60');
   await click(member, '#settings-close');
   await waitFor(member, 'text channel ready for uploads', '!' + q('#attach') + '.disabled');
   const limit = /64\s*(?:MiB|MB)/i;
@@ -127,20 +156,17 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
   await setValue(member, '#message', 'Synthetic profile check');
   await submit(member, '#compose-form');
   await until('member nickname and avatar in another browser', async () => {
-    await click(owner, '#refresh');
     return owner.evaluate(`${q('#feed')}.textContent.includes('Indigo Pilot') &&
-      ${q('#feed')}.textContent.includes('Synthetic profile check') && ${pixel('#feed canvas', '34,68,204,255')} &&
-      ${q('#online-members')}.textContent.includes('Indigo Pilot') && ${pixel('#online-members canvas', '34,68,204,255')}`);
-  });
+      ${q('#feed')}.textContent.includes('Synthetic profile check') && ${pixel('#feed :is(canvas, img.avatar-image)', '34,68,204,255')} &&
+      ${q('#online-members')}.textContent.includes('Indigo Pilot') && ${pixel('#online-members :is(canvas, img.avatar-image)', '34,68,204,255')}`);
+  }, 30000);
 
   await click(owner, '#open-settings');
   await click(owner, '[data-page=server]');
   await waitFor(owner, 'channel creation page', q('[data-settings=server]') + '.checkVisibility()');
-  await click(owner,'[data-page=sections]');
   await setValue(owner, '#section-name', 'Studio');
   await submit(owner, '#section-form');
   await saved(owner, 'Section created.');
-  await click(owner,'[data-page=server]');
   assert.equal(await owner.evaluate(q('#channel-section') + '.selectedOptions[0].textContent'), 'Studio');
   assert.equal(await owner.evaluate(q('#channel-image-default') + '.disabled'), true);
   await setValue(owner, '#channel-create-name', 'Mix desk');
@@ -154,19 +180,19 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
   const channel = '#channels button[data-id="' + id + '"]';
   const visibleInSection = (section) => `${q(channel)}?.closest('section')?.querySelector('h2')?.textContent === ${JSON.stringify(section)}`;
   await until('member sees new channel in its section with uploaded icon', async () => {
-    await click(member, '#refresh');
     return member.evaluate(`${visibleInSection('Studio')} && ${pixel(channel + ' canvas', '238,119,17,255')}`);
-  });
+  }, 30000);
   await setValue(owner, '#manage-section', '');
-  await saved(owner, 'Channel moved.');
+  await saved(owner, 'Channel moved. Existing channel access was kept.');
+  assert.match(await owner.evaluate(q('#manage-section-hint') + '.textContent'), /keeps who can already see it/);
+  assert.equal(await owner.evaluate(q('#manage-section') + '.getAttribute("aria-describedby")'), 'manage-section-hint');
   await attachPicture(owner, '#manage-image', '#66aa22');
   await saved(owner, 'Channel icon saved.');
   await waitFor(owner, 'manage picker updated to new icon', pixel('#manage-preview canvas', '102,170,34,255'));
   await until('changed icon and section propagate', async () => {
-    await click(member, '#refresh');
     return member.evaluate(`${q(channel)} && ${q(channel)}.closest('section')?.querySelector('h2')?.textContent !== 'Studio' &&
       ${pixel(channel + ' canvas', '102,170,34,255')}`);
-  });
+  }, 30000);
   await click(owner, '#channel-default');
   await saved(owner, 'Default icon restored.');
   await waitFor(owner, 'manage picker disables Use default on default icon', q('#channel-default') + '.disabled && ' + q('#manage-preview svg'));
@@ -196,37 +222,46 @@ async function checkPrivateRole(owner, member, {click, waitFor, until, submit, s
   await saved(owner, 'Channel created.');
   const channelId = await owner.evaluate(q('#manage-channel') + '.value');
   const channel = '#channels button[data-id="' + channelId + '"]';
-  await click(member, '#refresh');
+  await member.evaluate("window.dispatchEvent(new Event('noise:refresh'))");
   assert.equal(await member.evaluate(q(channel)), null);
+  // Roles & permissions (rc.4): create the role, give it to the member.
   await click(owner,'[data-page=access]');
-  await setValue(owner, '#role-name', 'Studio editors');
-  await submit(owner, '#role-form');
-  await saved(owner, 'Role created.');
-  const selectByLabel = async (id, label) => {
-    const value = await owner.evaluate('Array.from(' + q(id) + '.options).find(o=>o.textContent===' + JSON.stringify(label) + ')?.value');
-    assert.ok(value, id + ' is missing ' + label);
-    await setValue(owner, id, value);
+  await waitFor(owner, 'roles editor', q('#role-create-name'));
+  await setValue(owner, '#role-create-name', 'Studio editors');
+  await owner.evaluate(q('#role-create-form') + '.requestSubmit(); void 0');
+  await waitFor(owner, 'role created and selected', q('#role-rail .role-row[aria-selected=true] .role-name') + "?.textContent==='Studio editors'");
+  const selectByLabel = async (selector, label) => {
+    const value = await owner.evaluate('Array.from(' + q(selector) + '.options).find(o=>o.textContent===' + JSON.stringify(label) + ')?.value');
+    assert.ok(value, selector + ' is missing ' + label);
+    await setValue(owner, selector, value);
   };
-  await selectByLabel('#role-member', 'Indigo Pilot');
-  await submit(owner, '#role-member-form');
-  await saved(owner, 'Access updated.');
-  await until('member moves into the assigned online role', async () => {
-    await click(member, '#refresh');
+  await selectByLabel('[data-ctl="role:add-member"]', 'Indigo Pilot');
+  await click(owner, '[data-ctl="role:add"]');
+  // Members are grouped by activity; a custom role shows on the member's row.
+  await until('member row shows the assigned role', async () => {
     return member.evaluate(`Array.from(document.querySelectorAll('.member-group')).some(g =>
-      g.querySelector('h3').textContent === 'Studio editors' && g.textContent.includes('Indigo Pilot')) &&
+      g.querySelector('h3').textContent === 'Online' && Array.from(g.querySelectorAll('.member')).some(m =>
+        m.lastChild.textContent === 'Indigo Pilot' && m.querySelector('.member-activity')?.textContent === 'Studio editors')) &&
       Array.from(document.querySelectorAll('#online-members .member')).filter(m => m.textContent.includes('Indigo Pilot')).length === 1`);
-  });
-  await selectByLabel('#role-channel', 'Private studio');
-  await submit(owner, '#role-channel-form');
-  await waitFor(owner, 'role can access channel', q('#role-channel-form button') + ".textContent==='Revoke channel access'");
+  }, 30000);
+  // The private channel's permissions: the role may see it, then not.
+  await click(owner, '[data-page=server]');
+  await setValue(owner, '#manage-channel', channelId);
+  await click(owner, '#manage-permissions');
+  await waitFor(owner, 'channel permissions', q('#mgmt-dialog[open] [data-ctl="ovr:private"]') + '?.checked');
+  const roleBox = async () => owner.evaluate(`Array.from(document.querySelectorAll('#mgmt-dialog[open] .ovr-who label')).find(l => l.textContent.includes('Studio editors'))?.querySelector('input')?.dataset.roleId`);
+  await until('role listed under Who can see it', roleBox);
+  const roleId = await roleBox();
+  const box = '#mgmt-dialog[open] .ovr-who input[data-role-id="' + roleId + '"]';
+  await click(owner, box);
+  await waitFor(owner, 'role can see the channel', q(box) + '.checked && !' + q(box) + '.disabled');
   await until('granted private channel appears for member', async () => {
-    await click(member, '#refresh');
     return member.evaluate('!!' + q(channel));
-  });
-  await submit(owner, '#role-channel-form');
-  await waitFor(owner, 'private channel grant removed', q('#role-channel-form button') + ".textContent==='Grant channel access'");
+  }, 30000);
+  await click(owner, box);
+  await waitFor(owner, 'role grant removed', '!' + q(box) + '.checked && !' + q(box) + '.disabled');
+  await owner.evaluate(q('#mgmt-dialog') + '.close(); void 0');
   await until('revoked private channel disappears for member', async () => {
-    await click(member, '#refresh');
     return member.evaluate('!' + q(channel));
-  });
+  }, 30000);
 }

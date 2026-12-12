@@ -40,7 +40,8 @@ fn setparams(h: &SequenceHeader) -> String {
         ("colorspace", matrix),
     ] {
         if let Some(value) = value {
-            s.push_str(&format!(":{key}={value}"));
+            use std::fmt::Write;
+            let _ = write!(s, ":{key}={value}");
         }
     }
     s

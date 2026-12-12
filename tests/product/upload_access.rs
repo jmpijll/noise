@@ -1,10 +1,6 @@
 use super::*;
 use noise_relay::history;
 
-async fn account(client: &Client, owner: &str, cmd: Value) -> Result<Value> {
-    Ok(ok(client.call(Some(owner), "account", cmd).await?))
-}
-
 async fn history_call(client: &Client, token: &str, cmd: Value) -> Result<Value> {
     Ok(ok(client.call(Some(token), "history", cmd).await?))
 }
@@ -59,7 +55,7 @@ async fn last_grant_and_removal_release_only_unpublished_uploads() -> Result<()>
     let (_temp, host, client, owner) = owned_host(None).await?;
     let (guest, member) = new_member(&host, &client, &owner, "Uploader").await?;
     let general = accounts::GENERAL_TEXT;
-    let private = account(
+    let private = acct(
         &client,
         &owner,
         json!({"op":"create_channel","kind":"text","name":"projects","private":true}),
@@ -70,16 +66,16 @@ async fn last_grant_and_removal_release_only_unpublished_uploads() -> Result<()>
     let mut roles = Vec::new();
     for label in ["docs", "team"] {
         let role =
-            account(&client, &owner, json!({"op":"create_role","name":label})).await?["role_id"]
+            acct(&client, &owner, json!({"op":"create_role","name":label})).await?["role_id"]
                 .as_i64()
                 .unwrap();
-        account(
+        acct(
             &client,
             &owner,
-            json!({"op":"grant_channel","role_id":role,"channel_id":private}),
+            json!({"op":"set_channel_overrides","channel_id":private,"target_type":"role","target_id":role,"allow":["view_channels"],"deny":[]}),
         )
         .await?;
-        account(
+        acct(
             &client,
             &owner,
             json!({"op":"assign_role","role_id":role,"member_id":member}),
@@ -87,11 +83,14 @@ async fn last_grant_and_removal_release_only_unpublished_uploads() -> Result<()>
         .await?;
         roles.push(role);
     }
+    let base_used = policy(&client, &owner).await?["used_bytes"]
+        .as_u64()
+        .unwrap();
     let mut db = product::open_store(&host.dir, false)?;
     history::configure(
         &mut db,
         history::ConfigUpdate {
-            max_total_bytes: Some(100),
+            max_total_bytes: Some(base_used + 100),
             ..Default::default()
         },
     )?;
@@ -114,7 +113,7 @@ async fn last_grant_and_removal_release_only_unpublished_uploads() -> Result<()>
         "insufficient_space",
     );
     // One of two grants is removed. The other still authorizes the transfer.
-    account(
+    acct(
         &client,
         &owner,
         json!({"op":"unassign_role","role_id":roles[0],"member_id":member}),
@@ -123,10 +122,10 @@ async fn last_grant_and_removal_release_only_unpublished_uploads() -> Result<()>
     let pending = history_call(&client, &guest, stage(private, 90, "private-wip")).await?;
     assert_eq!(pending["upload_id"], private_work);
     assert_eq!(pending["received_bytes"], 4);
-    account(
+    acct(
         &client,
         &owner,
-        json!({"op":"revoke_channel","role_id":roles[1],"channel_id":private}),
+        json!({"op":"set_channel_overrides","channel_id":private,"target_type":"role","target_id":roles[1],"allow":[],"deny":[]}),
     )
     .await?;
     denied(
@@ -143,31 +142,31 @@ async fn last_grant_and_removal_release_only_unpublished_uploads() -> Result<()>
         |r| r.get(0),
     )?;
     assert_eq!(orphan_chunks, 0);
-    account(
+    acct(
         &client,
         &owner,
-        json!({"op":"grant_channel","role_id":roles[1],"channel_id":private}),
+        json!({"op":"set_channel_overrides","channel_id":private,"target_type":"role","target_id":roles[1],"allow":["view_channels"],"deny":[]}),
     )
     .await?;
     let new_work = history_call(&client, &guest, stage(private, 80, "private-wip")).await?;
     assert_ne!(new_work["upload_id"], private_work);
     assert_eq!(new_work["received_bytes"], 0);
-    account(
+    acct(
         &client,
         &owner,
         json!({"op":"delete_role","role_id":roles[1]}),
     )
     .await?;
     assert_eq!(policy(&client, &owner).await?["reserved_bytes"], 6);
-    account(
+    acct(
         &client,
         &owner,
-        json!({"op":"remove_member","member_id":member}),
+        json!({"op":"kick_member","member_id":member}),
     )
     .await?;
     let final_policy = policy(&client, &owner).await?;
     assert_eq!(final_policy["reserved_bytes"], 1);
-    assert_eq!(final_policy["used_bytes"], 9);
+    assert_eq!(final_policy["used_bytes"], base_used + 9);
     let download = history_call(
         &client,
         &owner,
@@ -175,6 +174,43 @@ async fn last_grant_and_removal_release_only_unpublished_uploads() -> Result<()>
     )
     .await?;
     assert_eq!(download["data_b64"], "QUJDRA==");
+    client.close();
+    host.stop().await
+}
+
+/// A DM is private with no grants: its two members may stage uploads in it
+/// whatever roles they gain or lose, and a restart keeps them.
+#[tokio::test]
+async fn a_staged_dm_upload_survives_role_changes_and_restarts() -> Result<()> {
+    let (_temp, host, client, owner) = owned_host(None).await?;
+    let (guest, member) = new_member(&host, &client, &owner, "Sender").await?;
+    let owner_id = acct(&client, &owner, json!({"op":"whoami"})).await?["member_id"]
+        .as_i64()
+        .unwrap();
+    let dm = acct(&client, &guest, json!({"op":"open_dm","member_id":owner_id})).await?["channel_id"]
+        .as_i64()
+        .unwrap();
+    let role = acct(&client, &owner, json!({"op":"create_role","name":"helpers"})).await?["role_id"]
+        .as_i64()
+        .unwrap();
+    acct(&client, &owner, json!({"op":"assign_role","role_id":role,"member_id":member})).await?;
+    let work = history_call(&client, &guest, stage(dm, 8, "dm-wip")).await?;
+    history_call(
+        &client,
+        &guest,
+        json!({"op":"upload_chunk","channel_id":dm,"upload_id":work["upload_id"],"data_b64":"QUJDRA==","offset":0}),
+    )
+    .await?;
+    // An unrelated role goes: the DM upload stays, with its bytes.
+    acct(&client, &owner, json!({"op":"unassign_role","role_id":role,"member_id":member})).await?;
+    let resumed = history_call(&client, &guest, stage(dm, 8, "dm-wip")).await?;
+    assert_eq!(resumed["upload_id"], work["upload_id"]);
+    assert_eq!(resumed["received_bytes"], 4);
+    // So does a restart's reconciliation.
+    drop(product::open_store(&host.dir, false)?);
+    let resumed = history_call(&client, &guest, stage(dm, 8, "dm-wip")).await?;
+    assert_eq!(resumed["upload_id"], work["upload_id"]);
+    assert_eq!(resumed["received_bytes"], 4);
     client.close();
     host.stop().await
 }

@@ -19,7 +19,9 @@ fn video_budget(upload: Option<u32>, payload: Option<u32>) -> Result<Option<u32>
 }
 
 fn configured_kbps(name: &str) -> Result<Option<u32>> {
+    // Empty means unset: compose.yaml passes `${VAR:-}` through.
     env::var_os(name)
+        .filter(|value| !value.is_empty())
         .map(|value| {
             value
                 .to_str()
@@ -105,6 +107,25 @@ async fn main() -> Result<()> {
         [cmd, dir] if cmd == "host-stop" => {
             println!("{}", lifecycle::stop(Path::new(dir)).await?);
         }
+        [cmd, dir, rest @ ..] if cmd == "restore" => {
+            use noise_relay::health::restore;
+            let rest = rest
+                .iter()
+                .map(|a| a.to_str().context("invalid argument"))
+                .collect::<Result<Vec<_>>>()?;
+            let parsed = restore::parse_args(&rest)?;
+            let options = parsed.options();
+            match restore::run(Path::new(dir), &parsed.action, &options) {
+                Ok(report) => println!("{}", report["message"].as_str().unwrap_or_default()),
+                Err(err) => {
+                    if let Some(code) = restore::exit_code(&err) {
+                        eprintln!("{err:#}");
+                        std::process::exit(code);
+                    }
+                    return Err(err);
+                }
+            }
+        }
         [cmd, dir, address] if cmd == "host-start" => {
             let addr = address
                 .to_str()
@@ -133,6 +154,12 @@ async fn main() -> Result<()> {
         }
         [cmd, dir, address] if cmd == "serve" || cmd == "host" => {
             let dir = Path::new(dir);
+            if cmd == "host" {
+                // Check for a pending restore journal before reading any state
+                // files (such as client/server.der), so recovery instructions
+                // are never hidden behind a missing-certificate error.
+                product::check_no_pending_restore(dir)?;
+            }
             let addr = address
                 .to_str()
                 .context("invalid listen address")?
@@ -166,7 +193,7 @@ async fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage: noise-server init|fingerprint|admin|host-status|host-stop <directory> | bootstrap <directory> [host:port] | host|host-start|serve|check <directory> <ip:port> | web-cert <new-directory> <host>"
+            "usage: noise-server init|fingerprint|admin|host-status|host-stop <directory> | bootstrap <directory> [host:port] | restore <directory> <backup.tgz> [--check] [--if-schema-newer-than <schema-version>] | host|host-start|serve|check <directory> <ip:port> | web-cert <new-directory> <host>"
         ),
     }
     Ok(())

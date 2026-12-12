@@ -1,7 +1,7 @@
 name: noise
 services:
   server:
-    image: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:1.4.4}
+    image: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.10}
     build:
       context: .
       target: relay
@@ -13,6 +13,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     volumes:
       - ${NOISE_STATE_STORE:-state}:/data
+      - ${NOISE_DOWNLOADS:-./downloads}:/downloads:ro
     ports:
       - "47990:47990/udp"
       - "47991:47991/udp"
@@ -21,8 +22,41 @@ services:
       NOISE_NATIVE_TRANSPORT: udp
       NOISE_WEB_HTTP_ADDR: 0.0.0.0:8080
       NOISE_WEB_ORIGINS: ${NOISE_PUBLIC_ORIGIN:?Set the browser HTTPS origin}
+      # Optional comma-separated reverse proxy IPs/CIDRs (recommend the proxy
+      # container's IP as a /32, e.g. 172.18.0.2/32 for Nginx Proxy Manager,
+      # rather than a whole Docker network) whose X-Forwarded-For / X-Real-IP
+      # headers are trusted for per-client rate limiting. Leave empty when
+      # exposed directly.
+      NOISE_WEB_TRUSTED_PROXIES: ${NOISE_WEB_TRUSTED_PROXIES:-}
+      NOISE_DOWNLOADS_DIR: /downloads
       NOISE_RTC_ADDR: 0.0.0.0:47991
       NOISE_RTC_PUBLIC_ADDR: ${NOISE_RTC_PUBLIC_ADDR:?Set the public IPv4 address and UDP port}
+      # Browser media connections at once (default 64; empty means default).
+      NOISE_RTC_MAX_CONNECTIONS: ${NOISE_RTC_MAX_CONNECTIONS:-}
       NOISE_KLIPY_API_KEY: ${NOISE_KLIPY_API_KEY:-}
+      # Owner health page (Settings › Server › Overview & health). All
+      # optional; an empty value means unset, so older env files keep working.
+      # Video payload budget in decimal kbps, or the server's total upload
+      # (the host keeps 10 % of it for voice and packet overhead). Without
+      # either, the page shows measured video out with "no budget set".
+      NOISE_VIDEO_BUDGET_KBPS: ${NOISE_VIDEO_BUDGET_KBPS:-}
+      NOISE_SERVER_UPLOAD_KBPS: ${NOISE_SERVER_UPLOAD_KBPS:-}
+      # How this host is run, for exact update and recovery commands:
+      # compose:<service>[:<env file passed with --env-file>]. The default
+      # matches the documented `docker compose --env-file ../host.env`; set
+      # NOISE_DEPLOYMENT in your env file if you use another one.
+      NOISE_DEPLOYMENT: ${NOISE_DEPLOYMENT:-compose:server:../host.env}
+      # The image this container runs: the same expression as image: above.
+      NOISE_IMAGE_REF: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.10}
+      # The public host:port of the native transport (the address in your
+      # invites), when it is not the HTTPS origin's host name on 47990. A
+      # member's reachability test probes this endpoint.
+      NOISE_NATIVE_PUBLIC_ADDR: ${NOISE_NATIVE_PUBLIC_ADDR:-}
+      # Room previews (speaking rings, stream stills and viewer counts before
+      # joining) and streaming v1 (stream titles, the upload estimate and
+      # quality changes while live). On by default; set either to 0 in your
+      # env file to turn it off. Streaming v1 needs room previews.
+      NOISE_VOICE_PREVIEW: ${NOISE_VOICE_PREVIEW:-1}
+      NOISE_STREAMING_V1: ${NOISE_STREAMING_V1:-1}
 volumes:
   state:

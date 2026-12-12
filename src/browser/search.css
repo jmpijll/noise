@@ -1,0 +1,359 @@
+/* ============================================================
+   MESSAGE SEARCH (search.mjs, UX work package 5; mockup screen
+   `search`): the field with filter tokens, the filter suggestions, the
+   results pane where the members pane is, and the feed's context bar.
+============================================================ */
+
+/* The field. In the header at wide and regular widths (it replaces the
+   Search button while open), at the top of the pane below that. */
+.search-box {
+  position: relative;
+  display: none;
+  align-items: center;
+  gap: var(--sp-3);
+  height: var(--search-h);
+  min-width: 0;
+  padding: 0 var(--sp-3) 0 var(--sp-4-5);
+  border-radius: var(--r-md);
+  background: var(--bg1);
+  border: 1px solid var(--line);
+  color: var(--fg3);
+  font-size: var(--fs-6);
+}
+.search-box.is-active {
+  display: flex;
+  border-color: var(--amber-line);
+  box-shadow: 0 0 0 var(--glow) var(--amber-soft);
+  color: var(--fg);
+}
+.channel-head .search-box {
+  width: var(--search-w-open);
+  flex: 0 1 var(--search-w-open);
+  min-width: var(--search-w);
+  margin-left: var(--sp-3);
+}
+body[data-search="open"] .channel-head #head-search { display: none; }
+.search-box > svg { flex: none; color: var(--fg3); }
+.search-toks { display: flex; flex: 0 1 auto; min-width: 0; gap: var(--sp-2); overflow: hidden; }
+/* In the pane the chips below show the filters: the field keeps its width. */
+.res-box .search-toks { display: none; }
+.tok {
+  flex: 0 1 auto;
+  min-width: 0;
+  font: 500 var(--fs-4) var(--mono);
+  background: var(--bg4);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-chip);
+  padding: var(--sp-0-5) var(--sp-2-5);
+  color: var(--fg);
+  white-space: nowrap;
+  max-width: 12em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.search-input {
+  flex: 1 0 6em;
+  min-width: 6em;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  outline: none;
+}
+.search-input::placeholder { color: var(--fg3); }
+.search-input::-webkit-search-cancel-button { display: none; }
+.search-box .search-input:focus-visible { outline: none; }
+/* Focused, the field's ring is 2 px of the focus colour (border and an
+   inner ring) inside the accent halo. */
+.search-box.is-active:focus-within {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 1px var(--focus), 0 0 0 calc(1px + var(--glow)) var(--amber-soft);
+}
+
+/* Filter suggestions under the field. */
+.search-suggest {
+  position: absolute;
+  top: calc(100% + var(--sp-3));
+  left: 0;
+  right: 0;
+  z-index: 40;
+  min-width: var(--menu-w);
+  max-height: var(--slash-max-h);
+  overflow-y: auto;
+  padding: var(--sp-2);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line2);
+  background: var(--bg3);
+  box-shadow: var(--shadow-2);
+}
+.search-suggest[hidden] { display: none; }
+.search-suggest .sg {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  min-height: var(--ctl-h-md);
+  padding: 0 var(--sp-4);
+  border-radius: var(--r-sm);
+  color: var(--fg);
+  cursor: pointer;
+}
+.search-suggest .sg[aria-selected="true"] { background: var(--bg5); }
+.search-suggest .sg.is-hint { cursor: default; color: var(--fg2); }
+.search-suggest .sg-t { flex: 1; min-width: 0; font: 500 var(--fs-6) var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.search-suggest .sg-s { flex: none; color: var(--fg3); font-size: var(--fs-4); }
+.search-suggest .sg > svg { flex: none; color: var(--fg3); }
+
+/* The results pane (mockup .res), in the members pane's place. */
+.searchpane {
+  width: var(--search-pane-w);
+  flex: none;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg1);
+  border-left: 1px solid var(--line);
+}
+.searchpane[hidden] { display: none; }
+/* The members pane gives way (its toggle shows off, as in the mockup). */
+body[data-search="open"] #people-toggle.is-active { background: none; color: var(--fg2); }
+body[data-search="open"] .peoplepane,
+body[data-search="open"] #people-scrim { display: none !important; }
+.res-h {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: var(--sp-6) var(--sp-6) var(--sp-4) var(--sp-8);
+}
+.res-count {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--fs-7);
+  font-weight: 600;
+  color: var(--fg);
+}
+.res-count small { color: var(--fg3); font-weight: 400; font-size: var(--fs-5); }
+.res-order {
+  height: var(--ctl-h-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-4);
+  border-radius: var(--r-md);
+  border: 1px solid var(--line2);
+  color: var(--fg2);
+  font-size: var(--fs-5);
+  font-weight: 500;
+}
+.res-order:hover { background: var(--bg3); color: var(--fg); }
+.res-close { width: var(--hb-w); height: var(--hb-w); border-radius: var(--r-md); flex: none; }
+.res-box { display: none; padding: 0 var(--sp-8) var(--sp-5); }
+.searchpane.has-box .res-box { display: block; }
+.res-box .search-box { display: flex; width: 100%; }
+.fchips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  padding: 0 var(--sp-8) var(--sp-5);
+  border-bottom: 1px solid var(--line);
+}
+.fchip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  height: var(--ctl-h-sm);
+  max-width: 100%;
+  padding: 0 var(--sp-3) 0 var(--sp-4-5);
+  border-radius: var(--r-md);
+  background: var(--bg3);
+  border: 1px solid var(--line2);
+  font: 500 var(--fs-4) var(--mono);
+  color: var(--fg);
+}
+.fchip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fchip svg { width: var(--icon-2xs); height: var(--icon-2xs); color: var(--fg3); flex: none; }
+.fchip:hover { border-color: var(--line3); }
+.fchip:hover svg { color: var(--fg); }
+.fchip.add { background: none; border-style: dashed; color: var(--fg3); padding-right: var(--sp-4-5); }
+.fchip.add:hover { color: var(--fg2); }
+.res-note { margin: 0; padding: var(--sp-6) var(--sp-8) 0; color: var(--fg2); font-size: var(--fs-6); line-height: 1.45; }
+.res-note[hidden] { display: none; }
+.res-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: var(--sp-4);
+  outline-offset: -2px;
+}
+.res-list > .ub-btn {
+  margin: var(--sp-6) var(--sp-8) 0;
+  height: var(--ctl-h);
+  padding: 0 var(--sp-5);
+  border-radius: var(--r-md);
+  background: var(--bg4);
+  border: 1px solid var(--line2);
+  color: var(--fg);
+  font-size: var(--fs-5);
+  font-weight: 600;
+}
+.res-list > .ub-btn:hover { background: var(--bg5); }
+/* The next page on its way: the button stays, quieter, and does nothing. */
+.res-list > .ub-btn[aria-disabled="true"] { color: var(--fg3); cursor: progress; }
+.res-list > .ub-btn[aria-disabled="true"]:hover { background: var(--bg4); }
+.rgrp {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-6) var(--sp-8) var(--sp-2);
+  font-size: var(--fs-4);
+  font-weight: 600;
+  color: var(--fg3);
+}
+.rcard {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--msg-avatar-pane) minmax(0, 1fr);
+  gap: var(--sp-5);
+  margin: var(--sp-2) var(--sp-5);
+  padding: var(--sp-5) var(--sp-6);
+  border-radius: var(--r-xl);
+  border: 1px solid var(--line);
+  background: var(--bg2);
+  cursor: pointer;
+}
+.rcard:hover { border-color: var(--line2); }
+.rcard.on { border-color: var(--line3); background: var(--bg3); }
+.rcard > .avatar { width: var(--msg-avatar-pane); height: var(--msg-avatar-pane); font-size: var(--fs-1); }
+.rcard .mhd { display: flex; align-items: baseline; gap: var(--sp-4); padding-right: var(--search-inview-w); }
+.rcard .mhd b { font-size: var(--fs-7); font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rcard .mhd time { flex: none; color: var(--fg3); font: 500 var(--fs-2) var(--mono); }
+.rcard .txt { font-size: var(--fs-7); line-height: 1.45; color: var(--txt); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.rcard .txt-empty { color: var(--fg3); font-style: italic; }
+/* A code line (the line of the host's first mark is code): the feed's code type. */
+.rcard .txt.is-code { font-family: var(--mono); font-size: calc(var(--fs-7) - var(--code-inline-shrink)); line-height: calc(var(--fs-7) * 1.45); }
+.rcard mark {
+  background: var(--amber-soft);
+  box-shadow: inset 0 -1px 0 var(--amber-line);
+  color: var(--fg);
+  border-radius: var(--r-tick);
+  padding: 0 var(--sp-1);
+}
+.rcard .sst { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-5); margin-top: var(--sp-2); color: var(--fg3); font-size: var(--fs-4); }
+.rcard .sst span { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.inview {
+  position: absolute;
+  right: var(--sp-5);
+  top: var(--sp-5);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2-5);
+  font: 600 var(--fs-2) var(--ui);
+  color: var(--blue);
+}
+.rfoot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3) var(--sp-7);
+  padding: var(--sp-5) var(--sp-8);
+  border-top: 1px solid var(--line);
+  color: var(--fg3);
+  font-size: var(--fs-4);
+}
+.rfoot span { display: flex; gap: var(--sp-3); align-items: center; }
+
+/* The feed's bar while it shows a result (mockup .ctxbar). */
+.ctxbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  margin: var(--sp-5) var(--sp-8-5) var(--sp-2);
+  padding: var(--sp-3-5) var(--sp-6);
+  border-radius: var(--r-xl);
+  background: var(--blue-soft);
+  border: 1px solid color-mix(in srgb, var(--blue) 25%, transparent);
+  color: var(--fg2);
+  font-size: var(--fs-6);
+}
+.ctxbar[hidden] { display: none; }
+/* Focus comes here on a phone once the sheet steps aside for a result. */
+.ctxbar:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ctxbar > svg { color: var(--blue); flex: none; }
+.ctxbar .cx-t { min-width: 0; }
+.ctxbar .sp { flex: 1; }
+.ctxbar .cx-k { display: inline-flex; align-items: center; gap: var(--sp-3); white-space: nowrap; }
+.ctxbar .dv { width: 1px; height: var(--icon-xs); background: var(--line3); margin: 0 var(--sp-1); }
+.ctxbar .ub-btn {
+  height: var(--ctl-h);
+  padding: 0 var(--sp-5);
+  border-radius: var(--r-md);
+  background: var(--bg4);
+  border: 1px solid var(--line2);
+  color: var(--fg);
+  font-size: var(--fs-5);
+  font-weight: 600;
+}
+.ctxbar .ub-btn.is-ghost { background: none; }
+
+/* Compact: the pane narrows and the channel sidebar folds into its drawer
+   (live.css); the field stays in the header and the bar keeps its keys
+   (the mockup, scaled), on a line of their own. */
+body[data-layout="compact"] .searchpane { width: min(var(--search-pane-w), 45%); min-width: var(--search-pane-min); }
+body[data-layout="compact"] .ctxbar { flex-wrap: wrap; row-gap: var(--sp-2); }
+body[data-layout="compact"] .ctxbar .sp { flex-basis: 100%; height: 0; }
+
+/* Narrow and phone: results are a sheet over the conversation. Showing a
+   result hides the sheet (body[data-search-view="feed"]); the bar's
+   Results brings it back and Back closes search. */
+body:is([data-layout="narrow"], [data-layout="phone"]) .searchpane {
+  position: absolute;
+  inset: 0;
+  z-index: 26;
+  width: auto;
+  border-left: 0;
+}
+body:is([data-layout="narrow"], [data-layout="phone"])[data-search-view="feed"] .searchpane { display: none; }
+body[data-layout="phone"] .ctxbar { margin: var(--sp-4) var(--sp-5) var(--sp-2); padding-right: var(--sp-3); }
+body[data-layout="phone"] .ctxbar .ub-btn { height: var(--tap); padding: 0 var(--sp-7); }
+body[data-layout="phone"] .res-close { width: var(--tap); height: var(--tap); }
+body[data-layout="phone"] .search-box { height: var(--tap); font-size: var(--fs-9); }
+body[data-layout="phone"] .search-suggest .sg { min-height: var(--tap); }
+body[data-layout="phone"] :is(.fchip, .res-order, .res-list > .ub-btn) { height: var(--tap); }
+body[data-layout="phone"] .rfoot { display: none; }
+
+/* While search covers the feed its keys are search's (Esc goes back), so
+   the unread bar's Mark read (Esc) and the jump pill step aside. */
+body[data-search="open"] :is(#unread-bar, #jump-present) { display: none !important; }
+
+/* A window of older messages in the feed (app.mjs olderWindow): the bar
+   between it and the kept history, with the way back to the present. */
+.feed-window {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  margin: var(--sp-5) var(--sp-8-5);
+  padding: var(--sp-3-5) var(--sp-6);
+  border-radius: var(--r-xl);
+  background: var(--blue-soft);
+  border: 1px solid color-mix(in srgb, var(--blue) 25%, transparent);
+  color: var(--fg2);
+  font-size: var(--fs-6);
+}
+.feed-window > svg { color: var(--blue); flex: none; }
+.feed-window-text { flex: 1; min-width: 0; }
+.feed-window-btn {
+  flex: none;
+  height: var(--ctl-h);
+  padding: 0 var(--sp-5);
+  border-radius: var(--r-md);
+  background: var(--bg4);
+  border: 1px solid var(--line2);
+  color: var(--fg);
+  font-size: var(--fs-5);
+  font-weight: 600;
+}
+.feed-window-btn:hover { background: var(--bg5); }
+body[data-layout="phone"] .feed-window { margin: var(--sp-4) var(--sp-5); }
+body[data-layout="phone"] .feed-window-btn { height: var(--tap); }

@@ -198,6 +198,12 @@ pub fn percentile_u64(sorted: &[u64], pct: usize) -> Option<u64> {
     Some(sorted[rank.saturating_sub(1).min(sorted.len() - 1)])
 }
 
+/// [`percentile_u64`] over observations where a miss is `u64::MAX`; a ranked miss is `None`.
+#[cfg(feature = "opus-audio")]
+pub fn percentile_with_misses(sorted: &[u64], pct: usize) -> Option<u64> {
+    percentile_u64(sorted, pct).filter(|&v| v != u64::MAX)
+}
+
 /// Rank against every scheduled frame. Missing observations rank after any finite latency.
 pub fn scheduled_p95(sorted_observations: &[u64], scheduled: u32) -> Option<u64> {
     let rank = (u64::from(scheduled) * 95).div_ceil(100);

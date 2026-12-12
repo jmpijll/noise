@@ -4,6 +4,60 @@
 
 Maximum performance, highest audio/video quality, and lowest possible latency — with dynamic adaptive defaults.
 
+## v2.0.0 — The UX redesign (release candidate)
+
+The redesign rebuilt the client around one design: chat that reads like Discord, a call stage that never crops a stream, and the owner tools a self-hosted server needs. The hillclimb planned it as three releases (v1.5 first impression, v1.6 Discord parity, v1.7 differentiators); all three ship together. The full plan and the record of each package live in two places:
+
+- [The UX hillclimb report](docs/ux-hillclimb/index.html#roadmap): findings, the roadmap with a "done when" check per item, and the feasibility gates.
+- [The work packages](docs/ux-hillclimb/IMPLEMENTATION.md#work-packages): what each package built, its reviews, and the owner's decisions that override the mockup.
+
+Status is per work package (WP). A ticked item is built and has passed review.
+
+### First impression
+
+- [x] Design tokens, bundled Figtree and JetBrains Mono, built-in and custom themes, message density, an automated contrast check (WP1)
+- [x] App shell: server rail with a DM entry, server name and icon set by the owner for everyone, channel topics, one voice panel, a statusline you can turn off, layouts from wide screens down to phone width, caption buttons in the Windows app's header (WP2)
+- [x] Text chat: grouped messages, markdown with code blocks and Copy, hover toolbar, replies that jump to the original, go-live rows with Watch, composer card with slash commands, NEW divider and jump bar, empty states (WP3)
+- [x] Inline join prompt, listen-only when the microphone is blocked, call dock under the stage (WP7)
+
+### Discord parity
+
+- [x] Unread counts, mention badges, per-channel notification levels and mute, kept by the host and synced across devices (WP4)
+- [x] Plainer outbox states with a recovery action for each, and an Unsent list (WP3)
+- [x] Call stage: Focus and Grid, letterboxed stream, filmstrip, Watch from chat and member cards without joining voice (WP7)
+- [x] Full-screen settings with search, scope labels and server save states; voice activity with a live threshold meter; noise suppression (WP10)
+- [x] Ctrl K command palette, shortcut sheet, keybinds page with conflict warnings, and rebindable global mute and deafen in the Windows app (WP9, WP14)
+- [x] Invite page that shows who invited you and explains each failure (WP11)
+- [x] Message search with the result shown in context (WP5)
+
+### Differentiators
+
+- [x] Go live sheet with a thumbnail picker in the Windows app and the Windows or browser picker as fallback, presets, audio choice and an upload estimate; Sharing menu to change source while live (WP8)
+- [x] Room preview before joining: speaking rings and stream stills (WP7)
+- [x] Connection popover behind every ping (WP7)
+- [x] Server health for owners: reachability checks, resources, update and rollback steps (WP12)
+- [x] Phone layout and an installable web app for iOS and Android (WP13)
+- [x] Threads and pinned messages (WP6)
+
+### Finishing the release
+
+- [x] A sweep of error, empty and loading states, and the release backlog from every review (WP14)
+- [x] Every theme verified on every screen (WP15)
+- [x] README, docs, roadmap and release notes (WP16)
+- [x] A final screen-by-screen parity pass at three sizes (WP17)
+- [x] Room previews and streaming v1 on by default on every host; set `NOISE_VOICE_PREVIEW=0` or `NOISE_STREAMING_V1=0` to turn one off
+- [x] Lower other apps while people talk, in the Windows app
+
+## Next
+
+After v2.0.0, in no fixed order:
+
+- Hand checks of the Windows app on real hardware: the Go live picker, audio across source changes, HDR, and fullscreen across monitors.
+- A rebuilt Linux image with the full browser rooms test.
+- Settings and sharing polish: segmented choices for the streaming options, clearer recovery when an audio device disappears, and turning on audio after a video-only browser share.
+- Phone edge cases: tablets resized to a short window, on-screen keyboard timing, and zoomed soundboard buttons.
+- Steadier tests: event-driven waits in the suites that still time out under load.
+
 ## v1.4.4 — Released
 
 ### `str0m` TWCC/Drain Fix, H.264 Level 5.2, Full Capture/BWE Diagnostics & Native NVENC AV1 Desktop Sharing
@@ -99,9 +153,10 @@ Maximum performance, highest audio/video quality, and lowest possible latency �
 - [x] System tray icon, minimize-to-tray, and launch-on-startup toggle
 - [x] In-app GitHub Releases update checker
 
-## v1.4+ — Planned Future Milestones
+## Later
+
+The phone app moved into the redesign above as an installable PWA (WP13), without a native wrapper.
 
 - [ ] GPU-accelerated Windows UI renderer refresh (full native animated canvas for chat/reactions/GIFs) (`Large`)
-- [ ] Mobile PWA / iOS & Android companion app (`Large`)
 - [ ] Spatial / 3D positional audio and multi-track per-app capture enhancements (`Large`)
 - [ ] End-to-end encrypted (E2EE) optional voice/DM rooms (`Large`)

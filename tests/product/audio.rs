@@ -340,7 +340,7 @@ async fn focused_private_listener_ends_when_its_channel_grant_is_removed() -> Re
         let role = ok(account(json!({"op":"create_role","name":"Listening"})).await?)["role_id"]
             .as_i64()
             .unwrap();
-        ok(account(json!({"op":"grant_channel","channel_id":channel,"role_id":role})).await?);
+        ok(account(json!({"op":"set_channel_overrides","channel_id":channel,"target_type":"role","target_id":role,"allow":["view_channels"],"deny":[]})).await?);
         for id in [member, sender_id] {
             ok(account(json!({"op":"assign_role","role_id":role,"member_id":id})).await?);
         }

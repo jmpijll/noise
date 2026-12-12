@@ -197,7 +197,7 @@ async function liveEvidence() {
 }
 
 export async function checkSimultaneousMedia(source, viewer, { click, until }) {
-  await click(source, '#refresh'); // The other microphone joined after this publisher.
+  await source.evaluate("window.dispatchEvent(new Event('noise:refresh'))"); // The other microphone joined after this publisher.
   const near = (tones, hz) => tones.some((x) => Math.abs(x - hz) < 30);
   await until('simultaneous WAN media', async () => {
     const [left, right] = await Promise.all(

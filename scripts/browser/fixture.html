@@ -7,10 +7,11 @@
     body { margin: 8px; font-family: monospace; background: #111; color: #ddd; }
     canvas, video { width: 160px; height: 120px; border: 1px solid #444; background: #000; }
     #remote-media { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    #remote-media video { contain: strict; }
   </style>
 </head>
 <body>
-  <canvas id="local-canvas" width="320" height="240"></canvas>
+  <canvas id="local-canvas" width="320" height="240" hidden></canvas>
   <div id="remote-media"></div>
 
   <script>
@@ -32,6 +33,7 @@
         remoteVideos: new Map(),    // key -> { mid, trackId, videoEl, rvfcCount, rvfcActive }
         remoteAudios: new Map(),    // key -> { mid, trackId, audioEl, analyser, source, gain }
         watchSignalingAt: null,
+        lastSample: null,
         iceEvents: [],
         stateHistory: [],
       };
@@ -68,6 +70,7 @@
         stopLocalVideo();
         const palette = getPalette(profileName);
         const canvas = document.getElementById('local-canvas');
+        canvas.hidden = false;
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d', { alpha: false });
@@ -120,6 +123,8 @@
       }
 
       function stopLocalVideo() {
+        const canvas = document.getElementById('local-canvas');
+        if (canvas) canvas.hidden = true;
         if (state.localCanvasTimer !== null) {
           clearInterval(state.localCanvasTimer);
           state.localCanvasTimer = null;
@@ -201,7 +206,7 @@
         return kind === 'audio' ? 'audio/opus' : 'video/VP8';
       }
 
-      function applyCodecPreference(transceiver, kind, preferredMime, direction = 'recvonly') {
+      function applyCodecPreference(transceiver, kind, preferredMime, direction = 'recvonly', withRtx = false) {
         if (typeof transceiver.setCodecPreferences !== 'function') {
           return { applied: false, reason: 'setCodecPreferences unavailable' };
         }
@@ -218,6 +223,10 @@
           const available = [...new Set(caps.codecs.map((c) => c.mimeType))];
           return { applied: false, reason: `codec ${preferredMime} not in capabilities`, available };
         }
+        // Match Noise's AV1 receive preferences for controlled loss tests.
+        if (withRtx && kind === 'video') {
+          matching.push(...caps.codecs.filter(c => c.mimeType.toLowerCase() === 'video/rtx'));
+        }
         transceiver.setCodecPreferences(matching);
         return { applied: true, codecs: matching.map((c) => c.mimeType) };
       }
@@ -233,6 +242,164 @@
         return state.remoteAudioCtx;
       }
 
+      // Independent, opt-in observation before compositor callbacks. This
+      // consumes the synthetic remote track only. Keep metadata, never pixels.
+      async function traceDecoded(entry, track, now, traceOffset = null) {
+        const trace = entry.decoded = { frames: [], error: null };
+        let readable;
+        try {
+          readable = new MediaStreamTrackProcessor({ track, maxBufferSize: 8 }).readable;
+        } catch (e) {
+          trace.error = e.name || 'processor failed';
+          return;
+        }
+        if (typeof Worker === 'function' && typeof Blob === 'function' &&
+            typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' &&
+            typeof performance !== 'undefined' && Number.isFinite(performance.timeOrigin)) {
+          const workerSrc = `
+            let reader = null;
+            let stopRequested = false;
+            const frames = [];
+            let error = null;
+            let donePromise = null;
+            self.onmessage = async (ev) => {
+              const msg = ev.data || {};
+              if (msg.op === 'start') {
+                const hasOffset = Number.isFinite(msg.traceOffset) && Number.isFinite(msg.windowTimeOrigin);
+                const baseOffset = hasOffset ? msg.traceOffset + (performance.timeOrigin - msg.windowTimeOrigin) : null;
+                const clock = hasOffset ? () => Math.floor(baseOffset + performance.now()) : Date.now;
+                donePromise = (async () => {
+                  try {
+                    reader = msg.readable.getReader();
+                    while (!stopRequested) {
+                      const { done, value } = await reader.read();
+                      if (done) break;
+                      try {
+                        const at = clock();
+                        const stamp = value.metadata?.().rtpTimestamp;
+                        if (!Number.isInteger(stamp)) { error = 'missing RTP metadata'; break; }
+                        if (frames.length >= 24000) { error = 'trace full'; break; }
+                        frames.push([stamp, at]);
+                      } finally { value.close(); }
+                    }
+                  } catch (e) {
+                    if (!stopRequested) error = e?.name || 'processor failed';
+                  } finally {
+                    if (reader) {
+                      try { await reader.cancel(); } catch {}
+                      try { reader.releaseLock(); } catch {}
+                      reader = null;
+                    }
+                  }
+                })();
+                return;
+              }
+              if (msg.op === 'snapshot') {
+                self.postMessage({ op: 'snapshot', id: msg.id, frames: frames.slice(), error });
+                return;
+              }
+              if (msg.op === 'stop') {
+                stopRequested = true;
+                if (reader) { try { await reader.cancel(); } catch {} }
+                if (donePromise) { try { await donePromise; } catch {} }
+                self.postMessage({ op: 'stopped', id: msg.id, frames: frames.slice(), error });
+              }
+            };
+          `;
+          let url = null;
+          let worker = null;
+          try {
+            url = URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' }));
+            worker = new Worker(url);
+            let reqId = 0;
+            const pending = new Map();
+            const failPending = (reason) => {
+              if (!trace.error && reason) trace.error = reason;
+              for (const [, resolve] of pending) resolve({ frames: trace.frames, error: trace.error });
+              pending.clear();
+            };
+            worker.onmessage = (ev) => {
+              const msg = ev.data || {};
+              if (msg.frames) trace.frames = msg.frames;
+              if (msg.error !== undefined) trace.error = msg.error;
+              const resolve = pending.get(msg.id);
+              if (resolve) {
+                pending.delete(msg.id);
+                resolve({ frames: trace.frames, error: trace.error });
+              }
+            };
+            worker.onerror = () => {
+              failPending('worker failed');
+            };
+            const ask = (op) => new Promise((resolve) => {
+              if (!worker) { resolve({ frames: trace.frames, error: trace.error }); return; }
+              const id = ++reqId;
+              const timer = setTimeout(() => {
+                pending.delete(id);
+                if (!trace.error) trace.error = 'worker timeout';
+                resolve({ frames: trace.frames, error: trace.error });
+              }, 3000);
+              pending.set(id, (res) => { clearTimeout(timer); resolve(res); });
+              try { worker.postMessage({ op, id }); }
+              catch {
+                clearTimeout(timer);
+                pending.delete(id);
+                if (!trace.error) trace.error = 'worker failed';
+                resolve({ frames: trace.frames, error: trace.error });
+              }
+            });
+            let stopped = false;
+            entry.readDecoded = () => (stopped ? Promise.resolve(trace) : ask('snapshot'));
+            entry.stopDecoded = async () => {
+              if (stopped) return;
+              stopped = true;
+              try { await ask('stop'); } finally {
+                try { worker?.terminate(); } catch {}
+                worker = null;
+                if (url) { try { URL.revokeObjectURL(url); } catch {} url = null; }
+              }
+            };
+            worker.postMessage({
+              op: 'start',
+              readable,
+              traceOffset,
+              windowTimeOrigin: performance.timeOrigin,
+            }, [readable]);
+            return;
+          } catch {
+            entry.readDecoded = null;
+            entry.stopDecoded = null;
+            try { worker?.terminate(); } catch {}
+            if (url) { try { URL.revokeObjectURL(url); } catch {} }
+            // Fall through to main-thread reader if Worker creation or stream transfer failed.
+          }
+        }
+        let reader;
+        try {
+          reader = readable.getReader();
+          entry.decodedReader = reader;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            try {
+              const at = now();
+              const stamp = value.metadata?.().rtpTimestamp;
+              if (!Number.isInteger(stamp)) { trace.error = 'missing RTP metadata'; break; }
+              if (trace.frames.length >= 24000) { trace.error = 'trace full'; break; }
+              trace.frames.push([stamp, at]);
+            } finally { value.close(); }
+          }
+        } catch (e) {
+          trace.error = e.name || 'processor failed';
+        } finally {
+          if (reader) {
+            try { await reader.cancel(); } catch {}
+            reader.releaseLock();
+          }
+          entry.decodedReader = null;
+        }
+      }
+
       function attachRemoteTrack(event) {
         const track = event.track;
         const mid = event.transceiver ? String(event.transceiver.mid) : null;
@@ -242,10 +409,16 @@
         const stream = (event.streams && event.streams[0]) || new MediaStream([track]);
 
         if (track.kind === 'video') {
+          if (state.delayMs != null) {
+            if ('jitterBufferTarget' in event.receiver) event.receiver.jitterBufferTarget = state.delayMs;
+            if ('playoutDelayHint' in event.receiver) event.receiver.playoutDelayHint = state.delayMs / 1000;
+          }
           const videoEl = document.createElement('video');
           videoEl.autoplay = true;
           videoEl.playsInline = true;
           videoEl.muted = true;
+          videoEl.disablePictureInPicture = true;
+          videoEl.disableRemotePlayback = true;
           videoEl.dataset.mid = mid || '';
           videoEl.srcObject = stream;
           container.appendChild(videoEl);
@@ -259,20 +432,96 @@
             rvfcCount: 0,
             rvfcActive: false,
             signalingToFirstFrameMs: null,
+            playoutMs: state.delayMs,
           };
+          if (typeof window.updateVideoPlayout === 'function') {
+            const view = { videoReceiver: event.receiver, video: videoEl, playoutMs: state.delayMs ?? 50 };
+            entry.playoutMs = view.playoutMs;
+            let sampling = false;
+            entry.playoutTimer = setInterval(async () => {
+              const pc = state.pc;
+              if (sampling || state.remoteVideos.get(key) !== entry || !pc) return;
+              sampling = true;
+              try {
+                const report = await pc.getStats();
+                if (state.remoteVideos.get(key) !== entry || state.pc !== pc) return;
+                window.recordReceiverSample(view, report, {});
+                window.updateVideoPlayout(view);
+                entry.playoutMs = view.playoutMs;
+                if (state.traceRtp && view.stats) {
+                  const { rtt, jitterMs, recentLoss, playbackState, buffer } = view.stats;
+                  entry.playoutSample = { rtt, jitterMs, recentLoss, playbackState, buffer };
+                }
+              } catch {
+                if (state.remoteVideos.get(key) === entry && state.pc === pc) entry.playoutError = true;
+              } finally {
+                sampling = false;
+              }
+            }, 1000);
+          }
           if (typeof videoEl.requestVideoFrameCallback === 'function') {
             entry.rvfcActive = true;
+            if (state.traceRtp) entry.rtpTrace = [];
+            if (state.tracePixels) {
+              const strip = document.createElement('canvas');
+              strip.width = 32;
+              strip.height = 1;
+              const ctx = strip.getContext('2d', { alpha: false, willReadFrequently: false });
+              ctx.imageSmoothingEnabled = false;
+              entry.pixels = [];
+              entry.readMarker = (info) => {
+                // Nearest neighbour samples one pixel in each cell centre.
+                // Keep only the checked numeric marker and readback time.
+                ctx.drawImage(videoEl, 0, 0, info.width * 512 / 640, info.height * 16 / 360, 0, 0, 32, 1);
+                const rgba = ctx.getImageData(0, 0, 32, 1).data;
+                let word = 0;
+                for (let i = 0; i < 128; i += 4) {
+                  const value = rgba[i+1];
+                  if (value >= 80 && value <= 176) return -1;
+                  word = (word << 1) | Number(value > 176);
+                }
+                const tag = word >>> 24;
+                const id = (word >>> 8) & 65535;
+                return (word & 255) === (tag ^ (id >> 8) ^ (id & 255) ^ 0x5a)
+                  ? (tag << 16) | id : -1;
+              };
+            }
             const onFrame = (_now, info) => {
               if (state.remoteVideos.get(key) !== entry) return;
+              // Re-arm immediately so the compositor receives the next callback
+              // request before any recording or pixel-marker work runs.
+              entry.rvfcHandle = videoEl.requestVideoFrameCallback(onFrame);
               if (entry.rvfcCount === 0 && state.watchSignalingAt !== null) {
                 entry.signalingToFirstFrameMs = Math.round(info.presentationTime - state.watchSignalingAt);
               }
+              if (entry.lastCallback != null) {
+                entry.maxCallbackGapMs = Math.max(entry.maxCallbackGapMs || 0, _now - entry.lastCallback);
+                entry.windowGap = Math.max(entry.windowGap || 0, _now - entry.lastCallback);
+              }
+              entry.minWidth = Math.min(entry.minWidth ?? Infinity, info.width);
+              entry.minHeight = Math.min(entry.minHeight ?? Infinity, info.height);
+              entry.lastCallback = _now;
               entry.rvfcCount += 1;
-              videoEl.requestVideoFrameCallback(onFrame);
+              if (entry.rtpTrace && entry.rtpTrace.length < 24000) {
+                entry.rtpTrace.push([info.rtpTimestamp ?? -1, state.traceNow(), info.presentedFrames]);
+              }
+              if (entry.readMarker && entry.pixels.length < 24000) {
+                let code = -1;
+                try { code = entry.readMarker(info); } catch { /* counted as unreadable */ }
+                entry.pixels.push([code, Date.now()]);
+              }
             };
-            videoEl.requestVideoFrameCallback(onFrame);
+            entry.rvfcHandle = videoEl.requestVideoFrameCallback(onFrame);
+          }
+          const prevEntry = state.remoteVideos.get(key);
+          if (prevEntry) {
+            clearInterval(prevEntry.playoutTimer);
+            if (prevEntry.rvfcHandle != null) prevEntry.videoEl?.cancelVideoFrameCallback?.(prevEntry.rvfcHandle);
+            prevEntry.stopDecoded?.().catch(() => {});
+            prevEntry.decodedReader?.cancel().catch(() => {});
           }
           state.remoteVideos.set(key, entry);
+          if (state.traceDecoded) entry.decodeTask = traceDecoded(entry, track, state.traceNow, state.traceOffset);
         } else if (track.kind === 'audio') {
           // Chromium requires an active <audio> element sink to reliably pull/decode
           // remote WebRTC audio tracks alongside AudioContext AnalyserNode.
@@ -481,8 +730,14 @@
               packetsReceived: report.packetsReceived || 0,
               bytesReceived: report.bytesReceived || 0,
               statsTimestampMs: report.timestamp,
+              keyFramesDecoded: report.keyFramesDecoded,
+              framesDropped: report.framesDropped,
+              nackCount: report.nackCount,
+              pliCount: report.pliCount,
               framesDecoded: report.framesDecoded || 0,
               framesReceived: report.framesReceived || 0,
+              decoderImplementation: report.decoderImplementation || null,
+              powerEfficientDecoder: report.powerEfficientDecoder ?? null,
               frameWidth: report.frameWidth || 0,
               frameHeight: report.frameHeight || 0,
               totalSamplesReceived: report.totalSamplesReceived || 0,
@@ -536,17 +791,17 @@
         return { inbound, outbound, candidatePairs, transports };
       }
 
-      function readAnalyserLevel(analyser) {
-        const buf = new Float32Array(analyser.fftSize);
-        analyser.getFloatTimeDomainData(buf);
+      function readAnalyserLevel(analyser, buf) {
+        const samples = buf && buf.length === analyser.fftSize ? buf : new Float32Array(analyser.fftSize);
+        analyser.getFloatTimeDomainData(samples);
         let sumSq = 0;
         let peak = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = Math.abs(buf[i]);
+        for (let i = 0; i < samples.length; i++) {
+          const v = Math.abs(samples[i]);
           if (v > peak) peak = v;
           sumSq += v * v;
         }
-        return { rms: Math.sqrt(sumSq / buf.length), peak };
+        return { rms: Math.sqrt(sumSq / samples.length), peak };
       }
 
       window.__noiseMediaHarness = {
@@ -560,9 +815,117 @@
           };
         },
 
-        async initSession({ profile = 'friendA', publish = [], watch = [], video = {} } = {}) {
+        // One independent peer per synthetic voice stream for isolation.
+        // Reuse this synthetic fixture in a child frame so bundling audio
+        // does not change the video transport feedback under test.
+        async attachVoice({ session, channel, source, publish, testLink }) {
+          const frame = document.createElement('iframe');
+          frame.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;border:0;pointer-events:none;contain:strict';
+          frame.src = location.href;
+          (state.voiceFrames ??= []).push(frame);
+          const ready = new Promise((resolve, reject) => {
+            frame.onload = resolve;
+            frame.onerror = () => reject(new Error('Audio fixture unavailable'));
+          });
+          document.body.append(frame);
+          await ready;
+          const audio = frame.contentWindow.__noiseMediaHarness;
+          const track = { kind: 'audio', track: 1 + source };
+          await audio.initSession({
+            profile: ['friendA', 'friendB', 'friendC'][source],
+            publish: publish ? [track] : [], watch: publish ? [] : [track],
+          });
+          const { sdp, tracks } = await audio.createCompleteOffer({ iceGatherTimeoutMs: 5000 });
+          const answer = await audio.signalNoise({ session, channel, sdp, tracks, testLink });
+          if (!answer.ok || !(await audio.waitForConnected(12000)).connected) throw Error('Voice peer failed');
+          if (!publish) state.voiceReceiver = audio;
+          return true;
+        },
+
+        async startVoiceTrace(source, traceNow = state.traceNow) {
+          if (state.voiceReceiver) return state.voiceReceiver.startVoiceTrace(source, traceNow);
+          const [entry] = state.remoteAudios.values();
+          if (!entry || entry.trackId !== source + 1) throw Error('Missing remote voice');
+          const { analyser } = entry;
+          analyser.smoothingTimeConstant = 0;
+          const expected = getPalette(['friendA', 'friendB', 'friendC'][source]).toneHz;
+          const foreignTones = ['friendA', 'friendB', 'friendC']
+            .map((name) => getPalette(name).toneHz)
+            .filter((hzTone) => hzTone !== expected);
+          const timeBuf = new Float32Array(analyser.fftSize);
+          const bins = new Float32Array(analyser.frequencyBinCount);
+          const hz = analyser.context.sampleRate / analyser.fftSize;
+          const trace = state.voiceTrace = { polls: 0, matched: [], foreign: 0, unreadable: 0, expected, maxRms: 0 };
+          const counters = async () => {
+            const rows = [...(await state.pc.getStats()).values()]
+              .filter(r => r.type === 'inbound-rtp' && r.kind === 'audio');
+            if (rows.length !== 1) throw Error('Expected one inbound voice stream');
+            const r = rows[0];
+            return { ssrc: r.ssrc, packets: r.packetsReceived, lost: r.packetsLost,
+              samples: r.totalSamplesReceived, concealed: r.concealedSamples, energy: r.totalAudioEnergy };
+          };
+          const first = await counters();
+          let clock = -1;
+          const timer = setInterval(() => {
+            trace.polls++;
+            const now = analyser.context.currentTime;
+            if (now <= clock) return;
+            clock = now;
+            // A muted element can report zero WebRTC totalAudioEnergy.
+            // Check the decoded waveform as well as its dominant frequency.
+            const { rms } = readAnalyserLevel(analyser, timeBuf);
+            trace.maxRms = Math.max(trace.maxRms, rms);
+            if (!(rms >= 0.01)) return;
+            analyser.getFloatFrequencyData(bins);
+            let peak = 0;
+            for (let i = 1; i < bins.length; i++) if (bins[i] > bins[peak]) peak = i;
+            if (!(bins[peak] > -45)) return;
+            const peakHz = peak * hz;
+            if (Math.abs(peakHz - expected) <= hz) trace.matched.push(traceNow());
+            else if (foreignTones.some((tone) => Math.abs(peakHz - tone) <= hz)) trace.foreign++;
+            else trace.unreadable++;
+          }, 25);
+          state.voiceTimer = timer;
+          state.finishVoice = async () => {
+            clearInterval(timer);
+            const last = await counters();
+            if (first.ssrc !== last.ssrc) throw Error('Voice SSRC changed');
+            for (const key of ['packets', 'lost', 'samples', 'concealed', 'energy']) {
+              trace[key] = Number.isFinite(first[key]) && Number.isFinite(last[key]) ? last[key] - first[key] : null;
+            }
+            return trace;
+          };
+          return true;
+        },
+
+        async finishVoiceTrace() {
+          return state.voiceReceiver ? state.voiceReceiver.finishVoiceTrace() : state.finishVoice();
+        },
+
+        readRtpTrace() {
+          return [...state.remoteVideos.values()].map(entry => entry.rtpTrace || []);
+        },
+
+        async readDecodeTrace() {
+          return Promise.all([...state.remoteVideos.values()].map(entry =>
+            entry.readDecoded ? entry.readDecoded() : entry.decoded));
+        },
+
+        readPixelTrace() {
+          return [...state.remoteVideos.values()].map(entry => entry.pixels || []);
+        },
+
+        async initSession({ profile = 'friendA', publish = [], watch = [], video = {}, tracePixels = false, traceRtp = false, traceDecoded = false, traceOffset, delayMs = null } = {}) {
           await this.closePeer();
+          state.tracePixels = tracePixels;
+          state.traceRtp = traceRtp;
+          state.traceDecoded = traceRtp && traceDecoded;
+          state.traceOffset = Number.isFinite(traceOffset) ? traceOffset : null;
+          state.traceNow = Number.isFinite(traceOffset)
+            ? () => Math.floor(traceOffset + performance.now()) : Date.now;
+          state.delayMs = delayMs;
           state.watchSignalingAt = null;
+          state.lastSample = null;
           state.profile = profile;
           state.transceiverMeta.clear();
           state.midMeta.clear();
@@ -620,7 +983,8 @@
               transceiver,
               item.kind,
               codecMimeFor(item.kind, item.codec),
-              'recvonly'
+              'recvonly',
+              item.withRtx === true
             );
             codecPrefs.push({ direction: 'watch', kind: item.kind, track: item.track, ...pref });
             state.transceiverMeta.set(transceiver, {
@@ -669,7 +1033,7 @@
           };
         },
 
-        async signalNoise({ endpoint = '/api/v1/request', session, channel, sdp, tracks }) {
+        async signalNoise({ endpoint = '/api/v1/request', session, channel, sdp, tracks, testLink }) {
           const pc = state.pc;
           if (!pc) throw new Error('PeerConnection not initialized');
           const body = JSON.stringify({
@@ -703,13 +1067,27 @@
               error: parsed?.error || text.slice(0, 200),
             };
           }
-          const answerSdp = parsed.result?.sdp;
+          let answerSdp = parsed.result?.sdp;
           if (typeof answerSdp !== 'string' || !answerSdp.includes('v=0')) {
             return {
               httpStatus: resp.status,
               ok: false,
               error: 'missing_answer_sdp',
             };
+          }
+          if (testLink) {
+            // Only the synthetic local downlink test substitutes an ICE port.
+            let count = 0;
+            answerSdp = answerSdp.replace(/^a=candidate:[^\r\n]+/gm, line => {
+              const fields = line.split(' ');
+              if (fields[4] !== testLink.ip || Number(fields[5]) !== testLink.port) {
+                throw new Error('Unexpected non-fixture candidate');
+              }
+              fields[5] = String(testLink.proxyPort);
+              count++;
+              return fields.join(' ');
+            });
+            if (!count) throw new Error('No local ICE candidate for test link');
           }
           await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
           return {
@@ -833,16 +1211,20 @@
           };
         },
 
-        async sampleMedia({ durationMs = 2000, pollMs = 150 } = {}) {
+        async sampleMedia({ durationMs = 2000, pollMs = 150, analyzePixels = true, reuseBaseline = false } = {}) {
           const pc = state.pc;
           if (!pc) throw new Error('PeerConnection not initialized');
 
-          const t0 = await collectStatsSnapshot(pc);
+          const cached = reuseBaseline && !analyzePixels && state.lastSample &&
+            state.lastSample.pc === pc && (performance.now() - state.lastSample.at) < 250
+            ? state.lastSample : null;
+          const t0 = cached ? cached.snapshot : await collectStatsSnapshot(pc);
           const videoT0 = new Map();
           const rvfcT0 = new Map();
           for (const [key, entry] of state.remoteVideos.entries()) {
-            videoT0.set(key, captureVideoFrame(entry.videoEl));
-            rvfcT0.set(key, entry.rvfcCount);
+            if (analyzePixels) videoT0.set(key, captureVideoFrame(entry.videoEl));
+            rvfcT0.set(key, cached && cached.rvfc.has(key) ? cached.rvfc.get(key) : entry.rvfcCount);
+            entry.windowGap = 0;
           }
 
           const audioStats = new Map();
@@ -850,28 +1232,40 @@
             audioStats.set(key, { maxRms: 0, maxPeak: 0, nonZeroPolls: 0, polls: 0 });
           }
 
-          const endAt = Date.now() + durationMs;
-          while (Date.now() < endAt) {
-            await new Promise((r) => setTimeout(r, pollMs));
-            for (const [key, entry] of state.remoteAudios.entries()) {
-              const s = audioStats.get(key);
-              if (!s) continue;
-              const { rms, peak } = readAnalyserLevel(entry.analyser);
-              s.polls += 1;
-              if (rms > s.maxRms) s.maxRms = rms;
-              if (peak > s.maxPeak) s.maxPeak = peak;
-              if (rms > 0.002) s.nonZeroPolls += 1;
-            }
-            // Retry capturing T0 video frame if video was still warming up at exact T0
-            for (const [key, entry] of state.remoteVideos.entries()) {
-              if (!videoT0.get(key)) {
-                const snap = captureVideoFrame(entry.videoEl);
-                if (snap) videoT0.set(key, snap);
+          const needsPoll = state.remoteAudios.size > 0 || (analyzePixels && state.remoteVideos.size > 0);
+          if (!needsPoll) {
+            if (durationMs > 0) await new Promise((r) => setTimeout(r, durationMs));
+          } else {
+            const endAt = performance.now() + durationMs;
+            while (performance.now() < endAt) {
+              await new Promise((r) => setTimeout(r, pollMs));
+              for (const [key, entry] of state.remoteAudios.entries()) {
+                const s = audioStats.get(key);
+                if (!s) continue;
+                const { rms, peak } = readAnalyserLevel(entry.analyser);
+                s.polls += 1;
+                if (rms > s.maxRms) s.maxRms = rms;
+                if (peak > s.maxPeak) s.maxPeak = peak;
+                if (rms > 0.002) s.nonZeroPolls += 1;
+              }
+              // Retry capturing T0 video frame if video was still warming up at exact T0
+              if (analyzePixels) {
+                for (const [key, entry] of state.remoteVideos.entries()) {
+                  if (!videoT0.get(key)) {
+                    const snap = captureVideoFrame(entry.videoEl);
+                    if (snap) videoT0.set(key, snap);
+                  }
+                }
               }
             }
           }
 
           const t1 = await collectStatsSnapshot(pc);
+          const rvfcT1 = new Map();
+          for (const [key, entry] of state.remoteVideos.entries()) {
+            rvfcT1.set(key, entry.rvfcCount);
+          }
+          state.lastSample = { pc, at: performance.now(), snapshot: t1, rvfc: rvfcT1 };
 
           const inboundDeltas = t1.inbound.map((r1) => {
             const r0 = t0.inbound.find((x) => x.id === r1.id) || {};
@@ -882,11 +1276,18 @@
               codecMimeType: r1.codecMimeType,
               packetsReceivedDelta: r1.packetsReceived - (r0.packetsReceived || 0),
               bytesReceivedDelta: r1.bytesReceived - (r0.bytesReceived || 0),
+              intervalMs: r1.statsTimestampMs > r0.statsTimestampMs ? r1.statsTimestampMs - r0.statsTimestampMs : null,
+              keyframes: r1.keyFramesDecoded - r0.keyFramesDecoded,
+              dropped: r1.framesDropped - r0.framesDropped,
+              nacks: r1.nackCount - r0.nackCount,
+              plis: r1.pliCount - r0.pliCount,
               deliveredKbps: r1.statsTimestampMs > r0.statsTimestampMs
                 ? Math.round((r1.bytesReceived - r0.bytesReceived) * 8 / (r1.statsTimestampMs - r0.statsTimestampMs))
                 : null,
               framesDecodedDelta: r1.framesDecoded - (r0.framesDecoded || 0),
               framesReceivedDelta: r1.framesReceived - (r0.framesReceived || 0),
+              decoderImplementation: r1.decoderImplementation,
+              powerEfficientDecoder: r1.powerEfficientDecoder,
               frameWidth: r1.frameWidth,
               frameHeight: r1.frameHeight,
               totalSamplesReceivedDelta: r1.totalSamplesReceived - (r0.totalSamplesReceived || 0),
@@ -912,15 +1313,27 @@
 
           const videoAnalysis = [];
           for (const [key, entry] of state.remoteVideos.entries()) {
-            const frameB = captureVideoFrame(entry.videoEl);
-            const metrics = analyzeVideoFrames(videoT0.get(key), frameB);
+            const metrics = analyzePixels
+              ? analyzeVideoFrames(videoT0.get(key), captureVideoFrame(entry.videoEl))
+              : { videoWidth: entry.videoEl?.videoWidth || 0, videoHeight: entry.videoEl?.videoHeight || 0 };
+            const quality = state.traceRtp && entry.videoEl.getVideoPlaybackQuality?.();
             videoAnalysis.push({
               key,
               mid: entry.mid,
               trackId: entry.trackId,
               rvfcActive: entry.rvfcActive,
+              ...(quality ? { totalVideoFrames: quality.totalVideoFrames, droppedVideoFrames: quality.droppedVideoFrames } : {}),
+              playoutMs: entry.playoutMs,
+              playoutSample: entry.playoutSample,
+              playoutError: entry.playoutError,
               signalingToFirstFrameMs: entry.signalingToFirstFrameMs,
-              rvfcCountDelta: entry.rvfcCount - (rvfcT0.get(key) || 0),
+              rvfcCountDelta: (rvfcT1.get(key) ?? entry.rvfcCount) - (rvfcT0.get(key) || 0),
+              minWidth: entry.minWidth,
+              minHeight: entry.minHeight,
+              windowGapMs: entry.lastCallback == null ? null :
+                Math.round(Math.max(entry.windowGap || 0, performance.now() - entry.lastCallback)),
+              maxCallbackGapMs: entry.lastCallback == null ? null :
+                Math.round(Math.max(entry.maxCallbackGapMs || 0, performance.now() - entry.lastCallback)),
               ...metrics,
             });
           }
@@ -964,9 +1377,28 @@
         },
 
         async closePeer() {
+          state.lastSample = null;
+          clearInterval(state.voiceTimer);
+          for (const frame of state.voiceFrames?.splice(0) || []) {
+            try { await frame.contentWindow.__noiseMediaHarness?.closePeer(); }
+            finally { frame.remove(); }
+          }
+          state.voiceReceiver = state.finishVoice = null;
           stopLocalVideo();
           await stopLocalAudio();
           for (const [, entry] of state.remoteVideos.entries()) {
+            clearInterval(entry.playoutTimer);
+            if (entry.rvfcHandle != null) {
+              try { entry.videoEl?.cancelVideoFrameCallback?.(entry.rvfcHandle); } catch {}
+              entry.rvfcHandle = null;
+            }
+            if (entry.stopDecoded) {
+              await entry.stopDecoded().catch(() => {});
+            }
+            if (entry.decodeTask) {
+              await entry.decodedReader?.cancel().catch(() => {});
+              await entry.decodeTask;
+            }
             try { entry.videoEl.srcObject = null; entry.videoEl.remove(); } catch {}
           }
           state.remoteVideos.clear();

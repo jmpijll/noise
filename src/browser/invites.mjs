@@ -1,7 +1,9 @@
 // A browser invite keeps both the host fingerprint and the admission token in the URL fragment.
 const guestKey = 'noise.web.guest.v1';
 const pendingKey = 'noise.web.join.v1';
-const inviteFragment = /^#([a-f0-9]{64})\.([A-Za-z0-9_-]{43,128})$/i;
+// An invite to a voice room adds `~<channel id>`: after joining, the client
+// opens that room (WP7). The host only sees the admission token.
+const inviteFragment = /^#([a-f0-9]{64})\.([A-Za-z0-9_-]{43,128})(?:~([1-9][0-9]{0,15}))?$/i;
 
 function read(key) {
   try {
@@ -31,28 +33,76 @@ export function inviteParts(value) {
   const match = inviteFragment.exec(link.hash);
   if (!match || (!web && !native) || link.username || link.password)
     throw Error('Open the invite on its host or paste a native Noise invite here.');
-  return { pin: match[1].toLowerCase(), invite: match[2] };
+  const room = match[3] ? Number(match[3]) : null;
+  return { pin: match[1].toLowerCase(), invite: match[2], room: Number.isSafeInteger(room) ? room : null };
+}
+async function inviteDigest(invite) {
+  const hash = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(invite)),
+  );
+  return Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+// A join of this invite sent from this browser whose answer never arrived:
+// the host may have spent the invite's last use on it, and retrying with the
+// stored secret returns that membership.
+const pendingSlot = ({ pin, digest }) => pendingKey + '.' + pin + '.' + digest;
+function pendingJoin(pin, digest) {
+  const pending = read(pendingSlot({ pin, digest })) || read(pendingKey);
+  return pending?.pin === pin && pending.digest === digest ? pending : null;
+}
+function clearPending(identity) {
+  for (const key of [pendingSlot(identity), pendingKey]) {
+    if (read(key)?.token === identity.token) localStorage.removeItem(key);
+  }
+}
+export async function hasPendingJoin({ pin, invite }) {
+  return !!pendingJoin(pin, await inviteDigest(invite));
+}
+export function rememberJoinedGuest(identity) {
+  localStorage.setItem(guestKey, JSON.stringify(identity));
+  clearPending(identity);
+}
+// A random per-browser-profile token (32 bytes, base64url, 43 chars). It is not
+// derived from hardware or the person; the host only stores its hash, so a ban
+// can refuse a fresh invite from the same browser profile. Clearing site data
+// makes a new one, as a ban on a guest identity cannot do more than that.
+export const DEVICE_ID_KEY = 'noise-device-id-v1';
+const DEVICE_ID = /^[A-Za-z0-9_-]{16,128}$/;
+let memoryDeviceId = null;
+export function deviceId() {
+  try {
+    const stored = localStorage.getItem(DEVICE_ID_KEY);
+    if (stored && DEVICE_ID.test(stored)) return stored;
+  } catch {}
+  if (!memoryDeviceId) {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    memoryDeviceId = btoa(String.fromCharCode(...bytes))
+      .replaceAll('+', '-')
+      .replaceAll('/', '_')
+      .replaceAll('=', '');
+  }
+  try {
+    localStorage.setItem(DEVICE_ID_KEY, memoryDeviceId);
+  } catch {}
+  return memoryDeviceId;
 }
 export async function redeemInvite(value, displayName) {
   const { pin, invite } = inviteParts(value);
   // Persist the same redemption secret before sending. A lost response or reload
   // can retry even after the host has consumed the last use of the invite.
-  const hash = new Uint8Array(
-    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(invite)),
-  );
-  const digest = Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('');
+  const digest = await inviteDigest(invite);
   return navigator.locks.request('noise-guest-join', async () => {
     const existing = rememberedGuest();
     if (existing?.digest === digest && existing.pin === pin) return existing;
-    let identity = read(pendingKey);
-    if (!identity || identity.digest !== digest || identity.pin !== pin) {
+    let identity = pendingJoin(pin, digest);
+    if (!identity) {
       const bytes = crypto.getRandomValues(new Uint8Array(32));
       const token = btoa(String.fromCharCode(...bytes))
         .replaceAll('+', '-')
         .replaceAll('/', '_')
         .replaceAll('=', '');
       identity = { digest, pin, token };
-      localStorage.setItem(pendingKey, JSON.stringify(identity));
+      localStorage.setItem(pendingSlot(identity), JSON.stringify(identity));
     }
     const response = await fetch('/api/v1/request', {
       method: 'POST',
@@ -64,19 +114,181 @@ export async function redeemInvite(value, displayName) {
       body: JSON.stringify({
         request: {
           area: 'account',
-          command: { op: 'join', invite, display_name: displayName, join_secret: identity.token },
+          command: {
+            op: 'join',
+            invite,
+            display_name: displayName,
+            join_secret: identity.token,
+            device_id: deviceId(),
+          },
         },
       }),
     });
     const data = await response.json();
+    // A refused invite, or a refused banned device, never admitted this
+    // secret (a retry of an admitted one is answered with its membership),
+    // so there is no join left to finish.
+    if (data?.error === 'invite_unavailable' || data?.error === 'banned') clearPending(identity);
     if (!response.ok || !data.ok) throw Error(data.error || 'Could not join this host.');
-    const saved = { token: identity.token, pin, digest };
-    localStorage.setItem(guestKey, JSON.stringify(saved));
-    localStorage.removeItem(pendingKey);
-    return saved;
+    return identity;
   });
 }
-export async function makeInvite(current, expiry, uses) {
+// ---- Invite preview (work package 11) ----------------------------------
+// The invite page asks the host about a link before anything is typed. The
+// request carries the pin from the link, so any answer other than
+// `server_identity_changed` (HTTP 409) comes from the server the invite names.
+// It spends no use and sends no session. Fields beyond `status`,
+// `expires_at` and `remaining_uses` come from the extended preview
+// (docs/ux-hillclimb/IMPLEMENTATION.md, WP11 host contract); an older host
+// leaves them out and the page shows less.
+export const INVITE_STATES = ['valid', 'expired', 'exhausted', 'revoked', 'unknown', 'unreachable', 'mismatch'];
+const STATUS = { valid: 'valid', expired: 'expired', exhausted: 'exhausted', revoked: 'revoked', unknown: 'unknown' };
+const RGBA_B64 = /^[A-Za-z0-9+/]{5460}[A-Za-z0-9+/=]{4}$/; // 32 × 32 × 4 bytes
+const text = (v, max) => {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  return t && [...t].length <= max && !/[\u0000-\u001f\u007f]/.test(t) ? t : null;
+};
+const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+
+// Host fields, typed and bounded. Everything here is shown as text only.
+export function normalizePreview(r = {}) {
+  const inviterName = text(r.inviter?.display_name, 32);
+  const counts = r.counts && typeof r.counts === 'object'
+    ? { online: count(r.counts.online), members: count(r.counts.members), liveStreams: count(r.counts.live_streams) }
+    : null;
+  const maxUses = count(r.max_uses);
+  return {
+    expiresAt: Number.isSafeInteger(r.expires_at) ? r.expires_at : null,
+    remainingUses: count(r.remaining_uses),
+    maxUses: maxUses && maxUses >= 1 ? maxUses : null,
+    serverName: text(r.server?.name, 40),
+    inviter: inviterName ? {
+      name: inviterName,
+      portrait: Number.isInteger(r.inviter.portrait) && r.inviter.portrait >= 0 && r.inviter.portrait <= 3 ? r.inviter.portrait : null,
+      avatar: typeof r.inviter.avatar_rgba === 'string' && RGBA_B64.test(r.inviter.avatar_rgba) ? r.inviter.avatar_rgba : null,
+    } : null,
+    counts: counts && Object.values(counts).some((v) => v != null) ? counts : null,
+    version: typeof r.version === 'string' && /^[0-9A-Za-z.+-]{1,32}$/.test(r.version) ? r.version : null,
+    grantsOwner: r.grants_owner === true,
+  };
+}
+
+// One HTTP answer to a preview request → { state, preview?, reason? }.
+export function classifyPreview(httpStatus, data) {
+  if (httpStatus === 409 && data?.error === 'server_identity_changed') return { state: 'mismatch' };
+  const status = data?.ok === true ? STATUS[data.result?.status] : undefined;
+  if (status) return { state: status, preview: normalizePreview(data.result) };
+  if (data?.error === 'server_busy' || httpStatus === 503) return { state: 'unreachable', reason: 'busy' };
+  if (data?.error === 'rate_limited' || httpStatus === 429) return { state: 'unreachable', reason: 'rate_limited' };
+  return { state: 'unreachable', reason: 'error' };
+}
+
+export async function previewInvite({ pin, invite }, { timeout = 10000 } = {}) {
+  let response;
+  try {
+    response = await fetch('/api/v1/request', {
+      method: 'POST',
+      credentials: 'omit',
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeout),
+      headers: { 'Content-Type': 'application/json', 'X-Noise-Server-Pin': pin },
+      body: JSON.stringify({ request: { area: 'account', command: { op: 'preview_invite', invite } } }),
+    });
+  } catch {
+    return { state: 'unreachable', reason: 'network' };
+  }
+  let data = null;
+  try { data = await response.json(); } catch {}
+  return classifyPreview(response.status, data);
+}
+
+// Initials for a server mark: "After Hours" → "AH", "lan" → "LA".
+export function serverInitials(name) {
+  const words = (name || '').match(/[\p{L}\p{N}]+/gu) || [];
+  if (!words.length) return '';
+  const letters = words.length > 1 ? [words[0], words[1]].map((w) => [...w][0]) : [...words[0]].slice(0, 2);
+  return letters.join('').toUpperCase();
+}
+
+const dayMonth = (locale) => new Intl.DateTimeFormat(locale, { day: 'numeric', month: 'short' });
+function expiresIn(seconds, locale) {
+  const rtf = new Intl.RelativeTimeFormat(locale, { numeric: 'always' });
+  if (seconds < 3600) return rtf.format(Math.max(1, Math.round(seconds / 60)), 'minute');
+  if (seconds < 48 * 3600) return rtf.format(Math.round(seconds / 3600), 'hour');
+  return rtf.format(Math.round(seconds / 86400), 'day');
+}
+const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+
+// Everything the card says for one state, as plain strings. Pure, so the
+// copy and the fallbacks for an older host are unit-tested (scripts/test-invites.mjs).
+// `link` is null when the link itself is malformed (the host is never asked).
+// The copy is English, so dates and durations are too (en-GB: "28 Nov").
+export function inviteView({ state, preview = null, reason = null, resumed = false }, { host, pin = null, now = Date.now(), locale = 'en-GB' } = {}) {
+  const p = preview || normalizePreview({});
+  const known = ['valid', 'expired', 'exhausted', 'revoked', 'unknown'].includes(state) && !!pin;
+  const usable = state === 'valid';
+  const place = p.serverName || 'this server';
+  const who = p.inviter?.name || 'the person who sent it';
+  const Who = p.inviter?.name || 'The person who sent it';
+  const view = {
+    state,
+    mark: p.serverName ? serverInitials(p.serverName) : '',
+    title: (known && p.serverName) || host,
+    by: p.inviter && state !== 'mismatch' && state !== 'unreachable' ? p.inviter.name + ' invited you to join'
+      : resumed ? 'You started joining on this device'
+      : usable ? 'You’re invited to join'
+      : state === 'loading' ? 'Checking your invite…' : '',
+    inviter: state === 'mismatch' || state === 'unreachable' ? null : p.inviter,
+    stats: [],
+    help: 'Shown to people in ' + place + '. Change it any time.',
+    signIn: 'Sign in to ' + place,
+    button: resumed ? 'Finish joining' : p.grantsOwner ? 'Join as the owner' : 'Join as a guest',
+    saved: (p.grantsOwner ? 'Your owner identity' : 'Your guest identity') + ' is saved in this browser. Set a password later to use it on other devices.',
+    form: usable,
+    notice: null,
+    trust: { mark: null, text: '', host: '', terms: '' },
+  };
+  if (usable && p.counts) {
+    const c = p.counts;
+    if (c.online != null) view.stats.push({ tone: 'online', text: c.online + ' online' });
+    if (c.members != null) view.stats.push({ tone: 'members', text: plural(c.members, 'member', 'members') });
+    if (c.liveStreams) view.stats.push({ tone: 'live', text: plural(c.liveStreams, 'stream', 'streams') + ' live' });
+  }
+  const notices = {
+    expired: { tone: 'warn', icon: 'alert', title: 'Invite expired',
+      body: (p.expiresAt != null ? 'It expired on ' + dayMonth(locale).format(p.expiresAt * 1000) + '. ' : '') + 'Ask ' + who + ' for a new link.' },
+    exhausted: { tone: 'warn', icon: 'alert', title: 'Invite used up',
+      body: (p.maxUses === 1 ? 'Its one use is taken.' : p.maxUses ? 'All ' + p.maxUses + ' uses are taken.' : 'All its uses are taken.') + ' Ask ' + who + ' for a new link.' },
+    revoked: { tone: 'warn', icon: 'alert', title: 'Invite turned off', body: Who + ' or a moderator revoked this link.' },
+    unknown: { tone: 'plain', icon: 'alert', title: 'Invite not recognised', body: host + ' doesn’t know this code. Check the whole link was copied.' },
+    unreachable: { tone: 'plain', icon: 'server', title: 'Server not reachable', retry: true,
+      body: reason === 'busy' ? host + ' is busy right now. Try again in a moment.'
+        : reason === 'rate_limited' ? host + ' is limiting invite checks from this network. Try again in a minute.'
+        : host + ' didn’t answer. It may be offline or blocked on this network.' },
+    mismatch: { tone: 'danger', icon: 'shield', title: 'Not the server this invite is for',
+      body: 'The address answered with a different server key. Don’t enter anything; tell ' + who + '.' },
+  };
+  view.notice = notices[state] || null;
+  const key = pin ? 'key ' + pin.slice(0, 4) + '…' + pin.slice(-4) : '';
+  const t = view.trust;
+  if (state === 'loading') { t.mark = 'pending'; t.text = 'Checking the server key…'; }
+  else if (known) { t.mark = 'ok'; t.text = 'Server key matches this invite'; }
+  else if (state === 'mismatch') { t.mark = 'bad'; t.text = 'Server key doesn’t match this invite'; }
+  t.host = [host, known && p.version ? 'Noise ' + p.version : '', state === 'mismatch' && key ? 'expected ' + key : key].filter(Boolean).join(' · ');
+  if (usable) {
+    const left = p.expiresAt != null ? p.expiresAt - now / 1000 : null;
+    t.terms = [
+      left != null && left > 0 ? 'invite expires ' + expiresIn(left, locale) : '',
+      resumed ? 'finishing your earlier join'
+        : p.remainingUses == null ? 'no use limit' : plural(p.remainingUses, 'use', 'uses') + ' left',
+    ].filter(Boolean).join(' · ');
+  }
+  return view;
+}
+
+export async function makeInvite(current, expiry, uses, room = null) {
   const end = Math.floor(new Date(expiry).getTime() / 1000);
   if (!Number.isSafeInteger(end) || end <= Date.now() / 1000)
     throw Error('Choose a future expiry.');
@@ -85,5 +297,5 @@ export async function makeInvite(current, expiry, uses) {
     expires_at: end,
     max_uses: uses ? Number(uses) : null,
   });
-  return location.origin + '/client/#' + current.pin + '.' + result.invite;
+  return location.origin + '/client/#' + current.pin + '.' + result.invite + (Number.isSafeInteger(room) ? '~' + room : '');
 }

@@ -1,11 +1,11 @@
+use super::texture::tex2d;
 use super::*;
 use crate::native_video::decoder::hdr::nits_to_pq;
 use windows::Win32::Graphics::{
     Direct3D11::{
-        D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_USAGE_DEFAULT,
     },
-    Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC},
+    Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 
 /// Known binary16 bit patterns and their exact linear scRGB values.
@@ -53,20 +53,14 @@ fn synthetic_fp16_texture_produces_reference_p010_and_tagged_hdr_av1() -> Result
     let mut tex = None;
     unsafe {
         device.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: W as u32,
-                Height: H as u32,
-                ArraySize: 1,
-                MipLevels: 1,
-                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                ..Default::default()
-            },
+            &tex2d(
+                W as u32,
+                H as u32,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                D3D11_USAGE_DEFAULT,
+                D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                0,
+            ),
             Some(&D3D11_SUBRESOURCE_DATA {
                 pSysMem: pixels.as_ptr().cast(),
                 SysMemPitch: (W * 8) as u32,

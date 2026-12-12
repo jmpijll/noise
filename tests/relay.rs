@@ -15,6 +15,10 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+#[path = "support/relay_frames.rs"]
+mod relay_frames;
+use relay_frames::{recv_frames, recv_one_frame};
+
 struct TestRelay {
     _temp: TempDir,
     state: std::path::PathBuf,
@@ -90,33 +94,6 @@ fn make_frame(track: u8, seq: u16, len: usize) -> Bytes {
             .wrapping_add(idx as u8);
     }
     Bytes::from(data)
-}
-
-async fn recv_frames(conn: &Connection, count: usize) -> Result<HashSet<Bytes>> {
-    let mut reads = JoinSet::new();
-    let mut received = HashSet::with_capacity(count);
-    let mut accepted = 0usize;
-    while received.len() < count {
-        tokio::select! {
-            stream = conn.accept_uni(), if accepted < count => {
-                let mut stream = stream?;
-                accepted += 1;
-                reads.spawn(async move {
-                    stream.read_to_end(frame::MAX_FRAME).await.map(Bytes::from)
-                });
-            }
-            Some(result) = reads.join_next(), if !reads.is_empty() => {
-                let frame = result??;
-                ensure!(received.insert(frame), "duplicate frame received");
-            }
-        }
-    }
-    Ok(received)
-}
-
-async fn recv_one_frame(conn: &Connection) -> Result<Bytes> {
-    let mut stream = conn.accept_uni().await?;
-    Ok(Bytes::from(stream.read_to_end(frame::MAX_FRAME).await?))
 }
 
 #[tokio::test]
@@ -786,5 +763,43 @@ async fn keepalive_preserves_idle_sessions_and_cleanup_releases_peers() -> Resul
 
     keepalive_client.close(0u8.into(), b"done");
     silent_client.close(0u8.into(), b"done");
+    relay.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn burst_beyond_16_frames_uses_backpressure_without_dropping() -> Result<()> {
+    let relay = TestRelay::start(None)?;
+    let client = relay.client(None)?;
+
+    timeout(Duration::from_secs(10), async {
+        let publisher = register(&client, relay.addr, &relay.key, Role::PublishFrames(1)).await?;
+        let viewer = register(&client, relay.addr, &relay.key, Role::WatchFrames(vec![1])).await?;
+
+        let burst: Vec<Bytes> = (0u16..30).map(|i| make_frame(1, i, 24 * 1024)).collect();
+        let expected: HashSet<Bytes> = burst.iter().cloned().collect();
+
+        let rx = tokio::spawn({
+            let viewer = viewer.clone();
+            let count = burst.len();
+            async move { recv_frames(&viewer, count).await }
+        });
+
+        let mut sends = JoinSet::new();
+        for data in burst {
+            let conn = publisher.clone();
+            sends.spawn(async move {
+                frame::send(&conn, data, Instant::now() + Duration::from_secs(2)).await
+            });
+        }
+        while let Some(res) = sends.join_next().await {
+            res??;
+        }
+
+        assert_eq!(rx.await??, expected);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    client.close(0u8.into(), b"done");
     relay.shutdown().await
 }

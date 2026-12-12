@@ -1,0 +1,312 @@
+// The Go live sheet and share state of the client (src/browser/streaming.mjs,
+// screen-share.mjs) with the Windows app's v1 bridge replaced by a fake, in
+// a headless browser: the framed picker's own Go live is the only way to
+// confirm a source, the sheet keeps the Windows picker reachable until the
+// frame is there (a frame that never loads included), App audio stays
+// requested for the Windows picker and its notice reaches the menu, and an
+// in-place sign-out or lost room retires the app's native state, also a
+// selection left after its sheet closed.
+// Run: node --test --test-isolation=none scripts/test-desktop-sheet.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import { launchBrowser } from './browser/cdp.mjs';
+
+const dir = new URL('../src/browser/', import.meta.url);
+const types = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.css': 'text/css' };
+// The bundled frame URL points at a port nothing listens on: the frame
+// never loads, as with a blocked or missing bundle.
+const DEAD_FRAME = 'https://127.0.0.1:1/picker.html';
+const HOST = `<!doctype html><html><head><link rel="stylesheet" href="/streaming.css"></head><body>
+<button id="from">Share</button>
+<script>
+window.calls = [];
+window.NoiseShell = { showFrom: (box) => box.showPopover?.() };
+window.__noiseDesktop = {
+  platform: 'windows',
+  getState: async () => ({ nativeShareAvailable: true, streaming: { version: 1, codecs: ['av1'], encoder: 'NVENC', hdr: false,
+    pickerFrame: '${DEAD_FRAME}', previewFrame: 'https://127.0.0.1:1/preview.html' } }),
+  openSharePicker: async () => { calls.push(['openSharePicker']); return 'picker-1'; },
+  closeSharePicker: async (id) => { calls.push(['closeSharePicker', id]); },
+  listShareSources: async () => { throw new Error('Sources are listed in the picker'); },
+  selectShareSource: async (id) => { calls.push(['selectShareSource', id]); return { handle: 'h1', kind: 'window', title: 'Code' }; },
+  startNativeShare: async (o) => { calls.push(['startNativeShare', o]); return { shareId: 'n1' }; },
+  stopNativeShare: async (o) => { calls.push(['stopNativeShare', o]); },
+  updateNativeShare: async () => ({ state: 'ready' }),
+  cancelShareUpdate: async () => {},
+  retireShares: async (o) => { calls.push(o ? ['retireShares', o] : ['retireShares']); },
+};
+</script>
+<script type="module">
+import { ScreenShare } from '/screen-share.mjs';
+window.make = async () => {
+  const store = { cancel: new AbortController(), host: async () => ({ tracks: [] }) };
+  const share = new ScreenShare(store, undefined, () => ({ pin: 'p', session: 's' }));
+  share.room = () => ({ name: 'Lounge', tracks: [], members: new Map(), streaming: false });
+  share.memberId = () => 1;
+  for (let i = 0; i < 50 && !share.caps; i++) await new Promise((r) => setTimeout(r, 10));
+  return share;
+};
+window.ready = true;
+</script></body></html>`;
+
+test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) => {
+  const server = http.createServer((req, res) => {
+    const path = new URL(req.url, 'http://x').pathname;
+    if (path === '/host.html') { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(HOST); }
+    const file = path.slice(1);
+    if (!/^[a-z-]+\.(mjs|js|css)$/.test(file) || !fs.existsSync(new URL(file, dir))) { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'Content-Type': types[file.slice(file.lastIndexOf('.'))] });
+    res.end(fs.readFileSync(new URL(file, dir)));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const browser = await launchBrowser({ label: 'sheet' });
+  const run = (expression) => browser.evaluate(`(async () => { ${expression} })()`);
+  const waitFor = async (what, expression) => {
+    for (let i = 0; i < 100; i++) {
+      if (await browser.evaluate(expression).catch(() => false)) return;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.fail(`${what}: ${expression} / ${browser.pageErrors.slice(-2).join(', ')}`);
+  };
+  try {
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await browser.navigate(`http://127.0.0.1:${server.address().port}/host.html`);
+    await waitFor('client modules', 'window.ready === true');
+    await run(`window.share = await make(); window.chosen = share.configure(5, document.getElementById('from'), 'start'); window.chosen.then((o) => { window.result = o; });`);
+    await waitFor('sheet', `!!document.querySelector('.stream-sheet[open]')`);
+    await waitFor('picker opened', `calls.some((c) => c[0] === 'openSharePicker')`);
+
+    await t.test('a frame that never loads leaves the Windows picker reachable', async () => {
+      await waitFor('frame fallback', `!document.querySelector('.frame-status').hidden`);
+      assert.match(await browser.evaluate(`document.querySelector('.frame-status').textContent`), /Use the Windows picker/);
+      assert.ok(await browser.evaluate(`document.querySelector('.frame-status .system-picker').checkVisibility()`));
+    });
+
+    await t.test('only the frame’s own Go live confirms a source', async () => {
+      // The sheet's own button is not offered, and Enter in the sheet does nothing.
+      assert.equal(await browser.evaluate(`document.querySelector('.stream-sheet .submit').hidden`), true);
+      await run(`const s = document.querySelector('.stream-sheet'); s.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));`);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(await browser.evaluate(`calls.filter((c) => c[0] === 'selectShareSource').length`), 0);
+      // The frame bound: it offers the Windows picker itself now.
+      await run(`dispatchEvent(new CustomEvent('noise-desktop-picker', { detail: { pickerId: 'picker-1', action: 'ready' } }))`);
+      await waitFor('fallback hidden once the frame is there', `document.querySelector('.frame-status').hidden`);
+      // The user confirmed inside the frame: the sheet finishes with the handle.
+      await run(`dispatchEvent(new CustomEvent('noise-desktop-picker', { detail: { pickerId: 'picker-1', action: 'confirm' } }))`);
+      await waitFor('confirmed', `!!window.result`);
+      assert.deepEqual(await browser.evaluate(`[result.sourceHandle, result.source, result.systemPicker]`), ['h1', { kind: 'window', title: 'Code' }, false]);
+    });
+
+    await t.test('App audio stays requested for the Windows picker and its notice shows', async () => {
+      await run(`window.result = null; share.configure(5, document.getElementById('from'), 'start').then((o) => { window.result = o; });`);
+      await waitFor('sheet again', `!!document.querySelector('.stream-sheet[open]')`);
+      assert.equal(await browser.evaluate(`document.querySelector('.share-opts select').value`), 'app');
+      // The frame's "Not listed? Use the Windows picker".
+      await run(`dispatchEvent(new CustomEvent('noise-desktop-picker', { detail: { pickerId: 'picker-1', action: 'system' } }))`);
+      await waitFor('system picker chosen', `!!window.result`);
+      assert.deepEqual(await browser.evaluate(`[result.systemPicker, result.audioMode, result.sourceHandle ?? null]`), [true, 'app', null]);
+      assert.deepEqual(await browser.evaluate(`(() => { const o = share.nativeOptions(result); return [o.sourceHandle, o.audioMode]; })()`), [null, 'app']);
+      // The app answers Off with the notice; the Sharing menu shows it.
+      await run(`share.active = { channel: 5, nativePending: true, startId: 's1', nativeId: 'n1', options: { ...result }, settled: { done() {} }, kbps: 15000, fps: 60 };
+        share.nativeStatus({ startId: 's1', shareId: 'n1', state: 'ready', audioMode: 'off', audioNotice: 'App audio unavailable for this source' });`);
+      assert.equal(await browser.evaluate(`share.active.options.audioMode`), 'off');
+      await run(`(await import('/streaming.mjs')).sharingMenu(share, document.getElementById('from'))`);
+      assert.match(await browser.evaluate(`document.querySelector('.sharing-menu').textContent`), /Off · App audio unavailable for this source/);
+      await run(`share.menu?.remove(); share.active = null;`);
+    });
+
+    await t.test('losing a room retires a selection made there after its sheet closed', async () => {
+      // A source chosen in room 7's sheet, then the sheet closed with no
+      // share: the confirmed selection is still the app's until retired.
+      await run(`calls.length = 0; share.configure(7, document.getElementById('from'), 'start');`);
+      await waitFor('sheet for room 7', `!!document.querySelector('.stream-sheet[open]')`);
+      await run(`dispatchEvent(new CustomEvent('noise-desktop-picker', { detail: { pickerId: 'picker-1', action: 'cancel' } }))`);
+      await waitFor('sheet closed', `!document.querySelector('.stream-sheet[open]')`);
+      assert.equal(await browser.evaluate(`share.active`), null);
+      await run(`share.retainRooms([5, 6])`);
+      assert.equal(await browser.evaluate(`calls.filter((c) => c[0] === 'retireShares').length`), 1);
+      // Rooms that stay accessible retire nothing more.
+      await run(`share.retainRooms([5, 6])`);
+      assert.equal(await browser.evaluate(`calls.filter((c) => c[0] === 'retireShares').length`), 1);
+      // A selection's room is lost while a share goes on in room 5: only
+      // the selections are retired, the share is kept.
+      await run(`share.configure(6, document.getElementById('from'), 'start');`);
+      await waitFor('sheet for room 6', `!!document.querySelector('.stream-sheet[open]')`);
+      await run(`dispatchEvent(new CustomEvent('noise-desktop-picker', { detail: { pickerId: 'picker-1', action: 'cancel' } }))`);
+      await waitFor('sheet closed', `!document.querySelector('.stream-sheet[open]')`);
+      await run(`share.active = { channel: 5, nativeId: 'n5', options: {}, settled: { done() {} } };`);
+      await run(`share.retainRooms([5])`);
+      assert.deepEqual(await browser.evaluate(`calls.filter((c) => c[0] === 'retireShares').at(-1)`), ['retireShares', { keepShareId: 'n5' }]);
+      assert.equal(await browser.evaluate(`share.active?.nativeId`), 'n5');
+      await run(`share.active = null;`);
+    });
+
+    await t.test('retrying a failed unframed native source switch closes its picker session', async () => {
+      await run(`
+        const s = await make();
+        s.caps = { ...s.caps, pickerFrame: '' };
+        s.bannerParent = () => document.body;
+        let attempt = 0;
+        const origOpen = window.__noiseDesktop.openSharePicker;
+        const origUpdate = window.__noiseDesktop.updateNativeShare;
+        window.__noiseDesktop.openSharePicker = async () => { calls.push(['openSharePicker', 'retry-picker-1']); return 'retry-picker-1'; };
+        window.__noiseDesktop.updateNativeShare = async () => (++attempt === 1 ? { state: 'error' } : { state: 'ready', title: 'Game' });
+        s.active = { channel: 5, nativePending: true, nativeId: 'n9', live: true, title: 'Old', options: { preset: 'Auto', resolution: 1440, fps: 60, bitrate: 15, codec: 'auto', audioMode: 'off', cursor: false, maintainFps: true, hdr: false }, settled: { done() {} } };
+        await s.change(s.active, { ...s.active.options, source: { id: 'src-1', kind: 'window', title: 'Game' } }, 'source');
+        const retry = s.banner.querySelector('button');
+        retry.click();
+        await new Promise((r) => setTimeout(r, 80));
+        window.__noiseDesktop.openSharePicker = origOpen;
+        window.__noiseDesktop.updateNativeShare = origUpdate;
+        s.close();
+      `);
+      assert.equal(await browser.evaluate(`calls.filter((c) => c[0] === 'openSharePicker' && c[1] === 'retry-picker-1').length`), 1);
+      assert.equal(await browser.evaluate(`calls.filter((c) => c[0] === 'closeSharePicker' && c[1] === 'retry-picker-1').length`), 1);
+    });
+
+    await t.test('stopping a browser share while getDisplayMedia is pending stops the captured stream', async () => {
+      await run(`
+        const s = await make();
+        s.bannerParent = () => document.body;
+        let stopped = false;
+        const fakeTrack = { kind: 'video', readyState: 'live', label: 'Win', stop() { stopped = true; this.readyState = 'ended'; }, applyConstraints: async () => {} };
+        const fakeStream = { getVideoTracks: () => [fakeTrack], getAudioTracks: () => [], getTracks: () => [fakeTrack] };
+        const origGdm = navigator.mediaDevices?.getDisplayMedia;
+        const origMd = navigator.mediaDevices;
+        Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+          getSupportedConstraints: () => ({}),
+          getDisplayMedia: async () => {
+            s.active = null;
+            return fakeStream;
+          },
+        } });
+        const closedSender = { track: { kind: 'video', readyState: 'ended' }, getParameters() { throw new DOMException('closed', 'InvalidStateError'); } };
+        const active = { channel: 5, live: true, title: 'Old', peer: { pc: { getSenders: () => [closedSender] } }, stream: { getAudioTracks: () => [], getTracks: () => [] }, options: { resolution: 1080, fps: 60, bitrate: 10, audioMode: 'off', maintainFps: true } };
+        s.active = active;
+        await s.changeBrowser(active, active.options, 'source', { cancel: false }, document.createElement('button'));
+        Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: origMd });
+        window.__browserLeakStopped = stopped;
+        s.close();
+      `);
+      assert.equal(await browser.evaluate(`window.__browserLeakStopped`), true);
+    });
+
+    await t.test('a lost room or an in-place sign-out retires the app’s native state', async () => {
+      await run(`calls.length = 0; share.configure(5, document.getElementById('from'), 'start');`);
+      await waitFor('sheet for room 5', `!!document.querySelector('.stream-sheet[open]')`);
+      await run(`share.retainRooms([6])`);
+      assert.deepEqual(await browser.evaluate(`calls.filter((c) => c[0] === 'retireShares').length`), 1);
+      assert.equal(await browser.evaluate(`!!document.querySelector('.stream-sheet[open]')`), false);
+      // Rooms that are still there retire nothing.
+      await run(`share.retainRooms([6])`);
+      assert.deepEqual(await browser.evaluate(`calls.filter((c) => c[0] === 'retireShares').length`), 1);
+      // Sign-out tears the session down in place (app.mjs loginScreen → share.close()).
+      await run(`share.store.cancel.abort()`);
+      assert.deepEqual(await browser.evaluate(`calls.filter((c) => c[0] === 'retireShares').length`), 2);
+    });
+
+    await t.test('syncStillPublisher restarts when browser Change source swaps the video track', async () => {
+      const changed = await run(`
+        const { RoomMedia } = await import('/room-media.mjs');
+        const t1 = { kind: 'video', readyState: 'live' };
+        const t2 = { kind: 'video', readyState: 'live' };
+        let curTrack = t1;
+        let stoppedOld = false;
+        const fake = {
+          memberId: 1,
+          store: { host: async () => ({}) },
+          rooms: new Map([[5, { preview: { allow_stills: true }, tracks: [{ kind: 'video', rendition_of: null, member_id: 1, track: 9, generation: 2 }] }]]),
+          screenShare: { active: { channel: 5, track: 9, stream: { getVideoTracks: () => [curTrack] } } },
+          stillPublisher: null,
+        };
+        RoomMedia.prototype.syncStillPublisher.call(fake);
+        const first = fake.stillPublisher;
+        const origStop = first.stop;
+        first.stop = () => { stoppedOld = true; origStop(); };
+        curTrack = t2;
+        RoomMedia.prototype.syncStillPublisher.call(fake);
+        const second = fake.stillPublisher;
+        second?.stop();
+        return { restarted: second !== first && second?.track === t2, stoppedOld };
+      `);
+      assert.deepEqual(changed, { restarted: true, stoppedOld: true });
+    });
+
+    await t.test('health overview rejects unsafe javascript: update URLs', async () => {
+      const hrefs = await run(`
+        const { mountHealth } = await import('/health.mjs');
+        const root = document.createElement('div');
+        document.body.append(root);
+        const overview = (url) => ({
+          version: '2.0.0', image_ref: 'noise:2.0.0', deployment: 'docker', now_ms: Date.now(), started_at_ms: Date.now() - 60000,
+          summary: { state: 'ok', text: 'All checks passed' },
+          presence: { online: 1, members: 1, in_voice: 0, live_streams: 0, viewers: 0 },
+          video: { current_kbps: 0, peak: null, budget_kbps: null, budget_source: null, history: [] },
+          container: { source: null, cpu_percent: null, memory_bytes: null, memory_limit_bytes: null },
+          volume: null, storage: { db_bytes: 0, attachments_bytes: 0 },
+          checks: [], reachability: { open: [], latest: null, members: [] },
+          checkpoint: null, steps: { update: '', recovery: '', stop: '', backup: '', run_from: '', pin: '', set_image: '' },
+          update: { newer: true, latest: '2.1.0', url, checked_at_ms: Date.now() },
+        });
+        const runWith = async (url) => {
+          const ac = new AbortController();
+          const fakeStore = Object.assign(new EventTarget(), { host: async () => overview(url) });
+          mountHealth(root, { store: fakeStore, me: { rank: 'owner' }, signal: ac.signal });
+          for (let i = 0; i < 40 && !root.querySelector('.hl-update'); i++) await new Promise((r) => setTimeout(r, 20));
+          const href = root.querySelector('[data-key="notes"]')?.getAttribute('href') ?? null;
+          ac.abort();
+          return href;
+        };
+        const bad = await runWith('javascript:alert(1)');
+        const good = await runWith('https://github.com/jmpijll/noise/releases/tag/v2.1.0');
+        root.remove();
+        return { bad, good };
+      `);
+      assert.deepEqual(hrefs, { bad: null, good: 'https://github.com/jmpijll/noise/releases/tag/v2.1.0' });
+    });
+
+    await t.test('pwa.mjs offers Reload when a new service worker is already installing on load', async () => {
+      const offered = await run(`
+        const ws = document.createElement('div');
+        ws.className = 'workspace';
+        document.body.append(ws);
+        const listeners = new Map();
+        const installing = {
+          state: 'installing',
+          addEventListener(type, fn) { (listeners.get(type) || listeners.set(type, []).get(type)).push(fn); },
+        };
+        const fakeReg = {
+          waiting: null, installing, active: { postMessage() {} },
+          addEventListener() {}, update: async () => {},
+        };
+        const prevDesktop = window.__noiseDesktop;
+        const prevSw = Object.getOwnPropertyDescriptor(Navigator.prototype, 'serviceWorker');
+        window.__noiseDesktop = undefined;
+        Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: {
+          controller: { postMessage() {} },
+          register: async () => fakeReg,
+          addEventListener() {},
+          getRegistration: async () => fakeReg,
+        } });
+        await import('/pwa.mjs?t=' + Date.now());
+        await new Promise((r) => setTimeout(r, 30));
+        installing.state = 'installed';
+        for (const fn of listeners.get('statechange') || []) fn();
+        const banner = document.getElementById('update-banner');
+        const result = !!banner && !banner.hidden && /new version/.test(banner.textContent);
+        banner?.remove();
+        ws.remove();
+        window.__noiseDesktop = prevDesktop;
+        if (prevSw) Object.defineProperty(navigator, 'serviceWorker', prevSw);
+        else delete navigator.serviceWorker;
+        return result;
+      `);
+      assert.equal(offered, true);
+    });
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});

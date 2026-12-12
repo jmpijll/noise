@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use crate::ivf::{percentile_u64 as percentile, percentile_with_misses};
 use noise_relay::rtc::{
     Kind,
     media::{self, Codec},
@@ -727,19 +728,6 @@ async fn watch(
 
 // ---------------------------------------------------------------------------
 // Reporting
-
-fn percentile(sorted: &[u64], pct: usize) -> Option<u64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let rank = (sorted.len() * pct).div_ceil(100);
-    Some(sorted[rank.saturating_sub(1).min(sorted.len() - 1)])
-}
-
-/// Percentile over all scheduled callouts where misses are `u64::MAX`.
-fn percentile_with_misses(sorted: &[u64], pct: usize) -> Option<u64> {
-    percentile(sorted, pct).filter(|&v| v != u64::MAX)
-}
 
 struct Seconds {
     warmup: u32,

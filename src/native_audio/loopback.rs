@@ -1,6 +1,6 @@
 use super::{
-    AtomicBool, AtomicU64, CHANNELS, Context, Duration, Ordering, Packetizer, PcmFrame, Result,
-    SAMPLE_RATE, Source, ensure, mpsc,
+    AtomicBool, AtomicU64, CHANNELS, Context, Duration, Instant, Ordering, Packetizer, PcmFrame,
+    Result, SAMPLE_RATE, Source, anyhow, ensure, mpsc,
 };
 use std::{mem::ManuallyDrop, ptr};
 use windows::{
@@ -43,13 +43,32 @@ impl Drop for Handle {
     }
 }
 
-fn activate(source: Source) -> Result<IAudioClient> {
+/// Windows' process-loopback activation answers on `completed`; wait up to
+/// `limit`, giving up within 10 ms once `stop` is set (a cancelled open,
+/// WP14 round 2).
+fn wait_activation(completed: &mpsc::Receiver<()>, stop: &AtomicBool, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(anyhow!("audio capture cancelled"));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match completed.recv_timeout(left.min(Duration::from_millis(10))) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => {}
+            Err(error) => return Err(error).context("waiting for process-loopback activation"),
+        }
+    }
+}
+
+fn activate_process_loopback(source: Source, stop: &AtomicBool) -> Result<IAudioClient> {
     let (pid, mode) = match source {
         Source::ProcessTree(pid) => (pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
         Source::SystemExceptNoise => (
             std::process::id(),
             PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
         ),
+        Source::SystemExceptTree(pid) => (pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
     };
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -77,8 +96,6 @@ fn activate(source: Source) -> Result<IAudioClient> {
     });
     let (tx, rx) = mpsc::channel();
     let completion: IActivateAudioInterfaceCompletionHandler = Completion(tx).into();
-    // This activation uses a process-loopback virtual endpoint and never opens
-    // a device-wide capture endpoint as a fallback.
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
@@ -88,8 +105,7 @@ fn activate(source: Source) -> Result<IAudioClient> {
         )
     }
     .context("activate Windows process loopback")?;
-    rx.recv_timeout(Duration::from_secs(10))
-        .context("waiting for process-loopback activation")?;
+    wait_activation(&rx, stop, Duration::from_secs(10))?;
     let mut status = HRESULT(0);
     let mut interface = None;
     unsafe { operation.GetActivateResult(&mut status, &mut interface) }?;
@@ -99,6 +115,48 @@ fn activate(source: Source) -> Result<IAudioClient> {
     Ok(interface
         .context("Windows returned no audio client")?
         .cast()?)
+}
+
+fn activate(source: Source, stop: &AtomicBool) -> Result<IAudioClient> {
+    match activate_process_loopback(source, stop) {
+        Ok(client) => Ok(client),
+        Err(err) => {
+            // Never widen silently to a device-wide loopback endpoint: that
+            // would capture Noise's own voice call and chime playback. Leave
+            // system audio off and let the share bridge report the notice.
+            if matches!(source, Source::SystemExceptNoise | Source::SystemExceptTree(_)) {
+                eprintln!(
+                    "System audio can't exclude Noise on this Windows version ({err:#}); leaving system audio off so your call's voices are not included"
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Initialize an audio client with `base_flags | extra_flag`; if `Initialize`
+/// fails, drop the failed client and activate a fresh one before retrying with
+/// `base_flags` alone.
+fn initialize_with_fallback<C, E: std::fmt::Display>(
+    mut activate_client: impl FnMut() -> Result<C>,
+    mut init_client: impl FnMut(&C, u32) -> std::result::Result<(), E>,
+    base_flags: u32,
+    extra_flag: u32,
+) -> Result<C> {
+    let client = activate_client()?;
+    match init_client(&client, base_flags | extra_flag) {
+        Ok(()) => Ok(client),
+        Err(err) => {
+            eprintln!(
+                "WASAPI Initialize with SRC_DEFAULT_QUALITY failed ({err}); activating a fresh IAudioClient without it"
+            );
+            drop(client);
+            let fresh = activate_client()?;
+            init_client(&fresh, base_flags)
+                .map_err(|e| anyhow!("WASAPI Initialize retry failed: {e}"))?;
+            Ok(fresh)
+        }
+    }
 }
 
 pub(super) fn run(
@@ -118,7 +176,6 @@ pub(super) fn run(
     } else {
         None
     };
-    let client = activate(source)?;
     let format = WAVEFORMATEX {
         wFormatTag: 1,
         nChannels: CHANNELS as u16,
@@ -129,18 +186,21 @@ pub(super) fn run(
         cbSize: 0,
     };
     let event = Handle(unsafe { CreateEventW(None, false, false, None) }?);
-    unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-            0,
-            0,
-            &format,
-            None,
-        )
-    }?;
+    let base_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+    // Request Windows' high-quality windowed-sinc resampler so non-48 kHz
+    // audio endpoints (44.1/96/192 kHz DACs & headsets) are not resampled with
+    // linear interpolation. On failure, re-activate a fresh IAudioClient
+    // before retrying without SRC_DEFAULT_QUALITY.
+    let client = initialize_with_fallback(
+        || activate(source, stop),
+        |client, flags| unsafe {
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &format, None)
+        },
+        base_flags,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    )?;
     let capture: IAudioCaptureClient = unsafe { client.GetService() }?;
     unsafe {
         client.SetEventHandle(event.0)?;
@@ -217,4 +277,75 @@ pub(super) fn run(
     let stopped = unsafe { client.Stop() };
     result?;
     Ok(stopped?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WP14 round 2, blocker 10: a cancelled open stops waiting for the
+    /// activation at once instead of after its 10 s limit.
+    #[test]
+    fn a_stopped_capture_stops_waiting_for_its_activation() {
+        let (_completion, completed) = mpsc::channel::<()>();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::Release);
+        });
+        let begun = Instant::now();
+        let waited = wait_activation(&completed, &stop, Duration::from_secs(10));
+        stopper.join().unwrap();
+        assert!(waited.is_err());
+        assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
+        let (completion, completed) = mpsc::channel::<()>();
+        completion.send(()).unwrap();
+        assert!(wait_activation(&completed, &AtomicBool::new(false), Duration::from_secs(10)).is_ok());
+        let begun = Instant::now();
+        assert!(wait_activation(&completed, &AtomicBool::new(false), Duration::from_millis(30)).is_err());
+        assert!(begun.elapsed() < Duration::from_secs(1));
+    }
+
+    /// W4: a retry after `Initialize` fails drops the failed client and
+    /// activates a fresh one instead of reusing the failed object.
+    #[test]
+    fn initialize_retry_activates_a_fresh_client() {
+        use std::sync::{Arc, Mutex};
+
+        struct FakeClient {
+            id: usize,
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl Drop for FakeClient {
+            fn drop(&mut self) {
+                self.events.lock().unwrap().push(format!("drop:{}", self.id));
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut next_id = 0usize;
+        let client = initialize_with_fallback(
+            || {
+                next_id += 1;
+                events.lock().unwrap().push(format!("activate:{next_id}"));
+                Ok(FakeClient { id: next_id, events: Arc::clone(&events) })
+            },
+            |c, flags| {
+                events.lock().unwrap().push(format!("init:{}:{flags:#x}", c.id));
+                if flags & 0x10 != 0 {
+                    Err("rejected extra flag")
+                } else {
+                    Ok(())
+                }
+            },
+            0x03,
+            0x10,
+        )
+        .expect("retry succeeds on fresh client");
+
+        assert_eq!(client.id, 2);
+        let log = events.lock().unwrap().clone();
+        assert_eq!(log, vec!["activate:1", "init:1:0x13", "drop:1", "activate:2", "init:2:0x3"]);
+    }
 }

@@ -4,20 +4,112 @@
 // - GIF library (favorites, server-shared GIFs, URL paste, file upload)
 // - WebCodecs Opus soundboard encoder (no duration limit) & soundboard popover
 
+import { parseMarkdown, renderBlocks, visibleLinks, mentions } from './chat.mjs';
+
 const GIF_FAVORITES_KEY = 'noise.web.gifs.v1';
 
 // --- Synthesized UI chimes ---
-let chimeCtx = null;
+let chimeCtx = null, chimeSink = '';
 
-export function playChime(kind, enabled = true) {
+// A surface (a popover or a dialog), or what holds one, leaves the page
+// closed: every open surface in `els` is closed first, so the page's surface
+// manager hears it (its trigger's aria-expanded is cleared and focus that was
+// in it goes on), with `els` inert meanwhile so focus never goes back into
+// what is leaving; then `els` are removed.
+export function removeSurface(...els) {
+  els = els.filter((el) => el?.isConnected);
+  for (const el of els) el.inert = true;
+  for (const el of els) {
+    for (const box of [el, ...el.querySelectorAll('[popover], dialog')]) {
+      try {
+        if (box.tagName === 'DIALOG') { if (box.open) box.close(); }
+        else if (box.hasAttribute('popover') && box.matches(':popover-open')) box.hidePopover();
+      } catch {}
+    }
+  }
+  for (const el of els) el.remove();
+}
+
+// A yes-or-no question that does not block the page. `window.confirm`
+// stops the page's script while it is open, and with it the Windows app's
+// liveness check (rc.3 F-04), so Noise asks in a modal <dialog> instead (the
+// delete question's look). Resolves true when the person picks `action`,
+// false on Cancel or Esc; focus returns to where it was.
+export function askConfirm({ title, lead = '', action = 'OK', danger = false } = {}) {
+  return new Promise((resolve) => {
+    const opener = document.activeElement;
+    const id = 'ask-' + Math.random().toString(36).slice(2);
+    const dialog = document.createElement('dialog');
+    dialog.className = 'delete-dialog ask-dialog';
+    const heading = document.createElement('h2');
+    heading.id = id + '-title';
+    heading.textContent = title;
+    const text = document.createElement('p');
+    text.id = id + '-lead';
+    text.className = 'delete-lead';
+    text.textContent = lead;
+    dialog.setAttribute('aria-labelledby', heading.id);
+    dialog.setAttribute('aria-describedby', text.id);
+    const actions = document.createElement('div');
+    actions.className = 'dialog-actions';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel';
+    const ok = document.createElement('button');
+    ok.type = 'button';
+    ok.className = 'ask-ok' + (danger ? ' is-danger' : '');
+    ok.textContent = action;
+    actions.append(cancel, ok);
+    dialog.append(heading, text, actions);
+    // Settled by the buttons themselves: a hidden page (a background tab,
+    // Noise in the tray) may run the dialog's close event late.
+    let settled = false;
+    const finish = (answer) => {
+      if (settled) return;
+      settled = true;
+      if (dialog.open) dialog.close();
+      dialog.remove();
+      if (opener?.isConnected) opener.focus?.({ preventScroll: true });
+      resolve(answer);
+    };
+    cancel.onclick = () => finish(false);
+    ok.onclick = () => finish(true);
+    // Esc.
+    dialog.addEventListener('close', () => finish(false), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+    ok.focus();
+  });
+}
+// themes.js is a classic script: it asks through this.
+if (globalThis.window) globalThis.window.noiseAsk = askConfirm;
+
+// `outputId`: the speaker the call uses (an empty one is the default).
+let cueGeneration = 0;
+export async function playChime(kind, enabled = true, outputId = '') {
   if (!enabled) return;
   const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
   if (!Ctx) return;
   try {
-    if (!chimeCtx || chimeCtx.state === 'closed') chimeCtx = new Ctx();
-    if (chimeCtx.state === 'suspended') chimeCtx.resume().catch(() => {});
+    if (!chimeCtx || chimeCtx.state === 'closed') { chimeCtx = new Ctx(); chimeSink = ''; }
+    if (chimeCtx.setSinkId && chimeSink !== outputId) {
+      chimeSink = outputId;
+      // A device that is gone leaves the chime on the default one.
+      chimeCtx.setSinkId(outputId).catch(() => { chimeSink = ''; });
+    }
+    const generation = ++cueGeneration;
+    if (chimeCtx.state === 'suspended') {
+      // Autoplay may keep resume pending until a much later user gesture.
+      const requested = performance.now();
+      await chimeCtx.resume();
+      if (generation !== cueGeneration || performance.now() - requested > 250) return;
+    }
     const now = chimeCtx.currentTime;
     const tones = {
+      share: [{ f: 392, t: 0, d: .115, g: .052 }, { f: 587.33, t: .06, d: .13, g: .046 }],
+      stop: [{ f: 587.33, t: 0, d: .095, g: .04 }, { f: 392, t: .055, d: .12, g: .047 }],
+      invite: [{ f: 523.25, t: 0, d: .14, g: .052 }, { f: 783.99, t: .075, d: .15, g: .042 }],
+      copy: [{ f: 659.25, t: 0, d: .077, g: .034 }],
       join: [
         { f: 523.25, t: 0, d: 0.08, g: 0.07 },
         { f: 659.25, t: 0.07, d: 0.11, g: 0.07 },
@@ -44,7 +136,8 @@ export function playChime(kind, enabled = true) {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(tone.f, now + tone.t);
       gain.gain.setValueAtTime(0.0001, now + tone.t);
-      gain.gain.exponentialRampToValueAtTime(tone.g, now + tone.t + 0.012);
+      gain.gain.linearRampToValueAtTime(tone.g, now + tone.t + 0.008);
+      gain.gain.exponentialRampToValueAtTime(tone.g * .62, now + tone.t + tone.d * .38);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + tone.t + tone.d);
       osc.connect(gain).connect(chimeCtx.destination);
       osc.start(now + tone.t);
@@ -54,7 +147,6 @@ export function playChime(kind, enabled = true) {
 }
 
 // --- Standard Emoji Catalog & Shortcodes ---
-export const QUICK_REACTIONS = ['👍', '❤️', '😂', '🔥', '🎉', '👀'];
 
 export const EMOJI_CATEGORIES = [
   {
@@ -120,9 +212,14 @@ export class CustomEmojiCache {
       for (const e of this.list) {
         this.byName.set(String(e.name).toLowerCase(), e);
       }
-      // Preload small emoji blobs lazily in background
-      for (const e of this.list) {
-        if (!this.urls.has(e.hash)) this.ensureUrl(e).catch(() => {});
+      // A deleted or replaced emoji lets go of its bytes. The rest are read
+      // when a message, reaction or the picker first draws them (ensureUrl),
+      // not all at once at sign-in.
+      const kept = new Set(this.list.map((e) => e.hash));
+      for (const [hash, url] of this.urls) {
+        if (kept.has(hash)) continue;
+        URL.revokeObjectURL(url);
+        this.urls.delete(hash);
       }
     } catch {}
     return this.list;
@@ -137,6 +234,8 @@ export class CustomEmojiCache {
         const raw = atob(res.data_b64);
         const bytes = new Uint8Array(raw.length);
         for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        // Disposed (signed out) while it downloaded: nobody wants it.
+        if (this.store?.closed || this.disposed) return '';
         const blob = new Blob([bytes], { type: res.content_type || 'image/png' });
         const url = URL.createObjectURL(blob);
         this.urls.set(emoji.hash, url);
@@ -150,6 +249,7 @@ export class CustomEmojiCache {
   }
 
   dispose() {
+    this.disposed = true;
     for (const url of this.urls.values()) URL.revokeObjectURL(url);
     this.urls.clear();
     this.loading.clear();
@@ -159,191 +259,179 @@ export class CustomEmojiCache {
 }
 
 // --- Rich Message Body Renderer ---
-const URL_RE = /https:\/\/[^\s<>()]+/gi;
-const SHORTCODE_RE = /:([a-zA-Z0-9_]{2,32}):/g;
+// Markdown comes from chat.mjs (parsed to blocks, rendered as DOM nodes; no
+// user text ever goes through innerHTML). Link previews follow the text.
 const IMAGE_URL_RE = /\.(gif|webp|png|jpe?g)(\?[^#\s]*)?(#.*)?$/i;
 const YOUTUBE_RE = /^https:\/\/(?:www\.|m\.)?(?:youtube\.com\/watch\?[^\s]*v=([A-Za-z0-9_-]{11})|youtu\.be\/([A-Za-z0-9_-]{11}))/i;
 
-export function renderRichBody(text, { emojiCache, myName, onFavoriteGif, onPreviewImage } = {}) {
+/**
+ * A message body as a fragment: markdown blocks, then up to three previews
+ * (images, GIFs, YouTube). `names` are the display names @ can mention;
+ * `hasMention` is true when the body mentions `myName` outside code. `links`
+ * are the links outside spoilers, the only ones anything may index.
+ * `revealed` ({ has(g), add(g) }) remembers which spoilers were revealed.
+ */
+export function renderRichBody(text, { emojiCache, myName, names = [], onFavoriteGif, onPreviewImage, onCopy, icon, revealed = null } = {}) {
   const fragment = document.createDocumentFragment();
-  const previews = [];
-  const p = document.createElement('p');
-  p.className = 'post-text';
-
-  const appendTextWithEmojisAndMentions = (segment) => {
-    if (!segment) return;
-    // First split by :shortcode:
-    let last = 0;
-    SHORTCODE_RE.lastIndex = 0;
-    let match;
-    const appendPlainWithMentions = (plain) => {
-      if (!plain) return;
-      if (!myName) {
-        p.append(document.createTextNode(plain));
-        return;
-      }
-      const escaped = myName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const mentionRe = new RegExp(`(@${escaped})(?![\\w-])`, 'gi');
-      let mLast = 0;
-      let m;
-      while ((m = mentionRe.exec(plain)) !== null) {
-        if (m.index > mLast) p.append(document.createTextNode(plain.slice(mLast, m.index)));
-        const span = document.createElement('span');
-        span.className = 'mention-pill';
-        span.textContent = m[1];
-        p.append(span);
-        mLast = m.index + m[0].length;
-      }
-      if (mLast < plain.length) p.append(document.createTextNode(plain.slice(mLast)));
-    };
-
-    while ((match = SHORTCODE_RE.exec(segment)) !== null) {
-      if (match.index > last) appendPlainWithMentions(segment.slice(last, match.index));
-      const code = match[1].toLowerCase();
-      const custom = emojiCache?.byName.get(code);
-      if (custom) {
-        const img = document.createElement('img');
-        img.className = 'custom-emoji';
-        img.alt = `:${custom.name}:`;
-        img.title = `:${custom.name}:`;
-        const cachedUrl = emojiCache.urls.get(custom.hash);
-        if (cachedUrl) img.src = cachedUrl;
-        else {
-          emojiCache.ensureUrl(custom).then((u) => { if (u) img.src = u; }).catch(() => {});
-        }
-        p.append(img);
-      } else if (SHORTCODE_TO_UNICODE.has(code)) {
-        p.append(document.createTextNode(SHORTCODE_TO_UNICODE.get(code)));
-      } else {
-        appendPlainWithMentions(match[0]);
-      }
-      last = match.index + match[0].length;
+  const blocks = parseMarkdown(text, { names: myName && !names.includes(myName) ? [...names, myName] : names });
+  const me = (myName || '').toLowerCase();
+  const emoji = (code) => {
+    const custom = emojiCache?.byName.get(code.toLowerCase());
+    if (custom) {
+      const img = document.createElement('img');
+      img.className = 'custom-emoji';
+      img.alt = img.title = `:${custom.name}:`;
+      const cachedUrl = emojiCache.urls.get(custom.hash);
+      if (cachedUrl) img.src = cachedUrl;
+      else emojiCache.ensureUrl(custom).then((u) => { if (u) img.src = u; }).catch(() => {});
+      return img;
     }
-    if (last < segment.length) appendPlainWithMentions(segment.slice(last));
+    const glyph = SHORTCODE_TO_UNICODE.get(code.toLowerCase());
+    return glyph ? document.createTextNode(glyph) : null;
   };
 
-  let cursor = 0;
-  URL_RE.lastIndex = 0;
-  let uMatch;
-  const seenPreviewUrls = new Set();
-  while ((uMatch = URL_RE.exec(text)) !== null) {
-    let rawUrl = uMatch[0];
-    while (/[.,!?;:]$/.test(rawUrl)) rawUrl = rawUrl.slice(0, -1);
-    if (uMatch.index > cursor) appendTextWithEmojisAndMentions(text.slice(cursor, uMatch.index));
-    const a = document.createElement('a');
-    a.href = rawUrl;
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
-    a.className = 'chat-link';
-    a.textContent = rawUrl;
-    p.append(a);
-
-    if (!seenPreviewUrls.has(rawUrl) && previews.length < 3) {
-      seenPreviewUrls.add(rawUrl);
-      if (IMAGE_URL_RE.test(rawUrl)) {
-        const wrap = document.createElement('div');
-        wrap.className = 'inline-media-wrap';
-        const img = document.createElement('img');
-        img.src = rawUrl;
-        img.alt = 'Embedded media';
-        img.loading = 'lazy';
-        img.referrerPolicy = 'no-referrer';
-        img.className = 'inline-media-preview' + (onPreviewImage ? ' is-zoomable' : '');
-        img.onerror = () => {
-          const fallback = document.createElement('a');
-          fallback.href = rawUrl;
-          fallback.target = '_blank';
-          fallback.rel = 'noopener noreferrer';
-          fallback.className = 'chat-link';
-          fallback.textContent = rawUrl;
-          wrap.replaceWith(fallback);
-        };
-        if (onPreviewImage) {
-          const title = rawUrl.split('/').pop()?.split('?')[0] || 'Image';
-          img.tabIndex = 0;
-          img.setAttribute('role', 'button');
-          img.setAttribute('aria-label', 'View ' + title + ' full size');
-          const open = () => onPreviewImage({ src: rawUrl, title, downloadUrl: rawUrl, external: true });
-          img.onclick = open;
-          img.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } };
-        }
-        wrap.append(img);
-        if (/\.gif(\?|$)/i.test(rawUrl) && onFavoriteGif) {
-          const fav = document.createElement('button');
-          fav.type = 'button';
-          fav.className = 'gif-fav-btn';
-          fav.textContent = '★ Save GIF';
-          fav.onclick = () => {
-            onFavoriteGif(rawUrl);
-            fav.textContent = '★ Saved';
-            fav.disabled = true;
-          };
-          wrap.append(fav);
-        }
-        previews.push(wrap);
-      } else {
-        const yt = YOUTUBE_RE.exec(rawUrl);
-        if (yt) {
-          const vid = yt[1] || yt[2];
-          const card = document.createElement('a');
-          card.href = rawUrl;
-          card.target = '_blank';
-          card.rel = 'noopener noreferrer';
-          card.className = 'link-embed-card';
-          const thumb = document.createElement('img');
-          thumb.src = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
-          thumb.alt = 'YouTube preview';
-          thumb.loading = 'lazy';
-          thumb.referrerPolicy = 'no-referrer';
-          thumb.onerror = () => thumb.remove();
-          const meta = document.createElement('div');
-          meta.className = 'link-embed-meta';
-          const title = document.createElement('strong');
-          title.textContent = 'YouTube Video';
-          const sub = document.createElement('small');
-          sub.textContent = rawUrl;
-          meta.append(title, sub);
-          card.append(thumb, meta);
-          previews.push(card);
-        }
-      }
+  const previews = [];
+  const seen = new Set();
+  const shown = visibleLinks(blocks);
+  for (const url of shown) {
+    if (previews.length >= 3 || seen.has(url) || !url.startsWith('https://')) continue;
+    seen.add(url);
+    if (IMAGE_URL_RE.test(new URL(url).pathname)) previews.push(imagePreview(url, { onFavoriteGif, onPreviewImage }));
+    else {
+      const yt = YOUTUBE_RE.exec(url);
+      if (yt) previews.push(youtubeCard(url, yt[1] || yt[2]));
     }
-    cursor = uMatch.index + rawUrl.length;
   }
-  if (cursor < text.length) appendTextWithEmojisAndMentions(text.slice(cursor));
-
+  // A message that is only one image URL shows just the image.
   const trimmed = text.trim();
-  const isPureSingleImageUrl = previews.length === 1 && seenPreviewUrls.has(trimmed);
-  if (trimmed && !isPureSingleImageUrl) fragment.append(p);
+  const pureImage = previews.length === 1 && seen.has(trimmed) && IMAGE_URL_RE.test(trimmed);
+  const body = () => renderBlocks(blocks, { emoji, isMe: (n) => !!me && n.toLowerCase() === me, onCopy, icon, revealed });
+  if (trimmed && !pureImage) fragment.append(body());
+  // An image that fails to load falls back to its link, so a message
+  // that was only the image never ends up empty.
+  else if (pureImage) previews[0].fallback = body;
   for (const prev of previews) fragment.append(prev);
-  return { fragment, hasMention: !!myName && new RegExp(`@${myName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'i').test(text) };
+  return { fragment, hasMention: mentions(blocks, myName, revealed), links: shown };
+}
+
+function imagePreview(url, { onFavoriteGif, onPreviewImage }) {
+  const wrap = document.createElement('div');
+  wrap.className = 'inline-media-wrap';
+  const img = document.createElement('img');
+  img.src = url;
+  img.alt = 'Embedded media';
+  img.loading = 'lazy';
+  img.referrerPolicy = 'no-referrer';
+  img.className = 'inline-media-preview' + (onPreviewImage ? ' is-zoomable' : '');
+  img.onerror = () => (wrap.fallback ? wrap.replaceWith(wrap.fallback()) : wrap.remove());
+  if (onPreviewImage) {
+    const title = url.split('/').pop()?.split('?')[0] || 'Image';
+    img.tabIndex = 0;
+    img.setAttribute('role', 'button');
+    img.setAttribute('aria-label', 'View ' + title + ' full size');
+    img.setAttribute('aria-haspopup', 'dialog');
+    img.setAttribute('aria-expanded', 'false');
+    img.dataset.ctl = 'image:' + url;
+    const open = () => onPreviewImage({ src: url, title, downloadUrl: url, external: true });
+    img.onclick = open;
+    img.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } };
+  }
+  wrap.append(img);
+  if (/\.gif(\?|$)/i.test(url) && onFavoriteGif) {
+    const fav = document.createElement('button');
+    fav.type = 'button';
+    fav.className = 'gif-fav-btn';
+    fav.textContent = '★ Save GIF';
+    fav.onclick = () => {
+      onFavoriteGif(url);
+      fav.textContent = '★ Saved';
+      fav.disabled = true;
+    };
+    wrap.append(fav);
+  }
+  return wrap;
+}
+
+function youtubeCard(url, vid) {
+  const card = document.createElement('a');
+  card.href = url;
+  card.target = '_blank';
+  card.rel = 'noopener noreferrer nofollow';
+  card.className = 'link-embed-card';
+  const thumb = document.createElement('img');
+  thumb.src = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+  thumb.alt = 'YouTube preview';
+  thumb.loading = 'lazy';
+  thumb.referrerPolicy = 'no-referrer';
+  thumb.onerror = () => thumb.remove();
+  const meta = document.createElement('div');
+  meta.className = 'link-embed-meta';
+  const title = document.createElement('strong');
+  title.textContent = 'YouTube Video';
+  const sub = document.createElement('small');
+  sub.textContent = url;
+  meta.append(title, sub);
+  card.append(thumb, meta);
+  return card;
 }
 
 // --- GIF Favorites ---
-export function loadFavoriteGifs() {
+// Saved per profile (server and membership: the offline store's profile
+// id), like downloads: once saved they no longer follow the message they
+// came from. Signed out there are none. Favorites saved before they were
+// per profile (one list for the browser) move to the first profile that
+// loads, and the shared list is removed.
+let favoritesKey = null;
+const readFavorites = (key) => {
   try {
-    const arr = JSON.parse(localStorage.getItem(GIF_FAVORITES_KEY));
+    const arr = JSON.parse(localStorage.getItem(key));
     if (Array.isArray(arr)) return arr.filter((x) => x && typeof x.url === 'string');
   } catch {}
   return [];
+};
+// True once stored (a full quota refuses the write).
+const writeFavorites = (list) => {
+  if (!favoritesKey) return false;
+  try {
+    localStorage.setItem(favoritesKey, JSON.stringify(list));
+    return true;
+  } catch {
+    return false;
+  }
+};
+export function scopeFavorites(profile) {
+  favoritesKey = profile ? GIF_FAVORITES_KEY + ':' + profile : null;
+  if (!favoritesKey) return;
+  try {
+    if (localStorage.getItem(GIF_FAVORITES_KEY) == null) return;
+    const own = readFavorites(favoritesKey);
+    const moved = readFavorites(GIF_FAVORITES_KEY).filter((x) => !own.some((o) => o.url === x.url));
+    // The shared list goes only once the profile's copy is stored; a failed
+    // write leaves it for the next load.
+    if (writeFavorites([...own, ...moved].slice(0, 80))) localStorage.removeItem(GIF_FAVORITES_KEY);
+  } catch {}
+}
+
+export function loadFavoriteGifs() {
+  return favoritesKey ? readFavorites(favoritesKey) : [];
 }
 
 export function saveFavoriteGif(url, label = '') {
   const clean = String(url || '').trim();
-  if (!/^https:\/\/.+/.test(clean)) return loadFavoriteGifs();
+  if (!favoritesKey || !/^https:\/\/.+/.test(clean)) return loadFavoriteGifs();
   const list = loadFavoriteGifs();
   if (!list.some((x) => x.url === clean)) {
     const inferred = label.trim() || clean.split('/').pop()?.split('?')[0]?.replace(/\.gif$/i, '') || 'GIF';
     list.unshift({ url: clean, label: inferred.slice(0, 48) });
     if (list.length > 80) list.length = 80;
-    try { localStorage.setItem(GIF_FAVORITES_KEY, JSON.stringify(list)); } catch {}
+    writeFavorites(list);
   }
   return list;
 }
 
 export function removeFavoriteGif(url) {
   const list = loadFavoriteGifs().filter((x) => x.url !== url);
-  try { localStorage.setItem(GIF_FAVORITES_KEY, JSON.stringify(list)); } catch {}
+  writeFavorites(list);
   return list;
 }
 
@@ -462,8 +550,36 @@ export async function encodeAudioFileToOpus(file, onProgress = () => {}) {
   };
 }
 
+// Fetch, body parsing and the transport envelope can fail after a host write commits.
+export function unconfirmedWrite(error) {
+  return error instanceof TypeError || error instanceof SyntaxError || error.name === 'TimeoutError' ||
+    /^(HTTP |invalid Noise response)/.test(error.message);
+}
+const pendingClipCommits = new WeakMap();
+async function commitClip(file, pending) {
+  try {
+    const result = await pending.store.host('account', pending.command);
+    pendingClipCommits.delete(file);
+    return result;
+  } catch (error) {
+    if (unconfirmedWrite(error)) pendingClipCommits.set(file, pending);
+    else pendingClipCommits.delete(file);
+    throw error;
+  }
+}
 export async function uploadSoundboardClip(store, file, name, emoji = '🔊', onProgress = () => {}) {
+  const pending = pendingClipCommits.get(file);
+  if (pending?.store === store && pending.name === name && pending.emoji === emoji) {
+    const {clips} = await store.host('account', {op:'list_soundboard'});
+    const saved = clips.find(clip => clip.clip_id === pending.command.clip_id);
+    if (!saved) return commitClip(file, pending);
+    pendingClipCommits.delete(file);
+    return saved;
+  }
   const encoded = await encodeAudioFileToOpus(file, onProgress);
+  const encodedBytes = encoded.chunks.reduce((sum, b64) => sum + Math.floor(b64.length * 3 / 4), 0);
+  if (encodedBytes > 4 * 1024 * 1024) throw Error('Encoded clip exceeds the 4 MB limit.');
+  if (encoded.durationMs > 5 * 60 * 1000) throw Error('Clip exceeds the 5 minute limit.');
   onProgress('Uploading clip…');
   const begun = await store.host('account', {
     op: 'begin_soundboard_upload',
@@ -481,13 +597,13 @@ export async function uploadSoundboardClip(store, file, name, emoji = '🔊', on
       data_b64: encoded.chunks[i],
     });
   }
-  const committed = await store.host('account', {
+  const command = {
     op: 'commit_soundboard_upload',
     clip_id: begun.clip_id,
     frame_count: encoded.frameCount,
     duration_ms: encoded.durationMs,
-  });
-  return committed;
+  };
+  return commitClip(file, {store, name, emoji, command});
 }
 
 export function formatDuration(ms) {

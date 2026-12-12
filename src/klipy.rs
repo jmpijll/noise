@@ -5,22 +5,17 @@
 //! into clean HTTPS GIF entries for both Web and Windows Desktop clients.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    fmt,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Empty};
-use hyper::{Request, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use anyhow::{Context, Result, anyhow, bail};
 use ring::digest::{Context as Sha256Context, SHA256};
-use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::{net::TcpStream, time::timeout};
-use tokio_rustls::TlsConnector;
+use tokio::sync::Semaphore;
 
 const DEFAULT_BASE_URL: &str = "https://api.klipy.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -28,6 +23,24 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 128;
 const TRENDING_TTL: Duration = Duration::from_secs(120);
 const SEARCH_TTL: Duration = Duration::from_secs(300);
+const MEMBER_RATE_WINDOW: Duration = Duration::from_secs(10);
+const MEMBER_RATE_LIMIT: usize = 12;
+const MAX_RATE_TRACKED: usize = 1024;
+const MAX_OUTBOUND_CONCURRENT: usize = 8;
+const OUTBOUND_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy)]
+pub struct RateLimited {
+    pub retry_after_ms: u64,
+}
+
+impl fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("rate_limited")
+    }
+}
+
+impl std::error::Error for RateLimited {}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct GifItem {
@@ -51,8 +64,9 @@ struct CachedPage {
 pub struct KlipyClient {
     api_key: Option<String>,
     base_url: String,
-    tls: TlsConnector,
     cache: Mutex<HashMap<String, CachedPage>>,
+    member_limits: Mutex<HashMap<i64, VecDeque<Instant>>>,
+    outbound: Arc<Semaphore>,
 }
 
 impl KlipyClient {
@@ -69,23 +83,16 @@ impl KlipyClient {
         Self::new(api_key, base_url)
     }
 
+    #[allow(clippy::needless_pass_by_value)] // Public API signature kept stable.
     pub fn new(api_key: Option<String>, base_url: String) -> Self {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("default rustls protocol versions are valid")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
         Self {
             api_key: api_key
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
             base_url: base_url.trim().trim_end_matches('/').to_owned(),
-            tls: TlsConnector::from(Arc::new(config)),
             cache: Mutex::new(HashMap::new()),
+            member_limits: Mutex::new(HashMap::new()),
+            outbound: Arc::new(Semaphore::new(MAX_OUTBOUND_CONCURRENT)),
         }
     }
 
@@ -101,46 +108,7 @@ impl KlipyClient {
     }
 
     pub async fn trending(&self, member_id: i64, page: u32, per_page: u32) -> Result<Value> {
-        let page = page.clamp(1, 20);
-        let per_page = per_page.clamp(1, 36);
-        let Some(ref key) = self.api_key else {
-            return Ok(json!({
-                "enabled": false,
-                "provider": "klipy",
-                "page": page,
-                "has_next": false,
-                "items": [],
-            }));
-        };
-        let cache_key = format!("trending:{page}:{per_page}");
-        if let Some(hit) = self.cache_get(&cache_key) {
-            return Ok(json!({
-                "enabled": true,
-                "provider": "klipy",
-                "page": page,
-                "has_next": hit.has_next,
-                "items": hit.items,
-            }));
-        }
-        let cid = anonymous_customer_id(member_id);
-        let url = format!(
-            "{}/api/v1/{}/gifs/trending?page={}&per_page={}&customer_id={}",
-            self.base_url,
-            encode_component(key),
-            page,
-            per_page,
-            cid
-        );
-        let body = self.fetch_json(&url).await?;
-        let (items, has_next) = parse_klipy_response(&body);
-        self.cache_put(cache_key, items.clone(), has_next, TRENDING_TTL);
-        Ok(json!({
-            "enabled": true,
-            "provider": "klipy",
-            "page": page,
-            "has_next": has_next,
-            "items": items,
-        }))
+        self.fetch_page(member_id, None, page, per_page).await
     }
 
     pub async fn search(
@@ -152,54 +120,130 @@ impl KlipyClient {
     ) -> Result<Value> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return self.trending(member_id, page, per_page).await;
+            return self.fetch_page(member_id, None, page, per_page).await;
         }
         let limited: String = trimmed.chars().take(120).collect();
+        self.fetch_page(member_id, Some(&limited), page, per_page)
+            .await
+    }
+
+    async fn fetch_page(
+        &self,
+        member_id: i64,
+        query: Option<&str>,
+        page: u32,
+        per_page: u32,
+    ) -> Result<Value> {
         let page = page.clamp(1, 20);
         let per_page = per_page.clamp(1, 36);
-        let Some(ref key) = self.api_key else {
-            return Ok(json!({
-                "enabled": false,
+        let envelope = |enabled: bool, has_next: bool, items: Vec<GifItem>| {
+            let mut out = json!({
+                "enabled": enabled,
                 "provider": "klipy",
-                "query": limited,
                 "page": page,
-                "has_next": false,
-                "items": [],
-            }));
+                "has_next": has_next,
+                "items": items,
+            });
+            if let Some(q) = query {
+                out["query"] = json!(q);
+            }
+            out
         };
-        let normalized = limited.to_lowercase();
-        let cache_key = format!("search:{normalized}:{page}:{per_page}");
+        let Some(ref key) = self.api_key else {
+            return Ok(envelope(false, false, Vec::new()));
+        };
+        self.check_rate_limit(member_id, Instant::now())?;
+        let (cache_key, ttl) = match query {
+            Some(q) => (
+                format!("search:{}:{page}:{per_page}", q.to_lowercase()),
+                SEARCH_TTL,
+            ),
+            None => (format!("trending:{page}:{per_page}"), TRENDING_TTL),
+        };
         if let Some(hit) = self.cache_get(&cache_key) {
-            return Ok(json!({
-                "enabled": true,
-                "provider": "klipy",
-                "query": limited,
-                "page": page,
-                "has_next": hit.has_next,
-                "items": hit.items,
-            }));
+            return Ok(envelope(true, hit.has_next, hit.items));
+        }
+        let _permit = tokio::time::timeout(
+            OUTBOUND_ACQUIRE_TIMEOUT,
+            self.outbound.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| anyhow!("server busy"))?
+        .map_err(|_| anyhow!("server stopping"))?;
+        if let Some(hit) = self.cache_get(&cache_key) {
+            return Ok(envelope(true, hit.has_next, hit.items));
         }
         let cid = anonymous_customer_id(member_id);
-        let url = format!(
-            "{}/api/v1/{}/gifs/search?q={}&page={}&per_page={}&customer_id={}",
-            self.base_url,
-            encode_component(key),
-            encode_component(&limited),
-            page,
-            per_page,
-            cid
-        );
+        let url = match query {
+            Some(q) => format!(
+                "{}/api/v1/{}/gifs/search?q={}&page={}&per_page={}&customer_id={}",
+                self.base_url,
+                encode_component(key),
+                encode_component(q),
+                page,
+                per_page,
+                cid
+            ),
+            None => format!(
+                "{}/api/v1/{}/gifs/trending?page={}&per_page={}&customer_id={}",
+                self.base_url,
+                encode_component(key),
+                page,
+                per_page,
+                cid
+            ),
+        };
         let body = self.fetch_json(&url).await?;
         let (items, has_next) = parse_klipy_response(&body);
-        self.cache_put(cache_key, items.clone(), has_next, SEARCH_TTL);
-        Ok(json!({
-            "enabled": true,
-            "provider": "klipy",
-            "query": limited,
-            "page": page,
-            "has_next": has_next,
-            "items": items,
-        }))
+        self.cache_put(cache_key, items.clone(), has_next, ttl);
+        Ok(envelope(true, has_next, items))
+    }
+
+    fn check_rate_limit(&self, member_id: i64, now: Instant) -> Result<()> {
+        let mut limits = self.member_limits.lock().unwrap();
+        let cutoff = now.checked_sub(MEMBER_RATE_WINDOW);
+        if limits.len() >= MAX_RATE_TRACKED && !limits.contains_key(&member_id) {
+            limits.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if cutoff.is_some_and(|c| front <= c) {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+            if limits.len() >= MAX_RATE_TRACKED
+                && let Some(evict) = limits
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied())
+                    .map(|(k, _)| *k)
+            {
+                limits.remove(&evict);
+            }
+        }
+        let q = limits.entry(member_id).or_default();
+        while let Some(&front) = q.front() {
+            if cutoff.is_some_and(|c| front <= c) {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= MEMBER_RATE_LIMIT {
+            let retry_after_ms = q
+                .front()
+                .map(|oldest| {
+                    MEMBER_RATE_WINDOW
+                        .saturating_sub(now.saturating_duration_since(*oldest))
+                        .as_millis() as u64
+                })
+                .unwrap_or(1000)
+                .max(1);
+            return Err(RateLimited { retry_after_ms }.into());
+        }
+        q.push_back(now);
+        Ok(())
     }
 
     fn cache_get(&self, key: &str) -> Option<CachedPage> {
@@ -237,101 +281,28 @@ impl KlipyClient {
     }
 
     async fn fetch_json(&self, url: &str) -> Result<Value> {
-        let uri: Uri = url
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid KLIPY endpoint URL"))?;
-        let scheme = uri.scheme_str().unwrap_or("https");
-        let host = uri
-            .host()
-            .ok_or_else(|| anyhow::anyhow!("missing KLIPY host"))?
-            .to_owned();
-        let is_https = match scheme {
-            "https" => true,
-            "http" if host == "127.0.0.1" || host == "localhost" => false,
-            _ => bail!("KLIPY endpoint must use HTTPS"),
-        };
-        let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
-        let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
-            host.clone()
-        } else {
-            format!("{host}:{port}")
-        };
-        let path_and_query = uri
-            .path_and_query()
-            .map(|pq| pq.as_str().to_owned())
-            .unwrap_or_else(|| "/".to_owned());
-
-        let work = async {
-            let tcp = TcpStream::connect((host.as_str(), port))
-                .await
-                .context("could not connect to KLIPY")?;
-            let req = Request::builder()
-                .method("GET")
-                .uri(&path_and_query)
-                .header("Host", &host_header)
-                .header("Accept", "application/json")
-                .header("Accept-Encoding", "identity")
-                .header("Connection", "close")
-                .header("User-Agent", concat!("Noise/", env!("CARGO_PKG_VERSION")))
-                .body(Empty::<Bytes>::new())
-                .map_err(|_| anyhow::anyhow!("failed to construct KLIPY request"))?;
-
-            let resp = if is_https {
-                let server_name = ServerName::try_from(host.clone())
-                    .map_err(|_| anyhow::anyhow!("invalid KLIPY TLS server name"))?;
-                let tls_stream = self
-                    .tls
-                    .connect(server_name, tcp)
-                    .await
-                    .context("KLIPY TLS handshake failed")?;
-                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(
-                    tls_stream,
-                ))
-                .await
-                .context("KLIPY HTTP handshake failed")?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                sender
-                    .send_request(req)
-                    .await
-                    .context("KLIPY request failed")?
-            } else {
-                let (mut sender, conn) =
-                    hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-                        .await
-                        .context("KLIPY HTTP handshake failed")?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                sender
-                    .send_request(req)
-                    .await
-                    .context("KLIPY request failed")?
-            };
-
-            let status = resp.status();
-            let mut body = resp.into_body();
-            let mut buf = Vec::new();
-            while let Some(frame) = body.frame().await {
-                let frame = frame.context("error reading KLIPY response body")?;
-                if let Some(chunk) = frame.data_ref() {
-                    if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                        bail!("KLIPY response exceeded size limit");
-                    }
-                    buf.extend_from_slice(chunk);
-                }
-            }
-            if status != StatusCode::OK {
-                bail!("KLIPY returned HTTP {}", status.as_u16());
-            }
-            serde_json::from_slice::<Value>(&buf).context("KLIPY returned invalid JSON")
-        };
-
-        timeout(REQUEST_TIMEOUT, work)
-            .await
-            .map_err(|_| anyhow::anyhow!("KLIPY request timed out"))?
+        fetch_json_with(url, REQUEST_TIMEOUT, MAX_RESPONSE_BYTES).await
     }
+}
+
+async fn fetch_json_with(url: &str, timeout: Duration, limit: usize) -> Result<Value> {
+    let (status, buf) = crate::health::exchange_opts(
+        url,
+        crate::health::ExchangeOpts {
+            body: None,
+            accept: "application/json",
+            user_agent: crate::health::NOISE_USER_AGENT,
+            limit,
+            timeout,
+            pin: None,
+        },
+    )
+    .await
+    .context("KLIPY request failed")?;
+    if status != 200 {
+        bail!("KLIPY returned HTTP {status}");
+    }
+    serde_json::from_slice::<Value>(&buf).context("KLIPY returned invalid JSON")
 }
 
 fn anonymous_customer_id(member_id: i64) -> String {
@@ -339,12 +310,7 @@ fn anonymous_customer_id(member_id: i64) -> String {
     ctx.update(b"noise-klipy-customer-v1:");
     ctx.update(&member_id.to_le_bytes());
     let digest = ctx.finish();
-    let mut out = String::with_capacity(16);
-    for b in &digest.as_ref()[..8] {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    crate::hex_lower(&digest.as_ref()[..8])
 }
 
 fn encode_component(input: &str) -> String {
@@ -479,7 +445,7 @@ pub fn parse_klipy_response(root: &Value) -> (Vec<GifItem>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -590,5 +556,71 @@ mod tests {
         assert_eq!(second["items"][0]["url"], "https://static.klipy.com/cat.gif");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn klipy_enforces_user_agent_body_cap_and_timeout() {
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(8));
+        assert_eq!(MAX_RESPONSE_BYTES, 2 * 1024 * 1024);
+
+        let (port, server) = crate::health::test_serve_ok_and_oversize(
+            crate::health::NOISE_USER_AGENT.to_owned(),
+            Some("application/json"),
+            r#"{"data":[]}"#,
+            MAX_RESPONSE_BYTES,
+        )
+        .await;
+        let client = KlipyClient::new(Some("test-key".into()), format!("http://127.0.0.1:{port}"));
+        assert_eq!(client.trending(1, 1, 10).await.unwrap()["enabled"], true);
+        let err = client.search(1, "big", 1, 10).await.unwrap_err();
+        assert!(format!("{err:#}").contains("response too large"), "{err:#}");
+        server.await.unwrap();
+
+        let (stall_port, hold) = crate::health::test_serve_stall().await;
+        let err = fetch_json_with(
+            &format!("http://127.0.0.1:{stall_port}/slow"),
+            Duration::from_millis(80),
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        hold.abort();
+    }
+
+    #[tokio::test]
+    async fn klipy_enforces_per_member_rate_limit_and_outbound_concurrency_cap() {
+        let (stall_port, hold) = crate::health::test_serve_stall().await;
+        let client = Arc::new(KlipyClient::new(
+            Some("test-key".into()),
+            format!("http://127.0.0.1:{stall_port}"),
+        ));
+
+        // Per-member rate limit: MEMBER_RATE_LIMIT requests allowed, next is RateLimited.
+        let now = Instant::now();
+        for _ in 0..MEMBER_RATE_LIMIT {
+            client.check_rate_limit(10, now).unwrap();
+        }
+        let limited = client.check_rate_limit(10, now).unwrap_err();
+        let rl = limited
+            .downcast_ref::<RateLimited>()
+            .expect("expected klipy::RateLimited");
+        assert!(rl.retry_after_ms > 0);
+        // Other member is unaffected.
+        client.check_rate_limit(11, now).unwrap();
+        // Window refills after MEMBER_RATE_WINDOW.
+        client.check_rate_limit(10, now + MEMBER_RATE_WINDOW + Duration::from_millis(1)).unwrap();
+
+        // Outbound concurrency cap: occupy all permits, then verify a cache-miss search
+        // returns `server busy` promptly instead of waiting for REQUEST_TIMEOUT.
+        let permits: Vec<_> = (0..MAX_OUTBOUND_CONCURRENT)
+            .map(|_| client.outbound.clone().try_acquire_owned().unwrap())
+            .collect();
+        let started = Instant::now();
+        let err = client.search(99, "overflow", 1, 10).await.unwrap_err();
+        assert_eq!(err.to_string(), "server busy");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(permits);
+        hold.abort();
     }
 }

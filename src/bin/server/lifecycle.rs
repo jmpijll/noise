@@ -80,6 +80,7 @@ pub(super) async fn start(dir: &Path, address: SocketAddr) -> Result<Value> {
     let dir = dir
         .canonicalize()
         .context("open the initialized host directory")?;
+    product::check_no_pending_restore(&dir)?;
     identity::fingerprint(&dir.join("client"))?;
     let _lock = operation_lock(&dir).await?;
     let deadline = Instant::now() + WAIT;

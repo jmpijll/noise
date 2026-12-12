@@ -59,25 +59,7 @@ impl Drop for StopTasks {
 }
 
 #[cfg(windows)]
-pub(crate) struct TimerResolution;
-
-#[cfg(windows)]
-impl TimerResolution {
-    pub(crate) fn acquire() -> Result<Self> {
-        ensure!(
-            unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) } == 0,
-            "cannot request 1 ms timer resolution"
-        );
-        Ok(Self)
-    }
-}
-
-#[cfg(windows)]
-impl Drop for TimerResolution {
-    fn drop(&mut self) {
-        unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
-    }
-}
+pub(crate) use crate::timer::TimerResolution;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]

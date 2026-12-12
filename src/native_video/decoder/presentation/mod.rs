@@ -44,7 +44,8 @@ use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVIC
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
 use super::super::cuda::{self, Primary};
-use d3d::{PresenterD3D, PresenterMetadata, WINDOW_CLASS_NAME, WaitableTimer, WindowGuard};
+use crate::window_capture::timer::WaitableTimer;
+use d3d::{PresenterD3D, PresenterMetadata, WINDOW_CLASS_NAME, WindowGuard};
 use pacer::{MAX_PACE_BUFFER_MS, MAX_PACED_SLOT_BUFFERS, PollDecision, SlotPacer};
 
 pub(super) const MARKER_CELLS: usize = 32;
@@ -726,6 +727,11 @@ impl PresentationDevice {
             .join()
             .map_err(|_| anyhow!("D3D device preparation panicked"))?
     }
+
+    #[cfg(test)]
+    fn failed_for_test(message: &'static str) -> Self {
+        Self(thread::spawn(move || Err(anyhow!("{message}"))))
+    }
 }
 
 /// Opt-in side-by-side DXGI presentation window for two full-resolution SDR NVDEC streams.
@@ -841,75 +847,29 @@ impl PresentationSink {
         colors: [PresentationColor; 2],
     ) -> Result<Self> {
         config.validate()?;
-        let readback = matches!(window, PresentationWindow::Fixture);
-        // Creating the D3D device and retaining CUDA staging contexts are
-        // independent. Only the render thread ever uses the D3D immediate context.
-        let (slots_tx, slots_rx) = mpsc::sync_channel(1);
+        // Wait for hardware D3D11 device creation inside the render thread
+        // before creating any Win32 window or retaining CUDA primary contexts,
+        // so a D3D11 failure (e.g. 0x8007000E) returns cleanly without racing
+        // into `cuDevicePrimaryCtxRetain`.
         let (init_tx, init_rx) = mpsc::sync_channel(1);
         let (thread_alive, stopped) = tokio::sync::watch::channel(());
         let handle = thread::Builder::new()
             .name("noise-dxgi-present".to_owned())
             .spawn(move || {
                 let _alive = thread_alive;
-                run_presentation_thread(config, device, slots_rx, init_tx, window, colors)
+                run_presentation_thread(config, device, init_tx, window, colors)
             })
             .context("spawning DXGI presentation thread")?;
-        let begin = Instant::now();
-        let slots = || -> Result<_> {
-            Ok((
-                Arc::new(SlotShared::new(config.pace_buffer_ms)?),
-                Arc::new(SlotShared::new(config.pace_buffer_ms)?),
-            ))
-        };
-        let (left, right) = match slots() {
-            Ok(slots) => slots,
-            Err(err) => {
-                drop(slots_tx);
-                let _ = handle.join();
-                return Err(err);
-            }
-        };
-        let slot_cuda_context_us = begin.elapsed().as_micros() as u64;
-        let shared = Arc::new(SinkShared {
-            slots: [Arc::clone(&left), Arc::clone(&right)],
-            closed: AtomicBool::new(false),
-            drain_on_stop: AtomicBool::new(false),
-            hwnd_raw: AtomicUsize::new(0),
-        });
-
-        let taps = [
-            Some(SurfaceTap {
-                readback,
-                color: colors[0],
-                slot_idx: 0,
-                slot: left,
-                sink: Arc::clone(&shared),
-            }),
-            Some(SurfaceTap {
-                readback,
-                color: colors[1],
-                slot_idx: 1,
-                slot: right,
-                sink: Arc::clone(&shared),
-            }),
-        ];
-
-        // Initialization errors travel on init_rx even if the render thread
-        // already exited before the slot contexts were ready.
-        let _ = slots_tx.send(Arc::clone(&shared));
 
         match init_rx.recv() {
-            Ok(Ok((hwnd_raw, startup, buffer_size))) => Ok(Self {
-                startup: PresentationStartup {
-                    slot_cuda_context_us,
-                    ..startup
-                },
+            Ok(Ok(ready)) => Ok(Self {
+                startup: ready.startup,
                 config,
-                buffer_size,
-                tile_size: (buffer_size.0 / window.tiles(), buffer_size.1),
-                hwnd_raw,
-                shared,
-                taps,
+                buffer_size: ready.buffer_size,
+                tile_size: (ready.buffer_size.0 / window.tiles(), ready.buffer_size.1),
+                hwnd_raw: ready.hwnd_raw,
+                shared: ready.shared,
+                taps: ready.taps,
                 thread: Some(handle),
                 stopped,
             }),
@@ -1009,11 +969,38 @@ impl Drop for PresentationSink {
     }
 }
 
+/// What the presentation thread reports once its window is up.
+struct PresentationReady {
+    hwnd_raw: usize,
+    startup: PresentationStartup,
+    buffer_size: (u32, u32),
+    shared: Arc<SinkShared>,
+    taps: [Option<SurfaceTap>; 2],
+}
+
+type PresentationInit = Result<PresentationReady>;
+
+struct ThreadSetup {
+    window_guard: WindowGuard,
+    presenter: PresenterD3D,
+    meta: PresenterMetadata,
+    shared: Arc<SinkShared>,
+    taps: [Option<SurfaceTap>; 2],
+}
+
+fn format_device_error(err: anyhow::Error, removed_reason: Option<u32>) -> anyhow::Error {
+    match removed_reason {
+        Some(code) => err.context(format!(
+            "D3D11 presentation device removed (GetDeviceRemovedReason=0x{code:08x})"
+        )),
+        None => err,
+    }
+}
+
 fn run_presentation_thread(
     config: PresentationConfig,
     device: PresentationDevice,
-    slots_rx: mpsc::Receiver<Arc<SinkShared>>,
-    init_tx: mpsc::SyncSender<Result<(usize, PresentationStartup, (u32, u32))>>,
+    init_tx: mpsc::SyncSender<PresentationInit>,
     window: PresentationWindow,
     colors: [PresentationColor; 2],
 ) -> Result<PresentationReport> {
@@ -1023,7 +1010,8 @@ fn run_presentation_thread(
     let mut previous_panel_size = None;
 
     let mut startup = PresentationStartup::default();
-    let setup = (|| -> Result<(WindowGuard, PresenterD3D, PresenterMetadata)> {
+    let setup = (|| -> Result<ThreadSetup> {
+        let prepared = d3d::PreparedDevice::prepare(device, &mut startup)?;
         let start = Instant::now();
         let window_guard =
             d3d::create_presentation_hwnd(buffer_size.0, buffer_size.1, !readback, window.panel())?;
@@ -1039,14 +1027,44 @@ fn run_presentation_thread(
             buffer_size,
             window,
             colors,
-            device,
+            prepared,
             &mut startup,
         )?;
+
+        let slot_start = Instant::now();
+        let left = Arc::new(SlotShared::new(config.pace_buffer_ms)?);
+        let right = Arc::new(SlotShared::new(config.pace_buffer_ms)?);
+        startup.slot_cuda_context_us = slot_start.elapsed().as_micros() as u64;
+        let shared = Arc::new(SinkShared {
+            slots: [Arc::clone(&left), Arc::clone(&right)],
+            closed: AtomicBool::new(false),
+            drain_on_stop: AtomicBool::new(false),
+            hwnd_raw: AtomicUsize::new(hwnd.0 as usize),
+        });
+        let taps = [
+            Some(SurfaceTap {
+                readback,
+                color: colors[0],
+                slot_idx: 0,
+                slot: left,
+                sink: Arc::clone(&shared),
+            }),
+            Some(SurfaceTap {
+                readback,
+                color: colors[1],
+                slot_idx: 1,
+                slot: right,
+                sink: Arc::clone(&shared),
+            }),
+        ];
+
         let start = Instant::now();
 
         // Warm up the pipeline with an initial idle frame carrying invalid markers.
         if readback {
-            let initial = presenter.render_and_read_backbuffer_markers()?;
+            let initial = presenter
+                .render_and_read_backbuffer_markers()
+                .map_err(|err| format_device_error(err, presenter.device_removed_reason()))?;
             let [left_idle, right_idle] = initial.markers;
             ensure!(
                 decode_checked_marker(&left_idle).is_none()
@@ -1054,14 +1072,19 @@ fn run_presentation_thread(
                 "initial idle backbuffer unexpectedly decoded as a valid marker"
             );
         } else {
-            presenter.draw_tiles([false; 2], false, previous_panel_size)?;
+            presenter
+                .draw_tiles([false; 2], false, previous_panel_size)
+                .map_err(|err| format_device_error(err, presenter.device_removed_reason()))?;
         }
         let (_, _, idle_hr) = presenter.present_now();
         if idle_hr.is_err() {
-            bail!(
-                "initial idle presentation Present failed with HRESULT 0x{:08x}",
-                idle_hr.0 as u32
-            );
+            return Err(format_device_error(
+                anyhow!(
+                    "initial idle presentation Present failed with HRESULT 0x{:08x}",
+                    idle_hr.0 as u32
+                ),
+                presenter.device_removed_reason(),
+            ));
         }
         d3d::pump_messages();
         d3d::flush_dwm_best_effort();
@@ -1069,20 +1092,37 @@ fn run_presentation_thread(
 
         startup.first_idle_present_us = start.elapsed().as_micros() as u64;
         let meta = presenter.metadata();
-        Ok((window_guard, presenter, meta))
+        Ok(ThreadSetup {
+            window_guard,
+            presenter,
+            meta,
+            shared,
+            taps,
+        })
     })();
 
     let (window_guard, mut presenter, meta, shared) = match setup {
-        Ok((window_guard, presenter, meta)) => {
-            let Ok(shared) = slots_rx.recv() else {
-                drop(presenter);
-                return Ok(PresentationReport::default());
-            };
+        Ok(ThreadSetup {
+            window_guard,
+            presenter,
+            meta,
+            shared,
+            taps,
+        }) => {
             let hwnd_raw = window_guard.hwnd.0 as usize;
-            shared.hwnd_raw.store(hwnd_raw, AtomicOrdering::Release);
-            if init_tx.send(Ok((hwnd_raw, startup, buffer_size))).is_err() {
+            if init_tx
+                .send(Ok(PresentationReady {
+                    hwnd_raw,
+                    startup,
+                    buffer_size,
+                    shared: Arc::clone(&shared),
+                    taps,
+                }))
+                .is_err()
+            {
                 shared.hwnd_raw.store(0, AtomicOrdering::Release);
                 drop(presenter);
+                drop(window_guard);
                 return Ok(PresentationReport::default());
             }
             (window_guard, presenter, meta, shared)
@@ -1114,7 +1154,10 @@ fn run_presentation_thread(
         if old_panel_size != previous_panel_size {
             let buffer_size = window.buffer_size(config.tile_size, previous_panel_size);
             if let Err(error) = presenter.resize_embedded(buffer_size) {
-                fatal_error = Some(error);
+                fatal_error = Some(format_device_error(
+                    error,
+                    presenter.device_removed_reason(),
+                ));
                 break;
             }
             accountant.window_size = buffer_size;
@@ -1263,7 +1306,7 @@ fn run_presentation_thread(
         }
 
         if let Some(err) = upload_err {
-            fatal_error = Some(err);
+            fatal_error = Some(format_device_error(err, presenter.device_removed_reason()));
             break;
         }
         let upload_us = upload_start.elapsed().as_micros() as u64;
@@ -1273,7 +1316,7 @@ fn run_presentation_thread(
             let rendered = match presenter.render_and_read_backbuffer_markers() {
                 Ok(samples) => samples,
                 Err(err) => {
-                    fatal_error = Some(err);
+                    fatal_error = Some(format_device_error(err, presenter.device_removed_reason()));
                     break;
                 }
             };
@@ -1287,7 +1330,7 @@ fn run_presentation_thread(
             Some(rendered.markers)
         } else {
             if let Err(err) = presenter.draw_tiles(visible, false, previous_panel_size) {
-                fatal_error = Some(err);
+                fatal_error = Some(format_device_error(err, presenter.device_removed_reason()));
                 break;
             }
             None
@@ -1340,16 +1383,22 @@ fn run_presentation_thread(
                     }
                 }
                 PresentOutcome::Failed(code) => {
-                    fatal_error = Some(anyhow!("DXGI playback present failed: 0x{code:08x}"));
+                    fatal_error = Some(format_device_error(
+                        anyhow!("DXGI playback present failed: 0x{code:08x}"),
+                        presenter.device_removed_reason(),
+                    ));
                     break;
                 }
             }
         }
 
         if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
-            fatal_error = Some(anyhow!(
-                "DXGI presentation Present failed with device lost HRESULT 0x{:08x}",
-                hr.0 as u32
+            fatal_error = Some(format_device_error(
+                anyhow!(
+                    "DXGI presentation Present failed with device lost HRESULT 0x{:08x}",
+                    hr.0 as u32
+                ),
+                presenter.device_removed_reason(),
             ));
             break;
         }
@@ -1789,7 +1838,7 @@ pub(super) fn marker_sample_y(tile_height: u32) -> u32 {
         .min(u64::from(tile_height) - 1) as u32
 }
 
-fn compare_u16_id(prev: u16, curr: u16) -> Ordering {
+pub(crate) fn compare_u16_id(prev: u16, curr: u16) -> Ordering {
     if curr == prev {
         Ordering::Equal
     } else if curr.wrapping_sub(prev) < 0x8000 {
@@ -1799,7 +1848,7 @@ fn compare_u16_id(prev: u16, curr: u16) -> Ordering {
     }
 }
 
-fn u16_circular_diff(a: u16, b: u16) -> u16 {
+pub(crate) fn u16_circular_diff(a: u16, b: u16) -> u16 {
     a.wrapping_sub(b).min(b.wrapping_sub(a))
 }
 
@@ -2005,5 +2054,32 @@ mod tests {
             .expect("present ps_main compiles");
         assert!(!d3d::blob_bytes(&vs).is_empty());
         assert!(!d3d::blob_bytes(&ps).is_empty());
+    }
+
+    #[test]
+    fn format_device_error_preserves_original_and_attaches_removed_reason() {
+        let plain = format_device_error(anyhow!("Present failed: 0x887a0005"), None);
+        assert_eq!(format!("{plain:#}"), "Present failed: 0x887a0005");
+
+        let removed =
+            format_device_error(anyhow!("Present failed: 0x887a0005"), Some(0x887a_0006));
+        let rendered = format!("{removed:#}");
+        assert!(rendered.contains("GetDeviceRemovedReason=0x887a0006"), "{rendered}");
+        assert!(rendered.contains("Present failed: 0x887a0005"), "{rendered}");
+    }
+
+    #[test]
+    fn failed_d3d_device_fails_open_prepared_before_cuda_primary_retain() {
+        let device = PresentationDevice::failed_for_test(
+            "D3D11CreateDevice(presentation) failed with HRESULT 0x8007000e",
+        );
+        let err = match PresentationSink::open_prepared(PresentationConfig::default(), device) {
+            Ok(_) => panic!("expected D3D11 failure"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("0x8007000e"),
+            "unexpected error: {err:#}"
+        );
     }
 }

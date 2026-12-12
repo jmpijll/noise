@@ -42,7 +42,13 @@ async fn drafts_survive_eviction_restart_and_lost_acknowledgement() -> Result<()
     assert_eq!(device.history(&member, 1, 0)?["messages"], json!([]));
     device.set_budget(200_000)?;
     device.sync(&member, None).await?;
-    let first = &device.history(&member, 1, 0)?["messages"][0];
+    let msgs = device.history(&member, 1, 0)?;
+    let first = msgs["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m.get("kind").is_none())
+        .context("hello message")?;
     assert_eq!(first["body"], "hello");
     let f = &first["attachments"][0];
     assert_eq!(f["available_offline"], true);
@@ -69,11 +75,14 @@ async fn drafts_survive_eviction_restart_and_lost_acknowledgement() -> Result<()
         device.history(&member, 1, 0)?["messages"]
             .as_array()
             .unwrap()
-            .len(),
+            .iter()
+            .filter(|m| m.get("kind").is_none())
+            .count(),
         3
     );
     device.sign_out(&member).await?;
     assert!(device.history(&member, 1, 0).is_err());
+    client.close();
     host.stop().await?;
     Ok(())
 }
@@ -104,7 +113,7 @@ async fn private_history_expires_and_channel_loss_preserves_only_the_authors_dra
         .call(
             Some(&owner_session),
             "account",
-            json!({"op":"grant_channel","role_id":role,"channel_id":c}),
+            json!({"op":"set_channel_overrides","channel_id":c,"target_type":"role","target_id":role,"allow":["view_channels"],"deny":[]}),
         )
         .await?);
     let assign = json!({"op":"assign_role","role_id":role,"member_id":member});
@@ -151,6 +160,7 @@ async fn private_history_expires_and_channel_loss_preserves_only_the_authors_dra
         1
     );
     assert!(store.sync(&user, Some(draft)).await.is_err());
+    owner.close();
     host.stop().await?;
     Ok(())
 }
@@ -192,16 +202,21 @@ async fn account_recovery_holds_pending_work_until_the_same_member_confirms() ->
     assert_eq!(store.outbox(&user)?[0]["state"], "review");
     store.sync(&user, Some(item)).await?;
     assert_eq!(
-        store.history(&user, 1, 0)?["messages"][0]["body"],
+        store.history(&user, 1, 0)?["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["body"],
         "queued before recovery"
     );
+    owner.close();
     host.stop().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn retention_applies_while_open_and_offline_sign_out_forgets_the_session() -> Result<()> {
-    let (temp, host, _owner, token) = owned_host(None).await?;
+    let (temp, host, owner, token) = owned_host(None).await?;
     let user = login(&host, token);
     let path = temp.path().join("expiry.db");
     let store = Device::open(&path)?;
@@ -209,13 +224,18 @@ async fn retention_applies_while_open_and_offline_sign_out_forgets_the_session()
     store.enqueue(&user, 1, "expiring", &[])?;
     store.sync(&user, None).await?;
     assert_eq!(
-        store.history(&user, 1, 0)?["messages"][0]["body"],
+        store.history(&user, 1, 0)?["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["body"],
         "expiring"
     );
     rusqlite::Connection::open(&path)?.execute("UPDATE messages SET expires=1", [])?;
     assert_eq!(store.history(&user, 1, 0)?["messages"], json!([]));
     let draft = store.enqueue(&user, 1, "still here at sign-out", &[])?;
     assert_eq!(store.pause_sign_out(&user, true)?[0]["id"], draft);
+    owner.close();
     host.stop().await?;
     assert!(!store.sign_out(&user).await?);
     assert!(store.outbox(&user).is_err());

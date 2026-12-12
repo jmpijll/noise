@@ -1,0 +1,53 @@
+// Generate a release asset from its public copy. Uses only local fonts and vectors.
+import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { launchBrowser } from './browser/cdp.mjs';
+
+const tag = process.argv[2];
+assert.match(tag || '', /^v\d+\.\d+\.\d+(-rc\.\d+)?$/);
+const base = 'docs/releases/' + tag;
+const { headline, label, cards } = JSON.parse(await readFile(base + '.json', 'utf8'));
+assert.equal(cards.length, 6);
+const esc = s => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const font = (await readFile('assets/fonts/figtree/Figtree-Variable.woff2')).toString('base64');
+const logo = await readFile('assets/icon.svg','utf8');
+const colors = ['#ffb562','#66ddbb','#bbadff','#88c9ff','#ff9e84','#ecc476'];
+const art = [
+  '<path d="M7 39V13Q7 7 13 7H55Q61 7 61 13V39Q61 45 55 45H13Q7 45 7 39M24 55H44M34 46V54M15 29L23 22L30 31L40 17L46 23H54"/>',
+  '<path d="M9 10H54Q60 10 60 17V39Q60 46 54 46H31L16 56V46H12Q6 46 6 39V17Q6 10 9 10 M20 24H46 M20 33H37"/>',
+  '<circle cx="32" cy="32" r="25"/><path d="M22 30V26 M42 30V26 M23 39Q32 50 42 39 M49 5V17 M43 11H55"/>',
+  '<path d="M6 29V35M15 21V42M24 11V54M33 24V40M42 16V48M51 25V39M60 28V36"/>',
+  '<rect x="6" y="9" width="51" height="46" rx="8"/><path d="M22 10V54 M31 22H47 M31 32H41 M31 42H47"/>',
+  '<path d="M6 17H35 M45 17H58 M6 32H19 M29 32H58 M6 47H35 M45 47H58"/><circle cx="40" cy="17" r="5"/><circle cx="24" cy="32" r="5"/><circle cx="40" cy="47" r="5"/>'
+];
+const html = `<!doctype html><meta charset="utf-8"><style>
+@font-face{font-family:Figtree;src:url(data:font/woff2;base64,${font});font-weight:300 900}
+*{box-sizing:border-box}body{margin:0;background:#0d0f12;color:#f8f6f1;padding:58px 68px;font-family:Figtree}
+header,footer,.top{display:flex;align-items:center}header{font-weight:780;font-size:43px;letter-spacing:-1.6px;gap:16px}
+header svg{width:55px}header b{margin-left:auto;font-size:23px;color:#ffb562;letter-spacing:1px;border:1px solid #66503a;padding:11px 22px;border-radius:32px;background:#241e19}
+h1{font-size:82px;letter-spacing:-3.7px;margin:32px 0 42px;line-height:1.04;font-weight:720}
+main{display:grid;grid-template-columns:repeat(12,1fr);gap:18px}
+section{height:303px;padding:31px 32px;border-radius:30px;background:radial-gradient(ellipse at 92% -26%,color-mix(in srgb,var(--color) 19%,transparent),transparent 66%),#181b21;border:1px solid #ffffff14;grid-column:span 4}
+section:first-child{grid-column:span 5}section:nth-child(3){grid-column:span 3}
+section:nth-child(4){grid-column:span 3}section:nth-child(5){grid-column:span 5}
+.top{justify-content:space-between;color:var(--color);font-size:18px;font-weight:740;letter-spacing:2.2px}
+.top svg{width:54px;height:54px}
+h2{font-size:39px;font-weight:700;letter-spacing:-1.3px;margin:24px 0 12px;line-height:1.08}
+p{margin:0;font-size:26px;line-height:1.31;letter-spacing:-.3px;color:#c7cbd4}
+footer{justify-content:space-between;font-size:23px;color:#a6acb8;margin-top:36px;font-weight:500}
+footer strong{color:#f1eee8}
+</style><header>${logo}Noise<b>${esc(label)}</b></header>
+<h1>${esc(headline)}</h1>
+<main>${cards.map(([category,title,body],i)=>`<section style="--color:${colors[i]}">
+<div class="top">${esc(category)}<svg viewBox="0 0 66 64" stroke="currentColor" fill="none" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round">${art[i]}</svg></div>
+<h2>${esc(title)}</h2><p>${esc(body)}</p></section>`).join('')}</main>
+<footer><strong>github.com/jmpijll/noise</strong>Windows &nbsp; / &nbsp; Web &nbsp; / &nbsp; Self-hosted &nbsp; · &nbsp; ${esc(tag)}</footer>`;
+const page = await launchBrowser({ label:'release-card', headless:true, disableGpu:true });
+try {
+  await page.send('Emulation.setDeviceMetricsOverride',{width:1800,height:1040,deviceScaleFactor:1,mobile:false});
+  await page.evaluate('document.open();document.write(' + JSON.stringify(html) + ');document.close();');
+  await page.evaluate('document.fonts.ready.then(()=>true)');
+  assert.ok(await page.evaluate('document.fonts.check("700 39px Figtree") && document.documentElement.scrollWidth <= 1800 && document.documentElement.scrollHeight <= 1040 && [...document.querySelectorAll("section")].every(e=>e.lastChild.getBoundingClientRect().bottom<=e.getBoundingClientRect().bottom-14)'), 'Shorten the copy to fit');
+  const {data} = await page.send('Page.captureScreenshot',{format:'png'});
+  await writeFile(base + '.png',Buffer.from(data,'base64'));
+} finally { await page.close(); }

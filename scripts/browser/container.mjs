@@ -25,7 +25,9 @@ export class ContainerHost {
       this.image, operation, '/data/identity']);
   }
 
-  start({ quicPort, webPort, rtcIp, rtcPort, origin, gpu, videoBudgetKbps }) {
+  // testHooks serves the client with its test hooks on (NOISE_WEB_TEST_HOOKS);
+  // a production host leaves it unset.
+  start({ quicPort, webPort, rtcIp, rtcPort, origin, gpu, videoBudgetKbps, testHooks }) {
     const args = [
       'create', '--name', this.name, '--read-only', '--tmpfs', '/tmp', '--mount', this.mount,
       '-e', 'NOISE_NATIVE_TRANSPORT=' + (process.env.NOISE_NATIVE_TRANSPORT || 'udp'),
@@ -38,6 +40,7 @@ export class ContainerHost {
       '-e', 'NOISE_RTC_ADDR=0.0.0.0:47991',
       '-e', `NOISE_RTC_PUBLIC_ADDR=${rtcIp}:${rtcPort}`,
     ];
+    if (testHooks) args.push('-e', 'NOISE_WEB_TEST_HOOKS=1');
     if (gpu) args.push('--gpus', 'all', '-e', 'NOISE_RENDITION_FFMPEG=/usr/bin/ffmpeg');
     if (videoBudgetKbps != null) args.push('-e', 'NOISE_VIDEO_BUDGET_KBPS=' + videoBudgetKbps);
     docker([...args, this.image]);

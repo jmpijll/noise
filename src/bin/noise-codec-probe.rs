@@ -51,6 +51,12 @@ mod quality_samples;
 #[cfg(all(windows, feature = "native-nvidia"))]
 #[path = "codec/route_timing.rs"]
 mod route_timing;
+#[cfg(all(windows, feature = "native-nvidia"))]
+#[path = "codec/scene_math.rs"]
+mod scene_math;
+#[cfg(windows)]
+#[path = "probe/timer.rs"]
+mod timer;
 #[path = "codec/share.rs"]
 mod share;
 #[cfg(all(windows, feature = "native-nvidia"))]

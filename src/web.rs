@@ -11,21 +11,28 @@
 //! grants no cross-origin access. Its TLS certificate is separate from the
 //! pinned native QUIC identity.
 use std::{
+    collections::HashMap,
     convert::Infallible,
     future::Future,
-    io,
-    net::SocketAddr,
+    io::{self, Write as _},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Body as _, Incoming},
+    body::{Body as _, Frame, Incoming, SizeHint},
     header::{self, HeaderMap, HeaderValue},
     server::conn::http1,
     service::service_fn,
@@ -33,397 +40,28 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, watch},
+    sync::{Semaphore, mpsc, watch},
     task::JoinSet,
     time::{Instant, sleep, timeout, timeout_at},
 };
 use tokio_rustls::TlsAcceptor;
 use x509_cert::{Certificate, der::Decode};
 
-#[derive(Clone, Copy, Debug, serde::Serialize)]
-pub struct CertificateWindow {
-    pub valid_from_unix_s: u64,
-    pub valid_until_unix_s: u64,
-}
+mod assets;
+mod body;
+mod config;
+mod downloads;
+mod tasks;
+#[cfg(test)]
+mod tests;
 
-impl CertificateWindow {
-    pub fn valid_now(&self) -> bool {
-        let now = rustls::pki_types::UnixTime::now().as_secs();
-        (self.valid_from_unix_s..=self.valid_until_unix_s).contains(&now)
-    }
-}
-
-/// Largest accepted request body, equal to the native request limit.
-pub const MAX_BODY: usize = crate::product::MAX_REQUEST;
-/// Rejected bodies up to this size are read and dropped so the client sees the
-/// error response; larger ones close the connection without reading.
-pub const DISCARD_LIMIT: usize = 1024 * 1024;
-/// Default limit on open HTTP and HTTPS connections, shared by both listeners.
-pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
-/// Upper bound accepted for `NOISE_WEB_MAX_CONNECTIONS`.
-pub const MAX_CONNECTIONS_LIMIT: usize = 4096;
-/// Default limit on API handlers running at once, including handlers whose
-/// client has already disconnected.
-pub const DEFAULT_MAX_IN_FLIGHT: usize = 128;
-/// Upper bound accepted for `NOISE_WEB_MAX_IN_FLIGHT`.
-pub const MAX_IN_FLIGHT_LIMIT: usize = 1024;
-
-/// Time allowed to complete a TLS handshake.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Time allowed to receive a complete request head, including while idle
-/// between keep-alive requests.
-pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-/// Time allowed to receive a complete request body.
-pub const BODY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Connections are asked to close after this age.
-pub const MAX_CONNECTION_AGE: Duration = Duration::from_secs(300);
-/// Time in-flight requests get to finish after shutdown begins.
-pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub const API_PATH: &str = "/api/v1/request";
-pub const HEALTH_PATH: &str = "/health";
-
-pub const ENV_HTTP_ADDR: &str = "NOISE_WEB_HTTP_ADDR";
-pub const ENV_HTTPS_ADDR: &str = "NOISE_WEB_HTTPS_ADDR";
-pub const ENV_TLS_CERT: &str = "NOISE_WEB_TLS_CERT";
-pub const ENV_TLS_KEY: &str = "NOISE_WEB_TLS_KEY";
-pub const ENV_MAX_CONNECTIONS: &str = "NOISE_WEB_MAX_CONNECTIONS";
-pub const ENV_MAX_IN_FLIGHT: &str = "NOISE_WEB_MAX_IN_FLIGHT";
-pub const ENV_ORIGINS: &str = "NOISE_WEB_ORIGINS";
-const ENV_PREFIX: &str = "NOISE_WEB_";
-const ENV_KNOWN: [&str; 7] = [
-    ENV_HTTP_ADDR,
-    ENV_HTTPS_ADDR,
-    ENV_TLS_CERT,
-    ENV_TLS_KEY,
-    ENV_MAX_CONNECTIONS,
-    ENV_MAX_IN_FLIGHT,
-    ENV_ORIGINS,
-];
-
-const MAX_HEADERS: usize = 64;
-const MAX_HEAD_BYTES: usize = 16 * 1024;
-
-/// Browser control endpoint configuration. At least one listener is enabled.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WebConfig {
-    /// Plain HTTP listener, for loopback use or behind an operator-run TLS proxy.
-    pub http: Option<SocketAddr>,
-    /// HTTPS listener with a PEM certificate chain and private key.
-    pub https: Option<HttpsConfig>,
-    /// Open connections allowed across both listeners.
-    pub max_connections: usize,
-    /// API handlers allowed to run at once across both listeners. Excess
-    /// requests get `503 server_busy` instead of queueing.
-    pub max_in_flight: usize,
-    /// Browser origins allowed to call the API, normalized as
-    /// `scheme://host[:port]` without default ports. When empty, a browser
-    /// origin must equal the listener's own scheme and `Host`, and that host
-    /// must be an IP address or `localhost`. Requests without `Origin` are
-    /// non-browser clients and are not origin checked.
-    pub allowed_origins: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpsConfig {
-    pub listen: SocketAddr,
-    /// PEM file holding the leaf certificate first, followed by any intermediates.
-    pub certificate: PathBuf,
-    /// PEM file holding the PKCS#8, PKCS#1 or SEC1 private key for the leaf.
-    pub private_key: PathBuf,
-}
-
-impl WebConfig {
-    /// Configuration with the given listeners and default limits.
-    pub fn new(http: Option<SocketAddr>, https: Option<HttpsConfig>) -> Self {
-        Self {
-            http,
-            https,
-            max_connections: DEFAULT_MAX_CONNECTIONS,
-            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
-            allowed_origins: Vec::new(),
-        }
-    }
-
-    /// Read the configuration from `NOISE_WEB_*` environment variables.
-    ///
-    /// Returns `Ok(None)` when no listener is configured, which is the default.
-    /// Unknown `NOISE_WEB_*` variables, incomplete HTTPS settings and unusable
-    /// certificates are errors, so misconfiguration fails before serving.
-    pub fn from_env() -> Result<Option<Self>> {
-        for (name, _) in std::env::vars_os() {
-            let Some(name) = name.to_str() else { continue };
-            if name.starts_with(ENV_PREFIX) && !ENV_KNOWN.contains(&name) {
-                bail!(
-                    "unknown web setting {name}; expected one of {}",
-                    ENV_KNOWN.join(", ")
-                );
-            }
-        }
-        let mut error = None;
-        let config = Self::from_lookup(|name| match std::env::var(name) {
-            Ok(value) => Some(value),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                error.get_or_insert_with(|| format!("{name} is not valid Unicode"));
-                None
-            }
-        });
-        if let Some(error) = error {
-            bail!(error)
-        }
-        let config = config?;
-        if let Some(config) = &config {
-            config.validate()?;
-        }
-        Ok(config)
-    }
-
-    /// Parse settings from an arbitrary lookup. Empty values count as unset.
-    /// This checks syntax and consistency; [`WebConfig::validate`] also loads
-    /// the TLS material.
-    pub fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Result<Option<Self>> {
-        let mut get = |name: &str| {
-            lookup(name)
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        };
-        let http = get(ENV_HTTP_ADDR)
-            .map(|v| parse_addr(ENV_HTTP_ADDR, "HTTP", &v))
-            .transpose()?;
-        let https_addr = get(ENV_HTTPS_ADDR)
-            .map(|v| parse_addr(ENV_HTTPS_ADDR, "HTTPS", &v))
-            .transpose()?;
-        let certificate = get(ENV_TLS_CERT).map(PathBuf::from);
-        let private_key = get(ENV_TLS_KEY).map(PathBuf::from);
-        let max_connections = get(ENV_MAX_CONNECTIONS);
-        let max_in_flight = get(ENV_MAX_IN_FLIGHT);
-        let origins = get(ENV_ORIGINS);
-
-        let https = match (https_addr, certificate, private_key) {
-            (None, None, None) => None,
-            (Some(listen), Some(certificate), Some(private_key)) => Some(HttpsConfig {
-                listen,
-                certificate,
-                private_key,
-            }),
-            (None, ..) => {
-                bail!("web HTTPS: {ENV_TLS_CERT} and {ENV_TLS_KEY} require {ENV_HTTPS_ADDR}")
-            }
-            (Some(_), None, _) => {
-                bail!("web HTTPS: {ENV_HTTPS_ADDR} requires {ENV_TLS_CERT} (PEM certificate chain)")
-            }
-            (Some(_), _, None) => {
-                bail!("web HTTPS: {ENV_HTTPS_ADDR} requires {ENV_TLS_KEY} (PEM private key)")
-            }
-        };
-        if http.is_none() && https.is_none() {
-            for (name, value) in [
-                (ENV_MAX_CONNECTIONS, &max_connections),
-                (ENV_MAX_IN_FLIGHT, &max_in_flight),
-                (ENV_ORIGINS, &origins),
-            ] {
-                ensure!(
-                    value.is_none(),
-                    "web: {name} is set but no web listener is enabled"
-                );
-            }
-            return Ok(None);
-        }
-        let limit = |name: &str, value: Option<String>, default: usize, max: usize| match value {
-            None => Ok(default),
-            Some(v) => v
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (1..=max).contains(n))
-                .with_context(|| format!("web: {name} must be a whole number from 1 to {max}")),
-        };
-        let max_connections = limit(
-            ENV_MAX_CONNECTIONS,
-            max_connections,
-            DEFAULT_MAX_CONNECTIONS,
-            MAX_CONNECTIONS_LIMIT,
-        )?;
-        let max_in_flight = limit(
-            ENV_MAX_IN_FLIGHT,
-            max_in_flight,
-            DEFAULT_MAX_IN_FLIGHT,
-            MAX_IN_FLIGHT_LIMIT,
-        )?;
-        let mut allowed_origins = Vec::new();
-        for entry in origins
-            .iter()
-            .flat_map(|v| v.split(','))
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-        {
-            let origin = normalize_origin(entry).with_context(|| format!(
-                "web: {ENV_ORIGINS} entry {entry:?} must be an origin such as https://noise.example.com or https://192.168.1.10:8443"
-            ))?;
-            if !allowed_origins.contains(&origin) {
-                allowed_origins.push(origin);
-            }
-        }
-        let config = Self {
-            http,
-            https,
-            max_connections,
-            max_in_flight,
-            allowed_origins,
-        };
-        config.check()?;
-        Ok(Some(config))
-    }
-
-    fn check(&self) -> Result<()> {
-        ensure!(
-            self.http.is_some() || self.https.is_some(),
-            "web: no listener is enabled"
-        );
-        ensure!(
-            (1..=MAX_CONNECTIONS_LIMIT).contains(&self.max_connections),
-            "web: max connections must be from 1 to {MAX_CONNECTIONS_LIMIT}"
-        );
-        ensure!(
-            (1..=MAX_IN_FLIGHT_LIMIT).contains(&self.max_in_flight),
-            "web: max in-flight requests must be from 1 to {MAX_IN_FLIGHT_LIMIT}"
-        );
-        for origin in &self.allowed_origins {
-            ensure!(
-                normalize_origin(origin).as_ref() == Some(origin),
-                "web: allowed origin {origin:?} is not a normalized scheme://host[:port] origin"
-            );
-        }
-        if let (Some(http), Some(https)) = (self.http, &self.https) {
-            ensure!(
-                http.port() == 0 || http != https.listen,
-                "web: HTTP and HTTPS listeners both use {http}"
-            );
-        }
-        Ok(())
-    }
-
-    /// Check consistency and load the HTTPS certificate and key without binding.
-    pub fn validate(&self) -> Result<()> {
-        self.check()?;
-        if let Some(https) = &self.https {
-            tls_acceptor(https)?;
-        }
-        Ok(())
-    }
-
-    /// Validate the configuration and bind every enabled listener.
-    pub async fn bind(&self) -> Result<WebServer> {
-        self.check()?;
-        let tls = self.https.as_ref().map(tls_acceptor).transpose()?;
-        let certificate_window = tls.as_ref().map(|(_, window)| *window);
-        let http = match self.http {
-            Some(addr) => Some(
-                TcpListener::bind(addr)
-                    .await
-                    .with_context(|| format!("web HTTP: binding {addr}"))?,
-            ),
-            None => None,
-        };
-        let https = match (&self.https, tls) {
-            (Some(config), Some((acceptor, _))) => {
-                let addr = config.listen;
-                Some((
-                    TcpListener::bind(addr)
-                        .await
-                        .with_context(|| format!("web HTTPS: binding {addr}"))?,
-                    acceptor,
-                ))
-            }
-            _ => None,
-        };
-        Ok(WebServer {
-            certificate_window,
-            http,
-            https,
-            max_connections: self.max_connections,
-            max_in_flight: self.max_in_flight,
-            origins: self.allowed_origins.clone().into(),
-        })
-    }
-}
-
-fn parse_addr(name: &str, kind: &str, value: &str) -> Result<SocketAddr> {
-    let addr: SocketAddr = value.parse()
-        .with_context(|| format!("web {kind}: {name} must be an IP address and port, such as 127.0.0.1:8080 or [::1]:8443"))?;
-    ensure!(
-        addr.port() != 0,
-        "web {kind}: {name} must name a fixed port"
-    );
-    Ok(addr)
-}
-
-fn tls_acceptor(config: &HttpsConfig) -> Result<(TlsAcceptor, CertificateWindow)> {
-    let certs = load_certificates(&config.certificate).with_context(|| {
-        format!(
-            "web HTTPS: loading certificate chain {}",
-            config.certificate.display()
-        )
-    })?;
-    let now = rustls::pki_types::UnixTime::now().as_secs();
-    let mut window = CertificateWindow {
-        valid_from_unix_s: 0,
-        valid_until_unix_s: u64::MAX,
-    };
-    for (index, der) in certs.iter().enumerate() {
-        let cert = Certificate::from_der(der).map_err(|e| {
-            anyhow::anyhow!("web HTTPS: invalid certificate at chain position {index}: {e}")
-        })?;
-        let validity = cert.tbs_certificate().validity();
-        let from = validity.not_before.to_unix_duration().as_secs();
-        let until = validity.not_after.to_unix_duration().as_secs();
-        ensure!(
-            now >= from,
-            "web HTTPS: certificate at chain position {index} becomes valid at {}",
-            validity.not_before
-        );
-        ensure!(
-            now <= until,
-            "web HTTPS: certificate at chain position {index} expired at {}",
-            validity.not_after
-        );
-        window.valid_from_unix_s = window.valid_from_unix_s.max(from);
-        window.valid_until_unix_s = window.valid_until_unix_s.min(until);
-    }
-    let key = load_private_key(&config.private_key).with_context(|| {
-        format!(
-            "web HTTPS: loading private key {}",
-            config.private_key.display()
-        )
-    })?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut server = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .context("web HTTPS: TLS protocol setup")?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("web HTTPS: certificate and private key do not form a usable pair")?;
-    server.alpn_protocols = vec![b"http/1.1".to_vec()];
-    server.session_storage = rustls::server::ServerSessionMemoryCache::new(256);
-    Ok((TlsAcceptor::from(Arc::new(server)), window))
-}
-
-fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let certs = CertificateDer::pem_file_iter(path)?.collect::<Result<Vec<_>, _>>()?;
-    ensure!(!certs.is_empty(), "no PEM CERTIFICATE block found");
-    Ok(certs)
-}
-
-fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    PrivateKeyDer::from_pem_file(path).map_err(|e| match e {
-        rustls::pki_types::pem::Error::NoItemsFound => {
-            anyhow::anyhow!("no PEM private key block found")
-        }
-        other => other.into(),
-    })
-}
+use assets::*;
+pub(crate) use body::*;
+pub use config::*;
+use downloads::Downloads;
+pub(crate) use tasks::*;
 
 /// Bound listeners, ready to serve.
 pub struct WebServer {
@@ -432,7 +70,11 @@ pub struct WebServer {
     https: Option<(TcpListener, TlsAcceptor)>,
     max_connections: usize,
     max_in_flight: usize,
+    max_pre_auth_per_ip: usize,
+    trusted_proxies: Arc<[IpNet]>,
     origins: Arc<[String]>,
+    test_hooks: bool,
+    downloads: Option<Arc<Downloads>>,
 }
 
 /// Request policy shared by the connections of one listener.
@@ -440,8 +82,21 @@ pub struct WebServer {
 struct Policy {
     server_pin: Option<HeaderValue>,
     tls: bool,
+    peer_ip: IpAddr,
+    trusted_proxies: Arc<[IpNet]>,
     origins: Arc<[String]>,
     in_flight: Arc<Semaphore>,
+    /// Weak handle to the listener's task registry so connection tasks stored
+    /// inside `HttpTasks` never form a strong reference cycle; dropping
+    /// `WebServer::run`'s future drops `HttpTasks` and aborts every connection
+    /// and handler immediately.
+    tasks: Weak<HttpTasks>,
+    test_hooks: bool,
+    downloads: Option<Arc<Downloads>>,
+    attachments: Option<AttachmentHandler>,
+    auth: ConnectionAuth,
+    max_connection_age: Duration,
+    stream_idle_timeout: Duration,
 }
 
 impl WebServer {
@@ -462,41 +117,75 @@ impl WebServer {
 
     /// Serve until `shutdown` completes. Shutdown stops accepting connections,
     /// lets in-flight requests finish for up to [`DRAIN_TIMEOUT`] and then
-    /// closes the remaining connections. Dropping the returned future closes
-    /// every connection immediately; handlers that already started still run
-    /// to completion.
+    /// aborts and awaits remaining connections and handlers. Dropping the
+    /// returned future aborts tracked connections and handlers.
     pub async fn run<F, Fut>(self, handler: F, shutdown: impl Future<Output = ()>) -> Result<()>
     where
         F: Fn(Vec<u8>) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Vec<u8>> + Send + 'static,
     {
-        self.run_with_peer(None, move |_, body| handler(body), shutdown)
-            .await
+        let tasks = Arc::new(HttpTasks::default());
+        self.run_with_peer(
+            None,
+            tasks,
+            move |_, body, _| {
+                let fut = handler(body);
+                async move { Reply::bytes(fut.await) }
+            },
+            None,
+            shutdown,
+        )
+        .await
     }
 
-    /// Supplies the TCP peer address for connection-level accounting.
+    /// Supplies the TCP peer address and per-connection auth promotion handle
+    /// for connection-level accounting and registers every connection and
+    /// per-request handler task in `tasks`.
     pub(crate) async fn run_with_peer<F, Fut>(
         self,
         server_pin: Option<HeaderValue>,
+        tasks: Arc<HttpTasks>,
         handler: F,
+        attachments: Option<AttachmentHandler>,
         shutdown: impl Future<Output = ()>,
     ) -> Result<()>
     where
-        F: Fn(std::net::IpAddr, Vec<u8>) -> Fut + Clone + Send + Sync + 'static,
-        Fut: Future<Output = Vec<u8>> + Send + 'static,
+        F: Fn(std::net::IpAddr, Vec<u8>, ConnectionAuth) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Reply> + Send + 'static,
     {
         let Self {
             http,
             https,
             max_connections,
             max_in_flight,
+            max_pre_auth_per_ip,
+            trusted_proxies,
             origins,
+            test_hooks,
+            downloads,
             ..
         } = self;
         let slots = Arc::new(Semaphore::new(max_connections));
         let in_flight = Arc::new(Semaphore::new(max_in_flight));
+        let reject_slots = Arc::new(Semaphore::new(MAX_OVER_CAP_REJECTORS));
+        let pre_auth = (max_pre_auth_per_ip > 0).then(|| PreAuthTracker::new(max_pre_auth_per_ip));
+        if max_pre_auth_per_ip == 0 {
+            eprintln!("web pre-auth cap: disabled");
+        } else if trusted_proxies.is_empty() {
+            eprintln!(
+                "web pre-auth cap: {max_pre_auth_per_ip} per peer (mode: loopback and private peers exempt; set {ENV_TRUSTED_PROXIES} for an explicit proxy allowlist)"
+            );
+        } else {
+            let list = trusted_proxies
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "web pre-auth cap: {max_pre_auth_per_ip} per peer (mode: explicit {ENV_TRUSTED_PROXIES}=[{list}])"
+            );
+        }
         let (stop, stopping) = watch::channel(false);
-        let mut connections = JoinSet::new();
         tokio::pin!(shutdown);
         loop {
             let (stream, tls) = tokio::select! {
@@ -504,7 +193,7 @@ impl WebServer {
                 accepted = accept(http.as_ref()) => (accepted, None),
                 accepted = accept(https.as_ref().map(|(l, _)| l)) => (accepted, https.as_ref().map(|(_, a)| a.clone())),
             };
-            while connections.try_join_next().is_some() {}
+            tasks.reap_connections().await;
             let stream = match stream {
                 Ok(stream) => stream,
                 Err(error) if is_transient(&error) => continue,
@@ -516,50 +205,81 @@ impl WebServer {
                     }
                 }
             };
-            // At capacity, close the new connection at once rather than queue it.
+            // At capacity, answer with HTTP 503 + Retry-After rather than queueing
+            // or dropping silently.
             let Ok(slot) = slots.clone().try_acquire_owned() else {
-                drop(stream);
+                reject_over_cap(stream, tls, &reject_slots, &tasks, stopping.clone()).await;
                 continue;
             };
             let _ = stream.set_nodelay(true);
             let Ok(peer) = stream.peer_addr() else {
                 continue;
             };
+            let skip_pre_auth = if trusted_proxies.is_empty() {
+                is_loopback_or_private(peer.ip())
+            } else {
+                trusted_proxies.iter().any(|net| net.contains(peer.ip()))
+            };
+            let pre_auth_guard = if skip_pre_auth {
+                None
+            } else if let Some(tracker) = &pre_auth {
+                let Some(guard) = tracker.try_acquire(peer.ip()) else {
+                    drop(slot);
+                    reject_over_cap(stream, tls, &reject_slots, &tasks, stopping.clone()).await;
+                    continue;
+                };
+                Some(guard)
+            } else {
+                None
+            };
+            let auth = ConnectionAuth::with_guard(pre_auth_guard);
             let peer_handler = handler.clone();
-            let handler = move |body| peer_handler(peer.ip(), body);
+            let handler_auth = auth.clone();
+            let handler = move |client_ip, body| peer_handler(client_ip, body, handler_auth.clone());
             let stopping = stopping.clone();
             let policy = Policy {
                 server_pin: server_pin.clone(),
                 tls: tls.is_some(),
+                peer_ip: peer.ip(),
+                trusted_proxies: trusted_proxies.clone(),
                 origins: origins.clone(),
                 in_flight: in_flight.clone(),
+                tasks: Arc::downgrade(&tasks),
+                test_hooks,
+                downloads: downloads.clone(),
+                attachments: attachments.clone(),
+                auth: auth.clone(),
+                max_connection_age: MAX_CONNECTION_AGE,
+                stream_idle_timeout: STREAM_IDLE_TIMEOUT,
             };
-            connections.spawn(async move {
-                let _slot = slot;
-                match tls {
-                    None => connection(stream, handler, policy, stopping).await,
-                    Some(acceptor) => {
-                        let tls = tokio::select! {
-                            result = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => result,
-                            _ = wait_stop(stopping.clone()) => return,
-                        };
-                        if let Ok(Ok(stream)) = tls {
-                            connection(stream, handler, policy, stopping).await
+            if !tasks
+                .spawn_connection(async move {
+                    let _slot = slot;
+                    let _auth = auth;
+                    match tls {
+                        None => connection(stream, handler, policy, stopping).await,
+                        Some(acceptor) => {
+                            let tls = tokio::select! {
+                                result = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => result,
+                                _ = wait_stop(stopping.clone()) => return,
+                            };
+                            if let Ok(Ok(stream)) = tls {
+                                connection(stream, handler, policy, stopping).await
+                            }
                         }
                     }
-                }
-            });
+                })
+                .await
+            {
+                break;
+            }
         }
         drop(http);
         drop(https);
         let _ = stop.send(true);
-        let drained = timeout(DRAIN_TIMEOUT, async {
-            while connections.join_next().await.is_some() {}
-        })
-        .await;
-        if drained.is_err() {
-            connections.shutdown().await;
-        }
+        let drain_deadline = Instant::now() + DRAIN_TIMEOUT;
+        tasks.drain_connections(drain_deadline).await;
+        tasks.drain_handlers(drain_deadline).await;
         Ok(())
     }
 }
@@ -590,6 +310,73 @@ where
     config.bind().await?.run(handler, shutdown).await
 }
 
+const OVER_CAP_HTTP_503: &[u8] = concat!(
+    "HTTP/1.1 503 Service Unavailable\r\n",
+    "Retry-After: 1\r\n",
+    "Content-Type: application/json\r\n",
+    "Content-Length: 34\r\n",
+    "Connection: close\r\n",
+    "\r\n",
+    r#"{"ok":false,"error":"server_busy"}"#,
+)
+.as_bytes();
+const MAX_OVER_CAP_REJECTORS: usize = 32;
+
+async fn write_over_cap_503<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, limit: Duration) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = timeout(limit, async {
+        let _ = stream.write_all(OVER_CAP_HTTP_503).await;
+        let _ = stream.shutdown().await;
+        // Drain any pipelined request bytes briefly so the peer reads the 503
+        // cleanly instead of seeing a TCP RST on close.
+        let mut discard = [0u8; 1024];
+        while matches!(stream.read(&mut discard).await, Ok(n) if n > 0) {}
+    })
+    .await;
+}
+
+async fn reject_over_cap(
+    stream: TcpStream,
+    tls: Option<TlsAcceptor>,
+    reject_slots: &Arc<Semaphore>,
+    tasks: &Arc<HttpTasks>,
+    stopping: watch::Receiver<bool>,
+) {
+    let Ok(permit) = reject_slots.clone().try_acquire_owned() else {
+        drop(stream);
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = tasks
+        .spawn_connection(async move {
+            let _permit = permit;
+            match tls {
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_stop(stopping) => {}
+                        () = write_over_cap_503(stream, Duration::from_millis(250)) => {}
+                    }
+                }
+                Some(acceptor) => {
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = wait_stop(stopping.clone()) => return,
+                        res = timeout(Duration::from_millis(500), acceptor.accept(stream)) => res,
+                    };
+                    if let Ok(Ok(tls_stream)) = accepted {
+                        tokio::select! {
+                            biased;
+                            _ = wait_stop(stopping) => {}
+                            () = write_over_cap_503(tls_stream, Duration::from_millis(250)) => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+}
+
 async fn accept(listener: Option<&TcpListener>) -> io::Result<TcpStream> {
     match listener {
         Some(listener) => listener.accept().await.map(|(stream, _)| stream),
@@ -612,6 +399,67 @@ async fn wait_stop(mut stopping: watch::Receiver<bool>) {
     let _ = stopping.wait_for(|stop| *stop).await;
 }
 
+enum ConnectionTimeout {
+    MaxAge,
+    StreamIdle,
+}
+
+async fn wait_connection_timeout(
+    progress: &StreamProgress,
+    mut streaming_rx: watch::Receiver<bool>,
+    conn_start: Instant,
+    max_age: Duration,
+    stream_idle: Duration,
+) -> ConnectionTimeout {
+    let age_deadline = conn_start + max_age;
+    loop {
+        let streaming = *streaming_rx.borrow_and_update();
+        if !streaming {
+            let now = Instant::now();
+            if now >= age_deadline {
+                return ConnectionTimeout::MaxAge;
+            }
+            tokio::select! {
+                () = tokio::time::sleep_until(age_deadline) => {
+                    if !*streaming_rx.borrow() {
+                        return ConnectionTimeout::MaxAge;
+                    }
+                }
+                changed = streaming_rx.changed() => {
+                    if changed.is_err() {
+                        return ConnectionTimeout::MaxAge;
+                    }
+                }
+            }
+        } else {
+            let last_us = progress.last_write_us();
+            let idle_deadline = conn_start + Duration::from_micros(last_us) + stream_idle;
+            let now = Instant::now();
+            if now >= idle_deadline {
+                if progress.last_write_us() == last_us {
+                    if *streaming_rx.borrow() {
+                        return ConnectionTimeout::StreamIdle;
+                    }
+                    continue;
+                }
+                continue;
+            }
+            tokio::select! {
+                () = tokio::time::sleep_until(idle_deadline) => {
+                    if *streaming_rx.borrow() && progress.last_write_us() == last_us {
+                        return ConnectionTimeout::StreamIdle;
+                    }
+                }
+                changed = streaming_rx.changed() => {
+                    if changed.is_err() {
+                        return ConnectionTimeout::MaxAge;
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn connection<S, F, Fut>(
     stream: S,
     handler: F,
@@ -619,13 +467,31 @@ async fn connection<S, F, Fut>(
     stopping: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Fn(Vec<u8>) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = Vec<u8>> + Send + 'static,
+    F: Fn(IpAddr, Vec<u8>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Reply> + Send + 'static,
 {
+    let conn_start = Instant::now();
+    let max_connection_age = policy.max_connection_age;
+    let stream_idle_timeout = policy.stream_idle_timeout;
+    let flush_slot = Arc::new(FlushSlot::default());
+    let (progress, streaming_rx) = StreamProgress::new(conn_start);
+    let service_slot = flush_slot.clone();
+    let service_progress = progress.clone();
     let service = service_fn(move |request| {
         let handler = handler.clone();
         let policy = policy.clone();
-        async move { Ok::<_, Infallible>(route(request, handler, policy).await) }
+        let flush_slot = service_slot.clone();
+        let progress = service_progress.clone();
+        async move {
+            let tls = policy.tls;
+            let mut response = route(request, handler, policy, flush_slot, progress).await;
+            if tls {
+                response.headers_mut().entry(header::STRICT_TRANSPORT_SECURITY).or_insert_with(
+                    || HeaderValue::from_static("max-age=31536000"),
+                );
+            }
+            Ok::<_, Infallible>(response)
+        }
     });
     let mut builder = http1::Builder::new();
     builder
@@ -635,103 +501,151 @@ async fn connection<S, F, Fut>(
         .max_buf_size(MAX_HEAD_BYTES)
         .half_close(false)
         .keep_alive(true);
+    let stream = FlushedStream {
+        inner: stream,
+        slot: flush_slot,
+        progress: progress.clone(),
+    };
     let conn = builder.serve_connection(TokioIo::new(stream), service);
     tokio::pin!(conn);
     tokio::select! {
         _ = conn.as_mut() => return,
         () = wait_stop(stopping) => {},
-        () = sleep(MAX_CONNECTION_AGE) => {},
+        reason = wait_connection_timeout(
+            &progress,
+            streaming_rx,
+            conn_start,
+            max_connection_age,
+            stream_idle_timeout,
+        ) => {
+            if matches!(reason, ConnectionTimeout::StreamIdle) {
+                return;
+            }
+        }
     }
     conn.as_mut().graceful_shutdown();
     let _ = timeout(DRAIN_TIMEOUT, conn).await;
-}
-
-fn browser_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
-    Some(match path {
-        "/client/" => (
-            "text/html; charset=utf-8",
-            include_bytes!("browser/index.html"),
-        ),
-        "/client/app.mjs" => ("text/javascript", include_bytes!("browser/app.mjs")),
-        "/client/extras.mjs" => ("text/javascript", include_bytes!("browser/extras.mjs")),
-        "/client/attachments.mjs" => ("text/javascript", include_bytes!("browser/attachments.mjs")),
-        "/client/room-media.mjs" => ("text/javascript", include_bytes!("browser/room-media.mjs")),
-        "/client/screen-share.mjs" => (
-            "text/javascript",
-            include_bytes!("browser/screen-share.mjs"),
-        ),
-        "/client/invites.mjs" => ("text/javascript", include_bytes!("browser/invites.mjs")),
-        "/client/settings.mjs" => ("text/javascript", include_bytes!("browser/settings.mjs")),
-        "/client/invite-management.mjs" => (
-            "text/javascript",
-            include_bytes!("browser/invite-management.mjs"),
-        ),
-        "/client/room-media.css" => ("text/css", include_bytes!("browser/room-media.css")),
-        "/client/themes.js" => ("text/javascript", include_bytes!("browser/themes.js")),
-        "/client/shell.js" => ("text/javascript", include_bytes!("browser/shell.js")),
-        "/client/client.css" => ("text/css", include_bytes!("browser/client.css")),
-        "/client/live.css" => ("text/css", include_bytes!("browser/live.css")),
-        "/client/Figtree-Regular.ttf" => (
-            "font/ttf",
-            include_bytes!("../assets/fonts/figtree/Figtree-Regular.ttf"),
-        ),
-        "/client/Figtree-Bold.ttf" => (
-            "font/ttf",
-            include_bytes!("../assets/fonts/figtree/Figtree-Bold.ttf"),
-        ),
-        "/client/Figtree-OFL.txt" => (
-            "text/plain",
-            include_bytes!("../assets/fonts/figtree/OFL.txt"),
-        ),
-        "/client/icon.svg" => ("image/svg+xml", include_bytes!("../assets/icon.svg")),
-        "/client/portraits.svg" => ("image/svg+xml", include_bytes!("../assets/portraits.svg")),
-        "/client/wordmark.svg" => ("image/svg+xml", include_bytes!("../assets/wordmark.svg")),
-        "/offline.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_bytes!("browser/offline.mjs"),
-        ),
-        _ => return None,
-    })
 }
 
 async fn route<F, Fut>(
     request: Request<Incoming>,
     handler: F,
     policy: Policy,
-) -> Response<Full<Bytes>>
+    flush_slot: Arc<FlushSlot>,
+    progress: Arc<StreamProgress>,
+) -> Response<GuardedBody>
 where
-    F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Vec<u8>> + Send + 'static,
+    F: Fn(IpAddr, Vec<u8>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Reply> + Send + 'static,
 {
     let (parts, body) = request.into_parts();
     let rejection = if parts.uri.query().is_some() {
         // Session tokens travel only in JSON bodies; refuse anything in the URL.
         (StatusCode::BAD_REQUEST, "query_not_allowed")
-    } else if let Some((mime, data)) = browser_asset(parts.uri.path()) {
+    } else if let Some((mime, raw, gz, versioned)) =
+        client_file(parts.uri.path(), policy.test_hooks)
+    {
         if matches!(parts.method, Method::GET | Method::HEAD) {
-            let mut response = json(StatusCode::OK, Bytes::from_static(data));
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-            if parts.uri.path() == "/client/" {
-                response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-                            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-                        ));
+            let (body_bytes, send_gzip) = match gz {
+                Some(compressed) if accepts_gzip(&parts.headers) => (compressed, true),
+                _ => (raw, false),
+            };
+            let mut response = json(StatusCode::OK, Bytes::from_static(body_bytes));
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            if versioned {
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                );
+            }
+            if gz.is_some() {
+                headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            }
+            if send_gzip {
+                headers.insert(
+                    header::CONTENT_ENCODING,
+                    HeaderValue::from_static("gzip"),
+                );
+            }
+            if parts.uri.path() == CLIENT_PAGE {
+                headers.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(&build().csp),
+                );
+            } else if parts.uri.path() == SERVICE_WORKER_PATH {
+                // The worker fetches the shell from this origin and nothing else.
+                headers.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("default-src 'none'; connect-src 'self'"),
+                );
             }
             return response;
         }
         (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
     } else {
         match (parts.uri.path(), &parts.method) {
+            ("/" | "/client", &Method::GET | &Method::HEAD) => {
+                let mut response = json(StatusCode::FOUND, Bytes::new());
+                let headers = response.headers_mut();
+                headers.remove(header::CONTENT_TYPE);
+                headers.insert(header::LOCATION, HeaderValue::from_static(CLIENT_PAGE));
+                return response;
+            }
+            ("/" | "/client", _) => {
+                (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+            }
             (HEALTH_PATH, &Method::GET | &Method::HEAD) => {
                 return json(StatusCode::OK, Bytes::from_static(br#"{"ok":true}"#));
             }
-            (HEALTH_PATH, _) => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
             (API_PATH, &Method::POST) => match api_rejection(&parts.headers, &policy) {
                 Some(rejection) => rejection,
-                None => return api(body, handler, &policy.in_flight).await,
+                None => {
+                    let client_ip =
+                        resolve_client_ip(policy.peer_ip, &parts.headers, &policy.trusted_proxies);
+                    return api(body, client_ip, handler, &policy, flush_slot).await;
+                }
             },
-            (API_PATH, _) => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+            (HEALTH_PATH, _) | (API_PATH, _) => {
+                (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+            }
+            (path, &Method::GET | &Method::HEAD) if path.starts_with(DOWNLOADS_PREFIX) => {
+                return downloads::serve_download(
+                    path,
+                    &parts.method,
+                    &policy,
+                    flush_slot,
+                    progress,
+                )
+                .await;
+            }
+            (path, _) if path.starts_with(DOWNLOADS_PREFIX) => {
+                if let Some(downloads) = &policy.downloads
+                    && downloads.has_route(path).await
+                {
+                    (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+                } else {
+                    (StatusCode::NOT_FOUND, "not_found")
+                }
+            }
+            (path, &Method::GET) if path.starts_with(ATTACHMENTS_PREFIX) => {
+                match common_api_rejection(&parts.headers, &policy) {
+                    Some(rejection) => rejection,
+                    None => {
+                        return attachment_get(
+                            path,
+                            &parts.headers,
+                            &policy,
+                            flush_slot,
+                            progress,
+                        )
+                        .await;
+                    }
+                }
+            }
+            (path, _) if path.starts_with(ATTACHMENTS_PREFIX) => {
+                (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+            }
             _ => (StatusCode::NOT_FOUND, "not_found"),
         }
     };
@@ -740,9 +654,13 @@ where
     }
     let mut response = failure(rejection.0, rejection.1);
     if rejection.0 == StatusCode::METHOD_NOT_ALLOWED {
-        let allow = if parts.uri.path() == HEALTH_PATH || browser_asset(parts.uri.path()).is_some()
+        let allow = if matches!(parts.uri.path(), "/" | "/client" | HEALTH_PATH)
+            || client_file(parts.uri.path(), policy.test_hooks).is_some()
+            || parts.uri.path().starts_with(DOWNLOADS_PREFIX)
         {
             "GET, HEAD"
+        } else if parts.uri.path().starts_with(ATTACHMENTS_PREFIX) {
+            "GET"
         } else {
             "POST"
         };
@@ -753,7 +671,7 @@ where
     response
 }
 
-fn api_rejection(headers: &HeaderMap, policy: &Policy) -> Option<(StatusCode, &'static str)> {
+fn common_api_rejection(headers: &HeaderMap, policy: &Policy) -> Option<(StatusCode, &'static str)> {
     if cross_origin(headers) || !origin_allowed(headers, policy) {
         return Some((StatusCode::FORBIDDEN, "cross_origin_forbidden"));
     }
@@ -761,6 +679,13 @@ fn api_rejection(headers: &HeaderMap, policy: &Policy) -> Option<(StatusCode, &'
         && policy.server_pin.as_ref() != Some(expected)
     {
         return Some((StatusCode::CONFLICT, "server_identity_changed"));
+    }
+    None
+}
+
+fn api_rejection(headers: &HeaderMap, policy: &Policy) -> Option<(StatusCode, &'static str)> {
+    if let Some(rejection) = common_api_rejection(headers, policy) {
+        return Some(rejection);
     }
     if !is_json(headers) {
         return Some((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"));
@@ -777,38 +702,336 @@ fn api_rejection(headers: &HeaderMap, policy: &Policy) -> Option<(StatusCode, &'
     None
 }
 
-async fn api<F, Fut>(
-    body: Incoming,
-    handler: F,
-    in_flight: &Arc<Semaphore>,
-) -> Response<Full<Bytes>>
-where
-    F: Fn(Vec<u8>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Vec<u8>> + Send + 'static,
-{
-    let bytes = match read_body(body).await {
-        Ok(bytes) => bytes,
-        Err((status, code)) => return failure(status, code),
+fn parse_attachment_path(path: &str) -> Option<(i64, String)> {
+    let rest = path.strip_prefix(ATTACHMENTS_PREFIX)?;
+    let (chan, id) = rest.split_once('/')?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let channel_id: i64 = chan.parse().ok()?;
+    if channel_id <= 0 {
+        return None;
+    }
+    Some((channel_id, id.to_owned()))
+}
+
+fn bearer_session(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(raw), None) = (values.next(), values.next()) else {
+        return None;
     };
-    // Handlers keep running after a client disconnects, so their number is
-    // capped separately from connections. Refuse rather than queue.
-    let Ok(permit) = in_flight.clone().try_acquire_owned() else {
+    let text = raw.to_str().ok()?;
+    let (scheme, token) = text.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() || token.contains(' ') {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
+fn collect_if_none_match(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let first = values.next()?;
+    let mut combined = first.to_owned();
+    for next in values {
+        combined.push(',');
+        combined.push_str(next);
+    }
+    Some(combined)
+}
+
+async fn attachment_get(
+    path: &str,
+    headers: &HeaderMap,
+    policy: &Policy,
+    flush_slot: Arc<FlushSlot>,
+    progress: Arc<StreamProgress>,
+) -> Response<GuardedBody> {
+    let Some(handler) = policy.attachments.clone() else {
+        return failure(StatusCode::NOT_FOUND, "not_found");
+    };
+    let Some((channel_id, attachment_id)) = parse_attachment_path(path) else {
+        return failure(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(session) = bearer_session(headers) else {
+        return failure(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    let if_none_match = collect_if_none_match(headers);
+    let Ok(permit) = policy.in_flight.clone().try_acquire_owned() else {
         let mut response = failure(StatusCode::SERVICE_UNAVAILABLE, "server_busy");
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         return response;
     };
-    // Run the handler on its own task so a client disconnect cannot cancel a
-    // state change halfway through. The permit lives until the handler ends.
-    let work = handler(bytes);
-    match tokio::spawn(async move {
-        let _permit = permit;
-        work.await
-    })
-    .await
+    let req = AttachmentRequest {
+        channel_id,
+        attachment_id,
+        session,
+        if_none_match,
+        tasks: policy.tasks.clone(),
+        permit,
+        auth: policy.auth.clone(),
+    };
+    match handler(req).await {
+        AttachmentReply::NotModified { etag } => {
+            let mut response = Response::new(GuardedBody::plain(Bytes::new()));
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            let h = response.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                h.insert(header::ETAG, v);
+            }
+            for (name, value) in [
+                (header::CACHE_CONTROL, "private, no-cache"),
+                (header::VARY, "Authorization"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (
+                    header::HeaderName::from_static("cross-origin-resource-policy"),
+                    "same-origin",
+                ),
+            ] {
+                h.insert(name, HeaderValue::from_static(value));
+            }
+            response
+        }
+        AttachmentReply::Stream {
+            etag,
+            sha256,
+            size_bytes,
+            rx,
+            guard,
+        } => {
+            let stream_guard = if size_bytes > 0 {
+                Some(progress.begin_stream())
+            } else {
+                None
+            };
+            let combined_guard: Option<Box<dyn Send + Sync>> = match (guard, stream_guard) {
+                (Some(g), Some(s)) => Some(Box::new((g, s))),
+                (Some(g), None) => Some(g),
+                (None, Some(s)) => Some(Box::new(s)),
+                (None, None) => None,
+            };
+            let mut response = Response::new(GuardedBody::stream(
+                rx,
+                size_bytes,
+                combined_guard,
+                flush_slot,
+            ));
+            *response.status_mut() = StatusCode::OK;
+            let h = response.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                h.insert(header::ETAG, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&sha256) {
+                h.insert(header::HeaderName::from_static("x-noise-sha256"), v);
+            }
+            for (name, value) in [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CONTENT_DISPOSITION, "attachment"),
+                (header::CACHE_CONTROL, "private, no-cache"),
+                (header::VARY, "Authorization"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; sandbox; frame-ancestors 'none'",
+                ),
+                (
+                    header::HeaderName::from_static("cross-origin-resource-policy"),
+                    "same-origin",
+                ),
+            ] {
+                h.insert(name, HeaderValue::from_static(value));
+            }
+            response
+        }
+        AttachmentReply::Error {
+            status,
+            code,
+            retry_after_secs,
+        } => {
+            let body = serde_json::to_vec(&serde_json::json!({"ok": false, "error": code}))
+                .expect("JSON error is serializable");
+            let mut response = json(status, Bytes::from(body));
+            if let Some(secs) = retry_after_secs
+                && let Ok(v) = HeaderValue::from_str(&secs.max(1).to_string())
+            {
+                response.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            response
+        }
+    }
+}
+
+/// Peek at a JSON request envelope's `(area, command.op)` without copying other
+/// fields (such as an upload's base64 body), and test them with `pred`.
+pub(crate) fn match_request_op(bytes: &[u8], pred: impl FnOnce(&str, &str) -> bool) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        request: Req<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Req<'a> {
+        #[serde(borrow)]
+        area: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        command: Cmd<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Cmd<'a> {
+        #[serde(borrow)]
+        op: std::borrow::Cow<'a, str>,
+    }
+    serde_json::from_slice::<Envelope>(bytes)
+        .is_ok_and(|msg| pred(msg.request.area.as_ref(), msg.request.command.op.as_ref()))
+}
+
+/// Whether a JSON RPC body is a read-only `events.wait` long-poll.
+/// Side-effect-free long-polls run inline on the connection future so a client
+/// disconnect cancels them immediately (releasing the slot without lingering
+/// for the remaining `timeout_ms`) and parked waiters never starve `in_flight`.
+fn is_events_wait(bytes: &[u8]) -> bool {
+    // A body naming the area and op in plain text holds both words; one
+    // without either (and without escapes, which could spell them) is some
+    // other request, known without parsing it.
+    fn holds(bytes: &[u8], word: &[u8]) -> bool {
+        bytes.windows(word.len()).any(|window| window == word)
+    }
+    let may_be_wait =
+        bytes.contains(&b'\\') || (holds(bytes, b"wait") && holds(bytes, b"events"));
+    may_be_wait && match_request_op(bytes, |area, op| area == "events" && op == "wait")
+}
+
+fn reply_response(reply: Reply, flush_slot: Arc<FlushSlot>) -> Response<GuardedBody> {
+    match reply.retry_after_ms {
+        Some(ms) => {
+            let seconds = ms.div_ceil(1000).max(1);
+            let mut response = json_reply(StatusCode::TOO_MANY_REQUESTS, reply, flush_slot);
+            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            response
+        }
+        None => json_reply(StatusCode::OK, reply, flush_slot),
+    }
+}
+
+/// Resolves the client IP for per-origin rate limiting.
+///
+/// Forwarded headers (`X-Forwarded-For`, `X-Real-IP`) are ignored unless
+/// `NOISE_WEB_TRUSTED_PROXIES` is explicitly configured AND the TCP peer socket
+/// address matches one of the configured trusted proxy CIDRs. When trusted,
+/// walks `X-Forwarded-For` from right to left and picks the rightmost address
+/// not itself inside `trusted_proxies`, preventing client-supplied left-side
+/// spoofing.
+fn resolve_client_ip(peer_ip: IpAddr, headers: &HeaderMap, trusted_proxies: &[IpNet]) -> IpAddr {
+    if trusted_proxies.is_empty() || !trusted_proxies.iter().any(|net| net.contains(peer_ip)) {
+        return peer_ip;
+    }
+    let mut xff_ips: Vec<IpAddr> = Vec::new();
+    let mut saw_xff = false;
+    for raw in headers.get_all("x-forwarded-for") {
+        saw_xff = true;
+        let Ok(text) = raw.to_str() else {
+            return peer_ip;
+        };
+        for part in text.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                xff_ips.push(ip);
+            } else {
+                // Keep only the suffix after any malformed client-injected prefix.
+                xff_ips.clear();
+            }
+        }
+    }
+    if saw_xff {
+        if let Some(&client) = xff_ips
+            .iter()
+            .rev()
+            .find(|&&ip| !trusted_proxies.iter().any(|net| net.contains(ip)))
+        {
+            return client;
+        }
+        if let Some(&first) = xff_ips.first() {
+            return first;
+        }
+        return peer_ip;
+    }
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
     {
-        Ok(reply) => json(StatusCode::OK, Bytes::from(reply)),
+        return real_ip;
+    }
+    peer_ip
+}
+
+async fn api<F, Fut>(
+    body: Incoming,
+    client_ip: IpAddr,
+    handler: F,
+    policy: &Policy,
+    flush_slot: Arc<FlushSlot>,
+) -> Response<GuardedBody>
+where
+    F: Fn(IpAddr, Vec<u8>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Reply> + Send + 'static,
+{
+    let bytes = match read_body(body).await {
+        Ok(bytes) => bytes,
+        Err((status, code)) => return failure(status, code),
+    };
+    if is_events_wait(&bytes) {
+        if policy.tasks.upgrade().is_none() {
+            return failure(StatusCode::SERVICE_UNAVAILABLE, "server_stopping");
+        }
+        // Run read-only long-polls directly on the connection future so TCP
+        // disconnect drops and cancels the wait immediately and parked waiters
+        // never pin `in_flight` slots.
+        let reply = handler(client_ip, bytes).await;
+        return reply_response(reply, flush_slot);
+    }
+    // Handlers keep running after a client disconnects, so their number is
+    // capped separately from connections. Refuse rather than queue.
+    let Ok(permit) = policy.in_flight.clone().try_acquire_owned() else {
+        let mut response = failure(StatusCode::SERVICE_UNAVAILABLE, "server_busy");
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return response;
+    };
+    // Run the handler on a tracked task so a client disconnect cannot cancel a
+    // state change halfway through while host shutdown can still abort and
+    // await every in-flight handler. The permit lives until the handler ends.
+    let Some(tasks) = policy.tasks.upgrade() else {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "server_stopping");
+    };
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let work = handler(client_ip, bytes);
+    let spawned = tasks
+        .spawn_handler(async move {
+            let _permit = permit;
+            let reply = work.await;
+            let _ = reply_tx.send(reply);
+        })
+        .await;
+    if !spawned {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "server_stopping");
+    }
+    match reply_rx.await {
+        Ok(reply) => reply_response(reply, flush_slot),
         Err(_) => failure(StatusCode::INTERNAL_SERVER_ERROR, "request_failed"),
     }
 }
@@ -984,7 +1207,7 @@ fn is_json(headers: &HeaderMap) -> bool {
     })
 }
 
-fn failure(status: StatusCode, code: &'static str) -> Response<Full<Bytes>> {
+fn failure(status: StatusCode, code: &'static str) -> Response<GuardedBody> {
     let mut response = json(
         status,
         Bytes::from(format!(r#"{{"ok":false,"error":"{code}"}}"#)),
@@ -996,8 +1219,19 @@ fn failure(status: StatusCode, code: &'static str) -> Response<Full<Bytes>> {
     response
 }
 
-fn json(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(body));
+fn json(status: StatusCode, body: Bytes) -> Response<GuardedBody> {
+    json_with_body(status, GuardedBody::plain(body))
+}
+
+fn json_reply(status: StatusCode, reply: Reply, flush_slot: Arc<FlushSlot>) -> Response<GuardedBody> {
+    json_with_body(
+        status,
+        GuardedBody::with_guard(Bytes::from(reply.body), reply.guard, flush_slot),
+    )
+}
+
+fn json_with_body(status: StatusCode, body: GuardedBody) -> Response<GuardedBody> {
+    let mut response = Response::new(body);
     *response.status_mut() = status;
     let headers = response.headers_mut();
     for (name, value) in [

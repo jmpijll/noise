@@ -113,8 +113,8 @@ async fn check_source_resize() -> Result<()> {
             .await?,
         "forbidden",
     );
+    // A new frame rate is a format update too (rc.3 F-01); the colour is not.
     for format in [
-        VideoFormat { fps: 60, ..resized },
         VideoFormat {
             color: VideoColor::Hdr,
             ..resized
@@ -162,9 +162,17 @@ async fn check_source_resize() -> Result<()> {
         rebuilt.conn.close_reason().is_none(),
         "idempotent resize closed the replacement rendition"
     );
-    let current = current().await?;
-    assert_eq!(current["generation"], original["generation"]);
-    assert_eq!(current["format"], json!(resized));
+    let now = current().await?;
+    assert_eq!(now["generation"], original["generation"]);
+    assert_eq!(now["format"], json!(resized));
+    // A quality change to another frame rate keeps the publication.
+    assert!(publisher.fps_updates, "the host takes a new frame rate");
+    let faster = VideoFormat { fps: 60, ..resized };
+    publisher.update_format(faster).await?;
+    let now = current().await?;
+    assert_eq!(now["generation"], original["generation"]);
+    assert_eq!(now["format"], json!(faster));
+    publisher.update_format(resized).await?;
     let mut late = Av1Receiver::watch(&viewer, channel, track).await?;
     assert_eq!((late.format.width, late.format.height), (256, 192));
     publisher

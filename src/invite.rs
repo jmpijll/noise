@@ -4,12 +4,7 @@ use crate::identity::Fingerprint;
 use anyhow::{Result, anyhow, ensure};
 
 pub fn format_pin(pin: &Fingerprint) -> String {
-    use std::fmt::Write;
-    let mut hex = String::with_capacity(64);
-    for byte in pin {
-        write!(hex, "{byte:02x}").unwrap();
-    }
-    hex
+    crate::hex_lower(pin)
 }
 
 pub fn parse_pin(pin: &str) -> Result<Fingerprint> {

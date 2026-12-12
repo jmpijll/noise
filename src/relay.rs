@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -26,16 +26,38 @@ use crate::{
 };
 
 const VERSION: &[u8; 4] = b"NS01";
-const MAX_PEERS: usize = 64;
+pub(crate) const DEFAULT_MAX_PEERS: usize = 64;
 const MAX_SUBSCRIPTIONS: usize = control::MAX_TRACKS;
 const PREFIX_LEN: usize = VERSION.len() + 32;
 pub const MAX_PACKET: usize = 1100;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 use frame::FIRST_KEYFRAME_GRACE;
 const KEYFRAME_RETRY: Duration = Duration::from_millis(100);
+/// Minimum interval between keyframe notifications delivered to one publisher,
+/// coalescing bursts across viewers while never dropping pending requests.
+const PUBLISHER_KEYFRAME_INTERVAL: Duration = Duration::from_millis(500);
 // Help establish motion after a cold keyframe while both TCP legs ramp up.
 // Established viewers handle subsequent loss with their own receiver feedback.
 const STARTUP_REPAIR_WINDOW: Duration = Duration::from_millis(500);
+const MIN_IN_FLIGHT_SLOTS: usize = 16;
+const DEFAULT_IN_FLIGHT_SLOTS: usize = 24;
+const MAX_IN_FLIGHT_SLOTS: usize = 64;
+const RELAY_WAIT_SLOTS: usize = 16;
+
+/// Rate-aware per-viewer in-flight frame slots for the relay -> viewer hop.
+/// Scales with the watched tracks' requested bitrate (capped at 64, never below
+/// 16 per track or 24 when rate is not yet known).
+pub(crate) fn in_flight_slots(rate_kbps: Option<u32>, tracks: usize) -> usize {
+    let by_rate = match rate_kbps {
+        Some(kbps) => (kbps as usize / 625).clamp(MIN_IN_FLIGHT_SLOTS, MAX_IN_FLIGHT_SLOTS),
+        None => DEFAULT_IN_FLIGHT_SLOTS,
+    };
+    let by_tracks = tracks
+        .max(1)
+        .saturating_mul(MIN_IN_FLIGHT_SLOTS)
+        .min(MAX_IN_FLIGHT_SLOTS);
+    by_rate.max(by_tracks)
+}
 
 #[derive(Clone, Debug)]
 pub enum Role {
@@ -96,10 +118,17 @@ impl Role {
 struct Subscriber {
     connection: Connection,
     frames: bool,
+    direct_viewer: bool,
     in_flight: Arc<Semaphore>,
+    wait_slots: Arc<Semaphore>,
+    slot_capacity: Arc<AtomicUsize>,
     startup: Arc<Startup>,
     // Retaining this handle prevents reuse of the publisher's stable_id.
     bound_audio: Option<(Connection, Option<Connection>)>,
+    /// Video payload counter for the owner health page; `None` for host-local
+    /// rendition workers, the browser gateway's leg (the gateway counts what
+    /// it actually sends) and calibration rooms. One relaxed add per frame.
+    egress: Option<&'static crate::health::EgressMeter>,
 }
 
 #[derive(Default)]
@@ -144,14 +173,39 @@ enum Forward {
     Full,
 }
 
+fn grow_slot_capacity(capacity: &AtomicUsize, sem: &Semaphore, target: usize) {
+    let target = target.clamp(MIN_IN_FLIGHT_SLOTS, MAX_IN_FLIGHT_SLOTS);
+    let mut cur = capacity.load(Ordering::Relaxed);
+    while target > cur {
+        match capacity.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => {
+                sem.add_permits(target - cur);
+                return;
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+// A gateway estimate covers only WebRTC legs. Don't constrain an
+// unmeasured direct receiver to another receiver's link.
+fn downstream_hint(has_direct_viewer: bool, estimate: impl FnOnce() -> Option<u32>) -> u32 {
+    if has_direct_viewer { 0 } else { estimate().unwrap_or_default() }
+}
+
 impl Subscriber {
+    fn grow_slots(&self, target: usize) {
+        grow_slot_capacity(&self.slot_capacity, &self.in_flight, target);
+    }
+
     fn forward(
         &self,
         data: &Bytes,
         deadline: Instant,
         keyframe: Option<bool>,
         frame_id: u64,
-        writes: &mut JoinSet<(Result<()>, bool)>,
+        writes: &mut JoinSet<(Result<()>, bool, Option<u64>)>,
+        kf_batch: Option<u64>,
     ) -> Forward {
         if keyframe.is_some() {
             self.startup
@@ -168,9 +222,17 @@ impl Subscriber {
                 .compare_exchange(WAITING, SENDING_FIRST, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok();
         let slot = self.in_flight.clone().try_acquire_owned().ok();
-        if slot.is_none() && !first {
-            return Forward::Full;
-        }
+        // When all in-flight slots are momentarily busy, apply bounded
+        // backpressure up to `deadline` instead of dropping immediately into
+        // `Forward::Full` and causing a sequence gap.
+        let waiter = if slot.is_none() && !first {
+            match self.wait_slots.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => return Forward::Full,
+            }
+        } else {
+            None
+        };
         let startup = self.startup.clone();
         if keyframe == Some(true) && startup.active() {
             startup.anchor.fetch_max(frame_id, Ordering::Relaxed);
@@ -179,6 +241,7 @@ impl Subscriber {
             keyframe == Some(true) && startup.state.load(Ordering::Relaxed) != PLAYING;
         let conn = self.connection.clone();
         let data = data.clone();
+        let egress = self.egress;
         let slots = self.in_flight.clone();
         let deadline = if first {
             deadline + FIRST_KEYFRAME_GRACE
@@ -187,12 +250,20 @@ impl Subscriber {
         };
         writes.spawn(async move {
             let result = async {
-                // Only a cold track's first keyframe may wait for a slot.
                 let _slot = match slot {
                     Some(slot) => slot,
-                    None => timeout_at(deadline, slots.acquire_owned()).await??,
+                    None => {
+                        let acquired = timeout_at(deadline, slots.acquire_owned()).await??;
+                        drop(waiter);
+                        acquired
+                    }
                 };
-                frame::send_with_hint(&conn, data, deadline, keyframe).await
+                let len = data.len();
+                frame::send_with_hint(&conn, data, deadline, keyframe).await?;
+                if let Some(egress) = egress {
+                    egress.add(len);
+                }
+                Ok(())
             }
             .await;
             if establishing {
@@ -215,28 +286,121 @@ impl Subscriber {
                 // concurrent loss may still be pending behind SENDING_FIRST.
                 establishing
             };
-            (result, check_repair)
+            (result, check_repair, kf_batch)
         });
         Forward::Queued
+    }
+}
+
+/// Coordinates keyframe requests for one publisher across viewers and clears
+/// coalesced pending requests when a keyframe is successfully forwarded to
+/// every current video subscriber, while preserving retries after that frame.
+struct KeyframeSignal {
+    requested: AtomicU64,
+    satisfied: AtomicU64,
+    notify: watch::Sender<u64>,
+}
+
+impl KeyframeSignal {
+    fn new() -> (Arc<Self>, watch::Receiver<u64>) {
+        let (notify, rx) = watch::channel(0);
+        (
+            Arc::new(Self {
+                requested: AtomicU64::new(0),
+                satisfied: AtomicU64::new(0),
+                notify,
+            }),
+            rx,
+        )
+    }
+
+    fn request(&self) {
+        let seq = self.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify.send_replace(seq);
+    }
+
+    fn snapshot(&self) -> u64 {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    fn pending(&self) -> Option<u64> {
+        let req = self.snapshot();
+        (req > self.satisfied.load(Ordering::Acquire)).then_some(req)
+    }
+
+    fn mark_satisfied(&self, seq: u64) {
+        self.satisfied.fetch_max(seq, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BatchOutcome {
+    Pending,
+    Succeeded(u64),
+    Failed,
+}
+
+struct KeyframeForwardBatch {
+    request_seq: u64,
+    remaining: usize,
+    all_ok: bool,
+}
+
+impl KeyframeForwardBatch {
+    fn new(request_seq: u64, queued: usize) -> Self {
+        Self {
+            request_seq,
+            remaining: queued,
+            all_ok: true,
+        }
+    }
+
+    fn complete(&mut self, ok: bool) -> BatchOutcome {
+        if !ok {
+            self.all_ok = false;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining > 0 {
+            BatchOutcome::Pending
+        } else if self.all_ok {
+            BatchOutcome::Succeeded(self.request_seq)
+        } else {
+            BatchOutcome::Failed
+        }
     }
 }
 
 pub(crate) struct Room {
     channel: i64,
     bandwidth: Arc<Mutex<Bandwidth>>,
-    publishers: Mutex<HashMap<u8, (bool, watch::Sender<()>)>>,
+    publishers: Mutex<HashMap<u8, (bool, Arc<KeyframeSignal>)>>,
     subscribers: [ArcSwap<Vec<Subscriber>>; 256],
     active: Arc<Semaphore>,
+    egress: Option<&'static crate::health::EgressMeter>,
+    metrics: Option<&'static crate::health::StreamMetrics>,
 }
 
-pub(crate) struct Membership<'a> {
-    room: &'a Room,
+/// Callback invoked with the updated track list on in-place subscription changes.
+pub(crate) type SubscribeHook = Box<dyn Fn(&[u8]) + Send + Sync>;
+
+pub(crate) struct Membership {
+    room: Arc<Room>,
     id: usize,
     viewer: Viewer,
     role: Role,
-    keyframe: Option<watch::Receiver<()>>,
+    /// Whether this member's video counts as egress (see `register`).
+    counted: bool,
+    keyframe: Option<(Arc<KeyframeSignal>, watch::Receiver<u64>)>,
     frame_slots: Arc<Semaphore>,
+    wait_slots: Arc<Semaphore>,
+    slot_capacity: Arc<AtomicUsize>,
     fixed_subscriptions: bool,
+    /// Told the new track list when this watcher changes its subscriptions
+    /// in place (the host's live-peer record and viewer counts follow).
+    on_subscribe: Option<SubscribeHook>,
+    /// When `true`, the host drops incoming audio datagrams for this publisher
+    /// instead of forwarding them to subscribers (server-mute).
+    server_muted: Option<Arc<AtomicBool>>,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -249,33 +413,77 @@ impl Room {
     }
 
     pub(crate) fn new(channel: i64, bandwidth: Arc<Mutex<Bandwidth>>) -> Self {
+        Self::with_max_peers(channel, bandwidth, DEFAULT_MAX_PEERS)
+    }
+
+    pub(crate) fn with_max_peers(
+        channel: i64,
+        bandwidth: Arc<Mutex<Bandwidth>>,
+        max_peers: usize,
+    ) -> Self {
         Self {
             channel,
             bandwidth,
             publishers: Mutex::new(HashMap::new()),
             subscribers: std::array::from_fn(|_| ArcSwap::from_pointee(Vec::new())),
-            active: Arc::new(Semaphore::new(MAX_PEERS)),
+            active: Arc::new(Semaphore::new(max_peers.max(1))),
+            egress: None,
+            metrics: None,
         }
     }
 
+    /// Count video payload delivered to this room's viewers in `meter`.
+    pub(crate) fn counting(mut self, meter: &'static crate::health::EgressMeter) -> Self {
+        self.egress = Some(meter);
+        self
+    }
+
+    /// Record relay drop counters in `metrics` for the owner health page.
+    pub(crate) fn with_metrics(mut self, metrics: &'static crate::health::StreamMetrics) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    fn desired_slots_for(&self, bw: &Bandwidth, tracks: &[u8]) -> usize {
+        let mut total = 0u32;
+        let mut any = false;
+        for &track in tracks {
+            if let Some(kbps) = bw.requested(self.channel, track) {
+                total = total.saturating_add(kbps);
+                any = true;
+            }
+        }
+        in_flight_slots(any.then_some(total), tracks.len())
+    }
+
+    /// `counted`: whether video this member watches is egress. Not for a
+    /// host-local rendition worker or the browser gateway's own leg.
     pub(crate) fn register(
-        &self,
+        self: &Arc<Self>,
         connection: &Connection,
         role: Role,
         viewer: Viewer,
-    ) -> Result<Membership<'_>> {
+        counted: bool,
+    ) -> Result<Membership> {
         let slot = self
             .active
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow!("server busy"))?;
         let mut keyframe = None;
-        let frame_slots = Arc::new(Semaphore::new(16));
+        let mut initial_slots = DEFAULT_IN_FLIGHT_SLOTS;
+        if let Role::WatchFrames(tracks) = &role {
+            let bw = self.bandwidth.lock().unwrap();
+            initial_slots = self.desired_slots_for(&bw, tracks);
+        }
+        let frame_slots = Arc::new(Semaphore::new(initial_slots));
+        let wait_slots = Arc::new(Semaphore::new(RELAY_WAIT_SLOTS));
+        let slot_capacity = Arc::new(AtomicUsize::new(initial_slots));
         match &role {
             Role::Publish(track) | Role::PublishFrames(track) | Role::PublishVideo(track) => {
                 let mut publishers = self.publishers.lock().unwrap();
                 ensure!(!publishers.contains_key(track), "track already in use");
-                let (tx, rx) = watch::channel(());
+                let (kf_signal, rx) = KeyframeSignal::new();
                 let frames = !matches!(role, Role::Publish(_));
                 if matches!(role, Role::PublishVideo(_)) {
                     // A completion from the previous publisher must not unlock
@@ -293,10 +501,15 @@ impl Room {
                     .iter()
                     .any(|s| !frames || s.frames)
                 {
-                    tx.send_replace(());
+                    kf_signal.request();
                 }
-                publishers.insert(*track, (frames, tx));
-                keyframe = Some(rx);
+                publishers.insert(*track, (frames, kf_signal.clone()));
+                // A committed rate belonged to the previous publication.
+                self.bandwidth
+                    .lock()
+                    .unwrap()
+                    .published(self.channel, *track);
+                keyframe = Some((kf_signal, rx));
             }
             Role::Watch(tracks) | Role::WatchFrames(tracks) => {
                 let frames = matches!(role, Role::WatchFrames(_));
@@ -309,36 +522,58 @@ impl Room {
                     );
                 }
                 for track in tracks {
-                    self.add(*track, connection, frames, &frame_slots, None);
+                    self.add(
+                        *track,
+                        connection,
+                        frames,
+                        &frame_slots,
+                        &wait_slots,
+                        &slot_capacity,
+                        None,
+                        counted,
+                    );
                 }
             }
         }
         Ok(Membership {
-            room: self,
+            room: self.clone(),
             id: connection.stable_id(),
             viewer,
             role,
+            counted,
             keyframe,
             frame_slots,
+            wait_slots,
+            slot_capacity,
             fixed_subscriptions: false,
+            on_subscribe: None,
+            server_muted: None,
             _slot: slot,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &self,
         track: u8,
         connection: &Connection,
         frames: bool,
         slots: &Arc<Semaphore>,
+        wait_slots: &Arc<Semaphore>,
+        slot_capacity: &Arc<AtomicUsize>,
         bound_audio: Option<(Connection, Option<Connection>)>,
+        counted: bool,
     ) {
         let subscriber = Subscriber {
             connection: connection.clone(),
             frames,
+            direct_viewer: frames && counted,
             in_flight: slots.clone(),
+            wait_slots: wait_slots.clone(),
+            slot_capacity: slot_capacity.clone(),
             startup: Arc::default(),
             bound_audio,
+            egress: self.egress.filter(|_| frames && counted),
         };
         self.subscribers[track as usize].rcu(|old| {
             let mut next = old.as_ref().clone();
@@ -352,7 +587,7 @@ impl Room {
         if let Some((frames, publisher)) = self.publishers.lock().unwrap().get(&track)
             && (!frames || viewer_frames)
         {
-            publisher.send_replace(());
+            publisher.request();
             true
         } else {
             false
@@ -369,9 +604,21 @@ impl Room {
     }
 }
 
-impl Membership<'_> {
+impl Membership {
     pub(crate) fn freeze_subscriptions(&mut self) {
         self.fixed_subscriptions = true;
+    }
+
+    /// Call `hook` with the new track list after each in-place
+    /// subscription change.
+    pub(crate) fn on_subscribe(&mut self, hook: SubscribeHook) {
+        self.on_subscribe = Some(hook);
+    }
+
+    /// Attach a live server-mute flag to an audio publisher; while `true`, the
+    /// host stops forwarding its mic datagrams to subscribers.
+    pub(crate) fn set_server_muted(&mut self, flag: Arc<AtomicBool>) {
+        self.server_muted = Some(flag);
     }
 
     pub(crate) fn bind_audio(
@@ -388,12 +635,15 @@ impl Membership<'_> {
             conn,
             false,
             &self.frame_slots,
+            &self.wait_slots,
+            &self.slot_capacity,
             Some((source.clone(), video.cloned())),
+            false,
         );
     }
 }
 
-impl Drop for Membership<'_> {
+impl Drop for Membership {
     fn drop(&mut self) {
         match &self.role {
             Role::Publish(track) | Role::PublishFrames(track) | Role::PublishVideo(track) => {
@@ -418,7 +668,6 @@ impl Drop for Membership<'_> {
 #[derive(Clone, Copy)]
 enum PublisherWait {
     Keyframe,
-    KeyframeTarget(u8, u32),
     VideoUpdate {
         track: u8,
         requested: u32,
@@ -427,24 +676,27 @@ enum PublisherWait {
 }
 type KeyframeWait = (quinn::SendStream, PublisherWait);
 
-impl Membership<'_> {
+impl Membership {
     async fn control(&mut self, connection: &Connection) -> Result<()> {
         let signal = self.keyframe.take();
         let (requests, mut waiting) = tokio::sync::mpsc::channel::<KeyframeWait>(1);
-        let room = self.room;
+        let room = self.room.clone();
         let reply_to_keyframes = async {
-            let Some(mut signal) = signal else {
+            let Some((kf_signal, mut signal)) = signal else {
                 return std::future::pending::<Result<()>>().await;
             };
             let mut changes = room.bandwidth.lock().unwrap().changes();
-            let mut pending_keyframe = false;
+            let mut last_keyframe_delivered: Option<Instant> = None;
             while let Some((mut tx, request)) = waiting.recv().await {
                 let reply = loop {
                     if signal.has_changed()? {
                         signal.borrow_and_update();
-                        pending_keyframe = true;
                     }
                     changes.borrow_and_update();
+                    let pending_seq = kf_signal.pending();
+                    let next_kf_at =
+                        last_keyframe_delivered.map(|at| at + PUBLISHER_KEYFRAME_INTERVAL);
+                    let kf_ready = next_kf_at.is_none_or(|until| Instant::now() >= until);
                     match request {
                         PublisherWait::VideoUpdate {
                             track,
@@ -456,39 +708,40 @@ impl Membership<'_> {
                                 track,
                                 requested,
                             );
-                            if pending_keyframe || rate != applied {
-                                let mut reply = vec![u8::from(pending_keyframe)];
+                            let emit_kf = pending_seq.is_some() && kf_ready;
+                            if emit_kf || rate != applied {
+                                let mut reply = vec![u8::from(emit_kf)];
                                 reply.extend_from_slice(&rate.to_be_bytes());
-                                break Some(reply);
+                                break Some((reply, pending_seq.filter(|_| emit_kf)));
                             }
                         }
-                        PublisherWait::KeyframeTarget(track, requested) if pending_keyframe => {
-                            let rate = room.bandwidth.lock().unwrap().offer(
-                                room.channel,
-                                track,
-                                requested,
-                            );
-                            break Some(rate.to_be_bytes().to_vec());
+                        PublisherWait::Keyframe if pending_seq.is_some() && kf_ready => {
+                            break Some((b"OK".to_vec(), pending_seq));
                         }
-                        PublisherWait::Keyframe if pending_keyframe => break Some(b"OK".to_vec()),
                         _ => {}
                     }
                     tokio::select! {
                         biased;
                         _ = tx.stopped() => break None,
-                        changed = signal.changed() => { changed?; pending_keyframe = true; }
+                        changed = signal.changed() => { changed?; }
                         changed = changes.changed(), if matches!(request, PublisherWait::VideoUpdate { .. }) => changed?,
+                        _ = tokio::time::sleep_until(next_kf_at.unwrap_or_else(Instant::now)), if pending_seq.is_some() && !kf_ready => {}
                     }
                 };
-                let Some(reply) = reply else { continue };
+                let Some((reply, emitted_seq)) = reply else {
+                    continue;
+                };
                 let delivered = timeout(control::IO_TIMEOUT, async {
                     tx.write_all(&reply).await?;
                     tx.finish()?;
                     Ok::<_, anyhow::Error>(tx.stopped().await?.is_none())
                 })
                 .await;
-                if matches!(delivered, Ok(Ok(true))) {
-                    pending_keyframe = false;
+                if matches!(delivered, Ok(Ok(true)))
+                    && let Some(seq) = emitted_seq
+                {
+                    kf_signal.mark_satisfied(seq);
+                    last_keyframe_delivered = Some(Instant::now());
                 }
             }
             Ok(())
@@ -521,18 +774,29 @@ impl Membership<'_> {
                         self.room.remove(track, self.id);
                     }
                     if frames {
-                        self.room.bandwidth.lock().unwrap().watch(
-                            self.id,
-                            self.viewer,
-                            self.room.channel,
-                            &next,
-                        );
+                        let desired = {
+                            let mut bw = self.room.bandwidth.lock().unwrap();
+                            bw.watch(self.id, self.viewer, self.room.channel, &next);
+                            self.room.desired_slots_for(&bw, &next)
+                        };
+                        grow_slot_capacity(&self.slot_capacity, &self.frame_slots, desired);
                     }
                     for &track in next.iter().filter(|t| !current.contains(t)) {
-                        self.room
-                            .add(track, connection, frames, &self.frame_slots, None);
+                        self.room.add(
+                            track,
+                            connection,
+                            frames,
+                            &self.frame_slots,
+                            &self.wait_slots,
+                            &self.slot_capacity,
+                            None,
+                            self.counted,
+                        );
                     }
                     *current = next;
+                    if let Some(hook) = &self.on_subscribe {
+                        hook(current);
+                    }
                     true
                 }
                 (Role::Watch(tracks) | Role::WatchFrames(tracks), [control::KEYFRAME, track]) => {
@@ -562,18 +826,6 @@ impl Membership<'_> {
                 }
                 (
                     Role::PublishFrames(track) | Role::PublishVideo(track),
-                    [control::NEXT_KEYFRAME_TARGET, rate @ ..],
-                ) if rate.len() == 4 => {
-                    let requested = u32::from_be_bytes(rate.try_into()?);
-                    match requests.try_send((tx, PublisherWait::KeyframeTarget(*track, requested)))
-                    {
-                        Ok(()) => continue,
-                        Err(e) => tx = e.into_inner().0,
-                    }
-                    false
-                }
-                (
-                    Role::PublishFrames(track) | Role::PublishVideo(track),
                     [control::NEXT_VIDEO_UPDATE, rates @ ..],
                 ) if rates.len() == 8 => {
                     let request = PublisherWait::VideoUpdate {
@@ -586,6 +838,32 @@ impl Membership<'_> {
                         Err(e) => tx = e.into_inner().0,
                     }
                     false
+                }
+                (
+                    Role::PublishFrames(track) | Role::PublishVideo(track),
+                    [control::VIEWER_HINT],
+                ) => {
+                    let direct = self.room.subscribers[*track as usize]
+                        .load().iter().any(|s| s.direct_viewer);
+                    let (grant, gateway) = {
+                        let mut bw = self.room.bandwidth.lock().unwrap();
+                        let grant = bw.allocation(self.room.channel, *track).map_or(0, |a| a.effective_kbps);
+                        (grant, bw.gateway.upgrade())
+                    };
+                    // Browser watch legs otherwise probe only from rates already
+                    // delivered, so a raised grant would climb one probe at a time.
+                    if let Some(gateway) = &gateway {
+                        gateway.note_relayed_grant(self.room.channel, *track, grant);
+                    }
+                    let hint = downstream_hint(direct, || {
+                        gateway?.viewer_hint(self.room.channel, *track)
+                    });
+                    // A viewer hint is advisory. A cancelled read must not tear
+                    // down the publisher or hold up its keyframe requests.
+                    if let Ok(Ok(())) = timeout(Duration::from_millis(250), tx.write_all(&hint.to_be_bytes())).await {
+                        let _ = tx.finish();
+                    }
+                    continue;
                 }
                 (
                     Role::PublishFrames(track) | Role::PublishVideo(track),
@@ -618,14 +896,20 @@ async fn relay_frames(
     track: u8,
     room: &Room,
     encoded: bool,
+    keyframe_signal: Option<Arc<KeyframeSignal>>,
 ) -> Result<()> {
     let mut reads = JoinSet::new();
     let mut writes = JoinSet::new();
-    let mut dropped = 0u64;
+    let mut kf_batches: HashMap<u64, KeyframeForwardBatch> = HashMap::new();
+    let mut read_drops = 0u64;
+    let mut full_drops = 0u64;
+    let mut delivery_drops = 0u64;
     let mut received = 0u64;
     let mut accepting = true;
     let mut next_keyframe_request = Instant::now() + KEYFRAME_RETRY;
     let mut repair_loss = false;
+    let mut track_slots_target = DEFAULT_IN_FLIGHT_SLOTS;
+    let mut next_slot_check = Instant::now();
     while accepting || !reads.is_empty() || !writes.is_empty() {
         tokio::select! {
             result = connection.accept_uni(), if accepting && reads.len() < 8 => {
@@ -645,7 +929,10 @@ async fn relay_frames(
             Some(result) = reads.join_next(), if !reads.is_empty() => {
                 let (data, deadline, frame_id) = result?;
                 let Ok(data) = data else {
-                    dropped += 1;
+                    read_drops += 1;
+                    if let Some(m) = room.metrics {
+                        m.inc_relay_read_drops();
+                    }
                     if encoded {
                         for target in room.subscribers[track as usize].load().iter().filter(|s| s.frames) {
                             repair_loss |= target.startup.loss(frame_id);
@@ -654,17 +941,60 @@ async fn relay_frames(
                     continue;
                 };
                 received += 1;
+                let now = Instant::now();
+                if now >= next_slot_check {
+                    next_slot_check = now + Duration::from_secs(1);
+                    let req = room.bandwidth.lock().unwrap().requested(room.channel, track);
+                    track_slots_target = in_flight_slots(req, 1);
+                }
                 let keyframe = if encoded { frame::video_keyframe(&data) } else { None };
+                let track_kf = keyframe == Some(true) && keyframe_signal.is_some();
+                // Snapshot requested generation BEFORE loading subscribers so any
+                // subscriber that joined and incremented `requested <= kf_snap`
+                // is guaranteed to be included in `subscribers` below.
+                let kf_snap = if track_kf {
+                    keyframe_signal.as_ref().and_then(|s| s.pending()).unwrap_or(0)
+                } else {
+                    0
+                };
+                let kf_batch = (track_kf && kf_snap > 0).then_some(frame_id);
+                let subscribers = room.subscribers[track as usize].load();
                 let mut needs_keyframe = false;
-                for target in room.subscribers[track as usize].load().iter().filter(|s| s.frames) {
-                    match target.forward(&data, deadline, keyframe, frame_id, &mut writes) {
-                        Forward::Queued => {}
-                        Forward::NeedsKeyframe => needs_keyframe = true,
+                let mut kf_queued = 0usize;
+                let mut kf_failed = false;
+                for target in subscribers.iter().filter(|s| s.frames) {
+                    if target.slot_capacity.load(Ordering::Relaxed) < track_slots_target {
+                        target.grow_slots(track_slots_target);
+                    }
+                    match target.forward(&data, deadline, keyframe, frame_id, &mut writes, kf_batch) {
+                        Forward::Queued => {
+                            if kf_batch.is_some() {
+                                kf_queued += 1;
+                            }
+                        }
+                        Forward::NeedsKeyframe => {
+                            needs_keyframe = true;
+                            if kf_batch.is_some() {
+                                kf_failed = true;
+                            }
+                        }
                         Forward::Full => {
-                            dropped += 1;
+                            full_drops += 1;
+                            if let Some(m) = room.metrics {
+                                m.inc_relay_full_drops();
+                            }
                             repair_loss |= encoded && target.startup.loss(frame_id);
+                            if kf_batch.is_some() {
+                                kf_failed = true;
+                            }
                         }
                     }
+                }
+                if let Some(batch_id) = kf_batch
+                    && kf_queued > 0
+                    && !kf_failed
+                {
+                    kf_batches.insert(batch_id, KeyframeForwardBatch::new(kf_snap, kf_queued));
                 }
                 // If the first keyframe was lost on either leg, a new viewer
                 // may receive no video at all. Retry even without viewer feedback.
@@ -675,9 +1005,29 @@ async fn relay_frames(
                 }
             }
             Some(result) = writes.join_next(), if !writes.is_empty() => {
-                let (sent, check_repair) = result?;
-                if sent.is_err() {
-                    dropped += 1;
+                let (sent, check_repair, kf_batch) = result?;
+                let ok = sent.is_ok();
+                if !ok {
+                    delivery_drops += 1;
+                    if let Some(m) = room.metrics {
+                        m.inc_relay_delivery_drops();
+                    }
+                }
+                if let Some(batch_id) = kf_batch
+                    && let Some(batch) = kf_batches.get_mut(&batch_id)
+                {
+                    match batch.complete(ok) {
+                        BatchOutcome::Pending => {}
+                        BatchOutcome::Succeeded(seq) => {
+                            kf_batches.remove(&batch_id);
+                            if let Some(signal) = &keyframe_signal {
+                                signal.mark_satisfied(seq);
+                            }
+                        }
+                        BatchOutcome::Failed => {
+                            kf_batches.remove(&batch_id);
+                        }
+                    }
                 }
                 repair_loss |= check_repair;
             }
@@ -697,9 +1047,9 @@ async fn relay_frames(
             }
         }
     }
+    let dropped = read_drops + full_drops + delivery_drops;
     eprintln!(
-        "track={track} frames_received={received} frame_read_or_delivery_failures={}",
-        dropped
+        "track={track} frames_received={received} frame_read_or_delivery_failures={dropped} (read={read_drops} full={full_drops} delivery={delivery_drops})"
     );
     Ok(())
 }
@@ -723,6 +1073,7 @@ async fn serve_peer(
                 &connection,
                 role,
                 Viewer::Calibration(connection.stable_id()),
+                false,
             )?)
         };
         Ok::<_, anyhow::Error>((send, membership))
@@ -762,11 +1113,13 @@ async fn serve_peer(
 
 pub(crate) async fn run_session(
     connection: &Connection,
-    mut membership: Membership<'_>,
+    mut membership: Membership,
 ) -> Result<()> {
-    let room = membership.room;
+    let room = membership.room.clone();
     let result = async {
         let role = membership.role.clone();
+        let server_muted = membership.server_muted.clone();
+        let keyframe_signal = membership.keyframe.as_ref().map(|(signal, _)| signal.clone());
         let media = async {
             match &role {
                 Role::Publish(track) => {
@@ -778,6 +1131,12 @@ pub(crate) async fn run_session(
                             "invalid packet"
                         );
                         packets += 1;
+                        if server_muted
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Acquire))
+                        {
+                            continue;
+                        }
                         for target in room.subscribers[*track as usize].load().iter() {
                             if let Some((source, video)) = &target.bound_audio
                                 && (source.stable_id() != connection.stable_id() || video.as_ref().is_some_and(|v| v.close_reason().is_some())) {
@@ -794,7 +1153,14 @@ pub(crate) async fn run_session(
                     Ok(())
                 }
                 Role::PublishFrames(track) | Role::PublishVideo(track) =>
-                    relay_frames(connection, *track, room, matches!(role, Role::PublishVideo(_))).await,
+                    relay_frames(
+                        connection,
+                        *track,
+                        &room,
+                        matches!(role, Role::PublishVideo(_)),
+                        keyframe_signal,
+                    )
+                    .await,
                 Role::Watch(_) | Role::WatchFrames(_) => tokio::select! {
                     _ = connection.closed() => Ok(()),
                     Ok(_) = connection.read_datagram() => bail!("subscriber sent media"),
@@ -865,6 +1231,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_watchers_are_not_throttled_by_a_lone_browser() {
+        assert_eq!(downstream_hint(true, || Some(2_000)), 0);
+        assert_eq!(downstream_hint(false, || Some(2_000)), 2_000);
+        assert_eq!(downstream_hint(false, || None), 0);
+    }
+
+    #[test]
     fn repairs_follow_the_affected_subscriptions_latest_reference() {
         let recipient = Startup::default();
         assert!(!recipient.loss(1));
@@ -884,5 +1257,55 @@ mod tests {
         assert!(!recipient.take_repair());
         assert!(recipient.loss(9));
         assert!(recipient.take_repair());
+    }
+
+    #[test]
+    fn keyframe_signal_clears_coalesced_duplicate_after_forward_and_preserves_later_retries() {
+        let (signal, mut rx) = KeyframeSignal::new();
+        assert_eq!(signal.pending(), None);
+
+        // Viewer 1 requests a keyframe and the publisher receives it immediately.
+        signal.request();
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        let first_seq = signal.pending().expect("first request pending");
+        signal.mark_satisfied(first_seq);
+        assert_eq!(signal.pending(), None);
+
+        // Viewer 2 requests during the 500 ms cooldown before the keyframe arrives.
+        signal.request();
+        let dup_seq = signal.pending().expect("second request coalesced");
+        assert_eq!(dup_seq, 2);
+
+        // Publisher's keyframe arrives and snapshots `requested == 2` before
+        // forwarding to both viewers; once both writes succeed, the coalesced
+        // duplicate is cleared so no redundant 500 ms request fires.
+        let snap = signal.snapshot();
+        assert_eq!(snap, 2);
+        signal.mark_satisfied(snap);
+        assert_eq!(signal.pending(), None);
+
+        // A retry arriving AFTER that keyframe snapshot (e.g. lost on downlink)
+        // advances `requested` past `satisfied` and MUST be preserved.
+        signal.request();
+        assert_eq!(signal.pending(), Some(3));
+        // Late completion of an older snapshot cannot erase the newer retry.
+        signal.mark_satisfied(snap);
+        assert_eq!(signal.pending(), Some(3));
+    }
+
+    #[test]
+    fn keyframe_forward_batch_requires_all_subscribers_to_succeed() {
+        let mut ok_batch = KeyframeForwardBatch::new(7, 2);
+        assert_eq!(ok_batch.complete(true), BatchOutcome::Pending);
+        assert_eq!(ok_batch.complete(true), BatchOutcome::Succeeded(7));
+
+        let mut partial_fail = KeyframeForwardBatch::new(9, 2);
+        assert_eq!(partial_fail.complete(true), BatchOutcome::Pending);
+        assert_eq!(partial_fail.complete(false), BatchOutcome::Failed);
+
+        let mut early_fail = KeyframeForwardBatch::new(11, 2);
+        assert_eq!(early_fail.complete(false), BatchOutcome::Pending);
+        assert_eq!(early_fail.complete(true), BatchOutcome::Failed);
     }
 }

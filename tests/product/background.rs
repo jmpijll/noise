@@ -89,14 +89,25 @@ async fn exercise(mode: NativeTransport) -> Result<()> {
     };
     tokio::try_join!(store.sync(&login, None), live, age_during_upload)?;
     assert_eq!(store.outbox(&login)?[0]["state"], "review");
-    assert_eq!(
-        store.history(&login, accounts::GENERAL_TEXT, 0)?["messages"],
-        json!([])
+    let before_msgs = store.history(&login, accounts::GENERAL_TEXT, 0)?;
+    assert!(
+        before_msgs["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["kind"] == "join"),
+        "{before_msgs}"
     );
     store.sync(&login, Some(queued)).await?;
     let messages = store.history(&login, accounts::GENERAL_TEXT, 0)?;
-    assert_eq!(messages["messages"].as_array().unwrap().len(), 1);
-    let attachment = messages["messages"][0]["attachments"][0]["attachment_id"]
+    let sent_msgs: Vec<_> = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m.get("kind").is_none())
+        .collect();
+    assert_eq!(sent_msgs.len(), 1);
+    let attachment = sent_msgs[0]["attachments"][0]["attachment_id"]
         .as_str()
         .context("missing attachment")?;
     let downloaded = root.path().join("download.bin");
@@ -108,7 +119,16 @@ async fn exercise(mode: NativeTransport) -> Result<()> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    assert_eq!((largest, count), (8192, data.len().div_ceil(8192)));
+    // B-14 / W1: uploads stay at full 64 KiB chunks during live calls (paced
+    // per member by `NOISE_UPLOAD_KBPS`), while legacy `download_chunk` keeps
+    // its 8 KiB live-call cap below.
+    assert_eq!(
+        (largest, count),
+        (
+            noise_relay::history::MAX_CHUNK_BYTES,
+            data.len().div_ceil(noise_relay::history::MAX_CHUNK_BYTES)
+        )
+    );
     let get = || json!({"op":"download_chunk","channel_id":accounts::GENERAL_TEXT,"attachment_id":attachment});
     let response = ok(owner.call(Some(&session), "history", get()).await?);
     assert_eq!(response["next_offset"], 8192);

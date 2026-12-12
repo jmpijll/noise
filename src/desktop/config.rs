@@ -1,5 +1,5 @@
-//! Persistent configuration, server bookmarks, legacy profile migration, and
-//! Windows startup registry integration for the Noise Rust desktop shell.
+//! Persistent configuration, server bookmarks, and Windows startup registry
+//! integration for the Noise Rust desktop shell.
 
 use std::{
     fs,
@@ -8,6 +8,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +33,25 @@ pub struct DesktopPrefs {
     pub ptt_vk: u32,
     #[serde(default = "default_ptt_label")]
     pub ptt_label: String,
+    /// Global mute: a key and `hotkeys::MOD_*` bits (WP9 desktop contract).
+    #[serde(default = "default_mute_vk")]
+    pub mute_vk: u32,
+    #[serde(default = "default_combo_mods")]
+    pub mute_mods: u32,
+    #[serde(default = "default_mute_label")]
+    pub mute_label: String,
+    /// Global deafen, as mute.
+    #[serde(default = "default_deafen_vk")]
+    pub deafen_vk: u32,
+    #[serde(default = "default_combo_mods")]
+    pub deafen_mods: u32,
+    #[serde(default = "default_deafen_label")]
+    pub deafen_label: String,
+    /// Native audio ducking attenuation while remote speakers talk (0, 20, or 50).
+    #[serde(default)]
+    pub duck_percent: u8,
+    #[serde(default)]
+    pub game_overlay: super::overlay::Corner,
 }
 
 fn default_true() -> bool {
@@ -46,6 +66,26 @@ fn default_ptt_label() -> String {
     "Right Alt".to_owned()
 }
 
+fn default_mute_vk() -> u32 {
+    super::hotkeys::DEFAULT_MUTE.0
+}
+
+fn default_deafen_vk() -> u32 {
+    super::hotkeys::DEFAULT_DEAFEN.0
+}
+
+fn default_combo_mods() -> u32 {
+    super::hotkeys::DEFAULT_MUTE.1
+}
+
+fn default_mute_label() -> String {
+    super::hotkeys::combo_label(super::hotkeys::DEFAULT_MUTE)
+}
+
+fn default_deafen_label() -> String {
+    super::hotkeys::combo_label(super::hotkeys::DEFAULT_DEAFEN)
+}
+
 impl Default for DesktopPrefs {
     fn default() -> Self {
         Self {
@@ -55,6 +95,14 @@ impl Default for DesktopPrefs {
             ptt_enabled: false,
             ptt_vk: default_ptt_vk(),
             ptt_label: default_ptt_label(),
+            mute_vk: default_mute_vk(),
+            mute_mods: default_combo_mods(),
+            mute_label: default_mute_label(),
+            deafen_vk: default_deafen_vk(),
+            deafen_mods: default_combo_mods(),
+            deafen_label: default_deafen_label(),
+            duck_percent: 0,
+            game_overlay: super::overlay::Corner::Off,
         }
     }
 }
@@ -68,6 +116,9 @@ pub struct DesktopConfig {
     pub last_server: Option<String>,
     #[serde(default)]
     pub prefs: DesktopPrefs,
+    /// Where the window was when Noise last hid or quit (rc.3 F-15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<super::placement::Placement>,
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -87,6 +138,10 @@ pub fn config_path() -> PathBuf {
     app_data_dir().join("desktop.json")
 }
 
+pub fn duck_recovery_path() -> PathBuf {
+    app_data_dir().join("duck-recovery.json")
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -96,109 +151,492 @@ pub fn now_unix() -> u64 {
 
 /// Normalize a user-supplied server host, URL, or invite link into a valid
 /// Noise web client URL (`https://<host>/client/` + optional `#pin.invite`).
+/// Uses the WHATWG URL parser so IPv6 literals, port bounds (rejecting `:0`),
+/// and userinfo rejections are handled consistently with [`url_origin`].
 pub fn normalize_server_url(raw: &str) -> Option<(String, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
-    let with_scheme = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+    let with_scheme = if let Some((scheme, _)) = trimmed.split_once("://") {
+        let lower = scheme.to_ascii_lowercase();
+        if lower != "https" && lower != "http" {
+            return None;
+        }
         trimmed.to_owned()
-    } else if trimmed.starts_with("127.0.0.1") || trimmed.starts_with("localhost") {
-        format!("http://{trimmed}")
     } else {
-        format!("https://{trimmed}")
+        // Reject non-http(s) scheme-like prefixes (e.g. `javascript:alert(1)`)
+        // while allowing bare `host:port` and `[ipv6]:port` inputs.
+        let authority_part = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some(rest) = authority_part.strip_prefix('[') {
+            let (addr, after) = rest.split_once(']')?;
+            let is_loopback = addr
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+            if !after.is_empty() && !after.starts_with(':') {
+                return None;
+            }
+            if is_loopback {
+                format!("http://{trimmed}")
+            } else {
+                format!("https://{trimmed}")
+            }
+        } else {
+            if let Some((_, after_colon)) = authority_part.split_once(':')
+                && (after_colon.is_empty() || !after_colon.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
+            let host_part = authority_part
+                .split_once(':')
+                .map_or(authority_part, |(h, _)| h)
+                .to_ascii_lowercase();
+            let is_loopback = host_part == "localhost"
+                || host_part
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if is_loopback {
+                format!("http://{trimmed}")
+            } else {
+                format!("https://{trimmed}")
+            }
+        }
     };
 
-    let (before_frag, fragment) = match with_scheme.split_once('#') {
-        Some((l, r)) => (l, Some(r)),
-        None => (with_scheme.as_str(), None),
+    let mut parsed = url::Url::parse(&with_scheme).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.port() == Some(0) {
+        return None;
+    }
+    let host = parsed.host()?;
+    let is_loopback = match &host {
+        url::Host::Domain(d) => {
+            if d.is_empty()
+                || !d
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return None;
+            }
+            d.eq_ignore_ascii_case("localhost")
+        }
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
     };
-    let (scheme, rest) = before_frag.split_once("://")?;
-    let scheme_l = scheme.to_ascii_lowercase();
-    if scheme_l != "https" && scheme_l != "http" {
+    if parsed.scheme() == "http" && !is_loopback {
         return None;
     }
-    let (authority, path) = match rest.split_once('/') {
-        Some((a, p)) => (a, format!("/{p}")),
-        None => (rest, String::new()),
+    let authority = match parsed.port() {
+        Some(port) => format!("{}:{port}", parsed.host_str()?),
+        None => parsed.host_str()?.to_owned(),
     };
-    if authority.is_empty() {
-        return None;
+    let path = parsed.path();
+    if path.is_empty() || path == "/" || path == "/client" {
+        parsed.set_path("/client/");
     }
-    let (host_only, port_opt) = match authority.split_once(':') {
-        Some((h, p)) => (h.to_ascii_lowercase(), Some(p)),
-        None => (authority.to_ascii_lowercase(), None),
-    };
-    if host_only.is_empty()
-        || !host_only
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    {
-        return None;
+    parsed.set_query(None);
+    if parsed.fragment().is_some_and(str::is_empty) {
+        parsed.set_fragment(None);
     }
-    if let Some(p) = port_opt
-        && p.parse::<u16>().is_err()
-    {
-        return None;
-    }
-    if scheme_l == "http" && host_only != "127.0.0.1" && host_only != "localhost" {
-        return None;
-    }
-    let client_path = if path.is_empty() || path == "/" {
-        "/client/".to_owned()
-    } else if path == "/client" {
-        "/client/".to_owned()
-    } else {
-        path
-    };
-    let mut url = format!("{scheme_l}://{authority}{client_path}");
-    if let Some(frag) = fragment
-        && !frag.is_empty()
-    {
-        url.push('#');
-        url.push_str(frag);
-    }
-    Some((url, authority.to_owned()))
+    Some((parsed.to_string(), authority))
 }
 
-/// Extract origin (`scheme://authority`) from a URL for trust checks.
-pub fn url_origin(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() {
+/// Extract canonical origin (`scheme://host[:port]`) from an HTTP(S) URL for trust checks.
+/// Uses the WHATWG URL parser so userinfo (`http://127.0.0.1:@evil.example/`) and
+/// default ports (`:80` / `:443`) cannot spoof or split origins.
+pub fn url_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return None;
     }
-    Some(format!("{}://{}", scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
+    Some(url.origin().ascii_serialization())
+}
+
+/// Whether `page_url` is the built-in Noise launcher (`http(s)://noise.localhost`).
+pub fn is_launcher_origin(page_url: &str) -> bool {
+    matches!(
+        url_origin(page_url).as_deref(),
+        Some("http://noise.localhost" | "https://noise.localhost")
+    )
+}
+
+/// Why the saved settings could not be used as they were, or why a change
+/// could not be written (rc.9). Shown by the launcher (`getState`:
+/// `settingsProblem`) and kept in the desktop log.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigProblem {
+    /// `missing` (replaced from the last good copy), `unreadable`,
+    /// `malformed`, or `save-failed`.
+    pub kind: &'static str,
+    pub detail: String,
+    /// Where the original file was kept, when a copy was made.
+    pub preserved: Option<String>,
+    /// What the settings in use came from: `backup` (the last good copy),
+    /// `partial` (what could be read from the damaged file) or `defaults`.
+    pub restored_from: Option<&'static str>,
+    /// Nothing is written until Noise starts again: the original could not
+    /// be kept, so writing would replace it.
+    pub saving_paused: bool,
+}
+
+/// Why `desktop.json` could not be read as it is.
+#[derive(Debug)]
+pub enum ReadError {
+    Missing,
+    /// It is there but could not be read (permissions, a lock held by
+    /// another program, a disk error).
+    Unreadable(std::io::Error),
+    /// It was read but is not valid settings (cut short, not JSON, or an
+    /// unexpected shape). `bytes` is the file as read.
+    Malformed { bytes: Vec<u8>, error: String },
+}
+
+/// The settings to start with, and what happened (`DesktopConfig::recover_from`).
+#[derive(Debug)]
+pub struct Loaded {
+    pub config: DesktopConfig,
+    pub problem: Option<ConfigProblem>,
+    /// Write `config` to the settings file: it was missing, or the
+    /// damaged original was kept elsewhere first.
+    pub write: bool,
+}
+
+/// The copy of the last settings file that read back correctly, made before
+/// each save replaces it.
+pub fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+
+/// Saving is paused for this run (`ConfigProblem::saving_paused`).
+static SAVING_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The settings problem the launcher shows, if any.
+static PROBLEM: std::sync::Mutex<Option<ConfigProblem>> = std::sync::Mutex::new(None);
+
+/// The current settings problem, if any.
+pub fn problem() -> Option<ConfigProblem> {
+    PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_problem(problem: Option<ConfigProblem>) {
+    *PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = problem;
+}
+
+// Preserve recovery information even if the next save fails.
+fn note_save(result: Option<&std::io::Error>) {
+    let mut guard = PROBLEM.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(problem) = guard.as_mut().filter(|p| p.kind != "save-failed") {
+        const PREFIX: &str = "\nCould not save your latest changes. ";
+        if let Some(i) = problem.detail.find(PREFIX) {
+            problem.detail.truncate(i);
+        }
+        if let Some(error) = result {
+            problem.detail.push_str(&format!("{PREFIX}{error}"));
+        }
+    } else {
+        *guard = result.map(|error| ConfigProblem {
+            kind: "save-failed",
+            detail: format!("Noise for Windows could not save your settings: {error}"),
+            preserved: None,
+            restored_from: None,
+            saving_paused: SAVING_PAUSED.load(std::sync::atomic::Ordering::SeqCst),
+        });
+    }
+}
+
+/// Archive the damaged file or pre-recovery backup without overwriting
+/// an earlier copy. Verify it before allowing another settings save.
+fn preserve_copy(path: &Path, bytes: &[u8], kind: &str, now: u64) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("desktop.json");
+    for n in 0..100u32 {
+        let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+        let copy = path.with_file_name(format!("{name}.{kind}-{now}{suffix}"));
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&copy) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            let _ = fs::remove_file(&copy);
+            return Err(e);
+        }
+        if fs::read(&copy)? != bytes {
+            return Err(std::io::Error::other("the copy of the settings file did not read back"));
+        }
+        return Ok(copy);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many copies of damaged settings"))
+}
+
+/// What can still be read from a settings file of an unexpected shape:
+/// each saved server, preference and the window placement that is valid on
+/// its own. `None` when it is not a JSON object at all.
+fn salvage(bytes: &[u8]) -> Option<DesktopConfig> {
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) else {
+        return None;
+    };
+    let mut cfg = DesktopConfig::default();
+    if let Some(Value::Array(list)) = map.get("servers") {
+        cfg.servers = list
+            .iter()
+            .filter_map(|s| serde_json::from_value::<SavedServer>(s.clone()).ok())
+            .filter(|s| url_origin(&s.url).is_some())
+            .collect();
+    }
+    // Only a server that was itself read back may be the one reopened (it
+    // is trusted for navigation).
+    cfg.last_server = map
+        .get("lastServer")
+        .and_then(Value::as_str)
+        .filter(|last| {
+            let origin = url_origin(last);
+            origin.is_some() && cfg.servers.iter().any(|s| url_origin(&s.url) == origin)
+        })
+        .map(str::to_owned);
+    if let Some(Value::Object(prefs)) = map.get("prefs")
+        && let Ok(mut merged) = serde_json::to_value(&cfg.prefs)
+    {
+        for (key, value) in prefs {
+            let mut trial = merged.clone();
+            trial[key.as_str()] = value.clone();
+            if serde_json::from_value::<DesktopPrefs>(trial.clone()).is_ok() {
+                merged = trial;
+            }
+        }
+        cfg.prefs = serde_json::from_value(merged).unwrap_or_default();
+    }
+    cfg.window = map.get("window").and_then(|w| serde_json::from_value(w.clone()).ok());
+    cfg.prefs.duck_percent = super::ducking::sanitize_duck_percent(cfg.prefs.duck_percent);
+    Some(cfg)
 }
 
 impl DesktopConfig {
+    /// Read the settings file, telling a missing file from one that could
+    /// not be read and one that is damaged.
+    pub fn read_from(path: &Path) -> Result<Self, ReadError> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ReadError::Missing),
+            Err(e) => return Err(ReadError::Unreadable(e)),
+        };
+        match serde_json::from_slice::<DesktopConfig>(&bytes) {
+            Ok(mut cfg) => {
+                cfg.prefs.duck_percent = super::ducking::sanitize_duck_percent(cfg.prefs.duck_percent);
+                Ok(cfg)
+            }
+            Err(error) => Err(ReadError::Malformed {
+                bytes,
+                error: error.to_string(),
+            }),
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Option<Self> {
+        Self::read_from(path).ok()
+    }
+
+    /// The settings to start with (rc.9). Only a missing file is replaced
+    /// outright. A damaged one is first kept beside it, then Noise starts
+    /// with what could be read from it, or the last good copy, or the
+    /// defaults. One that cannot be read is left alone and nothing is saved
+    /// this run. Reads `path` and its backup; writes nothing but the copy
+    /// of a damaged file.
+    pub fn recover_from(path: &Path, now: u64) -> Loaded {
+        let backup = || Self::read_from(&backup_path(path)).ok();
+        match Self::read_from(path) {
+            Ok(config) => Loaded { config, problem: None, write: false },
+            Err(ReadError::Missing) => match backup() {
+                // A replacement cut short, or the file was removed: the last
+                // good copy is still there.
+                Some(config) => Loaded {
+                    config,
+                    problem: Some(ConfigProblem {
+                        kind: "missing",
+                        detail: "Your settings file was missing. Noise restored the last good copy.".to_owned(),
+                        preserved: None,
+                        restored_from: Some("backup"),
+                        saving_paused: false,
+                    }),
+                    write: true,
+                },
+                None => Loaded { config: Self::default(), problem: None, write: true },
+            },
+            Err(ReadError::Unreadable(error)) => {
+                let (config, from) = backup().map_or_else(|| (Self::default(), "defaults"), |c| (c, "backup"));
+                Loaded {
+                    config,
+                    problem: Some(ConfigProblem {
+                        kind: "unreadable",
+                        detail: format!(
+                            "Noise could not read your settings file ({error}). It was left as it is, and changes are not saved until Noise starts again."
+                        ),
+                        preserved: Some(path.display().to_string()),
+                        restored_from: Some(from),
+                        saving_paused: true,
+                    }),
+                    write: false,
+                }
+            }
+            Err(ReadError::Malformed { bytes, error }) => {
+                let mut kept = preserve_copy(path, &bytes, "damaged", now);
+                let salvaged = salvage(&bytes);
+                let (config, from) = match (salvaged, backup()) {
+                    // Nothing of the server list survived: the last good
+                    // copy has more.
+                    (Some(partial), Some(good)) if partial.servers.is_empty() && !good.servers.is_empty() => (good, "backup"),
+                    (Some(partial), Some(good)) => {
+                        // The next normal save rotates .bak. Archive it first if
+                        // it contains servers absent from the damaged list.
+                        // Don't re-authorize a possibly removed server.
+                        if good.servers.iter().any(|old| !partial.servers.iter().any(|s| s.url == old.url)) {
+                            kept = kept.and_then(|damaged| {
+                                let previous = fs::read(backup_path(path))?;
+                                preserve_copy(path, &previous, "before-recovery", now)?;
+                                Ok(damaged)
+                            });
+                        }
+                        (partial, "partial")
+                    }
+                    (Some(partial), None) => (partial, "partial"),
+                    (None, Some(good)) => (good, "backup"),
+                    (None, None) => (Self::default(), "defaults"),
+                };
+                let (preserved, saving_paused, detail) = match &kept {
+                    Ok(copy) => (
+                        Some(copy.display().to_string()),
+                        false,
+                        format!("Your settings file was damaged ({error}). Noise kept a copy and restored what it could."),
+                    ),
+                    Err(copy_error) => (
+                        None,
+                        true,
+                        format!(
+                            "Your settings file was damaged ({error}) and Noise could not preserve all settings copies ({copy_error}). It was left as it is, and changes are not saved until Noise starts again."
+                        ),
+                    ),
+                };
+                Loaded {
+                    config,
+                    problem: Some(ConfigProblem {
+                        kind: "malformed",
+                        detail,
+                        preserved,
+                        restored_from: Some(from),
+                        saving_paused,
+                    }),
+                    write: kept.is_ok(),
+                }
+            }
+        }
+    }
+
+    // An upgraded RC8 profile may have no backup until its first edit.
+    // Seed it without rewriting or normalizing the original settings.
+    fn seed_backup(path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let backup = backup_path(path);
+        if backup.try_exists()? {
+            return Ok(());
+        }
+        let bytes = fs::read(path)?;
+        serde_json::from_slice::<DesktopConfig>(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(backup).map_err(|e| e.error)?;
+        Ok(())
+    }
+
     pub fn load() -> Self {
         let path = config_path();
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(mut cfg) = serde_json::from_str::<DesktopConfig>(&raw)
-        {
-            cfg.prefs.launch_on_startup = is_launch_on_startup_enabled();
-            return cfg;
+        let loaded = Self::recover_from(&path, now_unix());
+        let mut cfg = loaded.config;
+        if let Some(problem) = &loaded.problem {
+            super::log::line("config", &format!("{} ({:?})", problem.detail, problem.preserved));
+            if problem.saving_paused {
+                SAVING_PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
-        let mut cfg = DesktopConfig::default();
+        if loaded.problem.is_none() && !loaded.write
+            && let Err(error) = Self::seed_backup(&path)
+        {
+            super::log::line("config", &format!("could not seed the settings backup: {error}"));
+        }
+        set_problem(loaded.problem);
         cfg.prefs.launch_on_startup = is_launch_on_startup_enabled();
-        cfg.migrate_legacy_servers(&app_data_dir());
-        let _ = cfg.save();
+        if loaded.write
+            && let Err(e) = cfg.save()
+        {
+            super::log::line("config", &format!("could not write the settings file: {e}"));
+        }
         cfg
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let path = config_path();
+    /// Write the settings atomically (a temporary file, flushed, then
+    /// renamed over the old one). The old file is first copied to
+    /// `backup_path` when it reads back as valid settings, so a damaged
+    /// file never replaces the last good copy.
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let write_flushed = |tmp: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            let mut file = fs::File::create(tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()
+        };
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &path)
+        let backup_tmp = path.with_extension("json.bak.tmp");
+        let result = (|| {
+            write_flushed(&tmp, json.as_bytes())?;
+            // Never truncate the previous backup in place. If the disk fills
+            // while staging it, both existing copies remain available.
+            let previous = match fs::read(path) {
+                Ok(old) => serde_json::from_slice::<DesktopConfig>(&old).is_ok().then_some(old),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            let backup = backup_path(path);
+            if previous.is_some() || !backup.try_exists()? {
+                write_flushed(&backup_tmp, previous.as_deref().unwrap_or(json.as_bytes()))?;
+                fs::rename(&backup_tmp, backup)?;
+            }
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+            let _ = fs::remove_file(backup_tmp);
+        }
+        result
     }
 
+    /// Save to the settings file, unless saving is paused for this run
+    /// (`ConfigProblem::saving_paused`). A failure is shown in the launcher.
+    pub fn save(&self) -> std::io::Result<()> {
+        let result = if SAVING_PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(std::io::Error::other(
+                "saving is paused because the settings file could not be read or kept; restart Noise to try again",
+            ))
+        } else {
+            self.save_to(&config_path())
+        };
+        note_save(result.as_ref().err());
+        result
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // Public API signature kept stable.
     pub fn upsert_server(&mut self, url: String, name: Option<String>) -> SavedServer {
         let origin = url_origin(&url).unwrap_or_else(|| url.clone());
         let clean_name = name
@@ -253,14 +691,28 @@ impl DesktopConfig {
         }
     }
 
-    pub fn is_trusted_origin(&self, page_url: &str) -> bool {
+    pub fn is_saved_server_origin(&self, page_url: &str) -> bool {
         let Some(origin) = url_origin(page_url) else {
             return false;
         };
+        self.servers
+            .iter()
+            .any(|s| url_origin(&s.url).as_deref() == Some(origin.as_str()))
+    }
+
+    pub fn is_trusted_origin(&self, page_url: &str) -> bool {
+        let Ok(url) = url::Url::parse(page_url) else {
+            return false;
+        };
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return false;
+        }
+        let origin = url.origin().ascii_serialization();
         if origin == "http://noise.localhost"
             || origin == "https://noise.localhost"
-            || origin.starts_with("http://127.0.0.1:")
-            || origin.starts_with("http://localhost:")
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+                && url.port().is_some())
         {
             return true;
         }
@@ -269,47 +721,43 @@ impl DesktopConfig {
             .any(|s| url_origin(&s.url).as_deref() == Some(origin.as_str()))
     }
 
-    /// Best-effort migration of server hostnames from legacy WinForms v1.3.x profiles.
-    fn migrate_legacy_servers(&mut self, dir: &Path) {
-        let profiles = dir.join("profiles");
-        let Ok(entries) = fs::read_dir(&profiles) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            let Some(server) = val
-                .get("server")
-                .and_then(|v| v.as_str())
-                .or_else(|| val.get("host").and_then(|v| v.as_str()))
-            else {
-                continue;
-            };
-            // Legacy QUIC host strings look like `noise.example.com:47990`; web runs on HTTPS 443.
-            let host_only = server.split(':').next().unwrap_or(server).trim();
-            if host_only.is_empty()
-                || host_only == "127.0.0.1"
-                || host_only == "localhost"
-                || host_only.parse::<std::net::IpAddr>().is_ok()
-            {
-                continue;
-            }
-            if let Some((url, name)) = normalize_server_url(host_only) {
-                self.upsert_server(url, Some(name));
-            }
+    /// Whether `page_url` is both trusted AND matches the currently open
+    /// target (`active_url`: the launcher when on the launcher, or the active
+    /// server's exact origin when a server is open).
+    pub fn is_active_trusted_origin(&self, page_url: &str, active_url: &str) -> bool {
+        if is_launcher_origin(active_url) {
+            return is_launcher_origin(page_url);
         }
+        let Some(page_origin) = url_origin(page_url) else {
+            return false;
+        };
+        let Some(active_origin) = url_origin(active_url) else {
+            return false;
+        };
+        page_origin == active_origin && self.is_trusted_origin(page_url)
+    }
+
+    /// Whether top-level WebView navigation to `target_url` is permitted:
+    /// `about:blank`, a `blob:` URL owned by a trusted origin, any trusted
+    /// origin (launcher, loopback dev server, or saved server), or the
+    /// configured `last_server` origin.
+    pub fn is_allowed_navigation(&self, target_url: &str) -> bool {
+        if target_url == "about:blank" {
+            return true;
+        }
+        if let Some(inner) = target_url.strip_prefix("blob:") {
+            return self.is_trusted_origin(inner);
+        }
+        if self.is_trusted_origin(target_url) {
+            return true;
+        }
+        self.last_server
+            .as_deref()
+            .and_then(url_origin)
+            .is_some_and(|last| url_origin(target_url).as_deref() == Some(last.as_str()))
     }
 }
 
-#[cfg(windows)]
 pub fn is_launch_on_startup_enabled() -> bool {
     use windows::Win32::System::Registry::{
         HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -335,12 +783,6 @@ pub fn is_launch_on_startup_enabled() -> bool {
     }
 }
 
-#[cfg(not(windows))]
-pub fn is_launch_on_startup_enabled() -> bool {
-    false
-}
-
-#[cfg(windows)]
 pub fn set_launch_on_startup(enable: bool) {
     use windows::Win32::System::Registry::{
         HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
@@ -375,9 +817,6 @@ pub fn set_launch_on_startup(enable: bool) {
     }
 }
 
-#[cfg(not(windows))]
-pub fn set_launch_on_startup(_enable: bool) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,12 +838,39 @@ mod tests {
         // Disallow plaintext HTTP for remote hosts
         assert!(normalize_server_url("http://evil.example.com").is_none());
         assert!(normalize_server_url("javascript:alert(1)").is_none());
+
+        // IPv6 literals (remote HTTPS and loopback HTTP)
+        let (u4, n4) = normalize_server_url("https://[2001:db8::1]/client/").unwrap();
+        assert_eq!(u4, "https://[2001:db8::1]/client/");
+        assert_eq!(n4, "[2001:db8::1]");
+
+        let (u5, n5) = normalize_server_url("[2001:db8::1]:8443").unwrap();
+        assert_eq!(u5, "https://[2001:db8::1]:8443/client/");
+        assert_eq!(n5, "[2001:db8::1]:8443");
+
+        let (u6, n6) = normalize_server_url("[::1]:8080/#pin.inv").unwrap();
+        assert_eq!(u6, "http://[::1]:8080/client/#pin.inv");
+        assert_eq!(n6, "[::1]:8080");
+
+        // Reject port 0, userinfo, non-loopback HTTP IPv6, and bad schemes
+        for bad in [
+            "noise.example.com:0",
+            "https://noise.example.com:0/client/",
+            "http://127.0.0.1:0",
+            "[::1]:0",
+            "https://user:pass@noise.example.com/client/",
+            "http://[2001:db8::1]:8080/client/",
+            "ftp://noise.example.com/client/",
+        ] {
+            assert!(normalize_server_url(bad).is_none(), "must reject {bad}");
+        }
     }
 
     #[test]
     fn trusted_origin_checks_saved_servers_and_launcher() {
         let mut cfg = DesktopConfig::default();
         assert!(cfg.is_trusted_origin("http://noise.localhost/"));
+        assert!(cfg.is_trusted_origin("http://[::1]:8080/client/"));
         assert!(!cfg.is_trusted_origin("https://noise.example.com/client/"));
         cfg.upsert_server(
             "https://noise.example.com/client/#pin.inv".into(),
@@ -413,6 +879,304 @@ mod tests {
         assert_eq!(cfg.servers.len(), 1);
         assert_eq!(cfg.servers[0].url, "https://noise.example.com/client/");
         assert!(cfg.is_trusted_origin("https://noise.example.com/client/"));
+        assert!(cfg.is_trusted_origin("https://noise.example.com:443/client/"));
         assert!(!cfg.is_trusted_origin("https://other.example.com/client/"));
+
+        // Userinfo tricks must never spoof localhost/127.0.0.1 trust.
+        for bad in [
+            "http://127.0.0.1:@evil.example/",
+            "http://127.0.0.1:8080@evil.example/",
+            "http://localhost:@evil.example/",
+            "http://localhost:80@evil.example/",
+            "http://noise.localhost@evil.example/",
+            "http://127.0.0.1:notaport/",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+        ] {
+            assert!(!cfg.is_trusted_origin(bad), "must reject {bad}");
+            assert!(!cfg.is_allowed_navigation(bad), "must block navigation to {bad}");
+        }
+
+        // Active-origin enforcement: an inactive saved server or unrelated
+        // localhost service must not pass while another server is active.
+        cfg.upsert_server("https://second.example.com/client/".into(), None);
+        assert!(cfg.is_active_trusted_origin(
+            "https://noise.example.com/client/",
+            "https://noise.example.com/client/"
+        ));
+        assert!(!cfg.is_active_trusted_origin(
+            "https://second.example.com/client/",
+            "https://noise.example.com/client/"
+        ));
+        assert!(!cfg.is_active_trusted_origin(
+            "http://127.0.0.1:9999/",
+            "https://noise.example.com/client/"
+        ));
+        assert!(!cfg.is_active_trusted_origin(
+            "http://noise.localhost/",
+            "https://noise.example.com/client/"
+        ));
+        assert!(cfg.is_active_trusted_origin(
+            "http://noise.localhost/",
+            "http://noise.localhost/"
+        ));
+        assert!(cfg.is_active_trusted_origin(
+            "https://noise.localhost/",
+            "http://noise.localhost/"
+        ));
+        assert!(cfg.is_allowed_navigation("about:blank"));
+        assert!(cfg.is_allowed_navigation("blob:https://noise.example.com/uuid"));
+        assert!(!cfg.is_allowed_navigation("blob:https://evil.example/uuid"));
+    }
+
+    #[test]
+    fn duck_percent_defaults_to_off_persists_atomically_and_sanitizes_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+
+        let mut cfg = DesktopConfig::default();
+        assert_eq!(cfg.prefs.duck_percent, 0);
+
+        cfg.prefs.duck_percent = 50;
+        cfg.save_to(&path).unwrap();
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let loaded = DesktopConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.prefs.duck_percent, 50);
+
+        // Corrupt / unsupported value on disk sanitizes back to Off (0).
+        fs::write(&path, r#"{"prefs":{"duckPercent":33}}"#).unwrap();
+        let sanitized = DesktopConfig::load_from(&path).unwrap();
+        assert_eq!(sanitized.prefs.duck_percent, 0);
+
+        // Legacy config without duckPercent defaults to Off (0).
+        fs::write(&path, r#"{"prefs":{"globalHotkeys":true}}"#).unwrap();
+        let legacy = DesktopConfig::load_from(&path).unwrap();
+        assert_eq!(legacy.prefs.duck_percent, 0);
+    }
+
+    fn saved(cfg: &mut DesktopConfig, host: &str) {
+        cfg.upsert_server(format!("https://{host}/client/"), Some(host.to_owned()));
+    }
+
+    #[test]
+    fn first_launch_after_upgrade_keeps_original_profile_and_seeds_backup_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let original = br#"{ "servers": [], "prefs": { "duckPercent": 33 } }"#;
+        fs::write(&path, original).unwrap();
+        DesktopConfig::seed_backup(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::write(&path, "{}").unwrap();
+        DesktopConfig::seed_backup(&path).unwrap();
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), original);
+    }
+
+    /// RC9 audit 6: a truncated file is never replaced by defaults. The
+    /// original is kept beside it and the last good copy is used.
+    #[test]
+    fn a_truncated_settings_file_is_kept_and_the_last_good_copy_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let mut cfg = DesktopConfig::default();
+        saved(&mut cfg, "one.example");
+        cfg.save_to(&path).unwrap();
+        saved(&mut cfg, "two.example");
+        cfg.save_to(&path).unwrap();
+        // The backup is the file as it was before the last save.
+        assert_eq!(DesktopConfig::load_from(&backup_path(&path)).unwrap().servers.len(), 1);
+
+        let full = fs::read(&path).unwrap();
+        let cut = &full[..full.len() / 2];
+        fs::write(&path, cut).unwrap();
+        let loaded = DesktopConfig::recover_from(&path, 1234);
+        let problem = loaded.problem.expect("reported");
+        assert_eq!(problem.kind, "malformed");
+        assert_eq!(problem.restored_from, Some("backup"));
+        assert!(!problem.saving_paused);
+        assert_eq!(loaded.config.servers.len(), 1);
+        assert!(loaded.write, "the original was kept, so the restored settings may be written");
+        let copy = PathBuf::from(problem.preserved.unwrap());
+        assert_eq!(fs::read(&copy).unwrap(), cut, "the damaged original is kept byte for byte");
+        assert_eq!(fs::read(&path).unwrap(), cut, "recover_from itself writes nothing over it");
+
+        // A second damaged start keeps a second copy, never replacing the first.
+        let again = DesktopConfig::recover_from(&path, 1234);
+        let second = PathBuf::from(again.problem.unwrap().preserved.unwrap());
+        assert_ne!(second, copy);
+        assert_eq!(fs::read(&copy).unwrap(), cut);
+    }
+
+    /// RC9 audit 6: an unexpected shape keeps every valid server and pref.
+    #[test]
+    fn a_settings_file_of_an_unexpected_shape_keeps_what_is_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let raw = r#"{
+            "servers": [
+                {"url": "https://keep.example/client/", "name": "Keep", "lastUsed": 5},
+                {"url": 42, "name": "Broken"},
+                {"url": "https://also.example/client/", "name": "Also", "lastUsed": "soon"},
+                {"url": "not a url", "name": "Junk", "lastUsed": 1}
+            ],
+            "lastServer": "https://keep.example/client/",
+            "prefs": {"minimizeToTray": false, "pttVk": "right alt", "duckPercent": 20, "pttLabel": "Mouse 4"},
+            "window": "maximised"
+        }"#;
+        fs::write(&path, raw).unwrap();
+        let loaded = DesktopConfig::recover_from(&path, 7);
+        let problem = loaded.problem.unwrap();
+        assert_eq!((problem.kind, problem.restored_from), ("malformed", Some("partial")));
+        let cfg = loaded.config;
+        assert_eq!(cfg.servers.len(), 1);
+        assert_eq!(cfg.servers[0].name, "Keep");
+        assert_eq!(cfg.last_server.as_deref(), Some("https://keep.example/client/"));
+        assert!(!cfg.prefs.minimize_to_tray);
+        assert_eq!(cfg.prefs.ptt_vk, DesktopPrefs::default().ptt_vk, "an invalid key falls back alone");
+        assert_eq!(cfg.prefs.ptt_label, "Mouse 4");
+        assert_eq!(cfg.prefs.duck_percent, 20);
+        assert!(cfg.window.is_none());
+        assert_eq!(fs::read_to_string(problem.preserved.unwrap()).unwrap(), raw);
+
+        // A reopened server that was not itself read back is not trusted.
+        fs::write(&path, r#"{"servers": "oops", "lastServer": "https://evil.example/client/"}"#).unwrap();
+        let cfg = DesktopConfig::recover_from(&path, 8).config;
+        assert!(cfg.servers.is_empty() && cfg.last_server.is_none());
+        assert!(!cfg.is_allowed_navigation("https://evil.example/client/"));
+    }
+
+    #[test]
+    fn partial_recovery_keeps_the_complete_backup_through_later_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let mut cfg = DesktopConfig::default();
+        saved(&mut cfg, "one.example");
+        saved(&mut cfg, "two.example");
+        cfg.save_to(&path).unwrap();
+        let original = fs::read(backup_path(&path)).unwrap();
+        let mut damaged: Value = serde_json::from_slice(&original).unwrap();
+        damaged["servers"][1]["url"] = Value::Null;
+        fs::write(&path, damaged.to_string()).unwrap();
+        let loaded = DesktopConfig::recover_from(&path, 12);
+        assert!(loaded.write);
+        assert_eq!(loaded.config.servers.len(), 1);
+        assert!(!loaded.config.is_allowed_navigation(&cfg.servers[1].url));
+        loaded.config.save_to(&path).unwrap();
+        loaded.config.save_to(&path).unwrap();
+        assert_eq!(fs::read(dir.path().join("desktop.json.before-recovery-12")).unwrap(), original);
+    }
+
+    #[test]
+    fn a_damaged_file_whose_servers_are_lost_prefers_the_last_good_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let mut cfg = DesktopConfig::default();
+        saved(&mut cfg, "one.example");
+        cfg.save_to(&path).unwrap();
+        cfg.save_to(&path).unwrap();
+        fs::write(&path, r#"{"servers": {"bad": true}}"#).unwrap();
+        let loaded = DesktopConfig::recover_from(&path, 9);
+        assert_eq!(loaded.problem.unwrap().restored_from, Some("backup"));
+        assert_eq!(loaded.config.servers.len(), 1);
+        // Not even JSON, and no backup: the defaults, the original kept.
+        let other = dir.path().join("other.json");
+        fs::write(&other, b"\xff\xfe garbage").unwrap();
+        let loaded = DesktopConfig::recover_from(&other, 9);
+        let problem = loaded.problem.unwrap();
+        assert_eq!(problem.restored_from, Some("defaults"));
+        assert!(problem.preserved.is_some());
+        assert!(loaded.config.servers.is_empty());
+    }
+
+    /// Only a missing file is set up afresh; a missing file with a last good
+    /// copy (a replacement cut short) gets that copy back.
+    #[test]
+    fn only_a_missing_file_is_initialised() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let fresh = DesktopConfig::recover_from(&path, 1);
+        assert!(fresh.problem.is_none() && fresh.write);
+        assert!(!path.exists(), "recover_from writes nothing itself");
+
+        let mut cfg = DesktopConfig::default();
+        saved(&mut cfg, "one.example");
+        cfg.save_to(&path).unwrap();
+        cfg.save_to(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let back = DesktopConfig::recover_from(&path, 2);
+        assert_eq!(back.problem.unwrap().restored_from, Some("backup"));
+        assert_eq!(back.config.servers.len(), 1);
+        assert!(back.write);
+
+        let valid = DesktopConfig::recover_from(&backup_path(&path), 3);
+        assert!(valid.problem.is_none() && !valid.write, "a valid file is used as it is");
+    }
+
+    /// A settings file that cannot be read is left alone and saving pauses.
+    #[test]
+    fn an_unreadable_settings_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file should be: reading it fails, and it
+        // is not "missing".
+        let path = dir.path().join("desktop.json");
+        fs::create_dir(&path).unwrap();
+        assert!(matches!(DesktopConfig::read_from(&path), Err(ReadError::Unreadable(_))));
+        let loaded = DesktopConfig::recover_from(&path, 1);
+        let problem = loaded.problem.unwrap();
+        assert_eq!(problem.kind, "unreadable");
+        assert!(problem.saving_paused && !loaded.write);
+        assert!(path.is_dir());
+    }
+
+    /// A save that fails (a read-only file, no room for the temporary file)
+    /// leaves the old settings as they were, and no temporary file behind.
+    #[test]
+    fn a_failed_save_leaves_the_old_settings_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let mut cfg = DesktopConfig::default();
+        saved(&mut cfg, "one.example");
+        cfg.save_to(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), before);
+        let blocked = path.with_extension("json.bak.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(DesktopConfig::default().save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), before);
+        fs::remove_dir(blocked).unwrap();
+
+        // The temporary file cannot be made.
+        let tmp = path.with_extension("json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        saved(&mut cfg, "two.example");
+        assert!(cfg.save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir(&tmp).unwrap();
+
+        // The settings file is read-only. Whether or not this Windows
+        // replaces it, the file is never left half written: it is either
+        // the old settings or the new ones, and no temporary file remains.
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut perms = original.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+        let result = cfg.save_to(&path);
+        fs::set_permissions(&path, original).unwrap();
+        let now = DesktopConfig::read_from(&path).unwrap();
+        match result {
+            Ok(()) => assert_eq!(now.servers.len(), 2),
+            Err(_) => assert_eq!(fs::read(&path).unwrap(), before),
+        }
+        assert!(!tmp.exists(), "no temporary file is left behind");
+
+        // An interrupted save (only the temporary file written) changes nothing.
+        let count = now.servers.len();
+        fs::write(&tmp, b"{\"servers\": [").unwrap();
+        assert_eq!(DesktopConfig::read_from(&path).unwrap().servers.len(), count);
+        saved(&mut cfg, "three.example");
+        cfg.save_to(&path).unwrap();
+        assert_eq!(DesktopConfig::read_from(&path).unwrap().servers.len(), 3);
     }
 }

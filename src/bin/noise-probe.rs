@@ -18,6 +18,9 @@ mod load;
 mod native;
 #[path = "probe/offline.rs"]
 mod offline;
+#[cfg(windows)]
+#[path = "probe/timer.rs"]
+mod timer;
 
 #[cfg(all(windows, feature = "native-nvidia", feature = "windows-capture"))]
 #[path = "probe/watch.rs"]
@@ -32,6 +35,16 @@ mod watch;
 ))]
 #[path = "probe/share_picker.rs"]
 mod share_picker;
+
+#[cfg(all(
+    windows,
+    feature = "windows-audio",
+    feature = "opus-audio",
+    feature = "native-nvidia",
+    feature = "windows-capture"
+))]
+#[path = "probe/share_native.rs"]
+mod share_native;
 
 fn packet(track: u8, sequence: u32) -> Bytes {
     let mut data = vec![track; 1024];
@@ -82,10 +95,13 @@ async fn main() -> Result<()> {
         feature = "native-nvidia",
         feature = "windows-capture"
     ))]
-    if let [cmd, rest @ ..] = args.as_slice()
-        && cmd == "share-picker"
-    {
-        return share_picker::run(rest).await;
+    if let [cmd, rest @ ..] = args.as_slice() {
+        if cmd == "share-native" {
+            return share_native::run(rest).await;
+        }
+        if cmd == "share-caps" {
+            return share_native::caps();
+        }
     }
     if let [cmd, rest @ ..] = args.as_slice()
         && cmd == "watch"

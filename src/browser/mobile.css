@@ -1,0 +1,662 @@
+/* ============================================================
+   PHONE LAYOUT AND WEB APP (UX work package 13; mockup `mobile`)
+   Phone rules key on body[data-layout="phone"] (below 700 px, shell.js);
+   mobile.mjs sets data-keyboard, data-call, data-call-here and
+   data-stream-fill, and --app-h, --app-w, --app-top and --app-left from the
+   visual viewport.
+   Wider layouts are untouched: the safe-area insets are 0 there.
+============================================================ */
+
+/* Installed on a phone (viewport-fit=cover): keep clear of the notch, the
+   rounded corners and the home bar. iOS draws white status text over the
+   top inset (black-translucent); light themes put a dark band behind it. */
+.workspace {
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+  box-shadow: inset 0 env(safe-area-inset-top, 0px) var(--status-band, transparent);
+}
+body[data-tone="light"] {
+  --status-band: var(--fg);
+}
+
+/* Banners: an update is ready (pwa.mjs), a call ended in the background
+   (mobile.mjs). */
+.app-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--sp-4) var(--sp-6);
+  padding: var(--sp-4) var(--sp-8);
+  background: var(--bg3);
+  border-bottom: 1px solid var(--line2);
+  color: var(--fg);
+  font-size: var(--fs-6);
+  font-weight: 500;
+  flex: none;
+}
+.app-banner[hidden] {
+  display: none;
+}
+body[data-layout="phone"] .app-banner :is(button, .chrome-btn) {
+  min-height: var(--tap);
+  min-width: var(--tap);
+}
+/* On any touch screen (a phone turned sideways is wider than the phone
+   layout): the banner's buttons and the soundboard's now-playing Stop stay
+   44 px. */
+@media (pointer: coarse) {
+  :is(.app-banner :is(button, .chrome-btn), .sb-stop-btn) {
+    min-height: var(--tap);
+    min-width: var(--tap);
+  }
+}
+/* A picker no taller than the visible part (zoomed in: app.mjs's
+   --pop-view-h) scrolls inside. */
+body[data-layout="phone"] .picker-popover {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+body[data-layout="phone"] #soundboard-popover .picker-head-row .chrome-btn,
+body[data-layout="phone"] .sb-stop-btn {
+  width: var(--tap);
+  height: var(--tap);
+  min-height: var(--tap);
+  min-width: var(--tap);
+}
+body[data-layout="phone"] #soundboard-popover .sb-clip-btn {
+  min-height: var(--tap);
+}
+
+/* Phone-only parts are absent elsewhere. */
+.call-pill,
+.hchip,
+.call-back,
+.room-count,
+.comp .compose-more {
+  display: none;
+}
+
+/* kb: the app fills the visual viewport, so the composer stays on top of
+   the on-screen keyboard (iOS scrolls the page; --app-top follows it) and,
+   zoomed in, inside the part of the page on screen. */
+body[data-layout="phone"] .workspace {
+  position: fixed;
+  top: var(--app-top, 0px);
+  left: var(--app-left, 0px);
+  width: var(--app-w, 100%);
+  height: var(--app-h, 100dvh);
+  min-height: 0;
+}
+body[data-layout="phone"][data-keyboard="open"] .workspace {
+  padding-bottom: 0;
+}
+/* With the keyboard open the chips fold into +, so the text field keeps its
+   width; + unfolds them until the keyboard closes. */
+body[data-layout="phone"][data-keyboard="open"] .comp:not([data-unfold]) :is(#attach, #emoji-btn, #gif-btn) {
+  display: none;
+}
+body[data-layout="phone"][data-keyboard="open"] .comp:not([data-unfold]) .compose-more {
+  display: grid;
+}
+
+/* Phone tap targets in the feed and the composer: the author's avatar and
+   name and the reaction chips keep their look with an invisible --tap hit
+   box (as the LIVE pill in live.css); the text field is at least --tap. */
+body[data-layout="phone"] :is(.post > .avatar.is-clickable, .post-who.is-clickable, .rx .reaction-chip) {
+  position: relative;
+}
+body[data-layout="phone"] .post > .avatar.is-clickable {
+  overflow: visible;
+}
+body[data-layout="phone"] .post > .avatar.is-clickable > img {
+  border-radius: inherit;
+}
+body[data-layout="phone"] :is(.post > .avatar.is-clickable, .post-who.is-clickable, .rx .reaction-chip)::after {
+  content: "";
+  position: absolute;
+  top: min(0px, calc((100% - var(--tap)) / 2));
+  bottom: min(0px, calc((100% - var(--tap)) / 2));
+  left: min(0px, calc((100% - var(--tap)) / 2));
+  right: min(0px, calc((100% - var(--tap)) / 2));
+}
+/* The feed as dense as the mockup's (mob .feed .msg): text runs to --feed-x
+   from the edge and starts right under the name line. Only the touch ⋯
+   (live.css .post-more, a --tap square at the line's top end) keeps its
+   corner: a float as tall as it puts the name line and the first lines
+   beside it, and a reply quote leaves it room. */
+body[data-layout="phone"] .post {
+  padding-right: var(--feed-x);
+}
+body[data-layout="phone"] .post-main > .post-head + .post-text {
+  margin-top: 0;
+}
+@media (hover: none) {
+  body[data-layout="phone"] .post:not(.has-rp) > .post-main::before {
+    content: "";
+    float: right;
+    width: calc(var(--tap) + var(--sp-3) + var(--sp-2) - var(--feed-x));
+    height: calc(var(--tap) + var(--sp-1) - var(--sp-1-5));
+  }
+  body[data-layout="phone"] .post.has-rp > .rp {
+    padding-right: calc(var(--tap) + var(--sp-3) + var(--sp-2) - var(--feed-x));
+  }
+}
+body[data-layout="phone"] #message {
+  min-height: var(--tap);
+}
+/* An attachment's file name (a download link) and its Remove: a --tap
+   row, the card's own padding taken back. */
+body[data-layout="phone"] .attachment-meta {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+body[data-layout="phone"] .attachment-meta a {
+  min-width: var(--tap);
+  line-height: var(--tap);
+}
+body[data-layout="phone"] .attachment-meta button {
+  min-width: var(--tap);
+  min-height: var(--tap);
+}
+
+/* vpill: the call above the composer, keyboard closed. */
+body[data-layout="phone"] .call-pill:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  height: var(--call-pill-h);
+  margin: 0 var(--sp-5) var(--sp-4);
+  padding: 0 var(--sp-3) 0 var(--sp-2);
+  border-radius: var(--r-3xl);
+  background: var(--bg3);
+  border: 1px solid var(--line2);
+  flex: none;
+}
+.call-pill-open {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--tap);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: 0 var(--sp-4);
+  border-radius: var(--r-xl);
+  text-align: left;
+}
+.call-pill-open .st {
+  min-width: 0;
+  line-height: var(--lh-tight);
+}
+.call-pill-open b {
+  display: block;
+  color: var(--green);
+  font-size: var(--fs-6);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.call-pill-open small {
+  display: block;
+  color: var(--fg3);
+  font-size: var(--fs-4);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.call-pill .ib {
+  width: var(--tap);
+  height: var(--tap);
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: var(--r-xl);
+  background: var(--bg4);
+  color: var(--fg);
+}
+.call-pill .ib:hover:not(:disabled) {
+  background: var(--bg5);
+}
+.call-pill .ib.is-off {
+  background: var(--red-soft);
+  color: var(--red);
+}
+.call-pill .ib.bad,
+.call-pill .ib.bad:hover:not(:disabled) {
+  background: var(--red);
+  color: var(--red-ink);
+}
+.call-pill .ib.bad:focus-visible {
+  outline-offset: 2px;
+}
+
+/* The header's actions on a phone (mockup mobile mph): Invite, for those
+   who may invite; Members and the rest under More. */
+#head-invite {
+  display: none;
+}
+body[data-layout="phone"] #head-invite:not([hidden]) {
+  display: inline-grid;
+}
+body[data-layout="phone"] #people-toggle {
+  display: none;
+}
+/* A voice room's header on a phone (mockup mhdr): back, the room and its
+   count, Invite. WP7's Layout and Pop out are not drawn there (the phone
+   lays the stage out itself: Focus while a stream is watched). */
+body[data-layout="phone"] :is(#voice-layout, #voice-pop):not([hidden]) {
+  display: none;
+}
+
+/* hchip: the call in the header while typing. */
+/* While typing, the header is the channel and the chip; the channel's
+   actions are back when the keyboard closes. */
+body[data-layout="phone"] .channel-head:has(.hchip:not([hidden])) :is(#head-actions, #head-more) {
+  display: none;
+}
+body[data-layout="phone"] .hchip:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  height: var(--tap);
+  min-width: var(--tap);
+  margin-left: auto;
+  padding: 0 var(--sp-6);
+  border-radius: var(--r-pill);
+  background: var(--green-soft);
+  color: var(--fg);
+  font-size: var(--fs-5);
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+.hchip:hover {
+  background: var(--green-soft);
+}
+.hchip-ping {
+  font-size: var(--fs-3);
+}
+.hchip-ping:empty {
+  display: none;
+}
+
+/* mhdr: on the call screen, back to the chat and who is in the room. */
+body[data-layout="phone"] .call-back:not([hidden]) {
+  display: inline-grid;
+  place-items: center;
+}
+body[data-layout="phone"][data-channel-kind="voice"] #nav-toggle,
+body[data-layout="phone"][data-channel-kind="voice"] #voice-chat-toggle,
+body[data-layout="phone"] #voice-chat-head {
+  display: none;
+}
+body[data-layout="phone"] .room-count:not([hidden]) {
+  display: inline;
+  color: var(--fg3);
+  font-size: var(--fs-5);
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------ the call screen (mvid)
+   WP7's stage is the call screen's body (room-media.css, the phone block:
+   the 16:9 picture flush at the top with LIVE, the name, the quality chip,
+   Stop watching, volume and fullscreen; the people's row; the dock at
+   52 × 48; the viewer bar). Here: the room's chat under the stage (also
+   without a stream), the two-stream pager, the fill and the keyboard. */
+body[data-layout="phone"] .stage-split.is-voice-chat {
+  flex-direction: column;
+}
+body[data-layout="phone"] #room-media:has(.voice-stage:not([hidden])) {
+  flex: none;
+  max-height: 64%;
+  overflow-y: auto;
+}
+body[data-layout="phone"] .stage-split.is-voice-chat > #room-media {
+  flex: none;
+}
+body[data-layout="phone"] .stage-split.is-voice-chat > .chat-panel {
+  position: static;
+  flex: 1 1 auto;
+  width: auto;
+  max-width: none;
+  min-height: 0;
+  border-left: 0;
+  border-top: 1px solid var(--line);
+  box-shadow: none;
+  background: var(--bg2);
+}
+
+/* In the call's Grid without the room's chat, the people fill the screen
+   above the dock (owner feedback round 1: the Grid fills the stage). */
+body[data-layout="phone"] .stage-split:not(.is-voice-chat) > #room-media:has(.voice-stage.is-grid-mode:not(.room-preview):not([hidden])) {
+  flex: 1 1 auto;
+  max-height: none;
+  overflow: hidden;
+}
+
+/* In the call without a stream (WP7's grid), the same column as WP7's
+   Focus one (room-media.css): the people, the room's chat, then the dock
+   at thumb height. */
+body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(.voice-stage.is-grid-mode:not(.room-preview)) > #room-media,
+body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(.voice-stage.is-grid-mode:not(.room-preview)) .voice-stage {
+  display: contents;
+}
+body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(.voice-stage.is-grid-mode:not(.room-preview)) .voice-stage-grid {
+  order: 1;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 64%;
+  overflow-y: auto;
+  padding: var(--sp-5);
+  /* Each person's 16:9 tile at its own height (a shorter row would let
+     the next tile cover this one's buttons); more people scroll. */
+  grid-auto-rows: max-content;
+  align-content: start;
+}
+/* Fitted (RoomMedia.fitGrid): the people keep the height their tiles were
+   sized for (--grid-budget at most), and the room's chat takes the rest. */
+body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(.voice-stage.is-grid-mode:not(.room-preview)) .voice-stage-grid[data-fit] {
+  flex-shrink: 0;
+  max-height: var(--grid-budget, 50%);
+}
+body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(.voice-stage.is-grid-mode:not(.room-preview)) .call-state {
+  order: 3;
+}
+body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(.voice-stage.is-grid-mode:not(.room-preview)) > .chat-panel {
+  order: 4;
+}
+body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(.voice-stage.is-grid-mode:not(.room-preview)) :is(.viewer-bar, .call-dock) {
+  order: 5;
+  margin-top: 0;
+}
+
+/* Another live person while one stream is watched: their Watch stays under
+   their name in the people row (44 px). WP7's Focus filmstrip drops it; on
+   a phone the call screen has no other way to a second stream. */
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant .tile-watch {
+  display: inline-flex;
+  position: static;
+  height: var(--tap);
+  padding: 0 var(--sp-6);
+}
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant .tile-watch kbd {
+  display: none;
+}
+
+/* Two or more streams upright (Focus): a pager (mobile.mjs's pager()), one
+   stream at a time in the single stream's 16:9 place, swiped or paged with
+   the 44 px previous and next over the picture's middle, "1/2" and a dot
+   per stream above its bottom buttons. The pager's overlay follows the
+   tiles and is pulled up over them (a full-width 16:9 box: its height is
+   56.25 % of the width, as a margin's percentage is). */
+body[data-layout="phone"][data-stream-pager] .voice-stage.is-stream-focus .media-tiles {
+  display: flex;
+  flex-direction: row;
+  gap: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x mandatory;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+body[data-layout="phone"][data-stream-pager] .voice-stage.is-stream-focus .media-tiles::-webkit-scrollbar {
+  display: none;
+}
+body[data-layout="phone"][data-stream-pager] .voice-stage.is-stream-focus .media-tile {
+  flex: 0 0 100%;
+  margin: 0;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+.stream-pager {
+  display: none;
+}
+body[data-layout="phone"][data-stream-pager] .stream-pager:not([hidden]) {
+  display: block;
+  position: relative;
+  z-index: 3;
+  order: 1;
+  flex: none;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  margin-top: -56.25%;
+  pointer-events: none;
+}
+.stream-pager .tile-tool {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: auto;
+}
+.stream-pager-prev {
+  left: var(--sp-4);
+}
+.stream-pager-next {
+  right: var(--sp-4);
+}
+.stream-pager .tile-tool:disabled {
+  opacity: 0.4;
+}
+.stream-pager-count {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--sp-4) + var(--tap) + var(--sp-3));
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-1) var(--sp-4);
+  border-radius: var(--r-pill, 999px);
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-line2);
+  color: var(--on-media);
+  font-size: var(--fs-3);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.stream-pager-dots {
+  display: inline-flex;
+  gap: var(--sp-2);
+}
+.stream-pager-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--on-media2);
+}
+.stream-pager-dot.is-on {
+  background: var(--on-media);
+}
+
+/* The pager's previous and next: 44 px glass buttons over the picture. */
+.tile-tool {
+  --focus: var(--media-focus);
+  width: var(--tap);
+  height: var(--tap);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: var(--r-xl);
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-line2);
+  color: var(--on-media);
+}
+.tile-tool:hover:not(:disabled) {
+  background: var(--glass-strong);
+  border-color: var(--on-media2);
+}
+/* Stop watching as the mockup's .ov.bl: 12 px in from the picture's left
+   and bottom (WP7 draws it first in the bottom-right row, at 8 px). */
+body[data-layout="phone"] .stream-picture .ov.br > .stream-stop {
+  position: absolute;
+  left: var(--sp-2);
+  bottom: var(--sp-2);
+}
+/* The picture's top on a phone: a long name gives way to the quality chip
+   (cut with an ellipsis), as WP7 does on a narrow desktop picture; 140 px
+   is the chip's room. */
+body[data-layout="phone"] .stream-picture .ov.tl {
+  max-width: calc(100% - 140px);
+}
+body[data-layout="phone"] .stream-picture .ov.tl .stream-who {
+  min-width: 0;
+  overflow: hidden;
+}
+/* The mockup's phone pill names the streamer only (mvid: <b>Mara</b>); the
+   title the host sends with room previews stays on wider pictures. */
+body[data-layout="phone"] .stream-picture .ov.tl .stream-who .stream-title {
+  display: none;
+}
+body[data-layout="phone"] .stream-picture .ov.tl .stream-who b {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+body[data-stream-fill="true"] #room-media .media-tile[data-fill="true"] .stream-picture .ov.tl {
+  max-width: calc(100% - 140px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+}
+/* A stream's volume (WP7's slider in the picture) opens over its button:
+   its right edge on the button's, so zoomed in around the button the
+   slider is in view with it. Fullscreen (and, filling the screen, the
+   switch) are to the button's right, 44 px each with the row's 6 px gap. */
+body[data-layout="phone"] .media-tile.show-volume .stream-picture .ov.bl:not([hidden]) {
+  --vol-after: 50px;
+  right: calc(var(--sp-4) + var(--vol-after));
+  /* A narrow picture (zoomed in, the app follows the part on screen): the
+     slider gives way, the panel stays inside it. */
+  max-width: calc(100% - 2 * var(--sp-4) - var(--vol-after));
+}
+body[data-layout="phone"] .media-tile.show-volume .stream-picture .vol {
+  min-width: 0;
+  max-width: 100%;
+}
+body[data-layout="phone"] .media-tile.show-volume .stream-picture .vol input[type="range"] {
+  flex: 0 1 120px;
+  min-width: var(--sp-8);
+}
+body[data-layout="phone"] .media-tile.show-volume .stream-picture:has(.tile-next:not([hidden])) .ov.bl:not([hidden]) {
+  --vol-after: 100px;
+}
+body[data-stream-fill="true"] #room-media .media-tile[data-fill="true"].show-volume .stream-picture .ov.bl:not([hidden]) {
+  right: calc(var(--sp-4) + env(safe-area-inset-right, 0px) + var(--vol-after));
+  bottom: calc(60px + env(safe-area-inset-bottom, 0px));
+  max-width: calc(100% - 2 * var(--sp-4) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - var(--vol-after));
+}
+/* The switch to the other watched stream (mobile.mjs, in the picture's
+   bottom-right buttons): only while one stream fills the screen. */
+.stream-picture .tile-next[hidden] {
+  display: none;
+}
+
+/* kb on the call screen: typing in the room's chat, the screen is the
+   mockup's typing state (header, chat, composer on the keyboard): the
+   stage and the call controls step aside until the keyboard closes (the
+   streams keep playing), so nothing covers the composer or Send.
+   Important: WP7's column (and the grid's above) lay the stage out
+   with display: contents. */
+body[data-layout="phone"][data-keyboard="open"] :is(#room-media, #voice-dock) {
+  display: none !important;
+}
+
+/* The channel drawer reads as the mockup's (mdrawer): the list inset 6 px
+   (mlist), channel and room rows at 15 px on their --tap height, and a
+   section heading (sec) whose --tap tall toggle centres its 12 px label
+   where the mockup's padding puts it, 14 px under the row above. */
+body[data-layout="phone"] .channels {
+  padding: var(--sp-3) max(0px, calc(var(--sp-3) - var(--side-sb, 0px))) var(--sp-3) var(--sp-3);
+}
+body[data-layout="phone"] .channels :is(.channel-section > button, .voice-channel) {
+  font-size: var(--fs-9);
+}
+body[data-layout="phone"] .channels .channel-section .sec {
+  padding: 0;
+}
+
+/* mctl is WP7's dock on the stage (room-media.css). Away from the call
+   screen the pill or the header chip stands for the call, so the
+   sidebar's voice panel is not shown on a phone; on the call screen it is
+   on the stage (room-media's on-stage: only its popovers). */
+body[data-layout="phone"]:not([data-call-here="true"]) #voice-dock,
+body[data-layout="phone"][data-nav-open="true"] #voice-dock {
+  display: none;
+}
+
+/* Push to talk on the call screen (Sol's eighth-round repro: Hold to talk
+   squeezed the row past 320 px): Hold to talk takes its own row above the
+   six (WP7 adds Go live), as wide as they are. */
+body[data-layout="phone"] .call-dock:not(.cross-call) .dockbar:has(> [data-action="hold-to-talk"]:not([hidden])) {
+  display: grid;
+  grid-template-columns: repeat(6, auto);
+  column-gap: clamp(6px, calc((var(--app-w, 100vw) - 328px) / 5), 12px);
+  row-gap: 8px;
+}
+body[data-layout="phone"] .call-dock:not(.cross-call) .dockbar > [data-action="hold-to-talk"] {
+  grid-row: 1;
+  grid-column: 1 / -1;
+  width: auto;
+  min-width: 0;
+  height: 44px;
+  border-radius: 12px;
+}
+
+/* A stream filling the screen: its Fullscreen button on a phone, or a phone
+   turned sideways while watching. One stream at a time (mobile.mjs picks
+   it, data-fill); the other is behind its switch. The picture covers the
+   whole screen, the notch, rounded corners and home bar included (the
+   workspace's insets no longer apply): its overlays keep clear of the
+   safe-area insets. */
+body[data-stream-fill="true"] #room-media .media-tile:not([data-fill="true"]),
+body[data-stream-fill="true"] #room-media .media-tile[data-fill="true"] .watched-preview-footer {
+  display: none;
+}
+body[data-stream-fill="true"] #room-media .media-tile[data-fill="true"] {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  width: auto;
+  height: auto;
+  margin: 0;
+  aspect-ratio: auto;
+  border: 0;
+  border-radius: 0;
+  background: var(--media-bg);
+}
+body[data-stream-fill="true"] #room-media .media-tile[data-fill="true"] .stream-picture {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+}
+body[data-stream-fill="true"] #room-media .media-tile[data-fill="true"] .stream-picture .ov.tl {
+  top: calc(var(--sp-4) + env(safe-area-inset-top, 0px));
+  left: calc(var(--sp-4) + env(safe-area-inset-left, 0px));
+}
+body[data-stream-fill="true"] #room-media .media-tile[data-fill="true"] .stream-picture .ov.tr {
+  top: env(safe-area-inset-top, 0px);
+  right: calc(var(--sp-4) + env(safe-area-inset-right, 0px));
+}
+body[data-stream-fill="true"] #room-media .media-tile[data-fill="true"] .stream-picture .ov.br {
+  left: calc(var(--sp-4) + env(safe-area-inset-left, 0px));
+  right: calc(var(--sp-4) + env(safe-area-inset-right, 0px));
+  bottom: calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
+}
+
+/* W17: on a phone the new-messages pill takes its own line under the feed
+   instead of floating over the text. */
+body[data-layout="phone"] .jump-present {
+  position: relative;
+  left: auto;
+  bottom: auto;
+  transform: none;
+  align-self: center;
+  flex: none;
+  margin: var(--sp-2) 0;
+}
+/* W5: the people's scrolling grid on a phone fades out at its edge, so a
+   cut row reads as more below, not as covered by the bar under it. */
+body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(.voice-stage.is-grid-mode:not(.room-preview)) .voice-stage-grid[data-fit=scroll] {
+  -webkit-mask-image: linear-gradient(#000 calc(100% - 18px), transparent);
+  mask-image: linear-gradient(#000 calc(100% - 18px), transparent);
+  padding-bottom: 18px;
+}

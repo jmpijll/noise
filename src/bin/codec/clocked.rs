@@ -73,14 +73,14 @@ struct Scene {
     track: u8,
 }
 
-fn marker(track: u8, seq: u16) -> u32 {
+pub(crate) fn marker_word(track: u8, seq: u16) -> u32 {
     let [hi, lo] = seq.to_be_bytes();
     let tag = 0xa0 | track;
     u32::from_be_bytes([tag, hi, lo, tag ^ hi ^ lo ^ 0x5a])
 }
 
 fn paint_marker(frame: &mut [u8], stride: usize, track: u8, seq: u32) {
-    let id = marker(track, seq as u16);
+    let id = marker_word(track, seq as u16);
     let (first, rest) = frame.split_at_mut(stride);
     for (index, cell) in first[..32 * CELL].chunks_exact_mut(CELL).enumerate() {
         cell.fill(if id & (1 << (31 - index)) == 0 {
@@ -121,7 +121,7 @@ pub(crate) fn decode_marker_word(value: u32) -> Option<(u8, u32)> {
     let [tag, hi, lo, _] = value.to_be_bytes();
     let track = tag & 0x0f;
     let seq = u16::from_be_bytes([hi, lo]);
-    (matches!(track, 1 | 2) && value == marker(track, seq)).then_some((track, u32::from(seq)))
+    (matches!(track, 1 | 2) && value == marker_word(track, seq)).then_some((track, u32::from(seq)))
 }
 
 impl Scene {
@@ -578,7 +578,7 @@ mod tests {
                 for cell in 0..32 {
                     bits = (bits << 1) | u32::from(image[WIDTH * 8 + cell * CELL + 8] > 128);
                 }
-                assert_eq!(bits, marker(track, seq as u16));
+                assert_eq!(bits, marker_word(track, seq as u16));
                 let mut patch: Vec<_> = image
                     .chunks_exact(WIDTH)
                     .take(CELL)

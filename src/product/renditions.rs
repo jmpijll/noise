@@ -2,6 +2,7 @@ use std::{
     collections::HashSet,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -15,7 +16,7 @@ use tokio::{
     time::Instant,
 };
 
-use super::{Live, Product, access};
+use super::{Live, Product, access, access_with_perms};
 use crate::{accounts, identity, rendition, transport};
 
 pub(super) use crate::client::publish::{VideoColor as Color, VideoFormat as Format};
@@ -87,7 +88,7 @@ pub(super) struct Service {
     ffmpeg: PathBuf,
     detection: std::sync::Mutex<Detection>,
     upstream: LocalHost,
-    jobs: Mutex<Vec<Job>>,
+    jobs: Arc<Mutex<Vec<Job>>>,
 }
 
 type DetectionResult = Option<Result<rendition::Backend, (Instant, String)>>;
@@ -148,8 +149,16 @@ struct LocalHost {
 }
 
 impl Service {
-    pub(super) fn from_env(operator_addr: SocketAddr, directory: &Path) -> Result<Option<Self>> {
-        let Some(binary) = std::env::var_os("NOISE_RENDITION_FFMPEG") else {
+    /// `ffmpeg` (tests) replaces `NOISE_RENDITION_FFMPEG`.
+    pub(super) fn from_env(
+        operator_addr: SocketAddr,
+        directory: &Path,
+        ffmpeg: Option<PathBuf>,
+    ) -> Result<Option<Self>> {
+        let Some(binary) = ffmpeg
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("NOISE_RENDITION_FFMPEG"))
+        else {
             return Ok(None);
         };
         let ffmpeg = PathBuf::from(binary);
@@ -174,8 +183,38 @@ impl Service {
                 endpoint,
                 operator_addr,
             },
-            jobs: Mutex::default(),
+            jobs: Arc::default(),
         }))
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.upstream
+            .endpoint
+            .close(5u8.into(), b"server stopping");
+        let detection_task = {
+            let guard = self
+                .detection
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.task.abort();
+            guard.task.abort_handle()
+        };
+        detection_task.abort();
+        let drained: Vec<Job> = {
+            let mut jobs = self.jobs.lock().await;
+            std::mem::take(&mut *jobs)
+        };
+        for job in &drained {
+            job.task.abort();
+        }
+        // Dropping each `Job` aborts its task; await completion with a short
+        // bound so no rendition task outlives `serve_until`.
+        let _ = tokio::time::timeout(Duration::from_millis(500), async move {
+            for mut job in drained {
+                let _ = (&mut job.task).await;
+            }
+        })
+        .await;
     }
 }
 
@@ -198,9 +237,10 @@ impl LocalHost {
 }
 
 /// The rendition admission path holds the jobs lock while joining its local
-/// publisher. Always acquire it before the product admission/change lock.
+/// publisher. Always acquire it before `read_jobs` and the product `changes`
+/// lock (global lock order: `renditions.jobs -> read_jobs -> changes -> live`).
 pub(super) async fn update_source_format(
-    product: &Product,
+    product: &Arc<Product>,
     session: Option<String>,
     channel: i64,
     source: crate::client::playback::Publication,
@@ -213,81 +253,94 @@ pub(super) async fn update_source_format(
         accounts::Denied::InvalidInput("format")
     );
     let mut jobs = match product.renditions.as_ref() {
-        Some(service) => Some(service.jobs.lock().await),
+        Some(service) => Some(service.jobs.clone().lock_owned().await),
         None => None,
     };
-    let _changes = product.changes.lock().await;
-    let token = session.clone();
+    let prod = product.clone();
     product
-        .with_db(move |db| access(db, &token, channel))
-        .await?;
-    let mut peers = product.live.lock().unwrap();
-    let publisher = peers
-        .values_mut()
-        .find(|p| {
-            p.channel == channel
-                && p.track == Some((source.track, "video"))
-                && p.generation == source.generation
-                && p.connection.close_reason().is_none()
-        })
-        .ok_or(accounts::Denied::InvalidInput("source_unavailable"))?;
-    ensure!(
-        publisher.session == session
-            && publisher.codec == Some("av1")
-            && publisher.rendition_of.is_none(),
-        accounts::Denied::Forbidden
-    );
-    let previous = publisher
-        .format
-        .ok_or(accounts::Denied::InvalidInput("format"))?;
-    ensure!(
-        previous.color == format.color && previous.fps == format.fps,
-        accounts::Denied::InvalidInput("format")
-    );
-    if previous != format {
-        let id = publisher.connection.stable_id();
-        publisher.format = Some(format);
-        let mut retained = HashSet::new();
-        if let Some(jobs) = jobs.as_mut() {
-            jobs.retain(|job| {
-                if job.source_id != id {
-                    return true;
-                }
-                let Ok(output) = job.spec.output_for(format) else {
-                    return false;
-                };
-                let Some(worker) = peers.values_mut().find(|p| {
-                    p.source_registration == Some(id)
-                        && p.track == Some((job.track, "video"))
+        .with_read_db(move |db| {
+            let _changes = prod.lock_changes();
+            access(db, &session, channel)?;
+            let mut peers = prod.live.lock().unwrap();
+            let publisher = peers
+                .values_mut()
+                .find(|p| {
+                    p.channel == channel
+                        && p.track == Some((source.track, "video"))
+                        && p.generation == source.generation
                         && p.connection.close_reason().is_none()
-                }) else {
-                    return false;
-                };
-                let revision = job.geometry.borrow().revision.wrapping_add(1);
-                if job
-                    .geometry
-                    .send(geometry(format, output, revision))
-                    .is_err()
-                {
-                    return false;
+                })
+                .ok_or(accounts::Denied::InvalidInput("source_unavailable"))?;
+            ensure!(
+                publisher.session == session
+                    && publisher.codec == Some("av1")
+                    && publisher.rendition_of.is_none(),
+                accounts::Denied::Forbidden
+            );
+            let previous = publisher
+                .format
+                .ok_or(accounts::Denied::InvalidInput("format"))?;
+            // The colour is fixed for the publication; the geometry and the
+            // frame rate may change (a quality change while live, rc.3 F-01).
+            ensure!(
+                previous.color == format.color,
+                accounts::Denied::InvalidInput("format")
+            );
+            if previous != format {
+                let id = publisher.connection.stable_id();
+                publisher.format = Some(format);
+                let mut retained = HashSet::new();
+                if let Some(jobs) = jobs.as_mut() {
+                    jobs.retain(|job| {
+                        if job.source_id != id {
+                            return true;
+                        }
+                        let Ok(output) = job.spec.output_for(format) else {
+                            return false;
+                        };
+                        let Some(worker) = peers.values_mut().find(|p| {
+                            p.source_registration == Some(id)
+                                && p.track == Some((job.track, "video"))
+                                && p.connection.close_reason().is_none()
+                        }) else {
+                            return false;
+                        };
+                        let revision = job.geometry.borrow().revision.wrapping_add(1);
+                        if job
+                            .geometry
+                            .send(geometry(format, output, revision))
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        worker.format = Some(output);
+                        retained.insert(worker.connection.stable_id());
+                        true
+                    });
                 }
-                worker.format = Some(output);
-                retained.insert(worker.connection.stable_id());
-                true
-            });
-        }
-        for worker in peers.values().filter(|p| {
-            p.source_registration == Some(id)
-                && p.rendition_of == Some(source.track)
-                && p.track.is_some()
-                && !retained.contains(&p.connection.stable_id())
-        }) {
-            worker
-                .connection
-                .close(0u8.into(), b"rendition tier unavailable after resize");
-        }
-    }
-    Ok(json!({"source":source,"format":format}))
+                for worker in peers.values().filter(|p| {
+                    p.source_registration == Some(id)
+                        && p.rendition_of == Some(source.track)
+                        && p.track.is_some()
+                        && !retained.contains(&p.connection.stable_id())
+                }) {
+                    worker
+                        .connection
+                        .close(0u8.into(), b"rendition tier unavailable after resize");
+                }
+                drop(peers);
+                // Streaming v1: the root's and its retained renditions'
+                // advertised geometry changed on the same generation.
+                if prod.streaming.is_some()
+                    && let Some(preview) = &prod.preview
+                {
+                    preview.streaming_changed(channel);
+                    prod.emit(super::ServerEvent::Presence { channel_id: channel });
+                }
+            }
+            Ok(json!({"source":source,"format":format}))
+        })
+        .await
 }
 
 pub(super) async fn request(
@@ -297,10 +350,15 @@ pub(super) async fn request(
 ) -> Result<Value> {
     let token = token.ok_or(accounts::Denied::Unauthenticated)?;
     product
-        .with_db(move |db| access(db, &token, spec.channel))
+        .with_read_db(move |db| {
+            access_with_perms(db, &token, spec.channel, accounts::PERM_CONNECT_VOICE)
+        })
         .await?;
     let service = product.renditions.as_ref().context("renditions disabled")?;
     let mut jobs = service.jobs.lock().await;
+    if product.requests.is_stopping() {
+        return Err(anyhow::anyhow!("server stopping"));
+    }
     let (source, occupied) = {
         let peers = product.live.lock().unwrap();
         let active = peers
@@ -313,10 +371,12 @@ pub(super) async fn request(
             .ok_or(accounts::Denied::NotFound)?;
         (
             source,
+            // Tracks in use, and the audio lanes roots reserve (streaming
+            // v1): a rendition takes neither.
             peers
                 .values()
                 .filter(|p| p.channel == spec.channel)
-                .filter_map(|p| p.track.map(|(id, _)| id))
+                .flat_map(|p| p.track.map(|(id, _)| id).into_iter().chain(p.audio_lane))
                 .collect::<HashSet<_>>(),
         )
     };
@@ -337,9 +397,8 @@ pub(super) async fn request(
         .find(|job| job.spec == spec && job.source_id == source_id)
     {
         let status = match *job.status.borrow() {
-            Status::Starting => "starting",
             Status::Ready if *job.ready.borrow() == Some(*job.geometry.borrow()) => "ready",
-            Status::Ready => "starting",
+            Status::Starting | Status::Ready => "starting",
             _ => anyhow::bail!("rendition unavailable"),
         };
         return Ok(json!({"status":status,"track":job.track,"source":spec.source,"format":output}));
@@ -362,6 +421,10 @@ pub(super) async fn request(
     let publisher = upstream
         .join(&source, &key, spec.source, publish_role)
         .await?;
+    if product.requests.is_stopping() {
+        publisher.close(5u8.into(), b"server stopping");
+        return Err(anyhow::anyhow!("server stopping"));
+    }
     let (status_tx, status_rx) = watch::channel(Status::Starting);
     let (geometry_tx, mut geometry_rx) = watch::channel(geometry(input, output, 0));
     let (output_tx, output_rx) = watch::channel(None);

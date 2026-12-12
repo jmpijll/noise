@@ -106,11 +106,11 @@ impl Publisher {
             encoder.set_signal(opus::Signal::Voice)?;
             encoder.set_inband_fec(true)?;
             encoder.set_packet_loss_perc(5)?;
+        } else {
+            encoder.set_bandwidth(opus::Bandwidth::Fullband)?;
+            encoder.set_vbr(true)?;
         }
-        let mut role = json!({"kind":"audio","codec":"opus","track":track,"audio_source":tag});
-        if let Some(parent) = video {
-            role["video_generation"] = parent.generation.into();
-        }
+        let role = audio_role(track, tag, video);
         let (_endpoint, connection, joined) = join(login, channel, role).await?;
         if let Some(parent) = video
             && joined["bound_game_video"] != json!(parent)
@@ -312,20 +312,6 @@ impl VoiceInput {
 
     pub fn is_speaking(&self) -> bool {
         self.dsp.speaking
-    }
-
-    pub fn process_at(
-        &mut self,
-        first_frame: u64,
-        input: &[i16],
-        transmit: Transmit,
-        gain: f32,
-        discontinuity: bool,
-        send: impl FnMut(u64, &[i16]) -> Result<()>,
-    ) -> Result<()> {
-        let gap = discontinuity || first_frame != self.next;
-        self.next = first_frame;
-        self.process(input, transmit, gain, gap, send)
     }
 
     /// Reframe live WASAPI microphone packets using a strictly monotonic 48 kHz RTP clock.
@@ -904,9 +890,34 @@ impl Listener {
     }
 }
 
+/// The audio media role. Game audio names its root's track inside
+/// `audio_source` and the root's generation beside it, on the role
+/// (`video_generation`): the host's `audio_source` takes no other field.
+fn audio_role(track: u8, audio_source: serde_json::Value, video: Option<Publication>) -> serde_json::Value {
+    let mut role = json!({"kind":"audio","codec":"opus","track":track,"audio_source":audio_source});
+    if let Some(parent) = video {
+        role["video_generation"] = parent.generation.into();
+    }
+    role
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WP14 round 2 (blocker 9). The generation that pins game audio to a
+    /// root is a field of the role, beside `audio_source`, which carries
+    /// only the kind and the root's track.
+    #[test]
+    fn game_audio_names_the_generation_on_the_role() {
+        let root = Publication { track: 21, generation: 7 };
+        let role = audio_role(22, json!({"kind":"game","video_track":root.track}), Some(root));
+        assert_eq!(role["video_generation"], 7);
+        assert_eq!(role["audio_source"], json!({"kind":"game","video_track":21}));
+        assert!(role["audio_source"].get("video_generation").is_none());
+        let mic = audio_role(255, json!({"kind":"microphone"}), None);
+        assert!(mic.get("video_generation").is_none());
+    }
     #[test]
     fn mute_discards_partial_pcm_and_preserves_rtp_time() {
         let mut input = VoiceInput::default();

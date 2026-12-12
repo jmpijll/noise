@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Strings for theme.xml. WixStdBA also reads ConfirmCancelMessage, the
+     Execute*RelatedBundleMessage and FilesInUse* strings from code. Text in
+     [brackets] is a Burn variable. Button labels have no "&" access keys:
+     thmutil draws its image buttons itself and would underline them for good. -->
+<WixLocalization Culture="en-us" Language="1033" xmlns="http://wixtoolset.org/schemas/v4/wxl">
+  <String Id="Caption" Value="[WixBundleName] Setup" />
+  <String Id="Title" Value="[WixBundleName]" />
+  <String Id="ConfirmCancelMessage" Value="Stop setting up [WixBundleName]?" />
+  <String Id="ExecuteUpgradeRelatedBundleMessage" Value="Previous version of [WixBundleName]" />
+
+  <String Id="HelpHeader" Value="Setup options" />
+  <String Id="HelpText" Value="/install     install (the default)&#xA;/repair      repair an installed copy&#xA;/uninstall   remove [WixBundleName]&#xA;/layout dir  copy the full setup into dir&#xA;&#xA;/passive     progress only, no questions&#xA;/quiet       no window at all&#xA;/norestart   never restart the PC&#xA;/log file    write the log to file&#xA;             (default: a file in %TEMP%)" />
+  <String Id="HelpCloseButton" Value="Close" />
+
+  <String Id="LoadingHeader" Value="Getting ready…" />
+
+  <String Id="InstallHeader" Value="Install [WixBundleName]" />
+  <String Id="InstallMessage" Value="Voice, chat and game sharing on a server you run yourself.&#xA;&#xA;Setup installs [WixBundleName] for your Windows account and adds the Microsoft runtimes it needs if this PC doesn’t have them yet." />
+  <String Id="InstallLicenseLinkText" Value="[WixBundleName] is free software under the GPL-3.0. &lt;a href=&quot;#&quot;&gt;View license&lt;/a&gt;" />
+  <String Id="InstallVersion" Value="Version [NoiseDisplayVersion]" />
+  <String Id="InstallInstallButton" Value="Install" />
+  <String Id="InstallCancelButton" Value="Cancel" />
+
+  <String Id="ProgressHeader" Value="Working on it…" />
+  <String Id="ProgressInstallHeader" Value="Installing [WixBundleName]" />
+  <String Id="ProgressLabel" Value="Now" />
+  <String Id="OverallProgressPackageText" Value="Getting ready…" />
+  <String Id="StepsLabel" Value="Steps" />
+  <String Id="StepRuntime" Value="Visual C++ runtime" />
+  <String Id="StepWebView2" Value="WebView2 runtime" />
+  <String Id="StepNoise" Value="[WixBundleName]" />
+  <String Id="StepAlreadyInstalled" Value="Already installed" />
+  <String Id="StepNoiseVersion" Value="[NoiseDisplayVersion]" />
+  <String Id="ProgressCancelButton" Value="Cancel" />
+
+  <String Id="ModifyHeader" Value="[WixBundleName] is installed" />
+  <String Id="ModifyMessage" Value="Repair puts back missing or damaged app files.&#xA;&#xA;Uninstall removes the [WixBundleName] app from this PC. Chats and accounts live on the server, so they stay." />
+  <String Id="ModifyRepairButton" Value="Repair" />
+  <String Id="ModifyUninstallButton" Value="Uninstall" />
+  <String Id="ModifyCancelButton" Value="Close" />
+
+  <String Id="SuccessHeader" Value="All done" />
+  <String Id="SuccessInstallHeader" Value="[WixBundleName] is ready" />
+  <String Id="SuccessRepairHeader" Value="[WixBundleName] is repaired" />
+  <String Id="SuccessUninstallHeader" Value="[WixBundleName] is removed" />
+  <String Id="SuccessLayoutHeader" Value="Setup copied" />
+  <String Id="SuccessInstallMessage" Value="Find [WixBundleName] in the Start menu any time, or launch it now." />
+  <String Id="SuccessUninstallMessage" Value="Thanks for using [WixBundleName]." />
+  <String Id="SuccessLaunchButton" Value="Launch [WixBundleName]" />
+  <String Id="SuccessRestartText" Value="Restart the PC to finish setting up." />
+  <String Id="SuccessUninstallRestartText" Value="Restart the PC to finish removing [WixBundleName]." />
+  <String Id="SuccessRestartButton" Value="Restart" />
+  <String Id="SuccessCloseButton" Value="Close" />
+
+  <String Id="FailureHeader" Value="Setup couldn’t finish" />
+  <String Id="FailureUninstallHeader" Value="[WixBundleName] couldn’t be removed" />
+  <String Id="FailureRepairHeader" Value="Repair couldn’t finish" />
+  <String Id="FailureHyperlinkLogText" Value="Something went wrong. The &lt;a href=&quot;#&quot;&gt;setup log&lt;/a&gt; says what; include it when you ask for help." />
+  <String Id="FailureRestartText" Value="Restart the PC, then run setup again." />
+  <String Id="FailureRestartButton" Value="Restart" />
+  <String Id="FailureCloseButton" Value="Close" />
+
+  <String Id="FilesInUseTitle" Value="Files in use" />
+  <String Id="FilesInUseLabel" Value="These apps are using files that need to be updated:" />
+  <String Id="FilesInUseNetfxCloseRadioButton" Value="Close the &amp;apps." />
+  <String Id="FilesInUseCloseRadioButton" Value="Close the &amp;apps and try to restart them." />
+  <String Id="FilesInUseDontCloseRadioButton" Value="&amp;Don’t close the apps. The PC will need a restart." />
+  <String Id="FilesInUseRetryButton" Value="&amp;Retry" />
+  <String Id="FilesInUseIgnoreButton" Value="&amp;Ignore" />
+  <String Id="FilesInUseExitButton" Value="E&amp;xit" />
+</WixLocalization>

@@ -7,3 +7,5 @@
 /.private/
 __pycache__/
 *.pyc
+/docs/ux-hillclimb/impl-shots/
+/downloads/

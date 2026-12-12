@@ -26,6 +26,7 @@ use crate::audio_start::{
     self, APPLICATION_NAME, BITRATE_BPS, CHANNELS, HostClock, NONE_US, Peer, ViewFrame, ViewLedger,
     channel_id, drain, micros, new_encoder, synth_stereo,
 };
+use crate::ivf::{percentile_u64 as percentile, percentile_with_misses};
 use crate::opus_voice::{
     self, CodecInfo, Detection, Detector, FRAME_SAMPLES, FRAME_US, FRAMES_PER_SECOND, MAX_FRAMES,
     ON_TIME_BUDGET_US, SAMPLE_RATE, SenderReport,
@@ -1072,18 +1073,6 @@ async fn view(
 
 // ---------------------------------------------------------------------------
 // Reporting
-
-fn percentile(sorted: &[u64], pct: usize) -> Option<u64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let rank = (sorted.len() * pct).div_ceil(100);
-    Some(sorted[rank.saturating_sub(1).min(sorted.len() - 1)])
-}
-
-fn percentile_with_misses(sorted: &[u64], pct: usize) -> Option<u64> {
-    percentile(sorted, pct).filter(|&v| v != u64::MAX)
-}
 
 fn sender_report(s: &SendStats, total: u32, entry_lag_us: u64) -> SenderReport {
     let mut lag = s.lag_us.clone();

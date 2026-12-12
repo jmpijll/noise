@@ -1,6 +1,6 @@
 # Noise v1 design
 
-**Implementation status.** The Windows executable and Linux container serve membership, permissions, persistent chat and attachments, pinned native media, and opt-in WebRTC. The browser client connects guest invites, accounts, chat, attachments, voice, screen sharing and dual-stream viewing to the host. The Windows desktop client connects invites, accounts and chat over the pinned native transport. Native and browser device stores support offline reading, queued sends and recovery. The Windows backend also supports selected-window capture, hardware AV1, process-scoped stereo audio, separate microphones and dual-stream playback. The requirements below are the launch criteria. Client integration and physical video and acoustic latency qualification are in progress. [Runnable host](../README.md) · [Native client](native-client.md) · [Backend guide](backend.md) · [Transport measurements](relay-performance.md)
+**Implementation status.** The Windows executable and Linux container serve membership, permissions, persistent chat and attachments, pinned native media, and opt-in WebRTC. The browser client connects guest invites, accounts, chat, attachments, voice, screen sharing and dual-stream viewing to the host. Since v1.4 the Windows app shows the host's web client in WebView2 and adds global keys, native GPU capture and a thumbnail source picker; the command-line client connects invites, accounts and chat over the pinned native transport. Native and browser device stores support offline reading, queued sends and recovery. The Windows backend also supports selected-window capture, hardware AV1, process-scoped stereo audio, separate microphones and dual-stream playback. The requirements below are the launch criteria. Client integration and physical video and acoustic latency qualification are in progress. [Runnable host](../README.md) · [Native client](native-client.md) · [Backend guide](backend.md) · [Transport measurements](relay-performance.md)
 
 Four friends join a self-hosted server, talk while they play, share screenshots in chat, and watch a friend's game closely enough to react together. Two players can share their perspectives at the same time. Voice, desktop capture, game audio, and low-latency playback are the core of v1. The [first benchmark](media-benchmark.md) tests two simultaneous native SDR streams before substantial UI work. Launch qualification also includes concurrent HDR and SDR viewers.
 
@@ -51,6 +51,8 @@ For a fast and a slow viewer watching the same game, aim to preserve the origina
 ## Server and network
 
 Ship the same Rust server as a container for dedicated hosts and as a bundled executable launched by **Host server** in the Windows app. The Windows path works without a container runtime. When the host closes the client window while hosting, ask each time whether to keep the server running or end the session.
+
+> **Status (v1.4 and later).** The WebView2 Windows app has no **Host server** screen. The installer still ships `noise-server.exe`, which runs a host from the command line without a container ([Operator commands](backend.md#operator-commands)); the recommended host is the Docker container.
 
 | Setting | Default and behavior |
 | --- | --- |

@@ -69,27 +69,7 @@ impl Access<'_> {
 }
 
 #[cfg(windows)]
-struct TimerResolution;
-
-#[cfg(windows)]
-impl TimerResolution {
-    fn acquire() -> Result<Self> {
-        // winmm takes a millisecond count and no pointers; balance every
-        // successful request when this measurement finishes.
-        ensure!(
-            unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) } == 0,
-            "cannot request 1 ms timer resolution"
-        );
-        Ok(Self)
-    }
-}
-
-#[cfg(windows)]
-impl Drop for TimerResolution {
-    fn drop(&mut self) {
-        unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
-    }
-}
+use crate::timer::TimerResolution;
 
 #[derive(Clone, Copy)]
 struct Workload {

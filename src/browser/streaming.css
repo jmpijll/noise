@@ -1,0 +1,197 @@
+/* Go live and Sharing. The stage and the glass overlay styles are shared with WP7. */
+.stream-sheet { box-sizing:border-box; width:min(760px,calc(100vw - 24px)); max-width:none; max-height:calc(100dvh - 24px); margin:auto; padding:0; overflow:auto; color:var(--fg); background:var(--bg2); border:1px solid var(--line2); border-radius:16px; box-shadow:var(--shadow-3); font-family:var(--ui); }
+.stream-sheet::backdrop { background:var(--scrim); }
+.stream-sheet [hidden], .sharing-menu [hidden] { display:none !important; }
+.stream-sheet header { display:flex; align-items:center; gap:10px; padding:18px 18px 14px 22px; }
+.stream-sheet h3 { flex:1; margin:0; font-size:18px; font-weight:600; }
+.stream-sheet h3 small { display:block; font-size:13px; font-weight:400; margin-top:2px; color:var(--fg3); }
+.stream-sheet button,.sharing-menu button,.share-switch button,.stream-toast button,.decode-state button { color:var(--fg); font:inherit; cursor:pointer; }
+.stream-sheet .dismiss { display:grid; place-items:center; width:30px; height:30px; padding:0; border:0; border-radius:7px; background:none; color:var(--fg3); }
+.source-tabs { display:flex; align-items:center; gap:18px; padding:0 22px; border-bottom:1px solid var(--line); }
+/* The mockup's tab row is 54 px tall (its count spans pick up the tab padding too). */
+.source-tabs button { display:flex; align-items:center; gap:6px; padding:16px 0; border:0; border-radius:0; border-bottom:2px solid transparent; background:none; font-size:13.5px; font-weight:500; color:var(--fg3); }
+.source-tabs button[aria-pressed=true] { border-color:var(--amber); color:var(--fg); }
+.source-tabs small,.capture-source small { color:var(--fg3); font:500 11px var(--mono); }
+.source-tabs .system-picker { margin-left:auto; text-decoration:underline; text-decoration-color:var(--line3); font-size:12.5px; font-weight:400; }
+.source-wrap { position:relative; padding:12px 18px; }
+.source-frame { display:block; width:100%; height:268px; border:0; background:var(--bg2); color-scheme:normal; }
+.frame-status { margin:8px 22px 0; font-size:12.5px; color:var(--fg3); }.frame-status .system-picker { border:0; background:none; padding:0; text-decoration:underline; }
+.source-list { display:grid; grid-auto-flow:column; grid-auto-columns:calc((100% - 24px) / 3); gap:12px; padding:4px; overflow-x:auto; scrollbar-width:none; scroll-snap-type:x proximity; }
+.capture-source { min-width:0; padding:6px; border-radius:10px; background:var(--bg1); border:1px solid var(--line); scroll-snap-align:start; }
+.capture-source[aria-pressed=true] { border-color:var(--amber); box-shadow:0 0 0 3px var(--amber-soft); }
+.capture-source img { display:block; width:100%; aspect-ratio:16/9; border-radius:6px; object-fit:cover; background:var(--bg0); }
+.capture-source span { display:flex; align-items:center; gap:6px; padding:7px 4px 2px; line-height:var(--lh-ui); }
+.capture-source b { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:500 13px/var(--lh-ui) var(--ui); }
+.capture-source small { margin-left:auto; }
+.source-wrap .sources-next { position:absolute; right:8px; top:36%; width:32px; height:32px; border-radius:50%; background:var(--bg4); border:1px solid var(--line3); font-size:20px; box-shadow:var(--shadow-1); }
+.source-filter { margin:-5px 22px 4px; display:flex; gap:12px; align-items:center; font-size:12px; color:var(--fg3); }
+.source-filter .filter-field { box-sizing:border-box; display:flex; align-items:center; gap:8px; width:240px; height:28px; padding:0 10px; margin:0; border:1px solid var(--line2); border-radius:8px; background:var(--bg2); color:var(--fg3); font-size:12.5px; font-weight:400; }
+.source-filter .filter-field:has(input:focus-visible) { outline:2px solid var(--focus); outline-offset:-2px; }
+.source-filter .filter-field > svg { flex:none; }
+.source-filter input { flex:1; min-width:0; height:100%; padding:0; border:0; background:none; outline:none; color:var(--fg); font:400 12.5px var(--ui); }
+.share-quality { padding:4px 22px 0; }
+.share-quality h4 { margin:0 0 8px; color:var(--fg3); font-size:12.5px; font-weight:600; }
+.share-presets { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; }
+.share-presets button { text-align:left; padding:10px 12px; background:var(--bg1); border:1px solid var(--line2); border-radius:10px; }
+.share-presets button[aria-pressed=true] { background:var(--amber-soft); border-color:var(--amber); color:var(--amber); }
+.share-presets b { display:block; font-size:13.5px; }
+.share-presets small { display:block; margin-top:2px; color:var(--fg3); font:500 11.5px var(--mono); }
+.share-estimate { margin:12px 22px 0; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--bg1); font:500 12px var(--mono); color:var(--fg2); }
+.share-estimate > div { display:flex; gap:8px 14px; align-items:center; flex-wrap:wrap; margin-bottom:6px; }
+.share-estimate .pipeline strong,.share-estimate .hw { display:inline-flex; align-items:center; gap:6px; color:var(--green); font-weight:inherit; }
+/* The mockup's 1 × 14 px separators between the items of each line. */
+/* Mockup .sep: a 1 x 14 px --line2 rule between the parts of a line. */
+.share-estimate :is(.pipeline > span, .decode-estimate > div > span + span, .decode-estimate > small), .share-estimate > div:nth-child(2) > span:nth-child(2) { position:relative; padding-left:15px; }
+.share-estimate :is(.pipeline > span, .decode-estimate > div > span + span, .decode-estimate > small)::before, .share-estimate > div:nth-child(2) > span:nth-child(2)::before { content:''; position:absolute; left:0; top:50%; width:1px; height:14px; transform:translateY(-50%); background:var(--line2); }
+.share-estimate small { color:var(--fg3); font:inherit; }
+.grant-meter { display:inline-flex; flex:1 0 100%; height:6px; border-radius:4px; background:var(--bg4); overflow:hidden; }
+.grant-meter i { background:var(--fg3); }.grant-meter i + i { background:var(--green-soft); box-shadow:inset 0 0 0 1px var(--green); }
+.share-estimate > div:first-child { margin-bottom:26px; }
+.share-estimate > div:nth-child(2) { row-gap:14px; margin-bottom:26px; }
+.decode-estimate > div { display:flex; flex-wrap:wrap; gap:14px; }
+.source-tabs .picker-link { margin-left:auto; display:flex; align-items:center; gap:5px; font-size:12.5px; color:var(--fg3); }
+.source-tabs .system-picker { color:var(--fg); }
+.grant-warning { color:var(--amber); }
+.share-opts,.share-custom { display:flex; flex-wrap:wrap; align-items:center; gap:8px 18px; padding:14px 22px 0; color:var(--fg2); font-size:13.5px; }
+.share-custom { padding-inline:0; }
+.stream-sheet label { display:flex; align-items:center; gap:8px; margin:0; font-size:inherit; font-weight:400; }.stream-sheet input[type=checkbox] { width:16px; height:16px; accent-color:var(--amber); margin:0; }
+.stream-sheet select { height:28px; background:var(--bg2); border:1px solid var(--line2); border-radius:8px; padding:0 6px; color:var(--fg2); font:400 13px var(--ui); }
+.stream-sheet footer { display:flex; gap:10px; align-items:center; padding:16px 18px 18px 22px; margin-top:16px; border-top:1px solid var(--line); }
+.stream-sheet footer small { flex:1; display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--fg3); }
+.stream-sheet footer button,.stream-toast button,.share-switch button,.decode-state button { display:inline-flex; align-items:center; gap:6px; border:1px solid var(--line2); border-radius:8px; background:var(--bg4); padding:0 12px; height:36px; font:600 13.5px var(--ui); }
+.stream-sheet footer button { padding:0 16px; }
+.stream-sheet footer .cancel { background:none; }
+.stream-sheet footer .btn-accent { background:var(--amber); color:var(--amber-ink); border-color:transparent; }
+.stream-sheet footer .btn-accent kbd { border-bottom-width:2px; border-radius:5px; padding:3px 5px 2px; font:500 11px/1 var(--mono); color:var(--amber-ink); background:var(--kbd-on-accent-bg); border-color:var(--kbd-on-accent-line); }
+.sharing-menu { position:fixed; inset:auto; margin:0; max-height:calc(100dvh - 16px); overflow-y:auto; width:min(280px,calc(100vw - 12px)); padding:6px; box-sizing:border-box; border:1px solid var(--line3); border-radius:12px; color:var(--fg); background:var(--bg3); box-shadow:var(--shadow-3); }
+.sharing-menu h3 { margin:6px 10px 4px; color:var(--fg3); font:600 11.5px var(--ui); }
+.sharing-menu .share-row { display:flex; width:100%; min-height:34px; padding:4px 10px; gap:10px; align-items:center; text-align:left; background:none; border:0; border-radius:7px; font:400 13.5px var(--ui); color:var(--fg2); }
+/* Mockup .mi: fg3 icons, the value column carries its chevron or check icon. */
+.sharing-menu .share-row > svg { color:var(--fg3); flex:none; }
+.sharing-menu .share-row.danger > svg { color:var(--red); }
+.sharing-menu button:hover,.sharing-menu .share-row:focus { background:var(--bg4); color:var(--fg); }
+.sharing-menu small { margin-left:auto; display:flex; gap:6px; align-items:center; text-align:right; color:var(--fg3); font-size:12.5px; }
+.sharing-menu small > svg { flex:none; }
+.sharing-menu [data-grant] small { font:500 11.5px var(--mono); }
+.sharing-menu hr { border:0; border-top:1px solid var(--line2); margin:5px 4px; }
+.sharing-menu .danger { color:var(--red); }
+.sharing-menu button.share-row:first-of-type { background:var(--bg4); }
+.sharing-menu .share-row[aria-pressed=true] small { color:var(--amber); }
+.sharing-menu kbd,.stream-sheet kbd { border:1px solid var(--line2); border-radius:4px; padding:1px 5px; font:500 11px var(--mono); }
+.dockbar .dock-live.is-active,.vc-btns button.is-active[data-action=share-voice-screen] { color:var(--red); background:var(--red-soft); border-color:var(--red-line); }
+.stream-picture .game-label,.stream-picture .duo-quality { display:none; }
+.voice-stage.stream-duo .stream-picture :is(.qfull,.qshort) { display:none; }
+.voice-stage.stream-duo .stream-picture .duo-quality { display:inline; }
+.share-switch.failed > div { flex:1; color:var(--fg2); }
+.share-switch.failed b { display:block; color:var(--fg); }
+.stream-toast > svg { box-sizing:border-box; flex:0 0 22px; width:22px; height:22px; padding:4.5px; border-radius:50%; stroke-width:2.4; background:var(--amber-soft); }
+.stream-toast[data-kind=mic] > svg { background:var(--red-soft); }
+.voice-stage.stream-duo .voice-stage-grid { justify-content:flex-start; padding-top:8px; }
+.stream-duo .voice-participant .preview-still,.stream-duo .voice-participant .still-age { display:none; }
+.voice-stage.stream-duo .stream-picture .ov.tl .stream-title,.voice-stage.stream-duo .stream-picture .ov.tl .avatar { display:inline-flex; }
+.voice-stage.stream-duo .stream-picture .ov.tl { max-width:none; }
+.stream-duo .media-tile:not(.sender-tile) .viewer-count { display:none; }
+body .dockbar .dock-live.is-active { color:var(--live-ink); background:var(--live); }
+.voice-stage.stream-duo .stream-picture .stream-speaker[aria-pressed=true] { color:var(--on-media-green); }
+.voice-stage .sender-tile .share-offer-preview { opacity:1; filter:none; }
+.voice-stage .sender-tile iframe.share-offer-preview { border:0; background:transparent; color-scheme:normal; }
+.voice-stage.stream-duo .media-tiles { flex:none; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.voice-stage.stream-duo .media-tile { aspect-ratio:16/9; container-type:inline-size; border-radius:10px; }
+.voice-stage.stream-duo .stream-picture { width:100%; }
+/* rc.8: streams at one size take the stage above the people's strip, in the
+   rows × columns that make them largest (room-media.mjs fitStreams), so two
+   16:9 streams stack when the stage is tall enough for that to be bigger. */
+@media (min-width:601px) {
+  body:not([data-layout="phone"]) .voice-stage.stream-duo .media-tiles { flex:1 1 0; min-height:0; }
+}
+body .voice-stage.stream-duo .media-tiles[data-fit] { grid-template-columns:repeat(var(--stream-cols),var(--stream-w)); grid-auto-rows:var(--stream-h); justify-content:center; align-content:center; }
+body .voice-stage.stream-duo .media-tiles[data-fit] > .media-tile { width:var(--stream-w); height:var(--stream-h); aspect-ratio:auto; }
+body .voice-stage.stream-duo .media-tiles[data-fit] .stream-picture { height:100%; }
+.voice-stage.stream-duo .voice-participants { justify-content:center; }
+.stream-duo .stream-picture .vol :is(input,.stream-vol-readout) { display:none; }
+/* rc.8: Pop out, Fullscreen and Stop on every stream at one size too, shown
+   while the pointer or the keyboard is on it (Stats and Theater stay Focus's). */
+.stream-duo .stream-picture .stream-actions > :is([data-stream-action=stats],[data-stream-action=theater]) { display:none; }
+/* A phone keeps its two-stream pager as it was (no pop-out there). */
+body[data-layout="phone"] .stream-duo .stream-picture .stream-actions { display:none; }
+.voice-stage.stream-duo .media-tile.has-audio .stream-picture .stream-volume { display:flex; left:12px; right:auto; bottom:12px; }
+.stream-duo .stream-picture .vol { padding:0; }
+.stream-duo .stream-picture .vol .stream-speaker { display:flex; align-items:center; gap:6px; height:100%; padding:0 10px; width:auto; }
+.stream-duo .stream-speaker[aria-pressed=true] { color:var(--on-media-green); }
+.stream-duo .stream-picture .game-label { display:inline; }
+/* rc.3 VIS-02: two streams in Focus. The focused one leads (three parts to
+   one): beside the other or above it, whichever makes the lead picture
+   larger (room-media.mjs fitLead, data-lead on the tiles). Each picture keeps 16:9 on the
+   stage itself, so the other stream is a small 16:9 picture, not a black
+   pillar with a sliver of video, and its stats chip (shown once it is
+   focused) never meets its label. */
+body .voice-stage.is-stream-focus.solo-focus[data-stream-count="2"] .media-tiles { grid-template-columns:minmax(0,3fr) minmax(0,1fr); }
+body .voice-stage.is-stream-focus.solo-focus[data-stream-count="2"] .media-tiles[data-lead="stack"] { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,3fr) minmax(0,1fr); }
+body:not([data-layout="phone"]) .voice-stage.is-stream-focus[data-stream-count="2"] .media-tile { background:transparent; box-shadow:none; }
+body:not([data-layout="phone"]) .voice-stage.is-stream-focus[data-stream-count="2"] .stream-picture { background:var(--media-bg); border-radius:12px; box-shadow:0 0 0 1px var(--line2); }
+body:not([data-layout="phone"]) .voice-stage.is-stream-focus.solo-focus[data-stream-count="2"] .media-tile:not(.primary-stream) .stream-picture .ov.tr { display:none; }
+/* The focus ring on the picture, not the cell around it. */
+body:not([data-layout="phone"]) .voice-stage.is-stream-focus[data-stream-count="2"] .media-tile:focus-visible { outline:none; }
+body:not([data-layout="phone"]) .voice-stage.is-stream-focus[data-stream-count="2"] .media-tile:focus-visible .stream-picture { outline:2px solid var(--focus); outline-offset:2px; }
+.voice-stage.solo-focus .primary-stream { order:-1; }
+.stream-toast-stack { position:fixed; bottom:42px; right:24px; z-index:40; width:min(320px,calc(100vw - 48px)); display:grid; gap:8px; }
+.stream-toast-stack:empty { display:none; }
+.stream-toast { display:flex; align-items:center; gap:10px; padding:9px 10px; border:1px solid var(--line3); border-radius:10px; background:var(--bg4); color:var(--fg); font-size:13px; box-shadow:var(--shadow-2); }
+.stream-toast button { margin-left:auto; }
+.stream-toast b { font-weight:600; }
+.stream-toast > svg { color:var(--amber); }.stream-toast[data-kind=mic] > svg { color:var(--red); }
+.stream-toast div { flex:1; }.stream-toast b,.stream-toast small { display:block; }.stream-toast small { color:var(--fg3); }
+.share-switch { display:flex; align-items:center; justify-content:space-between; gap:var(--sp-5); padding:var(--sp-5) var(--sp-6); border:1px solid var(--line2); border-radius:var(--r-xl); background:var(--bg1); color:var(--fg2); font-size:var(--fs-6); }
+.share-switch button,.stream-toast button,.decode-state button { height:var(--sp-10-5); padding:0 var(--sp-5-5); border-radius:var(--r-md); font-size:var(--fs-5); }
+.share-switch:not(.failed) button { background:transparent; }
+.stream-toast button { height:26px; }
+.share-switch.failed { background:var(--red-soft); border-color:var(--red-line); }
+.decode-state { position:absolute; inset:0; z-index:4; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; text-align:center; overflow:auto; background:var(--scrim); backdrop-filter:blur(6px); color:var(--media-fg,var(--fg)); font-size:13px; }
+.share-switch.failed > svg { color:var(--red); }
+.decode-state :is(.why, .ghost),.decode-state .back { background:transparent; }
+.decode-state .back { padding:0 3px; border:0; }
+/* Dark is the mockup. Only the call line changes there: --fg3 read 1.70:1
+   over a bright frame, --fg reads 4.86:1. */
+.decode-state > small { color:var(--fg); }
+.decode-state > b { font-size:var(--fs-8); }  /* mockup .stv .mid b */
+.decode-state > div { display:flex; gap:8px; }.decode-state button { height:28px; color:var(--fg); }
+/* Other themes: their scrim and ink are made for the page, not the picture,
+   so the decoder uses the theme-independent media overlay. */
+body:not([data-theme="dark"]) .decode-state { background:var(--glass-strong); color:var(--on-media); --focus:var(--media-focus); }
+body:not([data-theme="dark"]) .decode-state > :is(span, small) { color:var(--on-media2); }
+body:not([data-theme="dark"]) .decode-state button:not(.why, .ghost, .back):focus-visible { outline-offset:2px; }
+body:not([data-theme="dark"]) .decode-state :is(.why, .ghost, .back) { color:var(--on-media); }
+body:not([data-theme="dark"]) .decode-state :is(.why, .ghost) { border-color:var(--glass-line2); }
+body:not([data-theme="dark"]) .decode-state :is(.why, .ghost):hover:not(:disabled) { background:var(--glass-hover); }
+@container pic (max-width:440px) {
+  .stream-duo .stream-picture .ov.tr { top:48px; }
+  .stream-duo .stream-picture .ov { gap:3px; }
+}
+@media (max-width:600px) {
+  body[data-layout=phone] .call-dock:not(.cross-call) .dockbar { gap:clamp(2px,1vw,8px); }
+  body[data-layout=phone] .call-dock:not(.cross-call) .dock-live:not(:disabled) { display:inline-flex; }
+  body[data-layout=phone] .dock-live .vc-label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  body[data-layout=phone] .dock-live.needs-picker { position:relative; }
+  body[data-layout=phone] .dock-live.needs-picker .vc-label { width:max-content; height:auto; bottom:100%; padding:5px 8px; clip-path:none; border-radius:6px; background:var(--bg3); color:var(--fg); }
+  body[data-layout=phone] .dock-live .share-caret { display:none; }
+  body[data-layout=phone] .voice-stage.stream-duo .media-tiles { display:flex; flex-direction:column; }
+  body[data-layout=phone] .stream-duo .stream-picture .stream-speaker { min-height:44px; }
+  body[data-layout=phone] .stream-duo .stream-picture .vol { height:44px; }
+  .stream-sheet { width:calc(100vw - 12px); max-height:calc(100dvh - 12px); }
+  .stream-sheet header,.stream-sheet footer,.share-quality,.share-opts { padding-inline:12px; }
+  .source-tabs { flex-wrap:wrap; gap:0 12px; padding:0 12px; }.source-tabs .system-picker { margin-left:0; }
+  .source-wrap { padding:8px; }.source-list { grid-auto-columns:100%; }
+  .source-filter { margin:4px 12px 12px; }.source-filter .filter-field { width:55%; height:44px; }
+  .share-presets { grid-template-columns:1fr 1fr; }.share-estimate { margin-inline:12px; }
+  .stream-sheet footer { flex-wrap:wrap; }.stream-sheet footer small { flex-basis:100%; }
+  .stream-sheet button,.stream-sheet select,.share-opts label,.sharing-menu .share-row,.stream-toast button,.share-switch button,.decode-state button { min-height:44px; }
+  .voice-stage.stream-duo .media-tiles,.voice-stage.solo-focus .media-tiles { display:flex; flex-direction:column; gap:6px; }
+  .voice-stage.stream-duo .voice-stage-grid { overflow:auto; justify-content:flex-start; }
+  .stream-sheet .dismiss,.stream-sheet .sources-next { min-width:44px; }
+  body[data-layout=phone] .voice-stage.is-stream-focus.solo-focus .media-tiles { display:flex; flex-direction:column; align-items:start; }
+  body[data-layout=phone] .voice-stage.stream-duo .media-tile { width:90%; align-self:center; }
+  body[data-layout=phone] .voice-stage.solo-focus .media-tile { width:44%; }
+  body[data-layout=phone] .voice-stage.solo-focus .primary-stream { width:100%; }
+  .decode-state { gap:2px; }
+  .stream-toast-stack { right:14px; width:min(320px,calc(100vw - 28px)); }
+}

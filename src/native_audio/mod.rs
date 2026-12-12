@@ -8,7 +8,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub mod endpoint;
@@ -24,6 +24,10 @@ pub enum Source {
     ProcessTree(u32),
     /// All system playback except this Noise process and its descendants.
     SystemExceptNoise,
+    /// All system playback except the given process and its descendants:
+    /// a capture helper excludes the Noise app that launched it, whose
+    /// tree plays the call.
+    SystemExceptTree(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -44,13 +48,46 @@ pub struct Capture {
     worker: Option<thread::JoinHandle<Result<()>>>,
 }
 
+/// How [`Capture::open_until`]'s wait for the worker's readiness ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Started {
+    Ready,
+    /// The worker ended before it was ready (its error is in its join).
+    Failed,
+    Cancelled,
+}
+
+/// Wait for the capture worker's readiness, giving up once `cancelled`
+/// (checked every 10 ms).
+fn wait_started(started: &mpsc::Receiver<()>, cancelled: &dyn Fn() -> bool) -> Started {
+    loop {
+        if cancelled() {
+            return Started::Cancelled;
+        }
+        match started.recv_timeout(Duration::from_millis(10)) {
+            Ok(()) => return Started::Ready,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Started::Failed,
+        }
+    }
+}
+
 impl Capture {
     pub fn open(source: Source) -> Result<Self> {
+        Self::open_until(source, &|| false)
+    }
+
+    /// [`Capture::open`] that gives up once `cancelled`: the worker is told
+    /// to stop (its activation wait sees it within 10 ms) and joined, so
+    /// nothing of the capture outlives the call (WP14 round 2).
+    pub fn open_until(source: Source, cancelled: &dyn Fn() -> bool) -> Result<Self> {
         ensure!(
-            source != Source::ProcessTree(0),
+            source != Source::ProcessTree(0) && source != Source::SystemExceptTree(0),
             "select a valid game process"
         );
-        let (tx, rx) = mpsc::sync_channel(4);
+        // 160 ms of bounded buffering prevents game CPU spikes from dropping
+        // 10 ms stereo frames before the Opus encoder reads them.
+        let (tx, rx) = mpsc::sync_channel(16);
         let (ready, started) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
@@ -68,11 +105,18 @@ impl Capture {
             dropped,
             worker: Some(worker),
         };
-        if started.recv().is_err() {
-            capture.join()?;
-            anyhow::bail!("loopback ended during startup");
+        match wait_started(&started, cancelled) {
+            Started::Ready => Ok(capture),
+            Started::Failed => {
+                capture.join()?;
+                anyhow::bail!("loopback ended during startup")
+            }
+            Started::Cancelled => {
+                // Drop stops the worker and joins it.
+                drop(capture);
+                anyhow::bail!("audio capture cancelled")
+            }
         }
-        Ok(capture)
     }
 
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<PcmFrame>> {
@@ -124,38 +168,214 @@ pub async fn publish_game(
     input: Source,
     stop: impl Future<Output = ()>,
 ) -> Result<u64> {
+    publish_game_bound(login, channel, track, video, input, stop, None).await
+}
+
+/// [`publish_game`], signalling `bound` once the audio track is joined and
+/// the capture is open: from then on the binding is live. A start that
+/// fails before drops `bound` unsignalled.
+#[cfg(feature = "opus-audio")]
+pub async fn publish_game_bound(
+    login: &crate::client::Login,
+    channel: i64,
+    track: u8,
+    video: crate::client::playback::Publication,
+    input: Source,
+    stop: impl Future<Output = ()>,
+    bound: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<u64> {
+    let (_feeds, feed) = mpsc::channel();
+    publish_game_live(login, channel, track, video, Feed::Open(input), stop, bound, feed).await
+}
+
+/// What a live game-audio binding plays ([`publish_game_live`]).
+pub enum Feed<C = Capture> {
+    /// Open this source and send it.
+    Open(Source),
+    /// Send this capture, opened beforehand (a live change prepares its
+    /// audio before it commits).
+    Capture(C),
+    /// Keep the binding and send nothing: the old audio is held silent
+    /// while a live change switches the picture.
+    Hold,
+}
+
+/// [`publish_game_bound`] whose audio can change while the binding (the
+/// lane joined for `video`) stays: it starts with `first`, and each
+/// [`Feed`] received on `feeds` replaces what it sends. The timestamps
+/// continue across a replacement on the wall clock ([`Restamp`]).
+#[cfg(feature = "opus-audio")]
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_game_live(
+    login: &crate::client::Login,
+    channel: i64,
+    track: u8,
+    video: crate::client::playback::Publication,
+    first: Feed,
+    stop: impl Future<Output = ()>,
+    bound: Option<tokio::sync::oneshot::Sender<()>>,
+    feeds: mpsc::Receiver<Feed>,
+) -> Result<u64> {
     tokio::pin!(stop);
-    let mut sender = tokio::select! {
+    let sender = tokio::select! {
         _ = &mut stop => return Ok(0),
         joined = crate::client::audio::Publisher::open_game(login, channel, track, video) => joined?,
     };
+    drive_game_lane(sender, first, stop, bound, feeds, Capture::open_until).await
+}
+
+/// The lane a game-audio binding sends on: the published audio track
+/// ([`crate::client::audio::Publisher`]). Dropping it leaves the lane.
+#[cfg(feature = "opus-audio")]
+trait GameLane: Send + 'static {
+    fn game_active(&self) -> Result<bool>;
+    fn send(&mut self, first_sample: u64, pcm: &[i16]) -> Result<()>;
+}
+
+#[cfg(feature = "opus-audio")]
+impl GameLane for crate::client::audio::Publisher {
+    fn game_active(&self) -> Result<bool> {
+        crate::client::audio::Publisher::game_active(self)
+    }
+
+    fn send(&mut self, first_sample: u64, pcm: &[i16]) -> Result<()> {
+        crate::client::audio::Publisher::send(self, first_sample, pcm)
+    }
+}
+
+/// The audio a binding sends ([`Capture`]).
+#[cfg(feature = "opus-audio")]
+trait PcmSource: Send + 'static {
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<PcmFrame>>;
+    fn dropped_packets(&self) -> u64;
+    fn stop(self) -> Result<()>;
+}
+
+#[cfg(feature = "opus-audio")]
+impl PcmSource for Capture {
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<PcmFrame>> {
+        Capture::recv_timeout(self, timeout)
+    }
+
+    fn dropped_packets(&self) -> u64 {
+        Capture::dropped_packets(self)
+    }
+
+    fn stop(self) -> Result<()> {
+        Capture::stop(self)
+    }
+}
+
+/// Send `first`, then each [`Feed`] from `feeds`, on `lane` until the share
+/// ends or `stop` resolves. The sending runs on a blocking thread that owns
+/// the lane; `open` opens a source and gives up once its `cancelled`
+/// reports true. A stop (or the drop of this future, as the helper's
+/// cleanup timeout does) cancels everything in that thread, a capture open
+/// in progress included, so the thread ends and drops the lane promptly
+/// instead of after the open's own activation wait (WP14 round 2: the open
+/// could not see the cancellation and kept the lane up to 10 s).
+#[cfg(feature = "opus-audio")]
+async fn drive_game_lane<L, C, O>(
+    mut lane: L,
+    first: Feed<C>,
+    stop: impl Future<Output = ()>,
+    mut bound: Option<tokio::sync::oneshot::Sender<()>>,
+    feeds: mpsc::Receiver<Feed<C>>,
+    open_source: O,
+) -> Result<u64>
+where
+    L: GameLane,
+    C: PcmSource,
+    O: Fn(Source, &dyn Fn() -> bool) -> Result<C> + Send + 'static,
+{
+    tokio::pin!(stop);
     // Dropping the calling future also stops the capture thread while its
     // external cancellation source and video session might still be alive.
     let (active, cancelled) = mpsc::channel::<()>();
     let mut worker = tokio::task::spawn_blocking(move || {
         let active = || matches!(cancelled.try_recv(), Err(mpsc::TryRecvError::Empty));
-        if !active() || !sender.game_active()? {
+        if !active() || !lane.game_active()? {
             return Ok(0);
         }
-        let mut capture = Capture::open(input)?;
-        while active() && sender.game_active()? {
-            if let Some(pcm) = capture.recv_timeout(Duration::from_millis(20))?
+        let open = |feed: Feed<C>| -> Result<Option<C>> {
+            Ok(match feed {
+                Feed::Open(source) => Some(open_source(source, &|| !active())?),
+                Feed::Capture(capture) => Some(capture),
+                Feed::Hold => None,
+            })
+        };
+        let mut capture = open(first)?;
+        if let Some(bound) = bound.take() {
+            let _ = bound.send(());
+        }
+        let mut dropped = 0;
+        let mut stamps = Restamp::default();
+        while active() && lane.game_active()? {
+            while let Ok(feed) = feeds.try_recv() {
+                if let Some(old) = capture.take() {
+                    dropped += old.dropped_packets();
+                    let _ = old.stop();
+                }
+                capture = open(feed)?;
+                stamps.rebase();
+            }
+            let Some(current) = capture.as_mut() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            if let Some(pcm) = current.recv_timeout(Duration::from_millis(20))?
                 && active()
-                && let Err(error) = sender.send(pcm.first_frame, &pcm.samples)
+                && let Err(error) = lane.send(stamps.stamp(pcm.first_frame, Instant::now()), &pcm.samples)
             {
-                if !sender.game_active()? {
+                if !lane.game_active()? {
                     break;
                 }
                 return Err(error);
             }
         }
-        let dropped = capture.dropped_packets();
-        capture.stop()?;
+        if let Some(capture) = capture {
+            dropped += capture.dropped_packets();
+            capture.stop()?;
+        }
         Ok(dropped)
     });
     tokio::select! {
         joined = &mut worker => joined?,
         _ = &mut stop => { drop(active); worker.await? }
+    }
+}
+
+/// The sample timeline of one game-audio binding across replaced
+/// captures. Each capture counts samples from its own origin; after a
+/// replacement the binding's timeline continues from its last packet plus
+/// the wall-clock time since, so receivers neither discard the new audio as
+/// old nor play it early.
+#[derive(Debug, Default)]
+#[cfg_attr(not(feature = "opus-audio"), allow(dead_code))]
+struct Restamp {
+    offset: u64,
+    /// The sample after the last packet sent, and when it was sent.
+    next: Option<(u64, Instant)>,
+    rebase: bool,
+}
+
+#[cfg_attr(not(feature = "opus-audio"), allow(dead_code))]
+impl Restamp {
+    fn rebase(&mut self) {
+        self.rebase = true;
+    }
+
+    fn stamp(&mut self, first: u64, now: Instant) -> u64 {
+        if std::mem::take(&mut self.rebase)
+            && let Some((next, at)) = self.next
+        {
+            let elapsed = now.saturating_duration_since(at).as_micros() as u64;
+            let target = next + elapsed * u64::from(SAMPLE_RATE) / 1_000_000;
+            self.offset = target.wrapping_sub(first);
+        }
+        let stamp = first.wrapping_add(self.offset);
+        self.next = Some((stamp + FRAMES_PER_PACKET as u64, now));
+        stamp
     }
 }
 
@@ -239,6 +459,28 @@ impl Packetizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WP14 round 2, blocker 10: the readiness wait gives up once cancelled.
+    #[test]
+    fn a_cancelled_open_stops_waiting_for_the_worker() {
+        let (_ready, started) = mpsc::channel::<()>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let begun = Instant::now();
+        let ended = wait_started(&started, &|| cancel.load(Ordering::SeqCst));
+        canceller.join().unwrap();
+        assert_eq!(ended, Started::Cancelled);
+        assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
+        let (ready, started) = mpsc::channel::<()>();
+        ready.send(()).unwrap();
+        assert_eq!(wait_started(&started, &|| false), Started::Ready);
+        drop(ready);
+        assert_eq!(wait_started(&started, &|| false), Started::Failed);
+    }
     #[test]
     fn packetizes_silence_timestamps_gaps_and_backpressure() {
         let mut p = Packetizer::default();
@@ -266,6 +508,170 @@ mod tests {
             assert_eq!(f.first_frame, 2990);
             true
         });
+    }
+
+    /// WP14 round 2, blocker 10. A lane only one binding can hold at a time,
+    /// like the share's audio track.
+    #[cfg(feature = "opus-audio")]
+    struct FakeLane(Arc<AtomicBool>);
+
+    #[cfg(feature = "opus-audio")]
+    impl FakeLane {
+        fn take(taken: &Arc<AtomicBool>) -> Option<Self> {
+            (!taken.swap(true, Ordering::SeqCst)).then(|| Self(taken.clone()))
+        }
+    }
+
+    #[cfg(feature = "opus-audio")]
+    impl Drop for FakeLane {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(feature = "opus-audio")]
+    impl GameLane for FakeLane {
+        fn game_active(&self) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn send(&mut self, _: u64, _: &[i16]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "opus-audio")]
+    struct FakePcm;
+
+    #[cfg(feature = "opus-audio")]
+    impl PcmSource for FakePcm {
+        fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<PcmFrame>> {
+            thread::sleep(timeout);
+            Ok(None)
+        }
+
+        fn dropped_packets(&self) -> u64 {
+            0
+        }
+
+        fn stop(self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A capture open held on a gate that never opens, as a slow Windows
+    /// activation is (up to 10 s), which gives up once cancelled the way
+    /// [`Capture::open_until`] does. `opening` is true while it runs.
+    #[cfg(feature = "opus-audio")]
+    fn gated_open(
+        opening: Arc<AtomicBool>,
+        gate: mpsc::Receiver<()>,
+    ) -> impl Fn(Source, &dyn Fn() -> bool) -> Result<FakePcm> + Send + 'static {
+        let gate = std::sync::Mutex::new(gate);
+        move |_, cancelled| {
+            opening.store(true, Ordering::SeqCst);
+            let gate = gate.lock().unwrap();
+            let opened = loop {
+                if cancelled() {
+                    break Err(anyhow!("audio capture cancelled"));
+                }
+                match gate.recv_timeout(Duration::from_millis(10)) {
+                    Ok(()) => break Ok(FakePcm),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break Err(anyhow!("gate closed"));
+                    }
+                }
+            };
+            opening.store(false, Ordering::SeqCst);
+            opened
+        }
+    }
+
+    /// The helper's cleanup bound (`AUDIO_STOP` in `share_native`).
+    #[cfg(feature = "opus-audio")]
+    const CLEANUP: Duration = Duration::from_secs(2);
+
+    #[cfg(feature = "opus-audio")]
+    async fn until_true(within: Duration, done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + within;
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        true
+    }
+
+    /// WP14 round 2, blocker 10. A binding stopped (or dropped by the
+    /// helper's cleanup timeout) while its capture open is held past every
+    /// deadline ends within the cleanup bound: the open gives up, the
+    /// blocking job ends, and a new binding can take the same lane.
+    #[cfg(feature = "opus-audio")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_a_held_capture_open_frees_the_lane() {
+        for dropped_by_timeout in [false, true] {
+            let taken = Arc::new(AtomicBool::new(false));
+            let lane = FakeLane::take(&taken).expect("a free lane");
+            let opening = Arc::new(AtomicBool::new(false));
+            let (_gate, gate) = mpsc::channel::<()>();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (_feeds, feeds) = mpsc::channel::<Feed<FakePcm>>();
+            let mut run = Box::pin(drive_game_lane(
+                lane,
+                Feed::Open(Source::SystemExceptNoise),
+                async move {
+                    let _ = stopped.await;
+                },
+                None,
+                feeds,
+                gated_open(opening.clone(), gate),
+            ));
+            let started = tokio::time::timeout(CLEANUP, async {
+                tokio::select! {
+                    ended = &mut run => panic!("the binding ended first: {ended:?}"),
+                    true = until_true(CLEANUP, || opening.load(Ordering::SeqCst)) => true,
+                }
+            })
+            .await;
+            assert_eq!(started.ok(), Some(true), "the capture open never began");
+            let begun = Instant::now();
+            if dropped_by_timeout {
+                // `stop_audio_within` past its limit: the future is dropped.
+                drop(run);
+            } else {
+                let _ = stop.send(());
+                let ended = tokio::time::timeout(CLEANUP, &mut run).await;
+                assert!(ended.is_ok(), "the binding did not end within the cleanup bound");
+            }
+            assert!(
+                until_true(CLEANUP, || !opening.load(Ordering::SeqCst)).await,
+                "the capture open still runs (dropped: {dropped_by_timeout})"
+            );
+            assert!(
+                until_true(CLEANUP, || FakeLane::take(&taken).is_some()).await,
+                "a new binding cannot take the lane (dropped: {dropped_by_timeout})"
+            );
+            assert!(begun.elapsed() < CLEANUP, "{:?}", begun.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_replaced_capture_continues_the_binding_timeline() {
+        let t0 = Instant::now();
+        let mut stamps = Restamp::default();
+        assert_eq!(stamps.stamp(0, t0), 0);
+        assert_eq!(stamps.stamp(480, t0 + Duration::from_millis(10)), 480);
+        // Held silent for 90 ms, then a new capture counting from its own 0.
+        stamps.rebase();
+        let at = stamps.stamp(0, t0 + Duration::from_millis(100));
+        assert_eq!(at, 960 + 90 * 48, "continues after the gap, never backwards");
+        assert_eq!(stamps.stamp(480, t0 + Duration::from_millis(110)), at + 480);
+        // A first capture without a predecessor keeps its own clock.
+        let mut fresh = Restamp::default();
+        fresh.rebase();
+        assert_eq!(fresh.stamp(7_000, t0), 7_000);
     }
 
     #[test]

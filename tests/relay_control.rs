@@ -9,10 +9,11 @@ use noise_relay::{
 };
 use quinn::{Connection, ConnectionError, Endpoint};
 use tempfile::TempDir;
-use tokio::{
-    task::JoinSet,
-    time::{Instant, sleep, timeout},
-};
+use tokio::time::{Instant, sleep, timeout};
+
+#[path = "support/relay_frames.rs"]
+mod relay_frames;
+use relay_frames::{recv_frames, recv_one_frame};
 
 struct TestRelay {
     _temp: TempDir,
@@ -65,33 +66,6 @@ impl TestRelay {
 
 async fn send_frame(conn: &Connection, data: Bytes) -> Result<()> {
     frame::send(conn, data, Instant::now() + Duration::from_secs(2)).await
-}
-
-async fn recv_one_frame(conn: &Connection) -> Result<Bytes> {
-    let mut stream = conn.accept_uni().await?;
-    Ok(Bytes::from(stream.read_to_end(frame::MAX_FRAME).await?))
-}
-
-async fn recv_frames(conn: &Connection, count: usize) -> Result<HashSet<Bytes>> {
-    let mut reads = JoinSet::new();
-    let mut received = HashSet::with_capacity(count);
-    let mut accepted = 0usize;
-    while received.len() < count {
-        tokio::select! {
-            stream = conn.accept_uni(), if accepted < count => {
-                let mut stream = stream?;
-                accepted += 1;
-                reads.spawn(async move {
-                    stream.read_to_end(frame::MAX_FRAME).await.map(Bytes::from)
-                });
-            }
-            Some(result) = reads.join_next(), if !reads.is_empty() => {
-                let frame = result??;
-                ensure!(received.insert(frame), "duplicate frame received");
-            }
-        }
-    }
-    Ok(received)
 }
 
 #[tokio::test]
@@ -462,11 +436,11 @@ async fn repeated_subscribe_is_idempotent_and_deduplicates_tracks() -> Result<()
                 .is_err()
         );
 
-        // Subscription bound: 16 tracks succeeds, 17 is rejected.
-        let sixteen: Vec<u8> = (1..=16).collect();
-        control::subscribe(&viewer, &sixteen).await?;
-        let seventeen: Vec<u8> = (1..=17).collect();
-        assert!(control::subscribe(&viewer, &seventeen).await.is_err());
+        // Subscription bound: MAX_TRACKS succeeds, MAX_TRACKS + 1 is rejected.
+        let at_limit: Vec<u8> = (1..=control::MAX_TRACKS as u8).collect();
+        control::subscribe(&viewer, &at_limit).await?;
+        let over_limit: Vec<u8> = (1..=(control::MAX_TRACKS as u8 + 1)).collect();
+        assert!(control::subscribe(&viewer, &over_limit).await.is_err());
 
         Ok::<_, anyhow::Error>(())
     })
@@ -526,6 +500,78 @@ async fn cancelling_publisher_control_long_poll_keeps_session_healthy() -> Resul
 
         control::request_keyframe(&viewer, 1).await?;
         active_wait.await??;
+
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    relay.shutdown().await
+}
+
+#[tokio::test]
+async fn forwarded_video_keyframe_covers_pending_request_but_not_a_later_loss() -> Result<()> {
+    use noise_relay::rtc::media::{AV1, FLAG_KEYFRAME, VIDEO_HEADER};
+
+    let relay = TestRelay::start()?;
+    timeout(Duration::from_secs(10), async {
+        let publisher = relay.register(Role::PublishVideo(1)).await?;
+        let first = relay.register(Role::WatchFrames(vec![1])).await?;
+        control::next_keyframe(&publisher).await?;
+        let second = relay.register(Role::WatchFrames(vec![1])).await?;
+        control::request_keyframe(&second, 1).await?;
+        let mut unit = vec![0; VIDEO_HEADER + 1];
+        unit[..3].copy_from_slice(&[1, AV1, FLAG_KEYFRAME]);
+        let unit = Bytes::from(unit);
+        send_frame(&publisher, unit.clone()).await?;
+        let (a, b) = tokio::try_join!(recv_one_frame(&first), recv_one_frame(&second))?;
+        assert_eq!(a, unit);
+        assert_eq!(b, unit);
+
+        // Keep the same request open through the 500 ms publisher cooldown.
+        // It must only complete once the viewer reports another loss.
+        let next = control::next_keyframe(&publisher);
+        tokio::pin!(next);
+        assert!(timeout(Duration::from_millis(750), &mut next).await.is_err());
+        control::request_keyframe(&first, 1).await?;
+        next.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    relay.shutdown().await
+}
+
+#[tokio::test]
+async fn publisher_keyframe_requests_are_rate_limited() -> Result<()> {
+    let relay = TestRelay::start()?;
+
+    timeout(Duration::from_secs(10), async {
+        let pub1 = relay.register(Role::PublishFrames(1)).await?;
+        let viewer1 = relay.register(Role::WatchFrames(vec![1])).await?;
+        let viewer2 = relay.register(Role::WatchFrames(vec![1])).await?;
+
+        // First join keyframe is delivered immediately.
+        control::next_keyframe(&pub1).await?;
+
+        // A rapid burst of 10 keyframe requests across two viewers must be
+        // coalesced and rate-limited to the relay's 500 ms publisher interval.
+        let started = Instant::now();
+        for _ in 0..5 {
+            control::request_keyframe(&viewer1, 1).await?;
+            control::request_keyframe(&viewer2, 1).await?;
+        }
+        control::next_keyframe(&pub1).await?;
+        let elapsed = started.elapsed();
+        ensure!(
+            elapsed >= Duration::from_millis(400),
+            "second keyframe notification arrived too quickly ({elapsed:?}); expected >= 400ms rate limit"
+        );
+        // No extra queued notifications should fire immediately after the coalesced one.
+        ensure!(
+            timeout(Duration::from_millis(150), control::next_keyframe(&pub1))
+                .await
+                .is_err(),
+            "burst produced uncoalesced extra keyframe notification"
+        );
 
         Ok::<_, anyhow::Error>(())
     })

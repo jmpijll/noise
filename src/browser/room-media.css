@@ -2,52 +2,50 @@
    MEDIA CONTROLS, VOICE STAGE GRID & STREAM THEATER
 ============================================================ */
 .room-media-actions,
-.media-setup label:not(.check),
 .media-call-settings label:not(.check) {
   display: grid;
-  gap: 6px;
+  gap: var(--sp-3);
 }
 .media-button {
   width: fit-content;
   max-width: 100%;
-  padding: 5px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-xs);
-  background: var(--bg-control);
-  color: var(--text);
-  font-size: 12px;
+  padding: var(--sp-2-5) var(--sp-5);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-sm);
+  background: var(--bg4);
+  color: var(--fg);
+  font-size: var(--fs-4);
   font-weight: 550;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--sp-2-5);
 }
 .media-button:hover:not(:disabled) {
-  background: var(--bg-control-hover);
-  border-color: var(--border-strong);
+  background: var(--bg5);
+  border-color: var(--line3);
 }
 .media-button[aria-pressed="true"] {
-  color: var(--accent);
-  border-color: var(--brand-border);
-  background: var(--brand-soft);
+  color: var(--amber);
+  border-color: var(--amber-line);
+  background: var(--amber-soft);
 }
 .media-button[data-action="join-voice"]:enabled,
 .media-button[data-action="confirm-voice"] {
-  color: var(--on-accent);
-  background: var(--accent-fill);
+  color: var(--amber-ink);
+  background: var(--amber);
   border-color: transparent;
   font-weight: 650;
 }
 .media-notice {
-  color: var(--muted);
-  font-size: 12px;
+  color: var(--fg2);
+  font-size: var(--fs-4);
   margin: 0;
 }
 .media-notice:not(:empty) {
-  padding: 7px 16px;
+  padding: var(--sp-3-5) var(--sp-8);
   border-bottom: 1px solid var(--line);
-  background: var(--bar);
+  background: var(--bg0);
 }
-.media-setup [hidden],
 .media-button[hidden],
 .mic-meter[hidden] {
   display: none;
@@ -60,7 +58,7 @@
   min-height: 0;
 }
 #room-media > .media-button {
-  margin: 8px 16px 0;
+  margin: var(--sp-4) var(--sp-8) 0;
 }
 #room-media:has(.voice-stage:not([hidden])) {
   flex: 1;
@@ -75,10 +73,10 @@
   flex: 1;
   min-height: 0;
   height: 100%;
-  padding: 16px;
+  padding: var(--sp-8);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--sp-6);
   overflow: hidden;
 }
 .voice-stage-grid {
@@ -87,18 +85,17 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-auto-rows: minmax(170px, 1fr);
-  gap: 12px;
+  gap: var(--sp-6);
   overflow-y: auto;
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.08) transparent;
+  scrollbar-color: var(--bg5) transparent;
 }
 .voice-stage.is-grid-mode .media-tiles,
 .voice-stage.is-grid-mode .voice-participants {
   display: contents;
 }
 .voice-stage.is-grid-mode .media-tile { order: 1; }
-.media-tile .watched-preview-footer,
-.voice-stage.is-grid-mode .media-tile .stream-hero-bar { display: none; }
+.media-tile .watched-preview-footer { display: none; }
 .voice-stage.is-grid-mode .media-tile .watched-preview-footer { display: flex; }
 .voice-stage.is-grid-mode:has(.media-tiles:empty) .voice-participants > :only-child {
   grid-column: 1 / -1;
@@ -108,8 +105,8 @@
   align-self: center;
   justify-self: center;
   text-align: center;
-  color: var(--soft);
-  font-size: 13px;
+  color: var(--fg3);
+  font-size: var(--fs-6);
 }
 
 /* Participant Tile (Grid View) */
@@ -122,9 +119,9 @@
   min-width: 0;
   min-height: 170px;
   padding: 0;
-  background: var(--raised);
+  background: var(--bg3);
   border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+  border-radius: var(--r-xl);
   overflow: hidden;
   transition: border-color var(--motion-fast) var(--ease-out), background-color var(--motion-fast) var(--ease-out);
 }
@@ -132,11 +129,8 @@
   content: "";
   position: absolute;
   inset: 0;
-  background: radial-gradient(circle at 50% 44%, rgba(255, 255, 255, 0.032), transparent 68%);
+  background: radial-gradient(circle at 50% 44%, color-mix(in srgb, var(--fg) 3%, transparent), transparent 68%);
   pointer-events: none;
-}
-body[data-theme="light"] .voice-participant::before {
-  background: radial-gradient(circle at 50% 44%, rgba(0, 0, 0, 0.02), transparent 68%);
 }
 .voice-participant::after {
   content: "";
@@ -145,11 +139,8 @@ body[data-theme="light"] .voice-participant::before {
   right: 0;
   bottom: 0;
   height: 52px;
-  background: linear-gradient(to top, rgba(11, 13, 16, 0.65), transparent);
+  background: linear-gradient(to top, color-mix(in srgb, var(--bg1) 70%, transparent), transparent);
   pointer-events: none;
-}
-body[data-theme="light"] .voice-participant::after {
-  background: linear-gradient(to top, rgba(240, 238, 234, 0.78), transparent);
 }
 .voice-participant > .avatar {
   grid-column: 1 / -1;
@@ -158,98 +149,36 @@ body[data-theme="light"] .voice-participant::after {
   align-self: center;
   width: 86px;
   height: 86px;
-  padding: 3px;
-  margin-bottom: 14px;
+  padding: var(--sp-1-5);
+  margin-bottom: var(--sp-7);
   border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.08);
-  background: rgba(0, 0, 0, 0.18);
-  font-size: 28px;
+  border: 2px solid var(--line2);
+  background: var(--line);
+  font-size: var(--fs-14);
   z-index: 1;
-}
-body[data-theme="light"] .voice-participant > .avatar {
-  border-color: rgba(32, 35, 42, 0.12);
-  background: rgba(32, 35, 42, 0.05);
 }
 .voice-participant > strong {
   grid-column: 1;
   grid-row: 2;
   align-self: baseline;
-  padding: 10px 0 10px 13px;
-  font-size: 13.5px;
+  padding: var(--sp-5) 0 var(--sp-5) var(--sp-6-5);
+  font-size: var(--fs-7);
   font-weight: 600;
   letter-spacing: -0.01em;
-  color: var(--text);
+  color: var(--fg);
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   z-index: 2;
 }
-.voice-participant > .p-state {
-  grid-column: 2;
-  grid-row: 2;
-  align-self: baseline;
-  padding: 10px 8px 10px 7px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--soft);
-  white-space: nowrap;
-  z-index: 2;
-}
-.voice-stage .voice-participant.is-sharing {
-  border-color: color-mix(in srgb, var(--green) 48%, var(--line));
-  background: radial-gradient(ellipse at 50% 40%, color-mix(in srgb, var(--green) 10%, var(--raised)), var(--raised) 85%);
-}
-.voice-stage .voice-participant.is-sharing > .avatar {
-  border-color: var(--green);
-  box-shadow: 0 0 0 5px color-mix(in srgb, var(--green) 8%, transparent);
-}
-.voice-stage .voice-participant.is-sharing > .p-state { color: var(--green); }
-.voice-participant > .p-role-right {
-  grid-column: 3;
-  grid-row: 2;
-  justify-self: end;
-  align-self: baseline;
-  padding: 10px 13px 10px 6px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--dim);
-  white-space: nowrap;
-  z-index: 2;
-}
-.p-tile-top {
-  position: absolute;
-  top: 10px;
-  right: 12px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  pointer-events: none;
-  z-index: 2;
-}
-.tile-muted-pill {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: var(--danger-soft);
-  border: 1px solid rgba(239, 100, 97, 0.28);
-  color: var(--danger);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-.tile-muted-pill svg {
-  width: 13px;
-  height: 13px;
-}
 .tile-live-pill {
   height: 20px;
-  padding: 0 7px;
-  border-radius: 4px;
-  background: var(--stream-soft);
-  border: 1px solid rgba(242, 139, 80, 0.3);
-  color: var(--stream);
-  font-size: 10px;
+  padding: 0 var(--sp-3-5);
+  border-radius: var(--r-xs);
+  background: var(--live);
+  color: var(--live-ink);
+  font-size: var(--fs-1);
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -266,20 +195,15 @@ body[data-theme="light"] .voice-participant > .avatar {
   min-width: 0;
   min-height: 170px;
   background:
-    radial-gradient(ellipse at 50% 42%, rgba(242, 139, 80, 0.09), transparent 62%),
-    linear-gradient(160deg, #171B24 0%, #11141B 100%);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+    radial-gradient(ellipse at 50% 42%, var(--live-soft), transparent 62%),
+    linear-gradient(160deg, var(--bg3) 0%, var(--bg2) 100%);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-xl);
   overflow: hidden;
   transition: border-color var(--motion-fast) var(--ease-out);
 }
-body[data-theme="light"] .voice-stage .share-offer {
-  background:
-    radial-gradient(ellipse at 50% 42%, rgba(200, 93, 31, 0.08), transparent 62%),
-    linear-gradient(160deg, #F6F4F0 0%, #ECEAE5 100%);
-}
 .voice-stage .share-offer:hover {
-  border-color: var(--brand-border);
+  border-color: var(--amber-line);
 }
 .share-offer-preview {
   position: absolute;
@@ -295,8 +219,8 @@ body[data-theme="light"] .voice-stage .share-offer {
   content: "";
   position: absolute;
   inset: 14px;
-  border: 1px dashed rgba(255, 255, 255, 0.06);
-  border-radius: var(--radius-sm);
+  border: 1px dashed var(--line);
+  border-radius: var(--r-md);
   pointer-events: none;
   z-index: 0;
 }
@@ -304,7 +228,7 @@ body[data-theme="light"] .voice-stage .share-offer {
   inset: 0;
   border: 0;
   border-radius: 0;
-  background: radial-gradient(circle at 50% 50%, rgba(11, 13, 17, 0.35), rgba(11, 13, 17, 0.72));
+  background: radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--bg0) 35%, transparent), color-mix(in srgb, var(--bg0) 72%, transparent));
 }
 .voice-stage .share-offer > .avatar {
   position: absolute;
@@ -313,53 +237,26 @@ body[data-theme="light"] .voice-stage .share-offer {
   transform: translate(-50%, -50%);
   width: 74px;
   height: 74px;
-  padding: 3px;
+  padding: var(--sp-1-5);
   border-radius: 50%;
-  border: 2px solid rgba(242, 139, 80, 0.45);
-  background: rgba(13, 15, 20, 0.55);
-  box-shadow: 0 0 0 6px rgba(242, 139, 80, 0.09);
-  font-size: 24px;
+  border: 2px solid color-mix(in srgb, var(--live) 55%, transparent);
+  background: color-mix(in srgb, var(--bg0) 55%, transparent);
+  box-shadow: 0 0 0 6px var(--live-soft);
+  font-size: var(--fs-13);
   z-index: 1;
-}
-.share-offer-top {
-  position: absolute;
-  top: 10px;
-  left: 10px;
-  right: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  pointer-events: none;
-  z-index: 2;
-}
-.tally-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 5px;
-  background: rgba(13, 14, 17, 0.82);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(8px);
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: #F1F2F4;
 }
 .spec-pill {
   height: 22px;
-  padding: 0 7px;
+  padding: 0 var(--sp-3-5);
   display: inline-flex;
   align-items: center;
-  border-radius: 5px;
-  background: rgba(13, 14, 17, 0.74);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  font-size: 10.5px;
+  border-radius: var(--r-chip);
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-line);
+  font-family: var(--mono);
+  font-size: var(--fs-1);
   font-weight: 600;
-  color: #A6ACB8;
+  color: var(--on-media2);
 }
 .share-offer-footer {
   position: absolute;
@@ -369,33 +266,30 @@ body[data-theme="light"] .voice-stage .share-offer {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 18px 12px 10px;
-  background: linear-gradient(to top, rgba(10, 12, 16, 0.94) 55%, rgba(10, 12, 16, 0.42) 85%, transparent);
+  gap: var(--sp-5);
+  padding: var(--sp-8-5) var(--sp-6) var(--sp-5);
+  background: linear-gradient(to top, color-mix(in srgb, var(--bg1) 95%, transparent) 55%, color-mix(in srgb, var(--bg1) 45%, transparent) 85%, transparent);
   z-index: 2;
-}
-body[data-theme="light"] .share-offer-footer {
-  background: linear-gradient(to top, rgba(241, 240, 238, 0.96) 55%, rgba(241, 240, 238, 0.45) 85%, transparent);
 }
 .share-offer-info {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  gap: 1px;
+  gap: var(--sp-0-5);
 }
 .share-offer-title {
-  font-size: 13px;
+  font-size: var(--fs-6);
   font-weight: 650;
-  color: var(--text);
+  color: var(--fg);
   line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .share-offer-sub {
-  font-size: 11px;
+  font-size: var(--fs-2);
   font-weight: 500;
-  color: var(--muted);
+  color: var(--fg2);
   line-height: 1.2;
   white-space: nowrap;
   overflow: hidden;
@@ -403,20 +297,20 @@ body[data-theme="light"] .share-offer-footer {
 }
 .watch-cta {
   height: 28px;
-  padding: 0 11px;
-  border-radius: var(--radius-xs);
-  background: var(--accent-fill);
-  color: var(--on-accent);
+  padding: 0 var(--sp-5-5);
+  border-radius: var(--r-sm);
+  background: var(--amber);
+  color: var(--amber-ink);
   border-color: transparent;
-  font-size: 12px;
+  font-size: var(--fs-4);
   font-weight: 650;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--sp-2-5);
   flex: none;
 }
 .watch-cta:hover:not(:disabled) {
-  background: var(--accent-fill);
+  background: var(--amber);
   border-color: transparent;
   filter: brightness(1.06);
 }
@@ -425,68 +319,9 @@ body[data-theme="light"] .share-offer-footer {
   height: 12px;
 }
 
-/* Subtle Real-State Voice Room Footer Bar (Grid View) */
-.voice-footer-bar {
-  height: 32px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 0 12px;
-  border-radius: var(--radius-sm);
-  background: rgba(255, 255, 255, 0.022);
-  border: 1px solid var(--line);
-  font-size: 11.5px;
-  color: var(--soft);
-  flex: none;
-}
-body[data-theme="light"] .voice-footer-bar {
-  background: var(--rail);
-}
-.voice-footer-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-}
-.voice-footer-left strong {
-  color: var(--muted);
-  font-weight: 600;
-}
-.footer-sep {
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: var(--dim);
-  flex: none;
-}
-
 /* ============================================================
    STREAM FOCUS THEATER + COMPACT PARTICIPANT FILMSTRIP
 ============================================================ */
-.voice-stage.is-stream-focus {
-  padding: 14px 16px;
-  gap: 12px;
-}
-.voice-stage.is-stream-focus .voice-stage-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  overflow: hidden;
-}
-.voice-stage.is-stream-focus .media-tiles {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
-  padding: 0;
-}
-.voice-stage.is-stream-focus[data-stream-count="2"] .media-tiles {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
 
 .media-tile {
   position: relative;
@@ -495,9 +330,10 @@ body[data-theme="light"] .voice-footer-bar {
   height: 100%;
   margin: 0;
   padding: 0;
-  border-radius: var(--radius-md);
-  background: #0B0D11;
-  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-xl);
+  background: var(--media-bg);
+  border: 1px solid var(--line2);
+  --focus: var(--media-focus);
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -509,255 +345,49 @@ body[data-theme="light"] .voice-footer-bar {
   height: 100%;
   max-height: none;
   object-fit: contain;
-  background: #0B0D11;
+  background: var(--media-bg);
 }
-.stream-hero-top {
-  position: absolute;
-  top: 10px;
-  left: 12px;
-  right: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  pointer-events: none;
-  z-index: 2;
-}
-.stream-hero-bar {
-  position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: 10px;
-  min-height: 40px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  background: rgba(13, 15, 20, 0.86);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(10px);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-  z-index: 2;
-  color: #F1F2F4;
-}
-.stream-bar-left,
-.stream-bar-right {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  flex-wrap: wrap;
+/* Controls drawn on the picture use the media tokens, not the theme's accent
+   and focus colours (a light theme's dark accent would vanish on video). */
+.stream-stats-overlay {
+  --focus: var(--media-focus);
+  --range-fill: var(--media-range-fill);
+  --range-track: var(--media-range-track);
+  --range-thumb: var(--media-range-thumb);
+  --range-thumb-ring: var(--media-range-thumb-ring);
 }
 .stream-connecting {
-  font-size: 11.5px;
-  color: #A6ACB8;
-}
-.stream-audio-btn {
-  height: 26px;
-  padding: 0 9px;
-  border-radius: var(--radius-xs);
-  background: rgba(255, 255, 255, 0.07);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  color: #F1F2F4;
-  font-size: 11.5px;
-  font-weight: 550;
-}
-.stream-audio-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.13);
-  border-color: rgba(255, 255, 255, 0.18);
-}
-.stream-audio-btn.is-active,
-.stream-audio-btn[aria-pressed="true"] {
-  background: var(--brand-soft);
-  border-color: var(--brand-border);
-  color: var(--accent);
-}
-.stream-audio-btn svg {
-  width: 14px;
-  height: 14px;
-}
-.stream-vol-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+  font-size: var(--fs-3);
+  color: var(--on-media2);
 }
 .stream-vol-slider {
   width: 72px;
 }
 .stream-vol-readout {
-  font-size: 11px;
+  font-family: var(--mono);
+  font-size: var(--fs-2);
   font-weight: 600;
-  color: #A6ACB8;
+  color: var(--on-media);
   min-width: 30px;
 }
-.stream-action-btn {
-  height: 26px;
-  padding: 0 9px;
-  border-radius: var(--radius-xs);
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  color: #A6ACB8;
-  font-size: 11.5px;
-  font-weight: 600;
-}
-.stream-action-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.12);
-  color: #F1F2F4;
-}
-.stream-action-btn.is-active,
-.stream-action-btn[aria-pressed="true"] {
-  background: var(--brand-soft);
-  border-color: var(--brand-border);
-  color: var(--accent);
-}
-.stream-action-btn.is-stop {
-  background: rgba(239, 100, 97, 0.14);
-  border-color: rgba(239, 100, 97, 0.34);
-  color: #FF8E8C;
-}
-.stream-action-btn.is-stop:hover:not(:disabled) {
-  background: rgba(239, 100, 97, 0.24);
-  border-color: rgba(239, 100, 97, 0.5);
-  color: #FFD0CF;
-}
-.stream-action-btn svg {
-  width: 13px;
-  height: 13px;
-}
 
-/* Compact Horizontal Participant Filmstrip beneath Hero Stream */
-.voice-stage.is-stream-focus .voice-participants {
-  flex: none;
-  height: 92px;
-  min-height: 78px;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
-  gap: 10px;
-}
-.voice-stage.is-stream-focus .voice-participant {
-  min-height: 0;
-  height: 100%;
-  display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr) auto;
-  grid-template-rows: 1fr 1fr;
-  align-items: center;
-  column-gap: 0;
-  row-gap: 1px;
-  padding: 0 12px;
-}
-.voice-stage.is-stream-focus .voice-participant::after {
-  display: none;
-}
-.voice-stage.is-stream-focus .voice-participant > .avatar {
-  grid-column: 1;
-  grid-row: 1 / span 2;
-  width: 46px;
-  height: 46px;
-  padding: 2px;
-  margin: 0 11px 0 0;
-  font-size: 16px;
-}
-.voice-stage.is-stream-focus .voice-participant > strong {
-  grid-column: 2 / 4;
-  grid-row: 1;
-  align-self: end;
-  padding: 0;
-  font-size: 13px;
-  font-weight: 600;
-}
-.voice-stage.is-stream-focus .voice-participant > .p-role-right {
-  grid-column: 2;
-  grid-row: 2;
-  justify-self: start;
-  align-self: start;
-  padding: 0;
-  font-size: 11px;
-  color: var(--soft);
-}
-.voice-stage.is-stream-focus .voice-participant > .p-state {
-  grid-column: 3;
-  grid-row: 2;
-  align-self: start;
-  padding: 0;
-  font-size: 11px;
-  color: var(--soft);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.voice-stage.is-stream-focus .voice-participant:not(:has(.p-role-right)) > .p-state {
-  grid-column: 2 / 4;
-}
-.voice-stage.is-stream-focus .voice-participant:has(.p-role-right) > .p-state {
-  margin-left: 4px;
-}
-.voice-stage.is-stream-focus .voice-participant:has(.p-role-right) > .p-state::before {
-  content: "· ";
-  color: var(--dim);
-}
-.voice-stage.is-stream-focus .voice-participant.is-sharing > .p-state {
-  color: var(--stream);
-}
-.voice-stage.is-stream-focus .voice-participant > .p-tile-top {
-  position: static;
-  grid-column: 4;
-  grid-row: 1 / span 2;
-  align-self: center;
-  justify-self: end;
-  margin-left: 10px;
-}
-.voice-stage.is-stream-focus .share-offer {
-  min-height: 0;
-  height: 100%;
-}
-.voice-stage.is-stream-focus .share-offer > .avatar {
-  width: 38px;
-  height: 38px;
-  padding: 2px;
-  font-size: 14px;
-}
-.voice-stage.is-stream-focus .share-offer-top {
-  top: 6px;
-  left: 8px;
-  right: 8px;
-}
-.voice-stage.is-stream-focus .share-offer-footer {
-  padding: 6px 8px;
-}
-.voice-stage.is-stream-focus .share-offer-sub {
-  display: none;
-}
+/* The Focus filmstrip is WP7's (end of this file). */
 
 /* Dual-stream & narrow responsive adjustments */
-@media (max-width: 820px) {
-  .voice-participant > .avatar {
-    width: 72px;
-    height: 72px;
-  }
-  .voice-stage.is-stream-focus[data-stream-count="2"] .media-tiles {
-    grid-template-columns: 1fr;
-  }
+body:is([data-layout="narrow"], [data-layout="phone"]) .voice-participant > .avatar {
+  width: 72px;
+  height: 72px;
 }
-@media (max-width: 660px) {
-  .voice-stage {
-    padding: 10px;
-    gap: 8px;
-  }
-  .voice-stage-grid {
-    grid-template-columns: 1fr;
-    grid-auto-rows: minmax(150px, 1fr);
-  }
-  .voice-stage.is-stream-focus .voice-participants {
-    height: auto;
-    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  }
-  .voice-stage.is-stream-focus .voice-participant {
-    min-height: 68px;
-  }
-  .stream-vol-wrap {
-    display: none;
-  }
+body:is([data-layout="narrow"], [data-layout="phone"]) .voice-stage.is-stream-focus[data-stream-count="2"] .media-tiles {
+  grid-template-columns: 1fr;
+}
+body[data-layout="phone"] .voice-stage {
+  padding: var(--sp-5);
+  gap: var(--sp-4);
+}
+body[data-layout="phone"] .voice-stage-grid {
+  grid-template-columns: 1fr;
+  grid-auto-rows: minmax(150px, 1fr);
 }
 
 /* ============================================================
@@ -765,37 +395,37 @@ body[data-theme="light"] .voice-footer-bar {
 ============================================================ */
 .mic-test {
   display: grid;
-  gap: 6px;
-  margin: 8px 0 10px;
+  gap: var(--sp-3);
+  margin: var(--sp-4) 0 var(--sp-5);
 }
 .mic-test-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--sp-5);
   min-height: 32px;
 }
 .mic-test-toggle {
   flex: none;
   white-space: nowrap;
   min-height: 32px;
-  padding: 5px 11px;
-  border-radius: var(--control-radius, 6px);
-  font-size: 12.5px;
+  padding: var(--sp-2-5) var(--sp-5-5);
+  border-radius: var(--r-lg, 6px);
+  font-size: var(--fs-5);
   font-weight: 500;
 }
 .mic-test-toggle[aria-pressed="true"] {
-  background: var(--active);
-  color: var(--accent);
-  border-color: var(--accent);
+  background: var(--bg4);
+  color: var(--amber);
+  border-color: var(--amber);
 }
 .mic-meter {
   position: relative;
   flex: 1 1 84px;
   min-width: 72px;
   height: 10px;
-  border-radius: 999px;
-  background: var(--field);
-  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-pill);
+  background: var(--bg1);
+  border: 1px solid var(--line2);
   overflow: hidden;
   --level: 0;
   --peak: 0;
@@ -810,10 +440,10 @@ body[data-theme="light"] .voice-footer-bar {
   transition: transform 65ms linear, background-color var(--motion-fast, 110ms) var(--ease-out, ease);
 }
 .mic-meter[data-zone="hot"] .mic-meter-fill {
-  background: var(--accent-fill);
+  background: var(--amber);
 }
 .mic-meter[data-zone="clip"] .mic-meter-fill {
-  background: var(--danger);
+  background: var(--red);
 }
 .mic-meter-peak {
   position: absolute;
@@ -821,8 +451,8 @@ body[data-theme="light"] .voice-footer-bar {
   bottom: 1px;
   left: calc(var(--peak) * 100%);
   width: 2px;
-  border-radius: 1px;
-  background: var(--text);
+  border-radius: var(--r-hair);
+  background: var(--fg);
   opacity: 0;
   transform: translateX(-2px);
   transition: opacity var(--motion-fast, 110ms) var(--ease-out, ease);
@@ -832,9 +462,9 @@ body[data-theme="light"] .voice-footer-bar {
 }
 .mic-test-status {
   margin: 0;
-  font-size: 11.5px;
+  font-size: var(--fs-3);
   line-height: 1.35;
-  color: var(--muted);
+  color: var(--fg2);
   font-variant-numeric: tabular-nums;
 }
 .mic-test-status:empty {
@@ -844,14 +474,516 @@ body[data-theme="light"] .voice-footer-bar {
   color: var(--green);
 }
 .mic-test-status[data-state="warn"] {
-  color: var(--accent);
+  color: var(--amber);
 }
 .mic-test-status[data-state="error"] {
-  color: var(--danger);
+  color: var(--red);
 }
 @media (prefers-reduced-motion: reduce) {
   .mic-meter-fill,
   .mic-meter-peak {
     transition: none;
   }
+}
+
+/* ============================================================
+   WP7: room preview, join prompt, focused stream, filmstrip, call dock,
+   viewer bar and call states (mockup screens join and voice; parts conn,
+   stats, wonly; states). Values follow docs/ux-hillclimb/mockup.src.html.
+============================================================ */
+.voice-stage { background:var(--bg0); position:relative; }
+.voice-stage [hidden], .media-call.on-stage > :not([popover]), .join-area:empty,
+.viewer-bar:empty, .call-state:empty, .call-dock:empty { display:none !important; }
+.media-call.on-stage { padding:0; margin:0; min-height:0; border:0; }
+.voice-stage kbd, .voice-stage .kbd { display:inline-block; font:500 11px/1 var(--mono); padding:3px 5px 2px; border:1px solid var(--line3); border-bottom-width:2px; border-radius:5px; background:var(--bg3); color:var(--fg2); }
+.voice-stage .shimmer { background:linear-gradient(90deg,var(--fg3) 0%,var(--fg) 50%,var(--fg3) 100%); background-size:200% 100%; -webkit-background-clip:text; background-clip:text; color:transparent; animation:wp7-shimmer 2.2s linear infinite; }
+.voice-stage .stream-picture .shimmer { background-image:linear-gradient(90deg,var(--media-shimmer-dim) 0%,var(--media-shimmer-bright) 50%,var(--media-shimmer-dim) 100%); }
+@keyframes wp7-shimmer { from { background-position:200% 0; } to { background-position:0 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .voice-stage .shimmer { animation:none; color:var(--fg2); background:none; }
+  /* The picture variant's gradient is more specific: drop it too, so the text
+     is solid on a transparent surface as in Dark before. */
+  .voice-stage .stream-picture .shimmer { background:none; }
+  body:not([data-theme="dark"]) .voice-stage .stream-picture .shimmer { color:var(--on-media2); }
+}
+
+/* Room preview (mockup join: .preview, .pgrid, .tile) */
+.voice-stage.room-preview { justify-content:safe center; align-items:center; gap:22px; overflow:auto; padding:20px; }
+.preview-heading { text-align:center; }
+.preview-heading h2 { font-size:22px; font-weight:600; margin:0; }
+.preview-heading p { color:var(--fg3); font-size:13.5px; margin:4px 0 0; }
+.voice-stage.room-preview .voice-stage-grid { flex:none; display:block; width:100%; overflow:visible; }
+.voice-stage.room-preview .media-tiles { display:none; }
+.voice-stage.room-preview .voice-participants { display:flex; flex-wrap:wrap; gap:12px; justify-content:center; }
+.voice-stage.room-preview .voice-participant { flex:0 0 236px; width:236px; height:133px; aspect-ratio:auto; min-height:0; }
+
+/* Person tiles, in the preview, the grid and the filmstrip (.tile) */
+.voice-stage .voice-participants > .voice-participant { position:relative; display:grid; grid-template:1fr / 1fr; place-items:center; overflow:hidden; border-radius:10px; padding:0; margin:0; background:var(--bg2); border:0; box-shadow:0 0 0 1px var(--line); min-width:0; }
+.voice-stage .voice-participants > .voice-participant::before { display:none; }
+.voice-stage .voice-participants > .voice-participant.is-speaking { box-shadow:0 0 0 1px var(--line); }
+/* The speaking ring is drawn inside the tile, over its picture, so no
+   strip, grid edge or scroller can cut it (owner feedback round 1). It is
+   always there, on its own compositor layer, and speaking only fades it in
+   (rc.3 PERF-05: no box made or dropped, so no layout, per change). */
+.voice-stage .voice-participants > .voice-participant::after { display:block; content:""; position:absolute; inset:0; height:auto; background:none; z-index:4; border-radius:inherit; box-shadow:inset 0 0 0 2px var(--green); pointer-events:none; opacity:0; will-change:opacity; }
+.voice-stage .voice-participants > .voice-participant.is-speaking::after { opacity:1; }
+.voice-stage .voice-participants > .voice-participant > .avatar { grid-area:1/1; position:static; transform:none; box-shadow:none; background:none; width:48px; height:48px; margin:0; padding:0; border:0; font-size:18px; }
+.voice-stage .voice-participants > .voice-participant > .nm { position:absolute; left:8px; bottom:7px; z-index:2; display:flex; align-items:center; gap:5px; max-width:calc(100% - 16px); padding:2px 7px; border-radius:5px; background:var(--glass); color:var(--on-media); font:600 12px var(--ui); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.voice-stage .voice-participants > .voice-participant > .nm svg { width:12px; height:12px; color:var(--on-media-red); flex:none; }
+.voice-stage .voice-participant > .tile-live-pill { position:absolute; right:7px; top:7px; z-index:2; height:16px; padding:0 5px; border-radius:4px; display:inline-flex; align-items:center; background:var(--live); color:var(--live-ink); font:700 10px/16px var(--ui); letter-spacing:.02em; }
+.voice-stage .voice-participant .tile-watch { position:absolute; right:8px; bottom:7px; z-index:3; height:28px; padding:0 10px; gap:7px; display:inline-flex; align-items:center; border-radius:8px; background:var(--glass); backdrop-filter:blur(10px); border:1px solid var(--glass-line); color:var(--on-media); font:600 12px var(--ui); --focus:var(--media-focus); }
+.voice-stage .voice-participant .tile-watch .vc-label { font:inherit; }
+.voice-stage .voice-participant .tile-watch kbd { background:var(--glass-line); border-color:var(--glass-line3); color:var(--on-media); padding:2px 4px 1px; font-size:10.5px; }
+.voice-stage .voice-participant.share-offer:has(.tile-watch) > .nm { max-width:calc(100% - 120px); }
+/* The filmstrip has no Watch button (below), so a sharer's name keeps the whole tile. */
+.voice-stage.is-stream-focus .voice-participants > .voice-participant.share-offer:has(.tile-watch) > .nm { max-width:calc(100% - 16px); }
+.nm .nm-short { display:none; }
+.nm .nm-text { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.preview-still { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; z-index:1; filter:saturate(.7) brightness(.75); }
+/* The still stands in for the avatar only where it shows (not with streams
+   at one size, nor in a phone's Focus strip: both hide it). */
+.voice-stage:not(.stream-duo) .share-offer:has(.preview-still) > .avatar { visibility:hidden; }
+.still-age { position:absolute; left:8px; top:8px; z-index:2; padding:1px 6px; border-radius:4px; background:var(--media-pill-bg); color:var(--on-media-bright); font:500 10.5px var(--mono); }
+.voice-stage:not(.room-preview) .still-age { display:none; }
+.voice-stage .share-offer-preview { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+.person-actions { opacity:0; position:absolute; right:6px; top:6px; display:flex; gap:4px; z-index:3; }
+.voice-participant:hover .person-actions, .voice-participant:focus-within .person-actions { opacity:1; }
+.voice-stage .person-actions button { width:32px; min-width:32px; height:28px; padding:0; display:grid; place-items:center; border-radius:8px; background:var(--glass); backdrop-filter:blur(10px); border:1px solid var(--glass-line); color:var(--on-media); --focus:var(--media-focus); }
+.voice-stage .person-actions button svg { width:14px; height:14px; }
+.voice-stage .voice-participant.share-offer .person-actions { top:28px; }
+.voice-stage .voice-invite-tile { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; border:1px dashed var(--line3); border-radius:10px; background:none; color:var(--fg3); font:500 12.5px var(--ui); padding:0 8px; }
+.voice-stage .voice-invite-tile:hover { color:var(--fg); border-color:var(--fg4); }
+
+/* The empty room (owner feedback rc.8): Join voice across the card, its key
+   beside the words; the invites under it in equal halves (stacked when the
+   card is narrow); every button one height. */
+.quiet-room { container:quiet / inline-size; width:min(100%,360px); margin-inline:auto; text-align:center; padding:var(--sp-9) var(--sp-8) var(--sp-8); border:1px solid var(--line); border-radius:var(--r-3xl); background:var(--bg2); }
+.quiet-icon { display:grid; place-items:center; width:calc(var(--sp-10-5) * 2); height:calc(var(--sp-10-5) * 2); border-radius:var(--sp-8); border:1px solid var(--line2); background:var(--bg3); color:var(--fg3); margin:0 auto var(--sp-6); }
+.quiet-room h3 { margin:0 0 var(--sp-2); font-size:var(--fs-10); }
+.quiet-room .quiet-lead { margin:0; color:var(--fg3); font-size:var(--fs-6); text-wrap:balance; }
+.quiet-room .quiet-recent { margin:var(--sp-3) 0 0; color:var(--fg3); font-size:var(--fs-4); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.quiet-actions { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:var(--sp-4); margin-top:var(--sp-8); }
+.quiet-actions > button { display:flex; align-items:center; justify-content:center; gap:var(--sp-3); width:100%; min-width:0; margin:0; height:var(--sp-11); padding:0 var(--sp-5); border:1px solid var(--line2); border-radius:var(--r-md); background:var(--bg4); color:var(--fg); font:600 var(--fs-5) var(--ui); white-space:nowrap; }
+.quiet-actions > button svg { flex:none; }
+.quiet-actions > button:hover:not(:disabled) { background:var(--bg5); }
+.quiet-actions > button:disabled { opacity:.5; cursor:not-allowed; }
+.quiet-actions > .btn-accent, .quiet-actions > button:last-child:nth-child(2) { grid-column:1 / -1; }
+.quiet-actions > .btn-accent { border-color:transparent; background:var(--amber); color:var(--amber-ink); }
+.quiet-actions > .btn-accent:hover:not(:disabled) { background:var(--amber); filter:brightness(1.06); }
+.quiet-actions .btn-accent kbd { flex:none; margin-left:var(--sp-2); color:inherit; background:color-mix(in srgb,var(--amber-ink) 12%,transparent); border-color:color-mix(in srgb,var(--amber-ink) 20%,transparent); }
+@container quiet (max-width: 299.9px) { .quiet-actions { grid-template-columns:minmax(0, 1fr); } }
+body[data-layout="phone"] .quiet-actions > button { height:var(--tap); }
+
+/* Join prompt (.perm.big) */
+.join-area { width:min(100%,520px); align-self:center; text-align:center; }
+.join-area > .media-button { display:inline-flex; align-items:center; gap:7px; height:32px; padding:0 12px; border-radius:7px; background:var(--bg4); border:1px solid var(--line2); color:var(--fg); font:600 13px var(--ui); }
+.join-prompt { padding:14px; border:1px solid var(--line3); background:var(--bg2); border-radius:12px; box-shadow:var(--shadow-join); text-align:left; }
+.join-prompt h3 { display:flex; align-items:center; gap:10px; margin:0 0 8px; font-weight:600; font-size:14px; }
+.join-options { display:flex; flex-direction:column; }
+.join-options [role=radio] { display:flex; align-items:center; gap:10px; width:100%; min-height:40px; padding:7px 10px; text-align:left; background:transparent; color:var(--fg2); border:0; border-radius:8px; font:400 13.5px var(--ui); }
+.join-options [role=radio]:hover { background:var(--bg3); }
+.join-options [role=radio][aria-checked=true] { background:var(--bg4); color:var(--fg); }
+.join-options [role=radio] > b { width:14px; flex:none; font:600 12px var(--mono); color:var(--fg3); }
+.join-options [role=radio][aria-checked=true] > b { color:var(--amber); }
+.join-options .ot { display:flex; flex-direction:column; line-height:1.3; min-width:0; }
+.join-options .ot small { color:var(--fg3); font-size:12px; font-weight:400; }
+.join-options .tag { margin-left:auto; color:var(--fg3); font-size:12px; }
+.join-actions { display:flex; flex-wrap:nowrap; gap:8px; align-items:center; margin-top:10px; padding-top:10px; border-top:1px solid var(--line); }
+/* The label takes the room left and wraps, as drawn: one row of label, Cancel, Join. */
+.join-actions .remember { flex:1 1 0; min-width:0; display:flex; align-items:center; gap:8px; color:var(--fg2); font-size:13px; margin:0; }
+.join-actions .remember input { flex:none; }
+.join-actions .remember input { width:16px; height:16px; margin:0; accent-color:var(--amber); }
+.join-actions .ft { display:none; }
+.join-actions button, .join-test button { height:28px; padding:0 11px; display:inline-flex; align-items:center; gap:6px; border-radius:7px; background:var(--bg4); border:1px solid var(--line2); color:var(--fg); font:600 12.5px var(--ui); }
+.join-actions button.ghost { background:none; }
+.join-actions button.btn-accent { background:var(--amber); color:var(--amber-ink); border-color:transparent; }
+.join-actions button.btn-accent kbd { background:var(--kbd-on-accent-bg); border-color:var(--kbd-on-accent-line); color:var(--amber-ink); }
+.join-test:not(:empty) { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+
+/* Focus: the picture (.focus, .vid) and its overlays (streamOv) */
+.voice-stage.is-stream-focus { padding:14px 16px 0; gap:10px; }
+/* With neither the dock nor the viewer bar below (a stream that ended while watching without voice), the filmstrip keeps the dock's 12 px above the statusline. */
+.voice-stage.is-stream-focus:not(:has(> :is(.call-dock, .viewer-bar):not([hidden]))) { padding-bottom:12px; }
+.voice-stage.is-stream-focus .voice-stage-grid { display:flex; flex-direction:column; gap:10px; overflow:hidden; flex:1; min-height:0; }
+.voice-stage.is-stream-focus .media-tiles { flex:1; min-height:0; display:grid; grid-template-columns:minmax(0,1fr); gap:10px; padding:0; }
+.voice-stage.is-stream-focus[data-stream-count="2"] .media-tiles { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.voice-stage.is-stream-focus .media-tile { container-type:size; border-radius:12px; background:var(--media-bg); border:0; box-shadow:0 0 0 1px var(--line2); }
+.voice-stage.is-stream-focus .media-tile[hidden] { display:none; }
+.stream-picture { position:relative; width:100%; height:100%; container:pic / inline-size; --focus:var(--media-focus); --range-fill:var(--media-slider-fill); --range-track:var(--media-slider-track); --range-thumb:var(--media-range-thumb); --range-thumb-ring:var(--media-range-thumb-ring); }
+.voice-stage.is-stream-focus .stream-picture { width:min(100cqw,calc(100cqh * 16 / 9)); height:auto; aspect-ratio:16/9; overflow:hidden; }
+.stream-picture > video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:var(--media-bg); }
+.stream-picture .ov { position:absolute; z-index:2; display:flex; gap:8px; align-items:center; }
+.stream-picture .ov.tl { left:12px; top:12px; }
+.stream-picture .ov.tr { right:12px; top:12px; }
+.stream-picture .ov.bl { left:12px; bottom:12px; }
+.stream-picture .ov.br { right:12px; bottom:12px; }
+.stream-picture .glass { height:28px; display:inline-flex; align-items:center; gap:7px; padding:0 10px; border-radius:8px; background:var(--glass); backdrop-filter:blur(10px); border:1px solid var(--glass-line); font:500 12.5px var(--ui); color:var(--on-media); white-space:nowrap; }
+.stream-picture .glass .avatar { width:18px; height:18px; font-size:9px; padding:0; border:0; }
+.stream-picture .glass.mono { font:500 11.5px var(--mono); }
+.stream-picture button.glass:hover:not(:disabled) { background:var(--glass-strong); }
+.stream-picture button.glass:disabled { opacity:.45; }
+.stream-picture .glass.ibtn { width:32px; padding:0; justify-content:center; }
+.stream-picture .glass[aria-pressed=true] { color:var(--on-media-accent); }
+.stream-picture .live { display:inline-flex; align-items:center; height:16px; padding:0 5px; border-radius:4px; background:var(--live); color:var(--live-ink); font:700 10px/16px var(--ui); letter-spacing:.02em; }
+.stream-picture .gd { width:7px; height:7px; border-radius:50%; background:var(--on-media-green); flex:none; }
+.stream-picture .gd.amber { background:var(--on-media-accent); }
+.stream-picture .sender-constraint { color:var(--on-media-accent); font-size:12px; }
+.stream-picture .qshort { display:none; }
+.stream-picture .vol { gap:8px; }
+.stream-picture .vol .stream-speaker { display:grid; place-items:center; width:18px; height:18px; padding:0; border:0; background:none; color:inherit; }
+.stream-picture .vol input[type=range] { width:90px; height:4px; margin:0; }
+.stream-picture .vol .mono { font:500 11px var(--mono); }
+.stream-picture .stream-vol-btn { display:none; }
+.stream-picture .stream-stop { height:28px; padding:0 10px; font-size:12px; font-weight:500; }
+.stream-picture .stream-sound { position:absolute; left:50%; top:50%; z-index:3; transform:translate(-50%,-50%); height:34px; padding:0 14px; font-weight:600; }
+.stream-picture .stream-connecting { position:absolute; inset:0; display:grid; place-items:center; font-size:13px; pointer-events:none; }
+.stream-picture .stream-connecting:not(.shimmer) { color:var(--on-media2); }
+/* As tall as its rows, never past the bottom controls. */
+.stream-stats-overlay.panel { position:absolute; z-index:3; left:10px; top:48px; bottom:auto; max-height:calc(100% - 100px); box-sizing:border-box; width:340px; max-width:calc(100% - 20px); padding:10px 12px; overflow-y:auto; overscroll-behavior:contain; border-radius:9px; background:var(--glass-strong); backdrop-filter:blur(8px); border:1px solid var(--glass-line); color:var(--on-media); }
+.stream-stats-overlay.panel:focus-visible { outline:2px solid var(--media-focus); outline-offset:-2px; }
+.stream-stats-overlay .kv { display:grid; grid-template-columns:minmax(0,max-content) minmax(0,1fr); overflow-wrap:anywhere; gap:3px 12px; margin:0; font:500 11.5px var(--mono); }
+.stream-stats-overlay .kv span { color:var(--on-media2); }
+.stream-stats-overlay .kv b { color:var(--on-media); font-weight:500; text-align:right; white-space:normal; min-width:0; }
+.stream-stats-overlay .kv b.g { color:var(--on-media-green); }
+.media-tile:fullscreen .stream-picture { width:100%; height:100%; aspect-ratio:auto; }
+/* Grid: a watched stream is a tile; its overlays wait for Focus. */
+.voice-stage.is-grid-mode .media-tile .stream-picture > .ov:not(.tl), .voice-stage.is-grid-mode .media-tile .stream-stats-overlay { display:none; }
+/* rc.8: a watched stream pops out (or goes fullscreen) wherever it is shown.
+   In Grid and with streams at one size, its controls show while the pointer
+   or the keyboard is on the picture. */
+body:not([data-layout="phone"]) .voice-stage.is-grid-mode .media-tile .stream-picture > .ov.br.stream-actions { display:flex; }
+.voice-stage.is-grid-mode .media-tile .stream-actions > :not([data-stream-action=pop],[data-stream-action=full]) { display:none; }
+.voice-stage:is(.is-grid-mode,.stream-duo) .media-tile .stream-actions { opacity:0; transition:opacity var(--motion-fast) var(--ease-out); }
+.voice-stage:is(.is-grid-mode,.stream-duo) .media-tile:is(:hover,:focus-within) .stream-actions { opacity:1; }
+@media (hover:none) { .voice-stage:is(.is-grid-mode,.stream-duo) .media-tile .stream-actions { opacity:1; } }
+
+/* Stream ended: the last picture, darkened, under the notice (.stv .mid) */
+.voice-stage .media-tile.stream-ended { container-type:size; }
+.stream-ended .ended-frame { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; filter:grayscale(.6) brightness(.6); }
+.stream-ended .mid { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; background:var(--media-scrim); text-align:center; font-size:13px; color:var(--on-media2); padding:10px; }
+.stream-ended .mid b { color:var(--on-media); font-size:14px; }
+.stream-ended .mid button { height:28px; padding:0 11px; border-radius:7px; background:var(--bg4); border:1px solid var(--line2); color:var(--fg); font:600 12.5px var(--ui); }
+/* Dark keeps the inset ring (9.42:1 on --bg4); lighter themes draw it outside. */
+body:not([data-theme="dark"]) .stream-ended .mid button:focus-visible { outline-offset:2px; }
+
+/* Filmstrip (.film / .tile 184 × 104) */
+.voice-stage.is-stream-focus .voice-participants { display:flex; gap:10px; height:104px; flex:none; overflow:hidden; align-items:stretch; padding:0; }
+.voice-stage.is-stream-focus .voice-participants > * { flex:0 1 184px; width:auto; min-width:120px; height:104px; min-height:0; }
+/* rc.8: the strip offers every other live stream: live people first, each
+   with a compact Watch (your own preview or another stream stays on). */
+.voice-stage.is-stream-focus .voice-participants > .voice-participant.share-offer { order:-1; }
+.voice-stage.is-stream-focus .voice-participants > .voice-participant .tile-watch { left:6px; top:6px; right:auto; bottom:auto; height:24px; padding:0 8px; gap:5px; }
+.voice-stage.is-stream-focus .voice-participants > .voice-participant .tile-watch kbd { display:none; }
+/* Watch says it is live: no LIVE pill under it on a narrow tile, and the
+   tile's own actions sit below it. */
+.voice-stage.is-stream-focus .voice-participants > .voice-participant:has(> .tile-watch) > .tile-live-pill { display:none; }
+.voice-stage.is-stream-focus .voice-participants > .voice-participant:has(> .tile-watch) .person-actions { top:36px; }
+.voice-stage.in-theater .voice-participants, .stage-split:has(.in-theater) > .chat-panel { display:none; }
+/* Theater also folds the channel sidebar away and trims the stage's
+   padding, so the picture visibly grows (rc.3 F-20). Phone and narrow
+   layouts already give the stage the whole width. */
+body:is([data-layout="wide"], [data-layout="regular"], [data-layout="compact"]):has(.voice-stage.in-theater) .panes { grid-template-columns: var(--rail-w) 0 0 minmax(0, 1fr); }
+body:is([data-layout="wide"], [data-layout="regular"], [data-layout="compact"]):has(.voice-stage.in-theater) .navpane { display:none; }
+.voice-stage.is-stream-focus.in-theater { padding: var(--sp-3); gap: var(--sp-3); }
+
+/* Grid (Lounge call in Grid): people tiles fill the stage */
+/* The stage grid itself lays the people out (the list and any watched
+   picture are display:contents), so the tiles use the whole stage width.
+   RoomMedia.fitGrid() picks the columns and the 16:9 tile size that fill
+   the stage for the tiles shown (fitTiles) and centres the block
+   ([data-fit]); it runs again when the stage or the count changes (the
+   phone's chat column: see mobile.css). Before it has run the tiles flow
+   in 236 px columns. */
+.voice-stage.is-grid-mode:not(.room-preview) .voice-stage-grid { grid-template-columns:repeat(auto-fill,minmax(236px,1fr)); grid-auto-rows:auto; gap:12px; align-content:center; }
+.voice-stage.is-grid-mode:not(.room-preview) .voice-stage-grid[data-fit] { grid-auto-rows:var(--tile-h); justify-content:center; align-content:safe center; }
+.voice-stage.is-grid-mode:not(.room-preview) .voice-stage-grid[data-fit] .voice-participants > :only-child { grid-column:auto; }
+.voice-stage.is-grid-mode:not(.room-preview) .voice-stage-grid[data-fit=scroll] { overflow-x:hidden; align-content:start; }
+.voice-stage.is-grid-mode:not(.room-preview) .voice-stage-grid[data-fit] .media-tile { width:var(--tile-w); height:var(--tile-h); }
+/* 16:9 from the column width; the old tile's 170 px floor would widen it past its column. */
+.voice-stage.is-grid-mode:not(.room-preview) .voice-participants > .voice-participant { aspect-ratio:16/9; width:auto; height:auto; min-height:0; }
+
+/* Call dock (.dock / .dockbar / .db / .split) */
+.call-dock { flex:none; display:flex; justify-content:center; align-items:center; gap:8px; padding:10px 0 12px; max-width:100%; }
+.dockbar { display:flex; align-items:center; gap:6px; padding:6px; background:var(--bg2); border:1px solid var(--line2); border-radius:14px; box-shadow:var(--shadow-dock); }
+.dockbar > button, .dockbar .split > button { position:relative; display:inline-flex; align-items:center; justify-content:center; gap:7px; height:40px; min-width:40px; padding:0 10px; margin:0; border:0; border-radius:10px; background:var(--bg3); color:var(--fg); font:600 13px var(--ui); flex:none; }
+.dockbar > button:hover:not(:disabled), .dockbar .split > button:hover:not(:disabled) { background:var(--bg4); }
+.dockbar .split { display:flex; border-radius:10px; overflow:hidden; flex:none; }
+.dockbar .split > button { border-radius:0; }
+.dockbar .split > button + button { width:24px; min-width:24px; padding:0; border-left:1px solid var(--line2); color:var(--fg3); }
+.dockbar .split.is-off > button { background:var(--red-soft); color:var(--red); }
+.dockbar .split > button:disabled { opacity:1; cursor:not-allowed; }
+.dockbar .split > button.is-neutral { background:var(--bg3); color:var(--fg2); }
+.dockbar .vs { width:1px; height:22px; background:var(--line2); margin:0 4px; }
+.dockbar .dock-leave { width:52px; background:var(--red); color:var(--red-ink); }
+.dockbar .dock-leave:hover:not(:disabled) { background:var(--red-hover); }
+.dockbar [data-action=share-voice-screen].is-live { background:var(--live); color:var(--live-ink); }
+.dockbar .dock-call { display:inline-flex; align-items:center; gap:6px; padding:0 8px 0 4px; color:var(--green); font:600 12.5px var(--ui); white-space:nowrap; }
+.call-dock.cross-call .dockbar > :not(.dock-call,.split,.dock-leave), .call-dock.cross-call .split > button + button { display:none; }
+
+/* Sidebar voice panel (.vc) */
+#voice-dock .vc { padding:10px; }
+#voice-dock .vc-top .bars { color:var(--green); }
+#voice-dock .vc-status { display:block; flex:1; min-width:0; padding:0; margin:0; border:0; background:none; text-align:left; line-height:1.25; color:inherit; font:inherit; border-radius:5px; }
+#voice-dock .vc-status b { display:block; color:var(--green); font-size:13px; font-weight:600; }
+#voice-dock .vc-status small { display:block; color:var(--fg3); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#voice-dock .vc-status:hover b { text-decoration:underline; text-underline-offset:2px; }
+#voice-dock .vc[data-net=connecting] .vc-status b, #voice-dock .listening-only .vc-status b { color:var(--fg2); }
+#voice-dock .vc[data-net=unstable] .vc-status b { color:var(--amber); }
+#voice-dock .vc:is([data-net=retry],[data-net=failed]) .vc-status b { color:var(--red); }
+#voice-dock .vc-btns.is-listening { grid-template-columns:minmax(0,2fr) minmax(0,1fr); }
+#voice-dock .vc-btns .vc-turn-on { background:var(--amber); color:var(--amber-ink); border-color:transparent; }
+#voice-dock .vc-btns .vc-leave { color:var(--red); }
+
+/* Signal bars (.bars) */
+.voice-stage .bars, #voice-dock .bars, .connection-pop .bars, .dock-call .bars { display:flex; gap:2px; align-items:flex-end; height:12px; flex:none; }
+.voice-stage .bars i, #voice-dock .bars i, .connection-pop .bars i, .dock-call .bars i { width:3px; border-radius:1px; background:var(--green); }
+.bars i:nth-child(1) { height:4px; } .bars i:nth-child(2) { height:7px; } .bars i:nth-child(3) { height:10px; } .bars i:nth-child(4) { height:12px; }
+.bars[data-quality=good] i:nth-child(4) { background:var(--fg4); }
+.bars[data-quality=ok] i:nth-child(n+3), .bars[data-quality=unstable] i:nth-child(n+3) { background:var(--fg4); }
+.bars[data-quality=unstable] i:nth-child(-n+2) { background:var(--amber); }
+.bars[data-quality=ok] i:nth-child(-n+2) { background:var(--amber); }
+.bars:is([data-quality=bad],[data-quality=retry]) i { background:var(--fg4); }
+.bars:is([data-quality=bad],[data-quality=retry]) i:first-child { background:var(--red); }
+.bars[data-quality=connecting] i { background:var(--fg4); }
+.bars[data-quality=connecting] i:nth-child(4) { background:var(--green); }
+
+/* Call states on the stage (.st1 rows, .banner) */
+.call-state { flex:none; align-self:center; width:min(100%,560px); }
+.call-state.st1 { display:flex; align-items:center; gap:10px; padding:7px 10px; border-radius:8px; background:var(--bg1); border:1px solid var(--line); font-size:13px; color:var(--fg); }
+.call-state.st1 > .mono { margin-left:auto; color:var(--fg3); font:500 11.5px var(--mono); }
+.call-state[data-issue=unstable] .state-word { color:var(--amber); }
+.call-state[data-issue=retry] .state-word { color:var(--red); }
+.call-state.is-listening { color:var(--fg2); }
+.call-state.is-listening > svg { color:var(--fg3); flex:none; }
+.call-state.is-listening > b { color:var(--fg2); font-weight:600; }
+.call-state.is-listening > .mono-sub { color:var(--fg3); }
+.call-state.is-listening > button { margin-left:auto; height:28px; padding:0 11px; display:inline-flex; align-items:center; gap:6px; border-radius:7px; background:var(--amber); color:var(--amber-ink); border:0; font:600 12.5px var(--ui); }
+:is(.call-state.banner, .call-state > .banner) { display:flex; flex-wrap:wrap; align-items:flex-start; gap:10px; padding:10px 12px; border-radius:10px; border:1px solid var(--line2); background:var(--bg1); font-size:13px; color:var(--fg2); }
+:is(.call-state.banner, .call-state > .banner) > svg { flex:none; margin-top:1px; }
+:is(.call-state.banner, .call-state > .banner) .t { flex:1; line-height:1.35; min-width:0; }
+:is(.call-state.banner, .call-state > .banner) b { color:var(--fg); font-weight:600; display:block; }
+:is(.call-state.banner, .call-state > .banner).warn { border-color:var(--amber-line); background:var(--amber-soft); }
+:is(.call-state.banner, .call-state > .banner).warn > svg { color:var(--amber); }
+:is(.call-state.banner, .call-state > .banner).err { border-color:var(--red-line); background:var(--red-soft); }
+:is(.call-state.banner, .call-state > .banner).err > svg { color:var(--red); }
+.call-state .banner-actions { display:flex; gap:8px; flex-basis:100%; }
+.call-state.has-banner > .banner-actions { margin-top:10px; }
+.call-state.warn .banner-actions { padding-left:26px; gap:6px; }
+.call-state .t .banner-actions { margin-top:8px; }
+.call-state .banner-actions button { height:28px; padding:0 11px; display:inline-flex; align-items:center; border-radius:7px; background:var(--bg4); border:1px solid var(--line2); color:var(--fg); font:600 12.5px var(--ui); }
+.call-state .banner-actions button.ghost { background:none; }
+.call-state .mic-help { flex-basis:100%; margin:0; color:var(--fg2); }
+
+/* Viewer bar (wonly): banner above an action row */
+.viewer-bar { flex:none; align-self:center; display:flex; flex-direction:column; gap:8px; padding:0 0 12px; width:min(100%,560px); }
+.viewer-bar .banner { display:flex; align-items:center; gap:6px; margin:0; padding:10px 12px; border-radius:10px; border:1px solid var(--line2); background:var(--bg1); font-size:13px; color:var(--fg2); }
+.viewer-bar .banner b { color:var(--fg); font-weight:600; }
+.viewer-bar .viewer-where { color:var(--fg3); }
+.viewer-bar .dotlive, .ev .dotlive { width:8px; height:8px; border-radius:50%; background:var(--red); box-shadow:0 0 0 3px var(--red-soft); flex:none; }
+.ev .dotlive.g { background:var(--green); box-shadow:0 0 0 3px var(--green-soft); }
+.viewer-actions { display:flex; gap:6px; }
+.viewer-actions button { height:28px; padding:0 11px; display:inline-flex; align-items:center; gap:6px; border-radius:7px; background:var(--bg4); border:1px solid var(--line2); color:var(--fg); font:600 12.5px var(--ui); }
+.viewer-actions button.btn-accent { background:var(--amber); color:var(--amber-ink); border-color:transparent; }
+.viewer-actions .vc-label { font:inherit; }
+
+/* Connection popover (.pop, .spark, .kv) */
+.connection-pop { position:fixed; inset:auto; margin:0; width:min(316px,96vw); padding:12px; background:var(--bg3); border:1px solid var(--line3); border-radius:12px; color:var(--fg); }
+.connection-pop h3 { margin:0 0 2px; font-size:14px; display:flex; gap:8px; align-items:center; }
+.connection-pop .sub { margin:0 0 8px; color:var(--fg3); font-size:12.5px; }
+.connection-pop .spark { height:44px; border-radius:8px; background:var(--bg1); border:1px solid var(--line); position:relative; overflow:hidden; }
+.connection-pop .spark svg { position:absolute; inset:0; width:100%; height:100%; }
+.connection-pop .spark .line { stroke:var(--green); }
+.connection-pop .spark .fill { fill:var(--green-soft); }
+.connection-pop .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; margin-top:8px; font:500 12px var(--mono); }
+.connection-pop .kv span { color:var(--fg3); }
+.connection-pop .kv b { color:var(--fg); font-weight:500; text-align:right; white-space:nowrap; }
+.connection-pop .kv b.g { color:var(--green); }
+.connection-pop:is([data-net=retry],[data-net=failed]) .conn-state { color:var(--red); }
+.connection-pop[data-net=connecting] .conn-state { color:var(--fg2); }
+.connection-pop .stale-note { margin:0 0 8px; padding:6px 8px; border-radius:7px; background:var(--bg1); border:1px solid var(--line); color:var(--fg2); font-size:12px; line-height:1.35; }
+.connection-pop .kv b.stale { color:var(--fg3); }
+
+/* Header: Grid / Focus (.vh-seg) and the compact Layout menu (.vmore) */
+#stage-view-switcher.vh-seg { display:flex; background:var(--bg1); border:1px solid var(--line); border-radius:8px; padding:2px; margin-right:6px; }
+#stage-view-switcher.vh-seg[hidden] { display:none; }
+#stage-view-switcher.vh-seg button { height:26px; padding:0 10px; border-radius:6px; display:flex; align-items:center; gap:6px; color:var(--fg3); font-size:12.5px; font-weight:500; background:none; border:0; }
+#stage-view-switcher.vh-seg button[aria-pressed=true] { background:var(--bg4); color:var(--fg); }
+#stage-view-switcher.vh-seg button:disabled { opacity:.45; }
+#voice-layout { display:none; }
+body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) #voice-layout:not([hidden]) { display:inline-grid; }
+body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) #stage-view-switcher { display:none; }
+
+/* Compact (820 × 560): the heading, every tile with its Watch and the
+   prompt fit in the stage together; three 16:9 tiles to a row. */
+body:is([data-layout="compact"], [data-layout="narrow"]) .voice-stage.room-preview { padding:12px 16px; gap:14px; }
+body:is([data-layout="compact"], [data-layout="narrow"]) .voice-stage.room-preview .voice-participants { gap:8px; }
+body:is([data-layout="compact"], [data-layout="narrow"]) .voice-stage.room-preview .voice-participant { flex:0 1 calc((100% - 16px) / 3); width:auto; max-width:236px; height:auto; aspect-ratio:16/9; }
+body:is([data-layout="compact"], [data-layout="narrow"]) .voice-stage.room-preview .tile-watch kbd { display:none; }
+body:is([data-layout="compact"], [data-layout="narrow"]) .voice-stage.room-preview .voice-participant.share-offer:has(.tile-watch) > .nm { max-width:calc(100% - 92px); }
+
+/* The picture's own size decides its overlays (container pic), so a small
+   picture (820 px cross-call: about 300 px wide) never stacks one control
+   on another. Below 640 px the chip is short; below 510 px Stop watching is
+   an icon and the stream volume opens from its own button above the row;
+   below 420 px the who group keeps LIVE and the name. */
+@container pic (max-width: 640px) {
+  .stream-picture .qfull { display:none; }
+  .stream-picture .qshort { display:inline; }
+}
+@container pic (max-width: 509px) {
+  body:not([data-layout="phone"]) .stream-picture .stream-stop { width:32px; padding:0; justify-content:center; }
+  body:not([data-layout="phone"]) .stream-picture .stream-stop .stop-label { display:none; }
+  body:not([data-layout="phone"]) .media-tile.has-audio .stream-picture .stream-vol-btn { display:inline-flex; }
+  body:not([data-layout="phone"]) .stream-picture .ov.bl { display:none; }
+  body:not([data-layout="phone"]) .media-tile.show-volume .stream-picture .ov.bl:not([hidden]) { display:flex; left:auto; right:12px; bottom:48px; }
+  body:not([data-layout="phone"]) .stream-stats-overlay.panel { top:46px; max-height:calc(100% - 92px); }
+}
+@container pic (max-width: 420px) {
+  body:not([data-layout="phone"]) .stream-picture .ov.tl :is(.viewer-count, .stream-title, .avatar) { display:none; }
+  body:not([data-layout="phone"]) .stream-picture .ov.tl { max-width:calc(100% - 140px); }
+  body:not([data-layout="phone"]) .stream-picture .ov.tl .stream-who { min-width:0; overflow:hidden; }
+  body:not([data-layout="phone"]) .stream-picture .ov.tl .stream-who b { overflow:hidden; text-overflow:ellipsis; }
+}
+
+/* 820 px (w820): the short quality chip, tiles 120 px, no Invite tile */
+@media (max-width:900px) {
+  .stream-picture .qfull { display:none; }
+  .stream-picture .qshort { display:inline; }
+  .voice-stage.is-stream-focus .voice-participants > * { flex:0 1 120px; min-width:96px; }
+  .voice-stage.is-stream-focus .voice-participants > .voice-invite-tile { display:none; }
+  .stream-picture .ov.br { flex-wrap:nowrap; }
+}
+
+/* Phone (mvid / mppl / mctl): the picture is a flush 16:9 strip at the
+   top, then people, then the call controls; every target is 44 px. */
+body[data-layout="phone"] .voice-stage.room-preview { padding:12px; gap:16px; }
+body[data-layout="phone"] .voice-stage.room-preview .voice-participants { gap:8px; }
+body[data-layout="phone"] .voice-stage.room-preview .voice-participant { flex:0 0 calc(50% - 4px); width:calc(50% - 4px); height:auto; aspect-ratio:16/9; }
+body[data-layout="phone"] .join-options [role=radio], body[data-layout="phone"] .join-actions button,
+body[data-layout="phone"] .join-test button, body[data-layout="phone"] .join-area > .media-button { min-height:var(--tap); }
+body[data-layout="phone"] .join-actions { flex-wrap:wrap; }
+body[data-layout="phone"] .join-actions .remember { min-height:var(--tap); flex-basis:100%; }
+body[data-layout="phone"] .join-actions .ft { display:none; }
+body[data-layout="phone"] .voice-stage .voice-participant .tile-watch { height:var(--tap); padding:0 12px; }
+/* Touch (W5): a tile's actions show once it is tapped or long-pressed (or
+   holds keyboard focus); until then they neither show nor take taps. */
+/* Hidden until a tap or long press, but still reachable by keyboard and
+   screen readers (opacity, not visibility). */
+body[data-layout="phone"] .voice-stage .person-actions { opacity:0; pointer-events:none; }
+body[data-layout="phone"] .voice-stage .voice-participant:is(.show-actions, :focus-within) .person-actions { opacity:1; pointer-events:auto; }
+body[data-layout="phone"] .voice-stage .person-actions button { width:var(--tap); min-width:var(--tap); height:var(--tap); }
+/* A live tile on phone: person actions along the top, Watch along the
+   bottom, each with its own 44 px area; LIVE and the still's age at right. */
+body[data-layout="phone"] .voice-stage.room-preview .voice-participant.share-offer .person-actions { top:4px; left:4px; right:auto; }
+body[data-layout="phone"] .voice-stage.room-preview .voice-participant.share-offer .tile-watch { bottom:4px; right:4px; }
+body[data-layout="phone"] .voice-stage.room-preview .voice-participant.share-offer .still-age { left:auto; right:7px; top:27px; }
+body[data-layout="phone"] .voice-stage.room-preview .still-age .still-word { display:none; }
+body[data-layout="phone"] .voice-stage.room-preview .voice-participant.share-offer:has(.tile-watch) > .nm { left:6px; bottom:6px; max-width:calc(100% - 124px); }
+body[data-layout="phone"] .voice-stage.is-stream-focus { padding:0; gap:0; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-stage-grid { flex:none; gap:0; overflow:visible; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .media-tiles { flex:none; display:block; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .media-tile { height:auto; container-type:normal; border-radius:0; box-shadow:none; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .media-tile + .media-tile { margin-top:2px; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .stream-picture { width:100%; aspect-ratio:16/9; }
+body[data-layout="phone"] .stream-picture .ov.tl { left:8px; top:8px; }
+body[data-layout="phone"] .stream-picture .ov.tr { right:8px; }
+body[data-layout="phone"] .stream-picture .glass { height:24px; font-size:11.5px; padding:0 8px; }
+body[data-layout="phone"] .stream-picture .glass .avatar, body[data-layout="phone"] .stream-picture .viewer-count { display:none; }
+/* The chip opens stats, so it is a 44 px target; the 24 px glass the
+   mockup shows is drawn behind its text and sits where the mockup puts it. */
+body[data-layout="phone"] .stream-picture .ov.tr { top:-2px; }
+body[data-layout="phone"] .stream-picture .glass.spec-pill { position:relative; isolation:isolate; height:var(--tap); background:none; border:0; backdrop-filter:none; }
+body[data-layout="phone"] .stream-picture .glass.spec-pill::before { content:""; position:absolute; inset:10px 0; z-index:-1; border-radius:8px; background:var(--glass); backdrop-filter:blur(10px); border:1px solid var(--glass-line); }
+/* Focused, the pill's glass fills the whole 44px target so the inset ring
+   sits on glass, never on the bare picture (1.74:1 over a white frame). */
+body[data-layout="phone"] .stream-picture .glass.spec-pill:focus-visible::before { inset:0; }
+body[data-layout="phone"] .stream-picture .ov.br { left:8px; right:8px; bottom:8px; gap:6px; justify-content:flex-end; }
+body[data-layout="phone"] .stream-picture .stream-stop { order:-1; margin-right:auto; height:var(--tap); padding:0 12px; border-radius:10px; font-size:13px; }
+body[data-layout="phone"] .stream-picture .ov.br > [data-stream-action=stats],
+body[data-layout="phone"] .stream-picture .ov.br > [data-stream-action=pop],
+body[data-layout="phone"] .stream-picture .ov.br > [data-stream-action=theater] { display:none; }
+body[data-layout="phone"] .stream-picture .ov.br > .ibtn { width:var(--tap); height:var(--tap); border-radius:10px; }
+body[data-layout="phone"] .media-tile.has-audio .stream-vol-btn { display:inline-flex; }
+body[data-layout="phone"] .stream-picture .ov.bl { display:none; }
+body[data-layout="phone"] .media-tile.show-volume .stream-picture .ov.bl:not([hidden]) { display:flex; left:auto; bottom:60px; }
+body[data-layout="phone"] .media-tile.show-volume .stream-picture .vol { height:var(--tap); border-radius:10px; }
+body[data-layout="phone"] .stream-picture .vol .stream-speaker { width:var(--tap); height:var(--tap); margin:0 -8px 0 -12px; }
+body[data-layout="phone"] .stream-picture .vol input[type=range] { height:var(--tap); width:120px; }
+body[data-layout="phone"] .stream-ended .mid button { min-height:var(--tap); padding:0 16px; font-size:13px; }
+body[data-layout="phone"] .stream-stats-overlay.panel { top:38px; bottom:auto; max-height:calc(100% - 98px); left:8px; width:auto; right:8px; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants { gap:14px; height:auto; padding:12px 14px; border-bottom:1px solid var(--line); overflow-x:auto; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant { flex:none; width:auto; min-width:0; height:auto; display:flex; flex-direction:column; align-items:center; gap:4px; background:none; box-shadow:none; overflow:visible; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant > .avatar { width:44px; height:44px; visibility:visible; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant.is-speaking { box-shadow:none; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant.is-speaking::after { opacity:0; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant.is-speaking > .avatar { box-shadow:0 0 0 2px var(--bg2),0 0 0 4px var(--green); }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant > .nm { position:static; max-width:64px; background:none; padding:0; color:var(--fg2); font:400 11.5px var(--ui); }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant > .nm .nm-text { display:none; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant > .nm .nm-short { display:inline; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-participant > :is(.tile-live-pill,.preview-still,.share-offer-preview,.person-actions) { display:none; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-participants > .voice-invite-tile { display:none; }
+body[data-layout="phone"] .voice-stage.is-stream-focus .voice-stage-grid + * { margin-top:auto; }
+body[data-layout="phone"] .call-dock { padding:10px 0 6px; margin-top:auto; background:var(--bg1); border-top:1px solid var(--line); width:100%; }
+body[data-layout="phone"] .dockbar { gap:clamp(6px, calc((var(--app-w, 100vw) - 328px) / 5), 12px); padding:0; background:none; border:0; box-shadow:none; }
+body[data-layout="phone"] .dockbar > button, body[data-layout="phone"] .dockbar .split > button:first-child { width:52px; min-width:52px; height:48px; padding:0; border-radius:14px; }
+body[data-layout="phone"] .dockbar .split { border-radius:14px; }
+/* Six controls (WP7 adds Go live): below 360 px they shrink toward the 44 px touch minimum instead of leaving the screen. */
+@media (max-width: 359px) { body[data-layout="phone"] .dockbar > button, body[data-layout="phone"] .dockbar .split > button:first-child { width:max(44px, calc((100vw - 46px) / 6)); min-width:44px; } }
+body[data-layout="phone"] .dockbar .split > .dock-caret, body[data-layout="phone"] .dockbar .dock-live, body[data-layout="phone"] .dockbar .vs { display:none; }
+body[data-layout="phone"] .call-dock.cross-call .dockbar { gap:8px; }
+body[data-layout="phone"] .viewer-bar { width:100%; padding:8px; margin-top:auto; }
+body[data-layout="phone"] .viewer-bar .banner { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); padding:0; border:0; }
+body[data-layout="phone"] .viewer-actions { gap:8px; padding:8px; border-radius:14px; background:var(--bg1); border:1px solid var(--line); }
+body[data-layout="phone"] .viewer-actions button { flex:1; height:48px; justify-content:center; font-size:14px; }
+body[data-layout="phone"] .call-state { width:auto; margin:8px; }
+body[data-layout="phone"] .call-state .banner-actions button, body[data-layout="phone"] .call-state.is-listening > button { min-height:var(--tap); }
+/* Phone with the room's chat open: picture, people, chat, controls in one
+   column (mockup phone "Watching a stream"). */
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) { flex-direction:column; }
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) > #room-media,
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) .voice-stage,
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) .voice-stage-grid { display:contents; }
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) .media-tiles { order:1; flex:none; }
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) .voice-participants { order:2; }
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) .call-state { order:3; }
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) > .chat-panel { order:4; position:static; width:auto; flex:1; min-height:0; border-left:0; box-shadow:none; z-index:auto; }
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) .voice-chat-head { display:none; }
+body[data-layout="phone"] .stage-split.is-voice-chat:has(.voice-stage.is-stream-focus) :is(.viewer-bar,.call-dock) { order:5; margin-top:0; }
+
+/* W4: a long name or title ellipsizes inside the picture instead of running
+   under the quality chip. */
+.stream-picture .ov.tl { max-width:calc(100% - 24px - min(46%, 300px)); min-width:0; }
+.stream-picture .ov.tl .stream-who { min-width:0; overflow:hidden; }
+.stream-picture .ov.tl .stream-who b { flex:none; max-width:12em; overflow:hidden; text-overflow:ellipsis; }
+.stream-picture .ov.tl .stream-title { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+
+/* W14: a narrow stage column (room chat open beside it) wraps the dock
+   instead of clipping its last control under the chat. */
+body:not([data-layout="phone"]) .call-dock { flex-wrap:wrap; min-width:0; }
+body:not([data-layout="phone"]) .dockbar { flex-wrap:wrap; justify-content:center; max-width:100%; min-width:0; }
+body:not([data-layout="phone"]) .dockbar > [data-action=hold-to-talk] { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:0 1 auto; }
+
+/* W6: fitted Grid in half columns, so a short last row can be centred
+   (fitGrid places its first tile), and avatars that grow with the tile. */
+.voice-stage.is-grid-mode:not(.room-preview) .voice-stage-grid[data-fit] { grid-template-columns:repeat(calc(var(--grid-cols) * 2), calc((var(--tile-w) - var(--grid-gap, 12px)) / 2)); }
+.voice-stage.is-grid-mode:not(.room-preview) .voice-stage-grid[data-fit] :is(.voice-participants > *, .media-tiles > .media-tile) { grid-column-end:span 2; }
+.voice-stage.is-grid-mode:not(.room-preview) .voice-stage-grid[data-fit] .voice-participants > .voice-participant > .avatar { width:clamp(36px, calc(var(--tile-h) * .34), 112px); height:clamp(36px, calc(var(--tile-h) * .34), 112px); font-size:clamp(14px, calc(var(--tile-h) * .12), 40px); }
+
+@media (hover: none) {
+  body:not([data-layout="phone"]) .voice-stage .person-actions { visibility:hidden; }
+  body:not([data-layout="phone"]) .voice-stage .voice-participant:is(.show-actions, :focus-within) .person-actions { visibility:visible; opacity:1; }
+}
+
+.sender-tile .sender-preview-paused:not([hidden]) {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 6px 12px;
+  color: var(--on-media);
+  background: var(--glass-strong);
+  border-radius: var(--r-lg);
+  font-size: var(--fs-4);
+  pointer-events: none;
+  white-space: nowrap;
 }

@@ -1,0 +1,789 @@
+/* ============================================================
+   NOISE DESIGN TOKENS (UX work package 1)
+
+   One place for every colour, font, size, radius, space and shadow the
+   client uses. Component CSS (client.css, live.css, room-media.css) reads
+   these custom properties and never spells a raw colour. A theme is one
+   block below that defines every colour token; nothing else changes per
+   theme. Custom themes (themes.js + palette.js) derive the same set from
+   two colours.
+
+   Colour tokens (per theme)
+     --bg0 … --bg5     surfaces, deepest first: rail / statusline, sidebar,
+                       content, raised (composer, cards, popovers), hover /
+                       selected, pressed. Light themes put white on --bg3.
+     --line --line2 --line3      hairlines, quiet → strong
+     --fg --fg2 --fg3            text: primary, secondary, tertiary (≥ 4.5:1 on bg0–bg3)
+     --fg4                       decorative glyphs and disabled only, never text
+     --txt                       message body text
+     --live --live-ink --live-soft      LIVE badges, NEW divider, unread badges
+     --amber --amber-ink --amber-soft --amber-line   the theme accent
+                       (Noise amber in Dark; each theme picks its own)
+     --green(+soft, line) --red(+ink, soft, line) --blue(+soft)   status
+     --focus           2 px focus ring colour
+     --mention --mention-bg --mention-row   @mention pill text, pill, row tint
+     --scrim --shadow-1 --shadow-2 --shadow-3 --wordmark-filter
+
+   Add a theme: copy a block below, give it [data-theme="<id>"], set every
+   token, add the id and label to BUILT_INS in themes.js, then run
+   node scripts/check-theme-contrast.mjs.
+============================================================ */
+
+@font-face { font-family:Figtree; src:url('Figtree-Variable.woff2') format('woff2'); font-weight:300 900; font-style:normal; font-display:swap }
+@font-face { font-family:"JetBrains Mono"; src:url('JetBrainsMono-Regular.woff2') format('woff2'); font-weight:400; font-style:normal; font-display:swap }
+@font-face { font-family:"JetBrains Mono"; src:url('JetBrainsMono-Medium.woff2') format('woff2'); font-weight:500; font-style:normal; font-display:swap }
+@font-face { font-family:"JetBrains Mono"; src:url('JetBrainsMono-SemiBold.woff2') format('woff2'); font-weight:600; font-style:normal; font-display:swap }
+
+/* ---------- theme-independent tokens ---------- */
+:root {
+  /* Families */
+  --ui: "Figtree", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+
+  /* Type scale (the mockup's sizes). 0 LIVE tags · 1 badges · 2–3 meta, mono ·
+     4–5 small UI · 6–8 UI body · 9 messages, titles · 10–13 headings ·
+     14 avatar initials on call tiles */
+  --fs-0: 10px;
+  --fs-1: 10.5px;
+  --fs-2: 11px;
+  --fs-3: 11.5px;
+  --fs-4: 12px;
+  --fs-5: 12.5px;
+  --fs-6: 13px;
+  --fs-7: 13.5px;
+  --fs-8: 14px;
+  --fs-9: 15px;
+  --fs-10: 16px;
+  --fs-11: 18px;
+  --fs-12: 22px;
+  --fs-13: 24px;
+  --fs-14: 28px;
+  --lh-tight: 1.25;
+  --lh-ui: 1.45;
+
+  /* Message text and rhythm. body[data-density] retunes these, nothing else. */
+  --msg-fs: var(--fs-9);
+  --msg-lh: 1.47;
+  --msg-name-fs: var(--fs-9);
+  --msg-meta-fs: var(--fs-3);
+  --msg-avatar: 40px;
+  --msg-gap-x: 14px;
+  --msg-gap-y: 12px;
+
+  /* Spacing scale. Half steps (--sp-N-5) sit midway between --sp-N and
+     --sp-(N+1) for the mockup's intentional in-between sizes. */
+  --sp-0-5: 1px;
+  --sp-1: 2px;
+  --sp-1-5: 3px;
+  --sp-2: 4px;
+  --sp-2-5: 5px;
+  --sp-3: 6px;
+  --sp-3-5: 7px;
+  --sp-4: 8px;
+  --sp-4-5: 9px;
+  --sp-5: 10px;
+  --sp-5-5: 11px;
+  --sp-6: 12px;
+  --sp-6-5: 13px;
+  --sp-7: 14px;
+  --sp-7-5: 15px;
+  --sp-8: 16px;
+  --sp-8-5: 18px;
+  --sp-9: 20px;
+  --sp-9-5: 22px;
+  --sp-10: 24px;
+  --sp-10-5: 28px;
+  --sp-11: 32px;
+  --sp-12: 40px;
+
+  /* Radii. Named in-between sizes: hair (signal bars), bar (indicator
+     bars), tick (small edges), chip (kbd, pills, brand icon), mark (server
+     mark, segmented control, picture preview). */
+  --r-hair: 1px;
+  --r-bar: 2px;
+  --r-tick: 3px;
+  --r-xs: 4px;
+  --r-chip: 5px;
+  --r-sm: 6px;
+  --r-md: 7px;
+  --r-lg: 8px;
+  --r-mark: 9px;
+  --r-xl: 10px;
+  --r-2xl: 12px;
+  --r-3xl: 14px;
+  --r-4xl: 18px;
+  --r-pill: 999px;
+
+  /* Layout (mockup `chat` and `sizes`). The app frame: rail · sidebar ·
+     content (+ members) · statusline. */
+  --rail-w: 64px;
+  --side-w: 264px;          /* default sidebar; the splitter resizes it */
+  --side-w-compact: 232px;  /* sidebar at 820-1100 px */
+  --roster-w: 248px;        /* members pane */
+  --subbar-h: 52px;         /* sidebar header and content header */
+  --statusline-h: 26px;
+  --drawer-w: 264px;        /* sidebar or members as a drawer */
+  --drawer-phone-w: 322px;  /* a phone's channel drawer, rail included (mockup mdrawer) */
+  --drawer-gutter: 24px;    /* page left visible beside a narrow-layout drawer */
+  --voice-chat-w: 360px;    /* room chat as a drawer */
+  --notice-w: 520px;        /* transient notice, widest */
+  --search-w: 210px;        /* header search field */
+  --search-w-min: 120px;
+  --search-w-open: 360px;   /* header search field while searching */
+  --search-pane-w: 420px;   /* search results pane */
+  --search-pane-min: 300px; /* the pane at compact width, at least */
+  --search-inview-w: 64px;  /* a result's head leaves room for In view */
+  --winctl-w: 46px;         /* Windows caption button */
+  --titlebar-h: 36px;       /* caption strip on pages without a header */
+  --caption-reserve: calc(var(--winctl-w) * 3); /* native caption buttons (custom chrome) */
+  --me-h: 56px;             /* me strip */
+  --tap: 44px;              /* minimum touch target (phone) */
+  --call-pill-h: 60px;      /* phone: the call above the composer (mockup vpill) */
+
+  /* Rail */
+  --rail-tile: 40px;        /* server tile */
+  --rail-home-h: 22px;      /* direct-messages entry above the divider */
+  --rail-sep-w: 24px;
+  --rail-pill-w: 4px;       /* left pill: unread, hover, current */
+  --rail-pill-unread: 8px;
+  --rail-pill-hover: 16px;
+  --rail-pill-on: 28px;
+  --rail-pill-x: -12px;     /* pill offset from the tile's left edge */
+
+  /* Rows and avatars */
+  --row-h: 30px;            /* channel row */
+  --row-action: 24px;       /* a channel row's own action (Share screen) */
+  --pop-gap: 6px;           /* trigger to its menu or card */
+  --pop-edge: 8px;          /* menus and cards keep this far from the viewport edge */
+  --title-btn-h: 32px;      /* sidebar header's server menu trigger */
+  --row-action-room: 34px;  /* room row's right padding when its action shows (action + inset + gap) */
+  --field-h: 32px;          /* sidebar Search or jump */
+  --search-h: 30px;         /* header search */
+  --live-tag-h: 16px;       /* LIVE pill in a room roster */
+  --sl-dot: 7px;            /* statusline connection dot */
+  --menu-w: 248px;          /* server and More menus */
+  --notify-menu-w: 320px;   /* a channel's notification settings (mockup parts: notif) */
+  --menu-item-h: 34px;
+  --icon-xs: 14px;          /* small glyphs inside compact controls */
+  --icon-2xs: 12px;         /* section chevrons */
+  --occupant-h: 28px;       /* voice room member row */
+  --occupant-avatar: 20px;  /* a multiple of 4: whole device pixels at 1, 1.25 and 1.5 (rc.4) */
+  --occupant-indent: 30px;
+  --member-row-h: 44px;     /* members pane row */
+  --avatar-md: 32px;        /* members pane and me strip */
+  --dot: 11px;              /* presence dot */
+
+  /* Text chat (work package 3). Message type and rhythm stay in --msg-*;
+     these are the controls and pieces around a message. */
+  --msg-avatar-pane: 28px;  /* avatar in a voice room's chat pane */
+  --msg-avatar-phone: 34px;
+  --msg-gap-x-tight: 10px;  /* avatar to text in the chat pane and on phones */
+  --msg-pad-end: 48px;      /* room the hover toolbar leaves at a line's end */
+  --ctl-h-xs: 24px;         /* Copy on code, reply-bar close */
+  --ctl-h-sm: 26px;         /* reaction and composer chips */
+  --ctl-h: 28px;            /* .btn, unread-bar buttons, hover tools */
+  --ctl-h-md: 32px;         /* Send, slash rows, jump pill */
+  --hb-w: 30px;             /* hover toolbar and composer icon buttons */
+  --role-h: 17px;           /* Mod / role tag beside a name */
+  --hovbar-lift: 16px;      /* the hover toolbar sits this far above its line */
+  --rp-avatar: 16px;        /* reply quote avatar */
+  --rp-elbow: 9px;          /* reply connector: drop from the quote's middle */
+  --rp-stroke: 1.5px;
+  --att-w: 340px;           /* inline image card */
+  --media-max-w: 400px;     /* an image in a message, borderless (attachments.mjs MEDIA_MAX_W) */
+  --media-max-h: 300px;     /* (attachments.mjs MEDIA_MAX_H) */
+  --code-w: 620px;          /* fenced code block cap */
+  --code-fade: 60px;
+  --code-inline-shrink: 2px; /* inline code runs this much smaller than its line */
+  --live-dot: 8px;
+  --composer-min-h: 42px;
+  --typing-h: 22px;
+  --typing-dot: 4px;
+  --slash-max-h: 320px;
+  --slash-name-w: 92px;
+  --empty-ill: 56px;        /* empty-state illustration */
+  /* Threads and pins (work package 6, mockup parts: thrp, chat .thr). */
+  --thr-h: 28px;            /* thread row under a root */
+  --thr-w: 520px;           /* its widest, under the message body */
+  --title-thumb: 18px;      /* a GIF's or image's picture beside a thread title */
+  --picker-w: 360px;        /* the emoji and GIF pickers: one size, whatever they hold */
+  --picker-h: 420px;
+  --emoji-nav: 30px;        /* the emoji picker's group and skin-tone buttons */
+  --thr-dot: 7px;           /* unread replies */
+  --thread-lh: 1.45;        /* thread pane lines */
+  --list-menu-w: 360px;     /* Threads and Pinned lists */
+  --list-menu-max-h: 420px;
+  --context-w: 640px;
+  --context-max-h: 60vh;
+  --empty-w: 420px;
+  --unsent-w: 520px;        /* Unsent messages dialog */
+
+  /* Command palette, shortcut sheet and keybinds (work package 9) */
+  --palette-w: 660px;       /* mockup .pal */
+  --palette-top: 110px;     /* the palette hangs this far from the top (mockup .scrim.top) */
+  --palette-in-h: 54px;     /* its search row */
+  --palette-row-h: 38px;
+  --palette-av: 22px;
+  --palette-max-h: 520px;   /* results scroll past this */
+  --palette-query-min: 96px; /* the query box never gets narrower (a long scope name gives way) */
+  --palette-scope-max: 45%; /* the scope chip's share of the search row */
+  --palette-scope-max-narrow: 35%; /* and when the card is narrow (a pinch zoom) */
+  --palette-query-min-narrow: 48px;
+  --palette-name-min: 64px; /* a result's name keeps this much before its details */
+  --sheet-w: 346px;         /* shortcut sheet (mockup parts › keys, a compact card) */
+  --msg-pending: var(--fg3); /* a queued message's text (contrast-checked on bg1, bg2) */
+
+  /* Rings and cut-outs (box-shadow spreads; colours stay theme tokens) */
+  /* Speaking ring: a 1 px surface gap, then 2 px of green. Whole pixels on
+     an avatar whose size is a multiple of 4 px, so the ring is even on every
+     side at device scale 1, 1.25 and 1.5 (rc.4 owner feedback: a 3.5 px ring
+     on a 22 px avatar is 27.5 device px at 1.25, snapped unevenly, thicker
+     on one side). In a voice room's roster the ring (20 + 2 × 3 px) leaves
+     2 px between two speaking rows (--occupant-h 28 px), so they never touch. */
+  --ring-gap: 1px;
+  --ring-outer: 3px;
+  --dot-ring: 2.5px;        /* presence dot cut-out */
+  --badge-ring: 3px;        /* rail badge cut-out */
+  --glow: 3px;              /* soft accent halo around a field */
+
+  /* Breakpoints: the one place for the numbers. shell.js reads them and sets
+     body[data-layout] = wide (>= --bp-wide) | regular | compact | narrow |
+     phone (< --bp-phone); CSS keys layout rules on that attribute, so the web
+     and Windows clients switch at the same widths.
+       wide     members open, reading width capped
+       regular  members open, the channel topic truncates first
+       compact  members and room chat are drawers, sidebar 232 px,
+                header actions fold into the ⋯ menu
+       narrow   browser only (below the Windows app minimum): the channel
+                sidebar is a drawer, the rail stays
+       phone    phone layout (work package 13); also any width on a touch
+                screen whose short side is below --bp-phone-short (a phone
+                turned sideways) */
+  --bp-wide: 1400px;
+  --bp-regular: 1100px;
+  --bp-compact: 820px;
+  --bp-phone: 700px;
+  --bp-phone-short: 500px;
+
+  /* Motion */
+  --motion-fast: 130ms;
+  --motion-surface: 150ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Overlays drawn on video and pictures. They sit on the picture, not on a
+     theme surface, so they stay dark in every theme. */
+  --media-bg: #000000;
+  --media-scrim: rgba(8, 8, 10, 0.72);
+  --media-pill-bg: rgba(0, 0, 0, 0.55);
+  --glass: rgba(10, 10, 12, 0.62);
+  --glass-strong: rgba(10, 10, 12, 0.86);
+  --glass-fill: rgba(255, 255, 255, 0.07);
+  --glass-hover: rgba(255, 255, 255, 0.12);
+  --glass-line: rgba(255, 255, 255, 0.08);
+  --glass-line2: rgba(255, 255, 255, 0.16);
+  --glass-line3: rgba(255, 255, 255, 0.2);
+  --on-media: #f1f1f3;
+  --on-media-bright: #ffffff;
+  --on-media2: #b4b4bc;
+  --media-shimmer-dim: #8b8b94;
+  --media-shimmer-bright: #ececef;
+  --on-media-red: #ff9b99;
+  --on-media-green: #3ecf8e;  /* the spec pill's dot on a phone's stream (mockup .gd) */
+  --media-red-soft: rgba(242, 95, 92, 0.18);
+  --media-red-line: rgba(242, 95, 92, 0.42);
+  --on-media-accent: #ffb562;
+  --on-media-accent-soft: rgba(255, 181, 98, 0.18);
+  --on-media-accent-line: rgba(255, 181, 98, 0.45);
+  /* Controls on video (stream bar, stats overlay). Scoped onto those
+     containers in room-media.css, so the light themes' dark accent and focus
+     colours never land on the picture. */
+  --media-focus: #ffb562;
+  --media-range-fill: #ffb562;
+  --media-range-track: rgba(255, 255, 255, 0.24);
+  --media-slider-fill: #ffffff;
+  --media-slider-track: rgba(255, 255, 255, 0.18);
+  --media-range-thumb: #ffb562;
+  --media-range-thumb-ring: #0a0a0c;
+  --red-hover: color-mix(in srgb, var(--red) 86%, #000);
+
+  /* Fallback avatar colours (identity, not theme) */
+  --avatar-fg: #f6f1ea;
+  --avatar-1: #2a354d;
+  --avatar-2: #363229;
+  --avatar-3: #3b2a38;
+  --avatar-4: #1e3b36;
+}
+
+body[data-density="compact"] {
+  --msg-fs: var(--fs-8);
+  --msg-lh: 1.4;
+  --msg-name-fs: var(--fs-8);
+  --msg-avatar: 32px;
+  --msg-gap-x: 10px;
+  --msg-gap-y: 6px;
+}
+body[data-density="comfy"] {
+  --msg-fs: var(--fs-10);
+  --msg-lh: 1.55;
+  --msg-name-fs: var(--fs-10);
+  --msg-avatar: 40px;
+  --msg-gap-x: 16px;
+  --msg-gap-y: 18px;
+}
+
+/* ============================================================
+   THEMES — every block defines the full colour set.
+============================================================ */
+
+/* Dark: the mockup's graphite with Noise amber. Default. */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg0: #09090a;
+  --bg1: #0e0e10;
+  --bg2: #121214;
+  --bg3: #18181b;
+  --bg4: #1f1f23;
+  --bg5: #27272c;
+  --line: rgba(255, 255, 255, 0.055);
+  --line2: rgba(255, 255, 255, 0.09);
+  --line3: rgba(255, 255, 255, 0.14);
+  --fg: #ececef;
+  --fg2: #a8a8b0;
+  --fg3: #8b8b94;
+  --fg4: #5c5c64;
+  --txt: #dcdce0;
+  --live: #c62f2f;
+  --live-ink: #ffffff;
+  --live-soft: rgba(198, 47, 47, 0.16);
+  --amber: #ffb562;
+  --amber-ink: #1c150f;
+  --amber-soft: rgba(255, 181, 98, 0.1);
+  --amber-line: rgba(255, 181, 98, 0.32);
+  --green: #3ecf8e;
+  --green-soft: rgba(62, 207, 142, 0.12);
+  --green-line: rgba(62, 207, 142, 0.4);
+  --red: #f25f5c;
+  --red-ink: #ffffff;
+  --red-soft: rgba(242, 95, 92, 0.13);
+  --red-line: rgba(242, 95, 92, 0.36);
+  --blue: #7aa7ff;
+  --blue-soft: rgba(122, 167, 255, 0.12);
+  --focus: #ffb562;
+  --mention: #ffb562;
+  --mention-bg: rgba(255, 181, 98, 0.1);
+  --mention-row: rgba(255, 181, 98, 0.06);
+  --scrim: rgba(0, 0, 0, 0.6);
+  --shadow-1: 0 6px 18px rgba(0, 0, 0, 0.35);
+  --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.5);
+  --shadow-3: 0 40px 100px rgba(0, 0, 0, 0.6);
+  --shadow-dock: 0 10px 30px rgba(0, 0, 0, 0.4);
+  --shadow-join: 0 20px 50px rgba(0, 0, 0, 0.45);
+  --kbd-on-accent-bg: rgba(0, 0, 0, 0.12);
+  --kbd-on-accent-line: rgba(0, 0, 0, 0.2);
+  --wordmark-filter: brightness(0) invert(1);
+}
+
+/* Light: the mockup's light theme (mention #7a3f00, focus #8a4b00). */
+[data-theme="light"] {
+  color-scheme: light;
+  --bg0: #e3e3e7;
+  --bg1: #ededf0;
+  --bg2: #f6f6f7;
+  --bg3: #ffffff;
+  --bg4: #e6e6ea;
+  --bg5: #dadadf;
+  --line: rgba(24, 24, 27, 0.08);
+  --line2: rgba(24, 24, 27, 0.13);
+  --line3: rgba(24, 24, 27, 0.22);
+  --fg: #18181b;
+  --fg2: #3f3f46;
+  --fg3: #5c5c66;
+  --fg4: #8e8e97;
+  --txt: #27272a;
+  --live: #c62f2f;
+  --live-ink: #ffffff;
+  --live-soft: rgba(198, 47, 47, 0.12);
+  --amber: #8a4b00;
+  --amber-ink: #ffffff;
+  --amber-soft: rgba(255, 181, 98, 0.22);
+  --amber-line: rgba(138, 75, 0, 0.36);
+  --green: #146c43;
+  --green-soft: rgba(20, 108, 67, 0.12);
+  --green-line: rgba(20, 108, 67, 0.4);
+  --red: #b42318;
+  --red-ink: #ffffff;
+  --red-soft: rgba(180, 35, 24, 0.1);
+  --red-line: rgba(180, 35, 24, 0.32);
+  --blue: #1d4ed8;
+  --blue-soft: rgba(29, 78, 216, 0.1);
+  --focus: #8a4b00;
+  --mention: #7a3f00;
+  --mention-bg: rgba(255, 181, 98, 0.25);
+  --mention-row: rgba(255, 181, 98, 0.12);
+  --scrim: rgba(24, 24, 27, 0.36);
+  --shadow-1: 0 4px 12px rgba(24, 24, 27, 0.1);
+  --shadow-2: 0 12px 32px rgba(24, 24, 27, 0.14);
+  --shadow-3: 0 30px 80px rgba(24, 24, 27, 0.22);
+  --shadow-dock: var(--shadow-2);
+  --shadow-join: var(--shadow-2);
+  --kbd-on-accent-bg: rgba(255, 255, 255, 0.12);
+  --kbd-on-accent-line: rgba(255, 255, 255, 0.22);
+  --wordmark-filter: none;
+}
+
+/* Nord: Arctic Ice Studio's polar night with frost accents. */
+[data-theme="nord"] {
+  color-scheme: dark;
+  --bg0: #242933;
+  --bg1: #2b303b;
+  --bg2: #2e3440;
+  --bg3: #353c4a;
+  --bg4: #3b4252;
+  --bg5: #434c5e;
+  --line: rgba(216, 222, 233, 0.08);
+  --line2: rgba(216, 222, 233, 0.13);
+  --line3: rgba(216, 222, 233, 0.22);
+  --fg: #eceff4;
+  --fg2: #d8dee9;
+  --fg3: #b0b9ca;
+  --fg4: #6c778d;
+  --txt: #e5e9f0;
+  --live: #a5414a;
+  --live-ink: #ffffff;
+  --live-soft: rgba(191, 97, 106, 0.22);
+  --amber: #91c8d7;
+  --amber-ink: #1f242d;
+  --amber-soft: rgba(136, 192, 208, 0.11);
+  --amber-line: rgba(136, 192, 208, 0.4);
+  --green: #a3be8c;
+  --green-soft: rgba(163, 190, 140, 0.16);
+  --green-line: rgba(163, 190, 140, 0.46);
+  --red: #f0a5ab;
+  --red-ink: #242933;
+  --red-soft: rgba(191, 97, 106, 0.16);
+  --red-line: rgba(191, 97, 106, 0.55);
+  --blue: #a3c4e6;
+  --blue-soft: rgba(129, 161, 193, 0.18);
+  --focus: #91c8d7;
+  --mention: #8fd0e0;
+  --mention-bg: rgba(136, 192, 208, 0.16);
+  --mention-row: rgba(136, 192, 208, 0.07);
+  --scrim: rgba(20, 23, 29, 0.6);
+  --shadow-1: 0 6px 18px rgba(15, 17, 22, 0.35);
+  --shadow-2: 0 16px 40px rgba(15, 17, 22, 0.45);
+  --shadow-3: 0 40px 100px rgba(15, 17, 22, 0.55);
+  --shadow-dock: var(--shadow-2);
+  --shadow-join: var(--shadow-2);
+  --kbd-on-accent-bg: rgba(0, 0, 0, 0.12);
+  --kbd-on-accent-line: rgba(0, 0, 0, 0.2);
+  --wordmark-filter: brightness(0) invert(1);
+}
+
+/* Midnight: deep navy with a sky-blue accent. */
+[data-theme="ocean"],
+[data-theme="midnight"] {
+  color-scheme: dark;
+  --bg0: #070b14;
+  --bg1: #0b1120;
+  --bg2: #0e1527;
+  --bg3: #131c32;
+  --bg4: #1a243e;
+  --bg5: #222e4c;
+  --line: rgba(180, 200, 255, 0.07);
+  --line2: rgba(180, 200, 255, 0.11);
+  --line3: rgba(180, 200, 255, 0.18);
+  --fg: #e7ecf7;
+  --fg2: #aab5cf;
+  --fg3: #8a96b2;
+  --fg4: #505b78;
+  --txt: #d5dcec;
+  --live: #cf3a4c;
+  --live-ink: #ffffff;
+  --live-soft: rgba(207, 58, 76, 0.18);
+  --amber: #6cb6ff;
+  --amber-ink: #04101f;
+  --amber-soft: rgba(108, 182, 255, 0.12);
+  --amber-line: rgba(108, 182, 255, 0.36);
+  --green: #3fd0a0;
+  --green-soft: rgba(63, 208, 160, 0.12);
+  --green-line: rgba(63, 208, 160, 0.4);
+  --red: #f2545f;
+  --red-ink: #ffffff;
+  --red-soft: rgba(242, 84, 95, 0.09);
+  --red-line: rgba(242, 84, 95, 0.38);
+  --blue: #9cc0ff;
+  --blue-soft: rgba(138, 180, 255, 0.12);
+  --focus: #6cb6ff;
+  --mention: #8cc6ff;
+  --mention-bg: rgba(108, 182, 255, 0.14);
+  --mention-row: rgba(108, 182, 255, 0.07);
+  --scrim: rgba(2, 4, 10, 0.62);
+  --shadow-1: 0 6px 18px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.55);
+  --shadow-3: 0 40px 100px rgba(0, 0, 0, 0.65);
+  --shadow-dock: var(--shadow-2);
+  --shadow-join: var(--shadow-2);
+  --kbd-on-accent-bg: rgba(0, 0, 0, 0.12);
+  --kbd-on-accent-line: rgba(0, 0, 0, 0.2);
+  --wordmark-filter: brightness(0) invert(1);
+}
+
+/* Ember: warm charcoal with a glowing orange accent. */
+[data-theme="afterglow"],
+[data-theme="ember"] {
+  color-scheme: dark;
+  --bg0: #0e0a08;
+  --bg1: #140f0c;
+  --bg2: #191310;
+  --bg3: #201814;
+  --bg4: #291f1a;
+  --bg5: #342821;
+  --line: rgba(255, 230, 210, 0.06);
+  --line2: rgba(255, 230, 210, 0.1);
+  --line3: rgba(255, 230, 210, 0.16);
+  --fg: #f4ede7;
+  --fg2: #c4b4a8;
+  --fg3: #a39284;
+  --fg4: #685950;
+  --txt: #e6ddd5;
+  --live: #cf3a2e;
+  --live-ink: #ffffff;
+  --live-soft: rgba(207, 58, 46, 0.18);
+  --amber: #ff8f4d;
+  --amber-ink: #1e0e05;
+  --amber-soft: rgba(255, 143, 77, 0.12);
+  --amber-line: rgba(255, 143, 77, 0.36);
+  --green: #62cf8f;
+  --green-soft: rgba(98, 207, 143, 0.12);
+  --green-line: rgba(98, 207, 143, 0.4);
+  --red: #f2584e;
+  --red-ink: #ffffff;
+  --red-soft: rgba(242, 88, 78, 0.1);
+  --red-line: rgba(242, 88, 78, 0.38);
+  --blue: #93b8ff;
+  --blue-soft: rgba(147, 184, 255, 0.12);
+  --focus: #ff8f4d;
+  --mention: #ffa36b;
+  --mention-bg: rgba(255, 143, 77, 0.13);
+  --mention-row: rgba(255, 143, 77, 0.06);
+  --scrim: rgba(8, 5, 3, 0.62);
+  --shadow-1: 0 6px 18px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.55);
+  --shadow-3: 0 40px 100px rgba(0, 0, 0, 0.65);
+  --shadow-dock: var(--shadow-2);
+  --shadow-join: var(--shadow-2);
+  --kbd-on-accent-bg: rgba(0, 0, 0, 0.12);
+  --kbd-on-accent-line: rgba(0, 0, 0, 0.2);
+  --wordmark-filter: brightness(0) invert(1);
+}
+
+/* Lagoon: deep teal water with an aqua accent. */
+[data-theme="aurora"],
+[data-theme="lagoon"] {
+  color-scheme: dark;
+  --bg0: #051113;
+  --bg1: #08171a;
+  --bg2: #0b1d20;
+  --bg3: #102528;
+  --bg4: #162f33;
+  --bg5: #1d3a3f;
+  --line: rgba(200, 255, 245, 0.06);
+  --line2: rgba(200, 255, 245, 0.1);
+  --line3: rgba(200, 255, 245, 0.16);
+  --fg: #e2f2ef;
+  --fg2: #a5c3bf;
+  --fg3: #84a6a1;
+  --fg4: #4b6662;
+  --txt: #d0e5e1;
+  --live: #cc3d4b;
+  --live-ink: #ffffff;
+  --live-soft: rgba(204, 61, 75, 0.18);
+  --amber: #45d6c0;
+  --amber-ink: #03201b;
+  --amber-soft: rgba(69, 214, 192, 0.12);
+  --amber-line: rgba(69, 214, 192, 0.36);
+  --green: #86e39a;
+  --green-soft: rgba(134, 227, 154, 0.12);
+  --green-line: rgba(134, 227, 154, 0.4);
+  --red: #f2606b;
+  --red-ink: #ffffff;
+  --red-soft: rgba(242, 96, 107, 0.1);
+  --red-line: rgba(242, 96, 107, 0.38);
+  --blue: #8cbcff;
+  --blue-soft: rgba(140, 188, 255, 0.12);
+  --focus: #45d6c0;
+  --mention: #5fe3cf;
+  --mention-bg: rgba(69, 214, 192, 0.13);
+  --mention-row: rgba(69, 214, 192, 0.06);
+  --scrim: rgba(1, 8, 9, 0.62);
+  --shadow-1: 0 6px 18px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.55);
+  --shadow-3: 0 40px 100px rgba(0, 0, 0, 0.65);
+  --shadow-dock: var(--shadow-2);
+  --shadow-join: var(--shadow-2);
+  --kbd-on-accent-bg: rgba(0, 0, 0, 0.12);
+  --kbd-on-accent-line: rgba(0, 0, 0, 0.2);
+  --wordmark-filter: brightness(0) invert(1);
+}
+
+/* Rosé: dark plum with a rose-quartz accent. */
+[data-theme="dusk"],
+[data-theme="rose"] {
+  color-scheme: dark;
+  --bg0: #0e090f;
+  --bg1: #140d16;
+  --bg2: #19111b;
+  --bg3: #201623;
+  --bg4: #291d2d;
+  --bg5: #342538;
+  --line: rgba(255, 220, 250, 0.06);
+  --line2: rgba(255, 220, 250, 0.1);
+  --line3: rgba(255, 220, 250, 0.16);
+  --fg: #f5ebf3;
+  --fg2: #c8b4c6;
+  --fg3: #a793a5;
+  --fg4: #6c576a;
+  --txt: #e8dbe6;
+  --live: #cf3159;
+  --live-ink: #ffffff;
+  --live-soft: rgba(207, 49, 89, 0.18);
+  --amber: #f4a6c8;
+  --amber-ink: #2a0a1a;
+  --amber-soft: rgba(244, 166, 200, 0.12);
+  --amber-line: rgba(244, 166, 200, 0.36);
+  --green: #6fd99c;
+  --green-soft: rgba(111, 217, 156, 0.12);
+  --green-line: rgba(111, 217, 156, 0.4);
+  --red: #f2597a;
+  --red-ink: #ffffff;
+  --red-soft: rgba(242, 89, 122, 0.14);
+  --red-line: rgba(242, 89, 122, 0.38);
+  --blue: #a9b9ff;
+  --blue-soft: rgba(169, 185, 255, 0.12);
+  --focus: #f4a6c8;
+  --mention: #f8b8d4;
+  --mention-bg: rgba(244, 166, 200, 0.14);
+  --mention-row: rgba(244, 166, 200, 0.06);
+  --scrim: rgba(8, 3, 9, 0.62);
+  --shadow-1: 0 6px 18px rgba(0, 0, 0, 0.4);
+  --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.55);
+  --shadow-3: 0 40px 100px rgba(0, 0, 0, 0.65);
+  --shadow-dock: var(--shadow-2);
+  --shadow-join: var(--shadow-2);
+  --kbd-on-accent-bg: rgba(0, 0, 0, 0.12);
+  --kbd-on-accent-line: rgba(0, 0, 0, 0.2);
+  --wordmark-filter: brightness(0) invert(1);
+}
+
+/* High contrast: black, white and signal yellow; fg, fg2 and fg3 at 7:1 or more, strong hairlines. */
+[data-theme="contrast"] {
+  color-scheme: dark;
+  --bg0: #000000;
+  --bg1: #070707;
+  --bg2: #0c0c0c;
+  --bg3: #151515;
+  --bg4: #262626;
+  --bg5: #363636;
+  --line: rgba(255, 255, 255, 0.24);
+  --line2: rgba(255, 255, 255, 0.38);
+  --line3: rgba(255, 255, 255, 0.58);
+  --fg: #ffffff;
+  --fg2: #ededed;
+  --fg3: #d0d0d0;
+  --fg4: #9a9a9a;
+  --txt: #f6f6f6;
+  --live: #b80000;
+  --live-ink: #ffffff;
+  --live-soft: rgba(255, 70, 70, 0.22);
+  --amber: #ffd400;
+  --amber-ink: #000000;
+  --amber-soft: rgba(255, 212, 0, 0.16);
+  --amber-line: rgba(255, 212, 0, 0.75);
+  --green: #4dff9e;
+  --green-soft: rgba(77, 255, 158, 0.16);
+  --green-line: rgba(77, 255, 158, 0.7);
+  --red: #ff9090;
+  --red-ink: #000000;
+  --red-soft: rgba(255, 107, 107, 0.18);
+  --red-line: rgba(255, 107, 107, 0.75);
+  --blue: #8cc8ff;
+  --blue-soft: rgba(140, 200, 255, 0.16);
+  --focus: #ffd400;
+  --mention: #ffd400;
+  --mention-bg: rgba(255, 212, 0, 0.16);
+  --mention-row: rgba(255, 212, 0, 0.08);
+  --scrim: rgba(0, 0, 0, 0.78);
+  --shadow-1: 0 0 0 1px rgba(255, 255, 255, 0.38);
+  --shadow-2: 0 0 0 1px rgba(255, 255, 255, 0.5);
+  --shadow-3: 0 0 0 1px rgba(255, 255, 255, 0.58);
+  --shadow-dock: var(--shadow-2);
+  --shadow-join: var(--shadow-2);
+  --kbd-on-accent-bg: rgba(0, 0, 0, 0.12);
+  --kbd-on-accent-line: rgba(0, 0, 0, 0.2);
+  --wordmark-filter: brightness(0) invert(1);
+}
+
+/* Paper: warm off-white paper with ink-blue accents. */
+[data-theme="paper"] {
+  color-scheme: light;
+  --bg0: #e6dfd1;
+  --bg1: #eee8dc;
+  --bg2: #f7f3ea;
+  --bg3: #fffdf8;
+  --bg4: #ebe4d6;
+  --bg5: #dfd6c5;
+  --line: rgba(60, 45, 20, 0.09);
+  --line2: rgba(60, 45, 20, 0.14);
+  --line3: rgba(60, 45, 20, 0.24);
+  --fg: #1f1a14;
+  --fg2: #463e34;
+  --fg3: #625a4e;
+  --fg4: #9a8f7f;
+  --txt: #2b251e;
+  --live: #b8292b;
+  --live-ink: #ffffff;
+  --live-soft: rgba(184, 41, 43, 0.12);
+  --amber: #1f5a96;
+  --amber-ink: #ffffff;
+  --amber-soft: rgba(31, 90, 150, 0.1);
+  --amber-line: rgba(31, 90, 150, 0.34);
+  --green: #1f6b3f;
+  --green-soft: rgba(31, 107, 63, 0.12);
+  --green-line: rgba(31, 107, 63, 0.4);
+  --red: #a8261c;
+  --red-ink: #ffffff;
+  --red-soft: rgba(168, 38, 28, 0.1);
+  --red-line: rgba(168, 38, 28, 0.32);
+  --blue: #2b54a3;
+  --blue-soft: rgba(43, 84, 163, 0.1);
+  --focus: #1f5a96;
+  --mention: #1a4c80;
+  --mention-bg: rgba(31, 90, 150, 0.14);
+  --mention-row: rgba(31, 90, 150, 0.06);
+  --scrim: rgba(40, 30, 15, 0.34);
+  --shadow-1: 0 4px 12px rgba(60, 45, 20, 0.1);
+  --shadow-2: 0 12px 32px rgba(60, 45, 20, 0.14);
+  --shadow-3: 0 30px 80px rgba(60, 45, 20, 0.2);
+  --shadow-dock: var(--shadow-2);
+  --shadow-join: var(--shadow-2);
+  --kbd-on-accent-bg: rgba(255, 255, 255, 0.12);
+  --kbd-on-accent-line: rgba(255, 255, 255, 0.22);
+  --wordmark-filter: none;
+}
+
+/* Code block syntax. Dark draws the mockup's own palette (pre.code); every
+   other theme, custom ones included, uses its text and accent tokens. Set on
+   body, where a custom theme's tokens are applied. */
+body {
+  --code-fg: var(--txt);
+  --code-k: var(--amber);
+  --code-s: var(--green);
+  --code-n: var(--blue);
+}
+body:is([data-theme="dark"], :not([data-theme])) {
+  --code-fg: #cfd3dc;
+  --code-k: #ff9e64;
+  --code-s: #9ece6a;
+  --code-n: #7dcfff;
+}

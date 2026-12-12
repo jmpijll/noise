@@ -96,7 +96,6 @@ pub struct Peer {
     pub endpoint: Endpoint,
     pub connection: Connection,
     pub member_id: i64,
-    pub supports_audio_sources: bool,
 }
 
 impl Drop for Peer {
@@ -118,7 +117,6 @@ pub async fn connect(login: &Login) -> Result<Peer> {
         endpoint,
         connection,
         member_id: 0,
-        supports_audio_sources: false,
     };
     let who = member_request(
         &peer.connection,
@@ -127,7 +125,6 @@ pub async fn connect(login: &Login) -> Result<Peer> {
         json!({"op":"whoami"}),
     )
     .await?;
-    peer.supports_audio_sources = who["media_audio_sources"] == true;
     peer.member_id = who["member_id"]
         .as_i64()
         .context("missing game-audio member ID")?;
@@ -136,10 +133,12 @@ pub async fn connect(login: &Login) -> Result<Peer> {
 
 pub async fn publisher(login: &Login, channel: i64, track: u8, video_track: u8) -> Result<Peer> {
     let peer = connect(login).await?;
-    let mut role = json!({"kind":"audio","track":track,"codec":"opus"});
-    if peer.supports_audio_sources {
-        role["audio_source"] = json!(noise_relay::rtc::AudioSource::Game { video_track });
-    }
+    let role = json!({
+        "kind": "audio",
+        "track": track,
+        "codec": "opus",
+        "audio_source": noise_relay::rtc::AudioSource::Game { video_track },
+    });
     member_request(
         &peer.connection,
         &login.session,

@@ -1,0 +1,824 @@
+//! The v1 streaming bridge in the Windows shell (WP8): IPC commands, bundled
+//! frame messages, helper processes and host writes around
+//! `crate::share_bridge`, which holds every rule (trust boundary, picker,
+//! handles, transactions). This file only carries out the bridge's effects
+//! on the WebView, its frames, the helper and the host.
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+use tao::event_loop::EventLoopProxy;
+
+use super::{
+    UserEvent, dispatch_window_event,
+    frames::{self, SharedFrames},
+    game_follow::{self, FollowDecision, GameFollower, WindowInfo},
+    native_share::{self, Helper},
+    resolve_ipc,
+    share_sources::{self, SourceKey},
+};
+use crate::share_bridge::{
+    self, Bridge, Caps, Document, DocumentClass, Effect, FrameStep, HelperCommand, HelperLine,
+    NativeSource, SourcePlan, WriteOutcome,
+};
+
+/// The app-owned origin of the bundled picker and preview frames, the only
+/// documents allowed the catalogue and local previews (`frames.rs`).
+pub(super) const BUNDLE_ORIGIN: Option<&str> = Some(frames::ORIGIN);
+
+/// The commands this module answers.
+pub(super) const COMMANDS: [&str; 9] = [
+    "openSharePicker",
+    "listShareSources",
+    "selectShareSource",
+    "closeSharePicker",
+    "startNativeShare",
+    "stopNativeShare",
+    "updateNativeShare",
+    "cancelShareUpdate",
+    "retireNativeShares",
+];
+
+/// Everything the shell needs to carry out effects.
+pub(super) struct Context<'a> {
+    pub webview: &'a wry::WebView,
+    pub active_url: &'a str,
+    pub proxy: &'a EventLoopProxy<UserEvent>,
+}
+
+struct FollowScanRequest {
+    token: u64,
+    watching_game: Option<(isize, u32, String)>,
+}
+
+struct Starting {
+    plan: share_bridge::StartPlan<SourceKey>,
+    origin: String,
+    follower: Option<GameFollower>,
+}
+
+pub(super) struct Streaming {
+    bridge: Bridge<SourceKey>,
+    helpers: HashMap<u64, Helper>,
+    caps_known: bool,
+    /// Start plans waiting for the host presence probe, with the page's
+    /// origin for the relay address.
+    starting: HashMap<u64, Starting>,
+    /// The top-level page's child frames (`None` in tests).
+    frames: Option<SharedFrames>,
+    /// The origin allowed to embed bundled documents, read by the server.
+    ancestor: Rc<RefCell<Option<String>>>,
+    /// The server each share started on: its host writes (and the Stop
+    /// fence) go there even after the app switched servers, until the
+    /// bridge releases the share ([`Effect::Release`]).
+    servers: HashMap<u64, String>,
+    /// Automatic launcher->game window follower for the active known-launcher share.
+    follower: Option<(u64, GameFollower)>,
+    /// `(token, seq)` of an in-flight automatic game-follow switch.
+    follow_seq: Option<(u64, u64)>,
+    // Keep following the current source until an explicit replacement lands.
+    pending_follow: Option<(u64, u64, Option<GameFollower>)>,
+    discard_scan: bool,
+    /// True while a background window scan for game-follow is running.
+    follow_scanning: bool,
+    /// Gate for the lazy game-follow ticker thread: `(active, shutdown)`.
+    follow_gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    follow_ticker_started: bool,
+    /// Reusable background scanner thread (spawned lazily on first poll).
+    follow_scanner: Option<mpsc::Sender<FollowScanRequest>>,
+    clock: Instant,
+}
+
+impl Streaming {
+    pub fn new() -> Self {
+        let mut bridge = Bridge::new();
+        bridge.set_bundle(BUNDLE_ORIGIN);
+        Self {
+            bridge,
+            helpers: HashMap::new(),
+            caps_known: false,
+            starting: HashMap::new(),
+            frames: None,
+            ancestor: Rc::default(),
+            servers: HashMap::new(),
+            follower: None,
+            follow_seq: None,
+            pending_follow: None,
+            discard_scan: false,
+            follow_scanning: false,
+            follow_gate: Arc::new((Mutex::new((false, false)), Condvar::new())),
+            follow_ticker_started: false,
+            follow_scanner: None,
+            clock: Instant::now(),
+        }
+    }
+
+    /// The active committed share's title (for the tray indicator).
+    pub fn active_share_title(&self) -> Option<&str> {
+        self.bridge.active_share_summary().map(|(_, title)| title)
+    }
+
+    /// Stop whichever native share is currently running (e.g. from the tray).
+    pub fn stop_active(&mut self, ctx: &Context) {
+        self.clear_follow();
+        let effects = self.bridge.stop_active();
+        self.apply(ctx, effects);
+    }
+
+    fn set_follow_active(&self, active: bool) {
+        let (lock, cvar) = &*self.follow_gate;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.0 != active {
+            state.0 = active;
+            cvar.notify_one();
+        }
+    }
+
+    fn clear_follow(&mut self) {
+        self.follower = None;
+        self.pending_follow = None;
+        self.follow_seq = None;
+        self.set_follow_active(false);
+    }
+
+    fn follower_for(source: &SourcePlan<SourceKey>) -> Option<GameFollower> {
+        let SourcePlan::Chosen(s) = source else { return None };
+        let SourceKey::Window { hwnd, pid } = s.key else { return None };
+        let info = share_sources::window_info(hwnd, pid, &s.title)?;
+        game_follow::is_known_launcher(&info.exe_name)
+            .then(|| GameFollower::new(info, share_sources::all_top_level_windows()))
+    }
+
+    fn install_follow(&mut self, token: u64, follower: Option<GameFollower>, ctx: &Context) {
+        let was_active = self.follower.is_some();
+        self.follow_seq = None;
+        self.discard_scan = self.follow_scanning;
+        self.follower = follower.map(|f| (token, f));
+        let active = self.follower.is_some();
+        if active && !self.follow_ticker_started {
+            self.follow_ticker_started = true;
+            let gate = Arc::clone(&self.follow_gate);
+            let proxy = ctx.proxy.clone();
+            let _ = std::thread::Builder::new()
+                .name("noise-follow-tick".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*gate;
+                    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    loop {
+                        while !state.0 && !state.1 {
+                            state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if state.1 {
+                            break;
+                        }
+                        let (next, _) = cvar
+                            .wait_timeout(state, Duration::from_millis(750))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        state = next;
+                        if state.1 {
+                            break;
+                        }
+                        if state.0 && proxy.send_event(UserEvent::ShareFollowTick).is_err() {
+                            break;
+                        }
+                    }
+                });
+        }
+        self.set_follow_active(active);
+        // The lobby itself can close before the first match frame exists.
+        // Keep the worker's bounded handover window armed in both directions.
+        if active || was_active {
+            self.apply(
+                ctx,
+                vec![Effect::Helper {
+                    token,
+                    command: HelperCommand::FollowGrace { enabled: active },
+                }],
+            );
+        }
+    }
+
+    /// Trigger a background scan for game-follow when a known-launcher share
+    /// is live and idle.
+    pub fn poll_follow(&mut self, ctx: &Context) {
+        let Some((token, ref follower)) = self.follower else {
+            return;
+        };
+        if self.follow_scanning || self.pending_follow.is_some() || follower.has_pending() {
+            return;
+        }
+        if self.bridge.active_share_summary().map(|(t, _)| t) != Some(token) {
+            return;
+        }
+        let watching_game = follower
+            .watching_game()
+            .map(|(h, p, e)| (h, p, e.to_owned()));
+        let tx = self.follow_scanner.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<FollowScanRequest>();
+            let proxy = ctx.proxy.clone();
+            let _ = std::thread::Builder::new()
+                .name("noise-follow-scan".into())
+                .spawn(move || {
+                    while let Ok(req) = rx.recv() {
+                        let (game_alive, windows) = match req.watching_game {
+                            Some((hwnd, pid, ref exe_name)) => {
+                                if share_sources::game_window_exists(hwnd, pid) {
+                                    (true, Vec::new())
+                                } else {
+                                    let alive = share_sources::process_alive(pid, exe_name);
+                                    (alive, share_sources::list_follow_windows())
+                                }
+                            }
+                            None => (false, share_sources::list_follow_windows()),
+                        };
+                        if proxy
+                            .send_event(UserEvent::ShareFollowScanned {
+                                token: req.token,
+                                windows,
+                                game_alive,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            tx
+        });
+        if tx
+            .send(FollowScanRequest { token, watching_game })
+            .is_ok()
+        {
+            self.follow_scanning = true;
+        }
+    }
+
+    /// Apply a finished background window scan to the active game follower.
+    pub fn follow_scanned(
+        &mut self,
+        ctx: &Context,
+        token: u64,
+        windows: Vec<WindowInfo>,
+        game_alive: bool,
+    ) {
+        self.follow_scanning = false;
+        if std::mem::take(&mut self.discard_scan) || self.pending_follow.is_some() {
+            return;
+        }
+        let Some((ftoken, follower)) = self.follower.as_mut() else {
+            return;
+        };
+        if *ftoken != token {
+            return;
+        }
+        let now = Instant::now();
+        let Some(decision) = follower.evaluate(&windows, game_alive, now) else {
+            return;
+        };
+        let (kind_label, target) = match decision {
+            FollowDecision::SwitchToGame(w) => ("game", w),
+            FollowDecision::SwitchToOrigin(w) => ("launcher", w),
+        };
+        let key = SourceKey::Window {
+            hwnd: target.hwnd,
+            pid: target.pid,
+        };
+        let Some(fresh) = share_sources::revalidate(&key) else {
+            follower.defer();
+            return;
+        };
+        let Some(plan) = self.bridge.auto_switch_source(token, fresh) else {
+            // A user-initiated update is already in flight; retry on next tick.
+            follower.defer();
+            return;
+        };
+        super::log::line("share", &format!("game-follow switching to {kind_label}"));
+        self.follow_seq = Some((token, plan.seq));
+        self.apply(
+            ctx,
+            vec![Effect::Helper {
+                token,
+                command: HelperCommand::Prepare(plan),
+            }],
+        );
+    }
+
+    fn settle_follow(&mut self, token: u64, seq: u64, ok: bool) {
+        if self.follow_seq != Some((token, seq)) {
+            return;
+        }
+        self.follow_seq = None;
+        if let Some((t, follower)) = &mut self.follower
+            && *t == token
+        {
+            let baseline = if ok && follower.is_on_game() {
+                share_sources::all_top_level_windows()
+            } else {
+                HashSet::new()
+            };
+            follower.settle(ok, Instant::now(), baseline);
+            if !ok {
+                super::log::line("share", "game-follow switch failed, retrying after cooldown");
+            }
+        }
+    }
+
+    /// The capture worker has already changed sources when it acknowledges
+    /// commit, even if a subsequent host metadata write fails.
+    fn finish_source(&mut self, ctx: &Context, token: u64, seq: u64, ok: bool) {
+        if self.pending_follow.as_ref().is_some_and(|(t, s, _)| (*t, *s) == (token, seq))
+            && let Some((_, _, follower)) = self.pending_follow.take()
+            && ok
+        {
+            self.install_follow(token, follower, ctx);
+        }
+        self.settle_follow(token, seq, ok);
+    }
+
+    /// The bundled frame server's view of the active server.
+    pub fn ancestor(&self) -> Rc<RefCell<Option<String>>> {
+        self.ancestor.clone()
+    }
+
+    /// The frame watcher, and whether this WebView2 runtime serves the
+    /// bundled frames. Without them (an older runtime) no frame URL is
+    /// advertised and the sheet offers the Windows picker.
+    pub fn set_frames(&mut self, frames: SharedFrames, serving: bool) {
+        self.frames = Some(frames);
+        if !serving {
+            self.bridge.set_bundle(None);
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The page's document class, or `None` for a page that may not use
+    /// native sharing at all.
+    pub fn classify(origin_url: &str, active_url: &str) -> Option<DocumentClass> {
+        share_bridge::classify(origin_url, active_url, BUNDLE_ORIGIN)
+    }
+
+    /// `getState().streaming`, or `Err(())` while the probe is running (the
+    /// shell answers the call when it finishes). A page that may not stream
+    /// (the launcher, another origin) is answered at once.
+    pub fn state(&self, class: Option<DocumentClass>) -> Result<Option<Value>, ()> {
+        let Some(class) = class else { return Ok(None) };
+        if !self.caps_known {
+            return Err(());
+        }
+        Ok(self.bridge.streaming_state(self.bridge.document(class)))
+    }
+
+    /// The capability probe finished.
+    pub fn set_caps(&mut self, caps: Option<Caps>) {
+        self.bridge.set_caps(caps);
+        self.caps_known = true;
+    }
+
+    /// A navigation started or committed, or the server changed.
+    pub fn retire(&mut self, ctx: &Context) {
+        *self.ancestor.borrow_mut() = frames::ancestor_for(ctx.active_url);
+        share_sources::release_cache();
+        self.starting.clear();
+        self.clear_follow();
+        let effects = self.bridge.retire();
+        self.apply(ctx, effects);
+    }
+
+    /// End every helper at exit.
+    pub fn shutdown(&mut self) {
+        self.bridge.retire();
+        self.starting.clear();
+        self.clear_follow();
+        {
+            let (lock, cvar) = &*self.follow_gate;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.1 = true;
+            cvar.notify_one();
+        }
+        self.follow_scanner = None;
+        self.helpers.clear();
+    }
+
+    pub fn apply(&mut self, ctx: &Context, effects: Vec<Effect<SourceKey>>) {
+        for effect in effects {
+            match effect {
+                Effect::Reply { id, ok, value } => resolve_ipc(ctx.webview, id, ok, &value),
+                Effect::Event(detail) => {
+                    dispatch_window_event(ctx.webview, "noise-desktop-share", &detail)
+                }
+                Effect::Helper { token, command } => {
+                    if let HelperCommand::Abort { seq } = &command {
+                        self.finish_source(ctx, token, *seq, false);
+                    }
+                    if let Some(helper) = self.helpers.get_mut(&token) {
+                        let exclude_pid = native_share::audio_exclude_pid(ctx.webview);
+                        let line = share_bridge::helper_command(
+                            &command,
+                            native_share::source_json,
+                            exclude_pid,
+                        );
+                        // Queued for the helper's writer thread; a failed
+                        // write comes back as `helper_write_failed` (WP14
+                        // item 26). A helper whose queue is full (it stopped
+                        // reading) or closed fails the share the same way.
+                        if helper.send(&line).is_err() {
+                            let _ = ctx.proxy.send_event(UserEvent::ShareHelperWriteFailed(token));
+                        }
+                    }
+                }
+                Effect::Kill { token } => {
+                    // Its server stays until the fence completed (`Release`).
+                    self.starting.remove(&token);
+                    if self.follower.as_ref().is_some_and(|(t, _)| *t == token)
+                        || self.pending_follow.as_ref().is_some_and(|(t, _, _)| *t == token)
+                    {
+                        self.clear_follow();
+                    }
+                    if let Some(helper) = self.helpers.remove(&token) {
+                        // The bridge already invalidated the transaction;
+                        // the process may take up to 750 ms to end.
+                        std::thread::spawn(move || drop(helper));
+                    }
+                }
+                Effect::Write(write) => match self.servers.get(&write.token) {
+                    Some(server) => native_share::write_publication(server, write, ctx.proxy.clone()),
+                    // No server to send to: settle it as unreachable so the
+                    // share's queue moves on.
+                    None => {
+                        let (token, update) = (write.token, write.update);
+                        let _ = ctx.proxy.send_event(UserEvent::ShareWrite {
+                            token,
+                            update,
+                            outcome: WriteOutcome::Refused("no_server".into()),
+                        });
+                    }
+                },
+                Effect::Release { token } => {
+                    self.servers.remove(&token);
+                }
+                Effect::Probe { token } => {
+                    if let (Some(Starting { plan, .. }), Some(server)) = (self.starting.get(&token), self.servers.get(&token)) {
+                        native_share::probe_host(server, plan, ctx.proxy.clone());
+                    }
+                }
+                Effect::Frame { doc, message } => {
+                    if let Some(frames) = &self.frames {
+                        frames.borrow().post(doc.epoch, doc.frame, &message);
+                    }
+                }
+                Effect::PickerAction(detail) => {
+                    dispatch_window_event(ctx.webview, "noise-desktop-picker", &detail)
+                }
+            }
+        }
+    }
+
+    /// Answer one of [`COMMANDS`] for a page of `class`.
+    pub fn ipc(
+        &mut self,
+        ctx: &Context,
+        cmd: &str,
+        id: u64,
+        payload: &Value,
+        class: Option<DocumentClass>,
+        origin_url: &str,
+    ) {
+        let Some(class) = class else {
+            resolve_ipc(ctx.webview, id, false, &json!("Inactive server"));
+            return;
+        };
+        *self.ancestor.borrow_mut() = frames::ancestor_for(ctx.active_url);
+        let doc = self.bridge.document(class);
+        let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+        match cmd {
+            "openSharePicker" => {
+                let result = self.bridge.open_picker(doc);
+                reply(ctx, id, result.map(Value::from));
+            }
+            // The catalogue goes to the bundled picker frame only.
+            "listShareSources" => {
+                resolve_ipc(ctx.webview, id, false, &json!("Sources are listed in the picker"))
+            }
+            "selectShareSource" => {
+                let picker = text("pickerId");
+                let now = self.now_ms();
+                let fresh = self
+                    .bridge
+                    .picker_choice(doc, &picker, now)
+                    .ok()
+                    .and_then(|listed| share_sources::revalidate(&listed.key));
+                let result = self.bridge.select_source(doc, &picker, now, fresh);
+                if result.is_ok() {
+                    share_sources::release_cache();
+                }
+                reply(ctx, id, result);
+            }
+            "closeSharePicker" => {
+                self.bridge.close_picker(doc, &text("pickerId"));
+                share_sources::release_cache();
+                resolve_ipc(ctx.webview, id, true, &json!(true));
+            }
+            // Host support is read from presence first; the helper launches
+            // when it returns (`host_probed`).
+            "startNativeShare" => match self.bridge.start(doc, payload, id) {
+                Ok(plan) => {
+                    self.servers.insert(plan.token, ctx.active_url.to_owned());
+                    // After an earlier share's fence, if one is still on its
+                    // way (`Effect::Probe`).
+                    if self.bridge.may_probe(plan.token) {
+                        native_share::probe_host(ctx.active_url, &plan, ctx.proxy.clone());
+                    }
+                    // Freeze the baseline at the user's selection. A match
+                    // launched during a slow host probe is still a new match.
+                    let follower = Self::follower_for(&plan.source);
+                    self.starting.insert(plan.token, Starting { plan, origin: origin_url.to_owned(), follower });
+                }
+                Err(error) => resolve_ipc(ctx.webview, id, false, &json!(error)),
+            },
+            "stopNativeShare" => {
+                let effects = self.bridge.stop(doc, payload);
+                self.apply(ctx, effects);
+                resolve_ipc(ctx.webview, id, true, &json!(true));
+            }
+            "updateNativeShare" => match self.bridge.update(doc, payload, id) {
+                Ok(plan) => {
+                    let token = plan.token;
+                    let mut effects = Vec::new();
+                    if let Some(source) = &plan.source {
+                        self.pending_follow = Some((token, plan.seq, Self::follower_for(source)));
+                    }
+                    effects.push(Effect::Helper {
+                        token,
+                        command: HelperCommand::Prepare(plan),
+                    });
+                    self.apply(ctx, effects);
+                }
+                Err(error) => resolve_ipc(ctx.webview, id, false, &json!(error)),
+            },
+            "cancelShareUpdate" => {
+                let effects = self.bridge.cancel_update(doc, payload);
+                self.apply(ctx, effects);
+                resolve_ipc(ctx.webview, id, true, &json!(true));
+            }
+            // The page's session ended without a navigation (sign-out, a
+            // lost room): retire the document as a navigation would, with
+            // its pickers, unused handles, frame operations and share. A
+            // share still live in a room the page keeps (`keepShareId`)
+            // goes on; only the selections are retired then.
+            "retireNativeShares" => {
+                match self.bridge.retire_selections(doc, &text("keepShareId")) {
+                    Some(effects) => {
+                        share_sources::release_cache();
+                        self.apply(ctx, effects);
+                    }
+                    None => self.retire(ctx),
+                }
+                resolve_ipc(ctx.webview, id, true, &json!(true));
+            }
+            _ => resolve_ipc(ctx.webview, id, false, &json!("Unknown desktop command")),
+        }
+    }
+
+    /// The event loop saw a child frame of the top-level page created.
+    pub fn frame_created(&mut self, ctx: &Context, key: u64) {
+        *self.ancestor.borrow_mut() = frames::ancestor_for(ctx.active_url);
+        if let Some(frames) = &self.frames {
+            frames.borrow_mut().stamp(key, self.bridge.document(DocumentClass::Host).epoch);
+        }
+    }
+
+    /// A message from frame `key`'s document `doc`, posted from `source`.
+    /// Only the frame's current document at a bundled URL counts, and only
+    /// while the top-level page is the active host.
+    pub fn frame_message(&mut self, ctx: &Context, key: u64, doc: u64, source: &str, body: &str) {
+        let Some((epoch, doc)) = self.frames.as_ref().and_then(|f| f.borrow().current(key, doc)) else {
+            return;
+        };
+        let Some(page) = share_bridge::classify_frame(source, BUNDLE_ORIGIN) else {
+            return;
+        };
+        let top = ctx.webview.url().unwrap_or_default();
+        if Self::classify(&top, ctx.active_url) != Some(DocumentClass::Host) {
+            return;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(body) else {
+            return;
+        };
+        let frame = Document {
+            epoch,
+            class: DocumentClass::Bundle,
+            frame: doc,
+        };
+        match self.bridge.frame_message(frame, page, &message, self.now_ms()) {
+            FrameStep::Effects(effects) => self.apply(ctx, effects),
+            FrameStep::Enumerate => {
+                let proxy = ctx.proxy.clone();
+                std::thread::spawn(move || {
+                    let sources = share_sources::list();
+                    let _ = proxy.send_event(UserEvent::ShareSources { doc: frame, sources });
+                });
+            }
+        }
+    }
+
+    /// Frame `key`'s document `doc` navigated away or the frame is gone.
+    pub fn frame_gone(&mut self, ctx: &Context, key: u64, doc: u64, destroyed: bool) {
+        let Some(frames) = &self.frames else { return };
+        let epoch = frames.borrow().epoch(key);
+        let effects = if let Some(epoch) = epoch {
+            self.bridge.frame_gone(Document {
+                epoch,
+                class: DocumentClass::Bundle,
+                frame: doc,
+            })
+        } else {
+            Vec::new()
+        };
+        if destroyed {
+            frames.borrow_mut().remove(key);
+        }
+        if !effects.is_empty() {
+            self.apply(ctx, effects);
+        }
+    }
+
+    /// A listing for the picker frame finished on its worker thread.
+    pub fn sources(&mut self, ctx: &Context, frame: Document, sources: Vec<NativeSource<SourceKey>>) {
+        let message = self
+            .bridge
+            .list_sources(frame, sources)
+            .unwrap_or_else(|_| json!({"op": "closed"}));
+        self.apply(ctx, vec![Effect::Frame { doc: frame, message }]);
+    }
+
+    /// The presence probe for share `token` returned.
+    pub fn host_probed(&mut self, ctx: &Context, token: u64, streaming: bool, endpoint: &native_share::NativeEndpoint) {
+        let Some(Starting { plan, origin, follower }) = self.starting.remove(&token) else {
+            return;
+        };
+        if !self.bridge.host_probed(token, streaming) {
+            return; // Stopped or retired meanwhile: launch nothing.
+        }
+        let exclude_pid = native_share::audio_exclude_pid(ctx.webview);
+        match Helper::start(&plan, ctx.active_url, &origin, streaming, endpoint, exclude_pid, ctx.proxy.clone()) {
+            Ok(helper) => {
+                self.helpers.insert(token, helper);
+                self.install_follow(token, follower, ctx);
+                // If a bundled preview frame already attached while `probe_host`
+                // was in flight, its earlier `Preview { enabled: true }` effect
+                // had no helper yet. Send it now so the sender preview starts.
+                if self.bridge.preview_wanted(token) {
+                    self.apply(
+                        ctx,
+                        vec![Effect::Helper {
+                            token,
+                            command: HelperCommand::Preview { enabled: true },
+                        }],
+                    );
+                }
+            }
+            Err(error) => {
+                self.clear_follow();
+                let effects = self.bridge.launch_failed(token, &error.to_string());
+                self.apply(ctx, effects);
+            }
+        }
+    }
+
+    pub fn helper_line(&mut self, ctx: &Context, token: u64, line: HelperLine) {
+        let failed_seq = match &line {
+            HelperLine::UpdateFailed { seq, .. } => Some(*seq),
+            _ => None,
+        };
+        let committed_seq = match &line {
+            HelperLine::Committed { seq, .. } => Some(*seq),
+            _ => None,
+        };
+        let source_closed = matches!(line, HelperLine::SourceClosed);
+        let effects = self.bridge.helper_line(token, line);
+        self.apply(ctx, effects);
+        if let Some(seq) = failed_seq {
+            self.finish_source(ctx, token, seq, false);
+        } else if let Some(seq) = committed_seq {
+            self.finish_source(ctx, token, seq, true);
+        }
+        if source_closed {
+            if let Some((t, f)) = self.follower.as_mut()
+                && *t == token
+            {
+                f.clear_origin_cooldown();
+            }
+            self.poll_follow(ctx);
+        }
+    }
+
+    /// A write to share `token`'s helper failed: it can no longer take the
+    /// share's commands, so it ends as failed (the page hears of it as of a
+    /// helper exit) and the process is stopped off this thread.
+    pub fn helper_write_failed(&mut self, ctx: &Context, token: u64) {
+        let Some(helper) = self.helpers.remove(&token) else {
+            return; // Killed or exited: the bridge already settled it.
+        };
+        if self.follower.as_ref().is_some_and(|(t, _)| *t == token) {
+            self.clear_follow();
+        }
+        std::thread::spawn(move || drop(helper));
+        let effects = self.bridge.helper_exit(token, false);
+        self.apply(ctx, effects);
+    }
+
+    pub fn helper_exit(&mut self, ctx: &Context, token: u64) {
+        let Some(mut helper) = self.helpers.remove(&token) else {
+            return; // Killed: the bridge already settled it.
+        };
+        if self.follower.as_ref().is_some_and(|(t, _)| *t == token) {
+            self.clear_follow();
+        }
+        let success = helper.wait();
+        let effects = self.bridge.helper_exit(token, success);
+        self.apply(ctx, effects);
+    }
+
+    pub fn write_done(&mut self, ctx: &Context, token: u64, update: Option<u64>, outcome: WriteOutcome) {
+        let effects = self.bridge.write_done(token, update, outcome);
+        self.apply(ctx, effects);
+    }
+}
+
+fn reply(ctx: &Context, id: u64, result: Result<Value, &'static str>) {
+    match result {
+        Ok(value) => resolve_ipc(ctx.webview, id, true, &value),
+        Err(error) => resolve_ipc(ctx.webview, id, false, &json!(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_v1_messages() {
+        assert!(COMMANDS.contains(&"startNativeShare"));
+        assert!(COMMANDS.contains(&"stopNativeShare"));
+        assert!(COMMANDS.contains(&"openSharePicker"));
+        assert!(COMMANDS.contains(&"cancelShareUpdate"));
+        assert!(COMMANDS.contains(&"retireNativeShares"));
+        assert!(!COMMANDS.contains(&"getState"));
+        assert_eq!(BUNDLE_ORIGIN, Some("https://picker.noise.invalid"));
+        assert_eq!(
+            Streaming::classify("https://room.example/client/", "https://room.example/client/"),
+            Some(DocumentClass::Host)
+        );
+        assert_eq!(Streaming::classify("http://noise.localhost/", "http://noise.localhost/"), None);
+        // The bundle never runs as the top-level page.
+        assert_eq!(
+            Streaming::classify("https://picker.noise.invalid/picker.html", "https://room.example/client/"),
+            None
+        );
+    }
+
+    #[test]
+    fn get_state_waits_for_the_encoder_probe() {
+        let mut s = Streaming::new();
+        assert!(s.state(Some(DocumentClass::Host)).is_err());
+        let caps = Caps::from_json(&json!({"codecs": ["av1"], "encoder": "NVENC", "hdr": false}));
+        s.set_caps(caps);
+        assert_eq!(
+            s.state(Some(DocumentClass::Host)).unwrap(),
+            Some(json!({"version": 1, "codecs": ["av1"], "encoder": "NVENC", "hdr": false,
+                "pickerFrame": "https://picker.noise.invalid/picker.html",
+                "previewFrame": "https://picker.noise.invalid/preview.html"}))
+        );
+        assert_eq!(s.state(None).unwrap(), None);
+    }
+
+    #[test]
+    fn the_launcher_gets_its_state_before_the_encoder_probe() {
+        let s = Streaming::new();
+        // The saved-server list renders at once: no streaming for it.
+        assert_eq!(s.state(None), Ok(None));
+    }
+
+    #[test]
+    fn a_runtime_that_cannot_serve_frames_advertises_none() {
+        let caps = || Caps::from_json(&json!({"codecs": ["av1"], "encoder": "NVENC", "hdr": false}));
+        let mut s = Streaming::new();
+        s.set_frames(Rc::default(), false);
+        s.set_caps(caps());
+        let state = s.state(Some(DocumentClass::Host)).unwrap().unwrap();
+        assert!(state.get("pickerFrame").is_none() && state.get("previewFrame").is_none());
+        let mut s = Streaming::new();
+        s.set_frames(Rc::default(), true);
+        s.set_caps(caps());
+        let state = s.state(Some(DocumentClass::Host)).unwrap().unwrap();
+        assert_eq!(state["pickerFrame"], "https://picker.noise.invalid/picker.html");
+    }
+}

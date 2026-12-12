@@ -71,7 +71,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_POPUP,
 };
 use windows::core::{BOOL, HRESULT, Interface, PCSTR, PCWSTR, s};
-use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
+pub(super) use crate::windows_timer::TimerPeriodGuard;
 
 /// Registered Win32 window class name shared by generated capture windows.
 /// Capture consumers may verify both `GetCurrentProcessId()` and this class name.
@@ -101,8 +101,8 @@ const MAX_TRACK_OVERRIDE: i32 = 32_768;
 /// while DWM and WGC hold previous buffers during high-cadence rendering.
 const SWAP_CHAIN_BUFFERS: u32 = 3;
 
-/// Wake lead thresholds for `wait_until_due`: sleep via `MsgWaitForMultipleObjectsEx`
-/// (with 1ms multimedia timer resolution active during playback), yield down to 300 us,
+/// Sleep on a high-resolution kernel timer when available. Occluded windows
+/// may otherwise get a 15.6 ms timeout even with a 1 ms multimedia timer. Yield down to 300 us,
 /// then finish the last few hundred microseconds cleanly without busy-spinning across the frame.
 const SLEEP_WAKE_LEAD: Duration = Duration::from_millis(2);
 const YIELD_WAKE_LEAD: Duration = Duration::from_micros(300);
@@ -151,30 +151,6 @@ pub(super) struct GeneratedWindowDiagnostics {
     pub(super) present_p99_us: Option<u64>,
     pub(super) present_max_us: Option<u64>,
     pub(super) last_error: Option<String>,
-}
-
-/// Scoped 1 ms Windows multimedia timer period acquired only during active playback.
-pub(super) struct TimerPeriodGuard {
-    active: bool,
-}
-
-impl TimerPeriodGuard {
-    pub(super) fn acquire() -> Self {
-        // SAFETY: paired with `timeEndPeriod(1)` in `Drop` when `TIMERR_NOERROR`.
-        let active = unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR;
-        Self { active }
-    }
-}
-
-impl Drop for TimerPeriodGuard {
-    fn drop(&mut self) {
-        if self.active {
-            // SAFETY: balances the successful `timeBeginPeriod(1)` call in `acquire`.
-            unsafe {
-                timeEndPeriod(1);
-            }
-        }
-    }
 }
 
 /// Thread-safe ledger mapping each scheduled frame ID to the `Instant` taken
@@ -336,7 +312,7 @@ impl GeneratedWindow {
     /// carrying an invalid marker.
     pub(super) fn new(track: u8, width: u32, height: u32) -> Result<Self> {
         ensure!(
-            matches!(track, 1 | 2),
+            matches!(track, 1 | 2) || (cfg!(test) && track == 3),
             "generated window track must be 1 or 2, got {track}"
         );
         ensure!(
@@ -750,7 +726,8 @@ impl Renderer {
             height: self.height,
             marker_width: self.marker_width,
             marker_height: self.marker_height,
-            track: u32::from(self.track),
+            // The test-only third publisher uses scene 1 with its own marker.
+            track: if self.track == 3 { 1 } else { u32::from(self.track) },
             frame_id,
             marker_word: word,
             is_idle: u32::from(is_idle),
@@ -961,7 +938,8 @@ fn run_window_thread(
 
     // 3. Execute scheduled ticks on absolute time, skipping missed ticks (no bursts).
     if let Some(cmd) = start_cmd {
-        let _timer_period = TimerPeriodGuard::acquire();
+        let timer = super::timer::WaitableTimer::create();
+        let _timer_period = timer.is_none().then(TimerPeriodGuard::acquire);
         let mut next_id = 0u32;
         let frames = cmd.schedule.frames();
         render_durations_us.reserve(frames as usize);
@@ -977,7 +955,7 @@ fn run_window_thread(
             skipped_frames += skipped;
 
             let due = cmd.schedule.due(cmd.start, tick_id);
-            if Instant::now() < due && !wait_until_due(due, &shared) {
+            if Instant::now() < due && !wait_until_due(due, &shared, timer.as_ref()) {
                 break;
             }
 
@@ -1440,7 +1418,7 @@ fn wait_for_message(timeout_ms: u32) {
     }
 }
 
-fn wait_until_due(due: Instant, shared: &SharedState) -> bool {
+fn wait_until_due(due: Instant, shared: &SharedState, timer: Option<&super::timer::WaitableTimer>) -> bool {
     loop {
         pump_messages();
         if shared.stop_requested() {
@@ -1451,7 +1429,11 @@ fn wait_until_due(due: Instant, shared: &SharedState) -> bool {
             return true;
         }
         let remaining = due.duration_since(now);
-        if remaining > SLEEP_WAKE_LEAD {
+        if let Some(timer) = timer
+            && remaining > Duration::from_micros(800)
+        {
+            timer.wait_for_message_or_duration(remaining - Duration::from_micros(800));
+        } else if remaining > SLEEP_WAKE_LEAD {
             let sleep_ms = ((remaining - SLEEP_WAKE_LEAD).as_millis() as u32).max(1);
             wait_for_message(sleep_ms);
         } else if remaining > YIELD_WAKE_LEAD {

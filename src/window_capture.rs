@@ -2,7 +2,14 @@
 //! Frame identity comes from its captured pixels, independently of API timestamps.
 mod display;
 mod generated;
+pub(crate) mod timer;
+#[doc(hidden)]
+pub use timer::replay_pacer;
+pub mod live;
 mod pool;
+#[cfg(feature = "native-nvidia")]
+pub use pool::check_native_capture_device;
+pub(crate) mod texture;
 #[cfg(feature = "native-nvidia")]
 mod resize;
 pub mod selected;

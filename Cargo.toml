@@ -1,9 +1,19 @@
 [package]
 name = "noise-relay"
-version = "1.4.4"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.94"
+license = "GPL-3.0-only"
 publish = false
+
+# Noise for Windows identifies a release candidate as one (2.0.0-rc.3): its
+# about box and launcher, the update check (2.0.0 is newer than 2.0.0-rc.3),
+# Noise.exe's version resource (2.0.0.3) and the MSI ProductVersion
+# (2.0.0.3: Windows Installer compares the first three fields, so the final
+# 2.0.0 upgrades over it). Empty for a final release. The host's version is
+# `version` above.
+[package.metadata.noise]
+desktop_prerelease = "rc.10"
 
 [[bin]]
 name = "Noise"
@@ -15,7 +25,7 @@ native-nvidia = ["dep:mini-cuda", "dep:mini-nvcodec"]
 opus-audio = ["dep:opus"]
 windows-capture = ["dep:windows"]
 windows-audio = ["dep:windows-core", "windows/Win32_Media_Audio", "windows/Win32_UI_Shell_PropertiesSystem", "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_Variant", "windows/Win32_Security"]
-windows-desktop = ["dep:tao", "dep:wry", "dep:tray-icon", "dep:windows", "windows/Win32_Foundation", "windows/Win32_Graphics_Dwm", "windows/Win32_Security", "windows/Win32_System_Registry", "windows/Win32_System_Threading", "windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging"]
+windows-desktop = ["dep:tao", "dep:wry", "dep:tray-icon", "dep:webview2-com", "dep:windows", "dep:windows-core", "windows/Win32_Foundation", "windows/Win32_Graphics_Dwm", "windows/Win32_Graphics_Gdi", "windows/Win32_Media_Audio", "windows/Win32_Security", "windows/Win32_Security_Cryptography", "windows/Win32_Storage_FileSystem", "windows/Win32_Storage_Xps", "windows/Win32_System_Diagnostics_ToolHelp", "windows/Win32_System_LibraryLoader", "windows/Win32_System_Registry", "windows/Win32_System_SystemInformation", "windows/Win32_System_Threading", "windows/Win32_UI_HiDpi", "windows/Win32_UI_Input_KeyboardAndMouse", "windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging"]
 
 [dependencies]
 anyhow = "1"
@@ -27,6 +37,11 @@ opus = { version = "0.4", optional = true }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+gif = { version = "0.14", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+# Strict JPEG pass for server icons; the same crates `image` already uses.
+zune-core = { version = "0.5", default-features = false }
+zune-jpeg = "0.5.5"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 ring = "0.17"
@@ -39,15 +54,26 @@ socket2 = { version = "0.6", features = ["all"] }
 subtle = "2"
 tempfile = "3"
 time = "0.3"
+# gzip for `noise-server restore` (already in the lock through `image`).
+flate2 = "1"
 x509-cert = { version = "0.3.1", default-features = false }
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# The WHATWG URL parser (the crate tao and wry already use): the host decides
+# what is a link, for @mentions, as the browser's URL parser does.
+url = "2.5"
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
+
+# statvfs for the owner health page's free-space figure (already in the lock
+# through tokio and quinn).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = { version = "0.62.2", optional = true }
 windows = { version = "0.62.2", optional = true, features = [
-    "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11",
+    "Foundation", "Foundation_Metadata", "Graphics_Capture", "Graphics_DirectX_Direct3D11",
+    "Security_Authorization_AppCapabilityAccess",
     "Win32_Foundation", "Win32_Devices_Display", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
     "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading",
@@ -57,6 +83,8 @@ windows = { version = "0.62.2", optional = true, features = [
 tao = { version = "0.38.0", optional = true }
 wry = { version = "0.58.2", optional = true }
 tray-icon = { version = "0.27.0", optional = true }
+# Same version as wry's: WebView2 controller events (fullscreen, Alt+Space).
+webview2-com = { version = "0.39.1", optional = true }
 mini-cuda = { version = "0.1", optional = true }
 mini-nvcodec = { version = "0.1", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Media", "Win32_System_Performance"] }
@@ -73,4 +101,7 @@ split-debuginfo = "packed"
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.image]
 opt-level = 3

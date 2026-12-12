@@ -1,50 +1,91 @@
 # Windows client
 
-The Windows app joins a Noise host from a pinned native invite, opens an existing membership, or signs in with an account on a known host. The server rail sits beside the channel list and the selected conversation. Chat, presence and Watch use the native host connection.
+Noise for Windows shows a host's web client in Microsoft Edge WebView2 and adds what a browser tab cannot do: push-to-talk, mute and deafen keys that work while a game has focus, lowering other apps while people talk, a tray icon, a source picker with thumbnails, and GPU screen capture with NVENC AV1. Chat, voice rooms, streams and most settings are the same as in the browser. [Web client](backend.md#web-chat)
+
+## Install
+
+Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Setup.exe) from the RC10 playtest; it is the recommended installer. It installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing (Windows 11 includes WebView2), then Noise for the current Windows user with a Start menu shortcut, and offers to launch Noise. Only the Visual C++ step asks for administrator rights. Builds are unsigned: compare the SHA-256 of your download with `SHA256SUMS.txt` on the release page, and when SmartScreen stops setup choose **More info**, then **Run anyway**. For silent or managed installs use the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Windows-x64.msi) (`msiexec /i Noise-Windows-x64.msi /qn`); it installs per user without administrator rights but needs both runtimes already present, and reports a missing Visual C++ runtime. The release also has a portable ZIP.
+
+## Connect to a host
+
+The welcome screen asks for a server address or an invite link. Paste the host's address (for example `noise.example.org`) or the whole web invite your host sent you, including the part after `#`. Noise saves each server you open; pick one from **Saved Servers** next time. An address starting with `127.0.0.1` or `localhost` opens over plain HTTP; any other address opens over HTTPS. The host needs web access enabled, as described in [Enable browser control](backend.md#enable-browser-control).
+
+The Windows app stores its server list and desktop settings in `%LOCALAPPDATA%\Noise\desktop.json`. It does not open `noise://` native invites or 1.3 membership files; the command-line client below still does.
+
+### Several servers at once
+
+Every server you open stays signed in and online: **Add a server** (the **+** in the server rail), **Switch server…** and the tray's **Switch Server…** show the welcome screen without leaving the server you were on, and **Back** (or <kbd>Esc</kbd>) returns to it. Click another server in the rail to show it; the rail marks open servers with their unread count and the one you are in voice on with a speaker. Messages, mentions and notifications keep arriving from every open server, and a notification's click shows its server.
+
+You are in voice on one server at a time. Joining a voice room on another server leaves the first one's call (and ends a share there), and a notice names the server you left. Until then your call stays on the first server while you read or write on another: the push-to-talk, mute and deafen keys, the tray and **Stop sharing** act on the server you are in voice on. Up to five servers stay open; opening a sixth closes the one you looked at longest ago, never the one you are in voice on. Each open server costs about as much memory as a browser tab of the web client. To draw the rail, each open server's page learns which other servers you have open, their unread counts and which one you are in voice on; it never sees an invite link you opened another server with.
+
+## Desktop settings
+
+**Settings › Windows app** holds the options that only exist in the Windows app. They apply to this computer. In a browser the same page explains what the app adds.
+
+| Setting | What it does |
+| --- | --- |
+| Native GPU capture (NVENC AV1) | Captures the shared window or screen with Windows Graphics Capture and encodes AV1 on an NVIDIA GPU. Shown only on a PC that can do this; elsewhere sharing uses the Windows picker. |
+| In-game voice overlay | Pick a corner to see avatars and names during a call. A green ring and sound bars mark the speaker. A crossed-out microphone means muted. Choose **Off** to hide it. |
+| Minimize to system tray on close | Closing the window keeps Noise running in the tray. |
+| Launch Noise on Windows startup | Starts Noise when you sign in to Windows. |
+| Global hotkeys | Mute and deafen also work while Noise is in the background, including in a fullscreen game. The keys default to <kbd>Ctrl+Shift+M</kbd> and <kbd>Ctrl+Shift+D</kbd>; change them in **Settings › Keybinds**. |
+| Global Push-to-Talk | Hold the chosen key, or Mouse 4, Mouse 5 or the middle button, to talk from any app. Off by default; the key defaults to Right Alt. |
+| Check for updates | Asks GitHub for the latest release when you click it, and offers the download if it is newer. |
+| Lower other apps while people talk | In **Settings › Voice & audio**. Turns other apps down, such as your game and music, by 20 % or 50 % while someone else in the call speaks. Off leaves them alone. |
+
+**Settings › Keybinds** changes the keys. The global mute and deafen keys need <kbd>Ctrl</kbd>, <kbd>Alt</kbd> or <kbd>Win</kbd> with a key. The global push-to-talk key can be changed here too once it is turned on. The app records these keys itself and the page marks them **global**; it warns about a key that another action already uses.
+
+### Using the voice overlay
+
+In **Settings › Windows app › In-game voice overlay**, choose a corner. The change takes effect immediately and stays on this PC. The setting starts off and appears when both the Windows client and the connected server support it.
+
+Join a voice channel and bring a game to the foreground. Use borderless fullscreen for the widest support. Noise also recognises some windowed games, including League of Legends matches. Exclusive fullscreen can hide the overlay. Noise checks the foreground window, so an unrecognised fullscreen app may also show it.
+
+The overlay follows your call when you switch servers. Up to eight people appear at once, with active speakers taking priority. It uses the call’s existing speaking indicators and ignores mouse input. Leaving the call removes it. Windows is asked to exclude the overlay from capture, but some recording tools may still show it.
+
+## Go live from the Windows app
+
+**Go live** opens a sheet with the app's own source picker: displays, windows and games with live thumbnails, tabs for each kind and a filter. **Use the Windows picker** opens the system picker instead. Pick a preset (Auto, Smooth, Sharp or Custom) and the audio: off, the selected window only, or the whole system without Noise's own playback (excluding the WebView2 browser process tree on Windows 10 2004 / build 19041+ and Windows 11; left off with a notice if Windows cannot exclude Noise). While you are live, **Sharing** changes the source, quality or audio without ending the stream, and the Noise window plus system tray menu show what you are sharing (with **Stop sharing** right in the tray). On an NVIDIA GPU with AV1 encoding the share uses native capture with local SDR and tone-mapped HDR self-preview, and HDR is offered when the GPU opens a 10-bit session; on other PCs sharing falls back to the browser picker. The web page never sees the list of windows: the picker runs in a frame the app serves itself.
+
+### Following launcher-to-game windows
+
+For League of Legends, open **Go live** in Noise for Windows and select the League lobby under **Games** or **Windows** before the match starts. Confirm the share uses **Native GPU capture**. A display share, browser capture or the Windows system picker does not identify a launcher to follow. If the match is already open, select its window directly.
+
+Noise checks for a newly opened match while sharing a recognized launcher. It can switch per-app audio with the picture, reattach when League replaces the match window, and return to a relaunched lobby after the game exits. When either window closes, Noise keeps the share open for up to 15 seconds for the replacement. Alt-tabbing keeps the current game selected. Pre-existing game windows are excluded. Other supported launchers include Riot Client, Minecraft launchers and Battle.net.
+
+### Mid-stream quality changes
+
+With **Prioritize frame rate when bandwidth drops** on, native capture keeps the requested frame slots as bandwidth falls. Picture detail can still change with the available bitrate. With it off, a share above 30 fps can halve its cadence after one second below half the requested bitrate. It returns to full cadence after five continuous seconds above two thirds of the request. Bitrate limits still take effect immediately.
+
+Browser capture can lower resolution under heavy motion. If restoring a larger image causes another slowdown within ten seconds, Noise waits 12 seconds before trying again, then 24 and at most 48 seconds on repeated failures. An explicit source or quality change clears that delay. A 4K60 upgrade needs three consecutive healthy samples at full size. The browser and the source itself can also change the actual frame rate.
+
+### Windows capture modes
+
+* **Borderless / windowed fullscreen vs. exclusive fullscreen:** Windows Graphics Capture captures borderless-windowed and DXGI flip-model ("fullscreen optimizations") games cleanly during automatic switches. Games forced into legacy DirectX exclusive fullscreen may present a blank or frozen frame while exclusive mode owns the display; switch the game to Borderless Windowed for reliable window capture and automatic launcher-to-game switching.
+* **Capture border:** On Windows 11 (and Windows 10 builds with borderless capture support), native capture requests borderless Graphics Capture so no yellow OS capture border or topmost "Stop sharing" overlay covers your game. Older Windows 10 builds keep the OS border when Windows does not support `IsBorderRequired`.
+
+## Test the server from outside
+
+A server cannot test itself from the internet, so the owner's health page can ask a member to do it. When that happens, the Windows app shows who asked, and nothing runs until you start the test. The app then checks the server's HTTPS address, its native port and its WebRTC port from your network, and reports the result to the owner. [Server health for owners](backend.md#server-health-for-owners)
+
+## Native capture details
+
+On a PC with two GPUs, native capture selects the NVIDIA adapter. The app hands the capture helper its credentials over standard input and never writes them to disk.
+
+## Build from source
 
 ```powershell
 ./desktop/build.ps1
 ./target/release/Noise.exe
 ```
 
-Build on Windows with Rust 1.94 or later and .NET Framework 4.8. The script uses the framework compiler installed with Windows. Keep `Noise.exe`, `noise-probe.exe` and `noise-server.exe` together if you move them.
+Build on Windows x64 with Rust 1.94 or later, the Visual Studio C++ build tools and CMake (for the bundled Opus). The script builds `Noise.exe`, `noise-probe.exe` and `noise-server.exe` with native NVIDIA video, Windows capture, Windows audio and Opus. Add `-Test` to run the app's configuration self-check and the desktop unit tests. Keep the three executables together if you move them: native capture runs through `noise-probe.exe`. To build the installer, see [Build the Windows installer](playtest.md#build-the-windows-installer).
 
-1. On first launch, paste the complete `noise://` link, and enter a display name. If you have already redeemed the invite in the quick start, choose **Use a saved membership** and open `noise-state/me.json`.
-2. Select a text channel. The newest page shows up to 50 retained messages. **Older** moves back one page and **Latest** returns to the current conversation. The app checks the host every ten seconds.
-3. Type a message and press **Enter** to send. **Shift+Enter** adds a line. If a send fails, the text stays in the composer. Retrying the same draft reuses its message ID.
-4. Click a voice channel to join and see its participants and available streams in the middle pane. Open a text channel to chat during the call, then click the joined channel name above the mic controls to return. The right pane lists people online across the server, grouped by role.
-5. Open the settings gear by your profile and select **Themes**. Choose System, Dark, Light, Nord or a named custom palette.
-6. Right-click the active server or open Settings to disconnect from that server. This ends its media and keeps the saved membership. The app saves new membership files under `%LOCALAPPDATA%\Noise\Memberships` and remembers the path of the last successful connection. Treat membership files as credentials. **Sign in with an account** uses a membership file to identify the pinned host, then accepts the username and password of an existing account.
-
-The settings gear opens your profile, themes and connection settings. Owners also manage channels, sections, channel icons and role access there. Moderators and owners can inspect and revoke active server invites.
-
-Select a server in the far-left rail to switch workspaces. The **+** beneath the list offers **Join** and **Host**. The server context menu lets you rename the server on this PC. Memberships are identified by their server public-key pin.
-
-Choose **Host a server** on the welcome screen or under **+** in the server rail to start the bundled Windows server. **This PC only** listens on loopback. For friends on the LAN, choose your LAN address, allow incoming UDP on the selected port and send a native invite. Closing the client leaves the server running. Reopen **Host a server** and choose **Stop server** to stop it. Restarting uses the same server identity and accounts. For a public host with HTTPS browser access, follow the [Docker host guide](playtest.md#host-on-linux-or-unraid).
-
-Owners and registered members can select **Invite a friend**, choose the expiry and maximum uses, and copy a pinned native link. The defaults are one day and one use. Watch binds to the stream selected in the room. If that publisher leaves and another reuses its track number, select the new stream explicitly.
-
-Open the voice options to choose your microphone and playback device. **Test microphone** shows a local input meter before joining. **Listen only** opens playback with the microphone off. Choose **Speakers** to request Windows echo cancellation on a compatible device or **Headset** for the raw input. During a call you can change gain, echo cancellation, and transmit mode. Open-mic mode offers **Mute**. Push-to-talk uses **Hold to talk** or the spacebar while that button has keyboard focus. Releasing it or switching away from Noise mutes the microphone.
-
-**Share screen** opens the share settings, then the Windows source picker. Select SDR or HDR, the frame rate, and an Auto or Manual bitrate. Sharing requires a Windows Graphics Capture compatible system and an NVIDIA AV1 encoder. Game audio defaults to off. Choose an application under **Share audio from** to include that process and its children. Viewers can choose one watched game's audio in the voice controls alongside voice. **Stop sharing** ends that publication. Changing voice rooms or disconnecting ends the room's media.
-
-In Stream view the live badge, format and playback controls sit over the video. Use **Listen to game** on shares with game audio, adjust the volume, or use **Theater** to expand the stage. Switching to Grid or a text channel keeps playback connected.
-
-Use **+** in the composer to attach files. Image thumbnails appear above the composer and inside messages alongside the filename and size. Windows uses installed image codecs for PNG, JPEG, GIF, WebP and AVIF and shows the first frame of animated images. For a file without a preview, the filename and save action stay available. Click the filename beneath a preview or choose **+ → Save attachment…** to save the original. You can paste a screenshot, add a caption, or send the file on its own. Queued attachments keep a local copy for retry or export. Saving a received file verifies its SHA-256 digest. The composer keeps separate text drafts for each channel until disconnect or exit.
-
-### Test Windows chat against a disposable host
-
-```powershell
-docker build -t noise-relay:desktop-check .
-./desktop/build.ps1 -Configuration debug -Test
-python desktop/test.py --image noise-relay:desktop-check --check target/debug/Noise.DesktopCheck.exe
-```
-
-The check drives a hidden Windows form against a fresh loopback-only relay in Docker. It exercises chat, sign-in, session revocation, pin rejection, embedded branding and custom theme persistence. A synthetic publisher advertises three AV1 tracks through the relay. The check verifies the participant list, private-room filtering and the two-stream selection limit. Stand-in media helpers verify viewer launch and shutdown, listen-only joining, push-to-talk press and release, and independent sharing and voice lifetimes. Hardware capture, playback and picker interaction require a separate device test. The check removes its temporary membership files, volume and container.
+The interface comes from the host: the files in `src/browser/` are built into `noise-server`, so the Windows app shows the version the host runs. For quick iteration without a rebuild, use the dev harness in `scripts/dev-ui.mjs`.
 
 ## Native command-line client
 
-The native client talks directly to the host using the server public-key pin in its invite. These commands use the membership file created by the Windows quick start. Store the membership file and the device database in a directory private to the current OS user. [Join a host](../README.md#run-a-host-on-windows-with-docker)
+The native client talks directly to the host using the server public-key pin in its invite. These commands use the membership file created by the Windows quick start. Store the membership file and the device database in a directory private to the current OS user. [Join a host](backend.md#run-a-host-on-windows-with-docker)
 
 ## Cached history and queued replies
 

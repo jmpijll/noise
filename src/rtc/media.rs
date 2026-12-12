@@ -149,6 +149,7 @@ fn encode_frame(
 }
 
 /// Parse one unit. Unknown codecs, flags or empty payloads are rejected.
+#[allow(clippy::needless_pass_by_value)] // Public API signature kept stable.
 pub fn decode(raw: Bytes) -> Result<Media> {
     match raw.get(1) {
         Some(&OPUS) => {

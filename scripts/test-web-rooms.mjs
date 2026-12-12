@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { startDevUi } from './dev-ui.mjs';
 import { ContainerHost } from './browser/container.mjs';
 import { launchBrowser } from './browser/cdp.mjs';
 import { checkSimultaneousMedia } from './browser/public-playtest.mjs';
@@ -22,21 +23,70 @@ async function until(label, fn, ms = 20000) {
   } while (Date.now() < end);
   throw Error('Timed out waiting for ' + label);
 }
+// Who is online, and a sibling's share, follow each page's heartbeat (every
+// 20 s, or a refresh), not an event: waits on them ask for a refresh at
+// most every 2 s. Chat and access changes follow the host's events, with
+// no refresh asked for.
+function nudged(b, label, fn) {
+  let last = 0;
+  return until(label, async () => {
+    if (Date.now() - last > 2000) {
+      last = Date.now();
+      await b.evaluate("window.dispatchEvent(new Event('noise:refresh'))");
+    }
+    return fn();
+  }, 30000);
+}
 async function waitFor(b, label, js) {
   await until(label, () => b.evaluate(js));
 }
-function click(b, sel) {
-  return b.evaluate(`(() => {
-    const el = ${query(sel)};
-    if (!el || !el.checkVisibility() || el.disabled) throw Error('Unavailable control ' + ${JSON.stringify(sel)});
-    el.scrollIntoView({block:'nearest'});
-    el.click();
-  })()`);
+// What a person does: the control (a selector, or { expr, label }) scrolled
+// into view and settled, then a mouse click at its centre (a tap where the
+// page has touch), which must land on it, not on something covering it.
+async function click(b, sel) {
+  const expr = typeof sel === 'string' ? query(sel) : sel.expr;
+  const name = typeof sel === 'string' ? sel : sel.label;
+  let last = null;
+  let why = 'unavailable';
+  try {
+    await until('control ' + name + ' settled on screen', async () => {
+      const r = await b.evaluate(`(() => {
+        const el = ${expr};
+        if (!el || !el.checkVisibility() || el.disabled) return { why: 'unavailable' };
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (!hit || !(hit === el || el.contains(hit))) {
+          return { why: 'covered by ' + (hit ? hit.localName + (hit.id ? '#' + hit.id : '') + (typeof hit.className === 'string' && hit.className.trim() ? '.' + hit.className.trim().split(/\s+/).join('.') : '') : 'nothing') };
+        }
+        return { at: Math.round(x) + ',' + Math.round(y) };
+      })()`);
+      why = r.why || '';
+      const settled = !!r.at && r.at === last;
+      last = r.at || null;
+      return settled;
+    }, 10000);
+  } catch {
+    throw Error('Unavailable control ' + name + (why ? ' (' + why + ')' : ''));
+  }
+  const [x, y] = last.split(',').map(Number);
+  if (await b.evaluate("matchMedia('(pointer: coarse)').matches")) {
+    await b.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+    await b.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  } else {
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    await b.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+  }
 }
 async function openGuest(name, url, loseReply = false, publicOrigin) {
   const b = await launchBrowser({ label: 'client-room', disableGpu: true });
   browsers.push(b);
   await b.send('Emulation.setDeviceMetricsOverride',{width:1200,height:800,deviceScaleFactor:1,mobile:false});
+  // No 20 s fallback refresh: what the checks wait for comes from the host's
+  // events (or a refresh a check asks for), never from the timer. The host
+  // runs with NOISE_WEB_TEST_HOOKS=1, so its page honours the switch.
+  await b.send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.__noiseTest = { periodicRefresh: false };' });
   if (publicOrigin) {
     // Navigate without the credential. Check the final document's exact origin and
     // path again in the same JavaScript turn that fills its invite field.
@@ -45,11 +95,13 @@ async function openGuest(name, url, loseReply = false, publicOrigin) {
     await b.evaluate(`if (location.origin !== ${JSON.stringify(publicOrigin)} || location.pathname !== '/client/') throw Error('unexpected document');
       document.querySelector('#entry-mode').click();
       document.querySelector('#invite-link').value=${JSON.stringify(url)};
+      document.querySelector('#login').requestSubmit();
       void 0`);
   } else {
     await b.navigate(url);
   }
-  await waitFor(b, 'join form', query('#entry-title') + ".textContent==='Join this Noise host'");
+  // The invite page (work package 11) checks the link with the host first.
+  await waitFor(b, 'join form', query('#inv-card') + ".dataset.state==='valid'");
   assert.equal(await b.evaluate('location.hash'), '');
   if (loseReply)
     await b.evaluate(`const originalFetch=window.fetch.bind(window);
@@ -61,31 +113,33 @@ async function openGuest(name, url, loseReply = false, publicOrigin) {
       }
       return r;
     }`);
-  await b.evaluate(
-    query('#display-name') +
-      '.value=' +
-      JSON.stringify(name) +
-      ';' +
-      query('#login') +
-      '.requestSubmit()',
+  const submitName = () => b.evaluate(
+    query('#inv-name') + '.value=' + JSON.stringify(name) + ';' +
+      query('#inv-name') + ".dispatchEvent(new Event('input'));" +
+      query('#inv-form') + '.requestSubmit()',
   );
+  await submitName();
   if (loseReply) {
     await waitFor(
       b,
       'interrupted redemption',
-      query('#login-status') + ".textContent.includes('Synthetic loss')",
+      query('#inv-status') + ".textContent.includes('Synthetic loss')",
     );
+    // The lost join spent the invite's only use; the stored secret finishes it.
     await b.navigate(url);
-    await b.evaluate(
-      query('#display-name') +
-        '.value=' +
-        JSON.stringify(name) +
-        ';' +
-        query('#login') +
-        '.requestSubmit()',
-    );
+    await waitFor(b, 'join form again', query('#inv-card') + ".dataset.state==='valid' && " + query('#inv-terms') + ".textContent.includes('finishing your earlier join')");
+    await submitName();
   }
-  await waitFor(b, 'signed-in room controls', query('[data-action=join-voice]'));
+  // A burst can outlast the client's own busy retries; it then says "The host
+  // is busy. Try again shortly.", and trying again is what a person does (a
+  // join is keyed by its stored join secret, so it is the same join).
+  for (let attempt = 1; ; attempt++) {
+    await until('signed-in room controls', () => b.evaluate('!!' + query('[data-action=join-voice]') + ' || ' + query('#inv-status') + "?.textContent.includes('host is busy')"));
+    if (await b.evaluate('!!' + query('[data-action=join-voice]'))) break;
+    if (attempt >= 3) throw Error('Host stayed busy for ' + name);
+    await new Promise((r) => setTimeout(r, 2000));
+    await b.evaluate(query('#inv-form') + '.requestSubmit()');
+  }
   return b;
 }
 async function invite(b) {
@@ -165,24 +219,63 @@ async function stubDevices(b, colour, game) {
 }
 const roomRoot =
   '(window.noiseSmokeRoom ? window.noiseSmokeRoom() : document.querySelector(".live-room"))';
+// The room's controls in the sidebar as a person reaches them, by click():
+// its row joins; its share button shows while the pointer is over the room,
+// so the pointer goes there first; its stream rows stay hidden there, and a
+// member's LIVE tag watches: the member of the first stream row whose watch
+// action matches the selector (a sharer outside voice has a row too).
 async function roomClick(b, sel) {
-  await b.evaluate(roomRoot + '.querySelector(' + JSON.stringify(sel) + ').click()');
+  const inRoom = (s) => roomRoot + '.querySelector(' + JSON.stringify(s) + ')';
+  if (sel === '[data-action=share-screen]') {
+    const [x, y] = await b.evaluate(`(() => {
+      const row = ${inRoom('.voice-channel')};
+      row.scrollIntoView({ block: 'nearest' });
+      const r = row.getBoundingClientRect();
+      return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)];
+    })()`);
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  }
+  if (sel.startsWith('[data-action=watch-stream]')) {
+    const member = await b.evaluate(inRoom('.media-source[data-member-id] ' + sel) + ".closest('.media-source').dataset.memberId");
+    // Watching folds the channel list into the rail (rc.3 W14) and the
+    // stream focus filmstrip has no Watch: Show channels brings the list,
+    // with its LIVE tags, back.
+    if (await b.evaluate("document.body.dataset.navFolded === 'true'")) await click(b, '#nav-toggle');
+    // The tag toggles that member's watch: wait until it took, so a next
+    // click picks its stream by the new state.
+    const pressed = inRoom('.media-source[data-member-id="' + member + '"] [data-action=watch-stream]') + "?.getAttribute('aria-pressed')";
+    const before = await b.evaluate(pressed);
+    await click(b, { expr: inRoom('.occupant-live-tag[data-member-id="' + member + '"]'), label: 'the LIVE tag of member ' + member });
+    await waitFor(b, 'member ' + member + '’s watch toggled', pressed + ' !== ' + JSON.stringify(before));
+    return;
+  }
+  await click(b, { expr: inRoom(sel), label: 'the room’s ' + sel });
 }
 async function startShare(b, audio) {
   await roomClick(b, '[data-action=share-screen]');
+  await waitFor(b, 'share confirmation', query('.stream-sheet[open] .submit'));
+  await click(b, '.stream-sheet .submit');
   await waitFor(
     b,
     'share connected with expected audio',
-    roomRoot +
-      '.textContent.includes(' +
+    // The share's detail is the share control's tooltip (rc.4: no longer
+    // a line under the row). With --binary the page is the host's own
+    // embedded client, which on a host built before rc.4 still has the line.
+    '((r, t) => (r.querySelector("[data-action=share-screen]")?.title ?? "").includes(t) || r.textContent.includes(t))(' +
+      roomRoot +
+      ',' +
       JSON.stringify(audio ? 'Sharing picture and source audio' : 'Sharing picture only') +
       ')',
   );
 }
 async function joinVoice(b) {
-  await roomClick(b, '[data-action=join-voice]');
-
-  await waitFor(b, 'voice connected', query('.media-call') + ".textContent.includes('In voice')");
+  if (await b.evaluate("document.querySelector('[data-action=join-from-watch]')?.checkVisibility()"))
+    await click(b, '[data-action=join-from-watch]');
+  else await roomClick(b, '[data-action=join-voice]');
+  await waitFor(b, 'join prompt', "document.querySelector('.join-prompt')?.checkVisibility()");
+  await click(b, '.join-options > :first-child');
+  await click(b, '.join-actions button:last-child');
+  await waitFor(b, 'voice connected', query('.media-call') + ".textContent.includes('Voice connected')");
 }
 async function workspaceScreenshot(browser, name) {
   const directory = process.env.NOISE_WORKSPACE_SCREENSHOTS;
@@ -201,14 +294,14 @@ async function exerciseMedia(a, b, c) {
   await startShare(b, false);
   const textChannel = '#channels .channel-section > button[data-id]';
   await c.evaluate("document.getElementById('message').value='Keep this draft'");
-  await click(c, '#refresh');
+  await c.evaluate("window.dispatchEvent(new Event('noise:refresh'))");
   await waitFor(
     c,
     'two share offers',
     roomRoot + ".querySelectorAll('[data-action=watch-stream]').length===2",
   );
   await roomClick(c,'[data-action=watch-stream]');
-  await click(c,'.voice-stage .share-offer [data-action=watch-stream]');
+  await roomClick(c, '[data-action=watch-stream][aria-pressed=false]');
   await waitFor(
     c,
     'two independently advancing videos',
@@ -222,8 +315,12 @@ async function exerciseMedia(a, b, c) {
   assert.ok(frames.some(([r, g, b]) => r > b * 2));
   assert.ok(frames.some(([r, g, b]) => b > r * 2));
   assert.equal(await c.evaluate('testMedia.micRequests+testMedia.displayRequests'), 0);
-  await c.evaluate(
-    "[...document.querySelectorAll('.media-tile button')].find(b=>!b.hidden && b.textContent==='Listen to game').click()",
+  // Watch is the gesture: the stream's own audio plays with the picture
+  // (v2.0.0), and its tile's speaker says so.
+  await waitFor(
+    c,
+    'game audio on with the picture',
+    "[...document.querySelectorAll('.media-tile .stream-speaker')].some(b=>b.getAttribute('aria-pressed')==='true' && b.textContent==='Game audio on · Mute')",
   );
   await waitFor(
     c,
@@ -232,13 +329,13 @@ async function exerciseMedia(a, b, c) {
   );
   await joinVoice(a);
   await joinVoice(c);
-  await click(a, '#refresh');
+  await a.evaluate("window.dispatchEvent(new Event('noise:refresh'))");
   await waitFor(a,'voice grid has participants and two offered streams',
     "document.querySelectorAll('.voice-stage .share-offer').length===2 && document.querySelectorAll('.voice-stage .voice-participant').length>=2");
-  await waitFor(a, 'grid previews the local share and names both watch actions',
-    "document.querySelector('.share-offer-preview')?.videoWidth===320 && [...document.querySelectorAll('.voice-stage .share-offer')].every(tile=>tile.querySelector('[data-action=watch-stream]')?.getAttribute('aria-label')?.includes(tile.querySelector('.share-offer-title').textContent))");
+  await waitFor(a, 'grid previews the local share, offers no Watch on it and names the other Watch action',
+    "document.querySelector('.share-offer-preview')?.videoWidth===320 && [...document.querySelectorAll('.voice-stage .share-offer')].every(tile=>{const own=tile.querySelector('.nm').textContent.includes('(you)'), watch=tile.querySelector('[data-action=watch-stream]'); return own ? !watch : watch?.getAttribute('aria-label')?.includes(tile.querySelector('.nm').firstChild.textContent)})");
   await workspaceScreenshot(a,'web-grid');
-  await click(c, '#refresh');
+  await c.evaluate("window.dispatchEvent(new Event('noise:refresh'))");
   await waitFor(
     c,
     'game and voice playback',
@@ -251,75 +348,82 @@ async function exerciseMedia(a, b, c) {
   await c.evaluate("window.originalPlayers = [...document.querySelectorAll('.media-tile video')]");
   await click(c, '#stage-view-grid');
   await waitFor(c, 'grid selected with both stream subscriptions retained',
-    "document.querySelector('#stage-view-grid').getAttribute('aria-selected')==='true' && originalPlayers.length===2 && originalPlayers.every(v=>v.isConnected && !v.paused)");
+    "document.querySelector('#stage-view-grid').getAttribute('aria-pressed')==='true' && originalPlayers.length===2 && originalPlayers.every(v=>v.isConnected && !v.paused)");
   await click(c, '#stage-view-stream');
   await waitFor(c, 'stream view restores the same players',
-    "document.querySelector('#stage-view-stream').getAttribute('aria-selected')==='true' && originalPlayers.every(v=>v.checkVisibility() && !v.paused)");
+    "document.querySelector('#stage-view-stream').getAttribute('aria-pressed')==='true' && originalPlayers.every(v=>v.checkVisibility() && !v.paused)");
   await click(c,textChannel);
   await waitFor(c,'text draft and active call after leaving the room view',
     "document.getElementById('message').value==='Keep this draft' && document.getElementById('compose-form').checkVisibility() && !document.querySelector('.voice-stage').checkVisibility() && document.querySelector('[data-action=return-to-voice]').checkVisibility()");
   await workspaceScreenshot(c,'text-channel');
   await click(c,'[data-action=return-to-voice]');
   assert.ok(await c.evaluate("originalPlayers.every(v => v.isConnected && !v.paused && v.checkVisibility()) && testMedia.micRequests===1"));
-  await click(c, '[data-action=mute-mic]');
+  await click(c, '[data-action=dock-mute]');
   assert.equal(
-    await c.evaluate(query('[data-action=mute-mic]') + ".getAttribute('aria-pressed')"),
+    await c.evaluate(query('[data-action=dock-mute]') + ".getAttribute('aria-pressed')"),
     'true',
   );
-  await click(c, '[data-action=deafen-audio]');
+  await click(c, '[data-action=dock-deafen]');
   assert.ok(await c.evaluate("[...document.querySelectorAll('#room-media audio')].every(el => el.muted)"));
-  await click(c, '[data-action=deafen-audio]');
+  await click(c, '[data-action=dock-deafen]');
   assert.ok(await c.evaluate("[...document.querySelectorAll('#room-media audio')].every(el => !el.muted)"));
-  assert.equal(await c.evaluate(query('[data-action=mute-mic]') + ".getAttribute('aria-pressed')"), 'true');
-  await click(c, '[data-action=voice-controls]');
+  assert.equal(await c.evaluate(query('[data-action=dock-mute]') + ".getAttribute('aria-pressed')"), 'true');
+  await click(c, '[data-action=input-device]');
   await waitFor(c,'accessible audio controls',query('.voice-popover') + ".matches(':popover-open')");
   assert.equal(await c.evaluate(query('.voice-popover [role=meter]') + '.hidden'), true);
   await c.evaluate(`const device=document.querySelector('.voice-popover select'); device.value='synthetic-mic'; device.dispatchEvent(new Event('change'))`);
-  await waitFor(c,'replaced microphone released without leaving call', "testMedia.micRequests===2 && testMedia.tracks[0].readyState==='ended' && document.querySelector('.media-call').innerText.includes('In voice')");
+  await waitFor(c,'replaced microphone released without leaving call', "testMedia.micRequests===2 && testMedia.tracks[0].readyState==='ended' && document.querySelector('#voice-dock').textContent.includes('Voice connected')");
   const peersBeforeTest = await c.evaluate('window.noiseSmokePeers.length');
   await click(c, '.voice-popover [data-action=test-mic]');
   await waitFor(c,'local mic test shows live accessible level', "!document.querySelector('.voice-popover [role=meter]').hidden && Number(document.querySelector('.voice-popover [role=meter]').getAttribute('aria-valuenow')) > 20");
   assert.equal(await c.evaluate('window.noiseSmokePeers.length'), peersBeforeTest);
-  await click(c, '[data-action=voice-controls]');
+  await c.send('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
+  await c.send('Input.dispatchKeyEvent', {type:'keyUp', key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
   await waitFor(c,'closing voice popover stops mic test and releases track', "document.querySelector('.voice-popover [role=meter]').hidden && testMedia.tracks.at(-1).readyState==='ended'");
-  await click(c, '[data-action=leave-voice]');
+  await click(c, '[data-action=dock-leave]');
   await waitFor(c, 'microphone released', "testMedia.tracks.every(t=>t.readyState==='ended')");
   assert.equal(await c.evaluate("document.querySelectorAll('.media-tile video').length"), 2);
   await c.evaluate("testMedia.denyMic = true");
-  await roomClick(c,'[data-action=join-voice]');
-  await waitFor(c,'microphone permission fallback', "document.querySelector('.media-setup')?.open");
-  await click(c, '.media-setup [data-action=test-mic]');
-  await waitFor(c,'mic test reports honest denied error', "document.querySelector('.media-setup .mic-test-status').dataset.state==='error' && document.querySelector('.media-setup [role=meter]').hidden");
-  await click(c,'[data-action=listen-only]');
-  await waitFor(c,'listen-only connection',query('.media-call') + ".textContent.includes('Listening')");
+  await click(c, '[data-action=join-from-watch]');
+  await click(c, '.join-options > :nth-child(3)');
+  await click(c, '.join-actions button:last-child');
+  await click(c, '.join-prompt [data-action=test-mic]');
+  await waitFor(c,'mic test reports denied input', "document.querySelector('.join-prompt .mic-test-status')?.dataset.state==='error' && document.querySelector('.join-prompt [role=meter]').hidden");
+  await click(c, '.join-prompt [data-action=test-done]');
+  await click(c, '.join-options > :first-child');
+  await click(c, '.join-actions button:last-child');
+  await waitFor(c,'microphone refusal joins listening with recovery', "document.querySelector('.call-state')?.dataset.issue === 'denied' && document.querySelector('#voice-dock').textContent.includes('Listening')");
   const listenerName = await c.evaluate(query('#user-name') + '.textContent');
-  const listenerInRoom = `[...document.querySelectorAll('.voice-participant > strong')].some(n => n.textContent === ${JSON.stringify(listenerName)})`;
-  await until('another client sees the listen-only participant', async () => {
-    await click(a,'#refresh');
-    return a.evaluate(listenerInRoom);
-  });
+  const listenerInRoom = `[...document.querySelectorAll('.voice-participant > strong')].some(n => [...n.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent === ${JSON.stringify(listenerName)}))`;
+  // Rosters follow the host's presence events: no refresh asked for.
+  await until('another client sees the listen-only participant', () => a.evaluate(listenerInRoom), 10000);
   await c.send('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});
-  await click(c,'#people-toggle');
+  // The phone's call screen has Back to chat (no channel drawer button, and
+  // its people are on the stage); over the chat the call stays as the call
+  // pill, which leaves it.
+  await waitFor(c,'mobile call screen',"document.body.dataset.channelKind==='voice' && " + query('#call-back') + '.checkVisibility() && !' + query('#nav-toggle') + '.checkVisibility()');
+  await click(c,'#call-back');
+  await waitFor(c,'mobile Back to chat shows a text channel',"document.body.dataset.channelKind==='text' && " + query('#nav-toggle') + '.checkVisibility()');
+  // On a phone the chat's Members is under More (the header has Invite).
+  await click(c,'#head-more');
+  await click(c,{ expr: "[...document.querySelectorAll('#head-menu button')].find(b=>b.textContent==='Members')", label: 'More: Members' });
   await waitFor(c,'online members in mobile drawer',query('#online-members') + '.checkVisibility()');
   await click(c,'#people-close');
-  await click(c,'#nav-toggle');
-  await click(c,textChannel);
-  await waitFor(c,'mobile keeps active voice dock over chat',query('[data-action=deafen-audio]') + '.checkVisibility()');
-  await click(c,'[data-action=leave-voice]');
+  await waitFor(c,'mobile call pill over chat',query('#call-pill') + '.checkVisibility() && ' + query('#call-pill-open') + ".textContent.includes('Listening')");
+  await click(c,'#call-pill-leave');
+  await waitFor(c,'call pill gone after leaving',"document.body.dataset.call==='none' && !" + query('#call-pill') + '.checkVisibility()');
   await until('leaving voice removes the listener while keeping them online', async () => {
-    await click(a,'#refresh');
+    await a.evaluate("window.dispatchEvent(new Event('noise:refresh'))");
     return a.evaluate(`!(${listenerInRoom}) && [...document.querySelectorAll('#online-members .member')].some(m => m.lastChild.textContent === ${JSON.stringify(listenerName)})`);
   });
   await c.send('Emulation.setDeviceMetricsOverride',{width:1200,height:800,deviceScaleFactor:1,mobile:false});
   await roomClick(b, '[data-action=share-screen]');
   assert.ok(await b.evaluate("testMedia.tracks.every(t=>t.readyState==='ended')"));
-  await until('remaining share after sibling stops', async () => {
-    await click(c, '#refresh');
+  await nudged(c, 'remaining share after sibling stops', async () => {
     return await c.evaluate("document.querySelectorAll('.media-tile video').length===1");
   });
 }
-async function runLocal() {
-  const settingsOnly = process.argv[2] === '--settings-only';
+async function startContainer(settingsOnly) {
   host = new ContainerHost(process.argv[settingsOnly ? 3 : 2] || 'noise-relay:client-rc');
   const rtcIp = pickLocalRtcIp(),
     webPort = await pickFreeTcpPort(),
@@ -332,16 +436,32 @@ async function runLocal() {
   host.command('init');
   const bootstrap = JSON.parse(host.command('bootstrap')),
     pin = host.command('fingerprint').trim();
-  const processHost = host.start({ quicPort, webPort, rtcPort, rtcIp, origin: base, gpu: false });
+  const processHost = host.start({ quicPort, webPort, rtcPort, rtcIp, origin: base, gpu: false, testHooks: true });
   processHost.stdout.resume();
-  processHost.stderr.resume();
+  let hostError = '';
+  processHost.stderr.on('data', chunk => { hostError = (hostError + chunk).slice(-2000); });
   await until('VM host', async () => {
     try {
       return (await fetch(base + '/health')).ok;
     } catch {
       return false;
     }
-  });
+  }).catch(error => { throw Error(error.message + (hostError ? '\n' + hostError : '')); });
+  return { base, pin, bootstrap };
+}
+
+async function runLocal() {
+  const settingsOnly = process.argv.includes('--settings-only');
+  const index = process.argv.indexOf('--binary');
+  let endpoint;
+  if (index >= 0) {
+    host = await startDevUi({ binary: process.argv[index + 1], port: 0, seed: 'unclaimed',
+      testHooks: true, sessionFile: false, log: () => {} });
+    endpoint = { base: host.hostBase, pin: host.bootstrap.pin, bootstrap: host.bootstrap };
+  } else {
+    endpoint = await startContainer(settingsOnly);
+  }
+  const { base, pin, bootstrap } = endpoint;
   const a = await openGuest('Amber', base + '/client/#' + pin + '.' + bootstrap.invite, true);
   const b = await openGuest('Blue', await invite(a));
   await checkWorkspaceSettings(a, b, base, { click, waitFor, until });
@@ -367,13 +487,12 @@ async function runLocal() {
   await waitFor(a, 'local image preview', query('#draft-files img') + '?.naturalWidth===7');
   await click(a, '#send');
   await until('verified attachments at another member', async () => {
-    await click(b, '#refresh');
     return b.evaluate(
       query('#feed .attachment img') +
         '?.naturalWidth===7 && document.querySelector(\'#feed a[download="synthetic.txt"]\')!==null',
     );
-  });
-  const connection = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
+  }, 30000);
+  const connection ={ latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
   await b.send('Network.enable');
   await b.send('Network.emulateNetworkConditions', { ...connection, offline: true });
   try {
@@ -389,9 +508,8 @@ async function runLocal() {
     await b.send('Network.emulateNetworkConditions', { ...connection, offline: false });
   }
   await until('queued message delivered once after reconnect', async () => {
-    await click(c, '#refresh');
     return c.evaluate(query('#feed') + ".textContent.split('Queued from the VM test').length===2");
-  });
+  }, 30000);
   await c.evaluate('sessionStorage.clear()');
   const otherPin = (pin[0] === 'a' ? 'b' : 'a') + pin.slice(1);
   const mismatchedInvite = base + '/client/#' + otherPin + '.' + bootstrap.invite;
@@ -406,9 +524,9 @@ async function runLocal() {
   await c.navigate(mismatchedInvite);
   await waitFor(
     c,
-    'different host pin keeps invite entry open',
-    query('#entry-title') +
-      ".textContent==='Join this Noise host' && !document.querySelector('#entry').hidden && !document.querySelector('#submit-login').disabled",
+    'a different host pin shows the key mismatch',
+    query('#inv-card') +
+      ".dataset.state==='mismatch' && !document.querySelector('#invite').hidden && document.querySelector('#panes').hidden",
   );
   await c.navigate(base + '/client/');
   await waitFor(c, 'remembered guest', query('#user-name') + ".textContent==='Viewer'");
@@ -421,9 +539,8 @@ async function runLocal() {
     'sign-out cleanup',
     query('#entry') + ".hidden===false && !document.querySelector('#online-members').childElementCount && testMedia.tracks.every(t=>t.readyState==='ended')",
   );
-  await until('signed out member drops out of the roster', async () => {
-    await click(b,'#refresh');
-    return b.evaluate("!document.querySelector('#online-members').textContent.includes('Amber') && document.querySelector('#online-members').textContent.includes('Viewer')");
+  await nudged(b, 'signed out member drops out of the roster', async () => {
+    return b.evaluate("[...document.querySelectorAll('#online-members .member:not(.is-offline)')].every(m => m.lastChild.textContent !== 'Amber') && document.querySelector('#online-members').textContent.includes('Viewer')");
   });
   await click(c, '#server-actions');
   await click(c, '#server-disconnect');
@@ -433,7 +550,7 @@ async function runLocal() {
     query('#entry') + ".hidden===false && localStorage.getItem('noise.web.guest.v1')===null",
   );
   console.log(
-    'Passed single-use invite retry, guest restore and upgrade, offline chat delivery, attachments, dual distinct VP8 playback, game Opus, voice join/mute/leave, stop sharing and sign-out against the VM host.',
+    'Passed single-use invite retry, guest restore and upgrade, offline chat delivery, attachments, two distinct video streams, game audio, voice join/mute/leave, stop sharing and sign-out against the disposable host.',
   );
 }
 
@@ -454,7 +571,7 @@ try {
       try {
         console.error(
           await b.evaluate(
-            "['login-status','channel-description','room-media','rooms'].map(id=>document.getElementById(id)?.textContent?.trim().slice(0,400)).join(' | ')",
+            "['login-status','channel-description','room-media','rooms'].map(id=>document.getElementById(id)?.textContent?.trim().slice(0,400)).join(' | ') + ' | share control: ' + [...document.querySelectorAll('[data-action=share-screen]')].map(c=>c.title).join(' / ')",
           ),
         );
       } catch {}
@@ -463,5 +580,5 @@ try {
   }
 } finally {
   for (const b of browsers) await b.close().catch(() => {});
-  host?.close();
+  await host?.close();
 }

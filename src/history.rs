@@ -24,21 +24,49 @@
 //!   sweeps (for idle hosts), recording deletion tombstones for syncing clients and reclaiming
 //!   freed SQLite pages via incremental vacuum + passive WAL checkpoint.
 
+mod announcements;
+mod messages;
+mod read_state;
+mod schema;
+mod sync;
+mod uploads;
+
+pub use announcements::{
+    LIVE_EVENT_QUIET_MS, LiveStart, VoiceRow, announce_join, announce_live, announce_live_outside,
+    close_open_voice_activity, voice_activity_schema, write_voice_row,
+};
+pub(crate) use announcements::{
+    announce_join_in_tx, announce_live_outside_with_commit, announce_voice_invite_in_tx,
+};
+pub(crate) use messages::load_message_by_id;
+pub use read_state::{
+    ChannelReadSnapshot, READ_COUNT_CAP, fit_read_states, read_state, read_state_with_snapshot,
+};
+pub(crate) use read_state::read_cursors;
+pub use schema::schema;
+pub use uploads::{AttachmentMeta, open_attachment, read_attachment_batch};
+
 use std::{
-    collections::HashSet,
     fmt,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, anyhow};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use ring::{
-    digest::{Context as DigestContext, SHA256},
-    rand::{SecureRandom, SystemRandom},
-};
+use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use messages::{
+    exec_delete_message, exec_edit_message, exec_get_receipt, exec_list_pins,
+    exec_message_context, exec_pin_message, exec_send_message, exec_toggle_reaction,
+};
+use read_state::{
+    exec_mark_read, exec_mark_thread_read, exec_read_state, exec_set_notifications,
+    exec_thread_state,
+};
+use sync::{exec_sync, exec_sync_inner, finalize_purge_events, purge_expired_and_stale};
+use uploads::{exec_abort_upload, exec_download_chunk, exec_start_upload, exec_upload_chunk};
 
 /// Strict ceiling on any single wire JSON request or response payload (128 KiB).
 pub const MAX_WIRE_JSON_BYTES: usize = 128 * 1024;
@@ -67,21 +95,29 @@ pub const DEFAULT_UPLOAD_TTL_SECS: u64 = 900;
 /// Default storage warning threshold percentage of `max_total_bytes`.
 pub const DEFAULT_WARNING_THRESHOLD_PERCENT: u8 = 80;
 
-const MAX_CHUNK_B64_LEN: usize = MAX_CHUNK_BYTES.div_ceil(3) * 4;
+pub(super) const MAX_CHUNK_B64_LEN: usize = MAX_CHUNK_BYTES.div_ceil(3) * 4;
 const MAX_MESSAGE_BODY_JSON_BYTES: usize = 64 * 1024;
 const MAX_CLIENT_ID_BYTES: usize = 128;
 const MAX_OBJECT_ID_BYTES: usize = 64;
-const MAX_FILENAME_BYTES: usize = 255;
-const MAX_CONTENT_TYPE_BYTES: usize = 128;
+pub(super) const MAX_FILENAME_BYTES: usize = 255;
+pub(super) const MAX_CONTENT_TYPE_BYTES: usize = 128;
 const MAX_UPLOAD_TTL_SECS: u64 = 7 * 86_400;
-const MAX_DELETIONS_PER_SYNC: usize = 200;
-const MAX_DELETION_TOMBSTONES_PER_CHANNEL: i64 = 10_000;
-const MAX_STAGING_UPLOADS_PER_MEMBER: i64 = 32;
-const MAX_TOTAL_STAGING_UPLOADS: i64 = 512;
+pub(super) const MAX_DELETIONS_PER_SYNC: usize = 200;
+pub(super) const MAX_DELETION_TOMBSTONES_PER_CHANNEL: i64 = 10_000;
+pub(super) const MAX_STAGING_UPLOADS_PER_MEMBER: i64 = 32;
+pub(super) const MAX_TOTAL_STAGING_UPLOADS: i64 = 512;
 const OBJECT_ID_RANDOM_BYTES: usize = 16;
+pub(super) const MAX_PINS_PER_CHANNEL: i64 = 50;
+/// The body of a pin row: charged to the payload quota like any message.
+pub(super) const PIN_ROW_BODY: &str = "pinned a message";
+pub(super) const MAX_LISTED_THREADS: usize = 50;
+pub(super) const MAX_CONTEXT_BOUND: i64 = 25;
+pub(super) const DEFAULT_CONTEXT_BOUND: i64 = 5;
+pub(super) const MAX_EXPIRED_SEQS_PER_EVENT: usize = 500;
+const MAX_SAFE_INTEGER: i64 = (1i64 << 53) - 1;
 
 /// Safe raster image MIME types permitted for inline rendering.
-const INLINE_IMAGE_TYPES: &[&str] = &[
+pub(super) const INLINE_IMAGE_TYPES: &[&str] = &[
     "image/png",
     "image/jpeg",
     "image/webp",
@@ -102,6 +138,18 @@ pub enum Denied {
     PayloadTooLarge,
     InvalidInput(&'static str),
     Conflict(&'static str),
+    ConflictDetail(&'static str, &'static str),
+}
+
+impl Denied {
+    /// Structured error detail carried beside `error` on the wire (for example
+    /// `"deleted"` or `"expired"` on `conflict:thread_root_gone`).
+    pub fn detail(&self) -> Option<&'static str> {
+        match self {
+            Self::ConflictDetail(_, detail) => Some(detail),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Denied {
@@ -115,15 +163,24 @@ impl fmt::Display for Denied {
             Self::InsufficientSpace => f.write_str("insufficient_space"),
             Self::PayloadTooLarge => f.write_str("payload_too_large"),
             Self::InvalidInput(field) => write!(f, "invalid_input:{field}"),
-            Self::Conflict(reason) => write!(f, "conflict:{reason}"),
+            Self::Conflict(reason) | Self::ConflictDetail(reason, _) => {
+                write!(f, "conflict:{reason}")
+            }
         }
     }
 }
 
 impl std::error::Error for Denied {}
 
-fn deny<T>(denied: Denied) -> Result<T> {
+pub(super) fn deny<T>(denied: Denied) -> Result<T> {
     Err(denied.into())
+}
+
+fn deserialize_some<'de, D>(deserializer: D) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// Client wire commands handled by [`execute`].
@@ -132,15 +189,66 @@ fn deny<T>(denied: Denied) -> Result<T> {
 pub enum Command {
     /// Atomically publish a message (text and/or completed staged uploads).
     /// Idempotent per `(channel_id, author_id, client_message_id)`.
+    /// Fields are parsed dynamically so authentication and authorization always
+    /// precede argument validation.
     SendMessage {
-        channel_id: i64,
-        client_message_id: String,
         #[serde(default)]
-        body: String,
+        channel_id: Value,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        client_message_id: Option<Value>,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        body: Option<Value>,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        upload_ids: Option<Value>,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        reply_to_seq: Option<Value>,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        thread_root_seq: Option<Value>,
+    },
+    /// Pin or unpin an ordinary main-feed message in a channel.
+    PinMessage {
         #[serde(default)]
-        upload_ids: Vec<String>,
+        channel_id: Value,
         #[serde(default)]
-        reply_to_seq: Option<i64>,
+        message_id: Value,
+        #[serde(default)]
+        pinned: Value,
+    },
+    /// List surviving pinned messages in a channel, newest pin first, one
+    /// response-sized page at a time (`cursor`: the previous page's
+    /// `next_cursor`).
+    ListPins {
+        #[serde(default)]
+        channel_id: Value,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        cursor: Option<Value>,
+    },
+    /// Advance the caller's read marker for a thread root.
+    MarkThreadRead {
+        #[serde(default)]
+        channel_id: Value,
+        #[serde(default)]
+        root_seq: Value,
+        #[serde(default)]
+        seq: Value,
+    },
+    /// Read one thread's unread/mention state for the caller.
+    ThreadState {
+        #[serde(default)]
+        channel_id: Value,
+        #[serde(default)]
+        root_seq: Value,
+    },
+    /// Load a main-feed or system message with surrounding main-feed context.
+    MessageContext {
+        #[serde(default)]
+        channel_id: Value,
+        #[serde(default)]
+        seq: Value,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        before: Option<Value>,
+        #[serde(default, deserialize_with = "deserialize_some")]
+        after: Option<Value>,
     },
     /// Look up delivery receipt for a caller-authored `client_message_id`.
     GetReceipt {
@@ -213,6 +321,56 @@ pub enum Command {
     },
     /// Query current host-configured limits, retention policy, and storage usage.
     GetPolicy { channel_id: i64 },
+    /// Move the caller's read marker in a channel forward to `seq` (capped at
+    /// the channel's latest message). A lower `seq` changes nothing.
+    MarkRead { channel_id: i64, seq: i64 },
+    /// The caller's read state (`read_state`) for the given channels, or for
+    /// every chat channel they can read. Channels they cannot read are left
+    /// out.
+    ReadState {
+        #[serde(default)]
+        channel_ids: Option<Vec<i64>>,
+    },
+    /// The caller's notification level and mute for a channel.
+    SetNotifications {
+        channel_id: i64,
+        #[serde(default)]
+        level: Option<NotifyLevel>,
+        #[serde(default)]
+        mute: Option<Mute>,
+    },
+    /// Search the caller's readable history (src/search.rs).
+    Search(crate::search::Query),
+    /// A bounded window of messages around `seq`, for a search result older
+    /// than the client keeps (src/search.rs `exec_context`).
+    Context {
+        channel_id: i64,
+        seq: i64,
+        #[serde(default)]
+        before: Option<usize>,
+        #[serde(default)]
+        after: Option<usize>,
+    },
+}
+
+/// A channel's notification level for one member. `Default` clears the
+/// member's choice (the default is all messages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyLevel {
+    All,
+    Mentions,
+    Nothing,
+    Default,
+}
+
+/// `"off"`, `"forever"` (until turned back on) or `{"minutes": n}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mute {
+    Off,
+    Forever,
+    Minutes(u32),
 }
 
 /// Host-only policy update passed to [`configure`].
@@ -266,7 +424,7 @@ pub struct MaintenanceReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct StorageSummary {
+pub(super) struct StorageSummary {
     used_bytes: u64,
     reserved_bytes: u64,
     max_total_bytes: u64,
@@ -275,26 +433,95 @@ struct StorageSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct AttachmentRecord {
-    attachment_id: String,
-    filename: String,
-    content_type: String,
-    size_bytes: u64,
+pub(super) struct AttachmentRecord {
+
+    pub(super) attachment_id: String,
+    pub(super) filename: String,
+    pub(super) content_type: String,
+    pub(super) size_bytes: u64,
     sha256: String,
-    inline: bool,
-    width: Option<u32>,
-    height: Option<u32>,
+    pub(super) inline: bool,
+    pub(super) width: Option<u32>,
+    pub(super) height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct ReactionSummary {
-    emoji: String,
-    count: usize,
-    member_ids: Vec<i64>,
+pub(super) struct ReactionSummary {
+    pub(super) emoji: String,
+    pub(super) count: usize,
+    pub(super) member_ids: Vec<i64>,
 }
 
+/// Summary of surviving replies attached to a thread root record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreadSummary {
+    pub reply_count: i64,
+    pub last_reply_seq: i64,
+    pub last_reply_at_ms: i64,
+    pub last_author_id: Option<i64>,
+}
+
+/// Pin metadata attached to a pinned message record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PinInfo {
+    pub by: i64,
+    pub at_ms: i64,
+}
+
+/// Post-commit summary change for a surviving thread root whose replies expired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreadRootChange {
+    pub root_seq: i64,
+    pub thread: Option<ThreadSummary>,
+}
+
+/// Content-free retention expiry event chunk for one channel commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExpiredEvent {
+    pub channel_id: i64,
+    pub change_seq: i64,
+    pub seqs: Vec<i64>,
+    pub pins_removed: Vec<i64>,
+    pub thread_roots_changed: Vec<ThreadRootChange>,
+}
+
+/// State-changing write notification committed in the same transaction as any
+/// request-triggered expiry cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteEvent {
+    Chat {
+        channel_id: i64,
+        change_seq: i64,
+        clear_typing_author: Option<i64>,
+    },
+    Read {
+        member_id: i64,
+        channel_id: i64,
+        change_seq: i64,
+    },
+}
+
+/// Events produced by one committed history transaction, published in order
+/// (`expired` chunks first, then `write` if present).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommittedEvents {
+    pub expired: Vec<ExpiredEvent>,
+    pub write: Option<WriteEvent>,
+}
+
+impl CommittedEvents {
+    pub fn is_empty(&self) -> bool {
+        self.expired.is_empty() && self.write.is_none()
+    }
+}
+
+/// Optional synchronization hook used only by concurrency tests to pause at
+/// well-defined transaction boundaries.
+#[doc(hidden)]
+pub type HookFn = dyn Fn(&str) + Send + Sync;
+
 #[derive(Debug, Clone, Serialize)]
-struct MessageRecord {
+pub(crate) struct MessageRecord {
     message_id: i64,
     channel_id: i64,
     seq: i64,
@@ -306,253 +533,62 @@ struct MessageRecord {
     edited_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_to_seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_root_seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread: Option<ThreadSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned: Option<PinInfo>,
     expires_at_ms: Option<i64>,
     attachments: Vec<AttachmentRecord>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     reactions: Vec<ReactionSummary>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct DeletionRecord {
-    change_seq: i64,
-    message_id: i64,
-    seq: i64,
-    reason: String,
-    deleted_at_ms: i64,
+    /// System rows the host posts itself (`"live"`, `"pin"`; `"join"`: a
+    /// member's first arrival). Absent on ordinary messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    /// Structured detail of a system row (`"live"` or `"pin"`; `"join"`:
+    /// `{ "invited_by": <member id> | null }`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
-struct ConfigRow {
-    max_file_bytes: u64,
-    max_total_bytes: u64,
-    retention_secs: Option<u64>,
-    upload_ttl_secs: u64,
-    warning_threshold_percent: u8,
-    policy_version: i64,
+pub(super) struct ConfigRow {
+    pub(super) max_file_bytes: u64,
+    pub(super) max_total_bytes: u64,
+    pub(super) retention_secs: Option<u64>,
+    pub(super) upload_ttl_secs: u64,
+    pub(super) warning_threshold_percent: u8,
+    pub(super) policy_version: i64,
 }
 
-struct StagedUpload {
-    id: String,
-    filename: String,
-    content_type: String,
-    size_bytes: u64,
-    received_bytes: u64,
+pub(super) struct StagedUpload {
+    pub(super) id: String,
+    pub(super) filename: String,
+    pub(super) content_type: String,
+    pub(super) size_bytes: u64,
+    pub(super) received_bytes: u64,
     expected_sha256: Option<String>,
-    inline: bool,
-    width: Option<u32>,
-    height: Option<u32>,
+    pub(super) inline: bool,
+    pub(super) width: Option<u32>,
+    pub(super) height: Option<u32>,
 }
 
-struct PurgeStats {
-    expired_messages: u64,
-    reclaimed_uploads: u64,
-    freed_payload_bytes: u64,
-}
-
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS history_config (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    max_file_bytes INTEGER NOT NULL,
-    max_total_bytes INTEGER NOT NULL,
-    retention_secs INTEGER,
-    upload_ttl_secs INTEGER NOT NULL,
-    warning_threshold_percent INTEGER NOT NULL,
-    policy_version INTEGER NOT NULL
-);
-
-INSERT OR IGNORE INTO history_config (
-    id,
-    max_file_bytes,
-    max_total_bytes,
-    retention_secs,
-    upload_ttl_secs,
-    warning_threshold_percent,
-    policy_version
-) VALUES (1, 67108864, 1073741824, NULL, 900, 80, 1);
-
-CREATE TABLE IF NOT EXISTS history_channel_state (
-    channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
-    next_seq INTEGER NOT NULL DEFAULT 1,
-    next_change_seq INTEGER NOT NULL DEFAULT 1,
-    compacted_change_seq INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS history_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-    seq INTEGER NOT NULL,
-    author_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
-    client_message_id TEXT NOT NULL,
-    payload_hash TEXT NOT NULL,
-    body TEXT NOT NULL,
-    body_bytes INTEGER NOT NULL,
-    created_at_ms INTEGER NOT NULL,
-    UNIQUE (channel_id, seq),
-    UNIQUE (channel_id, author_id, client_message_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_history_messages_channel_created
-    ON history_messages (channel_id, created_at_ms);
-
-CREATE INDEX IF NOT EXISTS idx_history_messages_created
-    ON history_messages (created_at_ms);
-
-CREATE TABLE IF NOT EXISTS history_receipts (
-    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-    author_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    client_message_id TEXT NOT NULL,
-    message_id INTEGER NOT NULL,
-    message_seq INTEGER NOT NULL,
-    payload_hash TEXT NOT NULL,
-    deleted_reason TEXT CHECK (deleted_reason IS NULL OR deleted_reason IN ('deleted', 'expired')),
-    deleted_at_ms INTEGER,
-    PRIMARY KEY (channel_id, author_id, client_message_id)
-) WITHOUT ROWID;
-
-CREATE INDEX IF NOT EXISTS idx_history_receipts_message
-    ON history_receipts (channel_id, message_id);
-
-CREATE TABLE IF NOT EXISTS history_uploads (
-    id TEXT PRIMARY KEY,
-    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-    member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
-    client_upload_id TEXT,
-    filename TEXT NOT NULL,
-    content_type TEXT NOT NULL,
-    size_bytes INTEGER NOT NULL,
-    received_bytes INTEGER NOT NULL DEFAULT 0,
-    expected_sha256 TEXT,
-    inline_image INTEGER NOT NULL DEFAULT 0,
-    width INTEGER,
-    height INTEGER,
-    state TEXT NOT NULL CHECK (state IN ('staging', 'committed')),
-    committed_message_id INTEGER REFERENCES history_messages(id) ON DELETE CASCADE,
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    expires_at_ms INTEGER NOT NULL
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_history_uploads_client_id
-    ON history_uploads (channel_id, member_id, client_upload_id)
-    WHERE client_upload_id IS NOT NULL AND state = 'staging';
-
-CREATE INDEX IF NOT EXISTS idx_history_uploads_staging_expires
-    ON history_uploads (state, expires_at_ms);
-
-CREATE INDEX IF NOT EXISTS idx_history_uploads_staging_member
-    ON history_uploads (state, member_id);
-
-CREATE TABLE IF NOT EXISTS history_chunks (
-    upload_id TEXT NOT NULL REFERENCES history_uploads(id) ON DELETE CASCADE,
-    chunk_index INTEGER NOT NULL,
-    byte_offset INTEGER NOT NULL,
-    byte_len INTEGER NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (upload_id, chunk_index),
-    UNIQUE (upload_id, byte_offset)
-);
-
-CREATE TABLE IF NOT EXISTS history_attachments (
-    id TEXT PRIMARY KEY,
-    message_id INTEGER NOT NULL REFERENCES history_messages(id) ON DELETE CASCADE,
-    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL,
-    upload_id TEXT NOT NULL UNIQUE REFERENCES history_uploads(id) ON DELETE CASCADE,
-    filename TEXT NOT NULL,
-    content_type TEXT NOT NULL,
-    size_bytes INTEGER NOT NULL,
-    sha256 TEXT NOT NULL,
-    inline_image INTEGER NOT NULL DEFAULT 0,
-    width INTEGER,
-    height INTEGER,
-    UNIQUE (message_id, position)
-);
-
-CREATE INDEX IF NOT EXISTS idx_history_attachments_channel_id
-    ON history_attachments (channel_id, id);
-
-CREATE TABLE IF NOT EXISTS history_deletions (
-    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-    change_seq INTEGER NOT NULL,
-    message_id INTEGER NOT NULL,
-    message_seq INTEGER NOT NULL,
-    reason TEXT NOT NULL CHECK (reason IN ('deleted', 'expired')),
-    deleted_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (channel_id, change_seq)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS history_usage (
-    id INTEGER PRIMARY KEY CHECK (id=1),
-    committed INTEGER NOT NULL CHECK (committed>=0),
-    reserved INTEGER NOT NULL CHECK (reserved>=0)
-);
-INSERT INTO history_usage(id, committed, reserved)
-SELECT 1, (SELECT COALESCE(SUM(body_bytes),0) FROM history_messages)
-        + (SELECT COALESCE(SUM(size_bytes),0) FROM history_attachments),
-          (SELECT COALESCE(SUM(size_bytes),0) FROM history_uploads WHERE state='staging')
-WHERE NOT EXISTS (SELECT 1 FROM history_usage WHERE id=1);
-
-CREATE TRIGGER IF NOT EXISTS history_message_bytes_added AFTER INSERT ON history_messages
-BEGIN UPDATE history_usage SET committed=committed+NEW.body_bytes WHERE id=1; END;
-CREATE TRIGGER IF NOT EXISTS history_message_bytes_updated AFTER UPDATE OF body_bytes ON history_messages
-BEGIN UPDATE history_usage SET committed=committed+NEW.body_bytes-OLD.body_bytes WHERE id=1; END;
-CREATE TRIGGER IF NOT EXISTS history_message_bytes_removed AFTER DELETE ON history_messages
-BEGIN UPDATE history_usage SET committed=committed-OLD.body_bytes WHERE id=1; END;
-CREATE TABLE IF NOT EXISTS history_reactions (
-    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-    message_id INTEGER NOT NULL REFERENCES history_messages(id) ON DELETE CASCADE,
-    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    emoji TEXT NOT NULL,
-    PRIMARY KEY (message_id, member_id, emoji)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_history_reactions_message ON history_reactions (message_id);
-CREATE TRIGGER IF NOT EXISTS history_file_bytes_added AFTER INSERT ON history_attachments
-BEGIN UPDATE history_usage SET committed=committed+NEW.size_bytes WHERE id=1; END;
-CREATE TRIGGER IF NOT EXISTS history_file_bytes_removed AFTER DELETE ON history_attachments
-BEGIN UPDATE history_usage SET committed=committed-OLD.size_bytes WHERE id=1; END;
-CREATE TRIGGER IF NOT EXISTS history_reserve_added AFTER INSERT ON history_uploads WHEN NEW.state='staging'
-BEGIN UPDATE history_usage SET reserved=reserved+NEW.size_bytes WHERE id=1; END;
-CREATE TRIGGER IF NOT EXISTS history_reserve_removed AFTER DELETE ON history_uploads WHEN OLD.state='staging'
-BEGIN UPDATE history_usage SET reserved=reserved-OLD.size_bytes WHERE id=1; END;
-CREATE TRIGGER IF NOT EXISTS history_reserve_committed AFTER UPDATE OF state ON history_uploads
-WHEN OLD.state='staging' AND NEW.state='committed'
-BEGIN UPDATE history_usage SET reserved=reserved-OLD.size_bytes WHERE id=1; END;
-";
-
-/// Create history tables and indexes (idempotent) and ensure connection pragmas are active.
-/// Assumes `members(id INTEGER PRIMARY KEY)` and `channels(id INTEGER PRIMARY KEY)` already exist.
-///
-/// On a freshly initialized database (`page_count == 0`), this also enables
-/// `PRAGMA auto_vacuum = INCREMENTAL` so [`maintain`] can return freed pages to the OS without
-/// running a blocking full `VACUUM`. On an existing database where tables were already created
-/// with `auto_vacuum = NONE`, SQLite reuses freed pages for future inserts and callers may run
-/// `VACUUM` offline if physical file shrinkage is needed.
-pub fn schema(db: &Connection) -> Result<()> {
-    db.busy_timeout(Duration::from_secs(10))?;
-    db.pragma_update(None, "foreign_keys", true)?;
-    let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-    if page_count == 0 {
-        let _ = db.pragma_update(None, "auto_vacuum", "INCREMENTAL");
+impl StagedUpload {
+    pub(super) fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            filename: r.get(1)?,
+            content_type: r.get(2)?,
+            size_bytes: i64_to_u64(r.get(3)?)?,
+            received_bytes: i64_to_u64(r.get(4)?)?,
+            expected_sha256: r.get(5)?,
+            inline: r.get::<_, i64>(6)? != 0,
+            width: r.get::<_, Option<i64>>(7)?.map(i64_to_u32).transpose()?,
+            height: r.get::<_, Option<i64>>(8)?.map(i64_to_u32).transpose()?,
+        })
     }
-    let tx = db.unchecked_transaction()?;
-    tx.execute_batch(SCHEMA)?;
-    // Idempotent column migrations for databases created prior to v1.3.0.
-    let mut existing_cols = HashSet::new();
-    {
-        let mut stmt = tx.prepare("PRAGMA table_info(history_messages)")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            existing_cols.insert(row.get::<_, String>(1)?);
-        }
-    }
-    if !existing_cols.contains("edited_at_ms") {
-        tx.execute("ALTER TABLE history_messages ADD COLUMN edited_at_ms INTEGER", [])?;
-    }
-    if !existing_cols.contains("reply_to_seq") {
-        tx.execute("ALTER TABLE history_messages ADD COLUMN reply_to_seq INTEGER", [])?;
-    }
-    tx.commit()?;
-    Ok(())
 }
 
 /// Read current quota and usage for the local operator without changing retention or staging.
@@ -567,7 +603,21 @@ pub(crate) fn operator_policy(db: &mut Connection) -> Result<Policy> {
 /// Lowering `max_file_bytes` or `max_total_bytes` preserves all existing committed history.
 /// Enabling or shortening `retention_secs` immediately purges newly expired messages/attachments,
 /// marks their durable receipts as expired, and records sync deletion tombstones.
+#[allow(clippy::needless_pass_by_value)] // Public API signature kept stable.
 pub fn configure(db: &mut Connection, update: ConfigUpdate) -> Result<Policy> {
+    configure_with_commit(db, &update, |tx, _events| {
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Like [`configure`], invoking `on_commit` to commit the transaction and
+/// publish any resulting retention expiry events atomically in commit order.
+pub(crate) fn configure_with_commit(
+    db: &mut Connection,
+    update: &ConfigUpdate,
+    mut on_commit: impl FnMut(Transaction<'_>, CommittedEvents) -> Result<()>,
+) -> Result<Policy> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now_ms = now_unix_ms();
     let mut cfg = load_config(&tx)?;
@@ -646,9 +696,10 @@ pub fn configure(db: &mut Connection, update: ConfigUpdate) -> Result<Policy> {
         )?;
     }
 
-    let _stats = purge_expired_and_stale(&tx, &cfg, now_ms)?;
+    let purge = purge_expired_and_stale(&tx, &cfg, now_ms)?;
+    let expired = finalize_purge_events(&tx, &purge)?;
     let policy = build_policy(&tx, &cfg)?;
-    tx.commit()?;
+    on_commit(tx, CommittedEvents { expired, write: None })?;
     Ok(policy)
 }
 
@@ -659,11 +710,41 @@ pub fn configure(db: &mut Connection, update: ConfigUpdate) -> Result<Policy> {
 /// and a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` so freed pages are returned/reused and
 /// WAL growth stays bounded. Reports both logical payload usage and physical SQLite page metrics.
 pub fn maintain(db: &mut Connection) -> Result<MaintenanceReport> {
+    maintain_with_commit(db, |tx, _events| {
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Like [`maintain`], invoking `on_commit` to commit the retention sweep and
+/// publish any resulting expiry events in commit order.
+pub(crate) fn maintain_with_commit(
+    db: &mut Connection,
+    on_commit: impl FnMut(Transaction<'_>, CommittedEvents) -> Result<()>,
+) -> Result<MaintenanceReport> {
+    maintain_hooked(db, None, on_commit)
+}
+
+/// [`maintain_with_commit`] with test hook points around the sweep's write
+/// lock: `sweep_lock_attempt` before it asks for it, `sweep_locked` once
+/// held.
+pub(crate) fn maintain_hooked(
+    db: &mut Connection,
+    hook: Option<&HookFn>,
+    mut on_commit: impl FnMut(Transaction<'_>, CommittedEvents) -> Result<()>,
+) -> Result<MaintenanceReport> {
     let now_ms = now_unix_ms();
     let (stats, used_bytes, reserved_bytes, storage_warning) = {
+        if let Some(h) = hook {
+            h("sweep_lock_attempt");
+        }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(h) = hook {
+            h("sweep_locked");
+        }
         let cfg = load_config(&tx)?;
-        let stats = purge_expired_and_stale(&tx, &cfg, now_ms)?;
+        let purge = purge_expired_and_stale(&tx, &cfg, now_ms)?;
+        let expired = finalize_purge_events(&tx, &purge)?;
         let (used_bytes, reserved_bytes) = storage_usage(&tx)?;
         let storage_warning = compute_storage_warning(
             used_bytes,
@@ -671,23 +752,49 @@ pub fn maintain(db: &mut Connection) -> Result<MaintenanceReport> {
             cfg.max_total_bytes,
             cfg.warning_threshold_percent,
         );
-        tx.commit()?;
-        (stats, used_bytes, reserved_bytes, storage_warning)
+        on_commit(tx, CommittedEvents { expired, write: None })?;
+        (purge.stats, used_bytes, reserved_bytes, storage_warning)
     };
 
+    // Incrementally merge FTS5 posting lists so search latency stays flat over time.
+    let _ = crate::search::merge_index(db);
     // Reclaim freed pages back to the OS if incremental auto_vacuum is enabled on this DB.
     let auto_vacuum: i64 = db.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
     if auto_vacuum == 2 {
         db.execute_batch("PRAGMA incremental_vacuum;")?;
     }
-    // Non-blocking WAL checkpoint so idle hosts don't leave deleted pages pinned in the WAL.
-    let _ = db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+    // Non-blocking WAL checkpoint first; if the WAL has grown past 32 MiB
+    // (~8192 4 KiB frames) or passive checkpointing is blocked above 16 MiB,
+    // escalate to TRUNCATE (falling back to RESTART) so continuous readers
+    // cannot starve checkpointing and balloon the WAL indefinitely.
+    const WAL_TRUNCATE_FRAMES: i64 = 8_192;
+    let passive = db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
             r.get::<_, i64>(2)?,
         ))
     });
+    if let Ok((busy, log_frames, _checkpointed)) = passive
+        && (log_frames >= WAL_TRUNCATE_FRAMES || (busy != 0 && log_frames >= WAL_TRUNCATE_FRAMES / 2))
+    {
+        let trunc = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        });
+        if matches!(trunc, Ok((busy, _, _)) if busy != 0) {
+            let _ = db.query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            });
+        }
+    }
 
     let (db_allocated_bytes, db_freelist_bytes) = physical_db_bytes(db)?;
 
@@ -703,8 +810,80 @@ pub fn maintain(db: &mut Connection) -> Result<MaintenanceReport> {
     })
 }
 
+/// History commands that never write to SQLite (always use `Deferred` WAL
+/// reads). `Command::Sync` is handled separately via [`try_sync_read_only`] so
+/// it stays on the read pool unless retention/staging cleanup is due.
+pub(crate) fn is_read_only(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::GetReceipt { .. }
+            | Command::DownloadChunk { .. }
+            | Command::ReadState { .. }
+            | Command::GetPolicy { .. }
+            // WP6: deferred reads only (no cleanup, no write).
+            | Command::ListPins { .. }
+            | Command::ThreadState { .. }
+            | Command::MessageContext { .. }
+            // WP5 (WP14): search and its context window read in a deferred
+            // transaction and write nothing.
+            | Command::Search(..)
+            | Command::Context { .. }
+    )
+}
+
+/// Attempts `Command::Sync` on a read-only WAL transaction. Returns `Ok(None)`
+/// when retention expiry or stale upload cleanup is due so the caller can
+/// re-run it on the serialized writer without ever holding a read connection
+/// while waiting for SQLite's write lock.
+pub(crate) fn try_sync_read_only(
+    db: &mut Connection,
+    session: Option<&str>,
+    command: &Command,
+) -> Result<Option<Value>> {
+    let token = session.ok_or_else(|| anyhow!(Denied::Unauthenticated))?;
+    let Command::Sync {
+        channel_id,
+        after_seq,
+        before_seq,
+        after_change_seq,
+        limit,
+    } = *command
+    else {
+        return Ok(None);
+    };
+    exec_sync_inner(
+        db,
+        token,
+        channel_id,
+        after_seq,
+        before_seq,
+        after_change_seq,
+        limit,
+        now_unix_ms(),
+        false,
+        None,
+        None,
+    )
+}
+
 /// Execute one authenticated client history/attachment command transactionally.
 pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> Result<Value> {
+    execute_with_commit(db, session, command, None, |tx, _events| {
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// Execute one client history command, committing and publishing its events
+/// through `on_commit` (including committed retention expiry events on error
+/// or no-op outcomes).
+pub(crate) fn execute_with_commit(
+    db: &mut Connection,
+    session: Option<&str>,
+    command: Command,
+    hook: Option<&HookFn>,
+    mut on_commit: impl FnMut(Transaction<'_>, CommittedEvents) -> Result<()>,
+) -> Result<Value> {
     let token = session.ok_or_else(|| anyhow!(Denied::Unauthenticated))?;
     let now_ms = now_unix_ms();
 
@@ -715,20 +894,64 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             body,
             upload_ids,
             reply_to_seq,
+            thread_root_seq,
         } => exec_send_message(
             db,
             token,
-            channel_id,
+            &channel_id,
             client_message_id,
             body,
             upload_ids,
-            reply_to_seq,
+            reply_to_seq.as_ref(),
+            thread_root_seq.as_ref(),
             now_ms,
+            hook,
+            &mut on_commit,
         ),
+        Command::PinMessage {
+            channel_id,
+            message_id,
+            pinned,
+        } => exec_pin_message(
+            db,
+            token,
+            &channel_id,
+            &message_id,
+            &pinned,
+            now_ms,
+            hook,
+            &mut on_commit,
+        ),
+        Command::ListPins { channel_id, cursor } => {
+            exec_list_pins(db, token, &channel_id, cursor, now_ms)
+        }
+        Command::MarkThreadRead {
+            channel_id,
+            root_seq,
+            seq,
+        } => exec_mark_thread_read(
+            db,
+            token,
+            &channel_id,
+            &root_seq,
+            &seq,
+            now_ms,
+            &mut on_commit,
+        ),
+        Command::ThreadState {
+            channel_id,
+            root_seq,
+        } => exec_thread_state(db, token, &channel_id, &root_seq, now_ms),
+        Command::MessageContext {
+            channel_id,
+            seq,
+            before,
+            after,
+        } => exec_message_context(db, token, &channel_id, &seq, before, after, now_ms),
         Command::GetReceipt {
             channel_id,
             client_message_id,
-        } => exec_get_receipt(db, token, channel_id, client_message_id, now_ms),
+        } => exec_get_receipt(db, token, channel_id, &client_message_id),
         Command::Sync {
             channel_id,
             after_seq,
@@ -744,6 +967,8 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             after_change_seq,
             limit,
             now_ms,
+            hook,
+            &mut on_commit,
         ),
         Command::StartUpload {
             channel_id,
@@ -759,26 +984,36 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             db,
             token,
             channel_id,
-            client_upload_id,
-            filename,
-            content_type,
+            client_upload_id.as_deref(),
+            &filename,
+            &content_type,
             size_bytes,
-            sha256,
+            sha256.as_deref(),
             inline,
             width,
             height,
             now_ms,
+            &mut on_commit,
         ),
         Command::UploadChunk {
             channel_id,
             upload_id,
             offset,
             data_b64,
-        } => exec_upload_chunk(db, token, channel_id, upload_id, offset, data_b64, now_ms),
+        } => exec_upload_chunk(
+            db,
+            token,
+            channel_id,
+            &upload_id,
+            offset,
+            &data_b64,
+            now_ms,
+            &mut on_commit,
+        ),
         Command::AbortUpload {
             channel_id,
             upload_id,
-        } => exec_abort_upload(db, token, channel_id, upload_id, now_ms),
+        } => exec_abort_upload(db, token, channel_id, &upload_id, now_ms, &mut on_commit),
         Command::DownloadChunk {
             channel_id,
             attachment_id,
@@ -788,7 +1023,7 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             db,
             token,
             channel_id,
-            attachment_id,
+            &attachment_id,
             offset,
             max_bytes,
             now_ms,
@@ -796,1279 +1031,101 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
         Command::DeleteMessage {
             channel_id,
             message_id,
-        } => exec_delete_message(db, token, channel_id, message_id, now_ms),
+        } => exec_delete_message(db, token, channel_id, message_id, now_ms, &mut on_commit),
         Command::EditMessage {
             channel_id,
             message_id,
             body,
-        } => exec_edit_message(db, token, channel_id, message_id, body, now_ms),
+        } => exec_edit_message(db, token, channel_id, message_id, &body, now_ms, &mut on_commit),
         Command::ToggleReaction {
             channel_id,
             message_id,
             emoji,
-        } => exec_toggle_reaction(db, token, channel_id, message_id, emoji, now_ms),
+        } => exec_toggle_reaction(
+            db,
+            token,
+            channel_id,
+            message_id,
+            &emoji,
+            now_ms,
+            &mut on_commit,
+        ),
         Command::GetPolicy { channel_id } => exec_get_policy(db, token, channel_id, now_ms),
+        Command::MarkRead { channel_id, seq } => {
+            exec_mark_read(db, token, channel_id, seq, now_ms, &mut on_commit)
+        }
+        Command::ReadState { channel_ids } => exec_read_state(db, token, channel_ids, now_ms),
+        Command::SetNotifications {
+            channel_id,
+            level,
+            mute,
+        } => exec_set_notifications(db, token, channel_id, level, mute, now_ms, &mut on_commit),
+        Command::Search(query) => crate::search::exec_search(db, token, query, now_ms),
+        Command::Context {
+            channel_id,
+            seq,
+            before,
+            after,
+        } => crate::search::exec_context(db, token, channel_id, seq, before, after, now_ms),
     }
 }
 
-fn authorize_channel(tx: &Transaction<'_>, token: &str, channel_id: i64) -> Result<i64> {
+pub(crate) fn authorize_channel(tx: &Transaction<'_>, token: &str, channel_id: i64) -> Result<i64> {
     let member_id = crate::accounts::authenticate(tx, token)?;
     crate::accounts::require_chat_channel(tx, member_id, channel_id)?;
     Ok(member_id)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn exec_send_message(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    client_message_id: String,
-    body: String,
-    upload_ids: Vec<String>,
-    reply_to_seq: Option<i64>,
-    now_ms: i64,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let member_id = authorize_channel(&tx, token, channel_id)?;
-
-    validate_client_id(&client_message_id, "client_message_id")?;
-    validate_body(&body)?;
-    if upload_ids.len() > MAX_ATTACHMENTS_PER_MESSAGE {
-        return deny(Denied::InvalidInput("upload_ids"));
-    }
-    let mut seen_uploads = HashSet::with_capacity(upload_ids.len());
-    for upload_id in &upload_ids {
-        validate_object_id(upload_id, "upload_ids")?;
-        if !seen_uploads.insert(upload_id.as_str()) {
-            return deny(Denied::InvalidInput("duplicate_upload_id"));
-        }
-    }
-    if body.is_empty() && upload_ids.is_empty() {
-        return deny(Denied::InvalidInput("empty_message"));
-    }
-
-    let payload_hash = compute_payload_hash(&body, &upload_ids);
-    let cfg = load_config(&tx)?;
-    purge_expired_and_stale(&tx, &cfg, now_ms)?;
-
-    // Durable idempotent replay check (survives tombstone pruning in `history_deletions`).
-    if let Some((msg_id, seq, existing_hash, deleted_reason, deleted_at_ms)) = tx
-        .query_row(
-            "SELECT message_id, message_seq, payload_hash, deleted_reason, deleted_at_ms
-             FROM history_receipts
-             WHERE channel_id = ?1 AND author_id = ?2 AND client_message_id = ?3",
-            params![channel_id, member_id, &client_message_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                ))
-            },
-        )
-        .optional()?
-    {
-        if existing_hash != payload_hash {
-            return deny(Denied::Conflict("client_message_id_mismatch"));
-        }
-        let storage = build_storage_summary(&tx, &cfg)?;
-        if let Some(reason) = deleted_reason {
-            tx.commit()?;
-            return Ok(json!({
-                "message": Value::Null,
-                "deleted": {
-                    "message_id": msg_id,
-                    "seq": seq,
-                    "reason": reason,
-                    "deleted_at_ms": deleted_at_ms,
-                },
-                "deduplicated": true,
-                "storage": storage,
-            }));
-        }
-        if let Some(message) = load_message_by_id(&tx, msg_id, cfg.retention_secs)? {
-            tx.commit()?;
-            return Ok(json!({
-                "message": message,
-                "deduplicated": true,
-                "storage": storage,
-            }));
-        }
-        tx.commit()?;
-        return Ok(json!({
-            "message": Value::Null,
-            "deleted": {
-                "message_id": msg_id,
-                "seq": seq,
-                "reason": "deleted",
-                "deleted_at_ms": deleted_at_ms,
-            },
-            "deduplicated": true,
-            "storage": storage,
-        }));
-    }
-
-    // Validate and stream-verify all staged uploads before mutating state.
-    let mut ready_uploads: Vec<(StagedUpload, String)> = Vec::with_capacity(upload_ids.len());
-    for upload_id in &upload_ids {
-        let Some((upload, state)) = tx
-            .query_row(
-                "SELECT id, filename, content_type, size_bytes, received_bytes,
-                        expected_sha256, inline_image, width, height, state
-                 FROM history_uploads
-                 WHERE id = ?1 AND channel_id = ?2 AND member_id = ?3",
-                params![upload_id, channel_id, member_id],
-                |r| {
-                    Ok((
-                        StagedUpload {
-                            id: r.get(0)?,
-                            filename: r.get(1)?,
-                            content_type: r.get(2)?,
-                            size_bytes: i64_to_u64(r.get(3)?)?,
-                            received_bytes: i64_to_u64(r.get(4)?)?,
-                            expected_sha256: r.get(5)?,
-                            inline: r.get::<_, i64>(6)? != 0,
-                            width: r.get::<_, Option<i64>>(7)?.map(i64_to_u32).transpose()?,
-                            height: r.get::<_, Option<i64>>(8)?.map(i64_to_u32).transpose()?,
-                        },
-                        r.get::<_, String>(9)?,
-                    ))
-                },
-            )
-            .optional()?
-        else {
-            return deny(Denied::NotFound);
-        };
-
-        if state != "staging" {
-            return deny(Denied::Conflict("upload_already_committed"));
-        }
-        if upload.received_bytes != upload.size_bytes {
-            return deny(Denied::Conflict("upload_incomplete"));
-        }
-        if upload.size_bytes > cfg.max_file_bytes {
-            return deny(Denied::FileTooLarge);
-        }
-
-        let actual_sha256 = verify_and_hash_upload_chunks(&tx, &upload.id, upload.size_bytes)?;
-        if let Some(expected) = &upload.expected_sha256
-            && expected != &actual_sha256
-        {
-            // Both the completed bytes and the declared digest are immutable.
-            // Release this failed transfer's reservation; the other files
-            // remain staged and no message or receipt has been created.
-            tx.execute("DELETE FROM history_uploads WHERE id = ?1", [&upload.id])?;
-            tx.commit()?;
-            return deny(Denied::Conflict("sha256_mismatch"));
-        }
-        ready_uploads.push((upload, actual_sha256));
-    }
-
-    // Staged upload bytes are already accounted in `reserved_bytes`; committing them transfers
-    // those bytes from `reserved_bytes` to `used_bytes`, while `body.len()` is newly added.
-    let (used_bytes, reserved_bytes) = storage_usage(&tx)?;
-    let projected_total = (used_bytes as u128) + (reserved_bytes as u128) + (body.len() as u128);
-    if projected_total > cfg.max_total_bytes as u128 {
-        return deny(Denied::InsufficientSpace);
-    }
-
-    let seq = allocate_next_seq(&tx, channel_id)?;
-    let body_bytes = i64::try_from(body.len()).map_err(|_| anyhow!("body size overflow"))?;
-    tx.execute(
-        "INSERT INTO history_messages (
-            channel_id, seq, author_id, client_message_id, payload_hash,
-            body, body_bytes, created_at_ms, reply_to_seq
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            channel_id,
-            seq,
-            member_id,
-            &client_message_id,
-            &payload_hash,
-            &body,
-            body_bytes,
-            now_ms,
-            reply_to_seq.filter(|&s| s > 0),
-        ],
-    )?;
-    let message_id = tx.last_insert_rowid();
-
-    tx.execute(
-        "INSERT INTO history_receipts (
-            channel_id, author_id, client_message_id, message_id, message_seq,
-            payload_hash, deleted_reason, deleted_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)",
-        params![
-            channel_id,
-            member_id,
-            &client_message_id,
-            message_id,
-            seq,
-            &payload_hash,
-        ],
-    )?;
-
-    let mut attachments = Vec::with_capacity(ready_uploads.len());
-    for (pos, (upload, sha256)) in ready_uploads.into_iter().enumerate() {
-        let attachment_id = random_hex_id()?;
-        tx.execute(
-            "INSERT INTO history_attachments (
-                id, message_id, channel_id, position, upload_id,
-                filename, content_type, size_bytes, sha256, inline_image, width, height
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![
-                &attachment_id,
-                message_id,
-                channel_id,
-                pos as i64,
-                &upload.id,
-                &upload.filename,
-                &upload.content_type,
-                upload.size_bytes as i64,
-                &sha256,
-                i64::from(upload.inline),
-                upload.width.map(i64::from),
-                upload.height.map(i64::from),
-            ],
-        )?;
-        tx.execute(
-            "UPDATE history_uploads
-             SET state = 'committed', committed_message_id = ?1, updated_at_ms = ?2
-             WHERE id = ?3",
-            params![message_id, now_ms, &upload.id],
-        )?;
-        attachments.push(AttachmentRecord {
-            attachment_id,
-            filename: upload.filename,
-            content_type: upload.content_type,
-            size_bytes: upload.size_bytes,
-            sha256,
-            inline: upload.inline,
-            width: upload.width,
-            height: upload.height,
-        });
-    }
-
-    let message = MessageRecord {
-        message_id,
+pub(super) fn authorize_send_channel(tx: &Transaction<'_>, token: &str, channel_id: i64) -> Result<i64> {
+    let member_id = crate::accounts::authenticate(tx, token)?;
+    crate::accounts::require_chat_permission(
+        tx,
+        member_id,
         channel_id,
-        seq,
-        author_id: Some(member_id),
-        client_message_id,
-        body,
-        created_at_ms: now_ms,
-        edited_at_ms: None,
-        reply_to_seq: reply_to_seq.filter(|&s| s > 0),
-        expires_at_ms: message_expires_at(now_ms, cfg.retention_secs),
-        attachments,
-        reactions: Vec::new(),
-    };
-    let storage = build_storage_summary(&tx, &cfg)?;
-    tx.commit()?;
-
-    Ok(json!({
-        "message": message,
-        "deduplicated": false,
-        "storage": storage,
-    }))
+        crate::accounts::PERM_SEND_MESSAGES,
+    )?;
+    Ok(member_id)
 }
 
-fn exec_get_receipt(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    client_message_id: String,
-    now_ms: i64,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-    let member_id = authorize_channel(&tx, token, channel_id)?;
-    validate_client_id(&client_message_id, "client_message_id")?;
-
-    let cfg = load_config(&tx)?;
-    let cutoff = cfg
-        .retention_secs
-        .and_then(|secs| expiry_cutoff_ms(now_ms, secs));
-
-    let Some((message_id, seq, deleted_reason, deleted_at_ms)) = tx
-        .query_row(
-            "SELECT message_id, message_seq, deleted_reason, deleted_at_ms
-             FROM history_receipts
-             WHERE channel_id = ?1 AND author_id = ?2 AND client_message_id = ?3",
-            params![channel_id, member_id, &client_message_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                ))
-            },
-        )
-        .optional()?
-    else {
-        return Ok(json!({
-            "status": "not_found",
-            "channel_id": channel_id,
-            "client_message_id": client_message_id,
-        }));
-    };
-
-    if let Some(reason) = deleted_reason {
-        return Ok(json!({
-            "status": "deleted",
-            "channel_id": channel_id,
-            "client_message_id": client_message_id,
-            "message_id": message_id,
-            "seq": seq,
-            "reason": reason,
-            "deleted_at_ms": deleted_at_ms,
-        }));
+pub(super) fn authorize_readable_channel(tx: &Transaction<'_>, member_id: i64, channel_id: i64) -> Result<()> {
+    let readable = crate::accounts::readable_chat_channels(tx, member_id, &[channel_id])?;
+    if !readable.contains(&channel_id) {
+        return deny(Denied::NotFound);
     }
+    Ok(())
+}
 
-    if let Some(message) = load_message_by_id(&tx, message_id, cfg.retention_secs)? {
-        if let Some(cutoff_ms) = cutoff
-            && message.created_at_ms <= cutoff_ms
+pub(super) fn is_dm_channel(tx: &Transaction<'_>, channel_id: i64) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dm_channels WHERE channel_id = ?1)",
+        [channel_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn parse_safe_int(value: &Value) -> Option<i64> {
+    let n = value.as_number()?;
+    if let Some(i) = n.as_i64() {
+        (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&i).then_some(i)
+    } else if let Some(u) = n.as_u64() {
+        (u <= MAX_SAFE_INTEGER as u64).then_some(u as i64)
+    } else if let Some(f) = n.as_f64() {
+        if f.is_finite()
+            && f.fract() == 0.0
+            && f >= -(MAX_SAFE_INTEGER as f64)
+            && f <= (MAX_SAFE_INTEGER as f64)
         {
-            let expired_at_ms = message.expires_at_ms.unwrap_or(now_ms);
-            return Ok(json!({
-                "status": "deleted",
-                "channel_id": channel_id,
-                "client_message_id": client_message_id,
-                "message_id": message_id,
-                "seq": message.seq,
-                "reason": "expired",
-                "deleted_at_ms": expired_at_ms,
-            }));
+            Some(f as i64)
+        } else {
+            None
         }
-        return Ok(json!({
-            "status": "delivered",
-            "channel_id": channel_id,
-            "client_message_id": client_message_id,
-            "message": message,
-        }));
-    }
-
-    Ok(json!({
-        "status": "deleted",
-        "channel_id": channel_id,
-        "client_message_id": client_message_id,
-        "message_id": message_id,
-        "seq": seq,
-        "reason": "deleted",
-        "deleted_at_ms": deleted_at_ms,
-    }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exec_sync(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    after_seq: Option<i64>,
-    before_seq: Option<i64>,
-    after_change_seq: Option<i64>,
-    limit: Option<usize>,
-    now_ms: i64,
-) -> Result<Value> {
-    let mut tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-    authorize_channel(&tx, token, channel_id)?;
-
-    let limit = match limit {
-        None => DEFAULT_SYNC_LIMIT,
-        Some(0) => return deny(Denied::InvalidInput("limit")),
-        Some(n) if n > MAX_SYNC_LIMIT => return deny(Denied::InvalidInput("limit")),
-        Some(n) => n,
-    };
-    if let Some(a) = after_seq
-        && a < 0
-    {
-        return deny(Denied::InvalidInput("after_seq"));
-    }
-    if let Some(b) = before_seq
-        && b <= 0
-    {
-        return deny(Denied::InvalidInput("before_seq"));
-    }
-    if let (Some(a), Some(b)) = (after_seq, before_seq)
-        && a >= b
-    {
-        return deny(Denied::InvalidInput("seq_range"));
-    }
-    if let Some(c) = after_change_seq
-        && c < 0
-    {
-        return deny(Denied::InvalidInput("after_change_seq"));
-    }
-
-    let mut cfg = load_config(&tx)?;
-    let cutoff = cfg.retention_secs.and_then(|s| expiry_cutoff_ms(now_ms, s));
-    let cleanup_due: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM history_messages WHERE created_at_ms <= ?1)
-         OR EXISTS (SELECT 1 FROM history_uploads WHERE state='staging' AND expires_at_ms <= ?2)
-         OR EXISTS (SELECT 1 FROM history_uploads WHERE state='staging' AND member_id IS NULL)",
-        params![cutoff, now_ms],
-        |row| row.get(0),
-    )?;
-    if cleanup_due {
-        // Reopen as a writer rather than upgrading a potentially stale WAL
-        // snapshot. Reauthorize and reload retention in the new transaction.
-        drop(tx);
-        tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        authorize_channel(&tx, token, channel_id)?;
-        cfg = load_config(&tx)?;
-        purge_expired_and_stale(&tx, &cfg, now_ms)?;
-    }
-
-    let (latest_seq, current_change_seq, compacted_change_seq) =
-        load_channel_cursors(&tx, channel_id)?;
-    let policy = build_policy(&tx, &cfg)?;
-
-    let backward = before_seq.is_some() && after_seq.is_none();
-    let fetch_limit = (limit + 1) as i64;
-    let candidate_ids: Vec<i64> = if backward {
-        let b = before_seq.unwrap_or(i64::MAX);
-        let mut stmt = tx.prepare(
-            "SELECT id FROM history_messages
-             WHERE channel_id = ?1 AND seq < ?2
-             ORDER BY seq DESC
-             LIMIT ?3",
-        )?;
-        stmt.query_map(params![channel_id, b, fetch_limit], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?
-    } else if let Some(b) = before_seq {
-        let a = after_seq.unwrap_or(0);
-        let mut stmt = tx.prepare(
-            "SELECT id FROM history_messages
-             WHERE channel_id = ?1 AND seq > ?2 AND seq < ?3
-             ORDER BY seq ASC
-             LIMIT ?4",
-        )?;
-        stmt.query_map(params![channel_id, a, b, fetch_limit], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?
     } else {
-        let a = after_seq.unwrap_or(0);
-        let mut stmt = tx.prepare(
-            "SELECT id FROM history_messages
-             WHERE channel_id = ?1 AND seq > ?2
-             ORDER BY seq ASC
-             LIMIT ?3",
-        )?;
-        stmt.query_map(params![channel_id, a, fetch_limit], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?
-    };
-
-    let mut has_more = candidate_ids.len() > limit;
-    let selected_ids = &candidate_ids[..candidate_ids.len().min(limit)];
-
-    // Measure exact response envelope overhead against MAX_RESPONSE_JSON_BYTES
-    // (128 KiB minus 64-byte reserve for the caller's outer JSON wrapper).
-    let skeleton = json!({
-        "channel_id": channel_id,
-        "server_time_ms": now_ms,
-        "latest_seq": latest_seq,
-        "current_change_seq": current_change_seq,
-        "snapshot_required": false,
-        "has_more": true,
-        "next_after_seq": latest_seq,
-        "next_before_seq": latest_seq,
-        "has_more_deletions": true,
-        "next_change_seq": current_change_seq,
-        "messages": [],
-        "deletions": [],
-        "policy": &policy,
-    });
-    let base_len = serde_json::to_vec(&skeleton)?.len();
-    let byte_budget = MAX_RESPONSE_JSON_BYTES
-        .saturating_sub(base_len)
-        .saturating_sub(64);
-    let mut used_budget: usize = 0;
-
-    let mut messages: Vec<MessageRecord> = Vec::with_capacity(selected_ids.len());
-    for &msg_id in selected_ids {
-        let Some(msg) = load_message_by_id(&tx, msg_id, cfg.retention_secs)? else {
-            continue;
-        };
-        let item_len = serde_json::to_vec(&msg)?.len() + 1;
-        if !messages.is_empty() && used_budget + item_len > byte_budget {
-            has_more = true;
-            break;
-        }
-        used_budget += item_len;
-        messages.push(msg);
-    }
-
-    if backward {
-        messages.reverse();
-    }
-
-    // Build deletion replay if caller supplied `after_change_seq`.
-    let mut snapshot_required = false;
-    let mut deletions: Vec<DeletionRecord> = Vec::new();
-    let mut has_more_deletions = false;
-
-    if let Some(cursor) = after_change_seq {
-        if cursor < compacted_change_seq || cursor > current_change_seq {
-            snapshot_required = true;
-        } else {
-            let del_fetch_limit = (MAX_DELETIONS_PER_SYNC + 1) as i64;
-            let mut stmt = tx.prepare(
-                "SELECT change_seq, message_id, message_seq, reason, deleted_at_ms
-                 FROM history_deletions
-                 WHERE channel_id = ?1 AND change_seq > ?2
-                 ORDER BY change_seq ASC
-                 LIMIT ?3",
-            )?;
-            let candidates = stmt
-                .query_map(params![channel_id, cursor, del_fetch_limit], |r| {
-                    Ok(DeletionRecord {
-                        change_seq: r.get(0)?,
-                        message_id: r.get(1)?,
-                        seq: r.get(2)?,
-                        reason: r.get(3)?,
-                        deleted_at_ms: r.get(4)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-
-            has_more_deletions = candidates.len() > MAX_DELETIONS_PER_SYNC;
-            for del in candidates.into_iter().take(MAX_DELETIONS_PER_SYNC) {
-                let item_len = serde_json::to_vec(&del)?.len() + 1;
-                if used_budget + item_len > byte_budget {
-                    has_more_deletions = true;
-                    break;
-                }
-                used_budget += item_len;
-                deletions.push(del);
-            }
-        }
-    }
-
-    tx.commit()?;
-
-    // Construct final response and enforce exact serialized byte ceiling
-    // (`<= MAX_WIRE_JSON_BYTES - 64`) by trimming items if ever needed.
-    loop {
-        let next_after_seq = if backward {
-            None
-        } else {
-            messages.last().map(|m| m.seq).or(after_seq)
-        };
-        let next_before_seq = if backward {
-            messages.first().map(|m| m.seq)
-        } else {
-            None
-        };
-        let next_change_seq = if has_more_deletions {
-            deletions
-                .last()
-                .map(|d| d.change_seq)
-                .or(after_change_seq)
-                .unwrap_or(0)
-        } else {
-            current_change_seq
-        };
-
-        let response = json!({
-            "channel_id": channel_id,
-            "server_time_ms": now_ms,
-            "latest_seq": latest_seq,
-            "current_change_seq": current_change_seq,
-            "snapshot_required": snapshot_required,
-            "has_more": has_more,
-            "next_after_seq": next_after_seq,
-            "next_before_seq": next_before_seq,
-            "has_more_deletions": has_more_deletions,
-            "next_change_seq": next_change_seq,
-            "messages": &messages,
-            "deletions": &deletions,
-            "policy": &policy,
-        });
-
-        let actual_len = serde_json::to_vec(&response)?.len();
-        if actual_len <= MAX_RESPONSE_JSON_BYTES {
-            return Ok(response);
-        }
-        if !deletions.is_empty() {
-            deletions.pop();
-            has_more_deletions = true;
-        } else if messages.len() > 1 {
-            if backward {
-                // Keep the newest messages closest to `before_seq` so backward pagination has no gaps.
-                messages.remove(0);
-            } else {
-                messages.pop();
-            }
-            has_more = true;
-        } else {
-            return Ok(response);
-        }
+        None
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn exec_start_upload(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    client_upload_id: Option<String>,
-    filename: String,
-    content_type: String,
-    size_bytes: u64,
-    sha256: Option<String>,
-    inline: bool,
-    width: Option<u32>,
-    height: Option<u32>,
-    now_ms: i64,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let member_id = authorize_channel(&tx, token, channel_id)?;
-
-    if let Some(ref cid) = client_upload_id {
-        validate_client_id(cid, "client_upload_id")?;
-    }
-    validate_filename(&filename)?;
-    let normalized_ct = validate_and_normalize_content_type(&content_type, inline)?;
-    validate_i64_u64(size_bytes, "size_bytes")?;
-    if inline && size_bytes == 0 {
-        return deny(Denied::InvalidInput("empty_inline_image"));
-    }
-    if width == Some(0) || height == Some(0) {
-        return deny(Denied::InvalidInput("dimensions"));
-    }
-    let normalized_sha = match sha256 {
-        Some(ref hex) => Some(validate_and_normalize_sha256(hex)?),
-        None => None,
-    };
-
-    let cfg = load_config(&tx)?;
-    purge_expired_and_stale(&tx, &cfg, now_ms)?;
-
-    if size_bytes > cfg.max_file_bytes {
-        return deny(Denied::FileTooLarge);
-    }
-
-    // Idempotent start_upload if `client_upload_id` matches an active staging upload.
-    if let Some(ref cid) = client_upload_id
-        && let Some((existing, expires_at_ms)) = tx
-            .query_row(
-                "SELECT id, filename, content_type, size_bytes, received_bytes,
-                        expected_sha256, inline_image, width, height, expires_at_ms
-                 FROM history_uploads
-                 WHERE channel_id = ?1 AND member_id = ?2
-                   AND client_upload_id = ?3 AND state = 'staging'",
-                params![channel_id, member_id, cid],
-                |r| {
-                    Ok((
-                        StagedUpload {
-                            id: r.get(0)?,
-                            filename: r.get(1)?,
-                            content_type: r.get(2)?,
-                            size_bytes: i64_to_u64(r.get(3)?)?,
-                            received_bytes: i64_to_u64(r.get(4)?)?,
-                            expected_sha256: r.get(5)?,
-                            inline: r.get::<_, i64>(6)? != 0,
-                            width: r.get::<_, Option<i64>>(7)?.map(i64_to_u32).transpose()?,
-                            height: r.get::<_, Option<i64>>(8)?.map(i64_to_u32).transpose()?,
-                        },
-                        r.get::<_, i64>(9)?,
-                    ))
-                },
-            )
-            .optional()?
-    {
-        let matches = existing.filename == filename
-            && existing.content_type == normalized_ct
-            && existing.size_bytes == size_bytes
-            && existing.expected_sha256 == normalized_sha
-            && existing.inline == inline
-            && existing.width == width
-            && existing.height == height;
-        if !matches {
-            return deny(Denied::Conflict("client_upload_id_mismatch"));
-        }
-        let storage = build_storage_summary(&tx, &cfg)?;
-        tx.commit()?;
-        return Ok(json!({
-            "upload_id": existing.id,
-            "channel_id": channel_id,
-            "filename": existing.filename,
-            "content_type": existing.content_type,
-            "size_bytes": existing.size_bytes,
-            "received_bytes": existing.received_bytes,
-            "complete": existing.received_bytes == existing.size_bytes,
-            "max_chunk_bytes": MAX_CHUNK_BYTES,
-            "expires_at_ms": expires_at_ms,
-            "deduplicated": true,
-            "storage": storage,
-        }));
-    }
-
-    // Bound concurrent staging rows per member and server-wide to prevent zero-byte metadata floods.
-    let member_staging: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM history_uploads WHERE state = 'staging' AND member_id = ?1",
-        [member_id],
-        |r| r.get(0),
-    )?;
-    if member_staging >= MAX_STAGING_UPLOADS_PER_MEMBER {
-        return deny(Denied::Conflict("too_many_staged_uploads"));
-    }
-    let total_staging: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM history_uploads WHERE state = 'staging'",
-        [],
-        |r| r.get(0),
-    )?;
-    if total_staging >= MAX_TOTAL_STAGING_UPLOADS {
-        return deny(Denied::Conflict("too_many_staged_uploads"));
-    }
-
-    // Reserve the full declared `size_bytes` upfront against `max_total_bytes` so concurrent
-    // uploads cannot oversubscribe server storage.
-    let (used_bytes, reserved_bytes) = storage_usage(&tx)?;
-    let projected = (used_bytes as u128) + (reserved_bytes as u128) + (size_bytes as u128);
-    if projected > cfg.max_total_bytes as u128 {
-        return deny(Denied::InsufficientSpace);
-    }
-
-    let upload_id = random_hex_id()?;
-    let expires_at_ms = upload_expires_at(now_ms, cfg.upload_ttl_secs);
-    tx.execute(
-        "INSERT INTO history_uploads (
-            id, channel_id, member_id, client_upload_id, filename, content_type,
-            size_bytes, received_bytes, expected_sha256, inline_image, width, height,
-            state, committed_message_id, created_at_ms, updated_at_ms, expires_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, 'staging', NULL, ?12, ?12, ?13)",
-        params![
-            &upload_id,
-            channel_id,
-            member_id,
-            &client_upload_id,
-            &filename,
-            &normalized_ct,
-            size_bytes as i64,
-            &normalized_sha,
-            i64::from(inline),
-            width.map(i64::from),
-            height.map(i64::from),
-            now_ms,
-            expires_at_ms,
-        ],
-    )?;
-
-    let storage = build_storage_summary(&tx, &cfg)?;
-    tx.commit()?;
-
-    Ok(json!({
-        "upload_id": upload_id,
-        "channel_id": channel_id,
-        "filename": filename,
-        "content_type": normalized_ct,
-        "size_bytes": size_bytes,
-        "received_bytes": 0,
-        "complete": size_bytes == 0,
-        "max_chunk_bytes": MAX_CHUNK_BYTES,
-        "expires_at_ms": expires_at_ms,
-        "deduplicated": false,
-        "storage": storage,
-    }))
-}
-
-fn exec_upload_chunk(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    upload_id: String,
-    offset: u64,
-    data_b64: String,
-    now_ms: i64,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let member_id = authorize_channel(&tx, token, channel_id)?;
-
-    validate_object_id(&upload_id, "upload_id")?;
-    validate_i64_u64(offset, "offset")?;
-    if data_b64.len() > MAX_CHUNK_B64_LEN {
-        return deny(Denied::PayloadTooLarge);
-    }
-    let bytes = BASE64
-        .decode(data_b64.as_bytes())
-        .map_err(|_| anyhow!(Denied::InvalidInput("data_b64")))?;
-    if bytes.is_empty() {
-        return deny(Denied::InvalidInput("empty_chunk"));
-    }
-    if bytes.len() > MAX_CHUNK_BYTES {
-        return deny(Denied::PayloadTooLarge);
-    }
-
-    let cfg = load_config(&tx)?;
-    purge_expired_and_stale(&tx, &cfg, now_ms)?;
-
-    let Some((size_bytes, received_bytes, state)) = tx
-        .query_row(
-            "SELECT size_bytes, received_bytes, state
-             FROM history_uploads
-             WHERE id = ?1 AND channel_id = ?2 AND member_id = ?3",
-            params![&upload_id, channel_id, member_id],
-            |r| {
-                Ok((
-                    i64_to_u64(r.get(0)?)?,
-                    i64_to_u64(r.get(1)?)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?
-    else {
-        return deny(Denied::NotFound);
-    };
-
-    if state != "staging" {
-        return deny(Denied::Conflict("upload_already_committed"));
-    }
-
-    let end_offset = offset
-        .checked_add(bytes.len() as u64)
-        .ok_or_else(|| anyhow!(Denied::InvalidInput("offset")))?;
-    if end_offset > size_bytes {
-        return deny(Denied::Conflict("exceeds_declared_size"));
-    }
-
-    let new_expires_at = upload_expires_at(now_ms, cfg.upload_ttl_secs);
-
-    // Idempotent retry check if this chunk offset was already accepted.
-    if offset < received_bytes {
-        let existing: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT data FROM history_chunks WHERE upload_id = ?1 AND byte_offset = ?2",
-                params![&upload_id, offset as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match existing {
-            Some(ref prev) if prev.as_slice() == bytes.as_slice() => {
-                tx.execute(
-                    "UPDATE history_uploads SET updated_at_ms = ?1, expires_at_ms = ?2 WHERE id = ?3",
-                    params![now_ms, new_expires_at, &upload_id],
-                )?;
-                tx.commit()?;
-                return Ok(json!({
-                    "upload_id": upload_id,
-                    "channel_id": channel_id,
-                    "offset": offset,
-                    "length": bytes.len(),
-                    "received_bytes": received_bytes,
-                    "size_bytes": size_bytes,
-                    "complete": received_bytes == size_bytes,
-                    "deduplicated": true,
-                    "expires_at_ms": new_expires_at,
-                }));
-            }
-            _ => return deny(Denied::Conflict("chunk_mismatch")),
-        }
-    }
-
-    if offset != received_bytes {
-        return deny(Denied::Conflict("unexpected_offset"));
-    }
-
-    let next_index: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(chunk_index), -1) + 1 FROM history_chunks WHERE upload_id = ?1",
-        [&upload_id],
-        |r| r.get(0),
-    )?;
-    tx.execute(
-        "INSERT INTO history_chunks (upload_id, chunk_index, byte_offset, byte_len, data)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            &upload_id,
-            next_index,
-            offset as i64,
-            bytes.len() as i64,
-            &bytes,
-        ],
-    )?;
-    tx.execute(
-        "UPDATE history_uploads
-         SET received_bytes = ?1, updated_at_ms = ?2, expires_at_ms = ?3
-         WHERE id = ?4",
-        params![end_offset as i64, now_ms, new_expires_at, &upload_id],
-    )?;
-
-    tx.commit()?;
-    Ok(json!({
-        "upload_id": upload_id,
-        "channel_id": channel_id,
-        "offset": offset,
-        "length": bytes.len(),
-        "received_bytes": end_offset,
-        "size_bytes": size_bytes,
-        "complete": end_offset == size_bytes,
-        "deduplicated": false,
-        "expires_at_ms": new_expires_at,
-    }))
-}
-
-fn exec_abort_upload(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    upload_id: String,
-    now_ms: i64,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let member_id = authorize_channel(&tx, token, channel_id)?;
-    validate_object_id(&upload_id, "upload_id")?;
-
-    let cfg = load_config(&tx)?;
-    purge_expired_and_stale(&tx, &cfg, now_ms)?;
-
-    let found: Option<(u64, String)> = tx
-        .query_row(
-            "SELECT size_bytes, state
-             FROM history_uploads
-             WHERE id = ?1 AND channel_id = ?2 AND member_id = ?3",
-            params![&upload_id, channel_id, member_id],
-            |r| Ok((i64_to_u64(r.get(0)?)?, r.get(1)?)),
-        )
-        .optional()?;
-
-    let (aborted, released_bytes) = match found {
-        None => (false, 0),
-        Some((_, state)) if state != "staging" => {
-            return deny(Denied::Conflict("upload_already_committed"));
-        }
-        Some((size_bytes, _)) => {
-            tx.execute(
-                "DELETE FROM history_chunks WHERE upload_id = ?1",
-                [&upload_id],
-            )?;
-            tx.execute(
-                "DELETE FROM history_uploads WHERE id = ?1 AND state = 'staging'",
-                [&upload_id],
-            )?;
-            (true, size_bytes)
-        }
-    };
-
-    let storage = build_storage_summary(&tx, &cfg)?;
-    tx.commit()?;
-    Ok(json!({
-        "upload_id": upload_id,
-        "channel_id": channel_id,
-        "aborted": aborted,
-        "released_bytes": released_bytes,
-        "storage": storage,
-    }))
-}
-
-fn exec_download_chunk(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    attachment_id: String,
-    offset: u64,
-    max_bytes: Option<usize>,
-    now_ms: i64,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Deferred)?;
-    let _member_id = authorize_channel(&tx, token, channel_id)?;
-
-    validate_object_id(&attachment_id, "attachment_id")?;
-    validate_i64_u64(offset, "offset")?;
-    let max_bytes = match max_bytes {
-        None => MAX_CHUNK_BYTES,
-        Some(0) => return deny(Denied::InvalidInput("max_bytes")),
-        Some(n) if n > MAX_CHUNK_BYTES => return deny(Denied::PayloadTooLarge),
-        Some(n) => n,
-    };
-
-    let cfg = load_config(&tx)?;
-    let Some((
-        upload_id,
-        filename,
-        content_type,
-        size_bytes,
-        sha256,
-        inline,
-        width,
-        height,
-        created_at_ms,
-    )) = tx
-        .query_row(
-            "SELECT a.upload_id, a.filename, a.content_type, a.size_bytes, a.sha256,
-                    a.inline_image, a.width, a.height, m.created_at_ms
-             FROM history_attachments a
-             JOIN history_messages m ON m.id = a.message_id
-             WHERE a.id = ?1 AND a.channel_id = ?2",
-            params![&attachment_id, channel_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    i64_to_u64(r.get(3)?)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)? != 0,
-                    r.get::<_, Option<i64>>(6)?.map(i64_to_u32).transpose()?,
-                    r.get::<_, Option<i64>>(7)?.map(i64_to_u32).transpose()?,
-                    r.get::<_, i64>(8)?,
-                ))
-            },
-        )
-        .optional()?
-    else {
-        return deny(Denied::NotFound);
-    };
-
-    if let Some(cutoff_ms) = cfg
-        .retention_secs
-        .and_then(|secs| expiry_cutoff_ms(now_ms, secs))
-        && created_at_ms <= cutoff_ms
-    {
-        return deny(Denied::Expired);
-    }
-
-    if offset > size_bytes {
-        return deny(Denied::InvalidInput("offset"));
-    }
-
-    let remaining = size_bytes - offset;
-    let want = (remaining.min(max_bytes as u64)) as usize;
-    let mut out = Vec::with_capacity(want);
-
-    if want > 0 {
-        let end = offset + want as u64;
-        // O(log N) seek to the first chunk covering `offset`.
-        let start_chunk_offset: Option<i64> = tx
-            .query_row(
-                "SELECT byte_offset FROM history_chunks
-                 WHERE upload_id = ?1 AND byte_offset <= ?2
-                 ORDER BY byte_offset DESC
-                 LIMIT 1",
-                params![&upload_id, offset as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let start_chunk_offset = start_chunk_offset
-            .ok_or_else(|| anyhow!("corrupt attachment storage: missing starting chunk"))?;
-
-        let mut stmt = tx.prepare(
-            "SELECT byte_offset, data FROM history_chunks
-             WHERE upload_id = ?1 AND byte_offset >= ?2 AND byte_offset < ?3
-             ORDER BY byte_offset ASC",
-        )?;
-        let mut rows = stmt.query(params![&upload_id, start_chunk_offset, end as i64])?;
-        let mut cursor = offset;
-        while let Some(row) = rows.next()? {
-            let chunk_start = i64_to_u64(row.get(0)?)?;
-            let data: Vec<u8> = row.get(1)?;
-            let chunk_end = chunk_start
-                .checked_add(data.len() as u64)
-                .ok_or_else(|| anyhow!("chunk offset overflow"))?;
-            if chunk_end <= cursor {
-                continue;
-            }
-            if chunk_start > cursor {
-                return Err(anyhow!("corrupt attachment storage: gap in chunks"));
-            }
-            let slice_start = (cursor - chunk_start) as usize;
-            let slice_end = (end.min(chunk_end) - chunk_start) as usize;
-            out.extend_from_slice(&data[slice_start..slice_end]);
-            cursor += (slice_end - slice_start) as u64;
-            if out.len() >= want {
-                break;
-            }
-        }
-        if out.len() != want {
-            return Err(anyhow!(
-                "corrupt attachment storage: expected {want} bytes, read {}",
-                out.len()
-            ));
-        }
-    }
-
-    let next_offset = offset + out.len() as u64;
-    let eof = next_offset >= size_bytes;
-    let data_b64 = BASE64.encode(&out);
-
-    let response = json!({
-        "attachment_id": attachment_id,
-        "channel_id": channel_id,
-        "filename": filename,
-        "content_type": content_type,
-        "inline": inline,
-        "width": width,
-        "height": height,
-        "sha256": sha256,
-        "offset": offset,
-        "length": out.len(),
-        "next_offset": next_offset,
-        "total_size": size_bytes,
-        "eof": eof,
-        "data_b64": data_b64,
-    });
-    debug_assert!(
-        serde_json::to_vec(&response)
-            .map(|b| b.len() <= MAX_RESPONSE_JSON_BYTES)
-            .unwrap_or(false),
-        "download_chunk response exceeded MAX_RESPONSE_JSON_BYTES"
-    );
-    Ok(response)
-}
-
-fn exec_delete_message(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    message_id: i64,
-    now_ms: i64,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let member_id = authorize_channel(&tx, token, channel_id)?;
-
-    let cfg = load_config(&tx)?;
-    purge_expired_and_stale(&tx, &cfg, now_ms)?;
-
-    let Some((seq, author_id, body_bytes)) = tx
-        .query_row(
-            "SELECT seq, author_id, body_bytes
-             FROM history_messages
-             WHERE id = ?1 AND channel_id = ?2",
-            params![message_id, channel_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    i64_to_u64(r.get(2)?)?,
-                ))
-            },
-        )
-        .optional()?
-    else {
-        return deny(Denied::NotFound);
-    };
-
-    if author_id != Some(member_id) && !crate::accounts::is_moderator_or_owner(&tx, member_id)? {
-        return deny(Denied::Forbidden);
-    }
-
-    let attachment_bytes = delete_message_rows(&tx, message_id)?;
-    let freed_bytes = body_bytes.saturating_add(attachment_bytes);
-
-    mark_receipt_deleted(&tx, channel_id, message_id, "deleted", now_ms)?;
-    let change_seq = record_deletion(&tx, channel_id, message_id, seq, "deleted", now_ms)?;
-
-    let storage = build_storage_summary(&tx, &cfg)?;
-    tx.commit()?;
-
-    Ok(json!({
-        "deleted": true,
-        "channel_id": channel_id,
-        "message_id": message_id,
-        "seq": seq,
-        "change_seq": change_seq,
-        "freed_bytes": freed_bytes,
-        "storage": storage,
-    }))
-}
-
-fn exec_edit_message(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    message_id: i64,
-    body: String,
-    now_ms: i64,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let member_id = authorize_channel(&tx, token, channel_id)?;
-    validate_body(&body)?;
-    if body.trim().is_empty() {
-        return deny(Denied::InvalidInput("empty_message"));
-    }
-    let cfg = load_config(&tx)?;
-    purge_expired_and_stale(&tx, &cfg, now_ms)?;
-    let Some(author_id) = tx
-        .query_row(
-            "SELECT author_id FROM history_messages WHERE id = ?1 AND channel_id = ?2",
-            params![message_id, channel_id],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .optional()?
-    else {
-        return deny(Denied::NotFound);
-    };
-    if author_id != Some(member_id) {
-        return deny(Denied::Forbidden);
-    }
-    let body_bytes = body.len() as i64;
-    tx.execute(
-        "UPDATE history_messages SET body = ?1, body_bytes = ?2, edited_at_ms = ?3 WHERE id = ?4",
-        params![&body, body_bytes, now_ms, message_id],
-    )?;
-    let message = load_message_by_id(&tx, message_id, cfg.retention_secs)?
-        .ok_or_else(|| anyhow!("edited message missing"))?;
-    tx.commit()?;
-    Ok(json!({"message": message}))
-}
-
-fn exec_toggle_reaction(
-    db: &mut Connection,
-    token: &str,
-    channel_id: i64,
-    message_id: i64,
-    emoji: String,
-    now_ms: i64,
-) -> Result<Value> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let member_id = authorize_channel(&tx, token, channel_id)?;
-    let clean = emoji.trim();
-    if clean.is_empty()
-        || clean.len() > 48
-        || clean.chars().any(|c| c.is_control())
-    {
-        return deny(Denied::InvalidInput("emoji"));
-    }
-    let cfg = load_config(&tx)?;
-    purge_expired_and_stale(&tx, &cfg, now_ms)?;
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM history_messages WHERE id = ?1 AND channel_id = ?2)",
-        params![message_id, channel_id],
-        |r| r.get(0),
-    )?;
-    if !exists {
-        return deny(Denied::NotFound);
-    }
-    let removed = tx.execute(
-        "DELETE FROM history_reactions WHERE message_id = ?1 AND member_id = ?2 AND emoji = ?3",
-        params![message_id, member_id, clean],
-    )?;
-    let added = removed == 0;
-    if added {
-        let distinct: i64 = tx.query_row(
-            "SELECT COUNT(DISTINCT emoji) FROM history_reactions WHERE message_id = ?1",
-            [message_id],
-            |r| r.get(0),
-        )?;
-        if distinct >= 24 {
-            return deny(Denied::Conflict("reaction_limit"));
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO history_reactions(channel_id, message_id, member_id, emoji)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![channel_id, message_id, member_id, clean],
-        )?;
-    }
-    let reactions = load_reactions(&tx, message_id)?;
-    tx.commit()?;
-    Ok(json!({
-        "channel_id": channel_id,
-        "message_id": message_id,
-        "emoji": clean,
-        "added": added,
-        "reactions": reactions,
-    }))
+pub(super) fn parse_positive_safe_int(value: &Value) -> Option<i64> {
+    parse_safe_int(value).filter(|&i| i >= 1)
 }
 
 fn exec_get_policy(
@@ -2092,18 +1149,20 @@ fn exec_get_policy(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn now_unix_ms() -> i64 {
+pub(super) fn now_unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
 }
 
-fn load_config(tx: &Transaction<'_>) -> Result<ConfigRow> {
-    tx.query_row(
+pub(super) fn load_config(tx: &Transaction<'_>) -> Result<ConfigRow> {
+    tx.prepare_cached(
         "SELECT max_file_bytes, max_total_bytes, retention_secs,
                 upload_ttl_secs, warning_threshold_percent, policy_version
          FROM history_config WHERE id = 1",
+    )?
+    .query_row(
         [],
         |r| {
             let retention: Option<i64> = r.get(2)?;
@@ -2122,12 +1181,10 @@ fn load_config(tx: &Transaction<'_>) -> Result<ConfigRow> {
     .map_err(Into::into)
 }
 
-fn storage_usage(tx: &Transaction<'_>) -> Result<(u64, u64)> {
-    let (used, reserved) = tx.query_row(
-        "SELECT committed,reserved FROM history_usage WHERE id=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+pub(super) fn storage_usage(tx: &Transaction<'_>) -> Result<(u64, u64)> {
+    let (used, reserved) = tx
+        .prepare_cached("SELECT committed,reserved FROM history_usage WHERE id=1")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok((i64_to_u64(used)?, i64_to_u64(reserved)?))
 }
 
@@ -2154,7 +1211,7 @@ fn compute_storage_warning(
     total * 100 >= (max_total_bytes as u128) * (warning_threshold_percent as u128)
 }
 
-fn build_policy(tx: &Transaction<'_>, cfg: &ConfigRow) -> Result<Policy> {
+pub(super) fn build_policy(tx: &Transaction<'_>, cfg: &ConfigRow) -> Result<Policy> {
     let (used_bytes, reserved_bytes) = storage_usage(tx)?;
     let storage_warning = compute_storage_warning(
         used_bytes,
@@ -2178,7 +1235,7 @@ fn build_policy(tx: &Transaction<'_>, cfg: &ConfigRow) -> Result<Policy> {
     })
 }
 
-fn build_storage_summary(tx: &Transaction<'_>, cfg: &ConfigRow) -> Result<StorageSummary> {
+pub(super) fn build_storage_summary(tx: &Transaction<'_>, cfg: &ConfigRow) -> Result<StorageSummary> {
     let (used_bytes, reserved_bytes) = storage_usage(tx)?;
     let storage_warning = compute_storage_warning(
         used_bytes,
@@ -2195,36 +1252,36 @@ fn build_storage_summary(tx: &Transaction<'_>, cfg: &ConfigRow) -> Result<Storag
     })
 }
 
-fn ensure_channel_state(tx: &Transaction<'_>, channel_id: i64) -> Result<()> {
-    tx.execute(
+pub(super) fn ensure_channel_state(tx: &Transaction<'_>, channel_id: i64) -> Result<()> {
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO history_channel_state (
             channel_id, next_seq, next_change_seq, compacted_change_seq
          ) VALUES (?1, 1, 1, 0)",
-        [channel_id],
-    )?;
+    )?
+    .execute([channel_id])?;
     Ok(())
 }
 
-fn allocate_next_seq(tx: &Transaction<'_>, channel_id: i64) -> Result<i64> {
+pub(super) fn allocate_next_seq(tx: &Transaction<'_>, channel_id: i64) -> Result<i64> {
     ensure_channel_state(tx, channel_id)?;
-    let seq: i64 = tx.query_row(
-        "SELECT next_seq FROM history_channel_state WHERE channel_id = ?1",
-        [channel_id],
-        |r| r.get(0),
-    )?;
-    tx.execute(
+    let seq: i64 = tx
+        .prepare_cached("SELECT next_seq FROM history_channel_state WHERE channel_id = ?1")?
+        .query_row([channel_id], |r| r.get(0))?;
+    tx.prepare_cached(
         "UPDATE history_channel_state SET next_seq = next_seq + 1 WHERE channel_id = ?1",
-        [channel_id],
-    )?;
+    )?
+    .execute([channel_id])?;
     Ok(seq)
 }
 
-fn load_channel_cursors(tx: &Transaction<'_>, channel_id: i64) -> Result<(i64, i64, i64)> {
+pub(super) fn load_channel_cursors(tx: &Transaction<'_>, channel_id: i64) -> Result<(i64, i64, i64)> {
     match tx
-        .query_row(
+        .prepare_cached(
             "SELECT next_seq - 1, next_change_seq - 1, compacted_change_seq
              FROM history_channel_state
              WHERE channel_id = ?1",
+        )?
+        .query_row(
             [channel_id],
             |r| {
                 Ok((
@@ -2241,315 +1298,46 @@ fn load_channel_cursors(tx: &Transaction<'_>, channel_id: i64) -> Result<(i64, i
     }
 }
 
-fn load_reactions(tx: &Transaction<'_>, message_id: i64) -> Result<Vec<ReactionSummary>> {
-    let mut stmt = tx.prepare(
-        "SELECT emoji, member_id FROM history_reactions WHERE message_id = ?1 ORDER BY emoji, member_id",
-    )?;
-    let mut map: std::collections::BTreeMap<String, Vec<i64>> = std::collections::BTreeMap::new();
-    let mut rows = stmt.query([message_id])?;
-    while let Some(row) = rows.next()? {
-        map.entry(row.get(0)?).or_default().push(row.get(1)?);
-    }
-    Ok(map
-        .into_iter()
-        .map(|(emoji, member_ids)| ReactionSummary {
-            emoji,
-            count: member_ids.len(),
-            member_ids,
-        })
-        .collect())
-}
-
-fn load_message_by_id(
-    tx: &Transaction<'_>,
-    message_id: i64,
-    retention_secs: Option<u64>,
-) -> Result<Option<MessageRecord>> {
-    let Some((
-        channel_id,
-        seq,
-        author_id,
-        client_message_id,
-        body,
-        created_at_ms,
-        edited_at_ms,
-        reply_to_seq,
-    )) = tx
+/// The channel's change cursor as committed now. For a `chat` event about a
+/// write that committed outside [`CommittedEvents`] (room preview activity
+/// rows), read on the writer right after that commit.
+// Used by the host only; tests/history.rs compiles this file without it.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn channel_change_seq(db: &Connection, channel_id: i64) -> Result<i64> {
+    Ok(db
         .query_row(
-            "SELECT channel_id, seq, author_id, client_message_id, body, created_at_ms, edited_at_ms, reply_to_seq
-             FROM history_messages
-             WHERE id = ?1",
-            [message_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
-                    r.get::<_, Option<i64>>(7)?,
-                ))
-            },
+            "SELECT next_change_seq - 1 FROM history_channel_state WHERE channel_id = ?1",
+            [channel_id],
+            |r| r.get::<_, i64>(0),
         )
         .optional()?
-    else {
-        return Ok(None);
-    };
-
-    let mut stmt = tx.prepare(
-        "SELECT id, filename, content_type, size_bytes, sha256, inline_image, width, height
-         FROM history_attachments
-         WHERE message_id = ?1
-         ORDER BY position ASC",
-    )?;
-    let attachments = stmt
-        .query_map([message_id], |r| {
-            Ok(AttachmentRecord {
-                attachment_id: r.get(0)?,
-                filename: r.get(1)?,
-                content_type: r.get(2)?,
-                size_bytes: i64_to_u64(r.get(3)?)?,
-                sha256: r.get(4)?,
-                inline: r.get::<_, i64>(5)? != 0,
-                width: r.get::<_, Option<i64>>(6)?.map(i64_to_u32).transpose()?,
-                height: r.get::<_, Option<i64>>(7)?.map(i64_to_u32).transpose()?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let reactions = load_reactions(tx, message_id)?;
-    Ok(Some(MessageRecord {
-        message_id,
-        channel_id,
-        seq,
-        author_id,
-        client_message_id,
-        body,
-        created_at_ms,
-        edited_at_ms,
-        reply_to_seq,
-        expires_at_ms: message_expires_at(created_at_ms, retention_secs),
-        attachments,
-        reactions,
-    }))
+        .unwrap_or(0))
 }
 
-/// Delete a message, its attachments, and underlying upload/chunk rows; returns attachment bytes freed.
-fn delete_message_rows(tx: &Transaction<'_>, message_id: i64) -> Result<u64> {
-    let mut stmt =
-        tx.prepare("SELECT upload_id, size_bytes FROM history_attachments WHERE message_id = ?1")?;
-    let attachments: Vec<(String, u64)> = stmt
-        .query_map([message_id], |r| {
-            Ok((r.get::<_, String>(0)?, i64_to_u64(r.get(1)?)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-
-    let mut attachment_bytes: u64 = 0;
-    tx.execute(
-        "DELETE FROM history_attachments WHERE message_id = ?1",
-        [message_id],
-    )?;
-    tx.execute("DELETE FROM history_messages WHERE id = ?1", [message_id])?;
-    for (upload_id, size) in attachments {
-        attachment_bytes = attachment_bytes.saturating_add(size);
-        tx.execute(
-            "DELETE FROM history_chunks WHERE upload_id = ?1",
-            [&upload_id],
-        )?;
-        tx.execute("DELETE FROM history_uploads WHERE id = ?1", [&upload_id])?;
-    }
-    Ok(attachment_bytes)
+pub(super) fn current_change_seq(tx: &Transaction<'_>, channel_id: i64) -> Result<i64> {
+    Ok(load_channel_cursors(tx, channel_id)?.1)
 }
 
-fn mark_receipt_deleted(
-    tx: &Transaction<'_>,
-    channel_id: i64,
-    message_id: i64,
-    reason: &str,
-    deleted_at_ms: i64,
-) -> Result<()> {
-    tx.execute(
-        "UPDATE history_receipts
-         SET deleted_reason = ?1, deleted_at_ms = ?2
-         WHERE channel_id = ?3 AND message_id = ?4",
-        params![reason, deleted_at_ms, channel_id, message_id],
-    )?;
-    Ok(())
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
-fn record_deletion(
-    tx: &Transaction<'_>,
-    channel_id: i64,
-    message_id: i64,
-    message_seq: i64,
-    reason: &str,
-    deleted_at_ms: i64,
-) -> Result<i64> {
-    ensure_channel_state(tx, channel_id)?;
-    let change_seq: i64 = tx.query_row(
-        "SELECT next_change_seq FROM history_channel_state WHERE channel_id = ?1",
-        [channel_id],
-        |r| r.get(0),
-    )?;
-    tx.execute(
-        "UPDATE history_channel_state SET next_change_seq = next_change_seq + 1 WHERE channel_id = ?1",
-        [channel_id],
-    )?;
-    tx.execute(
-        "INSERT INTO history_deletions (
-            channel_id, change_seq, message_id, message_seq, reason, deleted_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            channel_id,
-            change_seq,
-            message_id,
-            message_seq,
-            reason,
-            deleted_at_ms,
-        ],
-    )?;
-
-    // Keep deletion tombstone log bounded per channel; record compacted horizon so lagging
-    // clients receive `snapshot_required: true`. Durable receipts in `history_receipts` are
-    // intentionally preserved across tombstone pruning.
-    let horizon = change_seq - MAX_DELETION_TOMBSTONES_PER_CHANNEL;
-    if horizon > 0 {
-        tx.execute(
-            "DELETE FROM history_deletions WHERE channel_id = ?1 AND change_seq <= ?2",
-            params![channel_id, horizon],
-        )?;
-        tx.execute(
-            "UPDATE history_channel_state
-                 SET compacted_change_seq = MAX(compacted_change_seq, ?1)
-                 WHERE channel_id = ?2",
-            params![horizon, channel_id],
-        )?;
-    }
-
-    Ok(change_seq)
+pub(crate) fn json_byte_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }
 
-fn purge_expired_and_stale(
-    tx: &Transaction<'_>,
-    cfg: &ConfigRow,
-    now_ms: i64,
-) -> Result<PurgeStats> {
-    let mut stats = PurgeStats {
-        expired_messages: 0,
-        reclaimed_uploads: 0,
-        freed_payload_bytes: 0,
-    };
-
-    // 1. Reclaim stale or orphaned staging uploads and their chunks.
-    let (stale_count, stale_bytes): (i64, i64) = tx.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0)
-         FROM history_uploads
-         WHERE state = 'staging' AND (expires_at_ms <= ?1 OR member_id IS NULL)",
-        [now_ms],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if stale_count > 0 {
-        tx.execute(
-            "DELETE FROM history_chunks
-             WHERE upload_id IN (
-                 SELECT id FROM history_uploads
-                 WHERE state = 'staging' AND (expires_at_ms <= ?1 OR member_id IS NULL)
-             )",
-            [now_ms],
-        )?;
-        tx.execute(
-            "DELETE FROM history_uploads
-             WHERE state = 'staging' AND (expires_at_ms <= ?1 OR member_id IS NULL)",
-            [now_ms],
-        )?;
-        stats.reclaimed_uploads = i64_to_u64(stale_count)?;
-        stats.freed_payload_bytes = stats
-            .freed_payload_bytes
-            .saturating_add(i64_to_u64(stale_bytes)?);
-    }
-
-    // 2. Purge messages expired under the active age-based retention policy (if configured).
-    let Some(cutoff_ms) = cfg
-        .retention_secs
-        .and_then(|secs| expiry_cutoff_ms(now_ms, secs))
-    else {
-        return Ok(stats);
-    };
-
-    loop {
-        let expired: Vec<(i64, i64, i64, u64)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, channel_id, seq, body_bytes
-             FROM history_messages
-             WHERE created_at_ms <= ?1
-             ORDER BY created_at_ms, id LIMIT 256",
-            )?;
-            stmt.query_map([cutoff_ms], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, i64_to_u64(r.get(3)?)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        if expired.is_empty() {
-            break;
-        }
-        for (msg_id, channel_id, seq, body_bytes) in expired {
-            let att_bytes = delete_message_rows(tx, msg_id)?;
-            mark_receipt_deleted(tx, channel_id, msg_id, "expired", now_ms)?;
-            record_deletion(tx, channel_id, msg_id, seq, "expired", now_ms)?;
-            stats.expired_messages = stats.expired_messages.saturating_add(1);
-            stats.freed_payload_bytes = stats
-                .freed_payload_bytes
-                .saturating_add(body_bytes)
-                .saturating_add(att_bytes);
-        }
-    }
-
-    Ok(stats)
-}
-
-/// Stream chunks one at a time from SQLite to verify exact contiguous byte coverage and compute
-/// SHA-256 without loading the whole file into memory.
-fn verify_and_hash_upload_chunks(
-    tx: &Transaction<'_>,
-    upload_id: &str,
-    expected_size: u64,
-) -> Result<String> {
-    let mut ctx = DigestContext::new(&SHA256);
-    let mut stmt = tx.prepare(
-        "SELECT byte_offset, byte_len, data
-         FROM history_chunks
-         WHERE upload_id = ?1
-         ORDER BY chunk_index ASC",
-    )?;
-    let mut rows = stmt.query([upload_id])?;
-    let mut running_offset: u64 = 0;
-
-    while let Some(row) = rows.next()? {
-        let byte_offset = i64_to_u64(row.get(0)?)?;
-        let byte_len = i64_to_u64(row.get(1)?)?;
-        let data: Vec<u8> = row.get(2)?;
-        if byte_offset != running_offset || data.len() as u64 != byte_len {
-            return Err(anyhow!("corrupt upload chunk stream"));
-        }
-        ctx.update(&data);
-        running_offset = running_offset
-            .checked_add(byte_len)
-            .ok_or_else(|| anyhow!("upload size overflow"))?;
-    }
-
-    if running_offset != expected_size {
-        return deny(Denied::Conflict("upload_incomplete"));
-    }
-
-    let digest = ctx.finish();
-    Ok(hex_encode(digest.as_ref()))
-}
-
-fn expiry_cutoff_ms(now_ms: i64, retention_secs: u64) -> Option<i64> {
+pub(super) fn expiry_cutoff_ms(now_ms: i64, retention_secs: u64) -> Option<i64> {
     let retention_ms = (retention_secs as i128).saturating_mul(1000);
     let cutoff = (now_ms as i128).checked_sub(retention_ms)?;
     if cutoff < i64::MIN as i128 {
@@ -2559,67 +1347,37 @@ fn expiry_cutoff_ms(now_ms: i64, retention_secs: u64) -> Option<i64> {
     }
 }
 
-fn message_expires_at(created_at_ms: i64, retention_secs: Option<u64>) -> Option<i64> {
+pub(super) fn message_expires_at(created_at_ms: i64, retention_secs: Option<u64>) -> Option<i64> {
     let secs = retention_secs?;
     let retention_ms = (secs as i128).saturating_mul(1000);
     let exp = (created_at_ms as i128).saturating_add(retention_ms);
     Some(exp.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
 }
 
-fn upload_expires_at(now_ms: i64, upload_ttl_secs: u64) -> i64 {
-    let ttl_ms = (upload_ttl_secs as i128).saturating_mul(1000);
-    (now_ms as i128)
-        .saturating_add(ttl_ms)
-        .clamp(i64::MIN as i128, i64::MAX as i128) as i64
-}
-
-fn compute_payload_hash(body: &str, upload_ids: &[String]) -> String {
-    let mut ctx = DigestContext::new(&SHA256);
-    ctx.update(b"noise/history/msg/v1");
-    ctx.update(&(body.len() as u64).to_le_bytes());
-    ctx.update(body.as_bytes());
-    ctx.update(&(upload_ids.len() as u64).to_le_bytes());
-    for id in upload_ids {
-        ctx.update(&(id.len() as u64).to_le_bytes());
-        ctx.update(id.as_bytes());
-    }
-    hex_encode(ctx.finish().as_ref())
-}
-
-fn random_hex_id() -> Result<String> {
+pub(super) fn random_hex_id() -> Result<String> {
     let mut bytes = [0u8; OBJECT_ID_RANDOM_BYTES];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| anyhow!("random generation failed"))?;
-    Ok(hex_encode(&bytes))
+    Ok(crate::hex_lower(&bytes))
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn validate_i64_u64(val: u64, field: &'static str) -> Result<()> {
+pub(super) fn validate_i64_u64(val: u64, field: &'static str) -> Result<()> {
     if val > i64::MAX as u64 {
         return deny(Denied::InvalidInput(field));
     }
     Ok(())
 }
 
-fn i64_to_u64(val: i64) -> rusqlite::Result<u64> {
+pub(super) fn i64_to_u64(val: i64) -> rusqlite::Result<u64> {
     u64::try_from(val).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, val))
 }
 
-fn i64_to_u32(val: i64) -> rusqlite::Result<u32> {
+pub(super) fn i64_to_u32(val: i64) -> rusqlite::Result<u32> {
     u32::try_from(val).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, val))
 }
 
-fn validate_client_id(id: &str, field: &'static str) -> Result<()> {
+pub(super) fn validate_client_id(id: &str, field: &'static str) -> Result<()> {
     if id.is_empty()
         || id.len() > MAX_CLIENT_ID_BYTES
         || !id.bytes().all(|b| (0x21..=0x7e).contains(&b))
@@ -2629,7 +1387,7 @@ fn validate_client_id(id: &str, field: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn validate_object_id(id: &str, field: &'static str) -> Result<()> {
+pub(super) fn validate_object_id(id: &str, field: &'static str) -> Result<()> {
     if id.is_empty()
         || id.len() > MAX_OBJECT_ID_BYTES
         || !id
@@ -2641,7 +1399,7 @@ fn validate_object_id(id: &str, field: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn validate_body(body: &str) -> Result<()> {
+pub(super) fn validate_body(body: &str) -> Result<()> {
     if body.len() > MAX_MESSAGE_BODY_BYTES {
         return deny(Denied::PayloadTooLarge);
     }
@@ -2653,60 +1411,4 @@ fn validate_body(body: &str) -> Result<()> {
         return deny(Denied::PayloadTooLarge);
     }
     Ok(())
-}
-
-fn validate_filename(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > MAX_FILENAME_BYTES
-        || name == "."
-        || name == ".."
-        || name
-            .chars()
-            .any(|c| c.is_control() || c == '/' || c == '\\')
-    {
-        return deny(Denied::InvalidInput("filename"));
-    }
-    Ok(())
-}
-
-fn validate_and_normalize_content_type(ct: &str, inline: bool) -> Result<String> {
-    let trimmed = ct.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_CONTENT_TYPE_BYTES
-        || !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b))
-    {
-        return deny(Denied::InvalidInput("content_type"));
-    }
-    let base = trimmed
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let Some((ty, sub)) = base.split_once('/') else {
-        return deny(Denied::InvalidInput("content_type"));
-    };
-    let valid_token = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+' | b'_'))
-    };
-    if !valid_token(ty) || !valid_token(sub) {
-        return deny(Denied::InvalidInput("content_type"));
-    }
-    if inline && !INLINE_IMAGE_TYPES.contains(&base.as_str()) {
-        return deny(Denied::InvalidInput("inline_content_type"));
-    }
-    let normalized = match trimmed.split_once(';') {
-        Some((_, params_str)) => format!("{base};{params_str}"),
-        None => base,
-    };
-    Ok(normalized)
-}
-
-fn validate_and_normalize_sha256(hex: &str) -> Result<String> {
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return deny(Denied::InvalidInput("sha256"));
-    }
-    Ok(hex.to_ascii_lowercase())
 }

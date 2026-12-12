@@ -6,6 +6,10 @@ pub(crate) mod hdr_scene;
 #[path = "share_live/window.rs"]
 mod window;
 
+#[cfg(test)]
+#[path = "share_live/replay.rs"]
+mod replay;
+
 use noise_relay::client::uplink;
 
 use crate::native_scene::NativeScene;
@@ -89,31 +93,21 @@ struct Picture {
 
 struct VideoControl {
     upload: Option<uplink::Uplink>,
+    viewer_ceiling: Option<u32>,
     rate: u32,
     keyframe: bool,
-    generation: u64,
 }
 
 impl VideoControl {
+    fn offered(&self) -> u32 {
+        self.rate.min(self.viewer_ceiling.unwrap_or(u32::MAX))
+    }
+
     fn effective(&self) -> u32 {
         self.upload
             .as_ref()
             .map_or(self.rate, |path| path.effective(self.rate))
-    }
-
-    fn keyframe_request(&mut self, rate: Option<u32>) {
-        self.keyframe = true;
-        if let Some(rate) = rate {
-            self.rate = rate;
-            self.generation += 1;
-        }
-    }
-
-    fn polled(&mut self, generation: u64, rate: u32) {
-        // Ignore a poll that was in flight when a join delivered a new grant.
-        if self.generation == generation {
-            self.rate = rate;
-        }
+            .min(self.viewer_ceiling.unwrap_or(u32::MAX))
     }
 }
 
@@ -205,9 +199,9 @@ async fn run_with(
     let setup = Instant::now();
     let target = Arc::new(Mutex::new(VideoControl {
         upload: auto_upload.then(uplink::Uplink::default),
+        viewer_ceiling: None,
         rate: 0,
         keyframe: true,
-        generation: 0,
     }));
     let (tx, mut rx) = mpsc::channel(1);
     let (ready, initialized) = oneshot::channel();
@@ -224,8 +218,8 @@ async fn run_with(
     let Av1Publisher {
         endpoint,
         connection: conn,
-        keyframe_target,
-        video_updates,
+        #[cfg(feature = "windows-capture")]
+        viewer_feedback,
         ..
     } = Av1Publisher::join(
         &Login::load(file)?,
@@ -239,51 +233,67 @@ async fn run_with(
     let granted = control::video_target(&conn, config.kbps).await?;
     let initial_target_round_trip_us = before_target.elapsed().as_micros() as u64;
     target.lock().unwrap().rate = granted;
-    let refresh = Arc::new(tokio::sync::Notify::new());
     let mut controls: JoinSet<Result<()>> = JoinSet::new();
+    // Match the native Auto publisher's advisory viewer cap on generated
+    // windows. Never feed an adapted ceiling back into the host allocator.
+    #[cfg(feature = "windows-capture")]
+    if auto_upload && viewer_feedback {
+        let hints = target.clone();
+        let link = conn.clone();
+        controls.spawn(async move {
+            let mut filter = noise_relay::window_capture::share::Downstream::default();
+            let mut ticks = tokio::time::interval(noise_relay::window_capture::share::Downstream::POLL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let Ok(hint) = control::viewer_hint(&link).await else { continue };
+                let mut state = hints.lock().unwrap();
+                if filter.needs_confirmation(hint, state.rate) {
+                    ticks.reset_after(Duration::from_millis(50));
+                }
+                state.viewer_ceiling = filter.sample_for_grant(hint, state.rate);
+                eprintln!("viewer_feedback={}", json!({
+                    "track": track, "elapsed_ms": setup.elapsed().as_millis(),
+                    "at_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(),
+                    "grant": state.rate, "hint": hint, "ceiling": state.viewer_ceiling,
+                    "effective": state.effective(), "offered": state.offered(),
+                    "uplink": state.upload.as_ref().map(|u| u.effective(state.rate)),
+                    "adjustment": state.upload.as_ref().and_then(|u| u.latest_adjustment())
+                }));
+            }
+        });
+    }
     let key_conn = conn.clone();
-    let refresh_on_join = refresh.clone();
     let key_rate = target.clone();
     controls.spawn(async move {
         loop {
-            if video_updates {
-                let applied = key_rate.lock().unwrap().rate;
-                let (keyframe, rate) =
-                    control::next_video_update(&key_conn, config.kbps, applied).await?;
-                let mut current = key_rate.lock().unwrap();
-                current.rate = rate;
-                current.generation += 1;
-                current.keyframe |= keyframe;
-                continue;
-            }
-            let granted = if keyframe_target {
-                Some(control::next_keyframe_target(&key_conn, config.kbps).await?)
-            } else {
-                control::next_keyframe(&key_conn).await?;
-                refresh_on_join.notify_one();
-                None
-            };
-            key_rate.lock().unwrap().keyframe_request(granted);
+            let applied = key_rate.lock().unwrap().rate;
+            let (keyframe, rate) =
+                control::next_video_update(&key_conn, config.kbps, applied).await?;
+            let mut current = key_rate.lock().unwrap();
+            current.rate = rate;
+            current.keyframe |= keyframe;
         }
     });
     let (rate, rate_conn) = (target.clone(), conn.clone());
-    // The publisher already refreshes its grant every 250 ms. Time that actual
-    // request on the media connection without injecting calibration traffic.
+    // Time a periodic control request on the media connection without
+    // injecting calibration traffic.
     let target_timings = Arc::new(Mutex::new((Vec::new(), Vec::new())));
     let timings = target_timings.clone();
+    let trace_manual = !auto_upload && std::env::var_os("NOISE_TEST_TRACE_GRANTS").is_some();
     controls.spawn(async move {
         loop {
-            tokio::select! {
-                () = tokio::time::sleep(Duration::from_millis(250)) => {}
-                () = refresh.notified() => {}
-            }
-            let (generation, previous) = {
-                let current = rate.lock().unwrap();
-                (current.generation, current.rate)
-            };
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let previous = rate.lock().unwrap().rate;
             let begin = Instant::now();
             let granted = control::video_target(&rate_conn, config.kbps).await?;
             let rtt = begin.elapsed().as_micros() as u64;
+            if trace_manual {
+                eprintln!("viewer_feedback={}", json!({
+                    "track": track, "elapsed_ms": setup.elapsed().as_millis(),
+                    "grant": granted, "effective": rate.lock().unwrap().effective()
+                }));
+            }
             if previous == granted {
                 let mut samples = timings.lock().unwrap();
                 if granted == 0 {
@@ -291,11 +301,6 @@ async fn run_with(
                 } else {
                     samples.1.push(rtt);
                 }
-            }
-            // A new host delivers all changes on the ordered update stream.
-            // The periodic sample still measures the actual media route RTT.
-            if !video_updates {
-                rate.lock().unwrap().polled(generation, granted);
             }
         }
     });
@@ -335,7 +340,7 @@ async fn run_with(
                         queue_full += 1;
                         if auto_upload {
                             let mut control = target.lock().unwrap();
-                            let rate = control.rate;
+                            let rate = control.offered();
                             if let Some(upload) = &mut control.upload {
                                 upload.confirmed(rate, now, now, 0, None);
                             }
@@ -343,21 +348,24 @@ async fn run_with(
                         continue;
                     }
                     let publisher = conn.clone();
-                    let feedback = auto_upload.then(|| Arc::clone(&target));
-                    if let Some(state) = &feedback {
-                        let mut control = state.lock().unwrap();
-                        let rate = control.rate;
+                    let feedback = auto_upload.then(|| {
+                        let mut control = target.lock().unwrap();
+                        let rate = control.offered();
                         if let Some(upload) = &mut control.upload {
                             upload.submitting(rate, now, sends.len());
                         }
-                    }
+                        (Arc::clone(&target), rate, control.rate)
+                    });
                     sends.spawn(async move {
                         let size = packet.len();
                         let confirmed = frame::send_video_confirmed(&publisher, packet, deadline).await;
-                        if let Some(state) = feedback {
+                        if let Some((state, rate, host_grant)) = feedback {
                             let mut control = state.lock().unwrap();
-                            let rate = control.rate;
-                            if let Some(upload) = &mut control.upload {
+                            // Like the desktop publisher, never charge an ACK from
+                            // the preceding rate to a new grant or viewer cap.
+                            if rate == control.offered() && host_grant == control.rate
+                                && let Some(upload) = &mut control.upload
+                            {
                                 upload.confirmed(rate, now, Instant::now(), size, confirmed.as_ref().ok().copied());
                             }
                         }
@@ -415,6 +423,10 @@ fn produce(
     tx: mpsc::Sender<Picture>,
     ready: oneshot::Sender<()>,
 ) -> Result<SourceStats> {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("NOISE_TEST_AV1_REPLAY") {
+        return replay::produce(Path::new(&dir), track, config, seconds, target, tx, ready);
+    }
     let scene_id = scene_id_for_track(track);
     let (mut encoder, scene) = match mode {
         #[cfg(feature = "windows-capture")]
@@ -714,23 +726,6 @@ mod tests {
         assert_eq!(rate.target(32_000, false), 28_160);
         assert_eq!(rate.target(32_000, true), 32_000);
         assert_eq!(rate.adjustments(), 2);
-    }
-
-    #[test]
-    fn pending_poll_cannot_replace_join_allocation() {
-        let mut state = VideoControl {
-            upload: None,
-            rate: 0,
-            keyframe: false,
-            generation: 0,
-        };
-        let old = state.generation;
-        state.keyframe_request(Some(1500));
-        state.polled(old, 0);
-        assert_eq!(state.rate, 1500);
-        assert!(state.keyframe);
-        state.polled(state.generation, 1000);
-        assert_eq!(state.rate, 1000);
     }
 
     #[test]

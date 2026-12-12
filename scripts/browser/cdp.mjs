@@ -182,10 +182,17 @@ export class CdpBrowser {
     if (nav.errorText) {
       throw new Error(`Navigation to ${url} failed: ${nav.errorText}`);
     }
-    // Wait until document.readyState === 'complete' and harness ready.
+    // Wait until document.readyState === 'complete' and harness ready. A
+    // page that moves on by itself (the dev-ui sign-in link replaces itself
+    // with /client/) can be between documents when asked: not ready yet.
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const ready = await this.evaluate('document.readyState === "complete"');
+      let ready = false;
+      try {
+        ready = await this.evaluate('document.readyState === "complete"');
+      } catch (e) {
+        if (!/navigated or closed|context was destroyed|Cannot find context/.test(e.message)) throw e;
+      }
       if (ready) return;
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -328,12 +335,26 @@ export async function launchBrowser({
   browser = 'auto',
   spkiPins = [],
   headless = true,
+  autoSelectDesktop = false,
   disableMdnsObfuscation = true,
   startupTimeoutMs = 15000,
+  // Parent directory for the throwaway profile; defaults to the system temp dir.
+  profileRoot = os.tmpdir(),
 } = {}) {
   const found = findBrowser(browser);
+  // Use only for an explicitly selected test adapter on a hybrid host.
+  // A DXGI LUID is local to this boot. Never change OS graphics policy.
+  const adapter = process.env.NOISE_TEST_DXGI_LUID;
+  if (adapter) {
+    const [high, low] = adapter.split(',').map(Number);
+    if (process.platform !== 'win32' || !headless || disableGpu ||
+        !/^-?\d+,\d+$/.test(adapter) || high < -2147483648 ||
+        high > 2147483647 || low > 4294967295) {
+      throw new Error('NOISE_TEST_DXGI_LUID requires Windows headless GPU mode and decimal HighPart,LowPart');
+    }
+  }
   const suffix = crypto.randomBytes(6).toString('hex');
-  const profileDir = path.join(os.tmpdir(), `noise-browser-profile-${label}-${suffix}`);
+  const profileDir = path.join(profileRoot, `noise-browser-profile-${label}-${suffix}`);
   fs.mkdirSync(profileDir, { recursive: true });
 
   const args = [
@@ -354,10 +375,12 @@ export async function launchBrowser({
     '--window-size=640,480',
   ];
 
+  if (autoSelectDesktop) args.push('--auto-select-desktop-capture-source=Entire screen');
   if (disableGpu) args.push('--disable-gpu', '--disable-accelerated-video-decode', '--disable-accelerated-video-encode');
   if (headless) {
     args.push('--headless=new');
   }
+  if (adapter) args.push('--use-angle=d3d11', `--use-adapter-luid=${adapter}`);
   if (disableMdnsObfuscation) {
     args.push('--disable-features=WebRtcHideLocalIpsWithMdns');
   }
@@ -373,6 +396,7 @@ export async function launchBrowser({
 
   let stderrBuf = '';
   let wsUrl;
+  let session;
   const activePortPath = path.join(profileDir, 'DevToolsActivePort');
   try {
     wsUrl = await new Promise((resolve, reject) => {
@@ -466,7 +490,7 @@ export async function launchBrowser({
       });
     });
 
-    const session = new CdpBrowser({
+    session = new CdpBrowser({
       label,
       executablePath: found.path,
       profileDir,
@@ -494,10 +518,23 @@ export async function launchBrowser({
     await session.send('Runtime.enable');
     await session.send('Log.enable');
 
+    if (adapter) {
+      const { gpu } = await session.send('SystemInfo.getInfo', {}, { sessionId: null });
+      const { gpu_compositing, video_decode } = gpu.featureStatus;
+      console.error(`[graphics ${label}] ${gpu.auxAttributes.glRenderer}, compositor=${gpu_compositing}, decode=${video_decode}`);
+      if (gpu_compositing !== 'enabled') {
+        throw new Error('Requested hardware compositor unavailable');
+      }
+    }
+
     return session;
   } catch (err) {
-    forceKillTree(proc.pid);
-    await removeDirWithRetry(profileDir);
+    if (session) {
+      await session.close();
+    } else {
+      if (proc.exitCode === null) forceKillTree(proc.pid);
+      await removeDirWithRetry(profileDir);
+    }
     throw err;
   }
 }

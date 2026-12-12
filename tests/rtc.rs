@@ -4,7 +4,6 @@
 //! No external network: every socket binds 127.0.0.1. Every wait is bounded.
 use std::{
     collections::HashMap,
-    future::Future,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,7 +11,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use noise_relay::{
     accounts, frame,
@@ -22,7 +20,6 @@ use noise_relay::{
     transport,
 };
 use quinn::{Connection, Endpoint};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use str0m::{
     Candidate, Event, Input, Output, Rtc,
@@ -44,25 +41,9 @@ const WAIT: Duration = Duration::from_secs(10);
 const TEST_LIMIT: Duration = Duration::from_secs(120);
 const CHANNEL: i64 = accounts::GENERAL_VOICE;
 
-async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
-    timeout(TEST_LIMIT, work)
-        .await
-        .context("test exceeded its time limit")?
-}
-
-fn random_secret() -> String {
-    let mut bytes = [0u8; 32];
-    SystemRandom::new().fill(&mut bytes).unwrap();
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn hour_from_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        + 3600
-}
+#[path = "support/host_basics.rs"]
+mod host_basics;
+use host_basics::{bounded, hour_from_now, random_secret};
 
 struct Host {
     _temp: TempDir,
@@ -237,85 +218,10 @@ async fn browser_with_metadata(
     audio_sources: &[(u8, rtc::AudioSource)],
     pins: &[(u8, u64)],
 ) -> Result<Browser> {
-    let mut peer = str0m_config().enable_av1(true).build(Instant::now());
-    let socket = UdpSocket::bind("127.0.0.1:0").await?;
-    let local = socket.local_addr()?;
-    peer.add_local_candidate(Candidate::host(local, "udp")?);
-    let mut api = peer.sdp_api();
-    let mut mids = Vec::new();
-    let mut tracks = Vec::new();
-    for (direction, kind, track) in entries {
-        let flow = match direction {
-            Direction::Publish => Flow::SendOnly,
-            Direction::Watch => Flow::RecvOnly,
-        };
-        let media_kind = match kind {
-            Kind::Audio => MediaKind::Audio,
-            Kind::Video => MediaKind::Video,
-        };
-        let mid = api.add_media(media_kind, flow, None, None, None);
-        mids.push(mid);
-        tracks.push(TrackMap {
-            generation: pins
-                .iter()
-                .find(|(id, _)| id == track)
-                .map(|(_, generation)| *generation),
-            audio_source: audio_sources
-                .iter()
-                .find(|(id, _)| id == track)
-                .map(|(_, source)| *source),
-            mid: mid.to_string(),
-            track: *track,
-            direction: *direction,
-            kind: *kind,
-            codec: if *kind == Kind::Video {
-                video_codec
-            } else {
-                None
-            },
-        });
-    }
-    let (offer, pending) = api.apply().context("offer")?;
-    let answer = gateway
-        .answer(rtc::Offer {
-            session: session.to_owned(),
-            video_target_kbps: None,
-            channel: CHANNEL,
-            sdp: offer.to_sdp_string(),
-            tracks,
-        })
-        .await?;
-    peer.sdp_api()
-        .accept_answer(pending, SdpAnswer::from_sdp_string(&answer.sdp)?)?;
-    let (write, writes) = mpsc::unbounded_channel();
-    let (deliver, received) = mpsc::unbounded_channel();
-    let (connected_tx, connected) = watch::channel(false);
-    let (requests, keyframe_requests) = mpsc::unbounded_channel();
-    let (closed_tx, closed) = watch::channel(false);
-    let (remb_tx, remb) = watch::channel(None);
-    let close = Arc::new(tokio::sync::Notify::new());
-    let task = tokio::spawn(run_browser(
-        peer,
-        socket,
-        writes,
-        deliver,
-        connected_tx,
-        requests,
-        closed_tx,
-        close.clone(),
-        remb_tx,
-    ));
-    Ok(Browser {
-        mids,
-        write,
-        received,
-        connected,
-        closed,
-        close,
-        keyframe_requests,
-        remb,
-        task,
-    })
+    let config = str0m_config().enable_av1(true);
+    let (browser, _) =
+        connect_browser(gateway, session, entries, video_codec, audio_sources, pins, config).await?;
+    Ok(browser)
 }
 
 #[allow(clippy::too_many_arguments)] // test harness wiring
@@ -697,7 +603,9 @@ async fn offers_are_validated_and_limited() -> Result<()> {
             let result = gateway
                 .answer(rtc::Offer {
                     session: member.clone(),
+                    member_id: None,
                     video_target_kbps: None,
+                    watch_video_kbps: None,
                     channel: CHANNEL,
                     sdp,
                     tracks: vec![TrackMap {
@@ -730,7 +638,9 @@ async fn offers_are_validated_and_limited() -> Result<()> {
         let result = gateway
             .answer(rtc::Offer {
                 session: member.clone(),
+                member_id: None,
                 video_target_kbps: None,
+                watch_video_kbps: None,
                 channel: CHANNEL,
                 sdp: offer.to_sdp_string(),
                 tracks: vec![TrackMap {
@@ -777,6 +687,85 @@ async fn offers_are_validated_and_limited() -> Result<()> {
         Ok(())
     })
     .await
+}
+
+/// Three simultaneous native publishers, each member watching both friends
+/// over independent video-only browser transports alongside voice. Validate
+/// routing and recovery with synthetic payload IDs, without opening devices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_native_shares_six_browser_watches_and_voice_recover_after_a_gap() -> Result<()> {
+    bounded(async {
+        let host = Host::start_with(Some(60_000)).await?;
+        let gateway = host.gateway(|_| ()).await?;
+        let members = [host.member("One").await?, host.member("Two").await?, host.member("Three").await?];
+        let mut sources = Vec::new();
+        let mut watches = Vec::new();
+        let mut voices = Vec::new();
+        for (i, member) in members.iter().enumerate() {
+            let track = 21 + i as u8;
+            let video = host.native(member, json!({"kind":"video","track":track,"codec":"vp8"})).await?;
+            let mic = host.native(member, json!({"kind":"audio","track":track-20,"codec":"opus"})).await?;
+            // This harness binds the gateway separately from the native host.
+            // A missing hint must leave the grant and keyframe channel intact.
+            assert_eq!(noise_relay::control::viewer_hint(&video).await?, None);
+            sources.push((track, video, mic));
+        }
+        for (i, member) in members.iter().enumerate() {
+            let mut voice = Vec::new();
+            for &(track, _, _) in &sources {
+                if track == 21 + i as u8 { continue; }
+                let mut watch = browser(&gateway, member, &[(Direction::Watch, Kind::Video, track)]).await?;
+                watch.wait_connected().await?;
+                watches.push((track, watch));
+                voice.push((Direction::Watch, Kind::Audio, track - 20));
+            }
+            let mut audio = browser(&gateway, member, &voice).await?;
+            audio.wait_connected().await?;
+            voices.push((voice, audio));
+        }
+        for (_, video, _) in &sources {
+            assert_eq!(noise_relay::control::video_target(video, 10_000).await?, 10_000);
+        }
+        for n in 0..45u16 {
+            for (track, video, mic) in &sources {
+                mic.send_datagram(media::encode_audio(track - 20, u32::from(n) * 960, &opus(*track, n))?)?;
+                if n == 15 && *track == 21 { continue; }
+                let key = n % 10 == 0;
+                let bytes = vp8(u16::from(*track) * 100 + n, key);
+                let unit = media::encode_video_codec(rtc::Codec::Vp8, *track, n as u8, u32::from(n) * 1800, key, &bytes)?;
+                frame::send_video(video, unit, tokio::time::Instant::now() + WAIT).await?;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        sleep(Duration::from_millis(250)).await;
+        assert_eq!(watches.len(), 6);
+        for (track, mut watch) in watches {
+            let mut before = 0;
+            let mut after = 0;
+            while let Ok((mid, data)) = watch.received.try_recv() {
+                assert_eq!(mid, watch.mids[0]);
+                let start = if media::vp8_is_keyframe(&data) { 10 } else { 3 };
+                let id = u16::from_be_bytes(data[start..start+2].try_into()?);
+                assert_eq!(id / 100, u16::from(track));
+                let n = id % 100;
+                assert!(!(track == 21 && (16..20).contains(&n)), "dependent frame after missing reference");
+                before += usize::from(n < 15);
+                after += usize::from(n >= 20);
+            }
+            ensure!(before >= 5 && after >= 10, "track {track}: {before} before gap, {after} after");
+        }
+        for (mapping, mut voice) in voices {
+            let mut counts = [0; 2];
+            while let Ok((mid, data)) = voice.received.try_recv() {
+                let index = voice.mids.iter().position(|&id| id == mid).context("unknown audio mid")?;
+                assert_eq!(data[1], mapping[index].2 + 20);
+                counts[index] += 1;
+            }
+            ensure!(counts.iter().all(|n| *n >= 20), "voice packets {counts:?}");
+        }
+        host.endpoint.close(0u8.into(), b"done");
+        Ok(())
+    }).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1065,7 +1054,9 @@ async fn av1_flows_between_browsers_and_native_relay() -> Result<()> {
         let mixed = gateway
             .answer(rtc::Offer {
                 session: alice.clone(),
+                member_id: None,
                 video_target_kbps: None,
+                watch_video_kbps: None,
                 channel: CHANNEL,
                 sdp: String::new(),
                 tracks: vec![
@@ -1204,6 +1195,980 @@ async fn browser_video_is_not_capped_without_a_budget() -> Result<()> {
         sleep(Duration::from_secs(2)).await;
         ensure!(publisher.remb.borrow().is_none(), "capped without a budget");
         feeder.abort();
+        host.endpoint.close(0u8.into(), b"done");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_gateway_answers_a_reachability_probe_only_on_its_own_proof() -> Result<()> {
+    bounded(async {
+        let host = Host::start().await?;
+        let tokens = Arc::new(noise_relay::health::ProbeTokens::default());
+        let probes = tokens.clone();
+        let gateway = host.gateway(move |config| config.probes = Some(probes)).await?;
+        let addr = gateway.local_addr();
+        let token = tokens.issue(1)?;
+        // No native leg: the WebRTC leg passes on its own proof of the token.
+        noise_relay::health::probe::webrtc(addr, &token).await?;
+        assert_eq!(tokens.peek(1).webrtc, Some("inside"));
+        assert_eq!(tokens.peek(1).native, None);
+        // An unknown token, or the token itself in clear, gets nothing back.
+        assert!(noise_relay::health::probe::webrtc(addr, &[7; 16]).await.is_err());
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut clear = noise_relay::health::PROBE_MAGIC.to_vec();
+        clear.extend_from_slice(&token);
+        clear.resize(noise_relay::health::PROBE_LEN, 0);
+        socket.send_to(&clear, addr).await?;
+        let mut buf = [0u8; 128];
+        assert!(timeout(Duration::from_millis(500), socket.recv_from(&mut buf)).await.is_err());
+        Ok(())
+    })
+    .await
+}
+
+/// Build a browser peer with a custom `str0m::RtcConfig` (e.g. non-default AV1
+/// `level-idx` / `profile` / dual-profile Chrome offers) and connect it to the
+/// gateway.
+async fn browser_with_config(
+    gateway: &rtc::Gateway,
+    session: &str,
+    entries: &[(Direction, Kind, u8)],
+    video_codec: Option<rtc::Codec>,
+    pins: &[(u8, u64)],
+    config: str0m::RtcConfig,
+) -> Result<(Browser, String)> {
+    connect_browser(gateway, session, entries, video_codec, &[], pins, config).await
+}
+
+/// The shared peer builder: offer from `entries`, answer from the gateway,
+/// then drive the peer in `run_browser`. Returns the browser and the answer SDP.
+async fn connect_browser(
+    gateway: &rtc::Gateway,
+    session: &str,
+    entries: &[(Direction, Kind, u8)],
+    video_codec: Option<rtc::Codec>,
+    audio_sources: &[(u8, rtc::AudioSource)],
+    pins: &[(u8, u64)],
+    config: str0m::RtcConfig,
+) -> Result<(Browser, String)> {
+    let mut peer = config.build(Instant::now());
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let local = socket.local_addr()?;
+    peer.add_local_candidate(Candidate::host(local, "udp")?);
+    let mut api = peer.sdp_api();
+    let mut mids = Vec::new();
+    let mut tracks = Vec::new();
+    for (direction, kind, track) in entries {
+        let flow = match direction {
+            Direction::Publish => Flow::SendOnly,
+            Direction::Watch => Flow::RecvOnly,
+        };
+        let media_kind = match kind {
+            Kind::Audio => MediaKind::Audio,
+            Kind::Video => MediaKind::Video,
+        };
+        let mid = api.add_media(media_kind, flow, None, None, None);
+        mids.push(mid);
+        tracks.push(TrackMap {
+            generation: pins
+                .iter()
+                .find(|(id, _)| id == track)
+                .map(|(_, generation)| *generation),
+            audio_source: audio_sources
+                .iter()
+                .find(|(id, _)| id == track)
+                .map(|(_, source)| *source),
+            mid: mid.to_string(),
+            track: *track,
+            direction: *direction,
+            kind: *kind,
+            codec: if *kind == Kind::Video {
+                video_codec
+            } else {
+                None
+            },
+        });
+    }
+    let (offer, pending) = api.apply().context("offer")?;
+    let answer = gateway
+        .answer(rtc::Offer {
+            session: session.to_owned(),
+            member_id: None,
+            video_target_kbps: None,
+            watch_video_kbps: None,
+            channel: CHANNEL,
+            sdp: offer.to_sdp_string(),
+            tracks,
+        })
+        .await?;
+    peer.sdp_api()
+        .accept_answer(pending, SdpAnswer::from_sdp_string(&answer.sdp)?)?;
+    let (write, writes) = mpsc::unbounded_channel();
+    let (deliver, received) = mpsc::unbounded_channel();
+    let (connected_tx, connected) = watch::channel(false);
+    let (requests, keyframe_requests) = mpsc::unbounded_channel();
+    let (closed_tx, closed) = watch::channel(false);
+    let (remb_tx, remb) = watch::channel(None);
+    let close = Arc::new(tokio::sync::Notify::new());
+    let task = tokio::spawn(run_browser(
+        peer,
+        socket,
+        writes,
+        deliver,
+        connected_tx,
+        requests,
+        closed_tx,
+        close.clone(),
+        remb_tx,
+    ));
+    Ok((
+        Browser {
+            mids,
+            write,
+            received,
+            connected,
+            closed,
+            close,
+            keyframe_requests,
+            remb,
+            task,
+        },
+        answer.sdp,
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_av1_publication_is_watchable_across_browser_av1_profiles_and_obu_orders() -> Result<()> {
+    use noise_relay::{
+        client::{
+            Login,
+            publish::{Av1Publisher, VideoColor, VideoFormat},
+        },
+        control, invite,
+        transport::NativeTransport,
+    };
+    use str0m::{format::FormatParams, media::Frequency};
+
+    bounded(async {
+        let host = Host::start_with(Some(25_000)).await?;
+        let gateway = host.gateway(|c| c.video_budget_kbps = Some(25_000)).await?;
+        let sharer = host.member("WinApp").await?;
+        let watcher = host.member("Browser").await?;
+
+        // Native Windows-style AV1 publisher joins via `Av1Publisher::join_with_lane`
+        // with explicit format and starts paused until a viewer wakes it.
+        let pin = invite::format_pin(&identity::fingerprint(&host.dir.join("client"))?);
+        let login = Login {
+            pin,
+            session: sharer.clone(),
+            address: host.addr.to_string(),
+            invite_hash: String::new(),
+            transport: NativeTransport::Udp,
+        };
+        let pub_av1 = Av1Publisher::join_with_lane(
+            &login,
+            CHANNEL,
+            21,
+            VideoFormat {
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                color: VideoColor::Sdr,
+            },
+            true,
+            None,
+        )
+        .await?;
+        let publication = pub_av1.publication().context("missing format_generation")?;
+        assert_eq!(publication.track, 21);
+
+        // Before any viewer watches, grant is 0.
+        let initial_grant = control::video_target(&pub_av1.connection, 12_000).await?;
+        assert_eq!(initial_grant, 0, "expected 0 grant before any viewer");
+
+        // Presence advertises track 21 with codec "av1", format, and generation.
+        let presence = call(&host.owner, Some(&watcher), "presence", json!({"channel": CHANNEL})).await?;
+        let track_entry = presence["tracks"]
+            .as_array()
+            .context("presence tracks")?
+            .iter()
+            .find(|t| t["track"] == 21)
+            .context("native AV1 track missing from presence")?;
+        assert_eq!(track_entry["codec"], "av1");
+        assert_eq!(track_entry["generation"], publication.generation);
+        assert_eq!(track_entry["format"]["width"], 2560);
+        assert_eq!(track_entry["format"]["height"], 1440);
+
+        // Spawn native publisher loop: waits for positive grant / keyframe updates
+        // and sends NVENC-style AV1 units (including TD-prefixed, metadata-first
+        // HDR-style keyframes, and keyframes omitting the sequence header).
+        let pub_conn = pub_av1.connection.clone();
+        let pub_awake = Arc::new(tokio::sync::Notify::new());
+        let wake_signal = pub_awake.clone();
+        let publisher_task = tokio::spawn(async move {
+            let mut applied_kbps = 0u32;
+            let mut seq = 0u8;
+            let mut n = 0u16;
+            loop {
+                if applied_kbps == 0 {
+                    let Ok((_key, kbps)) =
+                        control::next_video_update(&pub_conn, 12_000, applied_kbps).await
+                    else {
+                        break;
+                    };
+                    applied_kbps = kbps;
+                    if applied_kbps > 0 {
+                        wake_signal.notify_one();
+                    }
+                    continue;
+                }
+                // Drain non-blocking grant/keyframe updates.
+                let mut force_key = n.is_multiple_of(10);
+                if let Ok(Ok((key, kbps))) = timeout(
+                    Duration::from_millis(1),
+                    control::next_video_update(&pub_conn, 12_000, applied_kbps),
+                )
+                .await
+                {
+                    applied_kbps = kbps;
+                    if applied_kbps == 0 {
+                        continue;
+                    }
+                    if key {
+                        force_key = true;
+                    }
+                }
+                let raw = av1(n, force_key);
+                let payload = if force_key && n.is_multiple_of(20) {
+                    // Metadata OBU before Sequence Header (HDR style) + leading TD OBU.
+                    let mut u = vec![0x12, 0x00, 0x2a, 0x03, 0x01, 0x02, 0x03];
+                    u.extend_from_slice(&raw);
+                    u
+                } else if force_key {
+                    // Leading Temporal Delimiter OBU (NVENC style).
+                    let mut u = vec![0x12, 0x00];
+                    u.extend_from_slice(&raw);
+                    u
+                } else {
+                    let mut u = vec![0x12, 0x00];
+                    u.extend_from_slice(&raw);
+                    u
+                };
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                let _ = pub_av1
+                    .send_frame(seq, u32::from(n) * 1500, force_key, &payload, deadline)
+                    .await;
+                seq = seq.wrapping_add(1);
+                n = n.wrapping_add(1);
+                sleep(Duration::from_millis(20)).await;
+            }
+        });
+
+        // Case 1: Chrome-style dual-profile AV1 offer (PT 45 profile=0 + PT 47 profile=1).
+        let mut chrome_cfg = str0m_config().clear_codecs();
+        chrome_cfg.codec_config().add_config(
+            45.into(),
+            Some(46.into()),
+            Codec::Av1,
+            Frequency::NINETY_KHZ,
+            None,
+            FormatParams {
+                profile: Some(0),
+                level_idx: Some(5),
+                tier: Some(0),
+                ..Default::default()
+            },
+        );
+        chrome_cfg.codec_config().add_config(
+            47.into(),
+            Some(48.into()),
+            Codec::Av1,
+            Frequency::NINETY_KHZ,
+            None,
+            FormatParams {
+                profile: Some(1),
+                level_idx: Some(5),
+                tier: Some(0),
+                ..Default::default()
+            },
+        );
+        let (mut chrome_viewer, chrome_answer) = browser_with_config(
+            &gateway,
+            &watcher,
+            &[(Direction::Watch, Kind::Video, 21)],
+            Some(rtc::Codec::Av1),
+            &[(21, publication.generation)],
+            chrome_cfg,
+        )
+        .await?;
+        assert!(
+            chrome_answer.contains("a=rtpmap:45 AV1/90000"),
+            "expected Chrome answer to pick profile=0 PT 45:\n{chrome_answer}"
+        );
+        chrome_viewer.wait_connected().await?;
+        timeout(WAIT, pub_awake.notified())
+            .await
+            .context("native AV1 publisher never woke for browser viewer")?;
+        let mid = chrome_viewer.mids[0];
+        let seen = collect(&mut chrome_viewer, |s| {
+            s.get(&mid).is_some_and(|v| v.len() >= 4)
+        })
+        .await;
+        let frames = seen.get(&mid).context("Chrome viewer received no AV1 frames")?;
+        ensure!(frames.len() >= 4, "only {} AV1 frames", frames.len());
+        ensure!(
+            obus(&frames[0]).first().is_some_and(|o| o.0 == 1),
+            "first Chrome AV1 frame did not start with sequence header"
+        );
+
+        // Case 2: Non-default AV1 level-idx offer (Firefox / high-level decoder offering
+        // only level-idx=8; previously rejected with `unsupported_codec`!).
+        for (pt, rtx, profile, level_idx) in [(98u8, 99u8, 0u8, 8u8), (102, 103, 0, 12), (47, 48, 1, 5)] {
+            let mut alt_cfg = str0m_config().clear_codecs();
+            alt_cfg.codec_config().add_config(
+                pt.into(),
+                Some(rtx.into()),
+                Codec::Av1,
+                Frequency::NINETY_KHZ,
+                None,
+                FormatParams {
+                    profile: Some(profile),
+                    level_idx: Some(level_idx),
+                    tier: Some(0),
+                    ..Default::default()
+                },
+            );
+            let (mut alt_viewer, alt_answer) = browser_with_config(
+                &gateway,
+                &watcher,
+                &[(Direction::Watch, Kind::Video, 21)],
+                Some(rtc::Codec::Av1),
+                &[(21, publication.generation)],
+                alt_cfg,
+            )
+            .await
+            .with_context(|| format!("failed to negotiate AV1 profile={profile} level-idx={level_idx}"))?;
+            assert!(
+                alt_answer.contains(&format!("a=rtpmap:{pt} AV1/90000")),
+                "answer did not negotiate offered AV1 PT {pt}:\n{alt_answer}"
+            );
+            alt_viewer.wait_connected().await?;
+            let alt_mid = alt_viewer.mids[0];
+            let alt_seen = collect(&mut alt_viewer, |s| {
+                s.get(&alt_mid).is_some_and(|v| v.len() >= 3)
+            })
+            .await;
+            let alt_frames = alt_seen
+                .get(&alt_mid)
+                .with_context(|| format!("no frames for profile={profile} level-idx={level_idx}"))?;
+            ensure!(
+                obus(&alt_frames[0]).first().is_some_and(|o| o.0 == 1),
+                "profile={profile} level-idx={level_idx} did not start with sequence header"
+            );
+            alt_viewer.close.notify_one();
+        }
+
+        // Case 3: A browser offer with no AV1 codec cannot watch the native AV1 publication.
+        let vp8_only = str0m_config().clear_codecs().enable_vp8(true);
+        let refused = browser_with_config(
+            &gateway,
+            &watcher,
+            &[(Direction::Watch, Kind::Video, 21)],
+            Some(rtc::Codec::Av1),
+            &[(21, publication.generation)],
+            vp8_only,
+        )
+        .await;
+        ensure!(
+            matches!(
+                refused
+                    .err()
+                    .and_then(|e| e.downcast_ref::<rtc::Error>().cloned()),
+                Some(rtc::Error::UnsupportedCodec)
+            ),
+            "expected UnsupportedCodec for VP8-only browser watching AV1"
+        );
+
+        chrome_viewer.close.notify_one();
+        publisher_task.abort();
+        host.endpoint.close(0u8.into(), b"done");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_member_pending_cap_evicts_oldest_unconnected_and_reaps_no_stun_fast() -> Result<()> {
+    bounded(async {
+        let host = Host::start().await?;
+        let gateway = host
+            .gateway(|c| {
+                c.max_sessions = 16;
+                c.max_pending_per_member = 2;
+                c.connect_timeout = Duration::from_secs(15);
+                c.initial_stun_timeout = Duration::from_secs(1);
+            })
+            .await?;
+        let alice = host.member("Alice").await?;
+        let bob = host.member("Bob").await?;
+
+        let make_offer_sdp = || -> (String, String) {
+            let mut peer = str0m_config().build(Instant::now());
+            let mut api = peer.sdp_api();
+            let mid = api.add_media(MediaKind::Audio, Flow::RecvOnly, None, None, None);
+            let (offer, _) = api.apply().unwrap();
+            (mid.to_string(), offer.to_sdp_string())
+        };
+
+        // Alice sends a burst of 6 unconnected offers (never sending STUN/DTLS).
+        // Instead of refusing with ServerBusy, the gateway evicts Alice's oldest
+        // unconnected session so all 6 offers succeed while Alice holds at most 2
+        // pending slots and never drains the 16 global slots.
+        for track in 1u8..=6 {
+            let (mid, sdp) = make_offer_sdp();
+            gateway
+                .answer(rtc::Offer {
+                    session: alice.clone(),
+                    member_id: Some(100),
+                    channel: CHANNEL,
+                    sdp,
+                    tracks: vec![TrackMap {
+                        mid,
+                        track,
+                        generation: None,
+                        direction: Direction::Watch,
+                        kind: Kind::Audio,
+                        codec: None,
+                        audio_source: None,
+                    }],
+                    video_target_kbps: None,
+                    watch_video_kbps: None,
+                })
+                .await?;
+        }
+        // Wait briefly for the shard tasks to process the evicted Close commands.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while gateway.sessions() > 2 {
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "evicted pending sessions did not drop: {}",
+                gateway.sessions()
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+
+        // Sessions that never receive a STUN packet reap after initial_stun_timeout
+        // (1 s here), well before connect_timeout (15 s).
+        let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while gateway.sessions() != 0 {
+            ensure!(
+                tokio::time::Instant::now() < reap_deadline,
+                "no-STUN pending sessions were not reaped within initial_stun_timeout"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+
+        // Bob can connect more than max_pending_per_member sessions because each
+        // connected session releases its pending slot on Event::Connected.
+        let mut bob_sessions = Vec::new();
+        for track in [10u8, 11, 12] {
+            let mut b = browser(&gateway, &bob, &[(Direction::Watch, Kind::Audio, track)]).await?;
+            b.wait_connected().await?;
+            bob_sessions.push(b);
+        }
+        ensure!(bob_sessions.len() == 3);
+
+        for b in bob_sessions {
+            b.close.notify_one();
+        }
+        host.endpoint.close(0u8.into(), b"done");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stun_username_routes_new_session_across_nat_port_reuse() -> Result<()> {
+    bounded(async {
+        let host = Host::start().await?;
+        let gateway = host
+            .gateway(|c| {
+                c.idle_timeout = Duration::from_secs(30);
+                c.connect_timeout = Duration::from_secs(10);
+            })
+            .await?;
+        let alice = host.member("Alice").await?;
+
+        // Bind ONE UDP socket and connect a first session through it.
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let local = socket.local_addr()?;
+
+        let run_one = |socket: UdpSocket, session_token: String, track: u8| {
+            let gateway = gateway.clone();
+            async move {
+            let mut peer = str0m_config().build(Instant::now());
+            peer.add_local_candidate(Candidate::host(local, "udp")?);
+            let mut api = peer.sdp_api();
+            let mid = api.add_media(MediaKind::Audio, Flow::RecvOnly, None, None, None);
+            let (offer, pending) = api.apply().context("offer")?;
+            let answer = gateway
+                .answer(rtc::Offer {
+                    session: session_token,
+                    member_id: None,
+                    channel: CHANNEL,
+                    sdp: offer.to_sdp_string(),
+                    tracks: vec![TrackMap {
+                        mid: mid.to_string(),
+                        track,
+                        generation: None,
+                        direction: Direction::Watch,
+                        kind: Kind::Audio,
+                        codec: None,
+                        audio_source: None,
+                    }],
+                    video_target_kbps: None,
+                    watch_video_kbps: None,
+                })
+                .await?;
+            peer.sdp_api()
+                .accept_answer(pending, SdpAnswer::from_sdp_string(&answer.sdp)?)?;
+            let mut buf = vec![0u8; 2048];
+            let deadline = tokio::time::Instant::now() + WAIT;
+            loop {
+                let wake = loop {
+                    match peer.poll_output()? {
+                        Output::Timeout(at) => break at,
+                        Output::Transmit(t) => {
+                            let _ = socket.try_send_to(&t.contents, t.destination);
+                        }
+                        Output::Event(Event::Connected) => return Ok::<_, anyhow::Error>(socket),
+                        Output::Event(_) => {}
+                    }
+                };
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                ensure!(!rem.is_zero(), "session track={track} on reused NAT port never connected");
+                tokio::select! {
+                    res = socket.recv_from(&mut buf) => {
+                        let (n, src) = res?;
+                        if let Ok(contents) = buf[..n].try_into() {
+                            let _ = peer.handle_input(Input::Receive(
+                                Instant::now(),
+                                Receive { proto: Protocol::Udp, source: src, destination: local, contents },
+                            ));
+                        }
+                    }
+                    _ = tokio::time::sleep_until(wake.into()) => {
+                        let _ = peer.handle_input(Input::Timeout(Instant::now()));
+                    }
+                    _ = sleep(rem) => anyhow::bail!("timed out waiting for ICE/DTLS on reused port (track={track})"),
+                }
+            }
+            }
+        };
+
+        // Connect session 1 and abandon it UNCLEANLY (no DTLS close_notify),
+        // leaving peer_shards mapped to session 1's shard for `local`.
+        let mut sock = run_one(socket, alice.clone(), 1).await?;
+        // Now immediately start 4 consecutive new sessions from the EXACT same
+        // UDP port so they hit different shards while session 1 is still alive!
+        for track in 2u8..=5 {
+            sock = run_one(sock, alice.clone(), track).await?;
+        }
+        drop(sock);
+        host.endpoint.close(0u8.into(), b"done");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_bitrate_large_keyframes_deliver_deltas_without_keyframe_loop() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    bounded(async {
+        let make_vp8 = |n: u16, key: bool, size: usize| -> Vec<u8> {
+            let mut f = if key {
+                vec![0x50, 0x2a, 0x00, 0x9d, 0x01, 0x2a, 0x00, 0x0f, 0x70, 0x08]
+            } else {
+                vec![0x51, 0x2a, 0x00]
+            };
+            f.extend_from_slice(&n.to_be_bytes());
+            f.resize(size, (n as u8) ^ 0x5a);
+            f
+        };
+
+        let bind_large_udp = || -> Result<UdpSocket> {
+            let addr: SocketAddr = "127.0.0.1:0".parse()?;
+            let raw = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            raw.set_nonblocking(true)?;
+            let _ = raw.set_recv_buffer_size(4 * 1024 * 1024);
+            let _ = raw.set_send_buffer_size(4 * 1024 * 1024);
+            raw.bind(&addr.into())?;
+            Ok(UdpSocket::from_std(raw.into())?)
+        };
+
+        let host = Host::start().await?;
+        let gateway = host.gateway(|_| ()).await?;
+        let alice = host.member("Alice").await?;
+        let bob = host.member("Bob").await?;
+        let target_kbps = 30_000u32;
+        let native_pub = host
+            .native(&alice, json!({"kind":"video","track":21,"codec":"vp8"}))
+            .await?;
+        let _ = noise_relay::control::video_target(&native_pub, target_kbps).await?;
+
+        let mut peer = str0m_config()
+            .set_reordering_size_video(1024)
+            .set_send_buffer_video(2048)
+            .build(Instant::now());
+        let socket = bind_large_udp()?;
+        let local = socket.local_addr()?;
+        peer.add_local_candidate(Candidate::host(local, "udp")?);
+        let mut api = peer.sdp_api();
+        let mid = api.add_media(MediaKind::Video, Flow::RecvOnly, None, None, None);
+        let (offer, pending) = api.apply().context("offer")?;
+        let answer = gateway
+            .answer(rtc::Offer {
+                session: bob,
+                member_id: None,
+                video_target_kbps: None,
+                watch_video_kbps: Some(target_kbps),
+                channel: CHANNEL,
+                sdp: offer.to_sdp_string(),
+                tracks: vec![TrackMap {
+                    mid: mid.to_string(),
+                    track: 21,
+                    generation: None,
+                    direction: Direction::Watch,
+                    kind: Kind::Video,
+                    codec: Some(rtc::Codec::Vp8),
+                    audio_source: None,
+                }],
+            })
+            .await?;
+        peer.sdp_api()
+            .accept_answer(pending, SdpAnswer::from_sdp_string(&answer.sdp)?)?;
+
+        let (connected_tx, mut connected) = watch::channel(false);
+        let frames_kf = Arc::new(AtomicU64::new(0));
+        let frames_delta = Arc::new(AtomicU64::new(0));
+        let (fk, fd) = (frames_kf.clone(), frames_delta.clone());
+        let viewer_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let wake = loop {
+                    match peer.poll_output() {
+                        Ok(Output::Timeout(at)) => break at,
+                        Ok(Output::Transmit(t)) => {
+                            let _ = socket.try_send_to(&t.contents, t.destination);
+                        }
+                        Ok(Output::Event(Event::Connected)) => {
+                            connected_tx.send_replace(true);
+                        }
+                        Ok(Output::Event(Event::MediaData(data))) => {
+                            if media::vp8_is_keyframe(&data.data) {
+                                fk.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                fd.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Ok(Output::Event(_)) => {}
+                        Err(_) => return,
+                    }
+                };
+                tokio::select! {
+                    res = socket.recv_from(&mut buf) => {
+                        let Ok((n, src)) = res else { continue };
+                        let mut now = Instant::now();
+                        if let Ok(contents) = buf[..n].try_into() {
+                            let _ = peer.handle_input(Input::Receive(
+                                now,
+                                Receive { proto: Protocol::Udp, source: src, destination: local, contents },
+                            ));
+                        }
+                        // Drain queued packets in a small batch before re-arming select!
+                        // so a 430-packet 4K keyframe does not starve behind timer churn
+                        // under parallel debug-test CPU load.
+                        for _ in 0..63 {
+                            match socket.try_recv_from(&mut buf) {
+                                Ok((n, src)) => {
+                                    now = Instant::now();
+                                    if let Ok(contents) = buf[..n].try_into() {
+                                        let _ = peer.handle_input(Input::Receive(
+                                            now,
+                                            Receive { proto: Protocol::Udp, source: src, destination: local, contents },
+                                        ));
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(wake.into()) => {
+                        let _ = peer.handle_input(Input::Timeout(Instant::now()));
+                    }
+                }
+            }
+        });
+        timeout(WAIT, connected.wait_for(|c| *c)).await??;
+
+        let kf_reqs = Arc::new(AtomicU64::new(0));
+        let send_kf_flag = Arc::new(AtomicBool::new(true));
+        let kf_task = {
+            let conn = native_pub.clone();
+            let kf_reqs = kf_reqs.clone();
+            let send_kf_flag = send_kf_flag.clone();
+            tokio::spawn(async move {
+                while noise_relay::control::next_keyframe(&conn).await.is_ok() {
+                    kf_reqs.fetch_add(1, Ordering::Relaxed);
+                    send_kf_flag.store(true, Ordering::Relaxed);
+                }
+            })
+        };
+
+        // 2160p @ 30 Mbps: 500 KB keyframes (~430 packets) and 118 KB deltas at 30 fps.
+        // Use Delay pacing so a debug-build scheduler pause under parallel test load
+        // never bursts multiple 118 KB frames back-to-back at 0 ms spacing into the pacer.
+        // Unoptimized builds send 10 fps (the keyframe size and the 30 Mbps
+        // target are the point of the test, not the frame rate), with a longer
+        // send budget and drain, so a debug-build scheduler stall under heavy
+        // parallel load neither drops frames nor starves the viewer.
+        let (frame_ms, send_budget, drain) = if cfg!(debug_assertions) {
+            (100, Duration::from_millis(1000), Duration::from_millis(2500))
+        } else {
+            (33, Duration::from_millis(250), Duration::from_secs(1))
+        };
+        let mut frame_pace = tokio::time::interval(Duration::from_millis(frame_ms));
+        frame_pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut seq = 0u8;
+        for frame_idx in 0..60u16 {
+            frame_pace.tick().await;
+            let is_kf = send_kf_flag.swap(false, Ordering::Relaxed);
+            let payload = make_vp8(frame_idx, is_kf, if is_kf { 500_000 } else { 118_000 });
+            let unit = media::encode_video_codec(
+                rtc::Codec::Vp8,
+                21,
+                seq,
+                u32::from(frame_idx) * 3000,
+                is_kf,
+                &payload,
+            )?;
+            seq = seq.wrapping_add(1);
+            let _ = frame::send_video(
+                &native_pub,
+                unit,
+                tokio::time::Instant::now() + send_budget,
+            )
+            .await;
+        }
+        // Wait for in-flight frames to finish draining under CPU load.
+        let drain_deadline = Instant::now() + drain;
+        while Instant::now() < drain_deadline
+            && frames_kf.load(Ordering::Relaxed) + frames_delta.load(Ordering::Relaxed) < 58
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let kfs = frames_kf.load(Ordering::Relaxed);
+        let deltas = frames_delta.load(Ordering::Relaxed);
+        let reqs = kf_reqs.load(Ordering::Relaxed);
+        ensure!(
+            deltas >= 45,
+            "expected high-bitrate 2160p deltas to pass without shedding loop: kfs={kfs} deltas={deltas} kf_reqs={reqs}"
+        );
+        ensure!(
+            reqs <= 3,
+            "expected no keyframe-request storm on clean 30 Mbps link: kfs={kfs} deltas={deltas} kf_reqs={reqs}"
+        );
+        kf_task.abort();
+        viewer_task.abort();
+        native_pub.close(0u8.into(), b"done");
+        host.endpoint.close(0u8.into(), b"done");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_k_reordered_keyframe_passes_video_reordering_buffer() -> Result<()> {
+    bounded(async {
+        let make_vp8 = |n: u16, size: usize| -> Vec<u8> {
+            let mut f = vec![0x50, 0x2a, 0x00, 0x9d, 0x01, 0x2a, 0x00, 0x0f, 0x70, 0x08];
+            f.extend_from_slice(&n.to_be_bytes());
+            f.resize(size, (n as u8) ^ 0x5a);
+            f
+        };
+
+        let bind_large_udp = || -> Result<UdpSocket> {
+            let addr: SocketAddr = "127.0.0.1:0".parse()?;
+            let raw = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            raw.set_nonblocking(true)?;
+            let _ = raw.set_recv_buffer_size(4 * 1024 * 1024);
+            let _ = raw.set_send_buffer_size(4 * 1024 * 1024);
+            raw.bind(&addr.into())?;
+            Ok(UdpSocket::from_std(raw.into())?)
+        };
+
+        let host = Host::start().await?;
+        let gateway = host.gateway(|_| ()).await?;
+        let alice = host.member("Alice").await?;
+        let native_watch = host
+            .native(&host.owner_session, json!({"kind":"watch","tracks":[31]}))
+            .await?;
+
+        let mut peer = str0m_config()
+            .set_send_buffer_video(2048)
+            .build(Instant::now());
+        let socket = bind_large_udp()?;
+        let local = socket.local_addr()?;
+        peer.add_local_candidate(Candidate::host(local, "udp")?);
+        let mut api = peer.sdp_api();
+        let mid = api.add_media(MediaKind::Video, Flow::SendOnly, None, None, None);
+        let (offer, pending) = api.apply().context("offer")?;
+        let answer = gateway
+            .answer(rtc::Offer {
+                session: alice,
+                member_id: None,
+                video_target_kbps: Some(30_000),
+                watch_video_kbps: None,
+                channel: CHANNEL,
+                sdp: offer.to_sdp_string(),
+                tracks: vec![TrackMap {
+                    mid: mid.to_string(),
+                    track: 31,
+                    generation: None,
+                    direction: Direction::Publish,
+                    kind: Kind::Video,
+                    codec: Some(rtc::Codec::Vp8),
+                    audio_source: None,
+                }],
+            })
+            .await?;
+        peer.sdp_api()
+            .accept_answer(pending, SdpAnswer::from_sdp_string(&answer.sdp)?)?;
+
+        let (write, mut writes) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (connected_tx, mut connected) = watch::channel(false);
+        let primary_ssrc = peer
+            .direct_api()
+            .stream_tx_by_mid(mid, None)
+            .map(|s| *s.ssrc())
+            .unwrap_or(0);
+        let pub_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let mut rtp = 0u64;
+            let mut held_pkt: Option<(SocketAddr, Vec<u8>)> = None;
+            let mut pkt_in_frame = 0usize;
+            loop {
+                let mut outgoing: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+                let wake = loop {
+                    match peer.poll_output() {
+                        Ok(Output::Timeout(at)) => break at,
+                        Ok(Output::Transmit(t)) => {
+                            let is_primary_rtp = t.contents.len() >= 12
+                                && (t.contents[0] & 0xc0) == 0x80
+                                && !(192..=223).contains(&t.contents[1])
+                                && u32::from_be_bytes([
+                                    t.contents[8],
+                                    t.contents[9],
+                                    t.contents[10],
+                                    t.contents[11],
+                                ]) == primary_ssrc;
+                            if is_primary_rtp {
+                                let marker = (t.contents[1] & 0x80) != 0;
+                                // Reorder packet 1 by 32 packets (within SRTP's 128-packet
+                                // replay window) across each ~412-packet 4K keyframe.
+                                if pkt_in_frame == 1 && !marker {
+                                    held_pkt = Some((t.destination, t.contents.to_vec()));
+                                    pkt_in_frame += 1;
+                                    continue;
+                                }
+                                pkt_in_frame += 1;
+                                outgoing.push((t.destination, t.contents.to_vec()));
+                                if (pkt_in_frame == 34 || marker)
+                                    && let Some(pkt) = held_pkt.take()
+                                {
+                                    outgoing.push(pkt);
+                                }
+                                if marker {
+                                    pkt_in_frame = 0;
+                                }
+                            } else {
+                                outgoing.push((t.destination, t.contents.to_vec()));
+                            }
+                        }
+                        Ok(Output::Event(Event::Connected)) => {
+                            connected_tx.send_replace(true);
+                        }
+                        Ok(Output::Event(_)) => {}
+                        Err(_) => return,
+                    }
+                };
+                for (idx, (dst, pkt)) in outgoing.into_iter().enumerate() {
+                    let _ = socket.send_to(&pkt, dst).await;
+                    if idx > 0 && idx % 64 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                tokio::select! {
+                    res = socket.recv_from(&mut buf) => {
+                        let Ok((n, src)) = res else { continue };
+                        if let Ok(contents) = buf[..n].try_into() {
+                            let _ = peer.handle_input(Input::Receive(
+                                Instant::now(),
+                                Receive { proto: Protocol::Udp, source: src, destination: local, contents },
+                            ));
+                        }
+                    }
+                    Some(data) = writes.recv() => {
+                        if let Some(writer) = peer.writer(mid) {
+                            let pt_rate = writer
+                                .payload_params()
+                                .find(|p| p.spec().codec == Codec::Vp8)
+                                .map(|p| (p.pt(), p.spec().clock_rate));
+                            if let Some((pt, rate)) = pt_rate {
+                                rtp += 3000;
+                                let _ = writer.write(pt, Instant::now(), MediaTime::new(rtp, rate), data);
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(wake.into()) => {
+                        let _ = peer.handle_input(Input::Timeout(Instant::now()));
+                    }
+                }
+            }
+        });
+        timeout(WAIT, connected.wait_for(|c| *c)).await??;
+        let expected_size = 460_000usize; // ~400 RTP packets (> old REORDERING_VIDEO = 256)
+        let mut intact = 0usize;
+        for i in 0..3u16 {
+            let kf = make_vp8(i, expected_size);
+            let _ = write.send(kf);
+            let mut stream = timeout(WAIT, native_watch.accept_uni())
+                .await
+                .with_context(|| format!("4K reordered keyframe {i} never arrived"))??;
+            let raw = stream.read_to_end(frame::MAX_FRAME).await?;
+            let unit = media::decode(Bytes::from(raw))?;
+            ensure!(
+                unit.keyframe && unit.payload.len() == expected_size,
+                "4K reordered keyframe {i} corrupted: key={} len={} expected={expected_size}",
+                unit.keyframe,
+                unit.payload.len()
+            );
+            intact += 1;
+        }
+        ensure!(intact == 3, "expected 3/3 intact 4K keyframes, got {intact}");
+        pub_task.abort();
+        native_watch.close(0u8.into(), b"done");
         host.endpoint.close(0u8.into(), b"done");
         Ok(())
     })

@@ -5,7 +5,7 @@ mod rate;
 pub use rate::{EncodedRate, cold_reference_kbps};
 mod surface;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use mini_cuda::CUstream;
 use serde::Serialize;
@@ -267,36 +267,16 @@ impl Encoder {
     fn open(config: EncoderConfig, format: InputFormat, mode: HdrPrecision) -> Result<Self> {
         config.validate()?;
         let input_pref = surface::input_preference_from_env()?;
-        use surface::InputPathPreference::{CudaSurface, NvencBuffer};
-        let open = |input, profile: Option<HdrBlockProfile>| {
-            let preset = surface::preset_from_env(&config, profile.is_some())?;
-            ensure!(
-                profile != Some(HdrBlockProfile::SourceFidelity) || preset == EncoderPreset::P4,
-                "HDR source-fidelity requires NVENC P4; remove the conflicting NOISE_NVENC_PRESET override"
-            );
-            nvenc::Session::open(&config, format, input, preset, profile)
-        };
-        let (session, hdr_precision_fallback) = match (mode, input_pref) {
-            (HdrPrecision::Off, _) => (open(input_pref, None)?, None),
-            (HdrPrecision::Required(_), NvencBuffer) => {
-                bail!("HDR precision requires a registered CUDA surface")
+        let (session, hdr_precision_fallback) = open_with_hdr_policy(mode, input_pref, |input, profile| {
+            let preset = surface::preset_from_env(&config, profile.is_some())
+                .map_err(nvenc::OpenError::Fatal)?;
+            if profile == Some(HdrBlockProfile::SourceFidelity) && preset != EncoderPreset::P4 {
+                return Err(nvenc::OpenError::Fatal(anyhow::anyhow!(
+                    "HDR source-fidelity requires NVENC P4; remove the conflicting NOISE_NVENC_PRESET override"
+                )));
             }
-            (HdrPrecision::Required(profile), _) => (open(CudaSurface, Some(profile))?, None),
-            (HdrPrecision::Auto, NvencBuffer) => (
-                open(NvencBuffer, None)?,
-                Some("NVENC host input explicitly selected".to_owned()),
-            ),
-            (HdrPrecision::Auto, _) => match open(CudaSurface, Some(HdrBlockProfile::Balanced)) {
-                Ok(session) => (session, None),
-                Err(error) => {
-                    let reason = format!("{error:#}");
-                    let fallback = open(input_pref, None).with_context(|| {
-                        format!("HDR precision initialization also failed: {reason}")
-                    })?;
-                    (fallback, Some(reason))
-                }
-            },
-        };
+            nvenc::Session::open(&config, format, input, preset, profile)
+        })?;
         Ok(Self {
             config,
             format,
@@ -460,6 +440,48 @@ impl Encoder {
     }
 }
 
+fn open_with_hdr_policy<S, F>(
+    mode: HdrPrecision,
+    input_pref: surface::InputPathPreference,
+    mut open: F,
+) -> Result<(S, Option<String>)>
+where
+    F: FnMut(
+        surface::InputPathPreference,
+        Option<HdrBlockProfile>,
+    ) -> std::result::Result<S, nvenc::OpenError>,
+{
+    use surface::InputPathPreference::{CudaSurface, NvencBuffer};
+    match (mode, input_pref) {
+        (HdrPrecision::Off, _) => Ok((open(input_pref, None).map_err(nvenc::OpenError::into_error)?, None)),
+        (HdrPrecision::Required(_), NvencBuffer) => {
+            bail!("HDR precision requires a registered CUDA surface")
+        }
+        (HdrPrecision::Required(profile), _) => Ok((
+            open(CudaSurface, Some(profile)).map_err(nvenc::OpenError::into_error)?,
+            None,
+        )),
+        (HdrPrecision::Auto, NvencBuffer) => Ok((
+            open(NvencBuffer, None).map_err(nvenc::OpenError::into_error)?,
+            Some("NVENC host input explicitly selected".to_owned()),
+        )),
+        (HdrPrecision::Auto, _) => match open(CudaSurface, Some(HdrBlockProfile::Balanced)) {
+            Ok(session) => Ok((session, None)),
+            // Do not re-probe CUDA/NVENC on a fundamental driver or capability failure.
+            Err(nvenc::OpenError::Fatal(error)) => Err(error),
+            Err(nvenc::OpenError::HdrPrecision(error)) => {
+                let reason = format!("{error:#}");
+                let fallback = open(input_pref, None)
+                    .map_err(nvenc::OpenError::into_error)
+                    .with_context(|| {
+                        format!("HDR precision initialization also failed: {reason}")
+                    })?;
+                Ok((fallback, Some(reason)))
+            }
+        },
+    }
+}
+
 const TEMPORAL_DELIMITER: [u8; 2] = [0x12, 0x00];
 
 fn ensure_temporal_delimiter(mut packet: Vec<u8>) -> Vec<u8> {
@@ -544,6 +566,76 @@ mod tests {
         assert_eq!(config.bitrate(), 1_000_000);
         // FFmpeg rendition path: `-bufsize 34k` at 1000 kbit/s and 30 fps.
         assert_eq!(config.vbv_bits(), 34_000);
+    }
+
+    #[test]
+    fn hdr_auto_falls_back_only_on_precision_setup_errors_not_driver_failures() {
+        use surface::InputPathPreference::{Auto, CudaSurface, NvencBuffer};
+
+        // Fundamental driver/codec errors must fail immediately on the first attempt.
+        let mut calls = Vec::new();
+        let err = open_with_hdr_policy::<&'static str, _>(HdrPrecision::Auto, Auto, |input, profile| {
+            calls.push((input, profile));
+            Err(nvenc::OpenError::Fatal(anyhow::anyhow!("no CUDA driver")))
+        })
+        .unwrap_err();
+        assert_eq!(calls, vec![(CudaSurface, Some(HdrBlockProfile::Balanced))]);
+        assert_eq!(format!("{err:#}"), "no CUDA driver");
+
+        // HDR-precision-specific errors fall back once to standard NVENC rate control.
+        let mut calls = Vec::new();
+        let (session, fallback) =
+            open_with_hdr_policy::<&'static str, _>(HdrPrecision::Auto, Auto, |input, profile| {
+                calls.push((input, profile));
+                if profile.is_some() {
+                    Err(nvenc::OpenError::HdrPrecision(anyhow::anyhow!(
+                        "flat-block PTX unsupported"
+                    )))
+                } else {
+                    Ok("regular-hdr")
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            calls,
+            vec![(CudaSurface, Some(HdrBlockProfile::Balanced)), (Auto, None)]
+        );
+        assert_eq!(session, "regular-hdr");
+        assert_eq!(fallback.as_deref(), Some("flat-block PTX unsupported"));
+
+        // Explicit Required precision never silently falls back.
+        let mut calls = Vec::new();
+        let err = open_with_hdr_policy::<&'static str, _>(
+            HdrPrecision::Required(HdrBlockProfile::Balanced),
+            Auto,
+            |input, profile| {
+                calls.push((input, profile));
+                Err(nvenc::OpenError::HdrPrecision(anyhow::anyhow!(
+                    "qp delta map rejected"
+                )))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, vec![(CudaSurface, Some(HdrBlockProfile::Balanced))]);
+        assert!(format!("{err:#}").contains("qp delta map rejected"));
+
+        // Explicit NvencBuffer in Auto mode skips precision setup and records why.
+        let mut calls = Vec::new();
+        let (session, fallback) = open_with_hdr_policy::<&'static str, _>(
+            HdrPrecision::Auto,
+            NvencBuffer,
+            |input, profile| {
+                calls.push((input, profile));
+                Ok("host-hdr")
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, vec![(NvencBuffer, None)]);
+        assert_eq!(session, "host-hdr");
+        assert_eq!(
+            fallback.as_deref(),
+            Some("NVENC host input explicitly selected")
+        );
     }
 
     #[test]

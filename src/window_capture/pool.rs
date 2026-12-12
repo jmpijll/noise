@@ -14,6 +14,7 @@
 //! free-threaded; its `FrameArrived` handler only takes the frame and timestamps it,
 //! then hands it over a bounded channel. All D3D11 context work happens in `next`.
 
+use super::texture::tex2d;
 #[cfg(feature = "native-nvidia")]
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
@@ -40,7 +41,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -158,6 +159,15 @@ pub(super) fn verify_presentation_sink(sink: &PresentationSink) -> Result<Verifi
         expected_scenes: sink.expected_scenes(),
         tracks: sink.tracks(),
     })
+}
+
+/// A frame of the content size with its texture ([`WindowPool::next_texture`]).
+struct NextTexture {
+    frame: Direct3D11CaptureFrame,
+    arrived: Instant,
+    system_relative_100ns: i64,
+    texture: ID3D11Texture2D,
+    desc: D3D11_TEXTURE2D_DESC,
 }
 
 /// Dual-tile marker readback from one WGC frame of the side-by-side presentation
@@ -410,16 +420,46 @@ impl WindowPool {
     /// window is gone or a D3D call fails.
     pub(super) fn next(&mut self, timeout: Duration) -> Result<Option<Captured>> {
         let deadline = Instant::now() + timeout;
+        let Some(NextTexture { frame, arrived, system_relative_100ns, texture, desc }) =
+            self.next_texture(deadline, "generated window was destroyed")?
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            desc.Width >= self.width && desc.Height >= self.height,
+            "captured texture {}x{} smaller than content {}x{}",
+            desc.Width,
+            desc.Height,
+            self.width,
+            self.height
+        );
+        let marker = self.read_marker(&texture)?;
+        let observed = Instant::now();
+        Ok(Some(Captured {
+            #[cfg(feature = "native-nvidia")]
+            texture,
+            width: self.width,
+            height: self.height,
+            marker,
+            arrived,
+            observed,
+            system_relative_100ns,
+            frame,
+        }))
+    }
+
+    /// Wait until `deadline` for the next frame of the content size (frames
+    /// of another size are dropped): the frame, its arrival, its system
+    /// time, and its texture with that texture's description. `Ok(None)` on
+    /// timeout; `destroyed` is the error once the window is gone.
+    fn next_texture(&mut self, deadline: Instant, destroyed: &'static str) -> Result<Option<NextTexture>> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let (frame, arrived) = match self.rx.recv_timeout(remaining) {
                 Ok(v) => v,
                 Err(RecvTimeoutError::Timeout) => {
                     // SAFETY: IsWindow accepts any handle value.
-                    ensure!(
-                        unsafe { IsWindow(Some(self.hwnd)) }.as_bool(),
-                        "generated window was destroyed"
-                    );
+                    ensure!(unsafe { IsWindow(Some(self.hwnd)) }.as_bool(), destroyed);
                     return Ok(None);
                 }
                 Err(RecvTimeoutError::Disconnected) => bail!("capture frame handler disconnected"),
@@ -441,27 +481,7 @@ impl WindowPool {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: valid texture, out-pointer to a local.
             unsafe { texture.GetDesc(&mut desc) };
-            ensure!(
-                desc.Width >= self.width && desc.Height >= self.height,
-                "captured texture {}x{} smaller than content {}x{}",
-                desc.Width,
-                desc.Height,
-                self.width,
-                self.height
-            );
-            let marker = self.read_marker(&texture)?;
-            let observed = Instant::now();
-            return Ok(Some(Captured {
-                #[cfg(feature = "native-nvidia")]
-                texture,
-                width: self.width,
-                height: self.height,
-                marker,
-                arrived,
-                observed,
-                system_relative_100ns,
-                frame,
-            }));
+            return Ok(Some(NextTexture { frame, arrived, system_relative_100ns, texture, desc }));
         }
     }
 
@@ -501,21 +521,14 @@ impl WindowPool {
                 .staging
                 .as_ref()
                 .map_or((0, 0), |s| (s.width, s.height));
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w.max(cw),
-                Height: h.max(ch),
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
+            let desc = tex2d(
+                w.max(cw),
+                h.max(ch),
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_USAGE_STAGING,
+                0,
+                D3D11_CPU_ACCESS_READ.0 as u32,
+            );
             let mut tex = None;
             // SAFETY: valid descriptor and out-pointer.
             unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
@@ -582,56 +595,33 @@ impl WindowPool {
             self.width
         );
         let deadline = Instant::now() + timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let (frame, arrived) = match self.rx.recv_timeout(remaining) {
-                Ok(v) => v,
-                Err(RecvTimeoutError::Timeout) => {
-                    ensure!(self.window_alive(), "presentation window was destroyed");
-                    return Ok(None);
-                }
-                Err(RecvTimeoutError::Disconnected) => bail!("capture frame handler disconnected"),
-            };
-            let size = frame.ContentSize()?;
-            if size.Width as u32 != self.width || size.Height as u32 != self.height {
-                self.telemetry.size_mismatch_dropped += 1;
-                let _ = frame.Close();
-                if Instant::now() >= deadline {
-                    return Ok(None);
-                }
-                continue;
-            }
-            let system_relative_100ns = frame.SystemRelativeTime()?.Duration;
-            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-            // SAFETY: WGC surfaces are backed by ID3D11Texture2D.
-            let texture: ID3D11Texture2D =
-                unsafe { access.GetInterface() }.context("surface -> ID3D11Texture2D")?;
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            // SAFETY: valid texture, out-pointer to a local.
-            unsafe { texture.GetDesc(&mut desc) };
-            let read_res = if desc.Width < self.width || desc.Height < self.height {
-                Err(anyhow!(
-                    "captured texture {}x{} smaller than content {}x{}",
-                    desc.Width,
-                    desc.Height,
-                    self.width,
-                    self.height
-                ))
-            } else {
-                self.read_dual_marker(&texture, tile_width)
-            };
-            let observed = Instant::now();
-            // Return the WGC frame buffer immediately before returning to the caller.
-            let _ = frame.Close();
-            let (left_marker, right_marker) = read_res?;
-            return Ok(Some(CapturedDualTile {
-                left_marker,
-                right_marker,
-                arrived,
-                observed,
-                system_relative_100ns,
-            }));
-        }
+        let Some(NextTexture { frame, arrived, system_relative_100ns, texture, desc }) =
+            self.next_texture(deadline, "presentation window was destroyed")?
+        else {
+            return Ok(None);
+        };
+        let read_res = if desc.Width < self.width || desc.Height < self.height {
+            Err(anyhow!(
+                "captured texture {}x{} smaller than content {}x{}",
+                desc.Width,
+                desc.Height,
+                self.width,
+                self.height
+            ))
+        } else {
+            self.read_dual_marker(&texture, tile_width)
+        };
+        let observed = Instant::now();
+        // Return the WGC frame buffer immediately before returning to the caller.
+        let _ = frame.Close();
+        let (left_marker, right_marker) = read_res?;
+        Ok(Some(CapturedDualTile {
+            left_marker,
+            right_marker,
+            arrived,
+            observed,
+            system_relative_100ns,
+        }))
     }
 
     #[cfg(feature = "native-nvidia")]
@@ -850,23 +840,34 @@ fn verify_geometry(hwnd: HWND, width: u32, height: u32) -> Result<()> {
 }
 
 #[cfg(feature = "native-nvidia")]
-fn cuda_adapter() -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter> {
+fn cuda_adapter() -> Result<windows::Win32::Graphics::Dxgi::IDXGIAdapter> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-    let luid = crate::native_video::adapter_luid().ok()?;
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let luid = crate::native_video::adapter_luid()?;
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
     for index in 0.. {
-        let adapter = unsafe { factory.EnumAdapters1(index) }.ok()?;
-        let id = unsafe { adapter.GetDesc1() }.ok()?.AdapterLuid;
+        let adapter = unsafe { factory.EnumAdapters1(index) }
+            .with_context(|| format!("no DXGI adapter for CUDA LUID {luid:#x}"))?;
+        let id = unsafe { adapter.GetDesc1() }?.AdapterLuid;
         if ((i64::from(id.HighPart) << 32) | i64::from(id.LowPart)) == luid {
-            return adapter.cast().ok();
+            return Ok(adapter.cast()?);
         }
     }
-    None
+    Err(anyhow!("no DXGI adapter for CUDA LUID {luid:#x}"))
+}
+
+/// Check native sharing without opening a capture or retaining a CUDA
+/// context. A working default adapter on a hybrid PC cannot establish
+/// that D3D11 interop is available on the encoder's device.
+#[cfg(feature = "native-nvidia")]
+pub fn check_native_capture_device() -> Result<()> {
+    let adapter = cuda_adapter()?;
+    create_on_adapter(Some(&adapter))?;
+    Ok(())
 }
 
 pub(super) fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     #[cfg(feature = "native-nvidia")]
-    if let Some(adapter) = cuda_adapter()
+    if let Ok(adapter) = cuda_adapter()
         && let Ok(device) = create_on_adapter(Some(&adapter))
     {
         return Ok(device);

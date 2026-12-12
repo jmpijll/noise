@@ -1,4 +1,9 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Version: major.minor.patch.N, N = the rc number (1-999) or 1000 for the
+       final release (package.ps1, build.rs fourth_field). Upgrades compare
+       the first three fields only; AllowSameVersionUpgrades installs rc.2
+       (2.0.0), rc.3 (2.0.0.3) and the final (2.0.0.1000) over one another
+       silently, and the final's file versions are above every rc's. -->
   <Package Name="Noise" Manufacturer="Noise" Version="$(var.Version)" Scope="perUser" InstallerVersion="500"
            UpgradeCode="44E5070B-4407-4677-9560-65838C3AF8CB">
     <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Noise is already installed." />
@@ -9,7 +14,35 @@
       <RegistrySearch Id="FindVCRuntime" Root="HKLM" Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
                       Name="Installed" Type="raw" Bitness="always64" />
     </Property>
-    <Launch Condition="Installed OR VC_RUNTIME = &quot;#1&quot;" Message="Install the Microsoft Visual C++ x64 Redistributable from https://aka.ms/vs/17/release/vc_redist.x64.exe and run Noise setup again." />
+    <Property Id="VC_RUNTIME_WOW64">
+      <RegistrySearch Id="FindVCRuntimeWow64" Root="HKLM" Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+                      Name="Installed" Type="raw" Bitness="always32" />
+    </Property>
+    <!-- A raw RegistrySearch DWORD includes a '#' prefix. Check the x64
+         DLL version directly to avoid comparing minor versions as text.
+         MSI file searches exclude the minimum version itself. -->
+    <Property Id="VC_RUNTIME_FILE">
+      <DirectorySearch Id="FindRuntimeDirectory" Path="[System64Folder]" Depth="0">
+        <FileSearch Id="FindVCRuntimeFile" Name="vcruntime140_1.dll" MinVersion="14.43.65535.65535" />
+      </DirectorySearch>
+    </Property>
+    <Launch Condition="Installed OR ((VC_RUNTIME = &quot;#1&quot; OR VC_RUNTIME_WOW64 = &quot;#1&quot;) AND VC_RUNTIME_FILE)" Message="Noise requires Microsoft Visual C++ x64 Redistributable 14.44 or newer. Run Noise-Setup.exe to install it." />
+    <Property Id="WEBVIEW2_MACHINE">
+      <RegistrySearch Id="FindWebView2Machine" Root="HKLM"
+                      Key="SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                      Name="pv" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="WEBVIEW2_MACHINE64">
+      <RegistrySearch Id="FindWebView2Machine64" Root="HKLM"
+                      Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                      Name="pv" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="WEBVIEW2_USER">
+      <RegistrySearch Id="FindWebView2User" Root="HKCU"
+                      Key="Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                      Name="pv" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR (WEBVIEW2_MACHINE AND WEBVIEW2_MACHINE &lt;&gt; &quot;0.0.0.0&quot;) OR (WEBVIEW2_MACHINE64 AND WEBVIEW2_MACHINE64 &lt;&gt; &quot;0.0.0.0&quot;) OR (WEBVIEW2_USER AND WEBVIEW2_USER &lt;&gt; &quot;0.0.0.0&quot;)" Message="Noise requires Microsoft Edge WebView2 Runtime. Run Noise-Setup.exe with an internet connection to install it." />
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="UserPrograms" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="Noise">
@@ -18,6 +51,7 @@
             <File Source="$(var.ReleaseDir)\noise-probe.exe" Id="Transport" />
             <File Source="$(var.ReleaseDir)\noise-server.exe" Id="Server" />
             <File Source="$(var.Notices)" Name="THIRD-PARTY-NOTICES.txt" Id="Notices" />
+            <File Source="$(var.LicenseFile)" Name="LICENSE.txt" Id="License" />
             <Shortcut Id="LaunchClient" Directory="ProgramMenuFolder" Name="Noise" Target="[#Client]"
                       WorkingDirectory="INSTALLFOLDER" Icon="NoiseIcon" />
             <RegistryValue Root="HKCU" Key="Software\Noise\Desktop" Name="Installed" Type="integer"

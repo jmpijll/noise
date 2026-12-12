@@ -1,0 +1,90 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <!-- Noise-Setup.exe: a Burn bundle that installs the prerequisites Noise.exe
+       needs when they are missing, then the per-user Noise MSI (Noise.wxs),
+       and offers "Launch Noise" at the end. The MSI stays the package for
+       silent installs. Built by package.ps1; Version is the MSI's
+       four-field version. Keep the UpgradeCode stable: later bundles
+       replace earlier ones by it. -->
+  <Bundle Name="Noise" Manufacturer="Noise" Version="$(var.Version)"
+          UpgradeCode="0F6A3C2E-8B7D-4E51-9C3A-6D2B71E5F4A8"
+          IconSourceFile="$(var.ReleaseDir)\desktop-brand\Noise.ico"
+          AboutUrl="https://github.com/jmpijll/noise" DisableModify="button">
+    <!-- The Noise theme (setup-theme/theme.xml), its strings and images.
+         LicenseUrl names a payload, so "View license" opens LICENSE.txt. -->
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense" LicenseUrl="LICENSE.txt"
+          ThemeFile="$(sys.SOURCEFILEDIR)setup-theme\theme.xml"
+          LocalizationFile="$(sys.SOURCEFILEDIR)setup-theme\theme.wxl"
+          SuppressOptionsUI="yes" ShowVersion="yes"
+          LaunchTarget="[LocalAppDataFolder]Programs\Noise\Noise.exe"
+          LaunchWorkingFolder="[LocalAppDataFolder]Programs\Noise" />
+      <Payload Name="LICENSE.txt" SourceFile="$(sys.SOURCEFILEDIR)..\LICENSE" />
+      <Payload SourceFile="$(sys.SOURCEFILEDIR)setup-theme\progress.png" />
+      <?foreach Scale in 100;125;150;200?>
+        <Payload SourceFile="$(sys.SOURCEFILEDIR)setup-theme\sidebar-$(var.Scale).png" />
+        <?foreach State in normal;hover;pressed;focus?>
+          <Payload SourceFile="$(sys.SOURCEFILEDIR)setup-theme\primary-$(var.State)-$(var.Scale).png" />
+          <Payload SourceFile="$(sys.SOURCEFILEDIR)setup-theme\secondary-$(var.State)-$(var.Scale).png" />
+        <?endforeach?>
+      <?endforeach?>
+    </BootstrapperApplication>
+    <!-- The version as the download page shows it (2.0.0-rc.8), for the theme. -->
+    <Variable Name="NoiseDisplayVersion" Value="$(var.DisplayVersion)" />
+
+    <!-- Noise.wxs's launch condition, plus the runtime's minor version and
+         actual x64 DLL: the binaries are built with the 14.44 toolset, which
+         needs a 14.44 or newer runtime (an older 14.x also reports
+         Installed = 1, and uninstalling VC++ on Windows 11 can leave
+         Installed = 1 / Minor = 44 in the registry after removing
+         System32\vcruntime140_1.dll). DisableFileRedirection is required
+         because Burn is a 32-bit process and System64Folder would otherwise
+         redirect to SysWOW64. -->
+    <util:RegistrySearch Id="FindVCRuntime" Root="HKLM" Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+                         Value="Installed" Variable="VCRuntimeInstalled" Bitness="always64" />
+    <util:RegistrySearch Id="FindVCRuntimeMinor" Root="HKLM" Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+                         Value="Minor" Variable="VCRuntimeMinor" Bitness="always64" />
+    <util:RegistrySearch Id="FindVCRuntime32" Root="HKLM" Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+                         Value="Installed" Variable="VCRuntime32Installed" Bitness="always32" />
+    <util:RegistrySearch Id="FindVCRuntime32Minor" Root="HKLM" Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+                         Value="Minor" Variable="VCRuntime32Minor" Bitness="always32" />
+    <util:FileSearch Id="FindVCRuntimeFile" Path="[System64Folder]vcruntime140_1.dll"
+                     Result="version" Variable="VCRuntimeFileVersion" DisableFileRedirection="yes" />
+    <!-- WebView2 Runtime, per machine (WOW6432Node or native 64-bit) or per
+         user; Microsoft's documented detection: the pv value exists and is not
+         0.0.0.0. -->
+    <util:RegistrySearch Id="FindWebView2Machine" Root="HKLM"
+                         Key="SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                         Value="pv" Variable="WebView2MachineVersion" Bitness="always64" />
+    <util:RegistrySearch Id="FindWebView2Machine64" Root="HKLM"
+                         Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                         Value="pv" Variable="WebView2Machine64Version" Bitness="always64" />
+    <util:RegistrySearch Id="FindWebView2User" Root="HKCU"
+                         Key="Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+                         Value="pv" Variable="WebView2UserVersion" Bitness="always64" />
+
+    <Chain>
+      <!-- vc_redist is itself a per-machine bundle that elevates on its own,
+           so it is chained per-user: setup asks for administrator rights only
+           when the runtime is missing, and the Noise bundle stays per-user.
+           1638: a newer runtime is already installed. -->
+      <ExePackage Id="VCRedistX64" DisplayName="Microsoft Visual C++ x64 runtime"
+                  SourceFile="$(var.PrereqDir)\vc_redist.x64.exe" Name="vc_redist.x64.exe"
+                  PerMachine="no" Permanent="yes" Vital="yes"
+                  DetectCondition="((VCRuntimeInstalled = 1 AND VCRuntimeMinor &gt;= 44) OR (VCRuntime32Installed = 1 AND VCRuntime32Minor &gt;= 44)) AND VCRuntimeFileVersion AND VCRuntimeFileVersion &gt;= v14.44.0.0"
+                  InstallArguments="/install /quiet /norestart">
+        <ExitCode Value="1638" Behavior="success" />
+        <ExitCode Value="3010" Behavior="scheduleReboot" />
+      </ExePackage>
+      <!-- The Evergreen bootstrapper; without elevation it installs the
+           runtime for the current user. -->
+      <ExePackage Id="WebView2Runtime" DisplayName="Microsoft Edge WebView2 Runtime"
+                  SourceFile="$(var.PrereqDir)\MicrosoftEdgeWebview2Setup.exe" Name="MicrosoftEdgeWebview2Setup.exe"
+                  PerMachine="no" Permanent="yes" Vital="yes"
+                  DetectCondition="(WebView2MachineVersion AND WebView2MachineVersion &lt;&gt; &quot;0.0.0.0&quot;) OR (WebView2Machine64Version AND WebView2Machine64Version &lt;&gt; &quot;0.0.0.0&quot;) OR (WebView2UserVersion AND WebView2UserVersion &lt;&gt; &quot;0.0.0.0&quot;)"
+                  InstallArguments="/silent /install" />
+      <MsiPackage Id="Noise" SourceFile="$(var.Msi)" />
+    </Chain>
+  </Bundle>
+</Wix>

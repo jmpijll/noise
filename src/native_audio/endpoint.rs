@@ -14,7 +14,6 @@ use windows::{
     },
     core::{GUID, HSTRING, Interface, PWSTR},
 };
-#[cfg(windows)]
 use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 
 const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -23,10 +22,8 @@ const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 };
 const AEC: GUID = GUID::from_u128(0x6f64adbe_8211_11e2_8c70_2c27d7f001fa);
 
-#[cfg(windows)]
 struct TimerResolution;
 
-#[cfg(windows)]
 impl TimerResolution {
     fn one_millisecond() -> Option<Self> {
         // Only pair successful requests with timeEndPeriod.
@@ -38,7 +35,6 @@ impl TimerResolution {
     }
 }
 
-#[cfg(windows)]
 impl Drop for TimerResolution {
     fn drop(&mut self) {
         unsafe { timeEndPeriod(1) };
@@ -149,7 +145,6 @@ fn endpoint(dir: Direction, id: Option<&str>) -> Result<IMMDevice> {
 struct Stream {
     client: IAudioClient,
     _apt: Apartment,
-    #[cfg(windows)]
     _timer: Option<TimerResolution>,
 }
 impl Stream {
@@ -195,7 +190,6 @@ impl Stream {
         Ok(Self {
             client,
             _apt: apt,
-            #[cfg(windows)]
             _timer: TimerResolution::one_millisecond(),
         })
     }

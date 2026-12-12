@@ -54,8 +54,10 @@ pub async fn member_request(
 pub struct Av1Publisher {
     pub endpoint: quinn::Endpoint,
     pub connection: quinn::Connection,
-    pub keyframe_target: bool,
-    pub video_updates: bool,
+    /// The host's `video_format` also takes a new frame rate (`format_fps`);
+    /// an older host takes only a new geometry.
+    pub fps_updates: bool,
+    pub viewer_feedback: bool,
     track: u8,
     resize: Option<(super::Login, i64, u64)>,
 }
@@ -70,6 +72,21 @@ impl Av1Publisher {
         format: VideoFormat,
         ordered_video: bool,
     ) -> Result<Self> {
+        Self::join_with_lane(login, channel, track, format, ordered_video, None).await
+    }
+
+    /// [`Self::join`], also reserving `audio_track` for this publication's
+    /// audio with the video (a streaming host reserves both atomically;
+    /// either lane taken is `track_busy`). `None` leaves the field out, so
+    /// hosts without streaming accept the join unchanged.
+    pub async fn join_with_lane(
+        login: &super::Login,
+        channel: i64,
+        track: u8,
+        format: VideoFormat,
+        ordered_video: bool,
+        audio_track: Option<u8>,
+    ) -> Result<Self> {
         format.check()?;
         let pin = invite::parse_pin(&login.pin)?;
         let mode = login.transport.with_env_override()?;
@@ -78,19 +95,22 @@ impl Av1Publisher {
         } else {
             super::connect_with(&login.address, pin, mode).await?
         };
+        let mut role = json!({"kind":"video","track":track,"codec":"av1","format":format});
+        if let Some(audio_track) = audio_track {
+            role["audio_track"] = json!(audio_track);
+        }
         let joined = member_request(
             &conn,
             &login.session,
             "media",
-            json!({"channel":channel,
-        "role":{"kind":"video","track":track,"codec":"av1","format":format}}),
+            json!({"channel":channel,"role":role}),
         )
         .await?;
         Ok(Self {
             endpoint,
             connection: conn,
-            keyframe_target: joined["keyframe_target"] == true,
-            video_updates: joined["video_updates"] == true,
+            fps_updates: joined["format_fps"] == true,
+            viewer_feedback: joined["viewer_feedback"] == true,
             track,
             resize: joined["format_generation"]
                 .as_u64()

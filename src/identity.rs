@@ -199,10 +199,17 @@ pub(crate) fn pinned_config(
         // Equal-priority dependent pictures should complete in write order.
         // Keyframes and control messages retain their higher QUIC priorities.
         transport.send_fairness(false);
+        // A 60 Hz frame can fit in one 8 KiB carrier packet. Waiting for
+        // the next packet to acknowledge it adds a whole frame to the
+        // upload controller's queue estimate. Bound that wait on peers
+        // supporting ACK_FREQUENCY while retaining packet-pair batching.
+        let mut ack = quinn::AckFrequencyConfig::default();
+        ack.max_ack_delay(Some(Duration::from_millis(3)));
+        transport.ack_frequency_config(Some(ack));
     }
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
-    transport.max_concurrent_uni_streams(32u8.into());
+    transport.max_concurrent_uni_streams(64u8.into());
     config.transport_config(Arc::new(transport));
     Ok(config)
 }

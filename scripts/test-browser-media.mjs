@@ -221,6 +221,9 @@ export function createLiveEncoderLogTracker() {
 }
 
 export function validateOptions(opts, env = process.env) {
+  if (opts.threeShares && (opts.apiUrl || opts.selfTest || opts.gpuRendition || opts.liveNativeShare || opts.containerImage || opts.headed)) {
+    throw new Error('--three-shares requires a fresh local Windows host and headless viewers');
+  }
   if (opts.codecFallback && (opts.apiUrl || opts.selfTest || opts.gpuRendition)) {
     throw new Error('--codec-fallback requires a private forwarding-only host');
   }
@@ -352,6 +355,9 @@ export function parseArgs(argv) {
       case '--revoke-mode':
         opts.revokeMode = next();
         break;
+      case '--three-shares':
+        opts.threeShares = true;
+        break;
       case '--native-av1':
         opts.nativeAv1 = true;
         break;
@@ -404,7 +410,8 @@ Options:
   --rtc-ip <ip>                Concrete local IPv4 for NOISE_RTC_ADDR / NOISE_RTC_PUBLIC_ADDR (auto-detected)
   --sample-ms <ms>             Media sampling window in milliseconds (default: 2500)
   --close-timeout-ms <ms>      Max wait for close/revoke peer cleanup (default: 12000)
-  --revoke-mode <mode>         remove_member | sign_out | skip
+  --revoke-mode <mode>         kick_member | sign_out | skip
+  --three-shares               Windows only. Three generated WGC/NVENC publishers and six simultaneous AV1 watches
   --native-av1                 Optional: also test native-to-browser AV1 via noise-codec-probe share + FFmpeg IVF
   --live-native-share          Optional: implies --native-av1; publishes live 640x360@30 1500 kbps AV1 via noise-codec-probe share-live (Windows NVENC) instead of IVF
   --gpu-rendition              Optional: implies --native-av1; enables NOISE_RENDITION_FFMPEG and tests GPU 320x180@15fps rendition alongside 640x360@30fps source
@@ -762,9 +769,18 @@ function createRecorder(silent = false) {
   };
 }
 
+// Each fixture watches one track per kind. Edge can expose multiple RTP
+// records on the same MID, including an unused one with no codec. Inspect
+// the most active record even for stop checks, so idle entries cannot pass.
+function activeInbound(sample, kind) {
+  const count = kind === 'video' ? 'framesDecodedDelta' : 'packetsReceivedDelta';
+  return sample.inbound.filter(r => r.kind === kind)
+    .sort((a, b) => b[count] - a[count] || b.bytesReceivedDelta - a.bytesReceivedDelta)[0];
+}
+
 function evaluateMediaSample(label, sample, { expectColorBias = null } = {}) {
-  const inVideo = sample.inbound.find((r) => r.kind === 'video');
-  const inAudio = sample.inbound.find((r) => r.kind === 'audio');
+  const inVideo = activeInbound(sample, 'video');
+  const inAudio = activeInbound(sample, 'audio');
   const outVideo = sample.outbound.find((r) => r.kind === 'video');
   const outAudio = sample.outbound.find((r) => r.kind === 'audio');
   const vidPx = sample.videoAnalysis[0] || null;
@@ -876,7 +892,7 @@ function evaluateMediaSample(label, sample, { expectColorBias = null } = {}) {
 }
 
 function checkAdvancingAv1Sample(sample, { expectedWidth = null, expectedHeight = null } = {}) {
-  const vid = sample.inbound.find((r) => r.kind === 'video') || null;
+  const vid = activeInbound(sample, 'video') || null;
   const px = sample.videoAnalysis[0] || null;
   const codecOk = Boolean(vid?.codecMimeType) && vid.codecMimeType.toLowerCase() === 'video/av1';
   const dimsOk =
@@ -1047,8 +1063,8 @@ async function runSelfTestForBrowser(browserChoice, opts, recorder) {
     await browserA.callHarness('closePeer');
     await new Promise((r) => setTimeout(r, 400));
     const postCloseSampleB = await browserB.callHarness('sampleMedia', { durationMs: 1200, pollMs: 200 });
-    const postVid = postCloseSampleB.inbound.find((r) => r.kind === 'video');
-    const postAud = postCloseSampleB.inbound.find((r) => r.kind === 'audio');
+    const postVid = activeInbound(postCloseSampleB, 'video');
+    const postAud = activeInbound(postCloseSampleB, 'audio');
     recorder.record(
       `${browserChoice}: close stops remote media advancement`,
       (postVid?.framesDecodedDelta || 0) === 0 && (postAud?.packetsReceivedDelta || 0) === 0,
@@ -1102,7 +1118,7 @@ async function runGatewayIntegration(opts, recorder) {
   let codecProbeProc = null;
 
   const isExternal = Boolean(opts.apiUrl);
-  const revokeMode = opts.revokeMode || (isExternal ? 'sign_out' : 'remove_member');
+  const revokeMode = opts.revokeMode || (isExternal ? 'sign_out' : 'kick_member');
 
   const cleanupSummary = {
     serverStopped: true,
@@ -1123,6 +1139,7 @@ async function runGatewayIntegration(opts, recorder) {
     let memberCId = null;
     let memberDId = null;
     let nativeQuicAddress = null;
+    let localRtc;
     let nativePinHex = null;
     let ffmpegAbsPath = null;
 
@@ -1179,6 +1196,7 @@ async function runGatewayIntegration(opts, recorder) {
       const httpsPort = await pickFreeTcpPort('127.0.0.1');
       const rtcIp = pickLocalRtcIp(opts.rtcIp);
       const rtcPort = await pickFreeUdpPort(rtcIp);
+      localRtc = { ip: rtcIp, port: rtcPort };
       upstreamUrl = `${container ? 'http' : 'https'}://127.0.0.1:${httpsPort}`;
 
       harnessServer.setUpstream({
@@ -1407,6 +1425,21 @@ async function runGatewayIntegration(opts, recorder) {
       browserB.navigate(harnessServer.origin),
     ]);
 
+    if (opts.threeShares) {
+      const probe = resolveCodecProbeBin(opts.codecProbeBin);
+      if (!probe || process.platform !== 'win32') throw new Error('Provide the Windows NVENC/WGC codec probe');
+      const { runThreeShares } = await import('./browser/three-shares.mjs');
+      await runThreeShares({
+        recorder, workDir, channel: opts.channel, sessions: [sessionA, sessionB, sessionC], localRtc, budgetKbps: effectiveVideoBudgetKbps,
+        address: nativeQuicAddress, pin: nativePinHex, probe: stageExecutable(probe, workDir),
+        first: [browserA, browserB], browser: browserChoiceA, spkiPins, origin: harnessServer.origin,
+        disableMdnsObfuscation: opts.disableMdnsObfuscation,
+        presence: async () => (await noiseApiCall({ baseUrl: upstreamUrl, caPem: upstreamCertPem,
+          session: sessionA, request: { area: 'presence', command: { channel: opts.channel } } })).result?.tracks || [],
+      });
+      return;
+    }
+
     // --- Phase 1: Simultaneous publish + receive ---
     await Promise.all([
       browserA.callHarness('initSession', {
@@ -1627,12 +1660,12 @@ async function runGatewayIntegration(opts, recorder) {
     // --- Phase 3: Revoke frees peer & drops upstream ---
     if (revokeMode !== 'skip') {
       let revokeRes;
-      if (revokeMode === 'remove_member' && memberBId !== null) {
+      if (revokeMode === 'kick_member' && memberBId !== null) {
         revokeRes = await noiseApiCall({
           baseUrl: upstreamUrl,
           caPem: upstreamCertPem,
           session: sessionA,
-          request: { area: 'account', command: { op: 'remove_member', member_id: memberBId } },
+          request: { area: 'account', command: { op: 'kick_member', member_id: memberBId } },
         });
       } else {
         revokeRes = await noiseApiCall({
@@ -1678,7 +1711,7 @@ async function runGatewayIntegration(opts, recorder) {
         session: sessionB,
         request: { area: 'presence', command: { channel: opts.channel } },
       });
-      const expectedErr = revokeMode === 'remove_member' ? 'member_removed' : 'unauthenticated';
+      const expectedErr = revokeMode === 'kick_member' ? 'member_removed' : 'unauthenticated';
       recorder.record(
         'revoke: revoked session rejected by gateway',
         rejectedCall.ok === false && rejectedCall.error === expectedErr,
@@ -1688,8 +1721,8 @@ async function runGatewayIntegration(opts, recorder) {
       // Confirm Friend A no longer receives advancing media from revoked Friend B
       await new Promise((r) => setTimeout(r, 500));
       const postRevokeA = await browserA.callHarness('sampleMedia', { durationMs: 1400, pollMs: 200 });
-      const postVidA = postRevokeA.inbound.find((r) => r.kind === 'video');
-      const postAudA = postRevokeA.inbound.find((r) => r.kind === 'audio');
+      const postVidA = activeInbound(postRevokeA, 'video');
+      const postAudA = activeInbound(postRevokeA, 'audio');
       recorder.record(
         'revoke: FriendA stops receiving media from revoked FriendB',
         (postVidA?.framesDecodedDelta || 0) === 0 && (postAudA?.packetsReceivedDelta || 0) === 0,
@@ -2690,8 +2723,8 @@ async function runGatewayIntegration(opts, recorder) {
           browserA.callHarness('sampleMedia', { durationMs: 1200, pollMs: 200 }),
           browserB.callHarness('sampleMedia', { durationMs: 1200, pollMs: 200 }),
         ]);
-        const postOrigFrames = postOrig.inbound.find((r) => r.kind === 'video')?.framesDecodedDelta || 0;
-        const postRendFrames = postRend.inbound.find((r) => r.kind === 'video')?.framesDecodedDelta || 0;
+        const postOrigFrames = activeInbound(postOrig, 'video')?.framesDecodedDelta || 0;
+        const postRendFrames = activeInbound(postRend, 'video')?.framesDecodedDelta || 0;
         recorder.record(
           'gpu-rendition: both viewers stop receiving frames after source sign_out',
           postOrigFrames === 0 && postRendFrames === 0,
@@ -2700,7 +2733,7 @@ async function runGatewayIntegration(opts, recorder) {
       } else if (opts.liveNativeShare) {
         await new Promise((r) => setTimeout(r, 600));
         const postOrig = await browserA.callHarness('sampleMedia', { durationMs: 1200, pollMs: 200 });
-        const postOrigFrames = postOrig.inbound.find((r) => r.kind === 'video')?.framesDecodedDelta || 0;
+        const postOrigFrames = activeInbound(postOrig, 'video')?.framesDecodedDelta || 0;
         recorder.record(
           'live-native-share: viewer stops receiving frames after publisher sign_out',
           postOrigFrames === 0,
@@ -2728,6 +2761,12 @@ async function runGatewayIntegration(opts, recorder) {
       }
     }
     cleanupSummary.profilesRemoved = profileResults.every(Boolean);
+    if (opts.threeShares && process.env.NOISE_RTC_DIAG === '1') {
+      // Only numeric fields from the test relay, never its general logs.
+      for (const line of noiseLogs.split(/\r?\n/)) {
+        if (/^RTC_DIAG(?: [a-zA-Z_]+=-?[0-9]+)+$/.test(line)) console.error(line);
+      }
+    }
 
     if (harnessServer) {
       await harnessServer.close();

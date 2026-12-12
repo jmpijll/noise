@@ -8,6 +8,8 @@
 //! - Each mutating command runs in one `BEGIN IMMEDIATE` transaction, so SQLite
 //!   serializes writers across connections and processes and a membership is
 //!   committed together with the invite use it consumes.
+//!   Read-only member commands (`reads_only`) take a deferred transaction:
+//!   one snapshot, and no write lock to wait for or hold.
 //! - Error messages are fixed codes ([`Denied`]); they never echo input secrets.
 //!
 //! Password hashing and verification are deliberately slow. Call [`execute`]
@@ -35,7 +37,40 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
+mod access_hold;
+pub mod permissions;
 pub(crate) mod workspace_presence;
+mod auth;
+mod channels;
+mod invites;
+mod media_assets;
+mod members;
+mod moderation;
+mod roles;
+mod storage;
+mod util;
+
+pub use self::auth::*;
+use self::channels::*;
+pub(crate) use self::invites::*;
+pub(crate) use self::media_assets::*;
+pub(crate) use self::moderation::*;
+pub use self::storage::*;
+pub(crate) use self::util::*;
+
+pub use permissions::{
+    ALL_PERMISSIONS, CHANNEL_SCOPED_MASK, DEFAULT_EVERYONE_PERMISSIONS,
+    DEFAULT_MODERATOR_PERMISSIONS, PERM_ADMINISTRATOR, PERM_BAN_MEMBERS, PERM_CONNECT_VOICE,
+    PERM_CREATE_EXPRESSIONS, PERM_CREATE_INVITES, PERM_KICK_MEMBERS, PERM_MANAGE_CHANNELS,
+    PERM_MANAGE_EXPRESSIONS, PERM_MANAGE_INVITES, PERM_MANAGE_MESSAGES, PERM_MANAGE_ROLES,
+    PERM_MANAGE_SERVER, PERM_MOVE_MEMBERS, PERM_MUTE_MEMBERS, PERM_SEND_MESSAGES, PERM_SPEAK,
+    PERM_STREAM, PERM_VIEW_CHANNELS,
+};
+
+/// Current value of the host's process-monotonic presence lease clock (ms).
+pub fn presence_clock_ms() -> i64 {
+    workspace_presence::clock_ms()
+}
 
 /// Default public text channel.
 pub const GENERAL_TEXT: i64 = 1;
@@ -46,11 +81,36 @@ const TOKEN_BYTES: usize = 32;
 /// Client-generated secrets: at least 256 bits as unpadded base64url.
 const SECRET_MIN: usize = 43;
 const SECRET_MAX: usize = 128;
+const DEVICE_ID_MIN: usize = 16;
 const PASSWORD_MIN_CHARS: usize = 8;
 const PASSWORD_MAX_BYTES: usize = 256;
 const NAME_MAX_CHARS: usize = 32;
 const BIO_MAX_CHARS: usize = 160;
+const REASON_MAX_CHARS: usize = 256;
+const CHANNEL_DELETE_TOKEN_TTL: i64 = 300;
 const CHANNEL_NAME_MAX_CHARS: usize = 64;
+/// The server's display name, shown to every member (rail, sidebar header).
+pub const SERVER_NAME_MAX_CHARS: usize = 40;
+/// The server icon is re-encoded by clients to a small square picture; the
+/// cap keeps the base64 request well under the 128 KiB request limit.
+pub const SERVER_ICON_MAX_BYTES: usize = 64 * 1024;
+/// The server icon must decode as a still picture no larger than this on
+/// either side, and its decoded RGBA form must fit [`SERVER_ICON_MAX_PIXEL_BYTES`].
+pub const SERVER_ICON_MAX_SIDE: u32 = 512;
+pub const SERVER_ICON_MAX_PIXEL_BYTES: u64 = 1024 * 1024;
+/// Decoder working memory, output buffer included.
+const SERVER_ICON_MAX_ALLOC: u64 = 4 * 1024 * 1024;
+/// Full-size member avatar: still PNG, JPEG or WebP, or a bounded GIF.
+/// Square, 64–512 px, at most 256 KiB after base64 decoding.
+pub const AVATAR_IMAGE_MIN_SIDE: u32 = 64;
+pub const AVATAR_IMAGE_MAX_SIDE: u32 = 512;
+pub const AVATAR_IMAGE_MAX_BYTES: usize = 256 * 1024;
+pub const AVATAR_IMAGE_MAX_PIXEL_BYTES: u64 = 1024 * 1024;
+const AVATAR_IMAGE_MAX_ALLOC: u64 = 4 * 1024 * 1024;
+const AVATAR_GIF_MAX_FRAMES: usize = 100;
+const AVATAR_GIF_MAX_PIXELS: usize = 4 * 1024 * 1024;
+/// A channel topic, shown under the channel name.
+pub const CHANNEL_TOPIC_MAX_CHARS: usize = 120;
 const USERNAME_MIN: usize = 3;
 const USERNAME_MAX: usize = 32;
 const OWNER_INVITE_TTL: i64 = 24 * 3600;
@@ -61,6 +121,8 @@ const SESSION: &[u8] = b"noise/session";
 const INVITE: &[u8] = b"noise/invite";
 const RECOVERY: &[u8] = b"noise/recovery";
 const RESET: &[u8] = b"noise/reset";
+const CHANNEL_DELETE: &[u8] = b"noise/channel-delete";
+const DEVICE: &[u8] = b"noise/device";
 
 /// A denied request. The `Display` form is a stable wire code; it never
 /// contains user input. Anything else returned by this module is an internal
@@ -69,6 +131,7 @@ const RESET: &[u8] = b"noise/reset";
 pub enum Denied {
     Unauthenticated,
     Removed,
+    Banned,
     Forbidden,
     NotFound,
     InviteUnavailable,
@@ -82,6 +145,7 @@ impl fmt::Display for Denied {
         match self {
             Self::Unauthenticated => f.write_str("unauthenticated"),
             Self::Removed => f.write_str("member_removed"),
+            Self::Banned => f.write_str("banned"),
             Self::Forbidden => f.write_str("forbidden"),
             Self::NotFound => f.write_str("not_found"),
             Self::InviteUnavailable => f.write_str("invite_unavailable"),
@@ -135,6 +199,22 @@ impl ChannelKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrideTarget {
+    Role,
+    Member,
+}
+
+impl OverrideTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Role => "role",
+            Self::Member => "member",
+        }
+    }
+}
+
 /// Requests from native or web clients. `session` is the caller's bearer
 /// token, carried outside the command. Operations before `sign_out` work
 /// without a session.
@@ -152,6 +232,10 @@ pub enum Command {
         invite: Secret,
         join_secret: Secret,
         display_name: String,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        device_id: Option<Secret>,
     },
     SignIn {
         username: String,
@@ -179,12 +263,29 @@ pub enum Command {
         username: String,
         password: Secret,
     },
+    /// Change password for a signed-in member with an account. Keeps the
+    /// recovery code and current session; revokes all other sessions.
+    ChangePassword {
+        current_password: Secret,
+        new_password: Secret,
+    },
+    /// Owner-only: issue a 24-hour one-time password reset code for another member.
+    IssueReset {
+        member_id: i64,
+    },
     CreateInvite {
         expires_at: i64,
         #[serde(default)]
         max_uses: Option<u32>,
     },
-    ListInvites,
+    ListInvites {
+        #[serde(default)]
+        before_id: Option<i64>,
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        include_inactive: Option<bool>,
+    },
     RevokeInvite {
         invite_id: i64,
     },
@@ -202,20 +303,73 @@ pub enum Command {
         display_name: Option<String>,
         avatar_rgba: Option<String>,
         #[serde(default)]
+        avatar_image: Option<AvatarImage>,
+        #[serde(default)]
         bio: Option<String>,
     },
     GetMemberAvatar {
         member_id: i64,
     },
-    RemoveMember {
+    KickMember {
+        member_id: i64,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    BanMember {
+        member_id: i64,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    UnbanMember {
         member_id: i64,
     },
-    SetModerator {
+    ListBans,
+    DisconnectVoice {
         member_id: i64,
-        moderator: bool,
+    },
+    MoveVoiceMember {
+        member_id: i64,
+        channel_id: i64,
+    },
+    SetServerMute {
+        member_id: i64,
+        muted: bool,
+    },
+    InviteToVoice {
+        channel_id: i64,
+        member_ids: Vec<i64>,
+    },
+    DeclineVoiceInvite {
+        invite_id: u64,
+    },
+    ListVoiceInvites,
+    ListVoiceInviteCandidates {
+        channel_id: i64,
     },
     CreateRole {
         name: String,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        permissions: Option<Vec<String>>,
+        #[serde(default)]
+        position: Option<i64>,
+    },
+    UpdateRole {
+        role_id: i64,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        color: Option<Option<String>>,
+        #[serde(default)]
+        permissions: Option<Vec<String>>,
+    },
+    SetRolePermissions {
+        role_id: i64,
+        permissions: Vec<String>,
+    },
+    ReorderRoles {
+        role_ids: Vec<i64>,
     },
     DeleteRole {
         role_id: i64,
@@ -228,15 +382,71 @@ pub enum Command {
         role_id: i64,
         member_id: i64,
     },
+    GetChannelOverrides {
+        channel_id: i64,
+    },
+    SetChannelOverrides {
+        channel_id: i64,
+        target_type: OverrideTarget,
+        target_id: i64,
+        allow: Vec<String>,
+        deny: Vec<String>,
+    },
+    GetSectionOverrides {
+        section_id: i64,
+    },
+    SetSectionOverrides {
+        section_id: i64,
+        target_type: OverrideTarget,
+        target_id: i64,
+        allow: Vec<String>,
+        deny: Vec<String>,
+    },
+    MyPermissions,
     CreateChannel {
         name: String,
         kind: ChannelKind,
         private: bool,
+        #[serde(default)]
         section_id: Option<i64>,
+        #[serde(default)]
         icon_rgba: Option<String>,
+        #[serde(default)]
+        topic: Option<String>,
+    },
+    RenameChannel {
+        channel_id: i64,
+        name: String,
+    },
+    MoveChannel {
+        channel_id: i64,
+        #[serde(deserialize_with = "Option::deserialize")]
+        section_id: Option<i64>,
+        #[serde(default)]
+        position: Option<u32>,
+    },
+    ReorderChannels {
+        #[serde(deserialize_with = "Option::deserialize")]
+        section_id: Option<i64>,
+        channel_ids: Vec<i64>,
+    },
+    DeleteChannel {
+        channel_id: i64,
+        #[serde(default)]
+        confirm_token: Option<String>,
     },
     CreateSection {
         name: String,
+    },
+    RenameSection {
+        section_id: i64,
+        name: String,
+    },
+    ReorderSections {
+        section_ids: Vec<i64>,
+    },
+    DeleteSection {
+        section_id: i64,
     },
     SetChannelSection {
         channel_id: i64,
@@ -248,14 +458,6 @@ pub enum Command {
         rgba: String,
     },
     GetChannelIcon {
-        channel_id: i64,
-    },
-    GrantChannel {
-        role_id: i64,
-        channel_id: i64,
-    },
-    RevokeChannel {
-        role_id: i64,
         channel_id: i64,
     },
     ListChannels,
@@ -302,6 +504,57 @@ pub enum Command {
     DeleteSoundboardClip {
         clip_id: i64,
     },
+    /// Any member: the icon bytes for the `icon_hash` in `server`.
+    GetServerIcon,
+    /// Owner / `manage_server`: name and icon in one all-or-nothing change. An
+    /// absent field (or `name: null`) is left as it is, a blank `name` clears
+    /// it, and `icon: null` removes the icon. A still PNG, JPEG or WebP picture
+    /// of at most [`SERVER_ICON_MAX_BYTES`] that fully decodes within
+    /// [`SERVER_ICON_MAX_SIDE`] square is accepted for `icon`.
+    SetServerProfile {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        icon: Option<Option<ServerIcon>>,
+    },
+    /// Owner only, like every other channel setting: private channels
+    /// included without a granted role (listings still show a topic only to
+    /// those who can open the channel); DMs are not managed channels. A
+    /// blank or null topic clears it.
+    SetChannelTopic {
+        channel_id: i64,
+        #[serde(deserialize_with = "Option::deserialize")]
+        topic: Option<String>,
+    },
+}
+
+/// A server icon upload: a still PNG, JPEG or WebP picture whose own
+/// signature matches `content_type`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerIcon {
+    pub content_type: String,
+    pub data_b64: String,
+}
+
+/// A full-size member avatar upload: a square still PNG, JPEG or WebP, or GIF
+/// (64–512 px, at most [`AVATAR_IMAGE_MAX_BYTES`] decoded) whose signature
+/// matches `content_type`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AvatarImage {
+    pub content_type: String,
+    pub data_b64: String,
+}
+
+/// Tells an explicit `null` (`Some(None)`) apart from an absent field
+/// (`None`, through `#[serde(default)]`).
+fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Commands for the local, operator-only CLI. Never route these from a network.
@@ -319,270 +572,14 @@ pub enum AdminCommand {
     },
 }
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS members(
-    id INTEGER PRIMARY KEY,
-    display_name TEXT NOT NULL,
-    rank TEXT NOT NULL CHECK(rank IN ('owner','moderator','member')),
-    joined_at INTEGER NOT NULL,
-    removed_at INTEGER
-);
-CREATE UNIQUE INDEX IF NOT EXISTS members_one_owner ON members(rank) WHERE rank = 'owner';
-CREATE TABLE IF NOT EXISTS accounts(
-    member_id INTEGER PRIMARY KEY REFERENCES members(id),
-    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    recovery_hash BLOB NOT NULL
-);
-CREATE TABLE IF NOT EXISTS removed_sessions(token_hash BLOB PRIMARY KEY) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS sessions(
-    token_hash BLOB PRIMARY KEY,
-    member_id INTEGER NOT NULL REFERENCES members(id),
-    created_at INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS sessions_member ON sessions(member_id);
-CREATE TABLE IF NOT EXISTS workspace_presence(
-    token_hash BLOB NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
-    client_id TEXT NOT NULL,
-    seen_at INTEGER NOT NULL,
-    voice_channel INTEGER REFERENCES channels(id) ON DELETE SET NULL,
-    PRIMARY KEY(token_hash, client_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS workspace_presence_seen ON workspace_presence(seen_at);
-CREATE INDEX IF NOT EXISTS workspace_presence_channel ON workspace_presence(voice_channel) WHERE voice_channel IS NOT NULL;
-CREATE TABLE IF NOT EXISTS active_member_clients(
-    member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
-    token_hash BLOB NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
-    client_id TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS resets(
-    member_id INTEGER PRIMARY KEY REFERENCES members(id),
-    code_hash BLOB NOT NULL UNIQUE,
-    expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS invites(
-    id INTEGER PRIMARY KEY,
-    token_hash BLOB NOT NULL UNIQUE,
-    creator_id INTEGER REFERENCES members(id),
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    max_uses INTEGER CHECK(max_uses IS NULL OR max_uses >= 1),
-    uses INTEGER NOT NULL DEFAULT 0 CHECK(max_uses IS NULL OR uses <= max_uses),
-    revoked_at INTEGER,
-    grants_owner INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS joins(
-    secret_hash BLOB PRIMARY KEY,
-    invite_id INTEGER NOT NULL REFERENCES invites(id),
-    member_id INTEGER NOT NULL REFERENCES members(id),
-    created_at INTEGER NOT NULL
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS channels(
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('text','voice')),
-    private INTEGER NOT NULL DEFAULT 0 CHECK(private IN (0,1))
-);
-INSERT OR IGNORE INTO channels(id, name, kind, private)
-    VALUES (1, 'general', 'text', 0), (2, 'voice', 'voice', 0);
-CREATE TABLE IF NOT EXISTS roles(
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE
-);
-CREATE TABLE IF NOT EXISTS member_roles(
-    role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
-    member_id INTEGER NOT NULL REFERENCES members(id),
-    PRIMARY KEY(role_id, member_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS member_roles_member ON member_roles(member_id);
-CREATE TABLE IF NOT EXISTS channel_grants(
-    role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
-    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-    PRIMARY KEY(role_id, channel_id)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS channel_grants_channel ON channel_grants(channel_id);
-CREATE TABLE IF NOT EXISTS sections(
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE
-);
-CREATE TABLE IF NOT EXISTS channel_sections(
-    channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
-    section_id INTEGER NOT NULL REFERENCES sections(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS channel_sections_section ON channel_sections(section_id);
-CREATE TABLE IF NOT EXISTS member_avatars(
-    member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
-    digest TEXT NOT NULL,
-    rgba BLOB NOT NULL CHECK(length(rgba) = 4096)
-);
-CREATE TABLE IF NOT EXISTS member_profiles(
-    member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
-    bio TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS channel_icons(
-    channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
-    digest TEXT NOT NULL,
-    rgba BLOB NOT NULL CHECK(length(rgba) = 4096)
-);
-CREATE TABLE IF NOT EXISTS dm_channels(
-    channel_id INTEGER PRIMARY KEY REFERENCES channels(id) ON DELETE CASCADE,
-    member_a INTEGER NOT NULL REFERENCES members(id),
-    member_b INTEGER NOT NULL REFERENCES members(id),
-    UNIQUE(member_a, member_b)
-);
-CREATE INDEX IF NOT EXISTS dm_channels_a ON dm_channels(member_a);
-CREATE INDEX IF NOT EXISTS dm_channels_b ON dm_channels(member_b);
-CREATE TABLE IF NOT EXISTS server_emojis(
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    content_type TEXT NOT NULL,
-    digest TEXT NOT NULL,
-    data BLOB NOT NULL CHECK(length(data) <= 131072),
-    created_by INTEGER REFERENCES members(id),
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS soundboard_clips(
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    emoji TEXT NOT NULL DEFAULT '🔊',
-    duration_ms INTEGER NOT NULL DEFAULT 0,
-    volume INTEGER NOT NULL DEFAULT 100 CHECK(volume BETWEEN 1 AND 200),
-    frame_count INTEGER NOT NULL DEFAULT 0,
-    size_bytes INTEGER NOT NULL DEFAULT 0,
-    committed INTEGER NOT NULL DEFAULT 0 CHECK(committed IN (0,1)),
-    uploaded_by INTEGER REFERENCES members(id),
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS soundboard_chunks(
-    clip_id INTEGER NOT NULL REFERENCES soundboard_clips(id) ON DELETE CASCADE,
-    chunk_index INTEGER NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY(clip_id, chunk_index)
-) WITHOUT ROWID;
-";
-
-/// Create tables (idempotent) and set per-connection pragmas.
-pub fn schema(db: &Connection) -> Result<()> {
-    db.busy_timeout(Duration::from_secs(10))?;
-    db.pragma_update(None, "foreign_keys", true)?;
-    // In-memory databases report "memory"; file databases switch to WAL.
-    let _: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-    db.execute_batch(SCHEMA)?;
-    Ok(())
-}
-
-/// Local operator only: on a server with no members, issue a single-use owner
-/// invite valid for 24 hours. Running it again before it is redeemed revokes
-/// the previous owner invite.
-pub fn bootstrap(db: &mut Connection) -> Result<Value> {
-    let tx = begin(db)?;
-    let members: i64 = tx.query_row("SELECT count(*) FROM members", [], |r| r.get(0))?;
-    if members > 0 {
-        return deny(Denied::Conflict("already_bootstrapped"));
-    }
-    let now = now();
-    tx.execute(
-        "UPDATE invites SET revoked_at = ?1 WHERE grants_owner = 1 AND revoked_at IS NULL",
-        [now],
-    )?;
-    let token = random_token()?;
-    let expires_at = now + OWNER_INVITE_TTL;
-    tx.execute(
-        "INSERT INTO invites(token_hash, creator_id, created_at, expires_at, max_uses, grants_owner)
-         VALUES (?1, NULL, ?2, ?3, 1, 1)",
-        params![hash(INVITE, &token), now, expires_at],
-    )?;
-    let invite_id = tx.last_insert_rowid();
-    tx.commit()?;
-    Ok(json!({"invite_id": invite_id, "invite": token, "expires_at": expires_at, "max_uses": 1}))
-}
-
-/// Resolve a bearer session to an active member.
-pub fn authenticate(db: &Connection, session: &str) -> Result<i64> {
-    if !well_formed(session) {
-        return deny(Denied::Unauthenticated);
-    }
-    let digest = hash(SESSION, session);
-    let member = db
-        .query_row(
-            "SELECT s.member_id FROM sessions s JOIN members m ON m.id = s.member_id
-         WHERE s.token_hash = ?1 AND m.removed_at IS NULL",
-            [&digest],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(id) = member {
-        return Ok(id);
-    }
-    let removed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM removed_sessions WHERE token_hash=?1)",
-        [&digest],
-        |r| r.get(0),
-    )?;
-    deny(if removed {
-        Denied::Removed
-    } else {
-        Denied::Unauthenticated
-    })
-}
-
-/// Authorize `member` for `channel` of `kind` ("text" or "voice"). Call it in
-/// the same transaction as the read or write it guards. A private channel
-/// requires a granted role for everyone, including the owner and moderators.
-pub fn require_channel(db: &Connection, member: i64, channel: i64, kind: &str) -> Result<()> {
-    if kind != "text" && kind != "voice" {
-        return deny(Denied::InvalidInput("kind"));
-    }
-    require_channel_in(db, member, channel, &[kind])
-}
-
-/// Authorize `member` for chat history or typing inside either a `"text"` or
-/// `"voice"` channel (for integrated voice-channel text chat), preserving exact
-/// DM and private-role permissions.
-pub fn require_chat_channel(db: &Connection, member: i64, channel: i64) -> Result<()> {
-    require_channel_in(db, member, channel, &["text", "voice"])
-}
-
-fn require_channel_in(db: &Connection, member: i64, channel: i64, allowed: &[&str]) -> Result<()> {
-    let Some((actual, private)) = db
-        .query_row(
-            "SELECT kind, private FROM channels WHERE id = ?1",
-            [channel],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
-        )
-        .optional()?
-    else {
-        return deny(Denied::NotFound);
-    };
-    if !allowed.iter().any(|k| *k == actual.as_str()) {
-        return deny(Denied::NotFound);
-    }
-    if !active(db, member)? {
-        return deny(Denied::Unauthenticated);
-    }
-    if let Some((a, b)) = db
-        .query_row(
-            "SELECT member_a, member_b FROM dm_channels WHERE channel_id = ?1",
-            [channel],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .optional()?
-    {
-        if member != a && member != b {
-            return deny(Denied::Forbidden);
-        }
-        return Ok(());
-    }
-    if private && !private_access(db, member)?.contains(&channel) {
-        return deny(Denied::Forbidden);
-    }
-    Ok(())
-}
-
 /// Local operator CLI commands.
+#[allow(clippy::needless_pass_by_value)] // Public API signature kept stable.
 pub fn admin(db: &mut Connection, command: AdminCommand) -> Result<Value> {
-    let tx = begin(db)?;
+    let tx = if admin_is_read_only(&command) {
+        Transaction::new(db, TransactionBehavior::Deferred)?
+    } else {
+        begin(db)?
+    };
     let value = match command {
         AdminCommand::ListMembers => {
             let mut stmt = tx.prepare(
@@ -627,12 +624,25 @@ pub fn admin(db: &mut Connection, command: AdminCommand) -> Result<Value> {
 /// examples; ids are integers and secrets are returned only once.
 pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> Result<Value> {
     match command {
-        Command::PreviewInvite { invite } => preview_invite(db, invite.expose()),
+        Command::PreviewInvite { invite } => {
+            preview_invite_at(db, invite.expose(), workspace_presence::clock_ms(), &[])
+        }
         Command::Join {
             invite,
             join_secret,
             display_name,
-        } => join(db, invite.expose(), join_secret.expose(), &display_name),
+            username,
+            device_id,
+        } => join_with_hook_and_username(
+            db,
+            invite.expose(),
+            join_secret.expose(),
+            &display_name,
+            username.as_deref(),
+            device_id.as_ref().map(Secret::expose),
+            |_, _, _, _| Ok(()),
+        )
+        .map(|(value, _)| value),
         Command::SignIn { username, password } => sign_in(db, &username, password.expose()),
         Command::Recover {
             username,
@@ -653,1512 +663,205 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             let session = session.map_or_else(|| deny(Denied::Unauthenticated), Ok)?;
             upgrade(db, session, &username, password.expose())
         }
+        Command::ChangePassword {
+            current_password,
+            new_password,
+        } => {
+            let session = session.map_or_else(|| deny(Denied::Unauthenticated), Ok)?;
+            change_password(
+                db,
+                session,
+                current_password.expose(),
+                new_password.expose(),
+            )
+        }
         command => {
             let session = session.map_or_else(|| deny(Denied::Unauthenticated), Ok)?;
-            let tx = begin(db)?;
+            // Reads take no write lock: they never wait on, nor hold up, a
+            // writer (a deferred transaction still reads one snapshot).
+            let reads = reads_only(&command);
+            let tx = if reads {
+                Transaction::new(db, TransactionBehavior::Deferred)?
+            } else {
+                begin(db)?
+            };
             let actor = authenticate(&tx, session)?;
+            // A command's edits are judged for access loss together, at its
+            // end, never one at a time (access_hold.rs).
+            let held = !reads && access_hold::hold(&tx)?;
             let value = member_command(&tx, actor, session, command)?;
+            if held {
+                access_hold::release(&tx)?;
+            }
             tx.commit()?;
             Ok(value)
         }
     }
 }
 
-fn preview_invite(db: &Connection, invite: &str) -> Result<Value> {
-    if !well_formed(invite) {
-        return Ok(json!({"status": "unknown"}));
-    }
-    let row = db
-        .query_row(
-            "SELECT expires_at, max_uses, uses, revoked_at IS NOT NULL FROM invites WHERE token_hash = ?1",
-            [hash(INVITE, invite)],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, bool>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((expires_at, max_uses, uses, revoked)) = row else {
-        return Ok(json!({"status": "unknown"}));
-    };
-    let status = if revoked {
-        "revoked"
-    } else if expires_at <= now() {
-        "expired"
-    } else if max_uses.is_some_and(|m| uses >= m) {
-        "exhausted"
-    } else {
-        "valid"
-    };
-    Ok(json!({
-        "status": status,
-        "expires_at": expires_at,
-        "remaining_uses": max_uses.map(|m| (m - uses).max(0)),
-    }))
-}
-
-fn join(db: &mut Connection, invite: &str, secret: &str, display_name: &str) -> Result<Value> {
-    let display_name = clean_name(display_name, NAME_MAX_CHARS, "display_name")?;
-    if !well_formed(secret) {
-        return deny(Denied::InvalidInput("join_secret"));
-    }
-    if !well_formed(invite) {
-        return deny(Denied::InviteUnavailable);
-    }
-    let secret_hash = hash(SESSION, secret);
-    let invite_hash = hash(INVITE, invite);
-    let now = now();
-    let tx = begin(db)?;
-
-    // A retry with the same secret returns the original membership, provided
-    // that membership and its session are still live.
-    let prior = tx
-        .query_row(
-            "SELECT j.member_id, i.token_hash = ?2 FROM joins j JOIN invites i ON i.id = j.invite_id
-             WHERE j.secret_hash = ?1",
-            params![secret_hash, invite_hash],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
-        )
-        .optional()?;
-    if let Some((member, same_invite)) = prior {
-        let live: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN members m ON m.id = s.member_id
-             WHERE s.token_hash = ?1 AND m.removed_at IS NULL)",
-            [&secret_hash],
-            |r| r.get(0),
-        )?;
-        if !same_invite || !live {
-            return deny(Denied::Conflict("join_secret_used"));
-        }
-        let mut value = member_json(&tx, member)?;
-        value["retried"] = json!(true);
-        return Ok(value);
-    }
-    let taken: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash = ?1)",
-        [&secret_hash],
-        |r| r.get(0),
-    )?;
-    if taken {
-        return deny(Denied::Conflict("join_secret_used"));
-    }
-
-    let Some((invite_id, expires_at, max_uses, uses, revoked, owner)) = tx
-        .query_row(
-            "SELECT id, expires_at, max_uses, uses, revoked_at IS NOT NULL, grants_owner
-             FROM invites WHERE token_hash = ?1",
-            [&invite_hash],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, bool>(4)?,
-                    r.get::<_, bool>(5)?,
-                ))
-            },
-        )
-        .optional()?
-    else {
-        return deny(Denied::InviteUnavailable);
-    };
-    if revoked || expires_at <= now || max_uses.is_some_and(|m| uses >= m) {
-        return deny(Denied::InviteUnavailable);
-    }
-    let rank = if owner {
-        let has_owner: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM members WHERE rank = 'owner')",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_owner {
-            return deny(Denied::InviteUnavailable);
-        }
-        "owner"
-    } else {
-        "member"
-    };
-    tx.execute(
-        "INSERT INTO members(display_name, rank, joined_at) VALUES (?1, ?2, ?3)",
-        params![display_name, rank, now],
-    )?;
-    let member = tx.last_insert_rowid();
-    tx.execute(
-        "INSERT INTO sessions(token_hash, member_id, created_at) VALUES (?1, ?2, ?3)",
-        params![secret_hash, member, now],
-    )?;
-    tx.execute(
-        "INSERT INTO joins(secret_hash, invite_id, member_id, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![secret_hash, invite_id, member, now],
-    )?;
-    let consumed = tx.execute(
-        "UPDATE invites SET uses = uses + 1
-         WHERE id = ?1 AND revoked_at IS NULL AND (max_uses IS NULL OR uses < max_uses)",
-        [invite_id],
-    )?;
-    if consumed != 1 {
-        return deny(Denied::InviteUnavailable);
-    }
-    let mut value = member_json(&tx, member)?;
-    value["retried"] = json!(false);
-    tx.commit()?;
-    Ok(value)
-}
-
-fn sign_in(db: &mut Connection, username: &str, password: &str) -> Result<Value> {
-    if !valid_username(username) || !valid_password(password) {
-        // Same cost as a real attempt.
-        verify_password(password, dummy_hash());
-        return deny(Denied::InvalidCredentials);
-    }
-    let row = db
-        .query_row(
-            "SELECT a.member_id, a.password_hash FROM accounts a JOIN members m ON m.id = a.member_id
-             WHERE a.username = ?1 AND m.removed_at IS NULL",
-            [username],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    let Some((member, stored)) = row else {
-        verify_password(password, dummy_hash());
-        return deny(Denied::InvalidCredentials);
-    };
-    if !verify_password(password, &stored) {
-        return deny(Denied::InvalidCredentials);
-    }
-    let token = random_token()?;
-    let tx = begin(db)?;
-    // The password may have been reset while we verified it.
-    let current: Option<String> = tx
-        .query_row(
-            "SELECT a.password_hash FROM accounts a JOIN members m ON m.id = a.member_id
-             WHERE a.member_id = ?1 AND m.removed_at IS NULL",
-            [member],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if current.as_deref() != Some(stored.as_str()) {
-        return deny(Denied::InvalidCredentials);
-    }
-    insert_session(&tx, &token, member)?;
-    let mut value = member_json(&tx, member)?;
-    value["token"] = json!(token);
-    tx.commit()?;
-    Ok(value)
-}
-
-fn upgrade(db: &mut Connection, session: &str, username: &str, password: &str) -> Result<Value> {
-    if !valid_username(username) {
-        return deny(Denied::InvalidInput("username"));
-    }
-    if !valid_password(password) {
-        return deny(Denied::InvalidInput("password"));
-    }
-    let actor = authenticate(db, session)?;
-    let existing = account(db, actor)?;
-    // Repeating the upgrade with the same credentials rotates the recovery code.
-    let password_hash = match &existing {
-        Some((name, stored)) => {
-            if !name.eq_ignore_ascii_case(username) || !verify_password(password, stored) {
-                return deny(Denied::Conflict("account_exists"));
-            }
-            None
-        }
-        None => Some(hash_password(password)?),
-    };
-    let recovery = random_token()?;
-    let tx = begin(db)?;
-    if authenticate(&tx, session)? != actor {
-        return deny(Denied::Unauthenticated);
-    }
-    match (existing, account(&tx, actor)?) {
-        (Some((_, before)), Some((_, now_stored))) if before == now_stored => {
-            tx.execute(
-                "UPDATE accounts SET recovery_hash = ?1 WHERE member_id = ?2",
-                params![hash(RECOVERY, &recovery), actor],
-            )?;
-        }
-        (None, None) => {
-            let password_hash = password_hash.expect("hashed for a new account");
-            let taken: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM accounts WHERE username = ?1)",
-                [username],
-                |r| r.get(0),
-            )?;
-            if taken {
-                return deny(Denied::Conflict("username_taken"));
-            }
-            tx.execute(
-                "INSERT INTO accounts(member_id, username, password_hash, recovery_hash)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![actor, username, password_hash, hash(RECOVERY, &recovery)],
-            )?;
-        }
-        _ => return deny(Denied::Conflict("account_exists")),
-    }
-    let mut value = member_json(&tx, actor)?;
-    value["recovery_code"] = json!(recovery);
-    tx.commit()?;
-    Ok(value)
-}
-
-fn recover(db: &mut Connection, username: &str, code: &str, new_password: &str) -> Result<Value> {
-    if !valid_password(new_password) {
-        return deny(Denied::InvalidInput("new_password"));
-    }
-    if !valid_username(username) || !well_formed(code) {
-        return deny(Denied::InvalidCredentials);
-    }
-    let password_hash = hash_password(new_password)?;
-    let tx = begin(db)?;
-    let row = tx
-        .query_row(
-            "SELECT a.member_id, a.recovery_hash FROM accounts a JOIN members m ON m.id = a.member_id
-             WHERE a.username = ?1 AND m.removed_at IS NULL",
-            [username],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
-        )
-        .optional()?;
-    let presented = hash(RECOVERY, code);
-    let Some((member, _)) = row.filter(|(_, stored)| bool::from(stored.ct_eq(&presented))) else {
-        return deny(Denied::InvalidCredentials);
-    };
-    let value = reset_account(&tx, member, None, &password_hash)?;
-    tx.commit()?;
-    Ok(value)
-}
-
-fn redeem_reset(
+/// Executes an `OnlineMembers` heartbeat inside an immediate transaction.
+///
+/// Lock order: acquires SQLite's `BEGIN IMMEDIATE` write lock FIRST (outside
+/// any in-process presence lock), authenticates the session, then invokes
+/// `on_locked(actor)` which acquires the host's `presence_gate`, samples the
+/// monotonic presence clock (`now_ms`, `join_us`) AFTER the write lock is held,
+/// and reads the earliest live microphone start for `(actor, voice_channel)`.
+/// The guard returned by `on_locked` stays held through `tx.commit()` and is
+/// returned so post-commit reconciliation completes before `presence_gate` is
+/// released. An error from `on_locked` refuses the heartbeat: nothing of it
+/// commits.
+pub(crate) fn heartbeat_with_gate<G>(
     db: &mut Connection,
-    code: &str,
-    new_password: &str,
-    username: Option<&str>,
-) -> Result<Value> {
-    if !valid_password(new_password) {
-        return deny(Denied::InvalidInput("new_password"));
-    }
-    if !well_formed(code) {
-        return deny(Denied::InvalidCredentials);
-    }
-    let password_hash = hash_password(new_password)?;
+    session: Option<&str>,
+    client_id: &str,
+    voice_channel: Option<i64>,
+    takeover: Option<bool>,
+    on_locked: impl FnOnce(i64) -> Result<(G, i64, i64, Option<i64>)>,
+) -> Result<(i64, Value, G)> {
+    let session = session.map_or_else(|| deny(Denied::Unauthenticated), Ok)?;
     let tx = begin(db)?;
-    let row = tx
-        .query_row(
-            "SELECT r.member_id, r.expires_at FROM resets r JOIN members m ON m.id = r.member_id
-             WHERE r.code_hash = ?1 AND m.removed_at IS NULL",
-            [hash(RESET, code)],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .optional()?;
-    let Some((member, _)) = row.filter(|(_, expires_at)| *expires_at > now()) else {
-        return deny(Denied::InvalidCredentials);
-    };
-    let new_username = match (account(&tx, member)?, username) {
-        (Some((name, _)), Some(given)) if !name.eq_ignore_ascii_case(given) => {
-            return deny(Denied::InvalidCredentials);
-        }
-        (Some(_), _) => None,
-        (None, None) => return deny(Denied::InvalidInput("username")),
-        (None, Some(given)) => {
-            if !valid_username(given) {
-                return deny(Denied::InvalidInput("username"));
-            }
-            let taken: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM accounts WHERE username = ?1)",
-                [given],
-                |r| r.get(0),
-            )?;
-            if taken {
-                return deny(Denied::Conflict("username_taken"));
-            }
-            Some(given)
-        }
-    };
-    let value = reset_account(&tx, member, new_username, &password_hash)?;
+    let actor = authenticate(&tx, session)?;
+    let (gate, now_ms, join_us, mic_start) = on_locked(actor)?;
+    let value = workspace_presence::heartbeat_at(
+        &tx,
+        actor,
+        session,
+        client_id,
+        voice_channel,
+        takeover,
+        now_ms,
+        join_us,
+        mic_start,
+    )?;
     tx.commit()?;
-    Ok(value)
+    Ok((actor, value, gate))
 }
 
-/// Shared tail of both recovery paths: new password, fresh recovery code, all
-/// prior sessions and pending resets revoked, one new session.
-fn reset_account(
-    tx: &Transaction,
-    member: i64,
-    create_username: Option<&str>,
-    password_hash: &str,
-) -> Result<Value> {
-    let recovery = random_token()?;
-    let token = random_token()?;
-    match create_username {
-        Some(username) => tx.execute(
-            "INSERT INTO accounts(member_id, username, password_hash, recovery_hash) VALUES (?1, ?2, ?3, ?4)",
-            params![member, username, password_hash, hash(RECOVERY, &recovery)],
-        )?,
-        None => tx.execute(
-            "UPDATE accounts SET password_hash = ?1, recovery_hash = ?2 WHERE member_id = ?3",
-            params![password_hash, hash(RECOVERY, &recovery), member],
-        )?,
-    };
-    tx.execute("DELETE FROM sessions WHERE member_id = ?1", [member])?;
-    tx.execute("DELETE FROM resets WHERE member_id = ?1", [member])?;
-    insert_session(tx, &token, member)?;
-    let mut value = member_json(tx, member)?;
-    value["token"] = json!(token);
-    value["recovery_code"] = json!(recovery);
-    value["sessions_revoked"] = json!(true);
-    Ok(value)
+/// Executes `LeaveWorkspace` inside an immediate transaction, acquiring
+/// `BEGIN IMMEDIATE` BEFORE invoking `on_locked()` to take the host's
+/// `presence_gate`. Returns the guard after `tx.commit()` so post-commit
+/// reconciliation runs before releasing `presence_gate`. Also returns the
+/// member who left.
+pub(crate) fn leave_workspace_with_gate<G>(
+    db: &mut Connection,
+    session: Option<&str>,
+    client_id: &str,
+    on_locked: impl FnOnce() -> G,
+) -> Result<(i64, Value, G)> {
+    let session = session.map_or_else(|| deny(Denied::Unauthenticated), Ok)?;
+    let tx = begin(db)?;
+    let actor = authenticate(&tx, session)?;
+    let gate = on_locked();
+    let value = workspace_presence::leave(&tx, session, client_id)?;
+    tx.commit()?;
+    Ok((actor, value, gate))
+}
+
+/// Operator commands that only read from SQLite (never take a write lock).
+pub(crate) fn admin_is_read_only(command: &AdminCommand) -> bool {
+    matches!(command, AdminCommand::ListMembers)
+}
+
+/// The account commands that write nothing (checked against each handler:
+/// no insert, update or delete on their path). Used both to select a deferred
+/// WAL transaction and to route reads onto the host's dedicated read pool so
+/// waiting writers never starve them.
+pub(crate) fn is_read_only(command: &Command) -> bool {
+    matches!(command, Command::PreviewInvite { .. }) || reads_only(command)
+}
+
+/// The member commands that write nothing (checked against each handler:
+/// no insert, update or delete on their path).
+fn reads_only(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Whoami
+            | Command::ListInvites { .. }
+            | Command::ListMembers
+            | Command::ListBans
+            | Command::GetMemberAvatar { .. }
+            | Command::GetChannelIcon { .. }
+            | Command::ListChannels
+            | Command::CheckChannel { .. }
+            | Command::ListRoles
+            | Command::GetChannelOverrides { .. }
+            | Command::GetSectionOverrides { .. }
+            | Command::MyPermissions
+            | Command::ListVoiceInvites
+            | Command::ListVoiceInviteCandidates { .. }
+            | Command::ListEmojis
+            | Command::GetEmoji { .. }
+            | Command::ListSoundboard
+            | Command::GetServerIcon
+    )
+}
+
+/// The commands that can change who is in a voice room: a client's heartbeat
+/// or leaving, a session ending (sign-out, recovery, reset redemption), a
+/// member removed/kicked/banned, voice disconnect/move, or access/channel
+/// changes. After committing one of these, the host reconciles its presence
+/// announcer.
+pub(crate) fn changes_rosters(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::OnlineMembers { .. }
+            | Command::LeaveWorkspace { .. }
+            | Command::SignOut
+            | Command::ChangePassword { .. }
+            | Command::Recover { .. }
+            | Command::RedeemReset { .. }
+            | Command::KickMember { .. }
+            | Command::BanMember { .. }
+            | Command::DisconnectVoice { .. }
+            | Command::MoveVoiceMember { .. }
+            | Command::DeleteRole { .. }
+            | Command::UpdateRole { .. }
+            | Command::SetRolePermissions { .. }
+            | Command::AssignRole { .. }
+            | Command::UnassignRole { .. }
+            | Command::SetChannelOverrides { .. }
+            | Command::SetSectionOverrides { .. }
+            | Command::SetChannelSection { .. }
+            | Command::MoveChannel { .. }
+            | Command::ReorderChannels { .. }
+            | Command::DeleteChannel { .. }
+            | Command::DeleteSection { .. }
+    )
+}
+
+/// Per-request actor facts shared by the `member_command` groups.
+pub(super) struct MemberCtx {
+    pub(super) is_owner: bool,
+    pub(super) actor_perms: u64,
+    pub(super) actor_is_super: bool,
+}
+
+impl MemberCtx {
+    pub(super) fn require(&self, perm: u64) -> Result<()> {
+        if (self.actor_perms & perm) == perm {
+            Ok(())
+        } else {
+            deny(Denied::Forbidden)
+        }
+    }
 }
 
 fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command) -> Result<Value> {
     let actor_rank = rank(tx, actor)?;
     let is_owner = actor_rank == "owner";
-    let is_moderator = is_owner || actor_rank == "moderator";
-    let owner_only = || {
-        if is_owner {
-            Ok(())
-        } else {
-            deny(Denied::Forbidden)
-        }
+    let actor_perms = permissions::resolve_server_permissions(tx, actor)?;
+    let actor_is_super = is_owner || (actor_perms & PERM_ADMINISTRATOR) != 0;
+    let ctx = MemberCtx {
+        is_owner,
+        actor_perms,
+        actor_is_super,
     };
-    Ok(match command {
-        Command::SignOut => {
-            tx.execute(
-                "DELETE FROM sessions WHERE token_hash = ?1",
-                [hash(SESSION, session)],
-            )?;
-            json!({"signed_out": true})
-        }
-        Command::Whoami => {
-            let mut value = member_json(tx, actor)?;
-            value["role_ids"] = json!(ids(
-                tx,
-                "SELECT role_id FROM member_roles WHERE member_id = ?1 ORDER BY role_id",
-                actor
-            )?);
-            value
-        }
-        Command::CreateInvite {
-            expires_at,
-            max_uses,
-        } => {
-            if !is_owner && account(tx, actor)?.is_none() {
-                return deny(Denied::Forbidden);
-            }
-            let now = now();
-            if expires_at <= now {
-                return deny(Denied::InvalidInput("expires_at"));
-            }
-            if max_uses == Some(0) {
-                return deny(Denied::InvalidInput("max_uses"));
-            }
-            let token = random_token()?;
-            tx.execute(
-                "INSERT INTO invites(token_hash, creator_id, created_at, expires_at, max_uses)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![hash(INVITE, &token), actor, now, expires_at, max_uses],
-            )?;
-            json!({
-                "invite_id": tx.last_insert_rowid(),
-                "invite": token,
-                "expires_at": expires_at,
-                "max_uses": max_uses,
-            })
-        }
-        Command::ListInvites => {
-            let mut stmt = tx.prepare(
-                "SELECT id, creator_id, created_at, expires_at, max_uses, uses, revoked_at IS NOT NULL
-                 FROM invites WHERE grants_owner = 0 AND (?1 OR creator_id = ?2) ORDER BY id",
-            )?;
-            let rows = stmt
-                .query_map(params![is_moderator, actor], |r| {
-                    Ok(json!({
-                        "invite_id": r.get::<_, i64>(0)?,
-                        "creator_id": r.get::<_, Option<i64>>(1)?,
-                        "created_at": r.get::<_, i64>(2)?,
-                        "expires_at": r.get::<_, i64>(3)?,
-                        "max_uses": r.get::<_, Option<i64>>(4)?,
-                        "uses": r.get::<_, i64>(5)?,
-                        "revoked": r.get::<_, bool>(6)?,
-                    }))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            json!({"invites": rows})
-        }
-        Command::RevokeInvite { invite_id } => {
-            let creator: Option<Option<i64>> = tx
-                .query_row(
-                    "SELECT creator_id FROM invites WHERE id = ?1 AND grants_owner = 0",
-                    [invite_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(creator) = creator else {
-                return deny(Denied::NotFound);
-            };
-            if !is_moderator && creator != Some(actor) {
-                return deny(Denied::Forbidden);
-            }
-            tx.execute(
-                "UPDATE invites SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-                params![now(), invite_id],
-            )?;
-            json!({"invite_id": invite_id, "revoked": true})
-        }
-        Command::OnlineMembers {
-            client_id,
-            voice_channel,
-            takeover,
-        } => workspace_presence::heartbeat(tx, actor, session, &client_id, voice_channel, takeover)?,
-        Command::LeaveWorkspace { client_id } => {
-            workspace_presence::leave(tx, session, &client_id)?
-        }
-        Command::ListMembers => {
-            let mut role_stmt = tx.prepare(
-                "SELECT mr.member_id, r.name FROM member_roles mr
-                 JOIN roles r ON r.id = mr.role_id
-                 ORDER BY mr.member_id, r.name COLLATE NOCASE, r.id",
-            )?;
-            let mut member_roles: std::collections::HashMap<i64, Vec<String>> =
-                std::collections::HashMap::new();
-            let mut role_rows = role_stmt.query([])?;
-            while let Some(row) = role_rows.next()? {
-                member_roles
-                    .entry(row.get(0)?)
-                    .or_default()
-                    .push(row.get(1)?);
-            }
-            let mut stmt = tx.prepare(
-                "SELECT m.id, m.display_name, m.rank, a.member_id IS NOT NULL, m.joined_at, v.digest, p.bio
-                 FROM members m LEFT JOIN accounts a ON a.member_id = m.id
-                 LEFT JOIN member_avatars v ON v.member_id = m.id
-                 LEFT JOIN member_profiles p ON p.member_id = m.id
-                 WHERE m.removed_at IS NULL ORDER BY m.id",
-            )?;
-            let rows = stmt
-                .query_map([], |r| {
-                    let id = r.get::<_, i64>(0)?;
-                    let roles = member_roles.get(&id).cloned().unwrap_or_default();
-                    Ok(json!({
-                        "member_id": id,
-                        "display_name": r.get::<_, String>(1)?,
-                        "rank": r.get::<_, String>(2)?,
-                        "account": r.get::<_, bool>(3)?,
-                        "joined_at": r.get::<_, i64>(4)?,
-                        "avatar_hash": r.get::<_, Option<String>>(5)?,
-                        "bio": r.get::<_, Option<String>>(6)?,
-                        "roles": roles,
-                    }))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            json!({"members": rows})
-        }
-        Command::SetProfile {
-            display_name,
-            avatar_rgba,
-            bio,
-        } => {
-            if display_name.is_none() && avatar_rgba.is_none() && bio.is_none() {
-                return deny(Denied::InvalidInput("profile"));
-            }
-            if let Some(name) = display_name {
-                let name = clean_name(&name, NAME_MAX_CHARS, "display_name")?;
-                tx.execute(
-                    "UPDATE members SET display_name = ?1 WHERE id = ?2",
-                    params![name, actor],
-                )?;
-            }
-            if let Some(rgba) = avatar_rgba {
-                Picture::Member(actor).write(tx, &rgba)?;
-            }
-            if let Some(bio) = bio {
-                let bio = clean_bio(&bio)?;
-                if bio.is_empty() {
-                    tx.execute("DELETE FROM member_profiles WHERE member_id = ?1", [actor])?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO member_profiles(member_id, bio) VALUES (?1, ?2)
-                         ON CONFLICT(member_id) DO UPDATE SET bio = excluded.bio",
-                        params![actor, bio],
-                    )?;
-                }
-            }
-            member_json(tx, actor)?
-        }
-        Command::GetMemberAvatar { member_id } => {
-            if !active(tx, member_id)? {
-                return deny(Denied::NotFound);
-            }
-            Picture::Member(member_id).read(tx)?
-        }
-        Command::RemoveMember { member_id } => {
-            if !active(tx, member_id)? {
-                return deny(Denied::NotFound);
-            }
-            let target = rank(tx, member_id)?;
-            let allowed = match target.as_str() {
-                "owner" => false,
-                "moderator" => is_owner || member_id == actor,
-                _ => is_moderator || member_id == actor,
-            };
-            if !allowed {
-                return deny(Denied::Forbidden);
-            }
-            tx.execute(
-                "UPDATE members SET removed_at = ?1, rank = 'member' WHERE id = ?2",
-                params![now(), member_id],
-            )?;
-            tx.execute("INSERT OR IGNORE INTO removed_sessions SELECT token_hash FROM sessions WHERE member_id=?1",[member_id])?;
-            for table in [
-                "sessions",
-                "accounts",
-                "resets",
-                "member_roles",
-                "member_avatars",
-                "member_profiles",
-            ] {
-                tx.execute(
-                    &format!("DELETE FROM {table} WHERE member_id = ?1"),
-                    [member_id],
-                )?;
-            }
-            tx.execute(
-                "UPDATE invites SET revoked_at = ?1 WHERE creator_id = ?2 AND revoked_at IS NULL",
-                params![now(), member_id],
-            )?;
-            json!({"member_id": member_id, "removed": true})
-        }
-        Command::SetModerator {
-            member_id,
-            moderator,
-        } => {
-            owner_only()?;
-            if !active(tx, member_id)? {
-                return deny(Denied::NotFound);
-            }
-            if rank(tx, member_id)? == "owner" {
-                return deny(Denied::InvalidInput("member_id"));
-            }
-            tx.execute(
-                "UPDATE members SET rank = ?1 WHERE id = ?2",
-                params![if moderator { "moderator" } else { "member" }, member_id],
-            )?;
-            member_json(tx, member_id)?
-        }
-        Command::CreateRole { name } => {
-            owner_only()?;
-            let name = clean_name(&name, NAME_MAX_CHARS, "name")?;
-            let taken: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM roles WHERE name = ?1)",
-                [&name],
-                |r| r.get(0),
-            )?;
-            if taken {
-                return deny(Denied::Conflict("role_exists"));
-            }
-            tx.execute("INSERT INTO roles(name) VALUES (?1)", [&name])?;
-            json!({"role_id": tx.last_insert_rowid(), "name": name})
-        }
-        Command::DeleteRole { role_id } => {
-            owner_only()?;
-            require_row(tx, "roles", role_id)?;
-            let members = ids(
-                tx,
-                "SELECT member_id FROM member_roles WHERE role_id = ?1",
-                role_id,
-            )?;
-            let lost = access_diff(tx, &members, || {
-                tx.execute("DELETE FROM roles WHERE id = ?1", [role_id])?;
-                Ok(())
-            })?;
-            json!({"role_id": role_id, "deleted": true, "access_lost": lost})
-        }
-        Command::AssignRole { role_id, member_id } => {
-            owner_only()?;
-            require_row(tx, "roles", role_id)?;
-            if !active(tx, member_id)? {
-                return deny(Denied::NotFound);
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO member_roles(role_id, member_id) VALUES (?1, ?2)",
-                params![role_id, member_id],
-            )?;
-            json!({"role_id": role_id, "member_id": member_id, "assigned": true})
-        }
-        Command::UnassignRole { role_id, member_id } => {
-            owner_only()?;
-            let lost = access_diff(tx, &[member_id], || {
-                tx.execute(
-                    "DELETE FROM member_roles WHERE role_id = ?1 AND member_id = ?2",
-                    params![role_id, member_id],
-                )?;
-                Ok(())
-            })?;
-            json!({"role_id": role_id, "member_id": member_id, "assigned": false, "access_lost": lost})
-        }
-        Command::CreateChannel {
-            name,
-            kind,
-            private,
-            section_id,
-            icon_rgba,
-        } => {
-            owner_only()?;
-            let name = clean_name(&name, CHANNEL_NAME_MAX_CHARS, "name")?;
-            tx.execute(
-                "INSERT INTO channels(name, kind, private) VALUES (?1, ?2, ?3)",
-                params![name, kind.as_str(), private],
-            )?;
-            let id = tx.last_insert_rowid();
-            if let Some(section) = section_id {
-                set_channel_section(tx, id, Some(section))?;
-            }
-            let icon_hash = match icon_rgba {
-                Some(rgba) => Picture::Channel(id).write(tx, &rgba)?,
-                None => None,
-            };
-            json!({
-                "channel_id": id,
-                "name": name,
-                "kind": kind.as_str(),
-                "private": private,
-                "section_id": section_id,
-                "icon_hash": icon_hash,
-            })
-        }
-        Command::CreateSection { name } => {
-            owner_only()?;
-            let name = clean_name(&name, CHANNEL_NAME_MAX_CHARS, "name")?;
-            if tx.execute(
-                "INSERT INTO sections(name) VALUES (?1) ON CONFLICT(name) DO NOTHING",
-                [&name],
-            )? == 0
-            {
-                return deny(Denied::Conflict("section_exists"));
-            }
-            json!({"section_id": tx.last_insert_rowid(), "name":name})
-        }
-        Command::SetChannelSection {
-            channel_id,
-            section_id,
-        } => {
-            owner_only()?;
-            require_row(tx, "channels", channel_id)?;
-            set_channel_section(tx, channel_id, section_id)?;
-            json!({"channel_id":channel_id, "section_id":section_id})
-        }
-        Command::SetChannelIcon { channel_id, rgba } => {
-            owner_only()?;
-            require_row(tx, "channels", channel_id)?;
-            json!({"channel_id":channel_id, "icon_hash":Picture::Channel(channel_id).write(tx, &rgba)?})
-        }
-        Command::GetChannelIcon { channel_id } => {
-            let private: Option<bool> = tx
-                .query_row(
-                    "SELECT private FROM channels WHERE id=?1",
-                    [channel_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if private.is_none()
-                || (private == Some(true)
-                    && !is_owner
-                    && !private_access(tx, actor)?.contains(&channel_id))
-            {
-                return deny(Denied::NotFound);
-            }
-            Picture::Channel(channel_id).read(tx)?
-        }
-        Command::GrantChannel {
-            role_id,
-            channel_id,
-        } => {
-            owner_only()?;
-            require_row(tx, "roles", role_id)?;
-            let private: Option<bool> = tx
-                .query_row(
-                    "SELECT private FROM channels WHERE id = ?1",
-                    [channel_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match private {
-                None => return deny(Denied::NotFound),
-                Some(false) => return deny(Denied::InvalidInput("channel_id")),
-                Some(true) => {}
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO channel_grants(role_id, channel_id) VALUES (?1, ?2)",
-                params![role_id, channel_id],
-            )?;
-            json!({"role_id": role_id, "channel_id": channel_id, "granted": true})
-        }
-        Command::RevokeChannel {
-            role_id,
-            channel_id,
-        } => {
-            owner_only()?;
-            let members = ids(
-                tx,
-                "SELECT member_id FROM member_roles WHERE role_id = ?1",
-                role_id,
-            )?;
-            let lost = access_diff(tx, &members, || {
-                tx.execute(
-                    "DELETE FROM channel_grants WHERE role_id = ?1 AND channel_id = ?2",
-                    params![role_id, channel_id],
-                )?;
-                Ok(())
-            })?;
-            json!({"role_id": role_id, "channel_id": channel_id, "granted": false, "access_lost": lost})
-        }
-        Command::CheckChannel { channel_id, kind } => {
-            require_channel(tx, actor, channel_id, kind.as_str())?;
-            let private: bool = tx.query_row(
-                "SELECT private FROM channels WHERE id=?1",
-                [channel_id],
-                |r| r.get(0),
-            )?;
-            let verified_at = now();
-            json!({"member_id":actor,"channel_id":channel_id,"private":private,"verified_at_ms":verified_at*1000,
-                "offline_until_ms":private.then_some((verified_at+24*3600)*1000)})
-        }
-        Command::ListChannels => {
-            let granted = private_access(tx, actor)?;
-            let mut stmt = tx.prepare(
-                "SELECT c.id, c.name, c.kind, c.private, s.section_id, i.digest
-                FROM channels c LEFT JOIN channel_sections s ON s.channel_id = c.id
-                LEFT JOIN channel_icons i ON i.channel_id = c.id
-                WHERE c.id NOT IN (SELECT channel_id FROM dm_channels)
-                ORDER BY c.id",
-            )?;
-            let mut visible_sections = BTreeSet::new();
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, bool>(3)?,
-                        r.get::<_, Option<i64>>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let channels: Vec<Value> = rows
-                .into_iter()
-                .filter_map(|(id, name, kind, private, section_id, icon_hash)| {
-                    let accessible = !private || granted.contains(&id);
-                    (accessible || is_owner).then(|| {
-                        visible_sections.extend(section_id);
-                        json!({
-                            "channel_id": id,
-                            "name": name,
-                            "kind": kind,
-                            "private": private,
-                            "accessible": accessible,
-                            "section_id": section_id,
-                            "icon_hash": icon_hash,
-                        })
-                    })
-                })
-                .collect();
-            let mut dm_stmt = tx.prepare(
-                "SELECT d.channel_id, m.id, m.display_name, m.rank, v.digest
-                 FROM dm_channels d
-                 JOIN members m ON m.id = CASE WHEN d.member_a = ?1 THEN d.member_b ELSE d.member_a END
-                 LEFT JOIN member_avatars v ON v.member_id = m.id
-                 WHERE (d.member_a = ?1 OR d.member_b = ?1) AND m.removed_at IS NULL
-                 ORDER BY d.channel_id DESC",
-            )?;
-            let dms: Vec<Value> = dm_stmt
-                .query_map([actor], |r| {
-                    Ok(json!({
-                        "channel_id": r.get::<_, i64>(0)?,
-                        "peer_id": r.get::<_, i64>(1)?,
-                        "peer_name": r.get::<_, String>(2)?,
-                        "peer_rank": r.get::<_, String>(3)?,
-                        "peer_avatar_hash": r.get::<_, Option<String>>(4)?,
-                    }))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut stmt = tx.prepare("SELECT id, name FROM sections ORDER BY id")?;
-            let mut sections = Vec::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let id = row.get::<_, i64>(0)?;
-                if is_owner || visible_sections.contains(&id) {
-                    sections.push(json!({"section_id":id, "name":row.get::<_,String>(1)?}));
-                }
-            }
-            json!({"channels": channels, "sections": sections, "dms": dms})
-        }
-        Command::ListRoles => {
-            owner_only()?;
-            let mut stmt = tx.prepare("SELECT id, name FROM roles ORDER BY id")?;
-            let roles = stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut out = Vec::with_capacity(roles.len());
-            for (role, name) in roles {
-                out.push(json!({
-                    "role_id": role,
-                    "name": name,
-                    "member_ids": ids(tx, "SELECT member_id FROM member_roles WHERE role_id = ?1 ORDER BY member_id", role)?,
-                    "channel_ids": ids(tx, "SELECT channel_id FROM channel_grants WHERE role_id = ?1 ORDER BY channel_id", role)?,
-                }));
-            }
-            json!({"roles": out})
-        }
-        Command::OpenDm { member_id } => {
-            if member_id == actor || !active(tx, member_id)? {
-                return deny(Denied::InvalidInput("member_id"));
-            }
-            let (a, b) = (actor.min(member_id), actor.max(member_id));
-            let existing: Option<i64> = tx
-                .query_row(
-                    "SELECT channel_id FROM dm_channels WHERE member_a = ?1 AND member_b = ?2",
-                    params![a, b],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let channel_id = match existing {
-                Some(id) => id,
-                None => {
-                    tx.execute(
-                        "INSERT INTO channels(name, kind, private) VALUES (?1, 'text', 1)",
-                        [format!("dm-{a}-{b}")],
-                    )?;
-                    let id = tx.last_insert_rowid();
-                    tx.execute(
-                        "INSERT INTO dm_channels(channel_id, member_a, member_b) VALUES (?1, ?2, ?3)",
-                        params![id, a, b],
-                    )?;
-                    id
-                }
-            };
-            let (peer_name, peer_rank, peer_avatar): (String, String, Option<String>) = tx.query_row(
-                "SELECT m.display_name, m.rank, v.digest FROM members m
-                 LEFT JOIN member_avatars v ON v.member_id = m.id WHERE m.id = ?1",
-                [member_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            json!({
-                "channel_id": channel_id,
-                "peer_id": member_id,
-                "peer_name": peer_name,
-                "peer_rank": peer_rank,
-                "peer_avatar_hash": peer_avatar,
-            })
-        }
-        Command::ListEmojis => {
-            let mut stmt = tx.prepare(
-                "SELECT id, name, content_type, digest FROM server_emojis ORDER BY name COLLATE NOCASE, id",
-            )?;
-            let emojis: Vec<Value> = stmt
-                .query_map([], |r| {
-                    Ok(json!({
-                        "emoji_id": r.get::<_, i64>(0)?,
-                        "name": r.get::<_, String>(1)?,
-                        "content_type": r.get::<_, String>(2)?,
-                        "hash": r.get::<_, String>(3)?,
-                    }))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            json!({"emojis": emojis})
-        }
-        Command::CreateEmoji {
-            name,
-            content_type,
-            data_b64,
-        } => {
-            if !is_moderator {
-                return deny(Denied::Forbidden);
-            }
-            let clean = name.trim();
-            if !(2..=32).contains(&clean.len())
-                || !clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                return deny(Denied::InvalidInput("name"));
-            }
-            if !matches!(content_type.as_str(), "image/png" | "image/webp" | "image/gif") {
-                return deny(Denied::InvalidInput("content_type"));
-            }
-            let count: i64 = tx.query_row("SELECT COUNT(*) FROM server_emojis", [], |r| r.get(0))?;
-            if count >= 100 {
-                return deny(Denied::Conflict("emoji_limit"));
-            }
-            let raw = BASE64
-                .decode(data_b64.as_bytes())
-                .map_err(|_| Denied::InvalidInput("data_b64"))?;
-            if raw.is_empty() || raw.len() > 131_072 {
-                return deny(Denied::InvalidInput("data_b64"));
-            }
-            let digest: String = digest(&SHA256, &raw)
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            if tx.execute(
-                "INSERT INTO server_emojis(name, content_type, digest, data, created_by, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(name) DO NOTHING",
-                params![clean, content_type, digest, raw, actor, now()],
-            )? == 0
-            {
-                return deny(Denied::Conflict("emoji_exists"));
-            }
-            json!({
-                "emoji_id": tx.last_insert_rowid(),
-                "name": clean,
-                "content_type": content_type,
-                "hash": digest,
-            })
-        }
-        Command::DeleteEmoji { emoji_id } => {
-            if !is_moderator {
-                return deny(Denied::Forbidden);
-            }
-            if tx.execute("DELETE FROM server_emojis WHERE id = ?1", [emoji_id])? == 0 {
-                return deny(Denied::NotFound);
-            }
-            json!({"emoji_id": emoji_id, "deleted": true})
-        }
-        Command::GetEmoji { emoji_id } => {
-            let Some((name, content_type, digest, raw)) = tx
-                .query_row(
-                    "SELECT name, content_type, digest, data FROM server_emojis WHERE id = ?1",
-                    [emoji_id],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Vec<u8>>(3)?,
-                        ))
-                    },
-                )
-                .optional()?
-            else {
-                return deny(Denied::NotFound);
-            };
-            json!({
-                "emoji_id": emoji_id,
-                "name": name,
-                "content_type": content_type,
-                "hash": digest,
-                "data_b64": BASE64.encode(raw),
-            })
-        }
-        Command::ListSoundboard => {
-            let mut stmt = tx.prepare(
-                "SELECT id, name, emoji, duration_ms, volume, frame_count, size_bytes, uploaded_by, created_at
-                 FROM soundboard_clips WHERE committed = 1 ORDER BY name COLLATE NOCASE, id",
-            )?;
-            let clips: Vec<Value> = stmt
-                .query_map([], |r| {
-                    Ok(json!({
-                        "clip_id": r.get::<_, i64>(0)?,
-                        "name": r.get::<_, String>(1)?,
-                        "emoji": r.get::<_, String>(2)?,
-                        "duration_ms": r.get::<_, i64>(3)?,
-                        "volume": r.get::<_, i64>(4)?,
-                        "frame_count": r.get::<_, i64>(5)?,
-                        "size_bytes": r.get::<_, i64>(6)?,
-                        "uploaded_by": r.get::<_, Option<i64>>(7)?,
-                        "created_at": r.get::<_, i64>(8)?,
-                    }))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            json!({"clips": clips})
-        }
-        Command::BeginSoundboardUpload {
-            name,
-            emoji,
-            volume,
-            duration_ms,
-        } => {
-            let clean = clean_name(&name, 48, "name")?;
-            let icon = emoji
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.chars().count() <= 8)
-                .unwrap_or("🔊")
-                .to_owned();
-            let vol = volume.unwrap_or(100).clamp(1, 200);
-            let dur = duration_ms.unwrap_or(0) as i64;
-            // Clean up any abandoned uncommitted uploads older than 1 hour.
-            tx.execute(
-                "DELETE FROM soundboard_clips WHERE committed = 0 AND created_at < ?1",
-                [now() - 3600],
-            )?;
-            tx.execute(
-                "INSERT INTO soundboard_clips(name, emoji, duration_ms, volume, uploaded_by, created_at, committed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
-                params![clean, icon, dur, i64::from(vol), actor, now()],
-            )?;
-            json!({"clip_id": tx.last_insert_rowid(), "name": clean, "emoji": icon, "volume": vol})
-        }
-        Command::UploadSoundboardChunk {
-            clip_id,
-            chunk_index,
-            data_b64,
-        } => {
-            let owner: Option<(Option<i64>, bool)> = tx
-                .query_row(
-                    "SELECT uploaded_by, committed FROM soundboard_clips WHERE id = ?1",
-                    [clip_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((uploaded_by, committed)) = owner else {
-                return deny(Denied::NotFound);
-            };
-            if committed || uploaded_by != Some(actor) {
-                return deny(Denied::Forbidden);
-            }
-            let raw = BASE64
-                .decode(data_b64.as_bytes())
-                .map_err(|_| Denied::InvalidInput("data_b64"))?;
-            if raw.is_empty() || raw.len() > 65_536 {
-                return deny(Denied::InvalidInput("data_b64"));
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO soundboard_chunks(clip_id, chunk_index, data) VALUES (?1, ?2, ?3)",
-                params![clip_id, i64::from(chunk_index), raw],
-            )?;
-            let total: i64 = tx.query_row(
-                "SELECT COALESCE(SUM(length(data)), 0) FROM soundboard_chunks WHERE clip_id = ?1",
-                [clip_id],
-                |r| r.get(0),
-            )?;
-            tx.execute(
-                "UPDATE soundboard_clips SET size_bytes = ?1 WHERE id = ?2",
-                params![total, clip_id],
-            )?;
-            json!({"clip_id": clip_id, "chunk_index": chunk_index, "size_bytes": total})
-        }
-        Command::CommitSoundboardUpload {
-            clip_id,
-            frame_count,
-            duration_ms,
-        } => {
-            let owner: Option<(Option<i64>, bool)> = tx
-                .query_row(
-                    "SELECT uploaded_by, committed FROM soundboard_clips WHERE id = ?1",
-                    [clip_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((uploaded_by, committed)) = owner else {
-                return deny(Denied::NotFound);
-            };
-            if uploaded_by != Some(actor) && !is_moderator {
-                return deny(Denied::Forbidden);
-            }
-            if !committed {
-                let chunks: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM soundboard_chunks WHERE clip_id = ?1",
-                    [clip_id],
-                    |r| r.get(0),
-                )?;
-                if chunks == 0 || frame_count == 0 {
-                    return deny(Denied::InvalidInput("clip_id"));
-                }
-                tx.execute(
-                    "UPDATE soundboard_clips SET committed = 1, frame_count = ?1, duration_ms = ?2 WHERE id = ?3",
-                    params![i64::from(frame_count), duration_ms as i64, clip_id],
-                )?;
-            }
-            json!({"clip_id": clip_id, "committed": true, "frame_count": frame_count, "duration_ms": duration_ms})
-        }
-        Command::DeleteSoundboardClip { clip_id } => {
-            let owner: Option<Option<i64>> = tx
-                .query_row(
-                    "SELECT uploaded_by FROM soundboard_clips WHERE id = ?1",
-                    [clip_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(uploaded_by) = owner else {
-                return deny(Denied::NotFound);
-            };
-            if uploaded_by != Some(actor) && !is_moderator {
-                return deny(Denied::Forbidden);
-            }
-            tx.execute("DELETE FROM soundboard_clips WHERE id = ?1", [clip_id])?;
-            json!({"clip_id": clip_id, "deleted": true})
-        }
-        Command::PreviewInvite { .. }
-        | Command::Join { .. }
-        | Command::SignIn { .. }
-        | Command::Recover { .. }
-        | Command::RedeemReset { .. }
-        | Command::Upgrade { .. } => unreachable!("handled before authentication"),
-    })
-}
-
-// ---- helpers ----
-
-fn set_channel_section(tx: &Transaction, channel: i64, section: Option<i64>) -> Result<()> {
-    if let Some(section) = section {
-        require_row(tx, "sections", section)?;
-        tx.execute(
-            "INSERT INTO channel_sections(channel_id, section_id) VALUES (?1, ?2)
-             ON CONFLICT(channel_id) DO UPDATE SET section_id=excluded.section_id",
-            params![channel, section],
-        )?;
-    } else {
-        tx.execute(
-            "DELETE FROM channel_sections WHERE channel_id=?1",
-            [channel],
-        )?;
+    match command {
+        Command::SignOut | Command::Whoami | Command::CreateInvite { .. } | Command::ListInvites { .. } | Command::RevokeInvite { .. } | Command::OnlineMembers { .. } | Command::LeaveWorkspace { .. } | Command::ListMembers | Command::SetProfile { .. } | Command::GetMemberAvatar { .. } | Command::OpenDm { .. } => members::members_command(tx, actor, session, &ctx, command),
+        Command::KickMember { .. } | Command::BanMember { .. } | Command::UnbanMember { .. } | Command::ListBans | Command::DisconnectVoice { .. } | Command::MoveVoiceMember { .. } | Command::SetServerMute { .. } | Command::InviteToVoice { .. } | Command::DeclineVoiceInvite { .. } | Command::ListVoiceInvites | Command::ListVoiceInviteCandidates { .. } | Command::IssueReset { .. } => moderation::moderation_command(tx, actor, session, &ctx, command),
+        Command::CreateRole { .. } | Command::UpdateRole { .. } | Command::SetRolePermissions { .. } | Command::ReorderRoles { .. } | Command::DeleteRole { .. } | Command::AssignRole { .. } | Command::UnassignRole { .. } | Command::ListRoles => roles::roles_command(tx, actor, session, &ctx, command),
+        Command::GetChannelOverrides { .. } | Command::SetChannelOverrides { .. } | Command::GetSectionOverrides { .. } | Command::SetSectionOverrides { .. } | Command::MyPermissions | Command::CreateChannel { .. } | Command::RenameChannel { .. } | Command::MoveChannel { .. } | Command::ReorderChannels { .. } | Command::DeleteChannel { .. } | Command::CreateSection { .. } | Command::RenameSection { .. } | Command::ReorderSections { .. } | Command::DeleteSection { .. } | Command::SetChannelSection { .. } | Command::SetChannelIcon { .. } | Command::SetChannelTopic { .. } | Command::GetChannelIcon { .. } | Command::CheckChannel { .. } | Command::ListChannels => channels::channels_command(tx, actor, session, &ctx, command),
+        Command::ListEmojis | Command::CreateEmoji { .. } | Command::DeleteEmoji { .. } | Command::GetEmoji { .. } | Command::SetServerProfile { .. } | Command::GetServerIcon | Command::ListSoundboard | Command::BeginSoundboardUpload { .. } | Command::UploadSoundboardChunk { .. } | Command::CommitSoundboardUpload { .. } | Command::DeleteSoundboardClip { .. } => media_assets::media_assets_command(tx, actor, session, &ctx, command),
+        Command::PreviewInvite { .. } | Command::Join { .. } | Command::SignIn { .. } | Command::Recover { .. } | Command::RedeemReset { .. } | Command::Upgrade { .. } | Command::ChangePassword { .. } => unreachable!("handled before authentication"),
     }
-    Ok(())
-}
-
-/// Thumbnails travel as fixed 32x32 row-major RGBA8. Directory reads return only
-/// the SHA-256 digest so an upload does not multiply the size of every refresh.
-#[derive(Clone, Copy)]
-enum Picture {
-    Member(i64),
-    Channel(i64),
-}
-
-impl Picture {
-    fn location(self) -> (&'static str, &'static str, i64) {
-        match self {
-            Self::Member(id) => ("member_avatars", "member_id", id),
-            Self::Channel(id) => ("channel_icons", "channel_id", id),
-        }
-    }
-
-    fn write(self, tx: &Transaction, encoded: &str) -> Result<Option<String>> {
-        const SIZE: usize = 32 * 32 * 4;
-        let (table, key, id) = self.location();
-        if encoded.is_empty() {
-            tx.execute(&format!("DELETE FROM {table} WHERE {key}=?1"), [id])?;
-            return Ok(None);
-        }
-        if encoded.len() != SIZE.div_ceil(3) * 4 {
-            return deny(Denied::InvalidInput("rgba"));
-        }
-        let bytes = BASE64
-            .decode(encoded)
-            .map_err(|_| Denied::InvalidInput("rgba"))?;
-        if bytes.len() != SIZE {
-            return deny(Denied::InvalidInput("rgba"));
-        }
-        let hash = base64url(digest(&SHA256, &bytes).as_ref());
-        tx.execute(
-            &format!(
-                "INSERT INTO {table}({key}, digest, rgba) VALUES (?1, ?2, ?3)
-                ON CONFLICT({key}) DO UPDATE SET digest=excluded.digest, rgba=excluded.rgba"
-            ),
-            params![id, hash, bytes],
-        )?;
-        Ok(Some(hash))
-    }
-
-    fn read(self, tx: &Transaction) -> Result<Value> {
-        let (table, key, id) = self.location();
-        let image = tx
-            .query_row(
-                &format!("SELECT digest, rgba FROM {table} WHERE {key}=?1"),
-                [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?;
-        Ok(match image {
-            Some((hash, bytes)) => json!({"hash":hash, "rgba":BASE64.encode(bytes)}),
-            None => json!({"hash":null, "rgba":null}),
-        })
-    }
-}
-
-fn begin(db: &mut Connection) -> Result<Transaction<'_>> {
-    Ok(Transaction::new(db, TransactionBehavior::Immediate)?)
-}
-
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
-fn random_token() -> Result<String> {
-    let mut bytes = [0u8; TOKEN_BYTES];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| anyhow!("OS random number generator unavailable"))?;
-    Ok(base64url(&bytes))
-}
-
-fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
-        for i in 0..=chunk.len() {
-            out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
-        }
-    }
-    out
-}
-
-/// Bearer secrets: 43..=128 base64url characters.
-fn well_formed(secret: &str) -> bool {
-    (SECRET_MIN..=SECRET_MAX).contains(&secret.len())
-        && secret
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn hash(domain: &[u8], secret: &str) -> Vec<u8> {
-    let mut input = Vec::with_capacity(domain.len() + 1 + secret.len());
-    input.extend_from_slice(domain);
-    input.push(0);
-    input.extend_from_slice(secret.as_bytes());
-    digest(&SHA256, &input).as_ref().to_vec()
-}
-
-fn valid_username(name: &str) -> bool {
-    (USERNAME_MIN..=USERNAME_MAX).contains(&name.len())
-        && name.as_bytes()[0].is_ascii_alphanumeric()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn valid_password(password: &str) -> bool {
-    password.len() <= PASSWORD_MAX_BYTES && password.chars().count() >= PASSWORD_MIN_CHARS
-}
-
-fn clean_name(name: &str, max_chars: usize, field: &'static str) -> Result<String> {
-    let name = name.trim();
-    let count = name.chars().count();
-    if count == 0 || count > max_chars || name.chars().any(char::is_control) {
-        return deny(Denied::InvalidInput(field));
-    }
-    Ok(name.to_owned())
-}
-
-fn clean_bio(bio: &str) -> Result<String> {
-    let normalized = bio.replace("\r\n", "\n").replace('\r', "\n");
-    let trimmed = normalized.trim();
-    if trimmed.chars().count() > BIO_MAX_CHARS
-        || trimmed.chars().any(|c| c.is_control() && c != '\n')
-    {
-        return deny(Denied::InvalidInput("bio"));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn hash_password(password: &str) -> Result<String> {
-    let mut salt = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut salt)
-        .map_err(|_| anyhow!("OS random number generator unavailable"))?;
-    let salt = SaltString::encode_b64(&salt).map_err(|_| anyhow!("salt encoding failed"))?;
-    Ok(Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|_| anyhow!("password hashing failed"))?
-        .to_string())
-}
-
-fn verify_password(password: &str, stored: &str) -> bool {
-    PasswordHash::new(stored).is_ok_and(|parsed| {
-        Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok()
-    })
-}
-
-/// Equalizes the cost of unknown-username sign-ins.
-fn dummy_hash() -> &'static str {
-    static DUMMY: OnceLock<String> = OnceLock::new();
-    DUMMY.get_or_init(|| hash_password("noise-dummy-password").unwrap_or_default())
-}
-
-fn insert_session(tx: &Transaction, token: &str, member: i64) -> Result<()> {
-    tx.execute(
-        "INSERT INTO sessions(token_hash, member_id, created_at) VALUES (?1, ?2, ?3)",
-        params![hash(SESSION, token), member, now()],
-    )?;
-    Ok(())
-}
-
-fn active(db: &Connection, member: i64) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM members WHERE id = ?1 AND removed_at IS NULL)",
-        [member],
-        |r| r.get(0),
-    )?)
-}
-
-fn rank(db: &Connection, member: i64) -> Result<String> {
-    Ok(
-        db.query_row("SELECT rank FROM members WHERE id = ?1", [member], |r| {
-            r.get(0)
-        })?,
-    )
-}
-
-fn account(db: &Connection, member: i64) -> Result<Option<(String, String)>> {
-    Ok(db
-        .query_row(
-            "SELECT username, password_hash FROM accounts WHERE member_id = ?1",
-            [member],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
-}
-
-fn require_row(db: &Connection, table: &str, id: i64) -> Result<()> {
-    let exists: bool = db.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)"),
-        [id],
-        |r| r.get(0),
-    )?;
-    if exists {
-        Ok(())
-    } else {
-        deny(Denied::NotFound)
-    }
-}
-
-fn ids(db: &Connection, sql: &str, arg: i64) -> Result<Vec<i64>> {
-    let mut stmt = db.prepare(sql)?;
-    let rows = stmt
-        .query_map([arg], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    Ok(rows)
-}
-
-fn private_access(db: &Connection, member: i64) -> Result<BTreeSet<i64>> {
-    Ok(ids(
-        db,
-        "SELECT DISTINCT g.channel_id FROM member_roles mr
-         JOIN channel_grants g ON g.role_id = mr.role_id WHERE mr.member_id = ?1",
-        member,
-    )?
-    .into_iter()
-    .collect())
-}
-
-/// Apply `change` and report private channels each member can no longer
-/// access, so the host can end their live subscriptions.
-fn access_diff(
-    db: &Connection,
-    members: &[i64],
-    change: impl FnOnce() -> Result<()>,
-) -> Result<Vec<Value>> {
-    let before = members
-        .iter()
-        .map(|&m| private_access(db, m).map(|set| (m, set)))
-        .collect::<Result<Vec<_>>>()?;
-    change()?;
-    let mut lost = Vec::new();
-    for (member, channels) in before {
-        let after = private_access(db, member)?;
-        for channel in channels.difference(&after) {
-            db.execute(
-                "UPDATE workspace_presence SET voice_channel=NULL WHERE voice_channel=?1
-                 AND token_hash IN (SELECT token_hash FROM sessions WHERE member_id=?2)",
-                params![channel, member],
-            )?;
-            lost.push(json!({"member_id": member, "channel_id": channel}));
-        }
-    }
-    Ok(lost)
-}
-
-fn member_json(db: &Connection, member: i64) -> Result<Value> {
-    let (display_name, rank, username, avatar_hash, bio, joined_at) = db.query_row(
-        "SELECT m.display_name, m.rank, a.username, v.digest, p.bio, m.joined_at FROM members m
-         LEFT JOIN accounts a ON a.member_id = m.id
-         LEFT JOIN member_avatars v ON v.member_id = m.id
-         LEFT JOIN member_profiles p ON p.member_id = m.id WHERE m.id = ?1",
-        [member],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
-            ))
-        },
-    )?;
-    Ok(json!({
-        "member_id": member,
-        "display_name": display_name,
-        "rank": rank,
-        "username": username,
-        "avatar_hash": avatar_hash,
-        "bio": bio,
-        "joined_at": joined_at,
-    }))
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct SoundboardClipMeta {
-    pub name: String,
-    pub emoji: String,
-    pub duration_ms: u64,
-    pub volume: u8,
-    pub chunk_count: u32,
-}
-
-pub(crate) fn load_soundboard_clip(db: &Connection, clip_id: i64) -> Result<SoundboardClipMeta> {
-    let row = db
-        .query_row(
-            "SELECT name, emoji, duration_ms, volume,
-                    (SELECT COUNT(*) FROM soundboard_chunks WHERE clip_id = soundboard_clips.id)
-             FROM soundboard_clips WHERE id = ?1 AND committed = 1",
-            [clip_id],
-            |r| {
-                Ok(SoundboardClipMeta {
-                    name: r.get(0)?,
-                    emoji: r.get(1)?,
-                    duration_ms: r.get::<_, i64>(2)?.max(0) as u64,
-                    volume: r.get::<_, i64>(3)?.clamp(1, 200) as u8,
-                    chunk_count: r.get::<_, i64>(4)?.max(0) as u32,
-                })
-            },
-        )
-        .optional()?;
-    row.ok_or_else(|| Denied::NotFound.into())
-}
-
-pub(crate) fn load_soundboard_chunk(
-    db: &Connection,
-    clip_id: i64,
-    chunk_index: u32,
-) -> Result<Option<Vec<u8>>> {
-    Ok(db
-        .query_row(
-            "SELECT data FROM soundboard_chunks WHERE clip_id = ?1 AND chunk_index = ?2",
-            params![clip_id, i64::from(chunk_index)],
-            |r| r.get(0),
-        )
-        .optional()?)
-}
-
-pub(crate) fn is_moderator_or_owner(db: &Connection, member: i64) -> Result<bool> {
-    let rank: Option<String> = db
-        .query_row(
-            "SELECT rank FROM members WHERE id = ?1 AND removed_at IS NULL",
-            [member],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(matches!(rank.as_deref(), Some("owner" | "moderator")))
 }

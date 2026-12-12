@@ -10,7 +10,7 @@
 //! current. The compositor retains that primary context itself, so `Drop` can
 //! make it current again and free every device allocation from any thread.
 
-use super::{HdrScene, MARKER_CELLS, PATCH_COUNT, bounce_even_coord, marker_word};
+use super::{HdrScene, MARKER_CELLS, PATCH_COUNT, bounce_even_coord, marker_word, scroll_offset};
 use anyhow::{Result, ensure};
 use mini_cuda::{CUcontext, CUdeviceptr, CUfunction, CUmodule, CUresult, DriverApi};
 use std::{ffi::c_void, ptr};
@@ -96,18 +96,6 @@ pub(crate) struct GpuScene {
     scene: u8,
     width: usize,
     height: usize,
-}
-
-/// Same arithmetic as `HdrScene::scroll_offset` (the bit-exact test pins it).
-fn scroll_offset(scene: u8, seq: u32, w: usize, h: usize) -> (usize, usize) {
-    let seq = seq as usize;
-    if scene == 1 {
-        (((seq % w) * 8) % w, ((seq % h) * 6) % h)
-    } else {
-        let raw_x = ((seq % w) * 10) % w;
-        let scroll_x = if raw_x == 0 { 0 } else { w - raw_x };
-        (scroll_x, ((seq % h) * 8) % h)
-    }
 }
 
 impl GpuScene {

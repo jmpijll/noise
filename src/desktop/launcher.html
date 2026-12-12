@@ -6,6 +6,7 @@
 <title>Noise — Servers</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #141518;
     --surface: #1b1d22;
     --surface-hover: #23262d;
@@ -37,10 +38,8 @@
   .brand {
     display: flex; align-items: center; gap: 12px; margin-bottom: 20px;
   }
-  .logo {
-    width: 40px; height: 40px; border-radius: 10px; background: var(--accent);
-    display: grid; place-items: center; flex: none;
-  }
+  .logo { width: 40px; height: 40px; flex: none; }
+  .wordmark { display: block; width: auto; height: 22px; margin: 2px 0 4px; }
   .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
   .brand p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
   .section-label {
@@ -54,7 +53,9 @@
     font: inherit; outline: none; transition: border-color 140ms ease;
   }
   input[type="text"]:focus { border-color: var(--accent); }
-  input[type="text"]::placeholder { color: #676e7f; }
+  input[type="text"]:focus-visible,
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input[type="text"]::placeholder { color: #8890a4; }
   button {
     font: inherit; font-weight: 600; border-radius: 10px; border: 1px solid transparent;
     cursor: pointer; padding: 9px 14px; transition: background 140ms ease, transform 80ms ease, border-color 140ms ease;
@@ -64,6 +65,8 @@
   .btn-primary:hover { background: var(--accent-hover); }
   .btn-ghost { background: transparent; color: var(--muted); border-color: var(--border); padding: 7px 11px; font-size: 12.5px; }
   .btn-ghost:hover { background: var(--surface-hover); color: var(--text); }
+  .back { margin-left: auto; align-self: flex-start; max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .server-state { color: var(--accent); }
   .btn-danger { background: transparent; color: var(--muted); padding: 6px 8px; font-size: 12px; }
   .btn-danger:hover { color: var(--danger); background: rgba(240, 110, 110, 0.1); }
   .servers { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
@@ -86,6 +89,15 @@
     color: #ffc2c2; display: none;
   }
   .error.show { display: block; }
+  .notice {
+    margin-top: 12px; padding: 10px 12px; border-radius: 10px; font-size: 12.5px;
+    background: rgba(245, 184, 115, 0.1); border: 1px solid rgba(245, 184, 115, 0.35); color: var(--text);
+  }
+  .notice strong { display: block; margin-bottom: 2px; }
+  .notice .detail { color: var(--muted); word-break: break-word; }
+  .notice .actions { display: flex; gap: 8px; margin-top: 8px; }
+  .server-state.failed { color: var(--danger); }
+  .update-note { margin-top: 6px; font-size: 11.5px; color: var(--muted); text-align: right; }
   .foot {
     margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between;
@@ -97,33 +109,44 @@
 <div class="wrap">
   <div class="card">
     <div class="brand">
-      <div class="logo" aria-hidden="true">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-          <rect x="4" y="6" width="3.4" height="12" rx="1.7" fill="#141518" transform="skewX(-8)"/>
-          <rect x="10.3" y="4" width="3.4" height="16" rx="1.7" fill="#141518" transform="skewX(-8)"/>
-          <rect x="16.6" y="7" width="3.4" height="10" rx="1.7" fill="#141518" transform="skewX(-8)"/>
-        </svg>
-      </div>
+      <svg class="logo" aria-hidden="true" viewBox="0 0 64 64" width="40" height="40">
+        <rect width="64" height="64" rx="15" fill="#ffb562"/>
+        <g fill="#241b17">
+          <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+          <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+        </g>
+      </svg>
       <div>
-        <h1>Noise Desktop</h1>
+        <h1><svg class="wordmark" role="img" aria-label="Noise" viewBox="0 0 1450 405" height="22">
+          <g fill="currentColor" fill-rule="evenodd">
+            <path d="m4 399 70-225c12-37 33-55 70-55h178c40 0 62 29 53 68l-55 212H211l50-185c2-9-1-13-10-13h-68c-14 0-22 6-26 20l-49 178Z"/>
+            <path d="M432 399c-52 0-83-37-70-89l30-111c14-51 44-80 94-80h143c47 0 74 35 62 82l-33 123c-13 47-43 75-89 75Zm44-88h73c13 0 21-7 25-21l17-65c4-16-3-24-18-24h-69c-15 0-23 8-27 22l-17 66c-4 14 2 22 16 22Z"/>
+            <path d="m665 399 69-280h96l-69 280Zm74-345 67-47 47 45-68 49Z"/>
+            <path d="m778 399 61-84h151c9 0 12-10 4-12l-126-24c-38-7-51-28-43-64l6-24c11-47 39-72 84-72h224l-47 77H939c-8 0-12 11-3 13l124 23c37 7 50 31 41 65l-8 34c-12 46-40 68-86 68Z"/>
+            <path d="M1161 399c-42 0-66-31-56-73l36-138c12-45 39-69 82-69h155c44 0 68 29 57 73l-15 60c-2 7-5 10-13 12l-192 36c-8 1-10 15-1 15h202l-55 84Zm65-166 98-18c7-1 9-4 10-10l1-5c1-5-1-8-7-8h-69c-14 0-21 6-25 18Z"/>
+          </g>
+        </svg></h1>
         <p>Connect to a Noise server or paste an invite link</p>
       </div>
+      <button id="back" type="button" class="btn-ghost back" hidden></button>
     </div>
 
     <div class="section-label">Connect to Server</div>
     <form id="add-form" class="add-form">
-      <input id="server-input" type="text" placeholder="noise.example.com or invite link…" autocomplete="off" spellcheck="false" autofocus>
+      <input id="server-input" type="text" aria-label="Server address" placeholder="noise.example.com or invite link…" autocomplete="off" spellcheck="false" autofocus>
       <button type="submit" class="btn-primary">Connect</button>
     </form>
-    <div id="error" class="error"></div>
+    <div id="error" class="error" role="alert"></div>
+    <div id="notices" aria-live="polite"></div>
 
     <div class="section-label">Saved Servers</div>
     <div id="servers" class="servers"></div>
 
     <div class="foot">
-      <span id="version">Noise Desktop</span>
+      <span id="version">Noise</span>
       <button id="check-update" type="button" class="btn-ghost">Check for updates</button>
     </div>
+    <div id="update-note" class="update-note" hidden></div>
   </div>
 </div>
 
@@ -136,18 +159,83 @@
   const errEl = document.getElementById('error');
   const verEl = document.getElementById('version');
   const updBtn = document.getElementById('check-update');
+  const backBtn = document.getElementById('back');
+  const noticesEl = document.getElementById('notices');
+  const updNote = document.getElementById('update-note');
+  const originOf = (url) => { try { return new URL(url).origin; } catch { return url; } };
+  let back = null;
 
   function showError(msg) {
     errEl.textContent = msg || '';
     errEl.classList.toggle('show', Boolean(msg));
   }
 
+  // A notice: a title, a detail line and buttons ([label, action]).
+  function notice(title, detail, actions) {
+    const box = document.createElement('div');
+    box.className = 'notice';
+    box.setAttribute('role', 'status');
+    const strong = document.createElement('strong');
+    strong.textContent = title;
+    const text = document.createElement('div');
+    text.className = 'detail';
+    text.textContent = detail;
+    box.append(strong, text);
+    if (actions.length) {
+      const row = document.createElement('div');
+      row.className = 'actions';
+      for (const [label, action, primary] of actions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = primary ? 'btn-primary' : 'btn-ghost';
+        btn.textContent = label;
+        btn.onclick = async () => {
+          showError('');
+          btn.disabled = true;
+          try { await action(); } catch (err) { showError(String(err.message || err)); } finally { btn.disabled = false; }
+        };
+        row.append(btn);
+      }
+      box.append(row);
+    }
+    noticesEl.append(box);
+  }
+
+  // Saved settings that could not be read or saved, and open servers whose
+  // page did not load: Retry, or pick another server below.
+  function renderNotices(state) {
+    noticesEl.textContent = '';
+    const problem = state.settingsProblem;
+    if (problem && problem.detail) {
+      const where = problem.preserved ? ' Original: ' + problem.preserved : '';
+      notice(problem.savingPaused ? 'Saving paused' : problem.kind === 'save-failed' ? 'Settings not saved' : 'Settings recovered', problem.detail + where, []);
+    }
+    for (const p of state.loadProblems || []) {
+      const when = p.retrying ? 'Retrying now…'
+        : p.retryIn != null ? 'Retrying automatically in ' + p.retryIn + ' s.'
+        : p.automatic ? 'Automatic retries stopped; choose Retry now.' : 'Choose Retry now once the server is fixed.';
+      notice('Could not open ' + (p.name || p.url), [p.message, when].filter(Boolean).join(' '), [
+        ['Retry now', () => desktop.invoke('retryServer', { url: p.url }).then(refresh), true],
+      ]);
+    }
+  }
+
   async function refresh() {
     if (!desktop) return;
     const state = await desktop.getState();
     verEl.textContent = 'Noise v' + (state.version || '');
+    renderNotices(state);
+    const failed = new Set((state.loadProblems || []).map((p) => originOf(p.url)));
     listEl.textContent = '';
     const servers = state.servers || [];
+    // Servers open in Noise stay online while this page is shown; Back
+    // returns to the one shown last.
+    const open = new Map((state.openServers || []).map((s) => [originOf(s.url), s]));
+    const last = (state.openServers || []).at(-1);
+    const lastSaved = last && servers.find((s) => originOf(s.url) === originOf(last.url));
+    back = last ? last.url : null;
+    backBtn.hidden = !last;
+    backBtn.textContent = last ? '← Back to ' + ((lastSaved && lastSaved.name) || new URL(last.url).host) : '';
     if (!servers.length) {
       const empty = document.createElement('div');
       empty.className = 'empty';
@@ -166,6 +254,15 @@
       const url = document.createElement('div');
       url.className = 'server-url';
       url.textContent = s.url;
+      const now = open.get(originOf(s.url));
+      if (now) {
+        const tag = document.createElement('span');
+        tag.className = 'server-state';
+        const down = failed.has(originOf(s.url));
+        tag.className = down ? 'server-state failed' : 'server-state';
+        tag.textContent = down ? ' · Could not open' : now.sharing ? ' · Sharing screen' : now.voice ? ' · In voice' : ' · Online';
+        url.append(tag);
+      }
       main.append(name, url);
       main.onclick = async () => {
         showError('');
@@ -181,16 +278,26 @@
       rmBtn.type = 'button';
       rmBtn.className = 'btn-danger';
       rmBtn.title = 'Remove server';
+      rmBtn.setAttribute('aria-label', 'Remove ' + (s.name || s.url));
       rmBtn.textContent = '✕';
       rmBtn.onclick = async (e) => {
         e.stopPropagation();
-        await desktop.removeServer(s.url);
+        showError('');
+        try { await desktop.removeServer(s.url); } catch (err) { showError(String(err.message || err)); }
         await refresh();
       };
       row.append(main, openBtn, rmBtn);
       listEl.appendChild(row);
     }
   }
+
+  const goBack = async () => {
+    if (!back) return;
+    try { await desktop.openServer(back); } catch (err) { showError(String(err.message || err)); }
+  };
+  backBtn.addEventListener('click', goBack);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !e.defaultPrevented) goBack(); });
+  window.addEventListener('noise-desktop-servers', () => { refresh().catch(() => {}); });
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -204,17 +311,26 @@
     }
   });
 
+  let updateUrl = null;
   updBtn.addEventListener('click', async () => {
+    if (updateUrl) {
+      desktop.openExternal(updateUrl);
+      return;
+    }
     updBtn.disabled = true;
     updBtn.textContent = 'Checking…';
     try {
       const res = await desktop.checkUpdates();
-      if (res.updateAvailable) {
-        updBtn.textContent = 'Download v' + res.latest;
-        updBtn.onclick = () => desktop.openExternal(res.url);
+      if (res.updateAvailable && res.url) {
+        updateUrl = res.url;
+        updBtn.textContent = 'Download v' + res.latest + (res.source === 'host' ? ' from your server' : '');
       } else {
         updBtn.textContent = 'Up to date (v' + res.current + ')';
       }
+      // Where the answer came from (RC9 audit 7): GitHub does not list a
+      // release candidate shared only by a server's host.
+      updNote.textContent = res.note || '';
+      updNote.hidden = !res.note;
     } catch (e) {
       updBtn.textContent = 'Check failed';
       showError(String(e.message || e));

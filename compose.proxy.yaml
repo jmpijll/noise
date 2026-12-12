@@ -1,0 +1,15 @@
+# Optional Nginx Proxy Manager overlay. Set NOISE_PROXY_NETWORK to the
+# existing user-defined network also joined by the proxy in its own stack.
+services:
+  server:
+    environment:
+      NOISE_COMPOSE_PROXY: "1"
+    networks:
+      default: {}
+      proxy:
+        aliases:
+          - noise-server
+networks:
+  proxy:
+    external: true
+    name: ${NOISE_PROXY_NETWORK:?Set the shared reverse proxy network name}

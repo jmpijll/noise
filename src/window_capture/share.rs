@@ -1,4 +1,5 @@
-//! Publish an item chosen in the Windows picker on a signed-in media session.
+//! Publish an item chosen in the Windows picker (or the Windows app's own
+//! catalogue) on a signed-in media session, with live changes (`publish_live`).
 use std::{
     sync::{
         Arc,
@@ -15,7 +16,10 @@ use tokio::{
     time::Instant,
 };
 
-use super::selected::{CaptureEvent, SelectedSource};
+use super::{
+    live::{self, Failure, LiveVideo, Readiness},
+    selected::{CaptureEvent, SelectedCapture, SelectedEncoder, SelectedSource},
+};
 use crate::{
     client::{
         Login,
@@ -39,21 +43,6 @@ pub struct ShareSettings {
     pub color: CaptureColor,
 }
 
-impl ShareSettings {
-    fn format(self, size: (u32, u32)) -> Result<VideoFormat> {
-        let (width, height) = super::resize::fitted_size(size)?;
-        Ok(VideoFormat {
-            width: width.try_into()?,
-            height: height.try_into()?,
-            fps: self.fps,
-            color: match self.color {
-                CaptureColor::Sdr => VideoColor::Sdr,
-                CaptureColor::Hdr => VideoColor::Hdr,
-            },
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShareRateMode {
     #[default]
@@ -66,17 +55,21 @@ pub struct ShareRateStatus {
     pub requested_kbps: u32,
     pub host_grant_kbps: u32,
     pub effective_kbps: u32,
+    pub viewer_ceiling_kbps: Option<u32>,
+    pub uplink_ceiling_kbps: u32,
     pub sender_uplink_limited: bool,
 }
 
 impl ShareRateStatus {
-    fn from_rates(mode: ShareRateMode, requested: u32, host: u32, uplink: u32) -> Self {
+    pub fn from_rates(mode: ShareRateMode, requested: u32, host: u32, uplink: u32, viewer: Option<u32>) -> Self {
         let grant = host.min(requested);
         Self {
             requested_kbps: requested,
             host_grant_kbps: grant,
+            viewer_ceiling_kbps: viewer,
+            uplink_ceiling_kbps: uplink,
             effective_kbps: match mode {
-                ShareRateMode::Auto => uplink.min(grant),
+                ShareRateMode::Auto => uplink.min(grant).min(viewer.unwrap_or(u32::MAX)),
                 ShareRateMode::Manual => grant,
             },
             sender_uplink_limited: grant > 0 && uplink < grant,
@@ -89,7 +82,8 @@ pub struct ShareRateControl {
     pub mode: ShareRateMode,
     /// Optional subscriber for active encoder targets and a sender uplink warning.
     pub status: Option<watch::Sender<ShareRateStatus>>,
-    /// Signal that WGC delivered the first picture to the initialized GPU pipeline.
+    /// Signal that the first picture WGC delivered encoded to usable output
+    /// (a non-empty keyframe), not only that it reached the GPU pipeline.
     pub ready: Option<tokio::sync::oneshot::Sender<()>>,
     /// Identify the selected video to a same-session process-audio publisher.
     pub publication: Option<tokio::sync::oneshot::Sender<crate::client::playback::Publication>>,
@@ -126,12 +120,59 @@ struct Unit {
 enum Output {
     Format(VideoFormat),
     Frame(Unit),
+    /// Committed live change `seq` switched here: reported to the helper
+    /// ([`live::Event::Committed`]) once the format before it was
+    /// acknowledged and every earlier picture completed.
+    Switched(u64),
 }
 
 struct CloseConnection(quinn::Connection);
 impl Drop for CloseConnection {
     fn drop(&mut self) {
         self.0.close(0u8.into(), b"end of selected share");
+    }
+}
+
+/// The live-change link between the capture helper and the capture worker
+/// (see [`super::live`]).
+pub struct LiveLink {
+    pub commands: std::sync::mpsc::Receiver<live::Command<SelectedSource>>,
+    pub events: mpsc::UnboundedSender<live::Event>,
+}
+
+/// How a share starts and what may change while it is live.
+pub struct LiveOptions {
+    /// Frame rate and bitrate must equal the [`ShareSettings`]; the rate
+    /// mode replaces [`ShareRateControl::mode`].
+    pub video: LiveVideo,
+    /// Changes and measurements; without it the share keeps its start
+    /// settings and reports nothing.
+    pub link: Option<LiveLink>,
+    /// Read back a small JPEG of the encoded picture with the measurements
+    /// (SDR only).
+    pub preview: bool,
+    /// Reserve this track for the share's audio with the video join (a
+    /// streaming host), audio Off included. `None` joins video only.
+    pub audio_lane: Option<u8>,
+}
+
+/// The rate the user asked for, as the worker last applied it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Wanted {
+    requested_kbps: u32,
+    mode: ShareRateMode,
+}
+
+impl Wanted {
+    fn of(video: &LiveVideo) -> Self {
+        Self {
+            requested_kbps: video.requested_kbps,
+            mode: if video.manual {
+                ShareRateMode::Manual
+            } else {
+                ShareRateMode::Auto
+            },
+        }
     }
 }
 
@@ -166,48 +207,112 @@ impl SelectedSource {
         channel: i64,
         track: u8,
         settings: ShareSettings,
+        stop: watch::Receiver<bool>,
+        control: ShareRateControl,
+    ) -> Result<ShareReport> {
+        let video = LiveVideo {
+            fps: settings.fps,
+            requested_kbps: settings.requested_kbps,
+            manual: control.mode == ShareRateMode::Manual,
+            // The fitted size's short side never exceeds 2160: no cap.
+            resolution: 2160,
+            // Windows' default for a capture session.
+            cursor: true,
+            maintain_fps: true,
+        };
+        let live = LiveOptions {
+            video,
+            link: None,
+            preview: false,
+            audio_lane: None,
+        };
+        self.publish_live(login, channel, track, settings, stop, control, live)
+            .await
+    }
+
+    /// [`Self::publish_with_control`] with a requested resolution, cursor
+    /// and "Maintain frame rate", and live changes of the source, frame rate,
+    /// resolution, bitrate and rate mode on the same publication (`live`).
+    /// The colour (and so the codec profile) is fixed for the publication.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_live(
+        &self,
+        login: &Login,
+        channel: i64,
+        track: u8,
+        settings: ShareSettings,
         mut stop: watch::Receiver<bool>,
         mut control: ShareRateControl,
+        live: LiveOptions,
     ) -> Result<ShareReport> {
         ensure!(
             (1..=120).contains(&settings.fps) && (1..=1_000_000).contains(&settings.requested_kbps),
             "invalid share rate"
         );
+        ensure!(
+            live.video.valid()
+                && live.video.fps == settings.fps
+                && live.video.requested_kbps == settings.requested_kbps,
+            "invalid live share settings"
+        );
         let mut report = ShareReport::default();
         if *stop.borrow() || stop.has_changed().is_err() {
             return Ok(report);
         }
-        let format = settings.format(self.size()?)?;
-        let join = Av1Publisher::join(login, channel, track, format, true);
+        let format = video_format(self.size()?, &live.video, settings.color)?;
+        let join = Av1Publisher::join_with_lane(login, channel, track, format, true, live.audio_lane);
         let publisher = tokio::select! {
             _ = stop.wait_for(|v| *v) => return Ok(report),
             joined = join => Arc::new(joined?),
         };
         let close = CloseConnection(publisher.connection.clone());
-        if let (Some(tx), Some(publication)) = (control.publication.take(), publisher.publication()) {
+        // Hosts that bind a generation also take live format updates.
+        let publication = publisher.publication();
+        let formats = publication.is_some();
+        let fps_formats = publisher.fps_updates;
+        if let (Some(tx), Some(publication)) = (control.publication.take(), publication) {
             let _ = tx.send(publication);
         }
         let granted = control::video_target(&publisher.connection, settings.requested_kbps).await?;
         let (rate_tx, rate_rx) = watch::channel(granted);
         let (grant_tx, mut grant_rx) = watch::channel(granted);
+        let (wanted_tx, mut wanted) = watch::channel(Wanted::of(&live.video));
         let idr = Arc::new(AtomicBool::new(true));
         let mut controls = JoinSet::new();
+        let (hint_tx, mut hint_rx) = watch::channel(None);
+        if publisher.viewer_feedback {
+            controls.spawn(downstream(publisher.clone(), hint_tx, grant_rx.clone()));
+        }
         controls.spawn(feedback(
             publisher.clone(),
-            settings.requested_kbps,
+            wanted.clone(),
             grant_tx,
             idr.clone(),
         ));
         let (tx, mut rx) = mpsc::channel(2);
-        let source = self.clone();
-        let request = idr.clone();
-        let ready = control.ready.take();
-        let worker = tokio::task::spawn_blocking(move || {
-            produce(source, settings, format, rate_rx, request, tx, ready)
-        });
+        let switch_events = live.link.as_ref().map(|l| l.events.clone());
+        let worker = Worker {
+            source: self.clone(),
+            color: settings.color,
+            video: live.video,
+            published: format,
+            formats,
+            fps_formats,
+            rate: rate_rx,
+            wanted: wanted_tx,
+            idr: idr.clone(),
+            tx,
+            ready: control.ready.take(),
+            link: live.link,
+            preview: live.preview,
+        };
+        let worker = tokio::task::spawn_blocking(move || produce(worker));
         let mut sends = JoinSet::new();
         let mut uplink = Uplink::default();
+        let mut recovery = ViewerRecovery::default();
         let mut pending_format = None;
+        let mut pending_switch = None;
+        let mut wanted_open = true;
         let running: Result<()> = async {
             loop {
                 // All older units have completed or timed out before the format
@@ -220,11 +325,30 @@ impl SelectedSource {
                     }
                     report.size_changes += 1;
                 }
+                // A committed change lands once the host has its format and
+                // the pictures before it are done: the app then sends the
+                // title, never ahead of the picture.
+                if sends.is_empty() && pending_format.is_none() && let Some(seq) = pending_switch.take()
+                    && let Some(events) = &switch_events
+                {
+                    let _ = events.send(live::Event::Committed { seq });
+                }
                 let host_grant = *grant_rx.borrow_and_update();
-                let status = ShareRateStatus::from_rates(control.mode, settings.requested_kbps,
-                    host_grant, uplink.effective(host_grant));
+                let want = *wanted.borrow_and_update();
+                let status = ShareRateStatus::from_rates(want.mode, want.requested_kbps,
+                    host_grant, uplink.effective(host_grant), *hint_rx.borrow_and_update());
+                // An Auto viewer cap reduces the offered load. Compare ACKs
+                // against that offered budget, not the larger host grant.
+                let offered = if want.mode == ShareRateMode::Auto {
+                    host_grant.min(status.viewer_ceiling_kbps.unwrap_or(u32::MAX))
+                } else {
+                    host_grant
+                };
                 if *rate_tx.borrow() != status.effective_kbps {
                     rate_tx.send_replace(status.effective_kbps);
+                }
+                if recovery.request(Instant::now(), want.mode, status) {
+                    idr.store(true, Ordering::Release);
                 }
                 if let Some(updates) = &control.status {
                     updates.send_if_modified(|previous| {
@@ -234,7 +358,9 @@ impl SelectedSource {
                     });
                 }
                 tokio::select! {
+                    changed = hint_rx.changed(), if publisher.viewer_feedback => changed.context("viewer feedback ended")?,
                     changed = grant_rx.changed() => changed.context("host allocation subscription ended")?,
+                    changed = wanted.changed(), if wanted_open => wanted_open = changed.is_ok(),
                     _ = stop.wait_for(|v| *v) => break,
                     reason = publisher.connection.closed() => bail!("media session ended: {reason}"),
                     Some(status) = controls.join_next() => {
@@ -243,7 +369,7 @@ impl SelectedSource {
                     }
                     Some(done) = sends.join_next() => {
                         let (keyframe, started, bytes, ack, submitted_grant) = done?;
-                        if submitted_grant == *grant_rx.borrow() {
+                        if submitted_grant == offered && host_grant == *grant_rx.borrow() {
                             uplink.confirmed(submitted_grant, started, Instant::now(), bytes, ack);
                         }
                         if ack.is_some() {
@@ -254,23 +380,30 @@ impl SelectedSource {
                             idr.store(true, Ordering::Release);
                         }
                     }
-                    output = rx.recv(), if pending_format.is_none() && sends.len() < 16 => {
+                    output = rx.recv(), if pending_format.is_none() && pending_switch.is_none() && sends.len() < 16 => {
                         let unit = match output {
                             Some(Output::Frame(unit)) => unit,
                             Some(Output::Format(next)) => {
                                 pending_format = Some(next);
                                 continue;
                             }
+                            Some(Output::Switched(seq)) => {
+                                pending_switch = Some(seq);
+                                continue;
+                            }
                             None => break,
                         };
+                        if unit.keyframe {
+                            recovery.pending = None;
+                        }
                         let publisher = publisher.clone();
                         let started = Instant::now();
-                        uplink.submitting(host_grant, started, sends.len());
+                        uplink.submitting(offered, started, sends.len());
                         sends.spawn(async move {
                             let size = unit.bytes.len() + crate::rtc::media::VIDEO_HEADER;
                             let ack = publisher.send_confirmed(unit.sequence, unit.timestamp,
                                 unit.keyframe, &unit.bytes, unit.deadline).await.ok();
-                            (unit.keyframe, started, size, ack, host_grant)
+                            (unit.keyframe, started, size, ack, offered)
                         });
                     }
                 }
@@ -300,39 +433,262 @@ impl SelectedSource {
     }
 }
 
+/// After a substantial viewer-side cut the previous prediction chain may
+/// already be lost. Give queued packets time to drain, then refresh once
+/// at the reduced rate rather than waiting up to a full GOP for a reference.
+#[derive(Default)]
+pub struct ViewerRecovery {
+    previous: Option<ShareRateStatus>,
+    // First step in a cluster of reductions from the same viewer cap.
+    falling: Option<(Instant, u32)>,
+    pending: Option<Instant>,
+    last_request: Option<Instant>,
+}
+
+impl ViewerRecovery {
+    pub fn request(&mut self, now: Instant, mode: ShareRateMode, status: ShareRateStatus) -> bool {
+        let active = mode == ShareRateMode::Auto && status.effective_kbps > 0;
+        let old = std::mem::replace(&mut self.previous, active.then_some(status));
+        let Some(old) = old.filter(|old| active && old.host_grant_kbps == status.host_grant_kbps)
+        else {
+            self.falling = None;
+            self.pending = None;
+            return false;
+        };
+        let rate = status.effective_kbps;
+        if status.viewer_ceiling_kbps != Some(rate) || rate > old.effective_kbps {
+            self.falling = None;
+            self.pending = None;
+        } else if rate < old.effective_kbps {
+            // A steep drop often arrives in two or three feedback replies.
+            // Compare against the rate before the first cut, never against
+            // an indefinitely retained peak or a different host grant.
+            if self.falling.is_none_or(|(at, _)| now.saturating_duration_since(at) > Duration::from_millis(500)) {
+                self.falling = Some((now, old.effective_kbps));
+            }
+            if self.falling.is_some_and(|(_, from)| u64::from(rate) * 5 <= u64::from(from) * 3)
+                && self.last_request.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(2))
+            {
+                self.pending.get_or_insert(now + Duration::from_millis(100));
+            }
+        }
+        if self.pending.is_some_and(|due| now >= due) {
+            self.pending = None;
+            self.falling = None;
+            self.last_request = Some(now);
+            return true;
+        }
+        false
+    }
+}
+
+/// Two consecutive low samples are needed before lowering a sender.
+/// A recovered path gets at most 25% more per sample. Missing or expired
+/// feedback releases the advisory ceiling instead of pinning it indefinitely.
+#[derive(Default)]
+pub struct Downstream {
+    previous: Option<u32>,
+    ceiling: Option<u32>,
+    // Baseline for the current recovery window and when it may advance.
+    constrained: Option<(u32, Instant)>,
+    strong_recovery_samples: u8,
+    // Measure a sustained jump against the rate at its onset. The normal
+    // 10% recovery steps must not move this threshold during confirmation.
+    strong_recovery: Option<(Instant, u32)>,
+}
+
+impl Downstream {
+    pub const POLL: Duration = Duration::from_millis(125);
+
+    /// Recheck a meaningful loss of capacity once, without increasing the
+    /// steady polling rate or acting on an unconfirmed drop.
+    pub fn needs_confirmation(&self, hint: Option<u32>, grant: u32) -> bool {
+        let offered = grant.min(self.ceiling.unwrap_or(u32::MAX));
+        // Once constrained, mild probe-overuse dips (e.g. 3.8M -> 2.86M) are
+        // often transient single-TWCC artifacts that rebound within one poll;
+        // only fast-recheck a fresh collapse of at least 50% while constrained.
+        let low = if self.constrained.is_some() {
+            offered / 2
+        } else {
+            offered / 4 * 3
+        };
+        let Some(v) = hint.filter(|&v| v <= low) else {
+            return false;
+        };
+        match self.previous {
+            None => true,
+            Some(prev) if prev > low => true,
+            // Recheck a steep drop that is still deepening on confirmation.
+            Some(prev) => self.ceiling.is_none_or(|c| prev < c) && v <= prev / 8 * 7,
+        }
+    }
+
+    pub fn sample_for_grant(&mut self, hint: Option<u32>, grant: u32) -> Option<u32> {
+        self.sample_at(hint, grant, Instant::now())
+    }
+
+    fn sample_at(&mut self, hint: Option<u32>, grant: u32, now: Instant) -> Option<u32> {
+        // A probe that barely clears the current payload rate cannot also
+        // carry a larger stream plus packet headers and retransmissions.
+        // Reserve a fifth on ordinary increases below the grant. After
+        // severe cuts require more headroom. Neither limit lowers the
+        // current rate on an upward estimate.
+        let prior = self.ceiling;
+        let previous = self.previous;
+        let next = self.sample(hint);
+        // After a steep cut, a probe barely clearing the grant is not
+        // evidence of spare capacity. Keep a reserve across that
+        // boundary and bound each recovery step by elapsed time.
+        if let (Some(old), Some(candidate), Some(raw), Some(prev)) =
+            (prior, next, hint, previous)
+        {
+            let confirmed = raw.min(prev);
+            // After a deep cut the viewer can probe well above the current
+            // payload but plateau just below 125% of the grant. Require a
+            // full second of consistent evidence (at least five polls and
+            // 1 s elapsed) before returning to the normal 25%-per-step ramp.
+            // A single high probe or an estimate merely tracking the 1.5x
+            // probe target cannot do it.
+            let baseline = self.strong_recovery.map_or(old, |(_, rate)| rate);
+            let sustained_headroom = confirmed >= baseline.saturating_mul(2)
+                || u64::from(confirmed).saturating_mul(10) >= u64::from(grant).saturating_mul(11);
+            // A sustained doubling just below the grant can safely raise
+            // the payload under the existing 2/3 reserve. Only a reading
+            // at or above the grant may fully release the guard.
+            let near_grant = u64::from(confirmed) * 4 >= u64::from(grant) * 3;
+            if self.constrained.is_some() && grant > 0 && near_grant && sustained_headroom {
+                self.strong_recovery_samples = self.strong_recovery_samples.saturating_add(1);
+                self.strong_recovery.get_or_insert((now, old));
+            } else {
+                self.strong_recovery_samples = 0;
+                self.strong_recovery = None;
+            }
+            let sustained = self.strong_recovery_samples >= 5
+                && self
+                    .strong_recovery
+                    .is_some_and(|(since, _)| now.saturating_duration_since(since) >= Duration::from_secs(1));
+            if grant == 0
+                || u64::from(confirmed) * 4 >= u64::from(grant) * 5
+                || (sustained && confirmed >= grant)
+            {
+                self.constrained = None;
+                self.strong_recovery_samples = 0;
+                self.strong_recovery = None;
+            } else if candidate <= old.min(grant) / 5 * 3
+                || (candidate <= grant / 5 * 3 && old > grant / 5 * 3)
+                || (candidate < old && confirmed <= grant / 5 * 3 && old > grant / 5 * 3)
+            {
+                // Two successive reductions can cross the severe threshold
+                // even though neither reduction is steep in isolation, and
+                // a confirmed cut whose latest sample already crossed <= 60%
+                // of grant must arm the recovery guard even if `old.max(new)`
+                // landed just above 60%.
+                self.constrained = Some((candidate, now + Duration::from_secs(12)));
+            }
+            if let Some((base, until)) = &mut self.constrained {
+                if now >= *until {
+                    // Idle or missed polls cannot accumulate unused increases.
+                    *base = old;
+                    *until = now + Duration::from_secs(2);
+                }
+                *base = (*base).min(candidate);
+            }
+            if candidate > old && (confirmed < grant || self.constrained.is_some()) {
+                let mut safe = confirmed / 5 * 4;
+                if let Some((floor, _)) = self.constrained {
+                    // The viewer probes at 1.5x payload. A shallow rise to
+                    // that target is not evidence the payload itself fits.
+                    safe = confirmed / 3 * 2;
+                    if !sustained {
+                        safe = safe.min(floor.saturating_add(floor / 10));
+                    }
+                }
+                self.ceiling = Some(candidate.min(safe.max(old)));
+            }
+        } else {
+            self.constrained = None;
+            self.strong_recovery_samples = 0;
+            self.strong_recovery = None;
+        }
+        self.ceiling
+    }
+
+    fn sample(&mut self, hint: Option<u32>) -> Option<u32> {
+        let sustained = self.previous.zip(hint).map(|(old, new)| {
+            // Require agreement in both directions. A single high probe
+            // cannot raise the ceiling twice as it passes through the filter.
+            match self.ceiling {
+                Some(limit) if old > limit && new > limit => old.min(new),
+                Some(limit) if old > limit || new > limit => limit,
+                _ => old.max(new),
+            }
+        });
+        self.previous = hint;
+        self.ceiling = match (self.ceiling, sustained) {
+            (Some(old), Some(next)) if old.abs_diff(next) <= old / 20 => Some(old),
+            (Some(old), Some(next)) => Some(next.min(old.saturating_add((old / 4).max(1)))),
+            (_, next) => next,
+        };
+        self.ceiling
+    }
+}
+
+async fn downstream(
+    p: Arc<Av1Publisher>,
+    hints: watch::Sender<Option<u32>>,
+    grant: watch::Receiver<u32>,
+) -> Result<()> {
+    let mut filter = Downstream::default();
+    let mut tick = tokio::time::interval(Downstream::POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        // A missing hint cannot interrupt the independent, authoritative
+        // host grant and keyframe subscription.
+        let Ok(hint) = control::viewer_hint(&p.connection).await else {
+            continue;
+        };
+        let current = *grant.borrow();
+        if filter.needs_confirmation(hint, current) {
+            tick.reset_after(Duration::from_millis(50));
+        }
+        let ceiling = filter.sample_for_grant(hint, current);
+        hints.send_if_modified(|previous| {
+            let changed = *previous != ceiling;
+            *previous = ceiling;
+            changed
+        });
+    }
+}
+
+/// Keep the host allocation for the requested rate current. A live change
+/// of the request asks the host again at once.
 async fn feedback(
     p: Arc<Av1Publisher>,
-    requested: u32,
+    mut wanted: watch::Receiver<Wanted>,
     rate: watch::Sender<u32>,
     idr: Arc<AtomicBool>,
 ) -> Result<()> {
     let conn = &p.connection;
+    let mut open = true;
     loop {
-        let (key, grant) = if p.video_updates {
-            let previous = *rate.borrow();
-            control::next_video_update(conn, requested, previous).await?
-        } else {
-            let keyframe = async {
-                if p.keyframe_target {
-                    control::next_keyframe_target(conn, requested).await
-                } else {
-                    control::next_keyframe(conn).await?;
-                    control::video_target(conn, requested).await
-                }
-            };
-            tokio::pin!(keyframe);
-            loop {
-                tokio::select! {
-                    target = &mut keyframe => break (true,target?),
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                        rate.send_replace(control::video_target(conn,requested).await?.min(requested));
-                    }
+        let requested = wanted.borrow_and_update().requested_kbps;
+        let previous = *rate.borrow();
+        tokio::select! {
+            result = control::next_video_update(conn, requested, previous) => {
+                let (key, grant) = result?;
+                rate.send_replace(grant.min(requested));
+                if key {
+                    idr.store(true, Ordering::Release);
                 }
             }
-        };
-        rate.send_replace(grant.min(requested));
-        if key {
-            idr.store(true, Ordering::Release);
+            changed = wanted.changed(), if open => {
+                open = changed.is_ok();
+                let next = wanted.borrow().requested_kbps;
+                if open && next != requested {
+                    rate.send_replace(control::video_target(conn, next).await?.min(next));
+                }
+            }
         }
     }
 }
@@ -364,6 +720,16 @@ impl SlotClock {
         self.start + Duration::from_nanos(nanos as u64)
     }
 
+    // A just-late WGC frame should use its original slot instead of
+    // encoding a duplicate and then overwriting the late frame next tick.
+    // Bound the wait to less than half a slot so we never move the clock.
+    fn ready_at(&self, fresh: bool) -> Instant {
+        let delay = if fresh { Duration::ZERO } else {
+            Duration::from_nanos(480_000_000 / u64::from(self.fps)).min(Duration::from_millis(8))
+        };
+        (self.due(self.next) + delay).max(self.earliest)
+    }
+
     fn take(&mut self, now: Instant) -> Option<(Instant, u64, u64)> {
         if now < self.earliest {
             return None;
@@ -382,49 +748,233 @@ impl SlotClock {
     }
 }
 
-fn produce(
+/// The format to declare for a pipeline encoding `format` on a publication
+/// that declared `published`: a host without frame-rate updates keeps the
+/// declared frame rate (it refuses a new one and would end the share).
+fn announced_format(format: VideoFormat, published: VideoFormat, fps_updates: bool) -> VideoFormat {
+    if fps_updates {
+        format
+    } else {
+        VideoFormat { fps: published.fps, ..format }
+    }
+}
+
+/// The published format for `size` at the requested resolution.
+fn video_format(size: (u32, u32), video: &LiveVideo, color: CaptureColor) -> Result<VideoFormat> {
+    let (width, height) = live::encoded_size(super::resize::fitted_size(size)?, video.resolution);
+    Ok(VideoFormat {
+        width: width.try_into()?,
+        height: height.try_into()?,
+        fps: video.fps,
+        color: match color {
+            CaptureColor::Sdr => VideoColor::Sdr,
+            CaptureColor::Hdr => VideoColor::Hdr,
+        },
+    })
+}
+
+fn start_capture(source: SelectedSource, color: CaptureColor, fps: u16) -> Result<SelectedCapture> {
+    // WGC's minimum interval is a throttle. Present events quantized to
+    // display refresh can be much closer together than the source period.
+    // Leave room for those events. SlotClock still bounds NVENC and RTP.
+    let capture_fps = (u32::from(fps) * 4).min(240);
+    match color {
+        CaptureColor::Sdr => source.start(capture_fps),
+        CaptureColor::Hdr => source.start_hdr(capture_fps),
+    }
+}
+
+fn build_encoder(
+    capture: &SelectedCapture,
+    color: CaptureColor,
+    video: &LiveVideo,
+) -> Result<(SelectedEncoder, VideoFormat)> {
+    let format = video_format(capture.size(), video, color)?;
+    let config = EncoderConfig {
+        width: format.width.into(),
+        height: format.height.into(),
+        fps: video.fps.into(),
+        kbps: video.requested_kbps,
+        gop: video.fps.into(),
+    };
+    let encoder = capture.scaled_encoder(match color {
+        CaptureColor::Hdr => config.with_live_hdr_gop()?,
+        CaptureColor::Sdr => config,
+    })?;
+    Ok((encoder, format))
+}
+
+/// The capture clock and arrival of a retained picture.
+#[derive(Clone, Copy)]
+struct Picture {
+    time_100ns: u64,
+    at: Instant,
+}
+
+/// A replacement capture and encoder, built while the original stays live.
+struct Prepared {
     source: SelectedSource,
-    settings: ShareSettings,
-    mut published_format: VideoFormat,
+    capture: SelectedCapture,
+    encoder: Option<(SelectedEncoder, VideoFormat)>,
+    picture: Option<Picture>,
+    video: LiveVideo,
+}
+
+struct Preparer {
+    current: SelectedSource,
+    color: CaptureColor,
+}
+
+impl live::Preparer for Preparer {
+    type Source = SelectedSource;
+    type Prepared = Prepared;
+
+    fn start(&mut self, source: Option<SelectedSource>, video: &LiveVideo) -> Result<Prepared, Failure> {
+        let source = source.unwrap_or_else(|| self.current.clone());
+        let capture = start_capture(source.clone(), self.color, video.fps).map_err(|_| Failure::Source)?;
+        capture.set_cursor(video.cursor);
+        let encoder = build_encoder(&capture, self.color, video).map_err(|_| Failure::Source)?;
+        Ok(Prepared {
+            source,
+            capture,
+            encoder: Some(encoder),
+            picture: None,
+            video: *video,
+        })
+    }
+
+    fn poll(&mut self, p: &mut Prepared) -> Readiness {
+        let resized = match p.capture.next_frame(Duration::ZERO) {
+            Ok(CaptureEvent::Frame(frame)) => {
+                let (Some((encoder, _)), Ok(time_100ns)) =
+                    (p.encoder.as_mut(), u64::try_from(frame.system_relative_100ns))
+                else {
+                    return Readiness::Lost;
+                };
+                if encoder.retain_frame(&frame).is_err() {
+                    return Readiness::Lost;
+                }
+                p.picture = Some(Picture {
+                    time_100ns,
+                    at: Instant::now(),
+                });
+                return Readiness::Ready;
+            }
+            Ok(CaptureEvent::Resized(..)) => true,
+            Ok(CaptureEvent::Timeout) => false,
+            Ok(CaptureEvent::Closed) | Err(_) => return Readiness::Lost,
+        };
+        if resized {
+            // Encode the new size from its first picture.
+            p.encoder = build_encoder(&p.capture, self.color, &p.video).ok();
+            if p.encoder.is_none() {
+                return Readiness::Lost;
+            }
+        }
+        Readiness::Waiting
+    }
+}
+
+/// Whether an encoded unit shows the share works (WP14 item 29): readiness
+/// waits for the first picture to come out of the encoder as a keyframe a
+/// viewer can start from, so a share whose encoder fails or yields nothing
+/// on its first picture never reports ready.
+fn usable_first_unit(keyframe: bool, bytes: &[u8]) -> bool {
+    keyframe && !bytes.is_empty()
+}
+
+/// Report readiness once, after `usable` encoded output.
+fn ready_on(ready: &mut Option<tokio::sync::oneshot::Sender<()>>, usable: bool) {
+    if usable && let Some(tx) = ready.take() {
+        let _ = tx.send(());
+    }
+}
+
+/// Everything the blocking capture worker owns.
+struct Worker {
+    source: SelectedSource,
+    color: CaptureColor,
+    video: LiveVideo,
+    published: VideoFormat,
+    formats: bool,
+    /// The host takes a new frame rate in a format update (`format_fps`).
+    /// An older host refuses one, so the publication keeps declaring its
+    /// frame rate while the pictures come at the new rate (the media clock
+    /// carries the timing).
+    fps_formats: bool,
     rate: watch::Receiver<u32>,
+    wanted: watch::Sender<Wanted>,
     idr: Arc<AtomicBool>,
     tx: mpsc::Sender<Output>,
-    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
-) -> Result<Rates> {
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    link: Option<LiveLink>,
+    preview: bool,
+}
+
+fn produce(mut w: Worker) -> Result<Rates> {
     let _timer_period = super::generated::TimerPeriodGuard::acquire();
     let mut rates = Rates::default();
+    #[cfg(test)]
+    let mut captures = 0u64;
     let mut previous_timestamp = None::<u64>;
     let mut active = 0;
     let mut encoded_rate = EncodedRate::default();
     let mut first_after_pause = true;
     let mut sequence = 0u8;
     let mut clock: Option<SlotClock> = None;
-    while !tx.is_closed() {
-        // Restart capture on the same OS-selected item so Windows supplies a
-        // complete initial texture even when the resized window is stationary.
-        let mut capture = match settings.color {
-            CaptureColor::Sdr => source.clone().start(settings.fps.into())?,
-            CaptureColor::Hdr => source.clone().start_hdr(settings.fps.into())?,
+    let mut switcher = live::Switcher::new(w.video, w.formats);
+    let mut preparer = Preparer {
+        current: w.source.clone(),
+        color: w.color,
+    };
+    let mut handover: Option<Prepared> = None;
+    // A committed replacement, reported once its format went out.
+    let mut switched_to: Option<u64> = None;
+    let mut meter = live::FpsMeter::new(std::time::Instant::now());
+    let hdr = matches!(w.color, CaptureColor::Hdr);
+    // Start paused until the desktop bridge signals that a preview frame is
+    // actually visible, so hidden/minimized shares pay zero preview cost.
+    let mut preview_wanted = false;
+    // When following a game launched from a separate client (e.g. LoL), hold
+    // the share open briefly if the game window exits so the shell can switch
+    // back to the client without dropping viewers.
+    let mut follow_grace = false;
+    while !w.tx.is_closed() {
+        let video = *switcher.current();
+        // A committed replacement already holds its first picture; otherwise
+        // restart capture on the same item so Windows supplies a complete
+        // initial texture even when the resized window is stationary.
+        let (mut capture, mut encoder, format, picture) = match handover.take() {
+            Some(p) => {
+                preparer.current = p.source;
+                let (encoder, format) = p.encoder.context("prepared share without an encoder")?;
+                (p.capture, encoder, format, p.picture)
+            }
+            None => {
+                let capture = start_capture(preparer.current.clone(), w.color, video.fps)?;
+                capture.set_cursor(video.cursor);
+                let (encoder, format) = build_encoder(&capture, w.color, &video)?;
+                (capture, encoder, format, None)
+            }
         };
-        let format = settings.format(capture.size())?;
-        let config = EncoderConfig {
-            width: format.width.into(),
-            height: format.height.into(),
-            fps: settings.fps.into(),
-            kbps: settings.requested_kbps,
-            gop: settings.fps.into(),
-        };
-        let mut encoder = capture.encoder(match settings.color {
-            CaptureColor::Hdr => config.with_live_hdr_gop()?,
-            CaptureColor::Sdr => config,
-        })?;
-        if (format.width, format.height) != (published_format.width, published_format.height) {
-            if tx.blocking_send(Output::Format(format)).is_err() {
+        let mut pacing = live::Pacing::default();
+        let fps = u32::from(video.fps);
+        let announced = announced_format(format, w.published, w.fps_formats);
+        if announced != w.published {
+            if w.tx.blocking_send(Output::Format(announced)).is_err() {
                 return Ok(rates);
             }
-            published_format = format;
+            w.published = announced;
         }
-        if matches!(settings.color, CaptureColor::Hdr) {
+        if let Some(seq) = switched_to.take()
+            && w.tx.blocking_send(Output::Switched(seq)).is_err()
+        {
+            return Ok(rates);
+        }
+        if clock.as_ref().is_some_and(|c| c.fps != fps) {
+            clock = None;
+        }
+        if hdr {
             rates.hdr_flat_blocks = Some(encoder.backend().uses_hdr_flat_blocks());
             rates.hdr_block_profile = encoder.backend().hdr_block_profile();
             rates.hdr_precision_fallback = encoder
@@ -432,39 +982,222 @@ fn produce(
                 .hdr_precision_fallback_reason()
                 .map(str::to_owned);
         }
-        let mut have_picture = false;
-        let mut dirty = false;
-        let mut capture_time_100ns = 0u64;
-        let mut captured_at = Instant::now();
+        let mut preview: Option<super::resize::Preview> = None;
+        let mut preview_failed = !w.preview;
+        let preview_pixels = if hdr {
+            super::SourcePixels::ScRgb16
+        } else {
+            super::SourcePixels::Bgra8
+        };
+        let mut preview_pacer = live::PreviewPacer::new_paused(live::PREVIEW_INTERVAL);
+        preview_pacer.set_enabled(preview_wanted);
+        let preview_encoder = w
+            .link
+            .as_ref()
+            .filter(|_| !preview_failed)
+            .map(|l| live::PreviewEncoder::new(l.events.clone()));
+        let mut have_picture = picture.is_some();
+        let mut dirty = have_picture;
+        let mut preview_dirty = have_picture;
+        let mut capture_time_100ns = picture.map_or(0, |p| p.time_100ns);
+        let mut captured_at = picture.map_or_else(Instant::now, |p| p.at);
         let mut first_at_size = true;
-        while !tx.is_closed() {
+        'frames: while !w.tx.is_closed() {
+            if let Some(link) = &w.link {
+                let now = std::time::Instant::now();
+                // Local self-preview at ~24 fps via async GPU downscale +
+                // background JPEG encoder thread — only while a preview frame
+                // is actually visible (`preview_wanted`).
+                if have_picture
+                    && !preview_failed
+                    && let Some(preview_enc) = &preview_encoder
+                {
+                    if let Some(p) = preview.as_mut()
+                        && p.has_pending()
+                    {
+                        match p.poll() {
+                            Ok(Some((rgba, size))) => {
+                                if preview_wanted {
+                                    preview_enc.submit_rgba(rgba, size);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                eprintln!("noise-probe: local preview readback failed: {err:#}");
+                                preview_failed = true;
+                            }
+                        }
+                    }
+                    if preview_wanted
+                        && !preview_failed
+                        && !preview.as_ref().is_some_and(super::resize::Preview::has_pending)
+                        && preview_pacer.due(now, preview_dirty)
+                    {
+                        let made = match preview.as_mut() {
+                            Some(p) => Ok(p),
+                            None => super::resize::Preview::new(
+                                capture.device(),
+                                capture.context(),
+                                (format.width.into(), format.height.into()),
+                                preview_pixels,
+                            )
+                            .map(|p| preview.insert(p)),
+                        };
+                        match made.and_then(|p| p.enqueue(encoder.retained_texture())) {
+                            Ok(true) => preview_dirty = false,
+                            Ok(false) => {}
+                            Err(err) => {
+                                eprintln!("noise-probe: local preview capture failed: {err:#}");
+                                preview_failed = true;
+                            }
+                        }
+                    }
+                }
+                // Measurements, about once a second.
+                if let Some((measured, mbps)) = meter.sample(now) {
+                    let _ = link.events.send(live::Event::Measured(live::Measured {
+                        fps: measured,
+                        mbps,
+                        width: format.width.into(),
+                        height: format.height.into(),
+                        jpeg: None,
+                    }));
+                }
+                // Live changes: prepare beside the running pipeline, switch
+                // on commit.
+                let mut events = switcher.tick(&mut preparer, now);
+                let mut switched = None;
+                while let Ok(command) = link.commands.try_recv() {
+                    if let live::Command::Preview { enabled } = command {
+                        preview_wanted = enabled;
+                        preview_pacer.set_enabled(enabled);
+                        if enabled && have_picture {
+                            preview_dirty = true;
+                        }
+                        continue;
+                    }
+                    if let live::Command::FollowGrace { enabled } = command {
+                        follow_grace = enabled;
+                        continue;
+                    }
+                    let (more, switch) = switcher.command(&mut preparer, command, now);
+                    events.extend(more);
+                    if switch.is_some() {
+                        switched = switch;
+                        break;
+                    }
+                }
+                for event in events {
+                    let _ = link.events.send(event);
+                }
+                if let Some(switch) = switched {
+                    w.wanted.send_replace(Wanted::of(&switch.video));
+                    match switch.prepared {
+                        Some(prepared) => {
+                            handover = Some(prepared);
+                            switched_to = Some(switch.seq);
+                            break 'frames;
+                        }
+                        None => {
+                            capture.set_cursor(switch.video.cursor);
+                            if w.tx.blocking_send(Output::Switched(switch.seq)).is_err() {
+                                return Ok(rates);
+                            }
+                        }
+                    }
+                }
+            }
+            let video = *switcher.current();
             let wait = clock
                 .as_ref()
                 .filter(|_| have_picture)
                 .map(|c| {
-                    c.due(c.next)
-                        .max(c.earliest)
+                    c.ready_at(dirty)
                         .saturating_duration_since(Instant::now())
                 })
                 .unwrap_or(Duration::from_millis(16))
                 .min(Duration::from_millis(16));
             match capture.next_frame(wait)? {
-                CaptureEvent::Closed => return Ok(rates),
+                CaptureEvent::Closed => {
+                    if !follow_grace {
+                        return Ok(rates);
+                    }
+                    let Some(link) = &w.link else {
+                        return Ok(rates);
+                    };
+                    let _ = link.events.send(live::Event::SourceClosed);
+                    // Keep the publication for up to 15 s across either side
+                    // of a lobby/match handover, including a recreated HWND.
+                    let grace_until = std::time::Instant::now() + Duration::from_secs(15);
+                    let mut switched_back = None;
+                    while !w.tx.is_closed() && std::time::Instant::now() < grace_until {
+                        let now = std::time::Instant::now();
+                        let mut events = switcher.tick(&mut preparer, now);
+                        while let Ok(command) = link.commands.try_recv() {
+                            match command {
+                                live::Command::Preview { enabled } => {
+                                    preview_wanted = enabled;
+                                    preview_pacer.set_enabled(enabled);
+                                    continue;
+                                }
+                                live::Command::FollowGrace { enabled } => {
+                                    follow_grace = enabled;
+                                    if !enabled {
+                                        return Ok(rates);
+                                    }
+                                    continue;
+                                }
+                                other => {
+                                    let (more, switch) = switcher.command(&mut preparer, other, now);
+                                    events.extend(more);
+                                    if switch.is_some() {
+                                        switched_back = switch;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        for event in events {
+                            let _ = link.events.send(event);
+                        }
+                        if let Some(switch) = switched_back.take() {
+                            w.wanted.send_replace(Wanted::of(&switch.video));
+                            match switch.prepared {
+                                Some(prepared) => {
+                                    handover = Some(prepared);
+                                    switched_to = Some(switch.seq);
+                                    break 'frames;
+                                }
+                                None => {
+                                    // The old capture is already closed; settle the
+                                    // quality/cursor-only commit so the page does not
+                                    // hang while we keep waiting for a source switch.
+                                    if w.tx.blocking_send(Output::Switched(switch.seq)).is_err() {
+                                        return Ok(rates);
+                                    }
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    return Ok(rates);
+                }
                 CaptureEvent::Resized(..) => break,
                 CaptureEvent::Frame(f) => {
                     encoder.retain_frame(&f)?;
-                    if let Some(tx) = ready.take() {
-                        let _ = tx.send(());
-                    }
+                    #[cfg(test)]
+                    { captures += 1; }
                     have_picture = true;
                     capture_time_100ns =
                         u64::try_from(f.system_relative_100ns).context("invalid capture clock")?;
                     captured_at = Instant::now();
                     dirty = true;
+                    preview_dirty = true;
                 }
                 CaptureEvent::Timeout => {}
             }
-            let grant = (*rate.borrow()).min(settings.requested_kbps);
+            let requested = video.requested_kbps;
+            let grant = (*w.rate.borrow()).min(requested);
             if grant != active {
                 rates.changes += 1;
                 rates.last = Some(grant);
@@ -473,11 +1206,20 @@ fn produce(
                 }
                 if active == 0 {
                     first_after_pause = true;
-                    idr.store(true, Ordering::Release);
+                    w.idr.store(true, Ordering::Release);
                 }
                 active = grant;
             }
             if grant == 0 {
+                pacing = live::Pacing::default();
+                // Nothing goes out without a rate, but readiness still
+                // needs the first picture encoded: one keyframe, kept here.
+                // The next sent picture is a keyframe anyway (a pause ends
+                // with one).
+                if have_picture && w.ready.is_some() {
+                    let payload = encoder.encode_cached(true)?;
+                    ready_on(&mut w.ready, usable_first_unit(encoder.last_keyframe(), &payload));
+                }
                 clock = None;
                 continue;
             }
@@ -494,20 +1236,27 @@ fn produce(
                     start: now,
                     earliest: now,
                     rtp_origin: rtp.max(previous_timestamp.map_or(0, |v| v + 1)),
-                    fps: config.fps,
+                    fps,
                     next: 0,
                 }
             });
+            if !dirty && now < clock.ready_at(false) {
+                continue;
+            }
             let Some((due, timestamp, skipped)) = clock.take(now) else {
                 continue;
             };
             rates.skipped += skipped;
-            let Ok(permit) = tx.try_reserve() else {
+            // "Maintain frame rate" off: every other slot under pressure.
+            let divisor = pacing.divisor(video.maintain_fps, video.fps, grant, requested, now.into_std());
+            if divisor > 1 && !(clock.next - 1).is_multiple_of(u64::from(divisor)) {
+                continue;
+            }
+            let Ok(permit) = w.tx.try_reserve() else {
                 rates.skipped += 1;
                 continue;
             };
-            let force = idr.swap(false, Ordering::AcqRel) || first_at_size;
-            let hdr = matches!(settings.color, CaptureColor::Hdr);
+            let force = w.idr.swap(false, Ordering::AcqRel) || first_at_size;
             let target = if hdr {
                 encoded_rate.target(grant, first_after_pause)
             } else {
@@ -517,19 +1266,16 @@ fn produce(
                 if hdr {
                     encoder.backend().cold_start_kbps(target)
                 } else {
-                    target.min((10_000 * config.fps / 120).max(1))
+                    target.min((10_000 * fps / 120).max(1))
                 }
             } else {
-                crate::native_video::encoder::cold_reference_kbps(
-                    target,
-                    config.fps,
-                    clock.next - 1,
-                )
+                crate::native_video::encoder::cold_reference_kbps(target, fps, clock.next - 1)
             };
-            encoder.set_bitrate(encode_kbps)?;
+            // The encoder budgets per picture at its configured rate.
+            encoder.set_bitrate(encode_kbps.saturating_mul(divisor))?;
             let payload = encoder.encode_cached(force)?;
             if hdr && encode_kbps == target {
-                encoded_rate.observe(payload.len() + crate::rtc::media::VIDEO_HEADER, config.fps);
+                encoded_rate.observe(payload.len() + crate::rtc::media::VIDEO_HEADER, fps / divisor);
             }
             let key = encoder.last_keyframe();
             previous_timestamp = Some(timestamp);
@@ -540,6 +1286,8 @@ fn produce(
                 } else {
                     Duration::ZERO
                 };
+            meter.frame(payload.len());
+            ready_on(&mut w.ready, usable_first_unit(key, &payload));
             permit.send(Output::Frame(Unit {
                 sequence,
                 timestamp: timestamp as u32,
@@ -555,6 +1303,15 @@ fn produce(
             } else {
                 rates.repeats += 1;
             }
+            #[cfg(test)]
+            if (rates.fresh + rates.repeats).is_multiple_of(u64::from(fps))
+                && std::env::var_os("NOISE_TEST_TRACE_PIXELS").is_some()
+            {
+                eprintln!("capture_totals={}", serde_json::json!({
+                    "captures": captures, "fresh": rates.fresh,
+                    "repeats": rates.repeats, "skipped": rates.skipped
+                }));
+            }
             dirty = false;
         }
     }
@@ -562,18 +1319,394 @@ fn produce(
 }
 
 #[cfg(test)]
+#[path = "share/browser_fixture.rs"]
+mod browser_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// WP14 item 29. Readiness follows usable encoded output: an empty or
+    /// non-key first unit does not report ready; the first usable one does,
+    /// once.
+    #[test]
+    fn readiness_waits_for_a_usable_encoded_keyframe() {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut ready = Some(tx);
+        ready_on(&mut ready, usable_first_unit(true, &[]));
+        ready_on(&mut ready, usable_first_unit(false, &[1, 2, 3]));
+        assert!(ready.is_some() && rx.try_recv().is_err(), "not ready on unusable output");
+        ready_on(&mut ready, usable_first_unit(true, &[1, 2, 3]));
+        assert!(ready.is_none());
+        assert_eq!(rx.try_recv(), Ok(()));
+        ready_on(&mut ready, usable_first_unit(true, &[4]));
+    }
+
+    #[test]
+    fn refresh_after_a_major_viewer_cut_is_delayed_coalesced_and_auto_only() {
+        let start = Instant::now();
+        let mut repair = ViewerRecovery::default();
+        let auto = ShareRateMode::Auto;
+        let mut tick = |ms, mode, grant, uplink, viewer| {
+            repair.request(start + Duration::from_millis(ms), mode,
+                ShareRateStatus::from_rates(mode, 12_000, grant, uplink, viewer))
+        };
+        assert!(!tick(0, auto, 12_000, 12_000, None));
+        assert!(!tick(1, auto, 12_000, 12_000, Some(5_000)));
+        assert!(!tick(99, auto, 12_000, 12_000, Some(4_800)));
+        assert!(tick(101, auto, 12_000, 12_000, Some(4_800)));
+        assert!(!tick(201, auto, 12_000, 12_000, Some(2_000)));
+        assert!(!tick(301, auto, 12_000, 12_000, Some(2_000)));
+        for (ms, mode, grant, uplink, hint) in [
+            (3000, auto, 12_000, 3_000, None),
+            (4000, auto, 4_000, 12_000, Some(4_000)),
+            (5000, ShareRateMode::Manual, 12_000, 12_000, Some(4_000)),
+        ] {
+            assert!(!tick(ms, auto, 12_000, 12_000, None));
+            assert!(!tick(ms+1, mode, grant, uplink, hint));
+            assert!(!tick(ms+201, mode, grant, uplink, hint));
+        }
+    }
+
+    #[test]
+    fn short_staircase_in_viewer_rate_repairs_once_but_slow_drift_does_not() {
+        let start = Instant::now();
+        for (interval, expected) in [(52, true), (750, false)] {
+            let mut repair = ViewerRecovery::default();
+            let mut tick = |ms, hint| {
+                let mode = ShareRateMode::Auto;
+                let status = ShareRateStatus::from_rates(mode, 12_000, 12_000, 12_000, hint);
+                repair.request(start + Duration::from_millis(ms), mode, status)
+            };
+            // 12 Mbps to 7,343 is just above the 60% threshold. The next
+            // confirmed hint at 6,040 is part of the same abrupt drop.
+            assert!(!tick(0, None));
+            assert!(!tick(589, Some(7_343)));
+            assert!(!tick(589 + interval, Some(6_040)));
+            assert!(!tick(688 + interval, Some(6_040)));
+            assert_eq!(tick(689 + interval, Some(6_040)), expected);
+            assert!(!tick(1089 + interval, Some(5_196)));
+            assert!(!tick(3500, Some(5_196)));
+        }
+    }
+
+    #[test]
+    fn a_rebound_or_change_in_binding_cap_cancels_the_accumulated_drop() {
+        let start = Instant::now();
+        for (mode, grant, uplink, hint) in [
+            (ShareRateMode::Auto, 12_000, 12_000, Some(8_000)),
+            (ShareRateMode::Auto, 12_000, 7_000, None),
+            (ShareRateMode::Auto, 0, 0, None),
+            (ShareRateMode::Manual, 12_000, 12_000, None),
+        ] {
+            let mut repair = ViewerRecovery::default();
+            let auto = ShareRateMode::Auto;
+            for (ms, m, host, upload, viewer) in [
+                (0, auto, 12_000, 12_000, None),
+                (30, auto, 12_000, 12_000, Some(7_500)),
+                (50, mode, grant, uplink, hint),
+                (60, auto, 12_000, 12_000, Some(6_000)),
+                (200, auto, 12_000, 12_000, Some(6_000)),
+            ] {
+                let status = ShareRateStatus::from_rates(m, 12_000, host, upload, viewer);
+                assert!(!repair.request(start + Duration::from_millis(ms), m, status));
+            }
+        }
+    }
+
+    #[test]
+    fn downstream_hint_is_advisory_smoothed_and_reversible() {
+        let mut filter = Downstream::default();
+        assert_eq!(filter.sample(Some(12_000)), None);
+        let hint = filter.sample(Some(11_000));
+        assert_eq!(hint, Some(12_000));
+        let status = |mode| ShareRateStatus::from_rates(mode, 50_000, 30_000, 18_000, hint);
+        assert_eq!(status(ShareRateMode::Auto).effective_kbps, 12_000);
+        assert_eq!(status(ShareRateMode::Auto).host_grant_kbps, 30_000);
+        assert_eq!(status(ShareRateMode::Manual).effective_kbps, 30_000);
+        assert_eq!(filter.sample(Some(12_010)), hint);
+        assert_eq!(filter.sample(Some(40_000)), hint);
+        assert_eq!(filter.sample(Some(11_000)), hint);
+        assert_eq!(filter.sample(Some(40_000)), hint);
+        assert_eq!(filter.sample(Some(40_000)), Some(15_000));
+        assert_eq!(filter.sample(None), None);
+        assert_eq!(filter.sample(Some(40_000)), None);
+    }
+
+    #[test]
+    fn shallow_growth_after_a_cut_is_bounded_but_not_pinned() {
+        let mut filter = Downstream::default();
+        let start = Instant::now();
+        for v in [14_000, 14_000, 4_000, 4_000] {
+            filter.sample_at(Some(v), 12_000, start);
+        }
+        for i in 1..48 {
+            assert!(filter.sample_at(Some(6_500), 12_000, start + Downstream::POLL * i).unwrap() <= 4_400);
+        }
+        assert_eq!(filter.sample_at(Some(8_100), 12_000, start + Duration::from_secs(12)), Some(4_332));
+        assert_eq!(filter.sample_at(Some(8_100), 12_000, start + Duration::from_secs(13)), Some(4_765));
+        assert_eq!(filter.sample_at(Some(8_100), 12_000, start + Duration::from_secs(14)), Some(5_241));
+        assert_eq!(filter.sample_at(None, 12_000, start + Duration::from_secs(15)), None);
+        assert_eq!(filter.constrained, None);
+    }
+
+    #[test]
+    fn only_a_new_severe_hint_gets_a_fast_recheck() {
+        let mut filter = Downstream::default();
+        assert!(!filter.needs_confirmation(None, 12_000));
+        assert!(!filter.needs_confirmation(Some(5_000), 6_000));
+        assert!(filter.needs_confirmation(Some(5_000), 12_000));
+        assert_eq!(filter.sample_for_grant(Some(5_000), 12_000), None);
+        assert!(!filter.needs_confirmation(Some(5_000), 12_000));
+        assert_eq!(filter.sample_for_grant(Some(5_000), 12_000), Some(5_000));
+        assert!(!filter.needs_confirmation(Some(4_000), 12_000));
+        assert!(filter.needs_confirmation(Some(2_000), 12_000));
+    }
+
+    #[test]
+    fn staggered_initial_drop_under_shared_grant_triggers_fast_confirmation() {
+        let mut filter = Downstream::default();
+        let start = Instant::now();
+        for rate in [12_000, 12_000] {
+            filter.sample_at(Some(rate), 7_500, start);
+        }
+        // 4_688 / 7_500 = 62.5% (between 60% and 75%): must trigger a 50 ms
+        // recheck instead of waiting a full 250 ms poll before confirming.
+        assert!(filter.needs_confirmation(Some(4_688), 7_500));
+        assert!(!filter.needs_confirmation(Some(6_000), 7_500));
+        filter.sample_at(Some(4_688), 7_500, start + Downstream::POLL);
+        assert!(!filter.needs_confirmation(Some(4_688), 7_500));
+        assert_eq!(
+            filter.sample_at(
+                Some(4_235),
+                7_500,
+                start + Downstream::POLL + Duration::from_millis(50),
+            ),
+            Some(4_688)
+        );
+    }
+
+    #[test]
+    fn two_stage_drop_still_limits_recovery_under_a_shared_grant() {
+        let mut filter = Downstream::default();
+        let start = Instant::now();
+        for rate in [12_000, 12_000, 4688, 4235, 4235] {
+            filter.sample_at(Some(rate), 7500, start);
+        }
+        assert_eq!(filter.ceiling, Some(4235));
+        for i in 1..=160 {
+            let limit = filter.sample_at(Some(7617), 7500, start + Downstream::POLL * i).unwrap();
+            assert!(limit <= 5078);
+        }
+    }
+
+    #[test]
+    fn shared_grant_does_not_release_on_two_marginal_probes() {
+        let mut filter = Downstream::default();
+        for rate in [13_302, 11_916, 4328, 4328] {
+            filter.sample_for_grant(Some(rate), 7500);
+        }
+        // Two readings over the grant in dayDecodeDual restored the full
+        // bitrate despite the persistent bottleneck. A 20% overestimate
+        // should also stay inside the recovery budget.
+        for rate in [5550, 5829, 6254, 7248, 7785, 7785, 9000, 9000] {
+            let limit = filter.sample_for_grant(Some(rate), 7500).unwrap();
+            assert!(limit <= 4760, "jump to {limit} at {rate}");
+        }
+        for _ in 0..6 {
+            filter.sample_for_grant(Some(11_250), 7500);
+        }
+        assert!(filter.ceiling.unwrap() >= 7500);
+    }
+
+    #[test]
+    fn sustained_headroom_releases_a_deep_cut_without_waiting_for_a_125_percent_probe() {
+        let mut filter = Downstream::default();
+        let start = Instant::now();
+        for rate in [18_500, 18_500, 2_742, 2_742] {
+            filter.sample_at(Some(rate), 12_000, start);
+        }
+        // A brief high estimate during the cap must not release the guard.
+        for (i, rate) in [13_070, 13_070, 2_812, 2_812].into_iter().enumerate() {
+            let at = start + Downstream::POLL * (i as u32 + 1);
+            assert!(filter.sample_at(Some(rate), 12_000, at).unwrap() < 3_100);
+        }
+        // Both viewers probed above the full grant for four seconds
+        // after the limit lifted, yet neither reported 15 Mbps.
+        for i in 0..16 {
+            let at = start + Duration::from_secs(25) + Downstream::POLL * i;
+            filter.sample_at(Some(13_802), 12_000, at);
+        }
+        assert!(filter.ceiling.unwrap() >= 12_000);
+    }
+
+    #[test]
+    fn downstream_recovers_without_chasing_probes_above_a_limited_link() {
+        let mut filter = Downstream::default();
+        let start = Instant::now();
+        for hint in [16_000, 16_000, 4_800, 4_800] {
+            filter.sample_at(Some(hint), 12_000, start);
+        }
+        let mut now = start + Duration::from_secs(1);
+        for hint in [5_400, 6_000, 6_000, 7_000, 7_000, 7_000] {
+            let ceiling = filter.sample_at(Some(hint), 12_000, now).unwrap();
+            assert!((4_800..=5_600).contains(&ceiling));
+            now += Downstream::POLL;
+        }
+        for _ in 0..6 {
+            filter.sample_at(Some(18_000), 12_000, now);
+            now += Downstream::POLL;
+        }
+        assert!(filter.ceiling.unwrap() >= 12_000);
+        assert!(filter.sample_at(None, 12_000, now).is_none());
+    }
+
+    #[test]
+    fn deepening_drop_rechecks_promptly_and_arms_shared_constraint_across_boundary() {
+        // Measured neonFixOne/neonFastOne shape: 12M -> 6204 -> 5140. The
+        // confirmation still uses the higher sample, so recheck in 50 ms.
+        let mut filter = Downstream::default();
+        let start = Instant::now();
+        for rate in [18_000, 18_000] {
+            filter.sample_at(Some(rate), 12_000, start);
+        }
+        assert!(filter.needs_confirmation(Some(6_204), 12_000));
+        filter.sample_at(Some(6_204), 12_000, start + Downstream::POLL);
+        assert!(filter.needs_confirmation(Some(5_140), 12_000));
+        assert_eq!(
+            filter.sample_at(Some(5_140), 12_000, start + Downstream::POLL + Duration::from_millis(50)),
+            Some(6_204)
+        );
+        assert_eq!(
+            filter.sample_at(Some(5_140), 12_000, start + Downstream::POLL + Duration::from_millis(100)),
+            Some(5_140)
+        );
+
+        // Measured neonFastShared shape: 7500 grant, 11399 -> 4528 -> 4347.
+        // Candidate is 4528 (28 kbps above 60% of 7500 = 4500), but confirmed
+        // is already 4347 <= 4500, so the post-cut guard must still arm and
+        // block marginal 7873 probes from jumping back to 7500 during the cap.
+        let mut shared = Downstream::default();
+        for rate in [11_399, 11_399, 4_528, 4_347] {
+            shared.sample_at(Some(rate), 7_500, start);
+        }
+        assert_eq!(shared.ceiling, Some(4_528));
+        assert!(shared.constrained.is_some());
+        for i in 1..=12 {
+            let limit = shared
+                .sample_at(Some(7_873), 7_500, start + Downstream::POLL * i)
+                .unwrap();
+            assert!(limit <= 4_980, "shared cap jumped to {limit} at poll {i}");
+        }
+    }
+
+    #[test]
+    fn recovering_payload_does_not_invalidate_sustained_viewer_headroom() {
+        let start = Instant::now();
+        let mut filter = Downstream::default();
+        for rate in [11_250, 11_250, 3_374, 3_374] {
+            filter.sample_at(Some(rate), 7_500, start);
+        }
+        // A 7.5 Mbps grant recovered to 8.144 Mbps of measured capacity.
+        // The payload crossed 4.072 Mbps during the confirmation window.
+        for i in 0..=8 {
+            let at = start + Duration::from_millis(11_500) + Downstream::POLL * i;
+            filter.sample_at(Some(8_144), 7_500, at);
+            assert!(filter.constrained.is_some());
+        }
+        assert!(filter.ceiling.unwrap() > 4_072);
+        filter.sample_at(Some(8_144), 7_500, start + Duration::from_millis(12_625));
+        assert!(filter.constrained.is_none());
+    }
+
+    #[test]
+    fn sustained_near_grant_plateau_can_recover_partially_without_releasing_the_guard() {
+        let start = Instant::now();
+        for (estimate, should_climb) in [(11_808, true), (8_600, false), (5_500, false)] {
+            let mut filter = Downstream::default();
+            for rate in [18_000, 18_000, 3_646, 3_646] {
+                filter.sample_at(Some(rate), 12_000, start);
+            }
+            for i in 1..=24 {
+                let ceiling = filter.sample_at(Some(estimate), 12_000, start + Downstream::POLL * i).unwrap();
+                assert!(filter.constrained.is_some());
+                if !should_climb || i < 10 {
+                    assert!(ceiling <= 4_010);
+                } else {
+                    assert!(ceiling <= estimate / 3 * 2);
+                }
+            }
+            if should_climb {
+                assert!(filter.ceiling.unwrap() >= 7_500);
+            }
+        }
+    }
+
+    #[test]
+    fn strong_recovery_requires_both_sample_count_and_one_second_elapsed() {
+        let mut filter = Downstream::default();
+        let start = Instant::now();
+        for rate in [18_500, 18_500, 2_742, 2_742] {
+            filter.sample_at(Some(rate), 12_000, start);
+        }
+        // Five rapid high readings within 500 ms (< 1 s) must NOT release the
+        // post-cut guard prematurely even with a faster poll cadence.
+        for i in 0..6 {
+            let at = start + Duration::from_secs(5) + Duration::from_millis(100 * i);
+            let limit = filter.sample_at(Some(13_802), 12_000, at).unwrap();
+            assert!(limit <= 3_016, "premature release to {limit} at sample {i}");
+        }
+        assert!(filter.constrained.is_some());
+        // Sustaining strong headroom past a full second releases cleanly.
+        for i in 6..20 {
+            let at = start + Duration::from_secs(5) + Duration::from_millis(100 * i);
+            filter.sample_at(Some(13_802), 12_000, at);
+        }
+        assert!(filter.constrained.is_none());
+        assert!(filter.ceiling.unwrap() >= 12_000);
+    }
+
+    #[test]
+    fn shared_grant_sustained_headroom_releases_above_110_percent_and_skips_mild_constrained_recheck() {
+        let mut filter = Downstream::default();
+        let start = Instant::now();
+        // Shared 7500 grant cut to 4450 kbps: baseline * 2 = 8900 kbps sits
+        // near the 125% release threshold (9375), so sustaining >= 110% of
+        // grant (8250 kbps) for 1 s must release without waiting for 9375,
+        // while brief bursts (< 1 s) and marginal probes (< 8250) stay held.
+        for rate in [11_250, 11_250, 4_450, 4_450] {
+            filter.sample_at(Some(rate), 7_500, start);
+        }
+        assert!(filter.constrained.is_some());
+        // Measured nextSharedAfter mild probe-overuse dip while constrained
+        // (4450 -> 3330, -25%) must not fast-recheck, whereas a >= 50% drop
+        // still triggers immediate confirmation.
+        assert!(!filter.needs_confirmation(Some(3_330), 7_500));
+        assert!(filter.needs_confirmation(Some(2_200), 7_500));
+        // Brief < 1 s readings at 8400 kbps stay constrained.
+        for i in 0..6 {
+            let at = start + Duration::from_secs(5) + Downstream::POLL * i;
+            filter.sample_at(Some(8_400), 7_500, at);
+        }
+        assert!(filter.constrained.is_some());
+        // Sustaining 8400 kbps (>= 110% of 7500) across a full second releases.
+        for i in 6..16 {
+            let at = start + Duration::from_secs(5) + Downstream::POLL * i;
+            filter.sample_at(Some(8_400), 7_500, at);
+        }
+        assert!(filter.constrained.is_none());
+        assert!(filter.ceiling.unwrap() >= 7_500);
+    }
+
     #[test]
     fn manual_preserves_the_request_and_reports_sender_pressure_under_the_host_cap() {
-        let auto = ShareRateStatus::from_rates(ShareRateMode::Auto, 50_000, 30_000, 18_000);
-        let manual = ShareRateStatus::from_rates(ShareRateMode::Manual, 50_000, 30_000, 18_000);
+        let auto = ShareRateStatus::from_rates(ShareRateMode::Auto, 50_000, 30_000, 18_000, None);
+        let manual = ShareRateStatus::from_rates(ShareRateMode::Manual, 50_000, 30_000, 18_000, None);
         assert_eq!(auto.effective_kbps, 18_000);
         assert_eq!(manual.effective_kbps, 30_000);
         assert!(manual.sender_uplink_limited);
         assert_eq!(manual.requested_kbps, 50_000);
-        let idle = ShareRateStatus::from_rates(ShareRateMode::Auto, 50_000, 0, 18_000);
+        let idle = ShareRateStatus::from_rates(ShareRateMode::Auto, 50_000, 0, 18_000, None);
         assert_eq!(idle.effective_kbps, 0);
         assert!(!idle.sender_uplink_limited);
     }
@@ -582,6 +1715,33 @@ mod tests {
     use crate::window_capture::{checked_marker, generated::GeneratedWindow, pool::Apartment};
     use crate::{accounts, client, identity, invite, product, rtc::media, transport};
     use serde_json::json;
+
+    /// rc.3 F-01. A frame-rate change is declared to a host that takes it,
+    /// and kept off a host that would refuse it (and end the share); a new
+    /// geometry is declared either way.
+    #[test]
+    fn a_frame_rate_change_is_declared_only_to_a_host_that_takes_it() {
+        let published = VideoFormat { width: 2560, height: 1440, fps: 60, color: VideoColor::Sdr };
+        let smooth = VideoFormat { fps: 120, ..published };
+        assert!(announced_format(smooth, published, true) == smooth);
+        assert!(announced_format(smooth, published, false) == published, "nothing to announce");
+        let sharp = VideoFormat { width: 3840, height: 2160, fps: 120, ..published };
+        assert!(announced_format(sharp, published, false) == VideoFormat { width: 3840, height: 2160, ..published });
+    }
+
+    #[test]
+    fn fresh_picture_can_replace_an_imminent_repeat_without_moving_the_rtp_clock() {
+        let start = Instant::now();
+        let mut clock = SlotClock { start, earliest: start, rtp_origin: 0, fps: 60, next: 0 };
+        clock.take(start).unwrap();
+        let due = clock.due(1);
+        assert_eq!(clock.ready_at(true), due);
+        assert_eq!(clock.ready_at(false), due + Duration::from_millis(8));
+        assert_eq!(clock.take(due + Duration::from_millis(5)), Some((due, 1500, 0)));
+        assert_eq!(clock.ready_at(true), clock.due(2));
+        clock.fps = 15;
+        assert_eq!(clock.ready_at(false), clock.due(2) + Duration::from_millis(8));
+    }
 
     #[test]
     fn slot_clock_skips_late_ticks_without_emitting_a_burst() {

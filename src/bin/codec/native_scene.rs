@@ -6,7 +6,12 @@
 //! a preallocated NV12 buffer via wrapped row copies before stamping the exact
 //! 32-cell checked marker strip recovered by `clocked::decode_marker`.
 
-use crate::{ffmpeg::SourceCadence, ivf::percentile_u64};
+use crate::{
+    clocked::marker_word,
+    ffmpeg::SourceCadence,
+    ivf::percentile_u64,
+    scene_math::{bounce_even_coord, copy_wrapped_row, scroll_offset, splitmix64},
+};
 use anyhow::{Result, ensure};
 use std::{
     sync::mpsc::sync_channel,
@@ -370,7 +375,7 @@ impl NativeScene {
         let uv_h = h / 2;
         let y_len = w * h;
 
-        let (scroll_x, scroll_y) = self.scroll_offset(seq);
+        let (scroll_x, scroll_y) = scroll_offset(self.track, seq, w, h);
         let (y_plane, uv_plane) = self.frame.split_at_mut(y_len);
 
         // 1. Wrapped background copy for Y and 4:2:0 UV (even offsets preserve UV alignment).
@@ -436,61 +441,6 @@ impl NativeScene {
 
         &self.frame
     }
-
-    #[inline]
-    fn scroll_offset(&self, seq: u32) -> (usize, usize) {
-        let w = self.width;
-        let h = self.height;
-        let seq = seq as usize;
-        let (scroll_x, scroll_y) = if self.track == 1 {
-            (((seq % w) * 8) % w, ((seq % h) * 6) % h)
-        } else {
-            let raw_x = ((seq % w) * 10) % w;
-            let scroll_x = if raw_x == 0 { 0 } else { w - raw_x };
-            (scroll_x, ((seq % h) * 8) % h)
-        };
-        debug_assert!(scroll_x < w && scroll_x.is_multiple_of(2));
-        debug_assert!(scroll_y < h && scroll_y.is_multiple_of(2));
-        (scroll_x, scroll_y)
-    }
-}
-
-#[inline]
-fn marker_word(track: u8, seq: u16) -> u32 {
-    let [hi, lo] = seq.to_be_bytes();
-    let tag = 0xa0 | track;
-    u32::from_be_bytes([tag, hi, lo, tag ^ hi ^ lo ^ 0x5a])
-}
-
-#[inline]
-fn copy_wrapped_row(dest: &mut [u8], src: &[u8], offset: usize) {
-    let split = dest.len() - offset;
-    dest[..split].copy_from_slice(&src[offset..]);
-    dest[split..].copy_from_slice(&src[..offset]);
-}
-
-#[inline]
-fn bounce_even_coord(origin_step: usize, vel_step: i64, seq: u32, span_steps: usize) -> usize {
-    if span_steps == 0 {
-        return 0;
-    }
-    let period = (span_steps as i64) * 2;
-    let phase = (origin_step as i64 + i64::from(seq) * vel_step).rem_euclid(period) as usize;
-    let step = if phase > span_steps {
-        2 * span_steps - phase
-    } else {
-        phase
-    };
-    step * 2
-}
-
-#[inline]
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
 }
 
 /// Convert 8-bit full-range RGB into 8-bit limited-range ITU-R BT.709 (Y, Cb, Cr).

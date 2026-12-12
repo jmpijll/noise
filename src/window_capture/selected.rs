@@ -51,7 +51,9 @@ use super::{
     pool::{Apartment, create_device},
 };
 
-/// Only the Windows picker can supply a source to application code.
+/// A source the user chose: in the Windows picker, or in the Windows app's
+/// own Go live catalogue (`for_window` / `for_display`, which the app calls
+/// only with the item the user selected there).
 #[derive(Clone)]
 pub struct SelectedSource(GraphicsCaptureItem);
 
@@ -86,12 +88,78 @@ impl SelectedSource {
         })
     }
 
+    /// The top-level window the user selected in the app's catalogue,
+    /// only while `pid` still owns it (a closed window's handle can be reused).
+    pub fn for_window(hwnd: HWND, pid: u32) -> Result<Self> {
+        use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        ensure!(
+            pid != 0 && owner == pid && unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+            "the selected window is gone"
+        );
+        ensure!(
+            GraphicsCaptureSession::IsSupported()?,
+            "Windows Graphics Capture unavailable"
+        );
+        let factory = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        Ok(Self(unsafe { factory.CreateForWindow(hwnd)? }))
+    }
+
+    /// The display the user selected in the app's catalogue, by its device
+    /// name (`\.\DISPLAY1`), which survives monitor handle changes.
+    pub fn for_display(device: &str) -> Result<Self> {
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+        };
+        use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+        struct Search<'a>(&'a str, Option<HMONITOR>);
+        unsafe extern "system" fn visit(
+            monitor: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            data: LPARAM,
+        ) -> windows::core::BOOL {
+            // SAFETY: `data` is the `Search` below, alive for the call.
+            let search = unsafe { &mut *(data.0 as *mut Search) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: a correctly sized MONITORINFOEXW for a live monitor.
+            if unsafe { GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO) }.as_bool() {
+                let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(32);
+                if String::from_utf16_lossy(&info.szDevice[..end]) == search.0 {
+                    search.1 = Some(monitor);
+                }
+            }
+            true.into()
+        }
+        let mut search = Search(device, None);
+        unsafe {
+            let _ = EnumDisplayMonitors(None, None, Some(visit), LPARAM(&mut search as *mut _ as isize));
+        }
+        let monitor = search.1.context("the selected display is gone")?;
+        ensure!(
+            GraphicsCaptureSession::IsSupported()?,
+            "Windows Graphics Capture unavailable"
+        );
+        let factory = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        Ok(Self(unsafe { factory.CreateForMonitor(monitor)? }))
+    }
+
     pub fn display_name(&self) -> Result<String> {
         Ok(self.0.DisplayName()?.to_string_lossy())
     }
 
     pub fn size(&self) -> Result<(u32, u32)> {
         dimensions(self.0.Size()?)
+    }
+
+    /// The encoded picture size for the source's current size.
+    #[cfg(feature = "native-nvidia")]
+    pub fn encoded_size(&self) -> Result<(u32, u32)> {
+        super::resize::fitted_size(self.size()?)
     }
 
     #[cfg(all(test, feature = "native-nvidia"))]
@@ -101,8 +169,9 @@ impl SelectedSource {
         Ok(Self(unsafe { factory.CreateForWindow(window.hwnd())? }))
     }
 
-    /// Start the selected item on a capture worker. The OS capture border
-    /// remains enabled. The API returns BGRA8 SDR surfaces.
+    /// Start the selected item on a capture worker. Requests borderless WGC
+    /// capture where Windows 11 supports it so the yellow capture border does
+    /// not disrupt fullscreen games. The API returns BGRA8 SDR surfaces.
     pub fn start(self, fps: u32) -> Result<SelectedCapture> {
         self.start_with(fps, SourcePixels::Bgra8)
     }
@@ -129,6 +198,9 @@ impl SelectedSource {
         let _ = session.SetMinUpdateInterval(TimeSpan {
             Duration: 10_000_000 / i64::from(fps),
         });
+        // Hide the yellow WGC capture border on Windows 11 (20348+) where
+        // borderless capture is allowed, avoiding game disruption.
+        disable_capture_border(&session);
         let (notify, wake) = sync_channel(1);
         let closed = Arc::new(AtomicBool::new(false));
         let mut capture = SelectedCapture {
@@ -169,6 +241,48 @@ impl SelectedSource {
 }
 
 const BUFFERS: i32 = 2;
+
+/// Request borderless Windows Graphics Capture on Windows 11 (build 20348+)
+/// and disable the yellow OS capture border on `session`. Guarded by WinRT
+/// `ApiInformation` checks so Windows 10 (19041 floor) and privacy-restricted
+/// systems fall back cleanly without errors or UI stalls.
+fn disable_capture_border(session: &GraphicsCaptureSession) {
+    use windows::{
+        Foundation::Metadata::ApiInformation,
+        Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind},
+        Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus,
+        core::HSTRING,
+    };
+    const ASYNC_STARTED: i32 = 0;
+    const ASYNC_COMPLETED: i32 = 1;
+
+    let has_prop = ApiInformation::IsPropertyPresent(
+        &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession"),
+        &HSTRING::from("IsBorderRequired"),
+    )
+    .unwrap_or(false);
+    if !has_prop {
+        return;
+    }
+    if ApiInformation::IsTypePresent(&HSTRING::from(
+        "Windows.Graphics.Capture.GraphicsCaptureAccess",
+    ))
+    .unwrap_or(false)
+        && let Ok(op) =
+            GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+    {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while op.Status().ok().is_some_and(|s| s.0 == ASYNC_STARTED) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if op.Status().ok().is_some_and(|s| s.0 == ASYNC_COMPLETED)
+            && op.GetResults().ok() != Some(AppCapabilityAccessStatus::Allowed)
+        {
+            return;
+        }
+    }
+    let _ = session.SetIsBorderRequired(false);
+}
 
 fn dimensions(size: SizeInt32) -> Result<(u32, u32)> {
     ensure!(
@@ -320,10 +434,25 @@ impl SelectedCapture {
         &self,
         config: crate::native_video::encoder::EncoderConfig,
     ) -> Result<SelectedEncoder> {
-        let (w, h) = self.size();
         ensure!(
             (config.width, config.height) == self.encoder_size()?,
             "encoder must match the fitted capture rectangle"
+        );
+        self.scaled_encoder(config)
+    }
+
+    /// An encoder at the config's size, which must fit inside the fitted
+    /// capture rectangle (a requested resolution scales the picture down).
+    #[cfg(feature = "native-nvidia")]
+    pub fn scaled_encoder(
+        &self,
+        config: crate::native_video::encoder::EncoderConfig,
+    ) -> Result<SelectedEncoder> {
+        let (w, h) = self.size();
+        let (fw, fh) = self.encoder_size()?;
+        ensure!(
+            config.width <= fw && config.height <= fh,
+            "encoder must fit the fitted capture rectangle"
         );
         Ok(SelectedEncoder {
             size: (w, h),
@@ -331,10 +460,17 @@ impl SelectedCapture {
                 &self.device,
                 &self.context,
                 (w, h),
+                (config.width, config.height),
                 self.pixels,
             )?,
             inner: super::CaptureEncoder::new(&self.device, &self.context, config, self.pixels)?,
         })
+    }
+
+    /// Show or hide the mouse cursor in the captured picture. Windows
+    /// before 10 2004 always shows it; the error is ignored there.
+    pub fn set_cursor(&self, visible: bool) {
+        let _ = self.session.SetIsCursorCaptureEnabled(visible);
     }
 }
 
@@ -390,6 +526,10 @@ impl SelectedEncoder {
     }
     pub fn last_keyframe(&self) -> bool {
         self.inner.encoder().last_keyframe()
+    }
+    /// The encoder-sized copy of the latest retained picture.
+    pub(super) fn retained_texture(&self) -> &ID3D11Texture2D {
+        &self.retained.texture
     }
 }
 

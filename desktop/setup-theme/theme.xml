@@ -1,0 +1,250 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The WixStdBA theme of Noise-Setup.exe: the web client's Dark theme
+     (tokens.css) with the brand panel on the left. Images come from
+     scripts/installer-art.mjs; strings from theme.wxl. Colours are BGR hex:
+     "141212" is #121214. Controls with a Name are wired up by WixStdBA.
+     Labels carry the window colour as their background so text that WixStdBA
+     changes (the current package) repaints cleanly. Window client: 640 x 400;
+     negative X/Y anchor to the right/bottom edge. -->
+<Theme xmlns="http://wixtoolset.org/schemas/v4/thmutil">
+    <!-- 0 body: fg2 -->
+    <Font Id="0" Height="-14" Weight="400" Foreground="b0a8a8" Background="141212">Segoe UI</Font>
+    <!-- 1 title: fg -->
+    <Font Id="1" Height="-28" Weight="600" Foreground="efecec" Background="141212">Segoe UI Semibold</Font>
+    <!-- 2 emphasis: fg -->
+    <Font Id="2" Height="-14" Weight="600" Foreground="efecec" Background="141212">Segoe UI Semibold</Font>
+    <!-- 3 small: fg3 -->
+    <Font Id="3" Height="-12" Weight="400" Foreground="948b8b" Background="141212">Segoe UI</Font>
+    <!-- 4 primary button: amber-ink on the image -->
+    <Font Id="4" Height="-14" Weight="600" Foreground="0f151c">Segoe UI Semibold</Font>
+    <!-- 5 secondary button: fg on the image -->
+    <Font Id="5" Height="-14" Weight="600" Foreground="efecec">Segoe UI Semibold</Font>
+    <!-- 6 done: green -->
+    <Font Id="6" Height="-12" Weight="400" Foreground="8ecf3e" Background="141212">Segoe UI</Font>
+    <!-- 7 command-line help: fg2 -->
+    <Font Id="7" Height="-12" Weight="400" Foreground="b0a8a8" Background="141212">Consolas</Font>
+    <!-- 8 small body: fg2 -->
+    <Font Id="8" Height="-13" Weight="400" Foreground="b0a8a8" Background="141212">Segoe UI</Font>
+
+    <Image Id="Sidebar" ImageFile="sidebar-100.png">
+        <AlternateResolution ImageFile="sidebar-125.png" />
+        <AlternateResolution ImageFile="sidebar-150.png" />
+        <AlternateResolution ImageFile="sidebar-200.png" />
+    </Image>
+    <Image Id="PrimaryNormal" ImageFile="primary-normal-100.png">
+        <AlternateResolution ImageFile="primary-normal-125.png" />
+        <AlternateResolution ImageFile="primary-normal-150.png" />
+        <AlternateResolution ImageFile="primary-normal-200.png" />
+    </Image>
+    <Image Id="PrimaryHover" ImageFile="primary-hover-100.png">
+        <AlternateResolution ImageFile="primary-hover-125.png" />
+        <AlternateResolution ImageFile="primary-hover-150.png" />
+        <AlternateResolution ImageFile="primary-hover-200.png" />
+    </Image>
+    <Image Id="PrimaryPressed" ImageFile="primary-pressed-100.png">
+        <AlternateResolution ImageFile="primary-pressed-125.png" />
+        <AlternateResolution ImageFile="primary-pressed-150.png" />
+        <AlternateResolution ImageFile="primary-pressed-200.png" />
+    </Image>
+    <Image Id="PrimaryFocus" ImageFile="primary-focus-100.png">
+        <AlternateResolution ImageFile="primary-focus-125.png" />
+        <AlternateResolution ImageFile="primary-focus-150.png" />
+        <AlternateResolution ImageFile="primary-focus-200.png" />
+    </Image>
+    <Image Id="SecondaryNormal" ImageFile="secondary-normal-100.png">
+        <AlternateResolution ImageFile="secondary-normal-125.png" />
+        <AlternateResolution ImageFile="secondary-normal-150.png" />
+        <AlternateResolution ImageFile="secondary-normal-200.png" />
+    </Image>
+    <Image Id="SecondaryHover" ImageFile="secondary-hover-100.png">
+        <AlternateResolution ImageFile="secondary-hover-125.png" />
+        <AlternateResolution ImageFile="secondary-hover-150.png" />
+        <AlternateResolution ImageFile="secondary-hover-200.png" />
+    </Image>
+    <Image Id="SecondaryPressed" ImageFile="secondary-pressed-100.png">
+        <AlternateResolution ImageFile="secondary-pressed-125.png" />
+        <AlternateResolution ImageFile="secondary-pressed-150.png" />
+        <AlternateResolution ImageFile="secondary-pressed-200.png" />
+    </Image>
+    <Image Id="SecondaryFocus" ImageFile="secondary-focus-100.png">
+        <AlternateResolution ImageFile="secondary-focus-125.png" />
+        <AlternateResolution ImageFile="secondary-focus-150.png" />
+        <AlternateResolution ImageFile="secondary-focus-200.png" />
+    </Image>
+
+    <Window Width="640" Height="400" HexStyle="100a0000" FontId="0" Caption="#(loc.Caption)">
+        <!-- On every page. -->
+        <ImageControl X="0" Y="0" Width="208" Height="400" ImageId="Sidebar" />
+
+        <Page Name="Help">
+            <Label X="240" Y="48" Width="-32" Height="40" FontId="1" DisablePrefix="yes">#(loc.HelpHeader)</Label>
+            <Label X="240" Y="100" Width="-32" Height="-76" FontId="7" DisablePrefix="yes">#(loc.HelpText)</Label>
+            <Button Name="HelpCloseButton" X="-32" Y="-28" Width="96" Height="36" TabStop="yes" FontId="5">
+                <ButtonImage ImageId="SecondaryNormal" />
+                <ButtonHoverImage ImageId="SecondaryHover" />
+                <ButtonSelectedImage ImageId="SecondaryPressed" />
+                <ButtonFocusImage ImageId="SecondaryFocus" />
+                <Text>#(loc.HelpCloseButton)</Text>
+                <CloseWindowAction />
+            </Button>
+        </Page>
+
+        <Page Name="Loading">
+            <Label X="240" Y="48" Width="-32" Height="40" FontId="1" DisablePrefix="yes">#(loc.LoadingHeader)</Label>
+        </Page>
+
+        <Page Name="Install">
+            <Label X="240" Y="48" Width="-32" Height="40" FontId="1" DisablePrefix="yes">#(loc.InstallHeader)</Label>
+            <Label X="240" Y="100" Width="-32" Height="96" FontId="0" DisablePrefix="yes">#(loc.InstallMessage)</Label>
+            <!-- First tab stop: Enter installs. -->
+            <Button Name="InstallButton" X="-140" Y="-28" Width="140" Height="36" TabStop="yes" FontId="4">
+                <ButtonImage ImageId="PrimaryNormal" />
+                <ButtonHoverImage ImageId="PrimaryHover" />
+                <ButtonSelectedImage ImageId="PrimaryPressed" />
+                <ButtonFocusImage ImageId="PrimaryFocus" />
+                <Text>#(loc.InstallInstallButton)</Text>
+            </Button>
+            <Button Name="InstallCancelButton" X="-32" Y="-28" Width="96" Height="36" TabStop="yes" FontId="5">
+                <ButtonImage ImageId="SecondaryNormal" />
+                <ButtonHoverImage ImageId="SecondaryHover" />
+                <ButtonSelectedImage ImageId="SecondaryPressed" />
+                <ButtonFocusImage ImageId="SecondaryFocus" />
+                <Text>#(loc.InstallCancelButton)</Text>
+                <CloseWindowAction />
+            </Button>
+            <!-- GPL-3.0 needs no acceptance to install or run, so there is no
+                 agree checkbox; the link opens LICENSE.txt (LicenseUrl). -->
+            <Hypertext Name="EulaHyperlink" X="240" Y="-100" Width="-32" Height="20" TabStop="yes" FontId="8" HideWhenDisabled="yes">#(loc.InstallLicenseLinkText)</Hypertext>
+            <Label Name="InstallVersion" X="240" Y="-82" Width="-32" Height="18" FontId="3" DisablePrefix="yes" VisibleCondition="WixStdBAShowVersion">#(loc.InstallVersion)</Label>
+        </Page>
+
+        <Page Name="Progress">
+            <Label X="240" Y="48" Width="-32" Height="40" FontId="1" DisablePrefix="yes">
+                <Text>#(loc.ProgressHeader)</Text>
+                <Text Condition="NOT WixBundleInstalled">#(loc.ProgressInstallHeader)</Text>
+            </Label>
+            <Label X="240" Y="100" Width="-32" Height="18" FontId="3" DisablePrefix="yes">#(loc.ProgressLabel)</Label>
+            <Label Name="OverallProgressPackageText" X="240" Y="118" Width="-32" Height="22" FontId="2" DisablePrefix="yes">#(loc.OverallProgressPackageText)</Label>
+            <Progressbar Name="OverallCalculatedProgressbar" X="240" Y="150" Width="-32" Height="6">
+                <ProgressbarImage ImageFile="progress.png" />
+            </Progressbar>
+            <!-- The chain, for a first install: the step names, and which
+                 prerequisites this PC already has (Noise-Setup.wxs's detect
+                 conditions). -->
+            <Label X="240" Y="182" Width="-32" Height="18" FontId="3" DisablePrefix="yes" VisibleCondition="NOT WixBundleInstalled">#(loc.StepsLabel)</Label>
+            <Label X="240" Y="204" Width="200" Height="20" FontId="0" DisablePrefix="yes" VisibleCondition="NOT WixBundleInstalled">#(loc.StepRuntime)</Label>
+            <Label X="448" Y="204" Width="-32" Height="20" FontId="6" DisablePrefix="yes" VisibleCondition="NOT WixBundleInstalled">
+                <Text Condition="((VCRuntimeInstalled = 1 AND VCRuntimeMinor &gt;= 44) OR (VCRuntime32Installed = 1 AND VCRuntime32Minor &gt;= 44)) AND VCRuntimeFileVersion AND VCRuntimeFileVersion &gt;= v14.44.0.0">#(loc.StepAlreadyInstalled)</Text>
+            </Label>
+            <Label X="240" Y="228" Width="200" Height="20" FontId="0" DisablePrefix="yes" VisibleCondition="NOT WixBundleInstalled">#(loc.StepWebView2)</Label>
+            <Label X="448" Y="228" Width="-32" Height="20" FontId="6" DisablePrefix="yes" VisibleCondition="NOT WixBundleInstalled">
+                <Text Condition="(WebView2MachineVersion AND WebView2MachineVersion &lt;&gt; &quot;0.0.0.0&quot;) OR (WebView2Machine64Version AND WebView2Machine64Version &lt;&gt; &quot;0.0.0.0&quot;) OR (WebView2UserVersion AND WebView2UserVersion &lt;&gt; &quot;0.0.0.0&quot;)">#(loc.StepAlreadyInstalled)</Text>
+            </Label>
+            <Label X="240" Y="252" Width="200" Height="20" FontId="0" DisablePrefix="yes" VisibleCondition="NOT WixBundleInstalled">#(loc.StepNoise)</Label>
+            <Label X="448" Y="252" Width="-32" Height="20" FontId="3" DisablePrefix="yes" VisibleCondition="NOT WixBundleInstalled">#(loc.StepNoiseVersion)</Label>
+            <Button Name="ProgressCancelButton" X="-32" Y="-28" Width="96" Height="36" TabStop="yes" FontId="5">
+                <ButtonImage ImageId="SecondaryNormal" />
+                <ButtonHoverImage ImageId="SecondaryHover" />
+                <ButtonSelectedImage ImageId="SecondaryPressed" />
+                <ButtonFocusImage ImageId="SecondaryFocus" />
+                <Text>#(loc.ProgressCancelButton)</Text>
+            </Button>
+        </Page>
+
+        <Page Name="Modify">
+            <Label X="240" Y="48" Width="-32" Height="40" FontId="1" DisablePrefix="yes">#(loc.ModifyHeader)</Label>
+            <Label X="240" Y="100" Width="-32" Height="96" FontId="0" DisablePrefix="yes">#(loc.ModifyMessage)</Label>
+            <Label X="240" Y="-82" Width="-32" Height="18" FontId="3" DisablePrefix="yes" VisibleCondition="WixStdBAShowVersion">#(loc.InstallVersion)</Label>
+            <Button Name="RepairButton" X="-292" Y="-28" Width="96" Height="36" TabStop="yes" FontId="5" HideWhenDisabled="yes">
+                <ButtonImage ImageId="SecondaryNormal" />
+                <ButtonHoverImage ImageId="SecondaryHover" />
+                <ButtonSelectedImage ImageId="SecondaryPressed" />
+                <ButtonFocusImage ImageId="SecondaryFocus" />
+                <Text>#(loc.ModifyRepairButton)</Text>
+            </Button>
+            <Button Name="UninstallButton" X="-140" Y="-28" Width="140" Height="36" TabStop="yes" FontId="4">
+                <ButtonImage ImageId="PrimaryNormal" />
+                <ButtonHoverImage ImageId="PrimaryHover" />
+                <ButtonSelectedImage ImageId="PrimaryPressed" />
+                <ButtonFocusImage ImageId="PrimaryFocus" />
+                <Text>#(loc.ModifyUninstallButton)</Text>
+            </Button>
+            <Button Name="ModifyCancelButton" X="-32" Y="-28" Width="96" Height="36" TabStop="yes" FontId="5">
+                <ButtonImage ImageId="SecondaryNormal" />
+                <ButtonHoverImage ImageId="SecondaryHover" />
+                <ButtonSelectedImage ImageId="SecondaryPressed" />
+                <ButtonFocusImage ImageId="SecondaryFocus" />
+                <Text>#(loc.ModifyCancelButton)</Text>
+                <CloseWindowAction />
+            </Button>
+        </Page>
+
+        <Page Name="Success">
+            <Label X="240" Y="48" Width="-32" Height="40" FontId="1" DisablePrefix="yes">
+                <Text>#(loc.SuccessHeader)</Text>
+                <Text Condition="WixBundleAction = 2">#(loc.SuccessLayoutHeader)</Text>
+                <Text Condition="WixBundleAction = 3">#(loc.SuccessUninstallHeader)</Text>
+                <Text Condition="WixBundleAction = 4">#(loc.SuccessUninstallHeader)</Text>
+                <Text Condition="WixBundleAction = 6">#(loc.SuccessInstallHeader)</Text>
+                <Text Condition="WixBundleAction = 8">#(loc.SuccessRepairHeader)</Text>
+            </Label>
+            <Label X="240" Y="100" Width="-32" Height="96" FontId="0" DisablePrefix="yes">
+                <Text Condition="WixBundleAction = 3 OR WixBundleAction = 4">#(loc.SuccessUninstallMessage)</Text>
+                <Text Condition="WixBundleAction = 6 OR WixBundleAction = 8">#(loc.SuccessInstallMessage)</Text>
+            </Label>
+            <Label X="240" Y="-76" Width="-32" Height="36" FontId="8" DisablePrefix="yes" VisibleCondition="WixStdBARestartRequired">
+                <Text>#(loc.SuccessRestartText)</Text>
+                <Text Condition="WixBundleAction = 3 OR WixBundleAction = 4">#(loc.SuccessUninstallRestartText)</Text>
+            </Label>
+            <Button Name="LaunchButton" X="-140" Y="-28" Width="140" Height="36" TabStop="yes" FontId="4" HideWhenDisabled="yes">
+                <ButtonImage ImageId="PrimaryNormal" />
+                <ButtonHoverImage ImageId="PrimaryHover" />
+                <ButtonSelectedImage ImageId="PrimaryPressed" />
+                <ButtonFocusImage ImageId="PrimaryFocus" />
+                <Text>#(loc.SuccessLaunchButton)</Text>
+            </Button>
+            <Button Name="SuccessRestartButton" X="-140" Y="-28" Width="140" Height="36" TabStop="yes" FontId="4" HideWhenDisabled="yes">
+                <ButtonImage ImageId="PrimaryNormal" />
+                <ButtonHoverImage ImageId="PrimaryHover" />
+                <ButtonSelectedImage ImageId="PrimaryPressed" />
+                <ButtonFocusImage ImageId="PrimaryFocus" />
+                <Text>#(loc.SuccessRestartButton)</Text>
+            </Button>
+            <Button Name="SuccessCloseButton" X="-32" Y="-28" Width="96" Height="36" TabStop="yes" FontId="5">
+                <ButtonImage ImageId="SecondaryNormal" />
+                <ButtonHoverImage ImageId="SecondaryHover" />
+                <ButtonSelectedImage ImageId="SecondaryPressed" />
+                <ButtonFocusImage ImageId="SecondaryFocus" />
+                <Text>#(loc.SuccessCloseButton)</Text>
+                <CloseWindowAction />
+            </Button>
+        </Page>
+
+        <Page Name="Failure">
+            <Label X="240" Y="48" Width="-32" Height="40" FontId="1" DisablePrefix="yes">
+                <Text>#(loc.FailureHeader)</Text>
+                <Text Condition="WixBundleAction = 3">#(loc.FailureUninstallHeader)</Text>
+                <Text Condition="WixBundleAction = 4">#(loc.FailureUninstallHeader)</Text>
+                <Text Condition="WixBundleAction = 8">#(loc.FailureRepairHeader)</Text>
+            </Label>
+            <Hypertext Name="FailureLogFileLink" X="240" Y="100" Width="-32" Height="40" FontId="0" TabStop="yes" HideWhenDisabled="yes">#(loc.FailureHyperlinkLogText)</Hypertext>
+            <Hypertext Name="FailureMessageText" X="240" Y="148" Width="-32" Height="-120" FontId="8" TabStop="yes" HideWhenDisabled="yes" />
+            <Label X="240" Y="-76" Width="-32" Height="36" FontId="8" DisablePrefix="yes" VisibleCondition="WixStdBARestartRequired">#(loc.FailureRestartText)</Label>
+            <Button Name="FailureRestartButton" X="-140" Y="-28" Width="140" Height="36" TabStop="yes" FontId="4" HideWhenDisabled="yes">
+                <ButtonImage ImageId="PrimaryNormal" />
+                <ButtonHoverImage ImageId="PrimaryHover" />
+                <ButtonSelectedImage ImageId="PrimaryPressed" />
+                <ButtonFocusImage ImageId="PrimaryFocus" />
+                <Text>#(loc.FailureRestartButton)</Text>
+            </Button>
+            <Button Name="FailureCloseButton" X="-32" Y="-28" Width="96" Height="36" TabStop="yes" FontId="5">
+                <ButtonImage ImageId="SecondaryNormal" />
+                <ButtonHoverImage ImageId="SecondaryHover" />
+                <ButtonSelectedImage ImageId="SecondaryPressed" />
+                <ButtonFocusImage ImageId="SecondaryFocus" />
+                <Text>#(loc.FailureCloseButton)</Text>
+                <CloseWindowAction />
+            </Button>
+        </Page>
+    </Window>
+</Theme>

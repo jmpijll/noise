@@ -36,6 +36,7 @@ pub struct Uplink {
     probe_from: Option<(Instant, u32)>,
     last_change: Option<Instant>,
     last_pressure: Option<Instant>,
+    elevated_window: Option<Instant>,
     bytes: u64,
     delays: Vec<u64>,
     late_or_failed: usize,
@@ -63,6 +64,7 @@ impl Default for Uplink {
             probe_from: None,
             last_change: None,
             last_pressure: None,
+            elevated_window: None,
             bytes: 0,
             delays: Vec::with_capacity(32),
             late_or_failed: 0,
@@ -86,6 +88,12 @@ impl Uplink {
             Some((until, rate)) if now < until => limit.min(rate),
             _ => limit,
         }
+    }
+
+    /// Last completed rate change, excluding temporary early queue drains.
+    /// Used by the generated-window probe while the sender is still live.
+    pub fn latest_adjustment(&self) -> Option<&impl Serialize> {
+        self.adjustments.back()
     }
 
     pub fn report(&self) -> serde_json::Value {
@@ -150,6 +158,7 @@ impl Uplink {
             self.delays.clear();
             self.late_or_failed = 0;
             self.previous_grant = grant;
+            self.elevated_window = None;
             self.rising_acks = 0;
             self.previous_delay_us = 0;
             self.previous_send = None;
@@ -190,18 +199,32 @@ impl Uplink {
             return;
         }
         self.delays.sort_unstable();
-        let median = self.delays.get(self.delays.len() / 2).copied().unwrap_or(0);
+        // Nearest-rank p50. At 60 fps a window often contains exactly two
+        // ACKs. Picking the upper middle then uses the maximum, so a single
+        // delayed ACK per pair can look like persistent queue pressure.
+        let median = self.delays.get(self.delays.len().saturating_sub(1) / 2).copied().unwrap_or(0);
         let acked =
             (self.bytes * 8_000 / elapsed.as_micros() as u64).min(u64::from(u32::MAX)) as u32;
         let current = grant.min(self.ceiling);
+        // One 32 ms window can straddle a scheduler pause or a delayed
+        // ACK. That can depress measured throughput and raise the median
+        // together even though the next window drains at full rate. Require
+        // corroboration for moderate delay, including during an upward probe.
+        // Keep the fast path for sustained growth, deep queues and failures.
+        let excess = median.saturating_sub(self.floor_us);
+        let elevated = self.delays.len() >= 2 && excess > 10_000;
+        let repeated = self.elevated_window.is_some_and(|at| {
+            now.duration_since(at) <= WINDOW * 3
+        });
+        self.elevated_window = elevated.then_some(now);
+        let confirmed_queue = elevated && (repeated || self.delays.len() >= 3 && excess >= 20_000);
         let rollback = self.probe_from.filter(|(at, _)| {
             now.duration_since(*at) < Duration::from_millis(1_200)
-                && self.delays.len() >= 3
-                && median > self.floor_us.saturating_add(10_000)
+                && (confirmed_queue || growing_queue && elevated)
         });
         let below_target = u64::from(acked) * 100 < u64::from(current) * 90;
         let queued = growing_queue && median > self.floor_us.saturating_add(6_000)
-            || self.delays.len() >= 3 && median > self.floor_us.saturating_add(14_000);
+            || confirmed_queue && excess > 14_000;
         let congested = self.late_or_failed >= 2 || below_target && queued;
         let settled = self
             .last_change
@@ -283,6 +306,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn alternating_delayed_and_prompt_acks_do_not_cut_a_quiet_share() {
+        let start = Instant::now();
+        let mut path = Uplink::default();
+        // 2.4 Mbps of actual content under a 3.5 Mbps ceiling. Every
+        // second ACK catches up to the original floor. There is no queue.
+        for n in 0..240 {
+            let sent = start + Duration::from_micros(n * 16_667);
+            let ack = sent + Duration::from_micros(if n % 2 == 0 { 300 } else { 14_900 });
+            path.confirmed(3500, sent, ack, 5000, Some(false));
+            assert_eq!(path.effective_at(3500, ack), 3500, "frame {n}");
+        }
+    }
+
+    #[test]
     fn higher_delay_at_the_full_offered_rate_does_not_collapse_the_encoder() {
         let mut path = Uplink::default();
         let start = Instant::now();
@@ -336,6 +373,36 @@ mod tests {
         assert_eq!(path.early_drains, 1);
         assert_eq!(path.effective_at(50_000, now), 12_500);
         assert_eq!(path.effective_at(50_000, now + EARLY_DRAIN), 50_000);
+    }
+
+    #[test]
+    fn single_delayed_ack_window_does_not_cut_a_healthy_sender() {
+        let start = Instant::now();
+        for probing in [false, true] {
+            let mut path = Uplink {
+                first: Some(start - Duration::from_secs(2)),
+                window: Some(start),
+                previous_grant: 12_000,
+                floor_us: 200,
+                recent_floor_us: 200,
+                probe_from: probing.then_some((start, 11_000)),
+                ..Uplink::default()
+            };
+            // 8 Mbps acknowledged over 33 ms, 15 ms median delay. No
+            // late frames. This single window used to cost seconds of rate.
+            for i in 1..=3 {
+                let t = start + Duration::from_millis(i * 11);
+                path.confirmed(12_000, t - Duration::from_millis(15), t, 11_000, Some(false));
+            }
+            assert_eq!(path.effective_at(12_000, start + WINDOW), 12_000);
+            assert!(path.adjustments.is_empty());
+            // A second elevated window is evidence of sustained pressure.
+            for i in 4..=6 {
+                let t = start + Duration::from_millis(i * 11);
+                path.confirmed(12_000, t - Duration::from_millis(15), t, 11_000, Some(false));
+            }
+            assert!(path.ceiling < 12_000);
+        }
     }
 
     #[test]

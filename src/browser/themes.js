@@ -1,9 +1,34 @@
-// Appearance is device-local. Custom palettes store colours, never raw CSS.
+// Appearance is device-local (theme, message density, statusline on/off). Built-in themes are token blocks in tokens.css;
+// custom themes store two colours, never raw CSS, and palette.js derives the
+// full token set from them. Message density retunes the --msg-* tokens.
 (() => {
   const $ = id => document.getElementById(id);
   const body = document.body;
-  const builtIns = new Map([['system','System'], ['dark','Dark'], ['light','Light'], ['nord','Nord']]);
-  let selected = 'system';
+  const {derive} = globalThis.NoisePalette;
+  // id → [label, tone, description]. Order is the library order; the first
+  // four ids are part of the settings test (scripts/browser/workspace-settings.mjs).
+  const BUILT_INS = new Map([
+    ['system', ['System', null, 'Follow this device’s light or dark appearance']],
+    ['dark', ['Dark', 'dark', 'Graphite with Noise amber']],
+    ['light', ['Light', 'light', 'Soft white with deep amber']],
+    ['nord', ['Nord', 'dark', 'Polar night with frost blue']],
+    ['midnight', ['Midnight', 'dark', 'Deep navy with sky blue']],
+    ['ember', ['Ember', 'dark', 'Warm charcoal with glowing orange']],
+    ['lagoon', ['Lagoon', 'dark', 'Deep teal with aqua']],
+    ['rose', ['Rosé', 'dark', 'Dark plum with rose quartz']],
+    ['dusk', ['Dusk', 'dark', 'Still gradient · muted violet and raspberry']],
+    ['ocean', ['Ocean', 'dark', 'Still gradient · deep blue and teal']],
+    ['aurora', ['Aurora', 'dark', 'Animated gradient · northern lights']],
+    ['afterglow', ['Afterglow', 'dark', 'Animated gradient · copper and plum']],
+    ['contrast', ['High contrast', 'dark', 'Black, white and signal yellow']],
+    ['paper', ['Paper', 'light', 'Warm paper with ink blue']],
+  ]);
+  const DENSITIES = ['compact', 'default', 'comfy'];
+  const DEFAULT_THEME = 'dark';
+  let selected = DEFAULT_THEME;
+  let density = 'default';
+  let statusline = false, hints = false, motion = true;
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const library = $('theme-library');
   const editor = $('theme-editor');
   const name = $('theme-name');
@@ -20,36 +45,40 @@
   const savedThemes = new Map();
   let editingId = null;
   let appliedTokens = [];
+
+  function sampleFor(id) {
+    const sample = document.createElement('span');
+    sample.className = 'theme-sample';
+    sample.setAttribute('aria-hidden', 'true');
+    const item = savedThemes.get(id);
+    if (item) {
+      const {tokens} = derive(item.canvas, item.accent);
+      for (const [key, value] of Object.entries(tokens)) sample.style.setProperty('--' + key, value);
+    } else sample.dataset.theme = id;
+    sample.append(document.createElement('i'), document.createElement('b'), document.createElement('em'));
+    return sample;
+  }
   function rebuild() {
     library.replaceChildren();
-    const customNames = Array.from(savedThemes, ([id,item]) => [id,item.name]);
-    for (const [id,label] of [...builtIns, ...customNames]) {
+    const entries = [...[...BUILT_INS].map(([id, [label, , note]]) => [id, label, note]),
+      ...Array.from(savedThemes, ([id, item]) => [id, item.name, 'Your theme'])];
+    for (const [id, label, note] of entries) {
       const card = document.createElement('label');
       card.className = 'theme-card';
+      card.title = note;
       const input = document.createElement('input');
       input.type = 'radio'; input.name = 'noise-palette'; input.value = id;
       input.setAttribute('aria-label', label);
       input.addEventListener('change', () => {
         selected = input.value; paint(); persist();
       });
-      const sample = document.createElement('span');
-      sample.className = 'theme-sample';
-      sample.setAttribute('aria-hidden', 'true');
-      const item = savedThemes.get(id);
-      if (item) {
-        const {tokens} = palette(item.canvas, item.accent);
-        for (const key of ['canvas', 'rail', 'text', 'accent-fill']) sample.style.setProperty('--sw-' + key, tokens[key]);
-      } else sample.dataset.palette = id;
-      sample.append(document.createElement('i'), document.createElement('b'), document.createElement('em'));
       const caption = document.createElement('span'); caption.textContent = label;
       if (id === 'system') {
         const pair = document.createElement('span');
         pair.className = 'theme-duo'; pair.setAttribute('aria-hidden', 'true');
-        sample.dataset.palette = 'light';
-        const dark = sample.cloneNode(true); dark.dataset.palette = 'dark';
-        pair.append(sample, dark); card.append(input, pair, caption);
-        card.title = 'Follow this device’s light or dark appearance';
-      } else card.append(input, sample, caption);
+        pair.append(sampleFor('light'), sampleFor('dark'));
+        card.append(input, pair, caption);
+      } else card.append(input, sampleFor(id), caption);
       library.append(card);
     }
   }
@@ -61,77 +90,80 @@
         savedThemes.set(item.id, item);
       }
     }
-    if (builtIns.has(saved?.theme) || savedThemes.has(saved?.theme)) selected = saved.theme;
+    if (BUILT_INS.has(saved?.theme) || savedThemes.has(saved?.theme)) selected = saved.theme;
+    if (DENSITIES.includes(saved?.density)) density = saved.density;
+    // Earlier versions stored the old on-by-default value on every theme edit.
+    statusline = saved?.developerStats === true;
+    hints = saved?.shortcutHints === true;
+    motion = saved?.animations !== false;
   } catch { /* The editor also works for the current visit without storage. */ }
 
   function persist() {
     try {
       localStorage.setItem(storageKey, JSON.stringify({
-        theme: selected, custom: [...savedThemes.values()],
+        theme: selected, density, developerStats: statusline, shortcutHints: hints, animations: motion, custom: [...savedThemes.values()],
       }));
     } catch {}
   }
-  const rgb = color => [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
-  function mix(a, b, amount) {
-    const target = rgb(b);
-    return '#' + rgb(a).map((v, i) => Math.round(v + (target[i] - v) * amount).toString(16).padStart(2, '0')).join('');
-  }
-  function luminance(color) {
-    return rgb(color).reduce((sum, byte, i) => {
-      const v = byte / 255;
-      return sum + [0.2126, 0.7152, 0.0722][i] * (v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
-    }, 0);
-  }
-  function contrast(a, b) {
-    const x = luminance(a), y = luminance(b);
-    return (Math.max(x, y) + .05) / (Math.min(x, y) + .05);
-  }
-  function readable(color, surface, ink) {
-    for (let step = 0; step < 20; step++) {
-      const adjusted = mix(color, ink, step / 20);
-      if (contrast(adjusted, surface) >= 4.5) return adjusted;
-    }
-    return ink;
-  }
-  function palette(surface, accent) {
-    const dark = contrast(surface, '#ffffff') > contrast(surface, '#000000');
-    const ink = dark ? '#ffffff' : '#000000';
-    const depth = dark ? '#000000' : '#ffffff';
-    // Keep near-midrange surfaces on the same side of the text contrast threshold.
-    const tint = amount => {
-      const color = mix(surface, ink, amount);
-      return contrast(color, ink) >= 4.5 ? color : mix(surface, depth, amount);
-    };
-    const backgrounds = [surface, tint(.06), tint(.10), tint(.14), mix(surface, depth, .12)];
-    const hardest = backgrounds.reduce((a, b) => contrast(a, ink) < contrast(b, ink) ? a : b);
-    const text = readable(mix(ink, surface, .06), hardest, ink);
-    return {tone: dark ? 'dark' : 'light', tokens: {
-      canvas: surface, rail: backgrounds[4], bar: mix(surface, depth, .22),
-      raised: backgrounds[1], field: tint(.035), hover: backgrounds[2], active: backgrounds[3],
-      text, muted: readable(mix(surface, ink, .68), hardest, ink),
-      soft: readable(mix(surface, ink, .54), hardest, ink), line: mix(surface, ink, .17),
-      accent: readable(accent, hardest, ink), 'accent-fill': accent,
-      'on-accent': contrast(accent, '#ffffff') > contrast(accent, '#000000') ? '#ffffff' : '#000000',
-      green: readable('#78ba9a', hardest, ink), focus: readable(accent, hardest, ink),
-    }};
-  }
   function paint(draft) {
     const custom = draft || savedThemes.get(selected);
-    body.dataset.theme = custom ? 'custom' : selected === 'system' ? (system.matches ? 'dark' : 'light') : selected;
+    const id = custom ? 'custom' : selected === 'system' ? (system.matches ? 'dark' : 'light') : selected;
+    body.dataset.theme = id;
     for (const key of appliedTokens) body.style.removeProperty('--' + key);
     appliedTokens = [];
-    delete body.dataset.tone;
     body.style.removeProperty('color-scheme');
     if (custom) {
-      const {tokens, tone} = palette(custom.canvas, custom.accent);
+      const {tokens, tone} = derive(custom.canvas, custom.accent);
       body.dataset.tone = tone;
       body.style.colorScheme = tone;
       appliedTokens = Object.keys(tokens);
       for (const key of appliedTokens) body.style.setProperty('--' + key, tokens[key]);
+    } else body.dataset.tone = BUILT_INS.get(id)?.[1] ?? 'dark';
+    body.dataset.density = density;
+    body.dataset.statusline = statusline ? 'on' : 'off';
+    body.dataset.shortcutHints = hints ? 'on' : 'off';
+    if ($('shortcut-hints')) $('shortcut-hints').checked = hints;
+    const animate = motion && !reduced.matches;
+    const mode = animate ? 'on' : 'off';
+    if (document.documentElement.dataset.motion !== mode) {
+      document.documentElement.dataset.motion = mode;
+      window.dispatchEvent(new CustomEvent('noise-motion-change', { detail: animate }));
     }
+    for (const id of ['motion-on', 'reduce-motion']) {
+      const input = $(id);
+      if (!input) continue;
+      input.checked = id === 'motion-on' ? animate : !animate;
+      input.disabled = reduced.matches;
+    }
+    if ($('reduce-help')) $('reduce-help').textContent = reduced.matches
+      ? 'Reduced motion is enabled on your device.'
+      : 'Keep themes and avatars still and skip interface animations.';
+    if ($('statusline-on')) $('statusline-on').checked = statusline;
     $('settings-edit-theme').hidden = !savedThemes.has(selected);
     for (const input of library.querySelectorAll('input')) input.checked = input.value === selected;
+    for (const input of document.querySelectorAll('input[name="noise-density"]')) input.checked = input.value === density;
   }
+  for (const input of document.querySelectorAll('input[name="noise-density"]')) {
+    input.addEventListener('change', () => {
+      if (!input.checked || !DENSITIES.includes(input.value)) return;
+      density = input.value; paint(); persist();
+    });
+  }
+  reduced.addEventListener('change', () => paint());
+  $('shortcut-hints')?.addEventListener('change', (e) => {
+    hints = e.target.checked; paint(); persist();
+    window.dispatchEvent(new CustomEvent('noise:keybinds'));
+  });
+  for (const id of ['motion-on', 'reduce-motion']) {
+    $(id)?.addEventListener('change', (e) => {
+      motion = id === 'motion-on' ? e.target.checked : !e.target.checked;
+      paint(); persist();
+    });
+  }
+  $('statusline-on')?.addEventListener('change', (e) => {
+    statusline = e.target.checked; paint(); persist();
+    window.dispatchEvent(new CustomEvent('noise:statusline', { detail: statusline }));
+  });
   const preview = () => paint({canvas: canvas.value, accent: accent.value});
   function openEditor(id) {
     editingId = id;
@@ -149,11 +181,19 @@
   }
   $('settings-create-theme').addEventListener('click', () => openEditor(null));
   $('settings-edit-theme').addEventListener('click', () => openEditor(selected));
-  for (const button of editor.querySelectorAll('[data-palette]')) {
+  // Starting palettes: one button per preset, its swatch is the preset's accent.
+  for (const [label, colours] of Object.entries(presets)) {
+    const button = document.createElement('button');
+    const chip = document.createElement('i');
+    button.type = 'button';
+    button.dataset.palette = label;
+    chip.style.setProperty('--chip', colours[1]);
+    button.append(chip, label);
     button.addEventListener('click', () => {
-      [canvas.value, accent.value] = presets[button.dataset.palette];
+      [canvas.value, accent.value] = colours;
       preview();
     });
+    $('starter-palettes').append(button);
   }
   for (const field of [canvas, accent]) field.addEventListener('input', preview);
   name.addEventListener('input', () => name.setCustomValidity(''));
@@ -162,7 +202,9 @@
   $('theme-form').addEventListener('submit', event => {
     event.preventDefault();
     const label = name.value.trim();
-    if (!label || [...builtIns.values()].some(value => value.toLowerCase() === label.toLowerCase()) || [...savedThemes].some(([id, t]) => id !== editingId && t.name.toLowerCase() === label.toLowerCase())) {
+    const taken = [...BUILT_INS.values()].some(([builtIn]) => builtIn.toLowerCase() === label.toLowerCase()) ||
+      [...savedThemes].some(([id, t]) => id !== editingId && t.name.toLowerCase() === label.toLowerCase());
+    if (!label || taken) {
       name.setCustomValidity(label ? 'Choose a different theme name.' : 'Enter a theme name.');
       name.reportValidity();
       return;
@@ -174,11 +216,15 @@
     persist();
     editor.close();
   });
-  $('delete-theme').addEventListener('click', () => {
-    if (!savedThemes.has(editingId) || !confirm('Delete this saved theme?')) return;
-    savedThemes.delete(editingId);
+  $('delete-theme').addEventListener('click', async () => {
+    // window.noiseAsk (extras.mjs): a question that does not block the page.
+    const id = editingId;
+    if (!savedThemes.has(id) || !window.noiseAsk) return;
+    if (!(await window.noiseAsk({ title: 'Delete theme', lead: 'Delete this saved theme?', action: 'Delete', danger: true }))) return;
+    if (editingId !== id || !savedThemes.has(id) || !editor.open) return;
+    savedThemes.delete(id);
     rebuild();
-    selected = 'system';
+    selected = DEFAULT_THEME;
     persist();
     editor.close();
     $('settings-create-theme').focus();

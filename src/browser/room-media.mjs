@@ -1,10 +1,36 @@
-import { playChime } from './extras.mjs';
+import { playChime, removeSurface } from './extras.mjs';
+import { icon, setIcon } from './icons.mjs';
+import { textElIf as node, placePopup, followViewport } from './dom.mjs';
+import { composing, desktopDedupe, inAppKey, isDesktopPttKey, label as shortcutLabel, matches as shortcutMatches, paintHints } from './shortcuts.mjs';
+import { recordReceiverSample, updateVideoPlayout, sendMetrics, senderConstraintText, toast } from './streaming.mjs';
+import { STILL, formatDuration, publishStills, validStill } from './voice-preview.mjs';
+import { createGateClock, createVoiceNsNode, voiceNsSupported } from './voice-ns.mjs';
 
-function node(tag, text = '', className = '') {
-  const el = document.createElement(tag);
-  if (text) el.textContent = text;
-  if (className) el.className = className;
-  return el;
+// Push to talk's in-app key, from this device's keybinds (shortcuts.mjs).
+const pttKey = () => shortcutLabel('ptt');
+// `desktop`: the Windows app's push to talk key, when the app owns push to talk.
+const holdLabel = (desktop = '') => {
+  const key = desktop || pttKey();
+  return 'Hold to talk' + (key ? ' (' + key + ')' : '');
+};
+
+// A promise settled once, with done(value); later calls do nothing.
+// A stream's name as shown (W4). Chrome labels a captured screen or window
+// by its source id ("screen:-3:0", "window:1234:0",
+// "web-contents-media-stream://…"), which tells a viewer nothing: such a
+// title reads "<name>'s screen" (window, tab) instead.
+const RAW_SOURCE = /^(screen|window|tab|desktop|web-contents-media-stream):/i;
+export function streamTitle(title, owner = '', surface = '') {
+  const t = String(title || '').trim();
+  if (t && !RAW_SOURCE.test(t)) return t;
+  const kind = surface === 'window' || /^window:/i.test(t) ? 'window' : surface === 'browser' || /^(tab|web-contents)/i.test(t) ? 'tab' : 'screen';
+  return owner ? owner + '’s ' + kind : kind[0].toUpperCase() + kind.slice(1);
+}
+
+export function settleable() {
+  let done;
+  const promise = new Promise((resolve) => { done = resolve; });
+  return { promise, done };
 }
 
 function button(label, click) {
@@ -14,15 +40,7 @@ function button(label, click) {
   return el;
 }
 
-function svgIcon(symbol, className = '') {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  const use = document.createElementNS(svg.namespaceURI, 'use');
-  use.setAttribute('href', '#i-' + symbol);
-  svg.setAttribute('aria-hidden', 'true');
-  if (className) svg.setAttribute('class', className);
-  svg.append(use);
-  return svg;
-}
+const svgIcon = (symbol, className = '') => icon(symbol, 0, className);
 
 function iconButton(label, symbol, click) {
   const control = button('', click);
@@ -33,15 +51,11 @@ function iconButton(label, symbol, click) {
   return control;
 }
 
-function formatSpec(track, width = 0, height = 0) {
-  const parts = [];
-  const w = width || track?.format?.width || 0;
-  const h = height || track?.format?.height || 0;
-  const fps = track?.format?.fps || 0;
-  if (w && h) parts.push(fps ? `${h}p${fps}` : `${w}×${h}`);
-  else if (fps) parts.push(`${fps} fps`);
-  if (track?.codec) parts.push(String(track.codec).toUpperCase());
-  return parts.join(' · ');
+// Icon plus visible text (voice panel). The visible text is the name.
+function labelButton(label, symbol, click) {
+  const control = button('', click);
+  control.append(svgIcon(symbol, 's'), node('span', label, 'vc-label'));
+  return control;
 }
 
 function codecs(kind, codec, sending = false) {
@@ -66,7 +80,36 @@ function mediaError(err) {
     source_unavailable: 'That publication has ended.',
     upstream_unavailable: 'The host’s media gateway is unavailable.',
   };
+  // A host that is down or restarting (a proxy's 5xx, no answer at all).
+  if (err.message === 'HTTP 503') return messages.server_busy;
+  if (/^HTTP 5\d\d$/.test(err.message) || err.name === 'TypeError' || err.name === 'TimeoutError') return 'The host isn’t answering right now.';
   return messages[err.name] || messages[err.message] || err.message;
+}
+
+// Why a media path failed, for the words the call uses (failureText):
+// `setup` the host refused the offer or the browser rejected the session
+// description; `path` ICE found no route to the host's media port; `lost`
+// a connection that worked (or the host itself) stopped answering.
+const kinded = (error, kind) => Object.assign(error, { kind });
+export function failureKind(error) {
+  if (!error || error.name === 'AbortError') return '';
+  if (error.kind) return error.kind;
+  if (error instanceof DOMException) return 'setup';
+  if (error instanceof Error && /^[a-z_]+$/.test(error.message)) return 'setup';
+  return 'lost';
+}
+
+// The final failure's explanation, and the short form the connection
+// details use while reconnecting. Nothing here claims text chat works.
+export function failureText(kind, error, seconds) {
+  if (kind === 'setup') {
+    const why = error instanceof DOMException ? 'the browser and the host couldn’t agree on a media session.'
+      : error?.message && mediaError(error) === error.message && /^[a-z_]+$/.test(error.message) ? 'the host answered “' + error.message + '”.'
+      : (mediaError(error) || 'the host gave no reason.').replace(/^./, c => c.toLowerCase());
+    return { short: 'media setup rejected', text: 'The host rejected the voice media setup: ' + why };
+  }
+  if (kind === 'lost') return { short: 'connection lost', text: 'The connection to the host was lost, and voice got no reply for ' + seconds + ' s. Check your network connection.' };
+  return { short: 'no media path', text: 'Voice found no media path to the host in ' + seconds + ' s. A network or firewall blocking UDP is the likely cause.' };
 }
 
 // The gateway accepts complete, non-trickled offers. A peer can be disposed
@@ -75,7 +118,7 @@ function gather(pc, signal) {
   signal.throwIfAborted();
   if (pc.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => finish(Error('Media network discovery timed out.')), 8000);
+    const timer = setTimeout(() => finish(kinded(Error('Media network discovery timed out.'), 'path')), 8000);
     const aborted = () => finish(signal.reason);
     const changed = () => {
       if (pc.iceGatheringState === 'complete') finish();
@@ -107,7 +150,7 @@ function h264Rank(sdpFmtpLine = '') {
 
 // Sender/receiver codec preferences for one transceiver. Video keeps the
 // matching `video/rtx` entries so NACK retransmission stays negotiated.
-function preferredCodecs(kind, codec, sending = false) {
+export function preferredCodecs(kind, codec, sending = false) {
   let chosen = codecs(kind, codec, sending);
   if (!chosen.length || kind !== 'video') return chosen;
   if (codec === 'h264' && chosen.length > 1) {
@@ -118,13 +161,77 @@ function preferredCodecs(kind, codec, sending = false) {
   return [...chosen, ...rtx];
 }
 
+// RFC 7587 §6.1: `stereo=1` is a receive-side Opus parameter. Chromium's
+// `createOffer()` omits it on `recvonly` audio m-lines, which can cause
+// stereo game/soundboard streams to decode as mono unless advertised locally.
+function tuneStereoOpusOffer(offer, entries) {
+  if (!offer?.sdp) return offer;
+  const sections = offer.sdp.split(/(?=^m=)/m);
+  if (sections.length - 1 !== entries.length) return offer;
+  let changed = false;
+  for (let i = 0; i < entries.length; i++) {
+    const map = entries[i]?.map;
+    if (map?.kind !== 'audio') continue;
+    const wantStereo = map.direction === 'watch'
+      || map.audio_source?.kind === 'game'
+      || map.audio_source?.kind === 'soundboard';
+    if (!wantStereo) continue;
+    const sec = sections[i + 1];
+    const rtpmap = sec.match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/im);
+    if (!rtpmap) continue;
+    const pt = rtpmap[1];
+    const fmtpRe = new RegExp(`^(a=fmtp:${pt} )(.*)$`, 'm');
+    const add = (existing) => {
+      const parts = existing ? existing.split(';').map((s) => s.trim()).filter(Boolean) : [];
+      const has = (k) => parts.some((p) => p.toLowerCase().startsWith(k + '='));
+      if (!has('stereo')) parts.push('stereo=1');
+      if (!has('sprop-stereo')) parts.push('sprop-stereo=1');
+      if (!has('maxaveragebitrate')) parts.push('maxaveragebitrate=160000');
+      return parts.join(';');
+    };
+    if (fmtpRe.test(sec)) {
+      sections[i + 1] = sec.replace(fmtpRe, (_, prefix, params) => prefix + add(params.trim()));
+      changed = true;
+    } else {
+      sections[i + 1] = sec.replace(
+        new RegExp(`^(a=rtpmap:${pt}\\s+[^\\r\\n]+\\r?\\n)`, 'm'),
+        `$1a=fmtp:${pt} ${add('')}\r\n`,
+      );
+      changed = true;
+    }
+  }
+  return changed ? { type: offer.type, sdp: sections.join('') } : offer;
+}
+
 const DISCONNECT_GRACE_MS = 5000;
 
-// Why the encoder is reducing quality, when it is for a reason the user can act on.
-export function qualityLimit(outbound) {
-  const reason = outbound?.qualityLimitationReason;
-  return reason === 'cpu' ? 'CPU' : reason === 'bandwidth' ? 'bandwidth' : '';
+// Parse the effective video bitrate ceiling (in kbps) negotiated in an SDP
+// answer from its video section's `b=AS:` and `x-google-max-bitrate=` lines.
+export function parseNegotiatedVideoMaxKbps(sdp) {
+  if (typeof sdp !== 'string' || !sdp) return null;
+  let inVideo = false;
+  let minCap = null;
+  const note = (val) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) minCap = minCap == null ? n : Math.min(minCap, n);
+  };
+  for (const raw of sdp.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('m=')) {
+      inVideo = line.startsWith('m=video ');
+      continue;
+    }
+    if (!inVideo) continue;
+    if (line.startsWith('b=AS:')) {
+      note(line.slice(5).trim());
+    } else if (line.startsWith('a=fmtp:')) {
+      const m = /(?:^|[;\s])x-google-max-bitrate=(\d+)/i.exec(line);
+      if (m) note(m[1]);
+    }
+  }
+  return minCap;
 }
+
 
 export class Peer {
   constructor(store, channel, failed) {
@@ -142,7 +249,9 @@ export class Peer {
     signal.throwIfAborted();
     const pc = this.pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
     let wasConnected = false;
-    const lost = () => this.fail(Error('The media connection was lost.'));
+    // Before it ever connected, a failed ICE check means no route at all.
+    const lost = () => this.fail(wasConnected ? kinded(Error('The media connection was lost.'), 'lost')
+      : kinded(Error('No media path to the host.'), 'path'));
     const onState = () => {
       if (this.pc !== pc) return;
       const conn = pc.connectionState, ice = pc.iceConnectionState;
@@ -176,20 +285,25 @@ export class Peer {
       tx.setCodecPreferences(allowed);
       return tx;
     });
+    this.audioTx = transceivers.find((tx, i) => entries[i].track && entries[i].map.kind === 'audio') || null;
     pc.ontrack = (event) => {
       const receiver = event.receiver;
-      if (receiver) {
-        const isVideo = event.track?.kind === 'video';
-        const targetMs = isVideo ? 20 : 15;
+      if (receiver && (event.track?.kind === 'audio' || event.track?.kind === 'video')) {
+        // Audio stays tight (15 ms); video trades ~50 ms for NACK/RTX recovery
+        // on real links so single-packet loss does not trigger a freeze/PLI.
+        const targetMs = event.track.kind === 'audio' ? 15 : 50;
         try {
           if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = targetMs;
           if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = targetMs / 1000;
         } catch {}
       }
       const entry = entries[transceivers.indexOf(event.transceiver)];
-      if (entry?.receive) entry.receive(event.track);
+      if (entry?.receive) entry.receive(event.track, receiver);
     };
-    await pc.setLocalDescription(await pc.createOffer());
+    const rawOffer = await pc.createOffer();
+    signal.throwIfAborted();
+    await pc.setLocalDescription(tuneStereoOpusOffer(rawOffer, entries));
+    signal.throwIfAborted();
     await gather(pc, signal);
     const tracks = entries.map(({ map }, i) => ({ ...map, mid: transceivers[i].mid }));
     const offer = { channel: this.channel, sdp: pc.localDescription.sdp, tracks };
@@ -197,7 +311,8 @@ export class Peer {
     if (videoBitrate > 0) offer.video_target_kbps = Math.round(videoBitrate / 1000);
     const answer = await this.store.host('rtc', offer);
     signal.throwIfAborted();
-    this.timer = setTimeout(() => this.fail(Error('Could not reach the host’s media port.')), 15000);
+    this.negotiatedVideoMaxKbps = parseNegotiatedVideoMaxKbps(answer?.sdp);
+    this.timer = setTimeout(() => this.fail(kinded(Error('Could not reach the host’s media port.'), 'path')), 15000);
     await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
     signal.throwIfAborted();
     for (let i = 0; i < entries.length; i++) {
@@ -221,19 +336,24 @@ export class Peer {
       try {
         await applyParams(!!scalabilityMode);
       } catch (error) {
+        if (signal.aborted) return;
         if (scalabilityMode) {
           try {
             await applyParams(false);
             continue;
           } catch (fallbackError) {
+            if (signal.aborted) return;
             console.warn('Noise: could not apply sender parameters', fallbackError);
             continue;
           }
         }
         console.warn('Noise: could not apply sender parameters', error);
       }
+      if (signal.aborted) return;
     }
   }
+
+  audioSender() { return this.audioTx?.sender ?? null; }
 
   fail(error) {
     if (this.life.signal.aborted) return;
@@ -253,12 +373,144 @@ export class Peer {
   }
 }
 
+// Voice quality (Settings › Voice & audio): the microphone's Opus ceiling in
+// bits per second. High is the 64 kbps the page names; Studio is the host's own
+// maxaveragebitrate for a microphone track.
+// Auto sensitivity, as the voice gate and the Settings test both follow it:
+// the threshold sits between the room's noise floor and your speaking level.
+// - The floor drops to any quieter level at once and creeps up (1.5 dB a
+//   second) through sub-threshold frames. A noise that stays above the gate
+//   (a fan switched on) is still learnt: once 3 s have been heard, the floor
+//   rises (6 dB a second) to the quietest level of the last 3 s, which speech,
+//   with its pauses, never holds up.
+// - The speaking level follows the frames above the gate (quickly up, slowly
+//   down).
+// - Threshold: 12 dB over the floor, or half-way from the floor to the
+//   speaking level (at most 12 dB under it) when that is higher; a floor
+//   below -72 dB (noise suppression's silence) counts as -72. Within -60..-25.
+const FLOOR_BLOCK_MS = 500, FLOOR_BLOCKS = 6;
+export class NoiseFloor {
+  constructor() {
+    this.floor = -60;
+    this.speech = null;
+    this.blocks = [];
+    this.blockMin = Infinity;
+    this.blockAge = 0;
+  }
+  push(db, dt = 20) {
+    // A signal above the gate may be the first syllable: only sub-threshold
+    // frames creep the floor, and a delayed timer counts for at most 100 ms.
+    const step = Math.min(dt, 100);
+    const threshold = this.threshold();
+    this.blockMin = Math.min(this.blockMin, db);
+    this.blockAge += step;
+    if (this.blockAge >= FLOOR_BLOCK_MS) {
+      this.blocks.push(this.blockMin);
+      if (this.blocks.length > FLOOR_BLOCKS) this.blocks.shift();
+      this.blockMin = Infinity;
+      this.blockAge = 0;
+    }
+    if (db <= this.floor) this.floor = Math.max(-80, db);
+    else {
+      if (db < threshold) this.floor = Math.min(db, this.floor + 0.0015 * step);
+      if (this.blocks.length >= FLOOR_BLOCKS) {
+        const quietest = Math.min(this.blockMin, ...this.blocks);
+        if (quietest > this.floor) this.floor = Math.min(quietest, this.floor + 0.006 * step);
+      }
+    }
+    if (db >= threshold) this.speech = this.speech == null ? db : this.speech + (db - this.speech) * (db > this.speech ? 0.3 : 0.02);
+    return this.floor;
+  }
+  threshold() {
+    const floor = Math.max(-72, this.floor);
+    let t = floor + 12;
+    if (this.speech != null && this.speech > floor) t = Math.max(t, Math.min(this.speech - 12, (floor + this.speech) / 2));
+    return Math.max(-60, Math.min(-25, t));
+  }
+}
+
+// Speaking rings: on as soon as speech starts, held for a hangover after it
+// stops, so a pause between words never blinks the ring. One record per
+// member, whichever views show them (tiles, room rows, previews, phone).
+export const SPEAKING_HANGOVER_MS = 360;
+export class SpeakingHold {
+  constructor(onExpire = () => {}, hangover = SPEAKING_HANGOVER_MS) {
+    this.hangover = hangover;
+    this.onExpire = onExpire;
+    this.state = new Map(); // member id -> { raw, until }
+    this.timer = 0;
+  }
+  // The shown state for a raw reading taken now.
+  shown(id, raw, now = performance.now()) {
+    let s = this.state.get(id);
+    if (raw) {
+      if (!s) this.state.set(id, s = { raw: true, until: 0 });
+      s.raw = true;
+      return true;
+    }
+    if (!s) return false;
+    if (s.raw) { s.raw = false; s.until = now + this.hangover; }
+    if (now < s.until) { this.wake(s.until - now); return true; }
+    this.state.delete(id);
+    return false;
+  }
+  wake(ms) {
+    if (this.timer) return;
+    this.timer = setTimeout(() => { this.timer = 0; this.onExpire(); }, Math.max(0, ms) + 5);
+  }
+  clear() { clearTimeout(this.timer); this.timer = 0; this.state.clear(); }
+}
+
+// Grid: the tile size that fills the stage. Every rows × columns choice is
+// tried for n 16:9 tiles in width × height with gap between them; the one
+// with the largest tile wins. Below minWidth the tiles stay minWidth wide in
+// as many columns as fit, and the stage scrolls.
+export function fitTiles(n, width, height, gap = 12, ratio = 16 / 9, minWidth = 150) {
+  if (!(n > 0) || !(width > 0) || !(height > 0)) return null;
+  let best = null;
+  for (let cols = 1; cols <= n; cols++) {
+    const rows = Math.ceil(n / cols);
+    const w = Math.min((width - gap * (cols - 1)) / cols, ((height - gap * (rows - 1)) / rows) * ratio);
+    if (w > 0 && (!best || w > best.width + 0.01)) best = { cols, rows, width: w };
+  }
+  if (!best || best.width < minWidth) {
+    const cols = Math.max(1, Math.min(n, Math.floor((width + gap) / (minWidth + gap))));
+    best = { cols, rows: Math.ceil(n / cols), width: Math.max(Math.min(minWidth, width), (width - gap * (cols - 1)) / cols), scroll: true };
+  }
+  const w = Math.floor(best.width);
+  return { cols: best.cols, rows: best.rows, width: w, height: Math.floor(w / ratio), scroll: !!best.scroll };
+}
+// Focus with two streams: the one that leads takes three parts of four of the
+// stage, beside the other or above it. The arrangement that makes the lead
+// picture (16:9) largest wins; beside it when they tie.
+export function fitLead(width, height, gap = 10, ratio = 16 / 9) {
+  if (!(width > 0) || !(height > 0)) return 'side';
+  const picture = (w, h) => Math.min(w, h * ratio);
+  const side = picture((width - gap) * 3 / 4, height);
+  const stack = picture(width, (height - gap) * 3 / 4);
+  return stack > side + 0.5 ? 'stack' : 'side';
+}
+export const voiceBitrate = (quality) => ({ saver: 24000, high: 64000, studio: 128000 })[quality] ?? 64000;
+async function applyAudioBitrate(sender, bps) {
+  const params = sender.getParameters();
+  if (!params.encodings?.length) params.encodings = [{}];
+  params.encodings[0].maxBitrate = bps;
+  await sender.setParameters(params);
+}
+
 function publicationKey(channel, track) {
   return [channel, track.track, track.generation, track.member_id].join('/');
 }
 
+const SOUNDBOARD_TRACK_START = 240;
+const SOUNDBOARD_TRACK_COUNT = 15;
+const SOUNDBOARD_TRACKS = Array.from({ length: SOUNDBOARD_TRACK_COUNT }, (_, i) => SOUNDBOARD_TRACK_START + i);
+const soundboardList = (presence) =>
+  Array.isArray(presence?.soundboards) ? presence.soundboards : [];
+
 export function allocateTracks(tracks, count) {
   const used = new Set(tracks.map((t) => t.track));
+  for (const t of SOUNDBOARD_TRACKS) used.add(t);
   const free = Array.from({ length: 256 }, (_, i) => i).filter((id) => !used.has(id));
   if (free.length < count) throw Error('This room has no free publication tracks.');
   return Array.from({ length: count }, () => free.splice(Math.floor(Math.random() * free.length), 1)[0]);
@@ -275,9 +527,49 @@ function stopStream(stream) {
   });
 }
 
-function setButtonSymbol(control, symbol) {
-  const use = control?.querySelector('use');
-  if (use) use.setAttribute('href', '#i-' + symbol);
+const setButtonSymbol = (control, symbol) => setIcon(control, symbol);
+
+// The candidate pair a peer actually uses: round trip and path
+// ("UDP", "relay TCP"…), from the transport's selected pair when the
+// browser reports it.
+function selectedPair(report) {
+  let pair = null;
+  report.forEach((s) => {
+    if (s.type === 'transport' && s.selectedCandidatePairId) pair = report.get(s.selectedCandidatePairId) || pair;
+  });
+  if (!pair) report.forEach((s) => { if (!pair && s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
+  if (!pair) return null;
+  const local = pair.localCandidateId && report.get(pair.localCandidateId);
+  const remote = pair.remoteCandidateId && report.get(pair.remoteCandidateId);
+  const relay = [local, remote].some(c => c?.candidateType === 'relay');
+  const protocol = String(local?.protocol || '').toUpperCase();
+  return {
+    rtt: Number.isFinite(pair.currentRoundTripTime) ? Math.round(pair.currentRoundTripTime * 1000) : null,
+    path: protocol ? (relay ? 'relay ' : '') + protocol : null,
+  };
+}
+
+// The mark of a moderator's server mute (rc.4): the crossed microphone
+// with a shield, distinct from muting yourself.
+export function serverMutedMark() {
+  const mark = node('span', '', 'server-muted-mark');
+  mark.title = 'Muted by a moderator';
+  mark.append(svgIcon('micoff', 'xs'), svgIcon('shield', 'xs sm-shield'));
+  return mark;
+}
+// What a tile says beyond the name, for people who cannot see the ring or
+// the crossed microphone.
+function voiceStateText(muted, speaking) {
+  return muted ? ', muted' : speaking ? ', speaking' : '';
+}
+
+// Four signal bars (mockup .bars): good, ok, bad and the connection states.
+function signalBars(quality = 'good') {
+  const bars = node('span', '', 'bars');
+  bars.setAttribute('aria-hidden', 'true');
+  bars.dataset.quality = quality;
+  bars.append(node('i'), node('i'), node('i'), node('i'));
+  return bars;
 }
 
 export function syncRangeFill(input) {
@@ -293,13 +585,17 @@ export function createMicTester({
   getDeviceId = () => '',
   getEchoCancellation = () => false,
   getGain = () => 1,
+  getProcessing = () => ({}),
+  onLevel = () => {},
+  idleLabel = 'Test microphone',
+  retryLabel = 'Retry mic test',
   onTestingChange = () => {},
   onStreamReady = () => {},
   signal,
 } = {}) {
   const root = node('div', '', 'mic-test');
   const row = node('div', '', 'mic-test-row');
-  const toggle = button('Test microphone', () => {
+  const toggle = button(idleLabel, () => {
     if (running) stop();
     else start();
   });
@@ -341,6 +637,7 @@ export function createMicTester({
   let context = null;
   let source = null;
   let gainNode = null;
+  let nsHandle = null;
   let analyser = null;
   let frame = 0;
 
@@ -363,8 +660,9 @@ export function createMicTester({
     if (frame) { cancelAnimationFrame(frame); frame = 0; }
     try { source?.disconnect(); } catch {}
     try { gainNode?.disconnect(); } catch {}
+    try { nsHandle?.destroy(); } catch {}
     try { analyser?.disconnect(); } catch {}
-    source = gainNode = analyser = null;
+    source = gainNode = nsHandle = analyser = null;
     stopStream(stream);
     stream = null;
     if (context) {
@@ -381,10 +679,10 @@ export function createMicTester({
     resetMeter();
     toggle.disabled = !supported;
     toggle.setAttribute('aria-pressed', 'false');
-    toggle.textContent = isError ? 'Retry mic test' : 'Test microphone';
+    toggle.textContent = isError ? retryLabel : idleLabel;
     if (message) setStatus(message, isError ? 'error' : '');
     else if (supported) setStatus('');
-    if (wasRunning) onTestingChange(false);
+    if (wasRunning) { onLevel(null); onTestingChange(false); }
   }
 
   async function start() {
@@ -398,12 +696,13 @@ export function createMicTester({
     onTestingChange(true);
     try {
       const id = getDeviceId();
+      const proc = getProcessing();
       const acquired = await navigator.mediaDevices.getUserMedia({
         audio: {
           ...(id ? { deviceId: { exact: id } } : {}),
           echoCancellation: !!getEchoCancellation(),
-          noiseSuppression: false,
-          autoGainControl: false,
+          noiseSuppression: !!proc.noiseSuppression,
+          autoGainControl: !!proc.autoGainControl,
         },
         video: false,
       });
@@ -419,14 +718,29 @@ export function createMicTester({
       };
       onStreamReady();
       const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
-      context = new Ctx();
+      try { context = new Ctx({ sampleRate: 48000 }); } catch { context = new Ctx(); }
       source = context.createMediaStreamSource(stream);
       gainNode = context.createGain();
       gainNode.gain.value = Math.max(0, Math.min(2, Number(getGain()) || 0));
       analyser = context.createAnalyser();
       analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0.2;
-      source.connect(gainNode).connect(analyser);
+      if (proc.neural && context.sampleRate === 48000 && voiceNsSupported()) {
+        try {
+          const handle = await createVoiceNsNode(context, { enabled: true });
+          if (runId !== current || signal?.aborted) {
+            handle.destroy();
+            cleanupAudio();
+            return;
+          }
+          nsHandle = handle;
+          source.connect(gainNode).connect(handle.node).connect(analyser);
+        } catch {
+          source.connect(gainNode).connect(analyser);
+        }
+      } else {
+        source.connect(gainNode).connect(analyser);
+      }
       await context.resume();
       if (runId !== current || signal?.aborted) {
         cleanupAudio();
@@ -449,6 +763,7 @@ export function createMicTester({
         let sum = 0;
         for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
+        onLevel(rms > 1e-5 ? 20 * Math.log10(rms) : -100);
         const pct = rms < 0.002
           ? 0
           : Math.max(0, Math.min(100, Math.round(((20 * Math.log10(rms) + 54) / 54) * 100)));
@@ -538,19 +853,55 @@ export class RoomMedia {
     this.onError = onError;
     this.rooms = new Map();
     this.watching = new Map();
+    this.nextLegSeq = 0;
+    this.legTraces = new Map();
     this.voiceBar = node('div', '', 'media-call');
     this.stage = node('section', '', 'voice-stage');
     this.stage.setAttribute('aria-label', 'Voice room');
     this.stage.hidden = true;
     this.stageBody = node('div', '', 'voice-stage-grid');
     this.participants = node('div', '', 'voice-participants');
+    // Touch (W5): a tile's actions show on a tap or a long press on it,
+    // never over everyone's avatar at once; a tap elsewhere hides them.
+    this.revealed = null;
+    const touch = () => document.body.dataset.layout === 'phone' || matchMedia('(hover: none)').matches;
+    const reveal = (card) => {
+      this.revealed = card ? Number(card.dataset.memberId) : null;
+      for (const c of this.participants.querySelectorAll('.voice-participant')) c.classList.toggle('show-actions', c === card);
+    };
+    this.participants.addEventListener('click', (e) => {
+      if (!touch() || e.target.closest('button, a, input')) return;
+      const card = e.target.closest('.voice-participant');
+      if (!card?.querySelector('.person-actions')) return;
+      reveal(card.classList.contains('show-actions') ? null : card);
+    });
+    this.participants.addEventListener('contextmenu', (e) => {
+      const card = e.target.closest?.('.voice-participant');
+      if (!card) return;
+      // A pointer's right-click: the member's menu (profile, volume,
+      // invite, moderation; rc.4). Touch reveals the tile's actions.
+      if (!touch() && card.dataset.memberId && this.onMemberMenu) {
+        e.preventDefault();
+        this.onMemberMenu(Number(card.dataset.memberId), card.querySelector('.person-actions button') || card, e);
+        return;
+      }
+      if (!touch() || !card.querySelector('.person-actions')) return;
+      e.preventDefault();
+      reveal(card);
+    });
+    this.hideRevealed = (e) => {
+      if (this.revealed != null && !e.target.closest?.('.voice-participant.show-actions')) reveal(null);
+    };
     this.tiles = node('div', '', 'media-tiles');
     this.stageBody.append(this.tiles, this.participants);
-    this.stageFooter = node('div', '', 'voice-footer-bar tabular');
-    this.stageFooter.hidden = true;
-    this.stage.append(this.stageBody, this.stageFooter);
-    this.stageView = 'stream';
-    this.stageCards = new Map();
+    this.previewHeading = node('header', '', 'preview-heading');
+    this.joinArea = node('div', '', 'join-area');
+    this.callDock = node('div', '', 'call-dock');
+    this.viewerBar = node('div', '', 'viewer-bar');
+    this.stateBar = node('div', '', 'call-state');
+    this.stage.append(this.previewHeading, this.stageBody, this.joinArea, this.stateBar, this.viewerBar, this.callDock);
+    this.stage.tabIndex = -1;
+    try { this.stageView = localStorage.getItem('noise.voice.layout') || 'grid'; } catch { this.stageView = 'grid'; }
     this.theater = false;
     this.outputId = '';
     this.outputs = node('div');
@@ -569,21 +920,48 @@ export class RoomMedia {
     this.soundboardVolume = 1;
     this.chimesEnabled = true;
     this.speakingMembers = new Set();
+    this.speakingHold = new SpeakingHold(() => this.applySpeakingClasses());
     this.speakingProbes = new Map(); // key -> { memberId, analyser, source, buf, audioEl? }
     this.speakingTimer = null;
     this.notice = node('p', '', 'media-notice');
     this.notice.setAttribute('role', 'status');
+    // Connection and call state changes are announced here once each; the
+    // visible state rows are not live regions (their numbers tick).
+    this.announcer = node('p', '', 'sr-only voice-announcer');
+    this.announcer.setAttribute('role', 'status');
+    this.announcer.setAttribute('aria-live', 'polite');
     this.playButton = button('Enable playback', () => {
       for (const media of this.blocked) this.play(media);
     });
     this.playButton.hidden = true;
     this.blocked = new Set();
     this.externalTesting = false;
-    mount.replaceChildren(this.voiceBar, this.notice, this.playButton, this.stage, this.outputs);
+    mount.replaceChildren(this.voiceBar, this.notice, this.announcer, this.playButton, this.stage, this.outputs);
     document.getElementById('voice-dock')?.replaceChildren(this.voiceBar);
     this.life = new AbortController();
+    this.life.signal.addEventListener('abort', () => this.setGameOverlay(false), { once: true });
+    // A visible WebView can stay behind a game. Track actual focus changes,
+    // since some embedded browsers never report initial document focus.
+    const refreshPreview = () => this.syncSenderPreview();
+    const previewEvents = { signal: this.life.signal };
+    window.addEventListener('blur', () => { this.previewBlurred = true; refreshPreview(); }, previewEvents);
+    window.addEventListener('focus', () => { this.previewBlurred = false; refreshPreview(); }, previewEvents);
+    document.addEventListener('visibilitychange', refreshPreview, previewEvents);
+    document.addEventListener('fullscreenchange', refreshPreview, previewEvents);
+    this.life.signal.addEventListener('abort', () => this.drawSender(null), { once: true });
+    document.addEventListener('pointerdown', this.hideRevealed, { capture: true, signal: this.life.signal });
+    // The grid follows the stage's size: the window, the room's chat panel,
+    // a layout change (fitGrid).
+    if (globalThis.ResizeObserver) {
+      let queued = 0;
+      const observer = this.gridObserver = new ResizeObserver(() => { if (!queued) queued = requestAnimationFrame(() => { queued = 0; this.fitStage(); }); });
+      observer.observe(this.stageBody);
+      this.gridColumn = null;
+      // The phone's chat column sizes the grid by its content: the window is its measure there.
+      window.addEventListener('resize', () => { if (!queued) queued = requestAnimationFrame(() => { queued = 0; this.fitStage(); }); }, { signal: this.life.signal });
+      this.life.signal.addEventListener('abort', () => { observer.disconnect(); cancelAnimationFrame(queued); });
+    }
     window.addEventListener('pagehide', () => this.reset(), { signal: this.life.signal });
-    window.addEventListener('offline', () => this.reset(), { signal: this.life.signal });
     window.addEventListener('noise:server-name', () => {
       if (this.call) this.refreshDockServer();
     }, { signal: this.life.signal });
@@ -592,14 +970,132 @@ export class RoomMedia {
     this.desktopPttEnabled = false;
     this.desktopPttLabel = '';
     this.lastVoiceReport = '';
+    // The page's event stream lost or found the host (app.mjs): a call
+    // shows Reconnecting at once and rejoins when the host is back.
+    // Browser offline events are consolidated through `handleOffline()` /
+    // `handleOnlineValidated()` with the same 5 s grace period as ICE.
+    this.hostDown = false;
+    this.networkOffline = false;
+    this.offlineGraceTimer = null;
+    this.offlineGraceMs = DISCONNECT_GRACE_MS;
+    this.interruptedCall = null;
+    window.addEventListener('noise:host-reachability', (e) => this.hostReachability(e.detail?.reachable !== false), { signal: this.life.signal });
     window.addEventListener('noise-desktop-ptt', (e) => this.desktopPtt(!!e.detail?.pressed), { signal: this.life.signal });
     window.addEventListener('noise-desktop-action', (e) => {
-      this.desktopAction(typeof e.detail === 'string' ? e.detail : e.detail?.action);
+      const action = typeof e.detail === 'string' ? e.detail : e.detail?.action;
+      // The page may have acted on this press already (app.mjs skip). A
+      // key another open server's page handed on (`from: 'page'`) may also
+      // reach this page through the app's hook: once per press.
+      if (desktopDedupe.take(action, e.detail?.from === 'page' ? 'page' : 'desktop')) this.desktopAction(action);
+    }, { signal: this.life.signal });
+    // The app's push to talk key while Noise is in front, where its hook
+    // does not see keys: the page reports the held key itself.
+    this.desktopPttVk = 0;
+    this.desktopPttByPage = false;
+    const pageRelease = () => {
+      if (!this.desktopPttByPage) return;
+      this.desktopPttByPage = false;
+      this.desktopPtt(false);
+    };
+    window.addEventListener('keydown', (e) => {
+      if (!this.desktopPttEnabled || e.repeat || !isDesktopPttKey(this.desktopPttVk, e)) return;
+      this.desktopPttByPage = true;
+      this.desktopPtt(true);
+    }, { capture: true, signal: this.life.signal });
+    // The key's release always ends the hold, whichever side saw it go
+    // down: a press the app's hook saw before Noise came to the front ends
+    // here too. The app then reads the key again (`pttKeyDown`), so its
+    // hook is not left thinking the key is held.
+    window.addEventListener('keyup', (e) => {
+      if (!this.desktopPttEnabled || !isDesktopPttKey(this.desktopPttVk, e)) return;
+      // An Alt released alone would open the window menu.
+      e.preventDefault();
+      this.desktopPttByPage = false;
+      if (this.call?.desktopPressed || !this.call) this.desktopPtt(false);
+      window.__noiseDesktop?.pttKeyDown?.().catch(() => {});
+    }, { capture: true, signal: this.life.signal });
+    // Focus left Noise with the key still held: the app's hook sees its
+    // release from now on, so the hold goes on. Only a key the app reads as
+    // up (or an app without `pttKeyDown`) ends it here.
+    window.addEventListener('blur', () => {
+      if (!this.desktopPttByPage) return;
+      const ask = window.__noiseDesktop?.pttKeyDown;
+      if (!ask) { pageRelease(); return; }
+      ask().then((down) => {
+        if (down !== true) pageRelease();
+        else this.desktopPttByPage = false;
+      }, pageRelease);
     }, { signal: this.life.signal });
     store.cancel.signal.addEventListener('abort', () => this.close(), { signal: this.life.signal });
+    this.watchFocus();
+  }
+
+  // When a rebuild removes the focused control (a banner action, the dock,
+  // a replaced row), focus moves to the nearest surviving control instead
+  // of falling to the page (rescueFocus).
+  watchFocus() {
+    const { signal } = this.life;
+    const inside = el => this.stage.contains(el) || this.voiceBar.contains(el);
+    this.lastFocus = null;
+    document.addEventListener('focusin', e => { this.lastFocus = inside(e.target) ? e.target : null; }, { signal });
+    document.addEventListener('focusout', e => {
+      const el = e.target;
+      if (el !== this.lastFocus) return;
+      // Focus moved to nothing while the control stays: the person's choice.
+      queueMicrotask(() => { if (this.lastFocus === el && el.isConnected && document.activeElement !== el) this.lastFocus = null; });
+    }, { signal });
+    const observer = new MutationObserver(() => {
+      const lost = this.lastFocus;
+      if (!lost || lost.isConnected) return;
+      this.lastFocus = null;
+      const now = document.activeElement;
+      if (now && now !== document.body && now.isConnected) return;
+      this.rescueFocus(lost);
+    });
+    for (const root of [this.stage, this.voiceBar]) observer.observe(root, { childList: true, subtree: true });
+    signal.addEventListener('abort', () => observer.disconnect());
+  }
+
+  // Focuses the first candidate that is attached, visible and enabled.
+  focusFirst(candidates) {
+    for (const el of candidates) {
+      if (!el?.isConnected || el.disabled || !el.checkVisibility()) continue;
+      el.focus({preventScroll:true});
+      if (document.activeElement === el) return el;
+    }
+    return null;
+  }
+
+  // The surviving control closest to the one that went away: its own
+  // replacement, the call's state actions or main control, the picture,
+  // the viewer bar, the join prompt, a Watch, then the stage itself.
+  rescueFocus(lost = null) {
+    const all = sel => [this.stage, this.voiceBar].flatMap(root => [...root.querySelectorAll(sel)]);
+    const action = lost?.dataset?.action, streamAction = lost?.dataset?.streamAction;
+    const onCall = this.call && this.call.channel === this.selectedRoom;
+    return this.focusFirst([
+      ...(action ? all('[data-action="' + action + '"]') : []),
+      ...(streamAction ? all('[data-stream-action="' + streamAction + '"]') : []),
+      ...(onCall ? all('.call-state button') : []),
+      ...(onCall ? all('.dockbar [data-action=dock-mute]') : []),
+      ...all('.stream-ended button'),
+      ...all('.media-tiles > .media-tile:not(.stream-ended)'),
+      ...all('.viewer-bar button'),
+      ...all('.join-prompt [aria-checked=true], [data-action=show-join]'),
+      ...all('.tile-watch'),
+      ...(this.call ? all('.dockbar [data-action=dock-mute], [data-action=mute-mic]') : []),
+      this.stage,
+    ]);
+  }
+
+  announce(text) {
+    if (!text || text === this.lastAnnounced) return;
+    this.lastAnnounced = text;
+    this.announcer.textContent = text;
   }
 
   report(error, channel) {
+    this.notice.classList.remove('is-announcement');
     if (this.life.signal.aborted) return;
     if (['forbidden', 'not_found'].includes(error.message)) this.removeRoom(channel);
     if (['unauthenticated', 'member_removed', 'server_identity_changed'].includes(error.message)) {
@@ -612,30 +1108,41 @@ export class RoomMedia {
 
   play(media) {
     const stream = media.srcObject;
+    if (!stream) return;
     media.play().then(() => {
       if (media.srcObject !== stream) return;
       this.blocked.delete(media);
-      this.playButton.hidden = !this.blocked.size;
+      this.paintBlocked();
     }).catch((err) => {
       if (media.srcObject !== stream || err.name === 'AbortError') return;
       this.blocked.add(media);
-      this.playButton.hidden = false;
+      this.paintBlocked();
     });
   }
 
+  // Playback the browser held back (autoplay): a stream's own sound offers
+  // Click for sound on its picture (paintSpeaker); the rest, Enable playback.
+  paintBlocked() {
+    this.playButton.hidden = ![...this.blocked].some((m) => m.dataset.source !== 'game');
+    if (this.game) this.paintSpeaker(this.game.view);
+  }
+
   async setOutput(id) {
+    const gen = this.outputGen = (this.outputGen || 0) + 1;
     await document.createElement('audio').setSinkId(id);
+    if (this.outputGen !== gen || this.life?.signal?.aborted) return;
     const previous = this.outputId;
     this.outputId = id;
     const audio = Array.from(this.outputs.querySelectorAll('audio:not([data-sink-only="true"])'));
     const changes = await Promise.allSettled(audio.map((el) => el.setSinkId(id)));
+    if (this.outputGen !== gen || this.life?.signal?.aborted) return;
     const failure = changes.find((change) => change.status === 'rejected');
     if (failure) {
       this.outputId = previous;
       await Promise.allSettled(Array.from(this.outputs.querySelectorAll('audio:not([data-sink-only="true"])'), (el) => el.setSinkId(previous)));
       throw failure.reason;
     }
-    for (const el of audio) if (el.srcObject && el.paused) this.play(el);
+    for (const el of audio) if (el.isConnected !== false && el.srcObject && el.paused) this.play(el);
     if(this.call?.outputField)this.call.outputField.value=id;
     this.rememberVoice('outputId',id);
   }
@@ -672,34 +1179,31 @@ export class RoomMedia {
         continue;
       }
       if (audio.dataset.source === 'game') {
-        audio.volume = this.gameVolume ?? 1;
+        audio.volume = this.duckedGameVolume();
         continue;
       }
       if (audio.dataset.source === 'soundboard') {
-        const gain = Math.max(0, Math.min(2, this.soundboardVolume ?? 1));
-        const pipe = this.memberPipes.get(audio);
-        if (pipe?.gainNode && pipe.ctx?.state !== 'closed') {
-          audio.volume = 1;
-          pipe.gainNode.gain.setTargetAtTime(gain, pipe.ctx.currentTime, 0.01);
-        } else if (gain > 1 && pipe?.rawTrack && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
-          this.enableAudioBoost(audio, pipe, gain);
-        } else {
-          audio.volume = Math.max(0, Math.min(1, gain));
-        }
+        this.applyGain(audio, this.memberPipes.get(audio), Math.max(0, Math.min(2, this.soundboardVolume ?? 1)));
         continue;
       }
       const memberId = Number(audio.dataset.memberId);
-      const gain = Number.isInteger(memberId) ? this.effectiveVoiceGain(memberId) : (this.voiceVolume ?? 1);
-      const pipe = this.memberPipes.get(audio);
-      if (pipe?.gainNode && pipe.ctx?.state !== 'closed') {
-        audio.volume = 1;
-        pipe.gainNode.gain.setTargetAtTime(gain, pipe.ctx.currentTime, 0.01);
-      } else if (gain > 1 && pipe?.rawTrack && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
-        this.enableAudioBoost(audio, pipe, gain);
-      } else {
-        audio.volume = Math.max(0, Math.min(1, gain));
-      }
+      this.applyGain(audio, this.memberPipes.get(audio), Number.isInteger(memberId) ? this.effectiveVoiceGain(memberId) : (this.voiceVolume ?? 1));
     }
+  }
+
+  // One output's gain: through its boost pipe when it has one, a new boost
+  // above 100 %, else the element's volume. True when it starts a boost.
+  applyGain(audio, pipe, gain) {
+    if (pipe?.gainNode && pipe.ctx?.state !== 'closed') {
+      audio.volume = 1;
+      pipe.gainNode.gain.setTargetAtTime(gain, pipe.ctx.currentTime, 0.01);
+    } else if (gain > 1 && pipe?.rawTrack && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
+      this.enableAudioBoost(audio, pipe, gain);
+      return true;
+    } else {
+      audio.volume = Math.max(0, Math.min(1, gain));
+    }
+    return false;
   }
 
   enableAudioBoost(audio, pipe, gain) {
@@ -728,7 +1232,9 @@ export class RoomMedia {
       audio.volume = 1;
       audio.srcObject = dest.stream;
       if (this.outputId && audio.setSinkId) {
-        audio.setSinkId(this.outputId).then(() => this.play(audio), () => {});
+        audio.setSinkId(this.outputId).then(() => {
+          if (audio.srcObject === dest.stream) this.play(audio);
+        }, () => {});
       } else {
         this.play(audio);
       }
@@ -754,6 +1260,7 @@ export class RoomMedia {
     this.applyMemberAudioVolumes();
     const pct = Math.round((this.gameVolume ?? 1) * 100);
     for (const view of this.watching.values()) {
+      if (view.volume != null) continue;
       if (view.volSlider) {
         view.volSlider.value = String(pct);
         syncRangeFill(view.volSlider);
@@ -767,6 +1274,7 @@ export class RoomMedia {
     this.speakingTimer = setInterval(() => {
       if (!this.call) { this.stopSpeakingMonitor(); return; }
       const next = new Set();
+      let remoteSpeech = false;
       for (const probe of this.speakingProbes.values()) {
         if (probe.memberId === this.memberId) {
           if (this.deafened || this.call.muted || this.call.listening || !this.call.sendTrack?.enabled) {
@@ -778,9 +1286,17 @@ export class RoomMedia {
           let sum = 0;
           for (let i = 0; i < probe.buf.length; i++) sum += probe.buf[i] * probe.buf[i];
           const rms = Math.sqrt(sum / probe.buf.length);
-          if (rms > 0.015) next.add(probe.memberId);
+          // Level hysteresis: speech starts above 0.015 RMS and goes on down to 0.009.
+          if (rms > (this.speakingMembers.has(probe.memberId) ? 0.009 : 0.015)) {
+            next.add(probe.memberId);
+            if (probe.memberId !== this.memberId && this.call.connected && !this.deafened &&
+                probe.track.enabled && !probe.track.muted && probe.track.readyState === 'live' &&
+                this.effectiveVoiceGain(probe.memberId) > 0) remoteSpeech = true;
+          }
         } catch {}
       }
+      this.setRemoteSpeech(remoteSpeech);
+      this.duckStream(remoteSpeech);
       let changed = next.size !== this.speakingMembers.size;
       if (!changed) {
         for (const id of next) if (!this.speakingMembers.has(id)) { changed = true; break; }
@@ -792,7 +1308,37 @@ export class RoomMedia {
     }, 100);
   }
 
+  setRemoteSpeech(active) {
+    if (!this.duckingAvailable || !window.__noiseDesktop?.setRemoteSpeech || this.remoteSpeech === active) return;
+    this.remoteSpeech = active;
+    window.__noiseDesktop.setRemoteSpeech(active);
+  }
+
+  // Lower stream audio while people talk (Settings › Voice & audio, rc.8;
+  // Off by default): the stream's sound at its own volume, less the chosen
+  // share while someone else in the call speaks and for 600 ms after.
+  duckStream(speech) {
+    const now = performance.now();
+    if (speech) this.speechAt = now;
+    const ducked = !!this.call && now - (this.speechAt ?? -Infinity) < 600;
+    if (this.streamDucked === ducked) return;
+    this.streamDucked = ducked;
+    if (this.game) this.game.audio.volume = this.duckedGameVolume();
+  }
+  duckedGameVolume(view = this.game?.view) {
+    const base = view?.volume ?? this.gameVolume ?? 1;
+    const duck = Number(this.preferences?.streamDuck) || 0;
+    return this.streamDucked && duck > 0 ? base * (1 - duck / 100) : base;
+  }
+  setStreamDuck(level) {
+    this.rememberVoice('streamDuck', level);
+    if (this.game) this.game.audio.volume = this.duckedGameVolume();
+  }
+
   stopSpeakingMonitor() {
+    this.setRemoteSpeech(false);
+    this.speechAt = null;
+    this.duckStream(false);
     if (this.speakingTimer) {
       clearInterval(this.speakingTimer);
       this.speakingTimer = null;
@@ -802,6 +1348,7 @@ export class RoomMedia {
       try { probe.analyser?.disconnect(); } catch {}
     }
     this.speakingProbes.clear();
+    this.speakingHold.clear();
     if (this.speakingMembers.size) {
       this.speakingMembers.clear();
       this.applySpeakingClasses();
@@ -820,7 +1367,7 @@ export class RoomMedia {
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       source.connect(analyser);
-      this.speakingProbes.set(key, { memberId, source, analyser, buf: new Float32Array(analyser.fftSize) });
+      this.speakingProbes.set(key, { memberId, track, source, analyser, buf: new Float32Array(analyser.fftSize) });
       this.ensureSpeakingMonitor();
     } catch {}
   }
@@ -833,14 +1380,93 @@ export class RoomMedia {
     try { probe.analyser?.disconnect(); } catch {}
   }
 
-  applySpeakingClasses() {
-    const active = this.speakingMembers;
-    for (const el of document.querySelectorAll('.voice-participant[data-member-id], #channels .room-member[data-member-id], #online-members .member[data-member-id]')) {
-      const id = Number(el.dataset.memberId);
-      el.classList.toggle('is-speaking', active.has(id));
-    }
+  // Mute is reported for this occupancy only (Host contract v2): the
+  // occupancy id from presence and this page's presence client id, so a late
+  // write from before a leave and rejoin is refused.
+  async publishMuteState() {
+    const call = this.call;
+    const preview = call && this.rooms.get(call.channel)?.preview;
+    if (this.networkOffline || !call?.connected || call.sendingMute || !preview) return;
+    const occupancy = preview.members?.find(m => m.member_id === this.memberId)?.occupancy;
+    const client = this.clientId?.();
+    if (!Number.isSafeInteger(occupancy) || !client) return;
+    const muted = !!(call.muted || call.listening || this.deafened);
+    if (call.publishedMute === muted && call.publishedOccupancy === occupancy) return;
+    call.sendingMute = true;
+    try {
+      await this.store.host('voice_preview', {op:'set_muted', channel:call.channel, muted, occupancy, client_id:client});
+      if (this.call !== call) return;
+      call.publishedMute = muted;
+      call.publishedOccupancy = occupancy;
+    } catch {
+      // Not yet this occupancy (the lease races the first write): the next
+      // presence refresh tries again.
+      return;
+    } finally { call.sendingMute = false; }
+    if (this.call === call && !this.networkOffline) this.publishMuteState();
   }
 
+  // Every view of a member's speaking (stage and preview tiles, the room's
+  // rows in the sidebar, the members list, the phone's people row) shows one
+  // held state: the member's raw state is this page's own probe or the host's
+  // preview in any of those views, through the hangover (SpeakingHold).
+  speakingShown(id, raw) { return this.speakingHold.shown(id, !!raw); }
+  // The elements that show a member's speaking are listed again only after
+  // the lists holding them changed (rc.3 PERF-05: no document-wide query on
+  // every speaking change), and a class is written only when it changes.
+  speakingElements() {
+    if (!this.speakingWatch && typeof MutationObserver === 'function') {
+      this.speakingWatch = new MutationObserver(() => { this.speakingEls = null; });
+      this.life?.signal?.addEventListener('abort', () => this.speakingWatch.disconnect());
+    }
+    // The stage (it moves into the chat column and back: watched where it
+    // is, its own subtree), the sidebar's rooms and the members list.
+    const roots = [this.stage, document.getElementById('channels'), document.getElementById('online-members')].filter(Boolean);
+    if (this.speakingWatch && roots.some((r) => !this.speakingRoots?.includes(r))) {
+      this.speakingWatch.disconnect();
+      this.speakingRoots = roots;
+      for (const r of roots) this.speakingWatch.observe(r, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-member-id'] });
+      this.speakingEls = null;
+    }
+    if (!this.speakingEls || !this.speakingWatch || this.speakingEls.some((el) => !el.isConnected))
+      this.speakingEls = [...document.querySelectorAll('.voice-participant[data-member-id], #channels .room-member[data-member-id], #online-members .member[data-member-id]')];
+    return this.speakingEls;
+  }
+  applySpeakingClasses() {
+    const active = this.speakingMembers;
+    const els = this.speakingElements();
+    const raw = new Map();
+    for (const el of els) {
+      const id = Number(el.dataset.memberId);
+      raw.set(id, raw.get(id) || active.has(id) || el.dataset.previewSpeaking === 'true');
+    }
+    for (const id of active) if (!raw.has(id)) raw.set(id, true);
+    const shown = new Map([...raw].map(([id, on]) => [id, this.speakingShown(id, on)]));
+    for (const el of els) {
+      const on = !!shown.get(Number(el.dataset.memberId));
+      if (el.classList.contains('is-speaking') !== on) el.classList.toggle('is-speaking', on);
+    }
+    this.updateGameOverlay?.();
+  }
+
+  // What the browser should do to the microphone before Noise sees it
+  // (Settings › Voice & audio: Noise suppression, Automatic gain control).
+  // Strong runs our local neural AudioWorklet (FastEnhancer Tiny) instead of
+  // WebRTC noiseSuppression to avoid double-suppression artifacts, falling back
+  // to WebRTC noiseSuppression + expander if AudioWorklet/WASM is unavailable.
+  processing(p = this.preferences || {}) {
+    const ns = p.ns ?? 'standard';
+    const neural = ns === 'strong' && voiceNsSupported();
+    return {
+      noiseSuppression: ns === 'standard' || (ns === 'strong' && !neural),
+      autoGainControl: p.agc !== false,
+      neural,
+    };
+  }
+  micConstraints(p = this.preferences || {}) {
+    const proc = this.processing(p);
+    return { noiseSuppression: !!proc.noiseSuppression, autoGainControl: !!proc.autoGainControl };
+  }
   currentInputId() { return this.call?.inputId ?? this.call?.mic?.value ?? this.preferences?.inputId ?? ''; }
   currentEcho() { return this.call?.echo?.checked ?? this.preferences?.echo ?? false; }
   currentGain() { return this.call?.gain ?? (this.preferences?.micGain ?? 100) / 100; }
@@ -857,38 +1483,195 @@ export class RoomMedia {
       if (call.modeField) call.modeField.value=mode;
     }
     this.rememberVoice('transmit', mode);
+    call?.refreshSensitivity?.();
+  }
+  // Noise suppression Off / Standard / Strong. Standard is the browser's own
+  // WebRTC suppressor; Strong runs the local FastEnhancer Tiny WASM AudioWorklet
+  // (with high-pass + expander fallback if AudioWorklet/WASM is unavailable).
+  // All three apply to a live call at once.
+  setNoise(level) { return this.applyMicPreference('ns', level); }
+  setAgc(enabled) { return this.applyMicPreference('agc', !!enabled); }
+  applyMicPreference(key, value) {
+    const call = this.call;
+    const apply = async () => {
+      if (this.call !== call) return;
+      call?.popoverTester?.stop();
+      const next = { ...this.preferences, [key]: value };
+      await call?.stream?.getAudioTracks()[0]?.applyConstraints({
+        echoCancellation: !!next.echo, ...this.micConstraints(next),
+      });
+      if (this.call !== call) return;
+      if (call?.echo) call.echo.checked = !!next.echo;
+      if (call?.echoField) call.echoField.checked = !!next.echo;
+      this.rememberVoice(key, value);
+      await this.shapeVoice(call);
+    };
+    const pending = (this.micPreferenceWrite || Promise.resolve()).then(apply);
+    this.micPreferenceWrite = pending.catch(() => {});
+    return pending;
+  }
+  // Sensitivity: Auto follows the room's noise floor; Manual keeps the
+  // threshold the person set. The loop reads both from the preferences.
+  setSensitivity(mode, threshold) {
+    if (mode) this.rememberVoice('sens', mode === 'manual' ? 'manual' : 'auto');
+    if (Number.isFinite(threshold)) this.rememberVoice('threshold', Math.max(-60, Math.min(0, Math.round(threshold))));
+  }
+  // Voice quality caps the microphone's Opus bitrate. It applies to a call
+  // in progress and to the next one.
+  setQuality(quality) {
+    this.rememberVoice('quality', quality);
+    const sender = this.call?.publisher?.audioSender?.();
+    if (sender) applyAudioBitrate(sender, voiceBitrate(quality)).catch(() => {});
+  }
+  // The microphone's level in dB (full scale = 0) and the gate's threshold,
+  // while a call has the microphone open; null otherwise.
+  micLevel() {
+    const call = this.call;
+    if (!call?.levelNode || call.listening || !Number.isFinite(call.levelDb)) return null;
+    return { db: call.levelDb, threshold: call.thresholdDb, open: !!call.gateOpen };
+  }
+  async shapeVoice(call) {
+    if (!call?.hpNode || !call?.transmit || call.transmit.state === 'closed') return;
+    const wantStrong = (this.preferences?.ns ?? 'standard') === 'strong';
+    if (wantStrong && voiceNsSupported() && call.transmit.sampleRate === 48000) {
+      if (call.nsNode) {
+        call.nsNode.setBypass(false);
+        call.nsActive = true;
+        call.hpNode.frequency.setTargetAtTime(10, call.transmit.currentTime, 0.02);
+        return;
+      }
+      if (!call.nsPending) {
+        const ctx = call.transmit;
+        const pending = createVoiceNsNode(ctx, { enabled: true }).then((handle) => {
+          if (call.nsPending === pending) call.nsPending = null;
+          if (this.call !== call || call.transmit !== ctx || !call.hpNode || ctx.state === 'closed') {
+            handle.destroy();
+            return;
+          }
+          call.nsNode = handle;
+          call.hpNode.disconnect();
+          call.hpNode.connect(handle.node);
+          handle.node.connect(call.levelNode);
+          handle.node.connect(call.expandNode);
+          const stillStrong = (this.preferences?.ns ?? 'standard') === 'strong';
+          handle.setBypass(!stillStrong);
+          call.nsActive = stillStrong;
+          call.hpNode.frequency.setTargetAtTime(10, ctx.currentTime, 0.02);
+        }).catch(() => {
+          if (call.nsPending === pending) call.nsPending = null;
+          if (this.call !== call || call.transmit !== ctx || !call.hpNode || ctx.state === 'closed') return;
+          call.nsActive = false;
+          if ((this.preferences?.ns ?? 'standard') === 'strong') {
+            call.stream?.getAudioTracks()[0]?.applyConstraints({
+              echoCancellation: !!this.preferences?.echo,
+              noiseSuppression: true,
+              autoGainControl: this.preferences?.agc !== false,
+            }).catch(() => {});
+            call.hpNode.frequency.setTargetAtTime(110, ctx.currentTime, 0.02);
+          }
+        });
+        call.nsPending = pending;
+      }
+      await call.nsPending;
+      return;
+    }
+    call.nsActive = false;
+    call.nsNode?.setBypass(true);
+    call.hpNode.frequency.setTargetAtTime(wantStrong ? 110 : 10, call.transmit.currentTime, 0.02);
+  }
+  vadActive(call) { return call.mode === 'vad' && !this.desktopPttEnabled; }
+  // One tick reads the level after gain, filter and suppression. It drives
+  // the voice-activity gate (open at once, closed after a 300 ms hangover)
+  // and Strong's expander, and it gives Settings its meter. The tick comes
+  // from the audio thread (createGateClock), which a hidden tab leaves alone;
+  // a timer stands in until that is up, or where AudioWorklet is missing.
+  startGate(call) {
+    if (call.gateTimer) clearInterval(call.gateTimer);
+    call.gateClock?.stop();
+    call.gateClock = null;
+    const samples = new Float32Array(call.levelNode.fftSize);
+    const noise = new NoiseFloor();
+    let holdUntil = 0, quietSince = 0, last = performance.now(), gateGain = NaN, expandGain = NaN;
+    call.gateOpen = true;
+    const stop = () => {
+      clearInterval(call.gateTimer);
+      call.gateTimer = 0;
+      call.gateClock?.stop();
+      call.gateClock = null;
+    };
+    const tick = () => {
+      const ctx = call.transmit;
+      if (this.call !== call || !call.levelNode || !ctx || ctx.state === 'closed') { stop(); return; }
+      call.levelNode.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+      const rms = Math.sqrt(sum / samples.length);
+      const db = rms > 1e-5 ? 20 * Math.log10(rms) : -100;
+      call.levelDb = db;
+      const now = performance.now();
+      const dt = now - last;
+      last = now;
+      const floor = noise.push(db, dt);
+      const p = this.preferences || {};
+      const threshold = (p.sens ?? 'auto') === 'manual'
+        ? Math.max(-60, Math.min(0, Number.isFinite(p.threshold) ? p.threshold : -40))
+        : noise.threshold();
+      call.thresholdDb = threshold;
+      // A timer held back by a hidden tab leaves the gate open rather than chopping speech.
+      const stalled = dt > 400;
+      const wantsOpen = !this.vadActive(call) || threshold <= -60 || db >= threshold || stalled;
+      if (wantsOpen) holdUntil = now + 300;
+      call.gateOpen = wantsOpen || now < holdUntil;
+      const t = ctx.currentTime;
+      // A gain is scheduled when it changes, not on every tick.
+      const gate = call.gateOpen ? 1 : 0;
+      if (gate !== gateGain) {
+        gateGain = gate;
+        call.gateNode.gain.setTargetAtTime(gate, t, gate ? 0.008 : 0.04);
+      }
+      // Strong fallback: when the neural suppressor isn't active, expand below
+      // the room's floor plus a margin after 200 ms.
+      const strong = (p.ns ?? 'standard') === 'strong' && !call.nsActive;
+      if (strong && db < floor + 6 && !stalled) quietSince ||= now; else quietSince = 0;
+      const expand = strong && quietSince && now - quietSince > 200 ? 0.12 : 1;
+      if (expand !== expandGain) {
+        expandGain = expand;
+        call.expandNode.gain.setTargetAtTime(expand, t, 0.05);
+      }
+    };
+    const gateCtx = call.transmit;
+    const gateTimer = call.gateTimer = setInterval(tick, 20);
+    if (gateCtx?.audioWorklet && call.gainNode) {
+      createGateClock(gateCtx, call.gainNode, tick).then((clock) => {
+        if (this.call !== call || call.transmit !== gateCtx || call.gateTimer !== gateTimer || gateCtx.state === 'closed') { clock.stop(); return; }
+        // The audio thread keeps time now: the timer is only a fallback.
+        clearInterval(call.gateTimer);
+        call.gateTimer = 0;
+        call.gateClock = clock;
+      }, () => {});
+    }
   }
   setGain(percent) {
     const call=this.call;
     if (call) {
       call.gain=percent/100;
       call.popoverTester?.setGain(call.gain);
-      call.setupTester?.setGain(call.gain);
       if (call.gainNode && call.transmit?.state !== 'closed')
         call.gainNode.gain.setTargetAtTime(call.gain,call.transmit.currentTime,.01);
       call.showGain?.(percent);
     }
     this.rememberVoice('micGain',percent);
   }
-  async setEcho(enabled) {
-    const call=this.call;
-    call?.popoverTester?.stop();
-    if (call?.stream) await call.stream.getAudioTracks()[0].applyConstraints({
-      echoCancellation:enabled, autoGainControl:false, noiseSuppression:false,
-    });
-    if (this.call!==call) return;
-    if (call?.echo) call.echo.checked=enabled;
-    if (call?.echoField) call.echoField.checked=enabled;
-    this.rememberVoice('echo',enabled);
-  }
+  setEcho(enabled) { return this.applyMicPreference('echo', !!enabled); }
   async setInput(id) {
     const call=this.call;
     call?.popoverTester?.stop();
+    const gen = call ? (call.inputGen = (call.inputGen || 0) + 1) : 0;
     if (call?.gainNode && !call.listening) {
       const incoming=await this.requestMic(call,id);
       let installed=false;
       try {
-        if (this.call!==call) return;
+        if (this.call!==call || call.inputGen!==gen || !call.transmit || call.transmit.state==='closed' || !call.gainNode || call.listening) return;
         const next=call.transmit.createMediaStreamSource(incoming);
         this.monitorMic(call,incoming);
         next.connect(call.gainNode);
@@ -898,8 +1681,12 @@ export class RoomMedia {
         this.setSpeaking(call,false);stopStream(previous);
       } finally { if (!installed) stopStream(incoming); }
     }
-    if(call){call.inputId=id;if(call.inputField)call.inputField.value=id;}
+    if(call){
+      if (this.call !== call || call.inputGen !== gen) return;
+      call.mic.value=id;call.inputId=id;if(call.inputField)call.inputField.value=id;
+    }
     this.rememberVoice('inputId',id);
+    if (call?.micIssue === 'unplug') await this.capture(call);
   }
   setExternalTesting(testing) {
     this.externalTesting = !!testing;
@@ -910,27 +1697,14 @@ export class RoomMedia {
     if (media.tagName === 'AUDIO') {
       media.muted = !!this.deafened;
       const memberId = Number(media.dataset.memberId);
-      if (media.dataset.source === 'soundboard') {
-        const gain = Math.max(0, Math.min(2, this.soundboardVolume ?? 1));
+      const soundboard = media.dataset.source === 'soundboard';
+      if (soundboard || (media.dataset.source !== 'game' && Number.isInteger(memberId))) {
+        if (!soundboard) this.attachSpeakingProbe(media, memberId, track);
         const pipe = { rawTrack: track };
         this.memberPipes.set(media, pipe);
-        if (gain > 1 && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
-          this.enableAudioBoost(media, pipe, gain);
-          return;
-        }
-        media.volume = Math.max(0, Math.min(1, gain));
-      } else if (media.dataset.source !== 'game' && Number.isInteger(memberId)) {
-        this.attachSpeakingProbe(media, memberId, track);
-        const gain = this.effectiveVoiceGain(memberId);
-        const pipe = { rawTrack: track };
-        this.memberPipes.set(media, pipe);
-        if (gain > 1 && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
-          this.enableAudioBoost(media, pipe, gain);
-          return;
-        }
-        media.volume = Math.max(0, Math.min(1, gain));
+        if (this.applyGain(media, pipe, soundboard ? Math.max(0, Math.min(2, this.soundboardVolume ?? 1)) : this.effectiveVoiceGain(memberId))) return;
       } else {
-        media.volume = (media.dataset.source === 'game' ? this.gameVolume : this.voiceVolume) ?? 1;
+        media.volume = media.dataset.source === 'game' ? this.duckedGameVolume() : this.voiceVolume ?? 1;
       }
     }
     const stream = new MediaStream([track]);
@@ -948,7 +1722,7 @@ export class RoomMedia {
     this.detachSpeakingProbe(media);
     this.cleanupAudioPipe(media);
     this.blocked.delete(media);
-    this.playButton.hidden = !this.blocked.size;
+    this.paintBlocked();
     detach(media);
   }
 
@@ -962,7 +1736,7 @@ export class RoomMedia {
     const room = this.rooms.get(channel);
     if (!room) return [];
     return room.tracks.filter(
-      (t) => t.kind === 'video' && t.rendition_of == null &&
+      (t) => t.kind === 'video' && t.rendition_of == null && t.member_id !== this.memberId &&
         SUPPORTED_VIDEO_CODECS.includes(t.codec) && codecs('video', t.codec).length,
     );
   }
@@ -970,16 +1744,15 @@ export class RoomMedia {
   setStageView(mode) {
     const room = this.rooms.get(this.selectedRoom);
     if (!room) return;
+    try { localStorage.setItem('noise.voice.layout', mode); } catch {}
+    // Focus only lays out what you watch: it never starts a stream (each
+    // stream starts from its own Watch control).
     if (mode === 'stream') {
-      const active = this.activeViews(room.channel);
-      if (!active.length) {
-        const first = this.playableVideos(room.channel)[0];
-        if (!first) return;
-        this.stageView = 'stream';
-        this.watch(room.channel, first);
-        return;
-      }
+      const tiles = [...this.activeViews(room.channel).map(v => v.figure), ...(this.senderTile?.isConnected ? [this.senderTile] : [])];
+      if (!tiles.length) return;
       this.stageView = 'stream';
+      // Focus with several streams: one leads (the one last picked, or the first).
+      if (!tiles.includes(this.focusTile)) this.focusTile = tiles[0];
     } else {
       this.stageView = 'grid';
       if (this.theater) this.setTheater(false);
@@ -988,16 +1761,22 @@ export class RoomMedia {
     this.onStateChange?.();
   }
 
+  // Theater is Focus's: one stream leads (not Grid, not streams at one size,
+  // where its control is hidden).
   setTheater(enabled) {
-    const next = !!enabled && this.activeViews(this.selectedRoom).length > 0 && this.stageView !== 'grid';
+    const next = !!enabled && this.activeViews(this.selectedRoom).length > 0 && this.stageView !== 'grid' && !this.stage.classList.contains('stream-duo');
     if (this.theater === next) return;
     this.theater = next;
     for (const view of this.watching.values()) {
       if (view.theaterBtn) {
+        view.theaterBtn.dataset.title = next ? 'Exit theater' : 'Theater';
+        view.theaterBtn.setAttribute('aria-label', view.theaterBtn.dataset.title);
+        paintHints(view.figure);
         view.theaterBtn.classList.toggle('is-active', next);
         view.theaterBtn.setAttribute('aria-pressed', String(next));
       }
     }
+    this.stage.classList.toggle('in-theater', next);
     this.onTheaterChange?.(next);
   }
 
@@ -1009,14 +1788,18 @@ export class RoomMedia {
     const videos = room.tracks.filter((t) => t.kind === 'video' && t.rendition_of == null);
     const watched = this.activeViews(channel);
     const playable = this.playableVideos(channel);
+    const own = this.screenShare?.active;
+    const selfPreview = own?.channel === channel && own.live && own.preview !== false && !!(own.stream || own.previewUrl || own.previewFrame);
     return {
       roomName: room.name,
       occupantsCount: people.size,
       liveStreamCount: videos.length,
       hasPlayableStream: playable.length > 0,
       watchedNames: watched.map((v) => room.members.get(v.track.member_id) || 'Member'),
-      isStreamFocus: watched.length > 0 && this.stageView !== 'grid',
-      hasWatched: watched.length > 0,
+      // Streams at one size are the Grid of streams: Focus is one leading.
+      isStreamFocus: (watched.length > 0 || selfPreview) && this.stageView !== 'grid' &&
+        !(channel === this.selectedRoom && this.stage.classList.contains('stream-duo')),
+      hasWatched: watched.length > 0 || selfPreview,
       isJoined: this.call?.channel === channel,
     };
   }
@@ -1030,12 +1813,15 @@ export class RoomMedia {
       const isStreaming = room.tracks.some((t) => t.kind === 'video' && t.rendition_of == null && t.member_id === memberId) ||
         (isSelf && this.screenShare?.active?.channel === room.channel && !!(this.screenShare.active.stream || this.screenShare.active.nativeReady));
       const hasMic = room.tracks.some((t) => t.kind === 'audio' && t.audio_kind === 'microphone' && t.member_id === memberId);
+      const joined = room.occupants.indexOf(memberId);
       return {
         channelId: room.channel,
         roomName: room.name,
+        // The host lists occupants in join order; you sort last until listed.
+        order: joined < 0 ? room.occupants.length : joined,
         isStreaming,
         isDeafened: isSelf && !!this.deafened,
-        isMuted: isSelf && !!(this.call?.muted || this.deafened),
+        isMuted: isSelf ? !!(this.call?.muted || this.deafened) : room.preview?.members?.some(m => m.member_id === memberId && m.muted) === true,
         isListening: isSelf ? !!this.call?.listening : !hasMic,
       };
     }
@@ -1058,13 +1844,19 @@ export class RoomMedia {
     group.append(controls);
     const channel = room.channel_id;
     controls.hidden = this.selectedRoom === channel;
-    const catalog = { channel, name: room.name, tracks: presence.tracks || [], occupants: presence.voice_members ?? presence.members,
-      soundboard: presence.soundboard || null, members, controls, channelButton: group.querySelector('.voice-channel') };
+    this.screenShare?.observe(channel,presence);
+    const catalog = { streaming:presence.streaming_version === 1, preview: presence.voice_preview?.version === 1 ? presence.voice_preview : null, channel, name: room.name, tracks: presence.tracks || [], occupants: presence.voice_members ?? presence.members,
+      soundboard: soundboardList(presence), members, controls, channelButton: group.querySelector('.voice-channel'),
+      serverMuted: Array.isArray(presence.server_muted_members) ? presence.server_muted_members : [] };
     this.rooms.set(channel, catalog);
+    if (this.call?.channel === channel) {
+      this.publishMuteState();
+      if (this.call.connected) this.syncSoundboardBar();
+    }
     for (const [key, view] of this.watching) {
       if (view.channel !== channel) continue;
       const live = catalog.tracks.find((t) => publicationKey(channel, t) === key);
-      if (!live || live.codec !== view.track.codec) this.stopWatch(key);
+      if (!live || live.codec !== view.track.codec) this.streamEnded(view);
       else this.updateGameAudio(view, live, catalog);
     }
     if (this.call?.channel === channel && this.call.connected) {
@@ -1081,138 +1873,76 @@ export class RoomMedia {
   refreshRoomData(channel, presence, members) {
     const catalog = this.rooms.get(channel);
     if (!catalog || this.life.signal.aborted) return;
+    this.screenShare?.observe(channel,presence);
+    catalog.streaming = presence.streaming_version === 1;
     catalog.tracks = presence.tracks || [];
     catalog.occupants = presence.voice_members ?? presence.members;
-    catalog.soundboard = presence.soundboard || null;
+    catalog.soundboard = soundboardList(presence);
+    catalog.preview = presence.voice_preview?.version === 1 ? presence.voice_preview : null;
+    const sidebar = catalog.channelButton?.closest('.live-room');
+    for (const root of [sidebar, this.selectedRoom === channel && this.participants]) {
+      if (!root) continue;
+      for (const el of root.querySelectorAll('[data-preview-speaking]')) {
+        const id = Number(el.dataset.memberId);
+        const speaking = catalog.preview?.members?.some(m => m.member_id === id && m.speaking) === true;
+        el.dataset.previewSpeaking = String(speaking);
+        const open = el.querySelector('.occupant-open[data-name]');
+        if (open && open.dataset.muted !== 'true') open.setAttribute('aria-label', open.dataset.name + (speaking ? ', speaking' : ''));
+      }
+    }
     catalog.members = members;
+    this.applySpeakingClasses();
+    if (this.call?.channel === channel) {
+      this.publishMuteState();
+      if (this.call.connected) this.syncSoundboardBar();
+    }
     catalog.unavailable = false;
     for (const [key, view] of this.watching) {
       if (view.channel !== channel) continue;
       const live = catalog.tracks.find((t) => publicationKey(channel, t) === key);
-      if (live && live.codec === view.track.codec) view.track = live;
+      if (live && live.codec === view.track.codec) { view.track = live; view.paintWho?.(live); }
     }
   }
 
   watchAction(room, track) {
     const name = room.members.get(track.member_id) || 'Member';
     const row = node('div', '', 'media-source');
+    row.dataset.memberId = String(track.member_id);
     const key = publicationKey(room.channel, track);
     const selected = this.watching.has(key);
     const watch = button('', () => {
-      if (selected) this.stopWatch(key);
+      if (selected) this.stopWatch(key, true);
       else {
         this.stageView = 'stream';
-        if (this.selectedRoom !== room.channel) this.openRoom?.(room.channel);
-        this.watch(room.channel, track);
+        this.startWatching(room.channel, track);
       }
     });
     watch.dataset.action = 'watch-stream';
     watch.setAttribute('aria-label', (selected ? 'Stop watching ' : 'Watch ') + name + '’s stream');
     watch.setAttribute('aria-pressed', String(selected));
     const supported = SUPPORTED_VIDEO_CODECS.includes(track.codec) && codecs('video', track.codec).length;
-    watch.disabled = !selected && (!supported || this.watching.size >= 2);
+    watch.disabled = !selected && (track.member_id === this.memberId || this.watching.size >= 2);
     watch.textContent = selected ? 'Stop watching' : 'Watch stream';
     row.append(node('span', name + '’s stream'), watch);
     if (!supported) row.append(node('small', 'Unsupported browser codec · ' + (track.codec || 'unknown')));
-    if (supported && watch.disabled) watch.title = 'Stop a stream to watch another.';
+    if (watch.disabled && track.member_id === this.memberId) watch.title = 'Use Sharing to preview your stream locally.';
+    else if (supported && watch.disabled) watch.title = 'Stop a stream to watch another.';
     return row;
   }
 
-  // The live stream offer card on the room stage. Built once per publication
-  // (and, for the sharer, per local capture stream) and refreshed in place so
-  // the local preview <video> keeps playing across presence/volume redraws.
-  stageShareCard(room, track, localStream = null) {
-    const key = publicationKey(room.channel, track);
-    const row = node('div', '', 'media-source share-offer');
-    const current = { room, track };
-    const watch = button('', () => {
-      const { room, track } = current;
-      if (this.watching.has(key)) this.stopWatch(key);
-      else {
-        this.stageView = 'stream';
-        if (this.selectedRoom !== room.channel) this.openRoom?.(room.channel);
-        this.watch(room.channel, track);
-      }
-    });
-    watch.dataset.action = 'watch-stream';
-    watch.classList.add('watch-cta');
-    const top = node('div', '', 'share-offer-top');
-    const tally = node('strong', '', 'share-live-label tally-pill');
-    tally.append(node('span', '', 'live-dot'), document.createTextNode('Live'));
-    const spec = node('span', '', 'spec-pill tabular');
-    top.append(tally, spec);
-    const footer = node('div', '', 'share-offer-footer');
-    const info = node('div', '', 'share-offer-info');
-    const title = node('span', '', 'share-offer-title');
-    const sub = node('small', '', 'share-offer-sub');
-    info.append(title, sub);
-    footer.append(info, watch);
-    let preview = null;
-    if (localStream) {
-      preview = node('video', '', 'share-offer-preview');
-      preview.muted = preview.playsInline = preview.autoplay = true;
-      preview.setAttribute('aria-hidden', 'true');
-      preview.srcObject = localStream;
-      preview.play().catch(() => {});
-      row.append(preview);
-    }
-    row.append(top, this.memberBadge(track.member_id), footer);
-    const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
-    const refresh = (room, track) => {
-      current.room = room;
-      current.track = track;
-      const name = room.members.get(track.member_id) || 'Member';
-      const selected = this.watching.has(key);
-      const supported = SUPPORTED_VIDEO_CODECS.includes(track.codec) && codecs('video', track.codec).length > 0;
-      const state = selected ? 'stop' : 'watch';
-      if (watch.dataset.state !== state) {
-        watch.dataset.state = state;
-        if (selected) watch.replaceChildren(document.createTextNode('Stop watching'));
-        else watch.replaceChildren(svgIcon('play-solid'), node('span', 'Watch'));
-      }
-      watch.setAttribute('aria-label', (selected ? 'Stop watching ' : 'Watch ') + name + '’s stream');
-      watch.setAttribute('aria-pressed', String(selected));
-      watch.disabled = !selected && (!supported || this.watching.size >= 2);
-      if (supported && watch.disabled) watch.title = 'Stop a stream to watch another.';
-      else watch.removeAttribute('title');
-      const ownStats = preview && this.screenShare?.active?.statsSummary;
-      const specText = ownStats || formatSpec(track);
-      setText(spec, specText);
-      spec.hidden = !specText;
-      setText(title, name + '’s stream');
-      const hasAudio = room.tracks.some((t) => t.track === track.game_audio_track && t.kind === 'audio' && t.audio_kind === 'game');
-      let subText = !supported
-        ? 'Unsupported codec · ' + (track.codec || 'unknown')
-        : hasAudio ? 'Screen share · With audio' : 'Live screen share';
-      const limit = preview && this.screenShare?.active?.limit;
-      if (limit) subText += ' · Limited by ' + (limit === 'cpu' ? 'CPU' : 'bandwidth');
-      setText(sub, subText);
-    };
-    refresh(room, track);
-    return { key, row, preview, stream: localStream, refresh };
-  }
-
-  disposeStageCard(card) {
-    if (card.preview) {
-      card.preview.pause();
-      card.preview.srcObject = null;
-    }
-    card.row.remove();
-  }
-
-  // The sharer's own capture stream while it still has a live picture.
-  liveLocalShare(channel) {
-    const active = this.screenShare?.active;
-    const stream = active?.channel === channel ? active.stream : null;
-    return stream?.getVideoTracks().some((t) => t.readyState === 'live') ? stream : null;
-  }
-
   drawRoom(room) {
-    const join = room.channelButton || button('Join voice', () => this.openSetup(room.channel));
+    const join = room.channelButton || button('Join voice', () => this.showJoin(room.channel, true));
     join.dataset.action = 'join-voice';
     const active = this.call?.channel === room.channel;
     join.disabled = !globalThis.RTCPeerConnection;
     join.setAttribute('aria-pressed', String(active));
+    // The sidebar row says where you are (W16): "Lounge, connected".
+    if (room.channelButton) {
+      const count = room.occupants?.length || 0;
+      const state = active ? (this.call.connected ? ', connected' : ', connecting') : '';
+      join.setAttribute('aria-label', room.name + state + (count ? ', ' + count + (count === 1 ? ' person' : ' people') + ' in voice' : ''));
+      join.title = active ? 'Return to ' + room.name : 'Join ' + room.name;
+    }
     const rows = room.channelButton ? [] : [join];
     for (const track of room.tracks.filter(t => t.kind === 'video' && t.rendition_of == null)) {
       const row = this.watchAction(room, track);
@@ -1229,6 +1959,13 @@ export class RoomMedia {
   }
 
   selectRoom(channel) {
+    if (this.selectedRoom !== channel) {
+      this.dismissJoin();
+      this.clearEnded();
+      this.joinArea.replaceChildren();
+      this.joinDismissed = null;
+      this.stopStills();
+    }
     this.selectedRoom = channel;
     this.stage.hidden = channel == null;
     for (const room of this.rooms.values()) room.controls.hidden = room.channel === channel;
@@ -1249,128 +1986,821 @@ export class RoomMedia {
   drawStage() {
     if (this.life.signal.aborted) return;
     const room = this.rooms.get(this.selectedRoom);
+    const prefRoom = room || this.rooms.get(this.call?.channel);
+    const pref = document.getElementById('preview-pref');
+    if (pref) {
+      pref.hidden = !prefRoom?.preview;
+      const field = pref.querySelector('input');
+      if (!field.disabled) field.checked = prefRoom?.preview?.allow_stills === true;
+    }
+    this.syncStillPublisher();
+    if (!room || room.unavailable) this.drawSender(null);
     for (const view of this.watching.values()) view.figure.hidden = view.channel !== this.selectedRoom;
     if (!room || room.unavailable) {
-      this.stage.classList.remove('is-stream-focus', 'is-grid-mode');
+      this.voiceBar.classList.remove('on-stage');
+      this.previewHeading.hidden = this.viewerBar.hidden = this.callDock.hidden = true;
+      this.stateBar.replaceChildren();
+      this.stateBar.call = null;
+      delete this.stateBar.dataset.issue;
+      clearInterval(this.stateClock);
+      this.stopStills();
+      this.dismissJoin();
+      this.joinArea.replaceChildren();
+      this.stage.classList.remove('is-stream-focus', 'is-grid-mode', 'room-preview');
       this.stage.dataset.streamCount = '0';
-      this.stageFooter.hidden = true;
-      for (const card of this.stageCards.values()) this.disposeStageCard(card);
-      this.stageCards.clear();
       this.participants.replaceChildren(...(this.selectedRoom == null ? [] : [node('p', 'Room presence unavailable.', 'empty')]));
+      this.fitStage();
       return;
     }
     const videos = room.tracks.filter(t => t.kind === 'video' && t.rendition_of == null);
     const watched = this.activeViews(room.channel);
+    const ended = this.ended?.channel === room.channel ? this.ended : null;
     if (!watched.length && this.theater) this.setTheater(false);
-    const focusStream = watched.length > 0 && this.stageView !== 'grid';
+    const own = this.screenShare?.active;
+    const local = own?.channel === room.channel && own.live && own.preview !== false && (own.stream || own.previewUrl || own.previewFrame) ? own : null;
+    this.drawSender(local);
+    this.reportDecoders(this.call);
+    const count = watched.length + (local ? 1 : 0);
+    if (local && !local.arranged) { local.arranged = true; if (watched.length) this.stageView = 'grid'; }
+    // Two or more streams share the stage at one size (fitStreams) until
+    // one is picked to lead (a click on it, or Focus): rc.8 owner feedback.
+    // A phone keeps its pager, one stream a page.
+    const tiles = [...watched.map(v=>v.figure),...(local?[this.senderTile]:[])];
+    const chosen = this.stageView !== 'grid' && (document.body.dataset.layout === 'phone' || tiles.includes(this.focusTile));
+    const duo = count >= 2 && !chosen;
+    this.stage.classList.toggle('stream-duo',duo);
+    if (duo && this.theater) this.setTheater(false);
+    this.stage.classList.toggle('sender-stage',!!local);
+    const focusStream = (count > 0 || !!ended) && (this.stageView !== 'grid' || duo || !!local);
+    this.stage.classList.toggle('solo-focus',count >= 2 && chosen);
+    const primary = tiles.includes(this.focusTile) ? this.focusTile : tiles[0];
+    tiles.forEach(t=>t.classList.toggle('primary-stream',t===primary));
     this.stage.classList.toggle('is-stream-focus', focusStream);
     this.stage.classList.toggle('is-grid-mode', !focusStream);
-    this.stage.dataset.streamCount = String(watched.length);
+    this.stage.classList.toggle('has-ended', !!ended);
+    this.stage.dataset.streamCount = String(count || (ended ? 1 : 0));
 
-    const people = new Set(room.occupants);
-    if (this.call?.channel === room.channel && this.call.connected) people.add(this.memberId);
-    const cards = [];
-    const sharing = new Set(videos.map(t => t.member_id));
-    const orderedPeople = [...people].sort((a, b) => Number(sharing.has(b)) - Number(sharing.has(a)));
-    for (const id of orderedPeople) {
-      const name = room.members.get(id) || 'Member';
-      const isSelf = id === this.memberId;
-      const isStreaming = videos.some(t => t.member_id === id) ||
-        (isSelf && this.screenShare?.active?.channel === room.channel && !!(this.screenShare.active.stream || this.screenShare.active.nativeReady));
-      const hasMic = room.tracks.some(t => t.kind === 'audio' && t.audio_kind === 'microphone' && t.member_id === id);
-      const isDeafened = isSelf && !!this.deafened;
-      const isMuted = isSelf && !!(this.call?.muted || this.deafened);
-      const userVol = isSelf ? 100 : this.getUserVolume(id);
-      const isLocalMuted = !isSelf && userVol === 0;
-      const isListening = isSelf ? !!this.call?.listening : !hasMic;
-      const card = node('article', '', 'voice-participant');
-      card.dataset.memberId = String(id);
-      card.tabIndex = 0;
-      card.setAttribute('role', 'button');
-      card.setAttribute('aria-label', name + (isSelf ? ' (Your profile)' : ' (Profile and volume)'));
-      card.onclick = (e) => this.onInspectMember?.(id, card, e);
-      card.oncontextmenu = (e) => { e.preventDefault(); this.onInspectMember?.(id, card, e); };
-      card.onkeydown = (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.onInspectMember?.(id, card, e); }
-      };
-      if (isMuted || isDeafened || isLocalMuted) card.classList.add('is-muted');
-      if (isStreaming) card.classList.add('is-sharing');
-      if (this.speakingMembers.has(id)) card.classList.add('is-speaking');
-
-      let stateText = '';
-      if (isDeafened) stateText = 'Deafened';
-      else if (isMuted) stateText = 'Muted';
-      else if (isLocalMuted) stateText = 'Muted for you';
-      else if (isStreaming) stateText = isSelf ? 'You · Sharing' : 'Sharing';
-      else if (isListening) stateText = isSelf ? 'Listening' : 'Listen only';
-      else if (isSelf) stateText = 'You';
-      else if (userVol !== 100) stateText = userVol + '% vol';
-
-      const roleText = this.memberRole?.(id) || '';
-
-      if (isMuted || isDeafened || isLocalMuted) {
-        const top = node('div', '', 'p-tile-top');
-        const pill = node('span', '', 'tile-muted-pill');
-        pill.setAttribute('aria-label', isDeafened ? 'Deafened' : isLocalMuted ? 'Muted for you' : 'Muted');
-        pill.append(svgIcon(isDeafened ? 'headphone-off' : isLocalMuted ? 'volume-x' : 'mic-off'));
-        top.append(pill);
-        card.append(top);
-      } else if (isStreaming) {
-        const top = node('div', '', 'p-tile-top');
-        const pill = node('span', 'Live', 'tile-live-pill');
-        top.append(pill);
-        card.append(top);
+    const joined = this.call?.channel === room.channel;
+    const preview = !joined && !watched.length && !ended;
+    this.stage.classList.toggle('room-preview', preview);
+    this.stage.classList.toggle('in-theater', this.theater);
+    this.callDock.hidden = !joined && !(this.call && (watched.length || ended));
+    this.callDock.classList.toggle('cross-call', !joined);
+    this.voiceBar.classList.toggle('on-stage', !this.callDock.hidden);
+    this.paintCrossCall();
+    this.drawViewerBar(room, joined ? [] : watched);
+    // Focus on a Join that is drawn over (the quiet card, or Join … again,
+    // as people come and go) goes to the one drawn now, not the page.
+    const joinFocus = this.joinArea.contains(document.activeElement) ? document.activeElement : null;
+    if (!preview && !this.prompt) this.joinArea.replaceChildren();
+    const quiet = preview && room.occupants.length === 0 && !videos.length;
+    if (!quiet) this.joinArea.querySelector('.quiet-room')?.remove();
+    if (quiet && !this.prompt && !this.joinArea.querySelector('.quiet-room')) {
+      // The empty room (owner feedback rc.8): what the room is for, who was
+      // here lately, then Join voice (full width, its key beside it) over
+      // the invites, all one height.
+      const card = node('section', '', 'quiet-room');
+      const illustration = node('span', '', 'quiet-icon');
+      illustration.append(svgIcon('vol', 'l'));
+      const join = labelButton('Join voice', 'vol', () => this.showJoin(room.channel, true));
+      join.dataset.action = 'show-join';
+      const joinWhy = this.joinBlocked?.(room.channel);
+      if (joinWhy) { join.disabled = true; join.title = joinWhy; }
+      // The empty room's primary action: focus that fell back (its card
+      // drawn again after a Leave) comes here, not to the main region.
+      join.dataset.primaryAction = '';
+      join.classList.add('btn-accent');
+      join.append(node('kbd', 'Enter'));
+      const actions = node('div', '', 'quiet-actions');
+      actions.append(join);
+      if (this.canInviteVoice?.(room.channel)) {
+        const members = labelButton('Invite members', 'users', (e) => this.inviteVoice?.(room.channel, e.currentTarget));
+        members.dataset.action = 'invite-members';
+        members.setAttribute('aria-haspopup', 'dialog');
+        const why = this.inviteVoiceBlock?.(room.channel);
+        if (why) { members.disabled = true; members.title = why; }
+        actions.append(members);
       }
-
-      card.append(this.memberBadge(id), node('strong', name));
-      if (stateText) card.append(node('span', stateText, 'p-state'));
-      if (roleText) card.append(node('span', roleText, 'p-role-right'));
-      cards.push(card);
+      if (this.canInvite?.()) {
+        const link = labelButton(this.canInviteVoice?.(room.channel) ? 'Invite link' : 'Invite', 'adduser', () => this.invite?.(room.channel));
+        link.dataset.action = 'invite-link';
+        actions.append(link);
+      }
+      const destination = this.liveAnnouncementChannel?.(room.channel);
+      const description = destination ? 'Join to talk, or go live and #' + destination + ' will see it.' : 'Join to talk, or go live in this room.';
+      const recent = node('p', this.recentInRoom?.(room.channel) || '', 'quiet-recent');
+      recent.hidden = !recent.textContent;
+      card.append(illustration, node('h3', room.name + ' is quiet'), node('p', description, 'quiet-lead'), recent, actions);
+      this.joinArea.replaceChildren(card);
     }
-    const localStream = this.liveLocalShare(room.channel);
-    const usedCards = new Map();
-    for (const track of videos) {
-      const key = publicationKey(room.channel, track);
-      if (this.watching.has(key)) continue;
-      const stream = track.member_id === this.memberId ? localStream : null;
-      let card = this.stageCards.get(key);
-      if (card && card.stream !== stream) card = null;
-      if (card) card.refresh(room, track);
-      else card = this.stageShareCard(room, track, stream);
-      usedCards.set(key, card);
-      cards.push(card.row);
+    if (preview && !quiet && !this.prompt && this.joinDismissed !== room.channel) this.showJoin(room.channel);
+    if (preview && !quiet && !this.prompt && !this.joinArea.childElementCount) {
+      const again = labelButton('Join ' + room.name + '…', 'vol', () => this.showJoin(room.channel, true));
+      again.dataset.action = 'show-join';
+      this.joinArea.append(again);
     }
-    for (const [key, card] of this.stageCards)
-      if (usedCards.get(key) !== card) this.disposeStageCard(card);
-    this.stageCards = usedCards;
-    if (!people.size && !videos.length) cards.push(node('p', 'No one in voice.', 'empty'));
-    reconcileChildren(this.participants, cards);
-
-    // Subtle real-state footer bar in grid view (never invents stats)
-    this.stageFooter.hidden = focusStream;
-    if (!focusStream) {
-      const left = node('div', '', 'voice-footer-left');
-      const roomSpan = node('span');
-      const joinedThis = this.call?.channel === room.channel;
-      const voiceStatus = joinedThis
-        ? (this.call.listening ? 'Listening only' : this.call.connected ? 'Connected' : 'Connecting')
-        : 'Click channel to join voice';
-      roomSpan.append(node('strong', room.name), document.createTextNode(' · ' + voiceStatus));
-      left.append(roomSpan);
-      if (joinedThis && !this.call.listening) {
-        left.append(node('span', '', 'footer-sep'));
-        left.append(node('span', this.call.mode === 'ptt'
-          ? 'Push to talk (' + (this.desktopPttEnabled && this.desktopPttLabel ? this.desktopPttLabel + ' / V' : 'V') + ')'
-          : this.desktopPttEnabled ? 'Push to talk (' + (this.desktopPttLabel || 'global key') + ')' : 'Open mic'));
-        if (this.call.echo?.checked) {
-          left.append(node('span', '', 'footer-sep'));
-          left.append(node('span', 'Echo cancellation on'));
+    if (joinFocus && !joinFocus.isConnected) this.joinArea.querySelector('[data-action=show-join]:not(:disabled)')?.focus({ preventScroll: true });
+    const people = new Set(room.occupants);
+    if (joined && this.call.connected) people.add(this.memberId);
+    for (const track of videos) people.add(track.member_id);
+    const names = [...people].map(id => room.members.get(id) || 'Member');
+    const liveName = videos.length && room.members.get(videos[0].member_id);
+    this.previewHeading.hidden = !preview || quiet;
+    if (preview && !quiet) this.previewHeading.replaceChildren(node('h2', room.name), node('p',
+      (names.length ? new Intl.ListFormat('en', {style:'long', type:'conjunction'}).format(names).replace(', and ', ' and ') + (names.length === 1 ? ' is here' : ' are here') : 'No one in voice.') +
+      (liveName ? ' · ' + liveName + ' is streaming' + (videos[0].title && !RAW_SOURCE.test(videos[0].title) ? ' ' + videos[0].title : '') : '')));
+    const focused = document.activeElement?.closest('.voice-participant');
+    const focusAction = document.activeElement?.dataset.action;
+    const cards = [];
+    for (const id of people) {
+      const name = room.members.get(id) || 'Member';
+      const track = videos.find(t => t.member_id === id);
+      const state = room.preview?.members?.find(m => m.member_id === id);
+      const self = id === this.memberId;
+      const serverMuted = state?.server_muted === true || (room.serverMuted || []).includes(id);
+      const muted = serverMuted || (self ? !!(joined && (this.call?.muted || this.call?.listening || this.deafened)) : state?.muted === true);
+      const speaking = this.speakingMembers.has(id) || (state?.speaking === true && !muted);
+      const card = node('article', '', 'voice-participant' + (track ? ' share-offer' : '') + (this.revealed === id ? ' show-actions' : ''));
+      card.dataset.memberId = String(id);
+      card.dataset.previewSpeaking = String(state?.speaking === true && !muted);
+      card.classList.toggle('is-speaking', this.speakingShown(id, speaking));
+      card.append(this.memberBadge(id));
+      const tag = node('strong', '', 'nm');
+      if (serverMuted) tag.append(serverMutedMark());
+      else if (muted) tag.append(svgIcon('micoff', 'xs'));
+      // A phone's people row says "You" (mockup mppl); every other view names you.
+      if (self) tag.append(node('span', name + ' (you)', 'nm-text'), node('span', 'You', 'nm-short'));
+      else tag.append(name);
+      const said = node('span', '', 'sr-only p-voice-state');
+      said.dataset.muted = String(muted);
+      said.textContent = serverMuted ? ', muted by a moderator' : voiceStateText(muted, speaking);
+      tag.append(said);
+      card.append(tag);
+      if (!self) {
+        const tools = node('div', '', 'person-actions');
+        const profile = iconButton('Volume for ' + name, 'vol', e => this.onInspectMember?.(id, e.currentTarget, e));
+        profile.dataset.action = 'person-volume';
+        // Opens the member card: a trigger the page's surface manager knows
+        // again after a redraw (its control key), expanded while it is open.
+        profile.dataset.ctl = 'call:member:' + id;
+        profile.setAttribute('aria-haspopup', 'dialog');
+        profile.setAttribute('aria-expanded', 'false');
+        const message = iconButton('Message ' + name, 'chat', () => this.onMessage?.(id));
+        message.dataset.action = 'person-message';
+        tools.append(profile, message);
+        card.append(tools);
+      }
+      if (track) {
+        card.append(node('span', 'LIVE', 'tile-live-pill'));
+        if (!self && !this.watching.has(publicationKey(room.channel, track))) {
+          const watch = labelButton('Watch', 'eye', () => this.startWatching(room.channel, track));
+          watch.dataset.action = 'watch-stream';
+          watch.dataset.key = publicationKey(room.channel, track);
+          watch.classList.add('tile-watch');
+          watch.dataset.shortcutFor = 'stream-stop';
+          watch.dataset.title = 'Watch ' + name + '’s stream';
+          watch.setAttribute('aria-label', watch.dataset.title);
+          watch.disabled = this.watching.size >= 2;
+          const key = node('kbd');
+          key.dataset.shortcut = 'stream-stop';
+          watch.append(key);
+          card.append(watch);
         }
       }
-      const streamCount = videos.length;
-      const right = node('span', streamCount === 0 ? 'No streams live' : streamCount === 1 ? '1 stream live' : streamCount + ' streams live');
-      this.stageFooter.replaceChildren(left, right);
+      cards.push(card);
     }
+    // Members to the room when this member may (in it, or Move members);
+    // otherwise a link.
+    const voiceInvite = !!this.canInviteVoice?.(room.channel) && !this.inviteVoiceBlock?.(room.channel);
+    if (focusStream && !duo && (this.canInvite?.() || voiceInvite)) {
+      const invite = button('', (e) => voiceInvite ? this.inviteVoice?.(room.channel, e.currentTarget) : this.invite?.(room.channel));
+      invite.className = 'voice-invite-tile';
+      invite.dataset.action = 'invite-voice';
+      invite.append(svgIcon('adduser', 's'), node('span', 'Invite to ' + room.name));
+      cards.push(invite);
+    }
+    if (!people.size && !preview) cards.push(node('p', 'No one in voice.', 'empty'));
+    reconcileChildren(this.participants, cards);
+    paintHints(this.participants);
+    if (focused && focusAction) this.participants.querySelector('[data-member-id="' + focused.dataset.memberId + '"] [data-action="' + focusAction + '"]')?.focus({preventScroll:true});
+    if (this.call?.dockShare) this.screenShare?.updateControl(this.call.channel, this.call.dockShare);
+    this.syncStills(room, videos);
+    this.drawIssue();
+    this.fitStage();
+  }
+
+  // Grid: size the tiles to fill the stage (fitTiles) for the tiles shown
+  // (people, the invite tile, a watched picture), centred. Not in Focus or a
+  // room preview. The phone's chat column lays the stage out as contents:
+  // there the people get up to half the column, less what the call's bars
+  // take and what the room's chat needs (its header, composer and bars as
+  // drawn, plus a 200 px feed: a smaller feed opens at the first unread
+  // instead of the present); that is the height they fill (--grid-budget,
+  // mobile.css). A column without room for one row of the smallest tiles
+  // (a phone turned sideways) keeps the plain layout, unfitted.
+  // Both layouts of the stage: the streams at one size, then the people.
+  fitStage() { this.fitStreams(); this.fitLead(); this.fitGrid(); }
+  // The lead of two streams (Focus) beside the other or above it, whichever
+  // makes it larger (fitLead); the phone and narrow layouts keep their own.
+  fitLead() {
+    const box = this.tiles, layout = document.body.dataset.layout;
+    const led = !this.life.signal.aborted && !this.stage.hidden && this.stage.isConnected && this.stage.classList.contains('solo-focus') &&
+      this.stage.dataset.streamCount === '2' && layout !== 'phone' && layout !== 'narrow';
+    if (!led) { delete box.dataset.lead; return; }
+    const style = getComputedStyle(box), rect = box.getBoundingClientRect();
+    box.dataset.lead = fitLead(rect.width, rect.height, parseFloat(style.columnGap) || 0);
+  }
+
+  fitGrid() {
+    const grid = this.stageBody;
+    const tiles = () => [...grid.querySelectorAll(':scope > .media-tiles > .media-tile:not([hidden]), :scope > .voice-participants > :not(.empty)')];
+    const unplace = () => { for (const t of grid.querySelectorAll(':scope > * > [style*="grid-column"]')) t.style.removeProperty('grid-column-start'); };
+    const clear = () => {
+      delete grid.dataset.fit;
+      unplace();
+      for (const name of ['--grid-cols', '--tile-w', '--tile-h', '--grid-gap', '--grid-budget']) grid.style.removeProperty(name);
+    };
+    if (this.life.signal.aborted || this.stage.hidden || !this.stage.isConnected || !this.stage.classList.contains('is-grid-mode') || this.stage.classList.contains('room-preview')) return clear();
+    const column = getComputedStyle(this.stage).display === 'contents' ? this.stage.closest('.stage-split') : null;
+    if (getComputedStyle(this.stage).display === 'contents' && !column) return clear();
+    // The phone's chat column: the grid's budget pins the stage's own size,
+    // so the column is watched too (the dock growing a Hold to talk row, the
+    // keyboard, the chat panel's bars).
+    if (column !== this.gridColumn && this.gridObserver) {
+      if (this.gridColumn) this.gridObserver.unobserve(this.gridColumn);
+      if (column) this.gridObserver.observe(column);
+      this.gridColumn = column;
+    }
+    const shown = tiles();
+    const n = shown.length;
+    // The grid's own box, scrollbars or not: tiles sized for the last count
+    // may overflow it for a moment, and their scrollbars are not the stage.
+    const style = getComputedStyle(grid), px = (v) => parseFloat(v) || 0, box = grid.getBoundingClientRect();
+    const width = box.width - px(style.borderLeftWidth) - px(style.borderRightWidth) - px(style.paddingLeft) - px(style.paddingRight);
+    const gap = px(style.columnGap);
+    // The smallest usable tile: a name and an avatar still read at 112 px
+    // (W6: 9 and 16 people fill an 820 × 560 window instead of scrolling).
+    const least = document.body.dataset.layout === 'phone' ? 140 : 112;
+    const frame = px(style.borderTopWidth) + px(style.borderBottomWidth) + px(style.paddingTop) + px(style.paddingBottom);
+    let outer = box.height;
+    if (column) {
+      const bars = [...this.stage.children].reduce((sum, el) => {
+        if (el === grid) return sum;
+        const cs = getComputedStyle(el);
+        return cs.display === 'none' ? sum : sum + el.getBoundingClientRect().height + px(cs.marginTop) + px(cs.marginBottom);
+      }, 0);
+      const panel = column.querySelector(':scope > .chat-panel'), feed = panel?.querySelector('#feed');
+      const chrome = panel ? Math.max(0, panel.getBoundingClientRect().height - (feed?.getBoundingClientRect().height ?? 0)) : 0;
+      outer = Math.floor(Math.min(column.clientHeight * 0.5, column.clientHeight - bars - chrome - 200));
+      if (outer < Math.ceil(least / (16 / 9)) + frame) return clear();
+      grid.style.setProperty('--grid-budget', outer + 'px');
+    } else grid.style.removeProperty('--grid-budget');
+    const height = outer - frame;
+    let fit = fitTiles(n, width, height, gap, 16 / 9, least);
+    // Too many to fit: the stage scrolls, so its scrollbar takes its width.
+    if (fit?.scroll) {
+      const bar = grid.offsetWidth - grid.clientWidth - px(style.borderLeftWidth) - px(style.borderRightWidth);
+      fit = { ...fitTiles(n, width - (bar > 0 ? bar : 16), height, gap, 16 / 9, least), scroll: true };
+    }
+    if (!fit) return clear();
+    grid.style.setProperty('--grid-cols', String(fit.cols));
+    grid.style.setProperty('--tile-w', fit.width + 'px');
+    grid.style.setProperty('--tile-h', fit.height + 'px');
+    grid.style.setProperty('--grid-gap', gap + 'px');
+    grid.dataset.fit = fit.scroll ? 'scroll' : 'fill';
+    // A short last row is centred (W6): the grid has two half columns per
+    // tile (room-media.css), and the row's first tile starts that many half
+    // columns in. Tiles are in display order (watched pictures after people).
+    unplace();
+    const last = n - (Math.ceil(n / fit.cols) - 1) * fit.cols;
+    if (last < fit.cols) {
+      const ordered = shown.map((t, i) => [Number(getComputedStyle(t).order) || 0, i, t]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map((x) => x[2]);
+      ordered[n - last].style.setProperty('grid-column-start', String(fit.cols - last + 1));
+    }
+  }
+
+  // Streams at one size (stream-duo, rc.8): the rows × columns that make
+  // every picture largest at its shape (16:9 until the pictures say
+  // otherwise) in the space the stage leaves them, so two streams stack when
+  // that makes them bigger. The people keep their strip below. The phone
+  // keeps its own layout (a column, or the pager).
+  fitStreams() {
+    const box = this.tiles;
+    const clear = () => {
+      delete box.dataset.fit;
+      for (const name of ['--stream-cols', '--stream-w', '--stream-h']) box.style.removeProperty(name);
+    };
+    if (this.life.signal.aborted || this.stage.hidden || !this.stage.isConnected || !this.stage.classList.contains('stream-duo') ||
+        document.body.dataset.layout === 'phone' || getComputedStyle(box).display !== 'grid') return clear();
+    const shown = [...box.children].filter(t => t.classList.contains('media-tile') && !t.hidden && !t.classList.contains('stream-ended'));
+    const shapes = shown.map(t => t.querySelector('video')).filter(v => v?.videoWidth > 0 && v.videoHeight > 0).map(v => v.videoWidth / v.videoHeight);
+    const ratio = shapes.length ? shapes.reduce((a, b) => a + b) / shapes.length : 16 / 9;
+    const style = getComputedStyle(box), rect = box.getBoundingClientRect();
+    const fit = fitTiles(shown.length, rect.width, rect.height, parseFloat(style.columnGap) || 0, ratio, 1);
+    if (!fit) return clear();
+    box.style.setProperty('--stream-cols', String(fit.cols));
+    box.style.setProperty('--stream-w', fit.width + 'px');
+    box.style.setProperty('--stream-h', fit.height + 'px');
+    box.dataset.fit = fit.cols + 'x' + fit.rows;
+  }
+
+  drawSender(active) {
+    if (!active) {
+      this.previewObserver?.disconnect();
+      this.previewObserver = null;
+      this.syncSenderPreview(null);
+      if (this.focusTile === this.senderTile) this.focusTile = null;
+      this.senderTile?.remove();
+      this.senderTile = null;
+      return;
+    }
+    if (!this.senderTile) {
+      const tile = this.senderTile = node('figure','','media-tile sender-tile');
+      tile.setAttribute('aria-label','Your stream'); tile.tabIndex = 0;
+      const pic = node('div','','stream-picture');
+      const video = node('video','','share-offer-preview'); video.muted = video.autoplay = video.playsInline = true;
+      video.disableRemotePlayback = video.disablePictureInPicture = true;
+      video.onresize = () => this.fitStreams();
+      const paused = node('span', 'Preview paused', 'glass sender-preview-paused');
+      paused.hidden = true;
+      const who = node('div','','ov tl');
+      const label = node('span','','glass stream-who');
+      label.append(this.memberBadge(this.memberId),node('b','You'),node('span','','sender-name stream-title'));
+      const count = node('span','','glass sender-count');
+      who.append(node('span','LIVE','live'),label,count);
+      const constraintWrap = node('div','','ov bl');
+      const constraintEl = node('span','','glass sender-constraint');
+      constraintEl.hidden = true;
+      constraintWrap.append(constraintEl);
+      const quality = node('div','','ov br');
+      const chip = node('span','','glass mono sender-chip');
+      chip.append(node('i','','gd'),node('span','','sender-quality')); quality.append(chip);
+      pic.append(video,paused,who,constraintWrap,quality); tile.append(pic); this.tiles.append(tile);
+      this.bindFocusTile(tile);
+      this.previewInView = !globalThis.IntersectionObserver;
+      if (globalThis.IntersectionObserver) {
+        this.previewObserver = new IntersectionObserver(entries => {
+          if (tile !== this.senderTile) return;
+          this.previewInView = entries.at(-1)?.intersectionRatio > 0;
+          this.syncSenderPreview();
+        }, { threshold: 0.001 });
+        this.previewObserver.observe(tile);
+      }
+    }
+    const tile = this.senderTile;
+    this.syncSenderPreview(active);
+    tile.querySelector('.sender-name').textContent = ' · ' + streamTitle(active.title);
+    const count = tile.querySelector('.sender-count');
+    count.hidden = !Number.isInteger(active.viewers);
+    if (!count.hidden) count.replaceChildren(svgIcon('eye','xs'),String(active.viewers));
+    tile.querySelector('.sender-quality').textContent = sendMetrics(active) || 'Measuring upload…';
+    const constraint = senderConstraintText(active);
+    const constraintEl = tile.querySelector('.sender-constraint');
+    if (constraintEl) {
+      constraintEl.hidden = !constraint;
+      if (constraintEl.textContent !== constraint) constraintEl.textContent = constraint;
+    }
+    const dot = tile.querySelector('.gd');
+    const sw = active.metrics?.hw === false;
+    dot.hidden = active.metrics?.hw == null && !constraint;
+    dot.classList.toggle('amber', sw || !!constraint);
+    const chip = tile.querySelector('.sender-chip');
+    if (chip) {
+      const tip = [constraint, active.diagnostics].filter(Boolean).join('\n');
+      if (tip && chip.title !== tip) chip.title = tip;
+      else if (!tip && chip.title) chip.removeAttribute('title');
+    }
+  }
+
+  // Only the visible sender tile consumes the local picture. Detach the
+  // video sink or the bundled desktop frame (which gates helper readback).
+  // The outgoing track, its constraints and the peer stay untouched.
+  syncSenderPreview(active = this.screenShare?.active) {
+    const tile = this.senderTile;
+    if (!tile) return;
+    const video = tile.querySelector('video');
+    let frame = tile.querySelector('iframe');
+    const visible = active?.live && active.preview !== false && active.channel === this.selectedRoom &&
+      this.previewInView && !this.previewBlurred && !document.hidden &&
+      (!document.fullscreenElement || document.fullscreenElement.contains(tile));
+    tile.querySelector('.sender-preview-paused').hidden = !!visible;
+    const src = visible && active.previewFrame;
+    if (src && frame?.dataset.src !== src) {
+      frame?.remove();
+      frame = node('iframe','','share-offer-preview');
+      frame.title = 'Your stream preview'; frame.tabIndex = -1; frame.setAttribute('aria-hidden','true');
+      frame.dataset.src = frame.src = src;
+      video.after(frame);
+    } else if (!src) frame?.remove();
+    video.hidden = !!src || !visible;
+    const track = visible && !src && active.stream?.getVideoTracks()[0];
+    if (!track && video.srcObject) {
+      video.pause();
+      video.srcObject = null;
+    } else if (track && video.srcObject?.getVideoTracks()[0] !== track) {
+      video.srcObject = new MediaStream([track]);
+    }
+    const poster = visible && !src && active.previewUrl;
+    if (poster && video.poster !== poster) video.poster = poster;
+    else if (!poster && video.poster) video.removeAttribute('poster');
+  }
+
+  bindFocusTile(tile) {
+    tile.addEventListener('click',e=>{ if (!e.target.closest('button,input') && (this.stage.classList.contains('stream-duo') || this.stage.classList.contains('solo-focus'))) {
+      this.focusTile = tile; this.setStageView('stream');
+    }});
+    tile.addEventListener('keydown',e=>{ if(e.key==='Enter' && e.target===tile) tile.click(); });
+  }
+
+  // Watching while you are not in this room's call: the viewer bar replaces
+  // the call dock (not in a call) or sits above your other call's dock.
+  drawViewerBar(room, watched) {
+    if (!watched.length) {
+      this.viewerBar.hidden = true;
+      this.viewerBar.replaceChildren();
+      delete this.viewerBar.dataset.view;
+      return;
+    }
+    this.viewerBar.hidden = false;
+    const view = watched[0];
+    const name = room.members.get(view.track.member_id) || 'Member';
+    const signature = [view.key, this.call?.channel ?? '', this.call?.name ?? '', room.name].join('|');
+    if (this.viewerBar.dataset.view === signature) return;
+    this.viewerBar.dataset.view = signature;
+    const summary = node('p', '', 'banner viewer-summary');
+    summary.append(node('span', '', 'dotlive'), node('b', this.call ? name + ' · ' + room.name : 'Watching ' + name),
+      node('span', this.call ? '· you’re in ' + this.call.name : '· not in a call', 'viewer-where'));
+    const join = labelButton(this.call ? 'Switch to ' + room.name + '…' : 'Join voice…', 'vol', () => this.showJoin(room.channel, true));
+    join.classList.add('btn-accent');
+    join.dataset.action = this.call ? 'switch-call' : 'join-from-watch';
+    const stop = labelButton('Stop watching', 'x', () => this.stopWatch(view.key, true));
+    stop.dataset.action = 'stop-watching';
+    const actions = node('div', '', 'viewer-actions');
+    actions.append(join, stop);
+    this.viewerBar.replaceChildren(summary, actions);
+  }
+
+  // In another call, the dock stays that call's and names it.
+  paintCrossCall() {
+    const dock = this.callDock.querySelector('.dockbar');
+    if (!dock) return;
+    let label = dock.querySelector('.dock-call');
+    const cross = this.callDock.classList.contains('cross-call') && !!this.call;
+    if (!cross) { label?.remove(); return; }
+    if (!label) {
+      label = node('span', '', 'dock-call');
+      dock.prepend(label);
+    }
+    const text = this.call.name;
+    if (label.dataset.room !== text) {
+      label.dataset.room = text;
+      label.replaceChildren(signalBars(this.call.quality), node('span', text));
+      label.title = 'You are in ' + text;
+    }
+  }
+
+  startWatching(channel, track) {
+    if (track.member_id === this.memberId) return Promise.resolve(false);
+    const origin = this.watchOrigin?.();
+    if (this.selectedRoom !== channel) this.openRoom?.(channel);
+    this.dismissJoin();
+    const pending = this.watch(channel, track);
+    const view = this.watching.get(publicationKey(channel, track));
+    if (view) {
+      view.origin ??= origin;
+      this.stageView = 'stream';
+      this.drawStage();
+      view.figure.focus({preventScroll:true});
+    }
+    return pending;
+  }
+
+  // Stills: one request at a time on a fixed 20 s cadence from each
+  // request's start, aborted at the transport when the room changes. Each
+  // image is retired at its own 40 s expiry, measured on this device's
+  // monotonic clock from its age when it arrived, even while the next
+  // request is still waiting; the age label ticks every second.
+  stopStills(keep = () => false) {
+    clearTimeout(this.stillTimer);
+    clearInterval(this.stillClock);
+    this.stillClock = 0;
+    this.stillRequest?.abort();
+    this.stillRequest = null;
+    this.stillKey = '';
+    this.retireStills((still) => !keep(still));
+  }
+
+  retireStills(test) {
+    const keep = [];
+    for (const still of this.stills || []) {
+      if (test(still)) URL.revokeObjectURL(still.url);
+      else keep.push(still);
+    }
+    const changed = keep.length !== (this.stills || []).length;
+    this.stills = keep;
+    return changed;
+  }
+
+  syncStills(room, videos) {
+    const allowed = videos.filter(t => t.member_id !== this.memberId &&
+      room.preview?.stills?.some(p => p.track === t.track && p.generation === t.generation));
+    const key = allowed.map(t => publicationKey(room.channel, t)).join(',');
+    if (key !== this.stillKey) {
+      // A newer presence without a still's ref purges that still at once
+      // (Host contract v3, C1); the others stay until their own expiry.
+      this.stopStills((still) => still.channel === room.channel && allowed.some(t => t.track === still.track && t.generation === still.generation));
+      this.stillKey = key;
+      if (key) {
+        const ctrl = this.stillRequest = new AbortController();
+        const sample = async () => {
+          if (ctrl.signal.aborted) return;
+          this.stillTimer = setTimeout(sample, STILL.everyMs);
+          const attempt = new AbortController();
+          this.stillAttempt?.abort();
+          this.stillAttempt = attempt;
+          const signal = AbortSignal.any([ctrl.signal, attempt.signal]);
+          try {
+            const data = await this.store.host('voice_preview', {op:'stills', channel:room.channel, exclude_self:true}, {signal});
+            if (signal.aborted) return;
+            // An answer older than the presence already applied is dropped.
+            const applied = this.rooms.get(room.channel)?.preview?.preview_rev;
+            if (Number.isSafeInteger(applied) && Number.isSafeInteger(data.preview_rev) && data.preview_rev < applied) return;
+            const arrived = performance.now(), wall = Date.now();
+            const fresh = [];
+            for (const still of Array.isArray(data.stills) ? data.stills.slice(0,4) : []) {
+              const age = wall - still.captured_at;
+              if (!allowed.some(t => t.track === still.track && t.generation === still.generation) ||
+                  !Number.isSafeInteger(still.captured_at) || age < -5000 || age >= STILL.lifeMs) continue;
+              const bytes = validStill(still.jpeg);
+              if (!bytes) continue;
+              const ageAt = Math.max(0, age);
+              fresh.push({channel:room.channel, track:still.track, generation:still.generation, arrived, ageAt, expires:arrived + STILL.lifeMs - ageAt,
+                url:URL.createObjectURL(new Blob([bytes], {type:'image/jpeg'}))});
+            }
+            this.retireStills(() => true);
+            this.stills = fresh;
+          } catch (error) {
+            if (signal.aborted) return;
+            // Access withdrawn: drop at once. Other failures keep the
+            // current pictures until their own expiry.
+            if (['forbidden', 'not_found', 'unauthenticated'].includes(error?.message)) this.retireStills(() => true);
+          } finally {
+            if (this.stillAttempt === attempt) this.stillAttempt = null;
+          }
+          if (!ctrl.signal.aborted) this.paintStills();
+        };
+        sample();
+        this.stillClock = setInterval(() => {
+          const now = performance.now();
+          if (this.retireStills(s => s.expires <= now)) this.paintStills();
+          else this.paintStillAges();
+        }, 1000);
+      }
+    }
+    this.paintStills();
+  }
+
+  stillFor(card) {
+    const room = this.rooms.get(this.selectedRoom);
+    const now = performance.now();
+    return this.stills?.find(p => p.expires > now &&
+      room?.tracks.some(t => t.member_id === Number(card.dataset.memberId) && t.track === p.track && t.generation === p.generation));
+  }
+
+  paintStills() {
+    for (const view of this.watching.values()) {
+      if (!view.decodeOverlay) continue;
+      const still = this.stills?.find(s => s.channel === view.channel && s.track === view.track.track &&
+        s.generation === view.track.generation && s.expires > performance.now());
+      if (still && view.video.poster !== still.url) view.video.poster = still.url;
+      if (!still) view.video.removeAttribute('poster');
+    }
+    for (const card of this.participants.querySelectorAll('.share-offer')) {
+      const still = this.stillFor(card);
+      const image = card.querySelector('.preview-still');
+      if (!still) {
+        image?.remove();
+        card.querySelector('.still-age')?.remove();
+        continue;
+      }
+      if (image?.src === still.url) continue;
+      image?.remove();
+      card.querySelector('.still-age')?.remove();
+      const next = node('img', '', 'preview-still');
+      next.alt = '';
+      next.src = still.url;
+      const age = node('small', '', 'still-age');
+      age.dataset.url = still.url;
+      card.prepend(next, age);
+    }
+    this.paintStillAges();
+  }
+
+  paintStillAges() {
+    const now = performance.now();
+    for (const label of this.participants.querySelectorAll('.still-age')) {
+      const still = this.stills?.find(s => s.url === label.dataset.url);
+      if (!still) continue;
+      const age = Math.floor((still.ageAt + now - still.arrived) / 1000) + ' s ago';
+      // "still · " is dropped on a phone tile, where the label is short.
+      if (label.textContent !== 'still · ' + age) label.replaceChildren(node('span', 'still · ', 'still-word'), age);
+    }
+  }
+
+  // The publisher's own stills, only with its consent for this room and
+  // only for a browser capture it is sending now.
+  syncStillPublisher() {
+    const share = this.screenShare?.active;
+    const room = share && this.rooms.get(share.channel);
+    const own = room?.tracks.find(t => t.kind === 'video' && t.rendition_of == null && t.member_id === this.memberId && t.track === share.track);
+    const track = share?.stream?.getVideoTracks()[0];
+    const wanted = room?.preview?.allow_stills === true && own && track?.readyState === 'live'
+      ? [share.channel, own.track, own.generation].join('/') : '';
+    if (this.stillPublisher?.key === wanted && this.stillPublisher.track === track) return;
+    this.stillPublisher?.stop();
+    this.stillPublisher = null;
+    if (!wanted) return;
+    const channel = share.channel, generation = own.generation, id = own.track;
+    this.stillPublisher = {key: wanted, track, stop: publishStills(track, jpeg =>
+      this.store.host('voice_preview', {op:'put_still', channel, track:id, generation, jpeg}).catch(() => {}))};
+  }
+
+  // What the stage says about the call: one row, most important first.
+  issueOf(call) {
+    if (!call) return '';
+    if (call.net === 'failed' || call.net === 'retry') return call.net;
+    if (call.micIssue) return call.micIssue;
+    if (call.net) return call.net;
+    return call.listening ? 'listen' : '';
+  }
+
+  drawIssue() {
+    const call = this.call;
+    const interrupted = !call && this.interruptedCall?.channel === this.selectedRoom ? this.interruptedCall : null;
+    const issue = call?.channel === this.selectedRoom
+      ? this.issueOf(call)
+      : interrupted
+        ? (interrupted.validated ? 'rejoin-ready' : 'offline-paused')
+        : '';
+    if (call) this.paintStatus(call);
+    if (
+      this.stateBar.dataset.issue === issue &&
+      this.stateBar.call === call &&
+      this.stateBar.attempt === call?.attempt &&
+      this.stateBar.interrupted === interrupted &&
+      this.stateBar.interruptedValidated === !!interrupted?.validated
+    ) {
+      if (issue === 'unstable') {
+        const small = this.stateBar.querySelector('small');
+        if (small.textContent !== call.lossText) small.textContent = call.lossText;
+      }
+      return;
+    }
+    clearInterval(this.stateClock);
+    this.stateBar.call = call;
+    this.stateBar.attempt = call?.attempt;
+    this.stateBar.interrupted = interrupted;
+    this.stateBar.interruptedValidated = !!interrupted?.validated;
+    if (issue !== 'denied') { this.micToast?.remove(); if (call) call.denialToast = false; }
+    if (issue) this.stateBar.dataset.issue = issue;
+    else delete this.stateBar.dataset.issue;
+    this.stateBar.replaceChildren();
+    this.stateBar.className = 'call-state';
+    if (!issue) return;
+    const retry = () => this.capture(call);
+    const banner = (symbol, kind, title, text, ...buttons) => {
+      this.stateBar.classList.add('banner', kind);
+      const body = node('div', '', 't');
+      body.append(node('b', title), document.createTextNode(text));
+      this.stateBar.append(svgIcon(symbol, 's'), body);
+      return body;
+    };
+    if (issue === 'offline-paused') {
+      banner(
+        'micoff',
+        'warn',
+        'Offline · Voice paused in ' + interrupted.name,
+        'Rejoin will be offered once your connection is validated.' +
+          (interrupted.hadShare ? ' Screen sharing stopped and will not restart automatically.' : ''),
+      );
+      return;
+    }
+    if (issue === 'rejoin-ready') {
+      const detail = (interrupted.wasListening
+        ? 'You were listening only.'
+        : interrupted.wasMuted
+          ? 'Your microphone was muted and will stay muted until you unmute.'
+          : 'Choose whether to rejoin muted or resume your microphone.') +
+        (interrupted.hadShare ? ' Screen sharing stopped and requires a fresh share to resume.' : '');
+      const body = banner('vol', 'warn', 'Back online · Rejoin ' + interrupted.name + '?', detail);
+      const row = node('div', '', 'banner-actions');
+      if (interrupted.wasListening) {
+        const listenBtn = button('Rejoin listening only', () => this.rejoinInterrupted('listen'));
+        listenBtn.classList.add('btn-accent');
+        listenBtn.dataset.action = 'rejoin-listen';
+        row.append(listenBtn);
+      } else if (interrupted.wasMuted) {
+        const mutedBtn = button('Rejoin muted', () => this.rejoinInterrupted('muted'));
+        mutedBtn.classList.add('btn-accent');
+        mutedBtn.dataset.action = 'rejoin-muted';
+        const listenBtn = button('Listen only', () => this.rejoinInterrupted('listen'));
+        listenBtn.classList.add('ghost');
+        listenBtn.dataset.action = 'rejoin-listen';
+        row.append(mutedBtn, listenBtn);
+      } else {
+        const mutedBtn = button('Rejoin muted', () => this.rejoinInterrupted('muted'));
+        mutedBtn.classList.add('btn-accent');
+        mutedBtn.dataset.action = 'rejoin-muted';
+        const micBtn = button('Resume with mic', () => this.rejoinInterrupted('mic'));
+        micBtn.dataset.action = 'rejoin-mic';
+        row.append(mutedBtn, micBtn);
+      }
+      const dismissBtn = button('Dismiss', () => this.dismissInterruptedCall());
+      dismissBtn.classList.add('ghost');
+      dismissBtn.dataset.action = 'rejoin-dismiss';
+      row.append(dismissBtn);
+      body.append(row);
+      return;
+    }
+    if (issue === 'listen') {
+      this.stateBar.classList.add('st1', 'is-listening');
+      const turnOn = labelButton('Turn on microphone', 'mic', retry);
+      turnOn.classList.add('btn-accent');
+      turnOn.dataset.action = 'turn-on-mic';
+      this.stateBar.append(svgIcon('micoff', 's'), node('b', 'Listening only'), node('span', call.name + ' · your mic is off', 'mono-sub'), turnOn);
+    } else if (issue === 'denied' || issue === 'device') {
+      // The mockup's own row under the banner, not inside it.
+      const box = node('div', '', 'banner err');
+      const body = node('div', '', 't');
+      body.append(node('b', issue === 'denied' ? 'The browser blocked your microphone' : call.problem), document.createTextNode('You’re in ' + call.name + ', listening only.'));
+      box.append(svgIcon('micoff', 's'), body);
+      this.stateBar.classList.add('has-banner');
+      this.stateBar.append(box);
+      const row = node('div', '', 'banner-actions');
+      const help = button('Open microphone help', () => {
+        if (!this.stateBar.querySelector('.mic-help')) this.stateBar.append(node('p', 'Allow microphone access in the browser’s site permissions, select an input in Voice settings, then try again.', 'mic-help'));
+      });
+      const again = button('Try again', retry);
+      again.classList.add('ghost');
+      row.append(help, again);
+      this.stateBar.append(row);
+      if (issue === 'denied' && !call.denialToast) {
+        call.denialToast = true;
+        this.micToast = toast('mic','Microphone blocked','Listening only in ' + call.name,'Help',()=>{
+          this.openRoom?.(call.channel);
+          const target = this.stateBar.querySelector('.banner-actions button');
+          target?.click(); target?.focus();
+        });
+      }
+    } else if (issue === 'unplug') {
+      banner('micoff', 'warn', call.lostDevice + ' disconnected · mic off', 'People can’t hear you until you choose an input.');
+      const row = node('div', '', 'banner-actions');
+      const use = button('', () => { call.mic.value = use.dataset.device; retry(); });
+      use.hidden = true;
+      const choose = button('Choose…', () => this.openDevicePicker?.(call, false));
+      choose.classList.add('ghost');
+      row.append(use, choose);
+      this.stateBar.append(row);
+      navigator.mediaDevices.enumerateDevices().then(devices => {
+        if (this.call !== call || call.micIssue !== issue) return;
+        const alt = devices.find(d => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications' && d.label !== call.lostDevice);
+        if (!alt) return;
+        use.dataset.device = alt.deviceId;
+        use.textContent = 'Use ' + (alt.label || 'another microphone');
+        use.hidden = false;
+      }).catch(() => {});
+    } else if (issue === 'failed') {
+      const body = banner('x', 'err', 'Couldn’t reconnect to ' + call.name, this.failure(call).text);
+      const row = node('div', '', 'banner-actions');
+      const again = button('Retry', () => this.retryNow(call));
+      again.dataset.action = 'retry-call';
+      const leave = button('Leave', () => this.endCall());
+      leave.classList.add('ghost');
+      row.append(again, leave);
+      body.append(row);
+    } else {
+      this.stateBar.classList.add('st1');
+      const label = node('span', issue === 'retry' ? 'Reconnecting…' : issue === 'unstable' ? 'Unstable connection' : 'Connecting to ' + call.name + '…',
+        issue === 'connecting' ? 'shimmer' : 'state-word');
+      const small = node('small', issue === 'retry' ? (this.waitingForHost(call) ? 'waiting for the host' : call.attempt ? 'attempt ' + call.attempt + ' of 5' : '')
+        : issue === 'unstable' ? call.lossText : '', 'mono');
+      this.stateBar.append(signalBars(issue === 'retry' ? 'retry' : issue === 'unstable' ? 'unstable' : 'connecting'), label, small);
+      if (issue === 'connecting') {
+        const started = call.since || Date.now();
+        const tick = () => {
+          const text = Math.floor((Date.now() - started) / 1000) + ' s';
+          if (small.textContent !== text) small.textContent = text;
+        };
+        tick();
+        this.stateClock = setInterval(tick, 1000);
+      }
+    }
+  }
+
+  // What went wrong with the call's media path, in words (failureText).
+  failure(call) {
+    const seconds = Math.max(1, Math.round(((call.failedAt || Date.now()) - (call.since || call.failedAt || Date.now())) / 1000));
+    return failureText(call.failKind || 'path', call.failError, seconds);
   }
 
   redraw() {
@@ -1379,117 +2809,549 @@ export class RoomMedia {
     this.drawStage();
     this.onStateChange?.();
     this.reportDesktopVoice();
+    this.publishMuteState();
   }
 
+  // Resolves true once the call is connected (or listening), false if it
+  // ends first: cancelled setup, refused mic, failed connection.
   join(channel, mode = 'mic') {
-    if (this.call?.channel === channel) return;
-    if (this.call) this.endCall();
-    this.onBeforeJoin?.();
-    this.openSetup(channel, mode);
+    if (this.call?.channel === channel) return this.call.settled.promise;
+    if (mode === 'setup' || this.call) {
+      this.openRoom?.(channel);
+      return this.showJoin(channel, true)?.promise ?? Promise.resolve(false);
+    }
+    return this.confirmJoin(channel, mode);
   }
 
-  openSetup(channel, mode = 'setup') {
+  // Starts the call the way the join prompt's main button does (W3: /join,
+  // the palette): an open prompt closes first, and a prompt for this room
+  // settles with the call's outcome.
+  confirmJoin(channel, mode) {
+    const prompt = this.prompt;
+    if (prompt) {
+      this.prompt = null;
+      prompt.life.abort();
+      this.joinArea.replaceChildren();
+    }
+    this.joinDismissed = channel;
+    const started = this.beginCall(channel, mode);
+    if (prompt?.channel === channel) started.then(prompt.result.done);
+    else prompt?.result.done(false);
+    return started;
+  }
+
+  choiceKey(channel) {
+    return ['noise.join', this.store.pin || location.host, this.memberId, channel].join('.');
+  }
+
+  joinChoice(channel) {
+    try {
+      const choice = localStorage.getItem(this.choiceKey(channel));
+      if (choice === 'listen' || choice === 'mic') return choice;
+    } catch {}
+    return this.preferences?.joinMode === 'listen' ? 'listen' : 'mic';
+  }
+
+  dismissJoin(restore = false) {
+    const prompt = this.prompt;
+    if (!prompt) return;
+    this.prompt = null;
+    this.joinDismissed = prompt.channel;
+    prompt.life.abort();
+    prompt.result.done(false);
+    this.joinArea.replaceChildren();
+    if (restore) {
+      this.drawStage();
+      ((!this.viewerBar.hidden && this.viewerBar.querySelector('button')) || this.joinArea.querySelector('button') || this.stage).focus();
+    }
+  }
+
+  // What option 1 says about the microphone: the input it will open by name
+  // (once the browser shares device names) and how it transmits.
+  micDetail(target) {
+    const transmit = this.preferences?.transmit === 'ptt' ? 'push to talk' + (pttKey() ? ' (' + pttKey() + ')' : '') : 'voice activity';
+    const say = name => { target.textContent = 'Your mic opens: ' + name + ' · ' + transmit; };
+    say(this.preferences?.inputId ? 'your saved microphone' : 'your default microphone');
+    navigator.mediaDevices?.enumerateDevices?.().then(devices => {
+      const inputs = devices.filter(d => d.kind === 'audioinput');
+      const id = this.preferences?.inputId;
+      const device = (id && inputs.find(d => d.deviceId === id)) || inputs.find(d => d.deviceId === 'default') || inputs[0];
+      const name = device?.label?.replace(/^Default - /, '').trim();
+      if (name && target.isConnected) say(name);
+    }).catch(() => {});
+  }
+
+  showJoin(channel, focus = false) {
     const room = this.rooms.get(channel);
-    if (this.call || !room) return;
+    if (!room || room.unavailable || this.call?.channel === channel) return;
+    if (this.prompt?.channel === channel) {
+      if (focus) this.focusJoin(this.prompt.confirm);
+      return this.prompt.result;
+    }
+    // No permission to connect here (rc.4): why, instead of the choices.
+    const blocked = this.joinBlocked?.(channel);
+    if (blocked) {
+      this.dismissJoin();
+      const card = node('section', '', 'join-prompt is-blocked');
+      card.setAttribute('role', 'status');
+      card.dataset.action = 'join-blocked';
+      const title = node('h3', 'Join ' + room.name);
+      title.prepend(svgIcon('lock', 's'));
+      card.append(title, node('p', blocked));
+      this.joinArea.replaceChildren(card);
+      return null;
+    }
+    this.dismissJoin();
+    const life = new AbortController();
+    const result = settleable();
+    const form = node('section', '', 'join-prompt');
+    form.setAttribute('aria-labelledby', 'join-heading');
+    const heading = node('h3', this.call ? 'Leave ' + this.call.name + ' and join ' + room.name + '?' : 'Join ' + room.name);
+    heading.prepend(svgIcon('vol', 's'));
+    heading.id = 'join-heading';
+    const choices = node('div', '', 'join-options');
+    choices.setAttribute('role', 'radiogroup');
+    choices.setAttribute('aria-labelledby', 'join-heading');
+    const labels = ['Join with microphone', 'Listen only', 'Check my devices first'];
+    const details = ['', 'Your mic stays off. Turn it on from the call any time.', 'Mic and speaker test, then join'];
+    const remember = node('input');
+    remember.type = 'checkbox';
+    const label = node('label', '', 'remember');
+    label.append(remember, 'Remember my choice for ' + room.name);
+    const cancel = button('Cancel', () => this.dismissJoin(true));
+    cancel.classList.add('ghost');
+    cancel.append(node('kbd', 'Esc'));
+    const test = node('div', '', 'join-test');
+    const actions = node('div', '', 'join-actions');
+    const confirm = button('', () => {
+      if (choice === 2) {
+        const tester = createMicTester({
+          getDeviceId: () => this.preferences?.inputId || '',
+          onTestingChange: testing => { if (testing) back.focus(); },
+          signal: life.signal,
+        });
+        const back = button('Done', () => {
+          tester.stop();
+          test.replaceChildren();
+          choices.hidden = actions.hidden = false;
+          select(previous);
+          confirm.focus();
+        });
+        back.dataset.action = 'test-done';
+        test.append(tester.element, button('Test speaker', () => playChime('join', true, this.outputId)), back);
+        choices.hidden = actions.hidden = true;
+        tester.toggle.focus();
+        return;
+      }
+      const mode = choice === 1 ? 'listen' : 'mic';
+      if (remember.checked) try { localStorage.setItem(this.choiceKey(channel), mode); } catch {}
+      this.confirmJoin(channel, mode);
+      this.stage.focus();
+    });
+    confirm.classList.add('btn-accent');
+    actions.append(label, node('span', '', 'ft'), cancel, confirm);
+    let choice, previous = this.joinChoice(channel) === 'listen' ? 1 : 0;
+    const options = labels.map((text, i) => {
+      const option = button('', () => { select(i); confirm.focus(); });
+      option.setAttribute('role', 'radio');
+      option.dataset.option = String(i + 1);
+      const copy = node('span', text, 'ot');
+      const detail = node('small', details[i]);
+      if (i === 0) this.micDetail(detail);
+      copy.append(detail);
+      option.append(node('b', String(i + 1)), copy);
+      if (i === previous) option.append(node('small', 'default', 'tag'));
+      choices.append(option);
+      return option;
+    });
+    function select(i) {
+      choice = i;
+      if (i !== 2) previous = i;
+      options.forEach((el, j) => {
+        el.setAttribute('aria-checked', String(i === j));
+        el.tabIndex = i === j ? 0 : -1;
+      });
+      confirm.dataset.action = i === 1 ? 'listen-only' : i === 2 ? 'check-devices' : 'confirm-voice';
+      confirm.replaceChildren(['Join with mic', 'Listen only', 'Check devices'][i], node('kbd', 'Enter'));
+    }
+    select(previous);
+    form.append(heading, choices, test, actions);
+    form.onkeydown = e => {
+      if (composing(e) || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const option = e.target.closest?.('[role=radio]');
+      if (e.key === 'Escape') {
+        if (actions.hidden) test.querySelector('[data-action=test-done]')?.click();
+        else cancel.click();
+      } else if (!actions.hidden && /^[123]$/.test(e.key)) {
+        select(Number(e.key) - 1);
+        if (option) options[choice].focus();
+      } else if (option && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
+        const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1;
+        select((choice + step + 3) % 3);
+        options[choice].focus();
+      } else if (option && (e.key === 'Enter' || e.key === ' ')) {
+        // Activates the focused option only; the main button confirms.
+        select(options.indexOf(option));
+        confirm.focus();
+      } else if (!actions.hidden && e.key === 'Enter' && (e.target === form || e.target === heading)) confirm.click();
+      else return;
+      e.stopPropagation();
+      e.preventDefault();
+    };
+    this.joinArea.replaceChildren(form);
+    this.prompt = { channel, result, confirm, life };
+    if (focus) this.focusJoin(confirm);
+    return result;
+  }
+
+  // Entering a room focuses its join control without scrolling: the room's
+  // heading, people and live preview stay in view above the prompt.
+  focusJoin(control) {
+    const top = this.stage.scrollTop;
+    control.focus({preventScroll:true});
+    if (this.stage.classList.contains('room-preview')) this.stage.scrollTop = 0;
+    else this.stage.scrollTop = top;
+  }
+
+  beginCall(channel, mode) {
+    if (this.networkOffline) return Promise.resolve(false);
+    const room = this.rooms.get(channel);
+    if (!room || room.unavailable) return Promise.resolve(false);
+    const blocked = this.joinBlocked?.(channel);
+    if (blocked) { this.announce?.(blocked); return Promise.resolve(false); }
+    clearTimeout(this.offlineGraceTimer);
+    this.offlineGraceTimer = null;
+    this.interruptedCall = null;
+    if (this.call) this.endCall();
+    else this.drawRejoinBar();
+    this.onBeforeJoin?.();
     this.notice.textContent = '';
     const call = this.call = {
-      channel, name: room.name, listeners: new Map(), connected: false, mode: this.preferences?.transmit ?? 'open', gain: (this.preferences?.micGain ?? 100)/100,
-      muted: false, pressed: false, life: new AbortController(),
+      channel, name: room.name, listeners: new Map(), connected: false, mode: this.preferences?.transmit ?? 'vad', gain: (this.preferences?.micGain ?? 100)/100,
+      muted: !!this.premuted, pressed: false, life: new AbortController(), settled: settleable(),
+      mic: { value: this.preferences?.inputId || '' }, echo: { checked: !!this.preferences?.echo },
+      net: '', micIssue: '', attempt: 0, since: null,
     };
-    const dialog = call.dialog = node('dialog', '', 'media-setup');
-    dialog.setAttribute('aria-labelledby', 'mic-setup-heading');
-    const title = node('h2', 'Join ' + room.name);
-    title.id = 'mic-setup-heading';
-    const mic = call.mic = node('select');
-    mic.append(new Option('System default', ''));
-    if(this.preferences?.inputId) mic.add(new Option('Saved microphone',this.preferences.inputId,true,true));
-    const micLabel = node('label', 'Microphone');
-    micLabel.append(mic);
-    const echo = call.echo = node('input');
-    echo.type = 'checkbox';
-    echo.checked=!!this.preferences?.echo;
-    const echoLabel = node('label', '', 'check');
-    echoLabel.append(echo, document.createTextNode('Speakers (enables echo cancellation)'));
-    const setupTester = call.setupTester = createMicTester({
-      getDeviceId: () => mic.value,
-      getEchoCancellation: () => echo.checked,
-      getGain: () => call.gain,
-      onStreamReady: () => this.populateDevices(call),
-      signal: call.life.signal,
-    });
-    const check = call.check = setupTester.toggle;
-    const feedback = call.feedback = node('p');
-    feedback.setAttribute('role', 'status');
-    const actions = node('div', '', 'dialog-actions');
-    const submit = call.submit = button('Join voice', () => this.capture(call));
-    submit.dataset.action = 'confirm-voice';
-    const listen = button('Listen only', () => {
-      if (call.busy || this.call !== call) return;
-      this.stopPreview(call);
-      stopStream(call.stream);
-      call.stream = null;
-      call.dialog.close(); call.dialog.remove(); call.dialog = null;
-      call.connected = true;
-      call.listening = true;
-      this.onRoomChange?.();
-      this.drawCall(call);
-      this.redraw();
-      this.syncMics(this.rooms.get(channel));
-    });
-    listen.dataset.action = 'listen-only';
-    if (!navigator.mediaDevices?.getUserMedia) submit.disabled = check.disabled = true;
-    actions.append(button('Cancel', () => this.endCall()), listen, submit);
-    dialog.append(title, micLabel, echoLabel, ...this.inputSettings(call), setupTester.element, feedback, actions);
-    dialog.oncancel = (e) => { e.preventDefault(); this.endCall(); };
-    mic.onchange = echo.onchange = () => {
-      this.stopPreview(call);
-      stopStream(call.stream);
-      call.stream = null;
-      call.feedback.textContent = '';
-    };
-    this.mount.append(dialog);
-    if (mode === 'listen') listen.click();
-    else if (mode === 'mic' && !submit.disabled) {
-      const topRow = node('div', '', 'voice-dock-room');
-      const cancel = iconButton('Cancel connection', 'phone-end', () => this.endCall());
-      cancel.classList.add('hangup-btn');
-      topRow.append(this.roomLink(call), cancel);
-      this.voiceBar.replaceChildren(topRow);
-      this.capture(call);
-    } else {
-      dialog.showModal();
-      this.populateDevices(call);
-    }
+    if (mode === 'listen') this.listen(call);
+    else this.capture(call);
     this.redraw();
+    return call.settled.promise;
   }
 
-  async populateDevices(call) {
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      if (this.call !== call || !call.dialog?.open) return;
-      const selected = call.mic.value;
-      const inputs = devices.filter((d) => d.kind === 'audioinput' && d.deviceId);
-      call.mic.replaceChildren(new Option('System default', ''),
-        ...inputs.map((d, i) => new Option(d.label || 'Microphone ' + (i + 1), d.deviceId)));
-      if (inputs.some((d) => d.deviceId === selected)) call.mic.value = selected;
-      else if(selected) call.mic.add(new Option('Saved microphone (unavailable)',selected,true,true));
-    } catch {
-      // The default device can still be requested on the explicit Join action.
+  // Connection state of the media path. `connecting` and `retry` start the
+  // 30 s no-reply deadline; recovery clears it.
+  setNet(call, net) {
+    if (this.call !== call || call.net === net) return;
+    const was = call.net;
+    call.net = net;
+    if (net === 'connecting' || net === 'retry') {
+      call.since ??= Date.now();
+      if (!call.deadline) call.deadline = setTimeout(() => this.deadlineReached(call), 30000);
+    } else if (net !== 'failed') {
+      clearTimeout(call.deadline);
+      call.deadline = null;
+      // Recovered: the next final failure starts the backoff over.
+      if (net === '') { call.since = null; call.attempt = 0; call.failures = 0; }
     }
+    if (net === 'connecting') this.announce('Connecting to ' + call.name);
+    else if (net === 'retry') this.announce('Reconnecting to ' + call.name);
+    else if (net === 'failed') this.announce('Couldn’t reconnect to ' + call.name);
+    else if (net === 'unstable') this.announce('Unstable connection');
+    else if (net === '' && was !== 'unstable') this.announce((call.listening ? 'Listening only in ' : 'Voice connected to ') + call.name);
+    else if (net === '') this.announce('Connection stable');
+    this.drawIssue();
+    call.updateConnection?.();
+    this.onStateChange?.();
+  }
+
+  // The 30 s with no reply ran out. While the host itself is unreachable
+  // the call keeps waiting for it (it rejoins once the host answers);
+  // otherwise this is the final failure.
+  deadlineReached(call) {
+    if (this.call !== call) return;
+    call.deadline = null;
+    if (this.waitingForHost(call)) {
+      call.deadline = setTimeout(() => this.deadlineReached(call), 30000);
+      return;
+    }
+    this.failCall(call);
+  }
+
+  // The host is down or restarting (the event stream or the last probe
+  // could not reach it), not the media path alone.
+  waitingForHost(call) {
+    return this.hostDown || call.hostOk === false;
+  }
+
+  // The event stream reached the host again, or lost it.
+  hostReachability(reachable) {
+    // A heartbeat can beat the room list. Only a validated refresh may
+    // disarm the offline timer and start the next connection.
+    if (reachable && this.networkOffline) return;
+    const was = this.hostDown;
+    this.hostDown = !reachable;
+    const call = this.call;
+    if (!call || was === this.hostDown) return;
+    if (this.hostDown) {
+      call.hostOk = false;
+      // No stale round trip or green bars while the host is gone.
+      if (call.connected && (!call.net || call.net === 'unstable')) this.setNet(call, 'retry');
+      this.paintStatus(call);
+      return;
+    }
+    call.hostOk = true;
+    if (call.net === 'failed') { this.retryNow(call); return true; }
+    if (call.net === 'retry' || call.net === 'connecting') {
+      // Rejoin now rather than at the next backoff step.
+      clearTimeout(call.retry);
+      this.reconnect(call);
+      return true;
+    }
+    return false;
+  }
+
+  // Consolidated browser offline handler: hold a 5 s grace window matching ICE
+  // disconnect so brief network blips do not tear down voice or shares at once.
+  // If offline persists past the grace window, stop active capture/transports
+  // while preserving room intent and mute state for explicit rejoin after
+  // online host validation.
+  handleOffline() {
+    if (this.networkOffline) return;
+    this.networkOffline = true;
+    this.screenShare?.setNetworkOffline?.(true);
+    this.hostReachability(false);
+    if (this.interruptedCall?.validated) {
+      this.interruptedCall.validated = false;
+      this.drawIssue();
+      this.drawRejoinBar();
+    }
+    if (!this.call && !this.watching.size && !this.screenShare?.active) return;
+    clearTimeout(this.offlineGraceTimer);
+    const timer = setTimeout(() => {
+      if (this.offlineGraceTimer === timer) this.expireOfflineGrace();
+    }, this.offlineGraceMs);
+    this.offlineGraceTimer = timer;
+  }
+
+  expireOfflineGrace() {
+    this.offlineGraceTimer = null;
+    if (!this.networkOffline) return;
+    const call = this.call;
+    const share = this.screenShare?.active;
+    if (call) {
+      this.interruptedCall = {
+        channel: call.channel,
+        name: call.name,
+        wasListening: !!call.listening,
+        wasMuted: !!call.muted,
+        wasDeafened: !!this.deafened,
+        hadMic: !call.listening,
+        hadShare: share?.channel === call.channel ? { channel: call.channel, title: share.title || null } : null,
+        interruptedAt: Date.now(),
+        validated: false,
+      };
+      this.premuted = !!call.muted;
+    }
+    if (share) this.screenShare.stop();
+    if (call) this.endCall({ preserveInterrupted: true });
+    for (const key of [...this.watching.keys()]) this.stopWatch(key);
+    this.drawIssue();
+    this.drawRejoinBar();
+  }
+
+  // Called only after the host has validated the session and accessible rooms
+  // after coming back online. Cancels any pending offline grace teardown, or
+  // promotes a preserved room intent to an explicit consent rejoin prompt.
+  handleOnlineValidated(accessibleVoiceIds) {
+    clearTimeout(this.offlineGraceTimer);
+    this.offlineGraceTimer = null;
+    const wasOffline = this.networkOffline;
+    this.networkOffline = false;
+    this.screenShare?.setNetworkOffline?.(false);
+    const isAllowed = (channel) => Array.isArray(accessibleVoiceIds) && accessibleVoiceIds.includes(channel);
+    if (this.screenShare?.active && !isAllowed(this.screenShare.active.channel)) {
+      this.screenShare.stop();
+    }
+    if (this.call && (!isAllowed(this.call.channel) || this.rooms.get(this.call.channel)?.unavailable)) {
+      this.endCall();
+    }
+    const reconnected = this.hostReachability(true);
+    if (wasOffline && this.call?.connected && this.call.net !== 'failed') {
+      if (!reconnected) {
+        const room = this.rooms.get(this.call.channel);
+        if (room) this.syncMics(room);
+      }
+      this.publishMuteState();
+      this.reportDecoders(this.call);
+    }
+    const ic = this.interruptedCall;
+    if (!ic) return;
+    const allowed = isAllowed(ic.channel);
+    const room = this.rooms.get(ic.channel);
+    if (!allowed || !room || room.unavailable || this.joinBlocked?.(ic.channel)) {
+      this.interruptedCall = null;
+      this.drawIssue();
+      this.drawRejoinBar();
+      return;
+    }
+    const wasValidated = !!ic.validated;
+    const renamed = room.name && room.name !== ic.name;
+    if (renamed) ic.name = room.name;
+    ic.validated = true;
+    if (!wasValidated) this.announce?.('Back online. Rejoin ' + ic.name + ' when ready.');
+    if (!wasValidated || renamed) this.drawIssue();
+    if (!wasValidated || renamed || !this.voiceBar.querySelector?.('.rejoin-card')) this.drawRejoinBar();
+  }
+
+  dismissInterruptedCall() {
+    this.interruptedCall = null;
+    this.drawIssue();
+    this.drawRejoinBar();
+  }
+
+  // Explicit user consent to rejoin an interrupted call after online
+  // validation. Preserves mute state and never auto-restarts screen sharing.
+  rejoinInterrupted(consent) {
+    const ic = this.interruptedCall;
+    if (!ic || !ic.validated || this.networkOffline) return Promise.resolve(false);
+    if (!['listen', 'muted', 'mic'].includes(consent)) return Promise.resolve(false);
+    const room = this.rooms.get(ic.channel);
+    if (!room || room.unavailable) {
+      this.dismissInterruptedCall();
+      return Promise.resolve(false);
+    }
+    this.interruptedCall = null;
+    this.drawIssue();
+    this.drawRejoinBar();
+    if (consent === 'listen') {
+      this.premuted = !!ic.wasMuted;
+      return this.confirmJoin(ic.channel, 'listen');
+    }
+    if (consent === 'muted') {
+      this.premuted = true;
+      return this.confirmJoin(ic.channel, 'mic');
+    }
+    this.premuted = false;
+    return this.confirmJoin(ic.channel, 'mic');
+  }
+
+  drawRejoinBar() {
+    if (this.call) return;
+    const ic = this.interruptedCall;
+    if (!ic?.validated) {
+      if (this.voiceBar.querySelector?.('.rejoin-card')) this.replaceVoiceBar();
+      return;
+    }
+    const card = node('div', '', 'vc rejoin-card');
+    const top = node('div', '', 'vc-top');
+    const st = node('div', '', 'st');
+    st.append(
+      node('b', 'Rejoin ' + ic.name + '?'),
+      node('small', ic.wasListening ? 'Listening only' : ic.wasMuted ? 'Mic stays muted' : 'Choose mic state'),
+    );
+    top.append(st);
+    const btns = node('div', '', 'vc-btns');
+    if (ic.wasListening) {
+      const listenBtn = button('Listen', () => this.rejoinInterrupted('listen'));
+      listenBtn.dataset.action = 'rejoin-listen';
+      btns.append(listenBtn);
+    } else if (ic.wasMuted) {
+      const mutedBtn = button('Rejoin muted', () => this.rejoinInterrupted('muted'));
+      mutedBtn.dataset.action = 'rejoin-muted';
+      btns.append(mutedBtn);
+    } else {
+      const mutedBtn = button('Rejoin muted', () => this.rejoinInterrupted('muted'));
+      mutedBtn.dataset.action = 'rejoin-muted';
+      const micBtn = button('Resume mic', () => this.rejoinInterrupted('mic'));
+      micBtn.dataset.action = 'rejoin-mic';
+      btns.append(mutedBtn, micBtn);
+    }
+    const dismissBtn = button('Dismiss', () => this.dismissInterruptedCall());
+    dismissBtn.dataset.action = 'rejoin-dismiss';
+    btns.append(dismissBtn);
+    card.append(top, btns);
+    this.replaceVoiceBar(card);
+  }
+
+  // Receivers and the publisher are both the call's media path. Once every
+  // part that should run is up, a connecting or reconnecting call is fine.
+  checkHealth(call) {
+    if (this.call !== call || !['connecting', 'retry'].includes(call.net)) return;
+    // A connected ICE peer can outlive a restarted host. Wait until the
+    // pending presence check confirms the old microphone before resetting
+    // retry counters or announcing recovery.
+    if (call.verifyingPublisher && call.verifyingPublisher === call.publisher && !call.listening) return;
+    const sending = call.listening || call.publisherUp;
+    const receiving = [...call.listeners.values()].every(l => l.connected);
+    if (sending && receiving) this.setNet(call, '');
+  }
+
+  listen(call, micIssue = '') {
+    call.connected = call.listening = true;
+    call.micIssue = micIssue;
+    call.publisherUp = false;
+    call.settled.done(true);
+    if (!micIssue) this.announce('Joined ' + call.name + ', listening only');
+    else this.announce(micIssue === 'denied' ? 'The browser blocked your microphone. Listening only.' : micIssue === 'unplug' ? call.lostDevice + ' disconnected. Microphone off.' : call.problem);
+    this.onRoomChange?.();
+    this.drawCall(call);
+    this.redraw();
+    const room = this.rooms.get(call.channel);
+    if (room) this.syncMics(room);
+    // Listening still needs the receivers: connecting until they are up.
+    if (!call.net && [...call.listeners.values()].some(l => !l.connected)) this.setNet(call, 'connecting');
+    else if (call.net === 'connecting') this.checkHealth(call);
   }
 
   requestMic(call, id) {
     return navigator.mediaDevices.getUserMedia({audio: {
       ...(id ? {deviceId: {exact: id}} : {}),
-      echoCancellation: call.echo.checked, noiseSuppression: false, autoGainControl: false,
+      echoCancellation: call.echo.checked, ...this.micConstraints(),
     }, video: false});
   }
 
   monitorMic(call, stream) {
-    stream.getAudioTracks()[0].onended = () => {
+    const track = stream.getAudioTracks()[0];
+    const original = track.getSettings();
+    call.stopDeviceMonitor?.();
+    const lost = () => {
       if (this.call !== call || call.stream !== stream) return;
-      this.endCall();
-      this.notice.textContent = 'The microphone disconnected.';
+      call.stopDeviceMonitor();
+      call.publishGen = (call.publishGen || 0) + 1;
+      call.publisher?.close();
+      call.publisher = null;
+      call.sendTrack?.stop();
+      stopStream(stream);
+      call.nsNode?.destroy();
+      call.nsNode = null;
+      call.nsActive = false;
+      clearInterval(call.gateTimer);
+      call.gateTimer = 0;
+      call.gateClock?.stop();
+      call.gateClock = null;
+      call.transmit?.close().catch(() => {});
+      call.transmit = call.stream = call.sendTrack = call.gainNode = null;
+      this.detachSpeakingProbe('self');
+      call.lostDevice = track.label || 'Microphone';
+      // The publisher is gone on purpose: nothing to reconnect.
+      if (call.net === 'connecting' || call.net === 'retry') { clearTimeout(call.retry); this.setNet(call, ''); }
+      this.listen(call, 'unplug');
+      if (this.preferences?.autoFallback) { call.mic.value = ''; this.capture(call); }
+    };
+    const devicesChanged = async () => {
+      if (!original.deviceId) return;
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const present = devices.some(d => d.kind === 'audioinput' && d.deviceId === original.deviceId &&
+          (!original.groupId || original.groupId === d.groupId));
+        if (!present) lost();
+      } catch { /* The track's ended event remains available. */ }
+    };
+    track.onended = lost;
+    navigator.mediaDevices.addEventListener('devicechange', devicesChanged);
+    call.stopDeviceMonitor = () => {
+      track.onended = null;
+      navigator.mediaDevices.removeEventListener('devicechange', devicesChanged);
     };
   }
 
@@ -1523,8 +3385,6 @@ export class RoomMedia {
     if (this.call !== call || call.busy) return;
     call.busy = true;
     this.stopPreview(call);
-    call.check.disabled = call.mic.disabled = call.echo.disabled = call.submit.disabled = true;
-    call.feedback.textContent = 'Opening microphone…';
     try {
       if (!call.stream) {
         const stream = await this.requestMic(call,call.mic.value);
@@ -1538,150 +3398,410 @@ export class RoomMedia {
       const source = call.inputNode = context.createMediaStreamSource(call.stream);
       const gain = call.gainNode = context.createGain();
       gain.gain.value = call.gain;
+      // gain -> high-pass -> [neural NS worklet] -> (level tap) -> expander -> voice-activity gate -> send
+      const highpass = call.hpNode = context.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 10;
+      const analyser = call.levelNode = context.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0;
+      const expander = call.expandNode = context.createGain();
+      const gate = call.gateNode = context.createGain();
       const destination = context.createMediaStreamDestination();
-      source.connect(gain).connect(destination);
+      source.connect(gain);
+      gain.connect(highpass);
+      highpass.connect(analyser);
+      highpass.connect(expander);
+      expander.connect(gate);
+      gate.connect(destination);
       call.sendTrack = destination.stream.getAudioTracks()[0];
+      call.nsNode = null;
+      call.nsPending = null;
+      call.nsActive = false;
+      this.startGate(call);
+      // Muted, deafened or push to talk apply before anything is sent.
       this.setSpeaking(call, false);
       await context.resume();
-      if (this.call !== call) return;
+      if (this.call !== call || call.transmit !== context || !call.sendTrack) return;
+      await this.shapeVoice(call);
+      if (this.call !== call || call.transmit !== context || !call.sendTrack) return;
       this.rememberVoice('inputId',call.mic.value);
       this.rememberVoice('echo',call.echo.checked);
-      call.dialog.close();
-      call.dialog.remove();
-      call.dialog = null;
+      call.micIssue = '';
+      call.listening = false;
       this.drawCall(call);
-      this.publish(call);
+      this.connectCall(call);
     } catch (error) {
       if (this.call !== call) return;
       this.stopPreview(call);
+      call.stopDeviceMonitor?.();
       stopStream(call.stream);
+      call.nsNode?.destroy();
+      call.nsNode = null;
+      call.nsActive = false;
+      clearInterval(call.gateTimer);
+      call.gateTimer = 0;
+      call.gateClock?.stop();
+      call.gateClock = null;
       call.transmit?.close().catch(() => {});
       call.transmit = null;
       call.sendTrack?.stop();
       call.sendTrack = null;
       call.gainNode = null;
       call.stream = null;
-      call.feedback.textContent = mediaError(error);
-      if (call.dialog && !call.dialog.open) {
-        call.dialog.showModal();
-        this.populateDevices(call);
-      }
+      call.problem = mediaError(error);
+      this.listen(call, error.name === 'NotAllowedError' ? 'denied' : 'device');
     } finally {
       call.busy = false;
-      call.check.disabled = call.mic.disabled = call.echo.disabled = call.submit.disabled = false;
     }
   }
 
   stopPreview(call) {
-    call.setupTester?.stop();
     call.popoverTester?.stop();
   }
 
+  connectCall(call) {
+    clearTimeout(call.retry);
+    clearTimeout(call.deadline);
+    call.deadline = null;
+    call.attempt = 0;
+    call.since = null;
+    call.failKind = call.failError = null;
+    call.net = '';
+    this.setNet(call, 'connecting');
+    this.applyTransmit(call);
+    this.publish(call);
+  }
+
+  failCall(call) {
+    if (this.call !== call) return;
+    clearTimeout(call.deadline);
+    clearTimeout(call.retry);
+    call.deadline = null;
+    call.failedAt = Date.now();
+    call.publishGen = (call.publishGen || 0) + 1;
+    call.mediaGen = (call.mediaGen || 0) + 1;
+    if (call.listenerTimers) { for (const t of call.listenerTimers) clearTimeout(t); call.listenerTimers.clear(); }
+    call.publisher?.close();
+    call.publisher = null;
+    call.publisherUp = false;
+    for (const listener of call.listeners.values()) listener.close();
+    call.listeners.clear();
+    clearTimeout(call.soundboardRetry);
+    call.soundboardRetry = null;
+    call.soundboardListener?.close();
+    call.soundboardListener = null;
+    this.setSpeaking(call,false);
+    call.connected = false;
+    call.settled.done(false);
+    this.setNet(call, 'failed');
+    this.onRoomChange?.();
+    this.redraw();
+    // Still in the call: try again on its own, less and less often.
+    call.failures = (call.failures || 0) + 1;
+    clearTimeout(call.autoRetry);
+    call.autoRetry = setTimeout(() => {
+      if (this.call === call && call.net === 'failed') this.retryNow(call);
+    }, Math.min(5000 * 2 ** (call.failures - 1), 60000));
+  }
+
+  // Retry from the final failure: a fresh 30 s window and attempt count.
+  retryNow(call) {
+    if (this.networkOffline || this.call !== call) return;
+    clearTimeout(call.autoRetry);
+    call.mediaGen = (call.mediaGen || 0) + 1;
+    if (call.listenerTimers) { for (const t of call.listenerTimers) clearTimeout(t); call.listenerTimers.clear(); }
+    call.settled = settleable();
+    call.attempt = 0;
+    call.since = null;
+    call.failedAt = null;
+    call.failKind = call.failError = null;
+    call.net = '';
+    if (call.listening) {
+      call.connected = true;
+      call.settled.done(true);
+      this.setNet(call, 'connecting');
+      this.onRoomChange?.();
+      const room = this.rooms.get(call.channel);
+      if (room) this.syncMics(room);
+      this.checkHealth(call);
+      this.redraw();
+    } else this.connectCall(call);
+  }
+
+  // A part of the media path failed: the publisher or a receiver. Up to
+  // five attempts within 30 s, then the final failure.
+  mediaFailed(call, error) {
+    if (this.call !== call || call.net === 'failed') return;
+    if (['forbidden','not_found','member_removed','unauthenticated'].includes(error.message)) {
+      this.endCall();
+      this.report(error, call.channel);
+      return;
+    }
+    const kind = failureKind(error);
+    if (kind) { call.failKind = kind; call.failError = error; }
+    if (this.networkOffline) {
+      clearTimeout(call.retry);
+      this.setNet(call, 'retry');
+      this.drawIssue();
+      call.updateConnection?.();
+      return;
+    }
+    call.attempt = (call.attempt || 0) + 1;
+    // Five attempts, then the final failure; while the host is down, as
+    // long as the person stays in the call, every 15 s at most.
+    if (call.attempt > 5 && !this.waitingForHost(call)) { this.failCall(call); return; }
+    this.setNet(call, 'retry');
+    this.drawIssue();
+    call.updateConnection?.();
+    clearTimeout(call.retry);
+    call.retry = setTimeout(() => this.reconnect(call), Math.min(1000 * call.attempt, 15000));
+  }
+
+  reconnect(call) {
+    if (this.networkOffline || this.call !== call || call.net === 'failed') return;
+    // A restarted host can answer chat several seconds before ICE notices
+    // the old publisher has vanished. Check only a previously connected mic,
+    // using the fresh presence response already requested on reconnect.
+    const hostCheckGen = call.hostCheckGen = (call.hostCheckGen || 0) + 1;
+    const publisher = call.publisherUp && call.connected && !call.listening ? call.publisher : null;
+    call.verifyingPublisher = publisher;
+    const soundboard = call.soundboardListener;
+    this.store.host('presence', { channel: call.channel }).then(presence => {
+      if (this.call !== call || this.networkOffline || call.hostCheckGen !== hostCheckGen) return;
+      call.verifyingPublisher = null;
+      if (this.hostDown || call.net === 'failed') return;
+      call.hostOk = true;
+      if (!publisher || call.publisher !== publisher || !call.publisherUp || call.listening ||
+          this.memberId == null || !Array.isArray(presence?.tracks) ||
+          presence.tracks.some(t => t.member_id === this.memberId && t.kind === 'audio' &&
+            (t.audio_kind == null || t.audio_kind === 'microphone'))) {
+        this.checkHealth(call);
+        return;
+      }
+      // The soundboard has no publication generation of its own. Rebuild
+      // only a receiver predating the confirmed loss of this publisher.
+      if (soundboard && soundboard === call.soundboardListener) {
+        call.soundboardListener = null;
+        soundboard.close();
+        this.ensureSoundboardListener(call, call.channel);
+      }
+      // Preserve capture and mute. Only replace the transport, with publish()
+      // checking fresh room access and allocating the track as on ICE loss.
+      call.publisher = null;
+      call.publisherUp = false;
+      publisher.close();
+      this.setNet(call, 'retry');
+      this.publish(call);
+    }, error => {
+      if (this.call !== call || this.networkOffline || call.hostCheckGen !== hostCheckGen) return;
+      call.verifyingPublisher = null;
+      call.hostOk = false;
+      if (publisher && publisher === call.publisher && call.net === 'retry') {
+        this.mediaFailed(call, error || Error('Host unavailable'));
+      }
+    });
+    if (!call.listening && !call.publisher) this.publish(call);
+    const room = this.rooms.get(call.channel);
+    if (room) this.syncMics(room);
+    this.checkHealth(call);
+  }
+
+  // One publisher per call. A reconnect and a retry can both start a
+  // publish while the presence request is out: only the latest one goes on
+  // (`publishGen`, checked again after the await), and a publisher already
+  // there is closed before the new one replaces it. Leaving, failing or
+  // losing the microphone moves `publishGen` too.
   async publish(call) {
+    if (this.networkOffline || this.call !== call) return;
+    const gen = call.publishGen = (call.publishGen || 0) + 1;
     try {
       const presence = await this.store.host('presence', { channel: call.channel });
-      if (this.call !== call) return;
+      if (this.networkOffline || this.call !== call || call.publishGen !== gen) return;
+      call.hostOk = true;
+      if (call.net === 'failed' || call.listening) return;
       const [track] = allocateTracks(presence.tracks, 1);
+      call.publisher?.close();
       const peer = call.publisher = new Peer(this.store, call.channel, (error) => {
-        if (this.call !== call) return;
+        if (this.call !== call || call.publisher !== peer) return;
+        call.publisher = null;
+        call.publisherUp = false;
         if (error.message === 'track_busy' && !call.retried) {
           call.retried = true;
           this.publish(call);
-        } else {
-          this.endCall();
-          this.report(error, call.channel);
-        }
+        } else this.mediaFailed(call, error);
       });
       peer.start([{
         map: { kind: 'audio', codec: 'opus', direction: 'publish', track, audio_source: { kind: 'microphone' } },
         track: call.sendTrack,
+        sendEncodings: [{ maxBitrate: voiceBitrate(this.preferences?.quality) }],
       }], () => {
-        call.connected = true;
-        playChime('join', this.chimesEnabled);
+        if (this.call !== call || call.publisher !== peer) return;
+        call.publisherUp = true;
+        if (!call.connected) {
+          call.connected = true;
+          call.settled.done(true);
+          playChime('join', this.chimesEnabled, this.outputId);
+          this.onRoomChange?.();
+        }
         this.attachSpeakingProbe('self', this.memberId, call.sendTrack);
-        this.onRoomChange?.();
         this.drawCall(call);
         this.redraw();
         const room = this.rooms.get(call.channel);
         if (room) this.syncMics(room);
+        this.checkHealth(call);
       }).catch((error) => peer.fail(error));
     } catch (error) {
-      if (this.call !== call) return;
-      this.endCall();
-      this.report(error, call.channel);
+      if (this.call !== call || call.publishGen !== gen) return;
+      if (error?.message === 'forbidden' || error?.message === 'not_found') call.hostOk = true;
+      else if (!(error instanceof Error && /^[a-z_]+$/.test(error.message))) call.hostOk = false;
+      this.mediaFailed(call, error);
     }
   }
 
   refreshDockServer() {
-    const el = this.voiceBar.querySelector('.sub-muted');
-    const server = this.serverName?.() || document.getElementById('server-heading')?.textContent || location.host;
-    if (el) el.textContent = ' · ' + server;
+    if (this.call) this.paintStatus(this.call);
   }
 
-  roomLink(call) {
-    const link = button('', () => this.openRoom?.(call.channel));
-    link.className = 'voice-room-link voice-dock-link';
-    link.dataset.action = 'return-to-voice';
-    link.title = 'Open ' + call.name;
-    const bars = node('span', '', 'signal-bars');
-    bars.setAttribute('aria-hidden', 'true');
-    bars.append(node('span'), node('span'), node('span'));
-    const text = node('span', '', 'voice-dock-text');
-    const title = node('span', call.name, 'voice-dock-title');
-    const statusWord = call.listening ? 'Listening' : call.connected ? 'In voice' : 'Connecting';
+  // The sidebar's voice panel (mockup .vc): status, room · server, ping, and
+  // Call / Go live / Leave. The status itself returns to the call too.
+  voicePanel(call) {
+    const card = node('div', '', 'vc');
+    const top = node('div', '', 'vc-top');
+    const bars = signalBars(call.quality || 'good');
+    const st = button('', () => this.openRoom?.(call.channel));
+    st.classList.add('st', 'vc-status');
+    st.dataset.shortcutFor = 'return-call';
+    st.dataset.title = 'Return to the call';
+    st.append(node('b', ''), node('small', '', 'vc-where'));
+    const ping = node('button', call.pingText || '', 'ping tabular');
+    ping.type = 'button';
+    ping.dataset.hook = 'connection';
+    ping.title = 'Connection details';
+    ping.hidden = !call.pingText;
+    ping.onclick = () => window.dispatchEvent(new CustomEvent('noise:connection', { cancelable: true }));
+    call.pingEl = ping;
+    call.barsEl = bars;
+    call.statusEl = st;
+    top.append(bars, st, ping);
+    card.append(top);
+    return card;
+  }
+
+  // Status word and sub line, in the panel and anything mirroring it.
+  paintStatus(call) {
+    const st = call.statusEl;
+    if (!st) return;
+    const word = call.net === 'retry' ? 'Reconnecting…' : call.net === 'failed' ? 'Voice disconnected' : call.listening ? 'Listening only'
+      : call.net === 'connecting' || !call.connected ? 'Connecting…' : 'Voice connected';
     const server = this.serverName?.() || document.getElementById('server-heading')?.textContent || location.host;
-    const sub = node('span', '', 'voice-dock-sub tabular');
-    sub.append(document.createTextNode(statusWord), node('span', ' · ' + server, 'sub-muted'));
-    text.append(title, sub);
-    link.append(bars, text);
-    return link;
+    const sub = call.name + (call.listening ? ' · your mic is off' : ' · ' + server);
+    const b = st.querySelector('b'), small = st.querySelector('small');
+    if (b.textContent !== word) b.textContent = word;
+    if (small.textContent !== sub) small.textContent = sub;
+    st.closest('.vc')?.classList.toggle('listening-only', !!call.listening);
+    st.closest('.vc')?.setAttribute('data-net', call.net || '');
+    if (call.barsEl) call.barsEl.dataset.quality = call.net === 'retry' || call.net === 'failed' ? 'bad' : call.net === 'unstable' ? 'ok' : call.quality || 'good';
+    paintHints(st.parentNode || st);
+  }
+
+  setMuted(next) {
+    const call = this.call;
+    if (call?.listening) { if (!next) this.capture(call); return; }
+    if (call) call.muted = next;
+    this.premuted = next;
+    playChime(next ? 'mute' : 'unmute', this.chimesEnabled, this.outputId);
+    this.afterVoiceToggle();
+  }
+
+  setDeafened(next) {
+    this.deafened = !!next;
+    if (this.deafened) this.setRemoteSpeech(false);
+    playChime(this.deafened ? 'deafen' : 'undeafen', this.chimesEnabled, this.outputId);
+    for (const audio of this.outputs.querySelectorAll('audio')) {
+      audio.muted = audio.dataset.sinkOnly === 'true' || this.deafened;
+    }
+    this.afterVoiceToggle();
+  }
+
+  // A mute or deafen change: the call's controls, stage and published state
+  // (applies to the outgoing track at once, connected or not), then the app
+  // and the Windows app.
+  afterVoiceToggle() {
+    const call = this.call;
+    if (call) {
+      this.setSpeaking(call, false);
+      this.paintControls();
+      this.drawStage();
+      this.publishMuteState();
+    }
+    this.onStateChange?.();
+    this.reportDesktopVoice();
+  }
+
+  // Every mute and deafen control of the call (panel row, dock) from one
+  // state, so a change by any of them, the me strip or a shortcut shows
+  // everywhere. Deafened: the microphone is off and shows as muted, at full
+  // strength (rc.4 owner feedback: a faded control read as still on); its
+  // control waits, and undeafening gives back the mute from before.
+  paintControls() {
+    const call = this.call;
+    const c = call?.controls;
+    if (!c) return;
+    const deaf = !!this.deafened, listening = !!call.listening, muted = !!call.muted;
+    const keyed = (text, id) => shortcutLabel(id) ? text + ' (' + shortcutLabel(id) + ')' : text;
+    let label, pressed = muted, disabled = false;
+    // A moderator's server mute (rc.4): the host drops this mic's audio;
+    // the button says so and waits until they unmute.
+    const held = !listening && !!this.serverMuted?.();
+    if (listening) { label = 'Turn on microphone'; pressed = null; }
+    else if (held) { label = 'Muted by a moderator'; pressed = true; disabled = true; }
+    else if (deaf) { label = 'Muted while deafened'; pressed = true; disabled = true; }
+    else label = muted ? 'Unmute' : 'Mute';
+    for (const control of [c.mute, c.dockMute]) {
+      control.title = held ? 'Muted by a moderator. You can’t unmute until they unmute you.' : listening || deaf ? label : keyed(label, 'mute');
+      control.classList.toggle('is-server-muted', held);
+      control.setAttribute('aria-label', label);
+      if (pressed == null) control.removeAttribute('aria-pressed');
+      else control.setAttribute('aria-pressed', String(pressed));
+      control.disabled = disabled;
+      control.classList.toggle('is-danger', pressed === true);
+      control.classList.toggle('held-by-deafen', deaf && !listening);
+      control.classList.toggle('is-neutral', listening);
+      setButtonSymbol(control, listening || muted || deaf || held ? 'micoff' : 'mic');
+    }
+    c.muteSplit.classList.toggle('is-off', pressed === true);
+    for (const control of [c.deafen, c.dockDeafen]) {
+      const text = deaf ? 'Undeafen' : 'Deafen';
+      control.title = keyed(text, 'deafen');
+      control.setAttribute('aria-label', text);
+      control.setAttribute('aria-pressed', String(deaf));
+      control.classList.toggle('is-danger', deaf);
+      setButtonSymbol(control, deaf ? 'headoff' : 'head');
+    }
+    c.deafSplit.classList.toggle('is-off', deaf);
   }
 
   drawCall(call) {
     call.popoverTester?.stop();
     call.popoverTester = null;
-    const state = this.roomLink(call);
-    const mute = iconButton('Mute mic', 'mic', () => {
-      call.muted = !call.muted;
-      playChime(call.muted ? 'mute' : 'unmute', this.chimesEnabled);
-      this.setSpeaking(call, false);
-      update();
-      this.drawStage();
-      this.onStateChange?.();
-      this.reportDesktopVoice();
-    });
-    const deafen = iconButton('Deafen audio', 'headphones', () => {
-      this.deafened = !this.deafened;
-      playChime(this.deafened ? 'deafen' : 'undeafen', this.chimesEnabled);
-      for (const audio of this.outputs.querySelectorAll('audio')) {
-        audio.muted = audio.dataset.sinkOnly === 'true' ? true : this.deafened;
-      }
-      this.setSpeaking(call, false);
-      update();
-      this.drawStage();
-      this.onStateChange?.();
-      this.reportDesktopVoice();
-    });
-    function toggle(control, pressed, label, symbol, danger = false) {
-      control.title = label;
-      control.setAttribute('aria-label', label);
-      control.setAttribute('aria-pressed', String(pressed));
-      control.classList.toggle('is-danger', danger && pressed);
-      if (symbol) setButtonSymbol(control, symbol);
-    }
-    const update = () => {
-      const micOff = !!(call.muted || call.listening || this.deafened);
-      mute.disabled = call.listening || this.deafened;
-      toggle(mute, micOff, call.listening ? 'Listening without microphone' : call.muted ? 'Unmute mic' : 'Mute mic', micOff ? 'mic-off' : 'mic', true);
-      toggle(deafen, !!this.deafened, this.deafened ? 'Undeafen audio' : 'Deafen audio', this.deafened ? 'headphone-off' : 'headphones', true);
+    const panel = this.voicePanel(call);
+    const toggleMute = () => {
+      if (call.listening) { this.capture(call); return; }
+      this.setMuted(!call.muted);
     };
+    const toggleDeaf = () => this.setDeafened(!this.deafened);
+    const mute = iconButton('Mute', 'mic', toggleMute);
+    const deafen = iconButton('Deafen', 'head', toggleDeaf);
     mute.dataset.action = 'mute-mic';
     deafen.dataset.action = 'deafen-audio';
-    update();
-    const leave = iconButton('Leave voice', 'phone-end', () => this.endCall());
+    const leave = labelButton('Leave', 'phoneoff', () => this.endCall());
     leave.dataset.action = 'leave-voice';
-    leave.classList.add('hangup-btn');
-    const hold = call.hold = button('Hold to talk (V)', () => {});
+    leave.dataset.shortcutFor = 'leave-call';
+    leave.dataset.title = 'Leave ' + call.name;
+    leave.setAttribute('aria-label', 'Leave ' + call.name);
+    leave.classList.add('vc-leave', 'vc-icon');
+    const hold = call.hold = button(holdLabel(this.desktopHoldKey()), () => {});
     hold.dataset.action = 'hold-to-talk';
     hold.hidden = !this.isPtt(call);
     this.setSpeaking(call, false);
@@ -1690,29 +3810,168 @@ export class RoomMedia {
       hold.setPointerCapture(e.pointerId);
       this.setSpeaking(call, true);
     };
-    hold.onpointerup = hold.onpointercancel = hold.onlostpointercapture = hold.onblur = () => this.setSpeaking(call, false);
+    // A pointer hold ends with the pointer. Focus leaving the button (Tab,
+    // a click elsewhere) does not end a hold by a key: only that key's
+    // keyup, the window losing focus or a hidden page does (below).
+    const pointerRelease = () => { if (!call.pttCode) this.setSpeaking(call, false); };
+    hold.onpointerup = hold.onpointercancel = hold.onlostpointercapture = hold.onblur = pointerRelease;
     const settings = node('div', '', 'voice-popover');
     settings.setAttribute('popover', 'auto');
-    const toggleSettings = iconButton('Voice controls', 'sliders-horizontal', () => {
-      const r = toggleSettings.getBoundingClientRect();
-      settings.style.left = Math.max(6, Math.min(innerWidth - 284, r.left)) + 'px';
-      settings.style.bottom = Math.max(8, innerHeight - r.top + 6) + 'px';
-      settings.togglePopover();
+    // Shown from its trigger through the page's surface manager (focus
+    // goes back to it, one trigger expanded): Voice controls, a dock
+    // caret, the unplug banner's Choose…. While open it is placed again
+    // whenever the visual viewport resizes or scrolls (a pinch zoom, the
+    // keyboard), the window resizes, the phone turns or its own size
+    // changes (devices listed, Sensitivity shown): above its trigger (or
+    // below it, short of room), inside the part of the page on screen (the
+    // visual viewport), no wider or taller than it (taller content scrolls
+    // inside). When its trigger's centre is no longer on screen, it closes,
+    // once that has held OFF_HOLD ms (a turn passes through frames where the
+    // visual viewport still has the old size and the trigger seems off it).
+    // Its listeners live as long as it is open (and the call): closed by any
+    // route, the panel removed with the call or a redraw, they go.
+    // One popover, three views (rc.4 owner feedback): the microphone's
+    // caret shows Input (device, transmit, sensitivity, gain, echo, test),
+    // the speaker's caret Output (device and the volumes), and the panel's
+    // Voice controls or a phone's gear both.
+    const views = { input: 'Input', output: 'Output', all: 'Voice controls' };
+    let shown = 'all';
+    const setView = (next) => {
+      shown = views[next] ? next : 'all';
+      settings.dataset.view = shown;
+      heading.textContent = views[shown];
+    };
+    const view = () => {
+      const vv = window.visualViewport;
+      return { left: vv?.offsetLeft ?? 0, top: vv?.offsetTop ?? 0, width: vv?.width ?? innerWidth, height: vv?.height ?? innerHeight };
+    };
+    let listening = null;
+    const stopListening = () => { listening?.abort(); listening = null; };
+    const OFF_HOLD = 250;
+    let offSince = 0;
+    // The trigger it is placed by: the one it was shown from (as drawn now,
+    // app.mjs reanchor), else the one asked for, else Voice controls.
+    let placedBy = null;
+    const trigger = () => [settings.shownFrom, placedBy, toggleSettings].find((el) => el?.isConnected) ?? toggleSettings;
+    const placeSettings = () => {
+      const open = settings.matches(':popover-open');
+      if (!settings.isConnected) { stopListening(); return; }
+      const v = view(), edge = 6, gap = 6;
+      const anchor = trigger();
+      const r = anchor.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      if (open && (!anchor.checkVisibility() || x < v.left || x > v.left + v.width || y < v.top || y > v.top + v.height)) {
+        const now = performance.now();
+        if (!offSince) { offSince = now; setTimeout(replaceSettings, OFF_HOLD + 20); return; }
+        if (now - offSince < OFF_HOLD) return;
+        offSince = 0;
+        settings.hidePopover();
+        return;
+      }
+      offSince = 0;
+      // The room above and below its trigger, inside the visual viewport: on
+      // the side with more room (above when it fits there) and no taller
+      // than that side, so it never covers its trigger; only when neither
+      // side has a usable height (zoomed far in) is it clamped over it.
+      const above = r.top - gap - (v.top + edge), below = v.top + v.height - edge - (r.bottom + gap);
+      const side = Math.max(above, below), beside = side >= 64;
+      settings.style.maxWidth = Math.max(0, v.width - 2 * edge) + 'px';
+      settings.style.maxHeight = 'min(74dvh, 470px, ' + Math.max(0, Math.floor(beside ? side : v.height - 2 * edge)) + 'px)';
+      settings.style.bottom = 'auto';
+      const width = open ? settings.offsetWidth : Math.min(278, v.width - 2 * edge);
+      const height = open ? settings.offsetHeight : 0;
+      let top = height <= above || above >= below ? r.top - gap - height : r.bottom + gap;
+      top = Math.max(v.top + edge, Math.min(v.top + v.height - edge - height, top));
+      settings.style.left = Math.max(v.left + edge, Math.min(v.left + v.width - edge - width, r.left)) + 'px';
+      settings.style.top = top + 'px';
+    };
+    let placing = 0;
+    const replaceSettings = () => {
+      cancelAnimationFrame(placing);
+      placing = requestAnimationFrame(placeSettings);
+    };
+    // Its own size changing while open (the device lists filled in,
+    // Sensitivity's threshold shown): placed again, so it never grows past
+    // the window's edge (owner feedback: it opened downward off the window).
+    const resized = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+      if (settings.matches(':popover-open')) replaceSettings();
+    }) : null;
+    call.life.signal.addEventListener('abort', () => resized?.disconnect(), { once: true });
+    // A view asked for from another trigger while open: shown again from
+    // that trigger (one trigger expanded, focus goes back to it).
+    const showSettings = (anchor, nextView = 'all') => {
+      const open = settings.matches(':popover-open');
+      if (open && nextView === shown && (!anchor || anchor === settings.shownFrom)) { placeSettings(); return; }
+      if (open) settings.hidePopover();
+      if (anchor) placedBy = anchor;
+      setView(nextView);
+      refreshViews();
+      settings.surfaceSource = anchor;
+      window.NoiseShell.showFrom(settings, anchor);
+      // Placed once it is shown (a closed popover has no size), before
+      // the first paint and before focus moves into it.
+      placeSettings();
+      paintOpeners();
+    };
+    let controlsHadPanel = false;
+    const toggleSettings = iconButton('Voice controls', 'sliders', e => {
+      if (settings.matches(':popover-open') && shown === 'all') settings.hidePopover();
+      else if (!e.detail || !controlsHadPanel) showSettings(toggleSettings, 'all');
+      controlsHadPanel = false;
     });
+    toggleSettings.onpointerdown = () => { controlsHadPanel = settings.matches(':popover-open') && shown === 'all'; };
     toggleSettings.dataset.action = 'voice-controls';
+    toggleSettings.dataset.ctl = 'call:voice-controls';
+    toggleSettings.setAttribute('aria-haspopup', 'dialog');
     toggleSettings.setAttribute('aria-expanded', 'false');
     settings.ontoggle = () => {
       const open = settings.matches(':popover-open');
-      toggleSettings.setAttribute('aria-expanded', String(open));
-      toggleSettings.classList.toggle('is-active', open);
+      stopListening();
+      if (open) {
+        listening = new AbortController();
+        const signal = AbortSignal.any([listening.signal, call.life.signal]);
+        for (const [target, type] of [[window, 'resize'], [window.visualViewport, 'resize'], [window.visualViewport, 'scroll'], [screen.orientation, 'change']]) {
+          target?.addEventListener(type, replaceSettings, { signal });
+        }
+        resized?.observe(settings);
+        placeSettings();
+      } else { placedBy = null; resized?.unobserve(settings); }
+      paintOpeners();
       if (!open) call.popoverTester?.stop();
     };
-    settings.append(node('h3', 'Voice controls'));
+    // Voice controls says expanded only when it opened them (a dock caret
+    // or Choose… is the opener otherwise: one trigger expanded).
+    const paintOpeners = () => {
+      const open = settings.matches(':popover-open');
+      const fromToggle = open && settings.shownFrom === toggleSettings;
+      toggleSettings.setAttribute('aria-expanded', String(fromToggle));
+      toggleSettings.classList.toggle('is-active', fromToggle);
+      const fromGear = open && settings.shownFrom === dockGear;
+      dockGear.setAttribute('aria-expanded', String(fromGear));
+      dockGear.classList.toggle('is-active', fromGear);
+    };
+    const heading = node('h3', views.all);
+    const inputPart = node('div', '', 'vp-part vp-input');
+    const outputPart = node('div', '', 'vp-part vp-output');
+    // In the combined view each part is named; alone, the heading names it.
+    inputPart.append(node('h4', 'Input', 'vp-part-title'));
+    outputPart.append(node('h4', 'Output', 'vp-part-title'));
+    settings.append(heading, inputPart, outputPart);
+    setView('all');
     if (navigator.mediaDevices?.enumerateDevices) {
-      if (!call.listening) settings.append(this.deviceControl(call, false));
-      if (HTMLMediaElement.prototype.setSinkId) settings.append(this.deviceControl(call, true));
+      inputPart.append(this.deviceControl(call, false));
+      if (HTMLMediaElement.prototype.setSinkId) outputPart.append(this.deviceControl(call, true));
     }
-    if (!call.listening) settings.append(...this.inputSettings(call));
+    const volumes = this.volumeControls();
+    outputPart.append(...volumes.rows);
+    const sensitivity = call.listening ? null : this.sensitivityControls(call);
+    // What may have changed elsewhere (Settings, a shortcut) since it was
+    // last open: the volumes and the sensitivity, read again on every show.
+    const refreshViews = () => { volumes.refresh(); sensitivity?.refresh(); };
+    if (!call.listening) {
+      const [modeLabel, gainLabel] = this.inputSettings(call);
+      inputPart.append(modeLabel, ...sensitivity.rows, gainLabel);
+    }
     const echoLabel = node('label', '', 'check');
     const echo = call.echoField = node('input');
     echo.type = 'checkbox';
@@ -1732,24 +3991,31 @@ export class RoomMedia {
     };
     echoLabel.append(echo, document.createTextNode('Echo cancellation'));
     if (!call.listening) {
-      settings.append(echoLabel);
+      inputPart.append(echoLabel);
       const popoverTester = call.popoverTester = createMicTester({
         getDeviceId: () => call.inputId ?? call.mic.value,
         getEchoCancellation: () => call.echo.checked,
         getGain: () => call.gain,
+        getProcessing: () => this.processing(),
         onTestingChange: (testing) => {
           call.testing = testing;
           this.setSpeaking(call, false);
         },
         signal: call.life.signal,
       });
-      settings.append(popoverTester.element);
+      inputPart.append(popoverTester.element);
     }
-    if (this.openPreferences) settings.append(button('Voice & sharing settings', () => {
-      call.popoverTester?.stop();
-      settings.hidePopover(); this.openPreferences();
-    }));
-    const share = iconButton('Share screen', 'screen-share', () => {});
+    if (this.openPreferences) {
+      const prefs = button('Voice & sharing settings', () => {
+        call.popoverTester?.stop();
+        settings.hidePopover(); this.openPreferences();
+      });
+      prefs.dataset.ctl = 'call:preferences';
+      prefs.setAttribute('aria-haspopup', 'dialog');
+      prefs.setAttribute('aria-expanded', 'false');
+      settings.append(prefs);
+    }
+    const share = labelButton('Go live', 'share', () => {});
     share.dataset.action = 'share-voice-screen';
     if (this.screenShare) this.screenShare.bindDock(call.channel, share);
     else share.hidden = true;
@@ -1757,28 +4023,166 @@ export class RoomMedia {
       this.onOpenSoundboard?.(soundboardBtn);
     });
     soundboardBtn.dataset.action = 'open-soundboard';
+    soundboardBtn.dataset.ctl = 'call:soundboard';
+    soundboardBtn.setAttribute('aria-haspopup', 'dialog');
+    soundboardBtn.setAttribute('aria-expanded', 'false');
     const sbBar = call.soundboardBar = node('div', '', 'soundboard-now-playing');
     sbBar.hidden = true;
-    const topRow = node('div', '', 'voice-dock-room');
-    topRow.append(state, leave);
-    const controlsRow = node('div', '', 'voice-controls');
+    // The panel's three actions are icons (rc.4 owner feedback: their
+    // words were cut off): each names itself (aria-label) and says so in
+    // its tooltip; Go live keeps its live caret and its colours.
+    share.classList.add('vc-icon');
+    const back = labelButton('Call', 'focus', () => this.openRoom?.(call.channel));
+    back.dataset.action = 'return-to-voice';
+    back.dataset.shortcutFor = 'return-call';
+    back.dataset.title = 'Return to the call';
+    back.setAttribute('aria-label', 'Return to the call');
+    back.classList.add('vc-icon');
+    const actions = node('div', '', 'vc-btns');
+    if (call.listening) {
+      // Listening only: the status itself returns to the call (above).
+      const turnOn = labelButton('Turn on microphone', 'mic', () => this.capture(call));
+      turnOn.dataset.action = 'panel-turn-on-mic';
+      turnOn.classList.add('vc-turn-on');
+      actions.classList.add('is-listening');
+      actions.append(turnOn, leave);
+    } else {
+      actions.append(back, share);
+      // Members to this call (rc.4): an icon, as the panel's others.
+      if (this.canInviteVoice?.(call.channel)) {
+        const invite = labelButton('Invite', 'adduser', (e) => this.inviteVoice?.(call.channel, e.currentTarget));
+        invite.dataset.action = 'panel-invite';
+        invite.dataset.title = 'Invite members to ' + call.name;
+        invite.title = invite.dataset.title;
+        invite.setAttribute('aria-label', invite.dataset.title);
+        invite.setAttribute('aria-haspopup', 'dialog');
+        invite.classList.add('vc-icon');
+        actions.append(invite);
+      }
+      actions.append(leave);
+    }
+    panel.classList.toggle('listening-only', !!call.listening);
+    panel.append(actions);
+    // Microphone, deafen, soundboard and device controls for the sidebar
+    // (desktop away from the stage); the me strip and the call dock mirror
+    // mute and deafen through paintControls().
+    const controlsRow = node('div', '', 'voice-controls vc-tools');
     controlsRow.setAttribute('role', 'group');
     controlsRow.setAttribute('aria-label', 'Voice controls');
-    controlsRow.append(mute, deafen, share, soundboardBtn, toggleSettings);
-    this.voiceBar.replaceChildren(topRow, sbBar, controlsRow, hold, settings);
+    controlsRow.append(mute, deafen, soundboardBtn, toggleSettings);
+    this.replaceVoiceBar(panel, sbBar, controlsRow, hold, settings);
+    const split = (output) => {
+      const pair = node('span', '', 'device-split split');
+      const main = iconButton(output ? 'Deafen' : 'Mute', output ? 'head' : 'mic', output ? toggleDeaf : toggleMute);
+      main.dataset.action = output ? 'dock-deafen' : 'dock-mute';
+      // Each caret shows its own view; clicked again, it hides it (the
+      // pointer's light dismiss closes it first: the click must not show it
+      // again).
+      const own = output ? 'output' : 'input';
+      let caretHad = false;
+      const caret = iconButton(output ? 'Output device and volume' : 'Microphone and input', 'down', (e) => {
+        const had = caretHad;
+        caretHad = false;
+        if (settings.matches(':popover-open') && shown === own && settings.shownFrom === caret) { settings.hidePopover(); return; }
+        if (e.detail && had) return;
+        showSettings(caret, own);
+        (output ? call.outputField : call.inputField)?.focus();
+      });
+      caret.onpointerdown = () => { caretHad = settings.matches(':popover-open') && shown === own && settings.shownFrom === caret; };
+      caret.classList.add('dock-caret');
+      caret.dataset.action = output ? 'output-device' : 'input-device';
+      caret.dataset.ctl = 'call:' + caret.dataset.action;
+      caret.setAttribute('aria-haspopup', 'dialog');
+      caret.setAttribute('aria-expanded', 'false');
+      // No output caret where the browser cannot choose an output.
+      pair.append(main, ...(output && !HTMLMediaElement.prototype.setSinkId ? [] : [caret]));
+      return [pair, main];
+    };
+    // "Choose…" in the unplug banner: the same device popover, from the
+    // visible caret (or the panel's Voice controls), focused on the field.
+    this.openDevicePicker = (target, output) => {
+      if (target !== this.call) return;
+      const anchor = [...document.querySelectorAll('[data-action=' + (output ? 'output-device' : 'input-device') + '], [data-action=voice-controls], body[data-layout="phone"] [data-action=dock-settings]')].find(x => x.checkVisibility());
+      showSettings(anchor, anchor?.dataset.action === (output ? 'output-device' : 'input-device') ? (output ? 'output' : 'input') : 'all');
+      (output ? call.outputField : call.inputField)?.focus();
+    };
+    const dock = node('div', '', 'dockbar');
+    const dockShare = labelButton('Go live', 'share', () => this.screenShare?.activate(call.channel,dockShare));
+    dockShare.dataset.ctl = 'call:stage-sharing';
+    share.dataset.ctl = 'call:panel-sharing';
+    dockShare.hidden = share.hidden;
+    dockShare.dataset.action = 'share-voice-screen';
+    dockShare.classList.add('dock-live');
+    const dockLeave = iconButton('Leave ' + call.name, 'phoneoff', () => this.endCall());
+    dockLeave.classList.add('dock-leave');
+    dockLeave.dataset.action = 'dock-leave';
+    dockLeave.dataset.shortcutFor = 'leave-call';
+    dockLeave.dataset.title = 'Leave ' + call.name;
+    const dockSound = iconButton('Soundboard', 'music', e => this.onOpenSoundboard?.(e.currentTarget));
+    dockSound.dataset.action = 'dock-soundboard';
+    dockSound.dataset.ctl = 'call:dock-soundboard';
+    dockSound.setAttribute('aria-haspopup', 'dialog');
+    dockSound.setAttribute('aria-expanded', 'false');
+    // On a phone the dock has no device carets (and the sidebar's Voice
+    // controls is off the stage): its gear shows the voice controls (the
+    // devices, Transmit, and Voice & sharing settings at their foot), and
+    // tapped again hides them. Elsewhere it opens Settings › Voice & media.
+    // A tap on it while they are open closes them: the pointer's light
+    // dismiss closes them before the click, so the click must not show them
+    // again.
+    let gearHadPanel = false;
+    const dockGear = iconButton('Voice settings', 'gear', () => {
+      const had = gearHadPanel;
+      gearHadPanel = false;
+      if (document.body.dataset.layout !== 'phone') { this.openPreferences?.(); return; }
+      if (settings.matches(':popover-open')) { settings.hidePopover(); return; }
+      if (!had) showSettings(dockGear, 'all');
+    });
+    dockGear.onpointerdown = () => { gearHadPanel = settings.matches(':popover-open'); };
+    dockGear.dataset.action = 'dock-settings';
+    dockGear.dataset.ctl = 'call:dock-settings';
+    dockGear.setAttribute('aria-haspopup', 'dialog');
+    dockGear.setAttribute('aria-expanded', 'false');
+    const [muteSplit, dockMute] = split(false);
+    const [deafSplit, dockDeafen] = split(true);
+    dock.append(muteSplit, deafSplit, node('span', '', 'vs'), dockShare, dockSound, dockGear, node('span', '', 'vs'), dockLeave);
+    dock.append(hold);
+    call.dockShare = dockShare;
+    call.controls = { mute, deafen, dockMute, dockDeafen, muteSplit, deafSplit };
+    this.callDock.replaceChildren(dock);
+    this.paintControls();
+    paintHints(this.voiceBar);
+    paintHints(this.callDock);
+    this.paintCrossCall();
     this.syncSoundboardBar();
     if (call.keysInstalled) return;
     call.keysInstalled = true;
     const options = { signal: call.life.signal };
+    // Push to talk holds while the key that started it is down: the exact
+    // binding (Shift G is not G), through the one in-app key rule
+    // (shortcuts.mjs inAppKey: not in a text field, not on a control that
+    // uses the key, not under a modal dialog), or Space on the hold control
+    // itself. The physical key (`code`) is remembered, and only its keyup
+    // releases; blur and a hidden page release too.
     window.addEventListener('keydown', (e) => {
-      if (!call.connected || call.muted || call.mode !== 'ptt' || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
-      const hotkey = e.code === 'KeyV' && !e.target.closest?.('input, textarea, select, [contenteditable], [role="textbox"]');
-      if (!hotkey && !(e.code === 'Space' && e.target === call.hold)) return;
+      if (!call.connected || call.muted || call.mode !== 'ptt' || e.repeat || composing(e) || call.pttCode) return;
+      const plain = !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+      const hotkey = shortcutMatches('ptt', e) && inAppKey(e);
+      if (!hotkey && !(plain && e.code === 'Space' && e.target === call.hold)) return;
       e.preventDefault();
       this.setSpeaking(call, true);
+      call.pttCode = e.code || e.key;
     }, options);
     window.addEventListener('keyup', (e) => {
-      if (e.code === 'KeyV' || e.code === 'Space') this.setSpeaking(call, false);
+      if (call.pttCode && (e.code || e.key) === call.pttCode) this.setSpeaking(call, false);
+    }, options);
+    // A new key from Settings › Keybinds applies at once.
+    window.addEventListener('noise:keybinds', () => {
+      this.setSpeaking(call, false);
+      if (call.hold) call.hold.textContent = holdLabel(this.desktopHoldKey());
+      this.paintControls();
+      paintHints(this.voiceBar);
+      paintHints(this.callDock);
     }, options);
     window.addEventListener('blur', () => this.setSpeaking(call, false), options);
     document.addEventListener('visibilitychange', () => {
@@ -1794,17 +4198,19 @@ export class RoomMedia {
 
   setSpeaking(call, pressed) {
     call.pressed = pressed;
+    if (!pressed) call.pttCode = null;
     this.applyTransmit(call);
   }
 
   applyTransmit(call) {
     const ptt = this.isPtt(call);
     const held = !!call.pressed || (this.desktopPttEnabled && !!call.desktopPressed);
-    const enabled = !this.deafened && !call.muted && !call.testing && !this.externalTesting && (!ptt || held);
+    const enabled = call.net !== 'failed' && !this.deafened && !call.muted && !call.testing && !this.externalTesting && (!ptt || held);
     if (call.sendTrack) {
       call.sendTrack.enabled = enabled;
       const mic = call.stream?.getAudioTracks()[0];
       if (mic) mic.enabled = enabled;
+      this.updateGameOverlay?.();
     }
     if (call.hold) {
       call.hold.setAttribute('aria-pressed', String(enabled && ptt));
@@ -1812,37 +4218,234 @@ export class RoomMedia {
     }
   }
 
-  setDesktopPtt(enabled, label = '') {
+  setDesktopPtt(enabled, label = '', vk = 0) {
     this.desktopPttEnabled = !!enabled;
     this.desktopPttLabel = label || '';
+    this.desktopPttVk = Number(vk) || 0;
+    this.desktopPttByPage = false;
     const call = this.call;
     if (call) {
       call.desktopPressed = false;
-      if (call.hold) call.hold.hidden = !this.isPtt(call);
+      if (call.hold) {
+        call.hold.hidden = !this.isPtt(call);
+        call.hold.textContent = holdLabel(this.desktopHoldKey());
+      }
       this.applyTransmit(call);
       if (this.selectedRoom === call.channel) this.drawStage();
     }
+  }
+
+  // The Windows app's push to talk key for the dock, when the app owns
+  // push to talk ('' otherwise: the page's own key).
+  desktopHoldKey() {
+    return this.desktopPttEnabled ? this.desktopPttLabel : '';
   }
 
   // Global push-to-talk from the desktop shell: flip the outgoing track
   // directly, with no host round-trip.
   desktopPtt(pressed) {
     const call = this.call;
-    if (!call || !this.desktopPttEnabled) return;
+    if (!this.desktopPttEnabled) return;
+    // Noise for Windows: the call is on another open server.
+    if (!call) {
+      if (document.body.dataset.voiceElsewhere === 'true') window.__noiseDesktop?.voiceKey?.({ ptt: pressed });
+      return;
+    }
     call.desktopPressed = pressed;
     if (!call.connected || call.listening) return;
     this.applyTransmit(call);
   }
 
-  desktopAction(action) {
+  // Me strip and shortcuts: mute and deafen work in or out of a call, and in
+  // a call they change the one state every control paints from.
+  toggleSelfMute() {
     const call = this.call;
-    if (!call?.connected) return;
-    const control = action === 'toggle-mute'
-      ? this.voiceBar.querySelector('[data-action="mute-mic"]')
-      : action === 'toggle-deafen'
-        ? this.voiceBar.querySelector('[data-action="deafen-audio"]')
-        : null;
-    if (control && !control.disabled) control.click();
+    if (call?.listening) { this.capture(call); return; }
+    if (this.deafened) return;
+    // Muted by a moderator: no key unmutes (nor chimes as if it did).
+    if (call && this.serverMuted?.()) return;
+    this.setMuted(!(call ? call.muted : this.premuted));
+  }
+
+  toggleDeafen() {
+    this.setDeafened(!this.deafened);
+  }
+
+  // Numbers for the statusline and the voice panel's ping chip: call room
+  // and round trip, the first watched stream, and voice audio health.
+  async connectionStats() {
+    const call = this.call?.connected ? this.call : null;
+    const result = { room: call?.name ?? null, rtt: null, audio: null, stream: null, share: null };
+    if (call) {
+      const peers = [call.publisher?.pc, ...[...call.listeners.values()].map((l) => l.peer?.pc)].filter(Boolean);
+      let lost = 0, received = 0, rate = 0, jitter = null, path = null;
+      for (const pc of peers) {
+        const report = await pc.getStats().catch(() => null);
+        if (!report) continue;
+        const pair = selectedPair(report);
+        if (pair) {
+          result.rtt ??= pair.rtt;
+          path ??= pair.path;
+        }
+        report.forEach((s) => {
+          if (s.type !== 'inbound-rtp' || s.kind !== 'audio') return;
+          if (Number.isFinite(s.jitter)) jitter = Math.max(jitter || 0, s.jitter * 1000);
+          lost += Math.max(0, s.packetsLost || 0);
+          received += s.packetsReceived || 0;
+          const codec = s.codecId && report.get(s.codecId);
+          if (codec?.clockRate) rate = codec.clockRate;
+          if (codec?.sdpFmtpLine) call.fec = /useinbandfec=1/.test(codec.sdpFmtpLine);
+        });
+      }
+      // While the call reconnects, the last healthy numbers stay as they
+      // were, marked stale in the details (measuredAt).
+      if (this.call !== call || !call.connected) {
+        result.room = this.call?.connected ? this.call.name : null;
+        result.rtt = null;
+        result.audio = null;
+        return this.streamStats(result);
+      }
+      if (call.net === 'retry' || call.net === 'failed') {
+        result.rtt = null;
+        if (call.pingEl) call.pingEl.hidden = true;
+        call.updateConnection?.();
+        return this.streamStats(result);
+      }
+      // Loss over the last interval, not since the call began: a call that
+      // recovered reads as recovered.
+      const prev = call.lossSample;
+      const dLost = prev ? Math.max(0, lost - prev.lost) : 0, dReceived = prev ? Math.max(0, received - prev.received) : 0;
+      call.lossSample = { lost, received };
+      const interval = dLost + dReceived >= 50 ? (100 * dLost) / (dLost + dReceived) : null;
+      result.audio = call.audioStats = (rate || received || lost) ? { jitter, codec:'Opus', khz:Math.round((rate || 48000) / 1000), fec: call.fec,
+        loss: interval ?? (lost + received ? (lost / (lost + received)) * 100 : null) } : null;
+      call.path = path;
+      call.pingText = result.rtt == null ? '' : result.rtt + ' ms';
+      call.quality = result.rtt == null || result.rtt < 80 ? 'good' : result.rtt < 160 ? 'ok' : 'bad';
+      if (call.pingEl) { call.pingEl.textContent = call.pingText; call.pingEl.hidden = !call.pingText; }
+      if (result.rtt != null) call.pings = [...(call.pings || []), result.rtt].slice(-30);
+      if (result.rtt != null || result.audio) call.measuredAt = Date.now();
+      // Unstable: 3 % or more lost over the interval; clears below 1.5 %.
+      if (interval != null && (!call.net || call.net === 'unstable')) {
+        const unstable = call.net === 'unstable' ? interval >= 1.5 : interval >= 3;
+        call.lossText = unstable ? interval.toFixed(1) + ' % loss' : '';
+        this.setNet(call, unstable ? 'unstable' : '');
+        if (unstable) this.drawIssue();
+      }
+      this.paintStatus(call);
+      call.updateConnection?.();
+    }
+    return this.streamStats(result);
+  }
+
+  // The statusline describes the stream on screen: a watch in the room
+  // that is open now, never a hidden watch in another room.
+  streamStats(result) {
+    const view = this.activeViews(this.selectedRoom)[0];
+    if (view?.stats) {
+      const s = view.stats;
+      result.rtt ??= s.rtt;
+      result.stream = { name: view.name, key: view.key, codec: s.codec, width: s.width, height: s.height, fps: Number.isFinite(s.fps) ? s.fps : null, mbps: s.mbps, buffer: s.buffer };
+    }
+    const own = this.screenShare?.active;
+    if (own?.live && own.channel === this.selectedRoom) result.share = sendMetrics(own,true) || own.status;
+    return result;
+  }
+
+  // Connection popover (mockup parts › conn): state with signal bars, the
+  // host and the actual transport, round-trip sparkline, numbers.
+  openConnection(anchor = document.activeElement) {
+    const call = this.call;
+    if (!call || (!call.connected && call.net !== 'failed')) return;
+    removeSurface(this.connectionPop);
+    const pop = this.connectionPop = node('section', '', 'connection-pop pop');
+    pop.popover = 'auto';
+    pop.tabIndex = -1;
+    pop.setAttribute('aria-labelledby', 'connection-pop-title');
+    const title = node('h3');
+    title.id = 'connection-pop-title';
+    const path = node('p', '', 'sub');
+    const spark = node('div', '', 'spark');
+    spark.setAttribute('role', 'img');
+    const list = node('div', '', 'kv');
+    const note = node('p', '', 'stale-note');
+    const update = () => {
+      if (!pop.isConnected) return;
+      const a = call.audioStats;
+      // The same state as the call: connecting, reconnecting, failed,
+      // unstable, listening or connected.
+      const down = call.net === 'retry' || call.net === 'failed';
+      const state = call.net === 'failed' ? 'Voice disconnected' : call.net === 'retry' ? 'Reconnecting… · ' + (this.waitingForHost(call) ? 'waiting for the host' : 'attempt ' + call.attempt + ' of 5')
+        : call.net === 'connecting' ? 'Connecting…' : call.net === 'unstable' ? 'Unstable connection' : call.listening ? 'Listening only' : 'Voice connected';
+      const stateEl = node('span', state, 'conn-state');
+      pop.dataset.net = call.net || '';
+      title.replaceChildren(signalBars(down ? 'bad' : call.net === 'unstable' ? 'ok' : call.net === 'connecting' ? 'connecting' : call.quality || 'good'), stateEl);
+      // The host's address, as the statusline names it (mockup parts › conn).
+      path.textContent = location.host + ' · WebRTC' + (call.path ? ' over ' + call.path : '');
+      // Reconnecting or failed: the numbers are the last ones measured.
+      const age = call.measuredAt ? Math.max(0, Math.round((Date.now() - call.measuredAt) / 1000)) : null;
+      note.hidden = !down;
+      if (down) {
+        const why = call.net === 'failed' ? this.failure(call).text : call.failKind ? 'Last problem: ' + this.failure(call).short + '.' : '';
+        note.textContent = (age == null ? 'Nothing measured yet.' : 'Last measured ' + age + ' s ago; these numbers are stale.') + (why ? ' ' + why : '');
+      }
+      const rows = [
+        ['round trip', call.pingText, call.quality === 'good' && !!call.pingText],
+        ['jitter', a?.jitter != null ? a.jitter.toFixed(1) + ' ms' : ''],
+        ['packet loss', a?.loss != null ? a.loss.toFixed(1) + ' %' : '', a?.loss != null && a.loss < 1],
+        ['codec', a ? a.codec + ' ' + a.khz + ' kHz' + (a.fec === true ? ' · FEC on' : a.fec === false ? ' · FEC off' : '') : ''],
+      ];
+      list.classList.toggle('is-stale', down);
+      list.replaceChildren(...rows.flatMap(([k, v, good]) => [node('span', k), node('b', v || '—', down ? 'stale' : good ? 'g' : '')]));
+      const samples = call.pings || [];
+      const top = Math.max(50, ...samples);
+      const points = samples.map((v, i) => (samples.length > 1 ? (i * 300) / (samples.length - 1) : 300).toFixed(1) + ' ' + (42 - (v / top) * 38).toFixed(1));
+      spark.setAttribute('aria-label', samples.length ? 'Round trip over the last ' + samples.length + ' samples, latest ' + samples.at(-1) + ' ms' : 'No round-trip samples yet');
+      spark.innerHTML = samples.length ? '<svg viewBox="0 0 300 44" preserveAspectRatio="none" aria-hidden="true"><path class="line" d="M' + points.join(' L') +
+        '" fill="none" stroke-width="2"/><path class="fill" d="M' + points.join(' L') + ' V44 H' + (samples.length > 1 ? '0' : '300') + ' Z"/></svg>' : '';
+    };
+    // As drawn: no Close button. Esc and a click or tap outside close it (popover=auto).
+    note.hidden = true;
+    pop.append(title, path, note, spark, list);
+    document.body.append(pop);
+    pop.surfaceSource = anchor instanceof HTMLElement && anchor !== document.body ? anchor : null;
+    window.NoiseShell.showFrom(pop, pop.surfaceSource);
+    // Above its trigger (below when there is no room), inside the visible
+    // view, scrolling past it; placed again when the window resizes.
+    const place = () => {
+      if (!pop.matches(':popover-open')) return;
+      const r = anchor?.isConnected && anchor.getClientRects?.().length ? anchor.getBoundingClientRect() : null;
+      pop.style.overflowY = 'auto';
+      pop.style.bottom = 'auto';
+      placePopup(pop, { anchor: r, side: 'above-left', capHeight: true, edge: 8, gap: 4 });
+    };
+    place();
+    const resizes = new AbortController();
+    followViewport(place, resizes.signal);
+    pop.focus();
+    update();
+    place();
+    call.updateConnection = update;
+    // The stale age ticks while nothing new is measured.
+    const ticker = setInterval(() => {
+      if (!pop.isConnected) clearInterval(ticker);
+      else if (call.net === 'retry' || call.net === 'failed') update();
+    }, 1000);
+    pop.ontoggle = () => {
+      if (pop.matches(':popover-open')) return;
+      clearInterval(ticker);
+      resizes.abort();
+      if (call.updateConnection === update) call.updateConnection = null;
+      pop.remove();
+      if (document.activeElement === document.body) anchor?.focus?.();
+    };
+  }
+
+  desktopAction(action) {
+    if (action === 'toggle-mute') this.toggleSelfMute();
+    else if (action === 'toggle-deafen') this.toggleDeafen();
+    // Noise for Windows: voice moved to another open server.
+    else if (action === 'leave-voice') this.endCall();
   }
 
   // Keep the desktop tray menu in sync (fire-and-forget; no-op in browsers).
@@ -1852,20 +4455,98 @@ export class RoomMedia {
     const call = this.call;
     const state = {
       connected: !!call?.connected,
-      muted: !!(call && (call.muted || call.listening)),
+      // Deafened is muted too: no microphone audio goes out (applyTransmit).
+      muted: !!(call && (call.muted || call.listening || this.deafened)),
       deafened: !!(call && this.deafened),
     };
     const key = JSON.stringify(state);
-    if (key === this.lastVoiceReport) return;
+    if (key === this.lastVoiceReport) return this.updateGameOverlay?.();
     this.lastVoiceReport = key;
     try {
       Promise.resolve(bridge.reportVoiceState(state)).catch(() => {});
     } catch {}
+    // Establish the native voice owner before sending the first roster.
+    this.updateGameOverlay?.(true);
+  }
+
+  setGameOverlay(enabled) {
+    if (this.gameOverlay === enabled) return;
+    this.gameOverlay = enabled;
+    this.updateGameOverlay();
+  }
+
+  // This is a projection of the joined call only. Never open a microphone or
+  // request a game list. A heartbeat lets Windows retire a crashed page's HUD.
+  updateGameOverlay(heartbeat = false) {
+    if (!this.gameOverlay && !this.overlayTimer) return;
+    const bridge = globalThis.window?.__noiseDesktop;
+    const call = this.call;
+    const room = call?.connected && this.rooms.get(call.channel);
+    if (!this.gameOverlay || !bridge?.reportGameOverlay || !room || this.life.signal.aborted) {
+      if (this.overlayTimer) {
+        clearInterval(this.overlayTimer);
+        this.overlayTimer = null;
+        this.overlayPictures.clear();
+        this.overlayLast = null;
+        bridge?.reportGameOverlay?.([]);
+      }
+      return;
+    }
+    if (!this.overlayTimer) {
+      this.overlayPictures = new Map();
+      this.overlayTimer = setInterval(() => this.updateGameOverlay(true), 5000);
+    }
+    const preview = new Map(room.preview?.members?.map(m => [m.member_id, m]));
+    const people = new Set(room.occupants);
+    people.add(this.memberId);
+    const rows = [];
+    for (const id of people) {
+      const self = id === this.memberId;
+      const state = preview.get(id);
+      const muted = !!(state?.server_muted || room.serverMuted?.includes(id) ||
+        (self ? call.muted || call.listening || this.deafened : state?.muted));
+      const speaking = !muted && !(self && call.sendTrack?.enabled === false) &&
+        this.speakingShown(id, this.speakingMembers.has(id) || (!self && state?.speaking));
+      const row = { id, name: room.members?.get(id) || 'Member', muted, speaking };
+      if (rows.length < 8) rows.push(row);
+      else if (speaking) {
+        // Keep small calls still and make room for an off-list speaker.
+        const index = rows.findLastIndex(r => !r.speaking);
+        if (index >= 0) rows[index] = row;
+      }
+    }
+    const pictures = this.overlayPictures;
+    for (const id of pictures.keys()) if (!rows.some(r => r.id === id)) pictures.delete(id);
+    const key = JSON.stringify(rows);
+    let changed = false;
+    for (const row of rows) {
+      const id = row.id;
+      const hash = this.overlayHash?.(id) || '';
+      let entry = pictures.get(id);
+      if (!entry || entry.hash !== hash) {
+        entry = { hash, data: '', dirty: true };
+        pictures.set(id, entry);
+        this.overlayAvatar?.(id, hash).then(data => {
+          if (!data || pictures.get(id) !== entry) return;
+          entry.data = data;
+          entry.dirty = true;
+          this.updateGameOverlay();
+        }).catch(() => {});
+      }
+      if (heartbeat || entry.dirty) {
+        row.avatar = entry.data;
+        entry.dirty = false;
+        changed = true;
+      }
+    }
+    if (!changed && key === this.overlayLast) return;
+    this.overlayLast = key;
+    bridge.reportGameOverlay(rows);
   }
 
   inputSettings(call) {
     const mode = call.modeField = node('select');
-    mode.append(new Option('Open mic', 'open'), new Option('Push to talk', 'ptt'));
+    mode.append(new Option('Voice activity', 'vad'), new Option('Push to talk', 'ptt'));
     mode.value = call.mode;
     mode.onchange = () => {
       this.setTransmit(mode.value);
@@ -1891,40 +4572,157 @@ export class RoomMedia {
     return [modeLabel, gainLabel];
   }
 
+  // The input view's Sensitivity (voice activity only): Automatic follows
+  // the room's noise floor; Manual shows the threshold, −60 to 0 dB. The
+  // same preference as Settings › Voice & audio (setSensitivity).
+  sensitivityControls(call) {
+    const prefs = () => this.preferences || {};
+    const modeLabel = node('label', 'Sensitivity');
+    const mode = node('select');
+    mode.append(new Option('Automatic', 'auto'), new Option('Manual', 'manual'));
+    mode.dataset.field = 'sensitivity';
+    modeLabel.append(mode);
+    const thresholdLabel = node('label', '', 'range-field');
+    const caption = node('span');
+    const range = node('input');
+    range.type = 'range';
+    range.min = -60;
+    range.max = 0;
+    range.step = 1;
+    range.dataset.field = 'threshold';
+    thresholdLabel.append(caption, range);
+    const paint = () => {
+      const n = Number(range.value);
+      caption.textContent = 'Threshold · ' + (n < 0 ? '−' : '') + Math.abs(n) + ' dB';
+      syncRangeFill(range);
+    };
+    const refresh = () => {
+      const vad = !this.isPtt(call);
+      mode.value = prefs().sens === 'manual' ? 'manual' : 'auto';
+      range.value = String(Number.isFinite(prefs().threshold) ? prefs().threshold : -40);
+      modeLabel.hidden = !vad;
+      thresholdLabel.hidden = !vad || mode.value !== 'manual';
+      paint();
+    };
+    mode.onchange = () => { this.setSensitivity(mode.value); refresh(); };
+    range.oninput = () => { this.setSensitivity('manual', Number(range.value)); paint(); };
+    call.refreshSensitivity = refresh;
+    refresh();
+    return { rows: [modeLabel, thresholdLabel], refresh };
+  }
+
+  // The output view's volumes: voice, game audio and soundboard, the same
+  // preferences as Settings › Voice & audio and › Streaming. Each slider
+  // drives the Settings field it mirrors, so the one place that stores and
+  // applies them (settings.mjs bindPrefs) does it here too.
+  volumeControls() {
+    const rows = [], refreshers = [];
+    for (const [id, text] of [['voice-volume', 'Voice volume'], ['game-volume', 'Game audio volume'], ['soundboard-volume', 'Soundboard volume']]) {
+      const source = document.getElementById(id);
+      if (!source) continue;
+      const row = node('label', '', 'range-field');
+      const caption = node('span');
+      const range = node('input');
+      range.type = 'range';
+      range.min = source.min;
+      range.max = source.max;
+      range.step = source.step || '1';
+      range.dataset.mirrors = id;
+      const paint = () => {
+        caption.textContent = text + ' · ' + range.value + '%';
+        syncRangeFill(range);
+      };
+      range.oninput = () => {
+        source.value = range.value;
+        source.dispatchEvent(new Event('input', { bubbles: true }));
+        paint();
+      };
+      const refresh = () => { range.value = source.value; paint(); };
+      refresh();
+      row.append(caption, range);
+      rows.push(row);
+      refreshers.push(refresh);
+    }
+    return { rows, refresh: () => { for (const refresh of refreshers) refresh(); } };
+  }
+
   syncSoundboardBar() {
     const call = this.call;
     if (!call?.soundboardBar) return;
     const room = this.rooms.get(call.channel);
-    const active = room?.soundboard;
-    if (!active) {
+    const active = Array.isArray(room?.soundboard) ? room.soundboard : room?.soundboard ? [room.soundboard] : [];
+    if (!active.length) {
       call.soundboardBar.hidden = true;
       call.soundboardBar.replaceChildren();
       return;
     }
-    const label = node('span', `${active.emoji || '🔊'} ${active.name}`, 'sb-playing-label');
-    const stopBtn = button('Stop', async () => {
+    const latest = active[active.length - 1];
+    const summary = active.length === 1
+      ? `${latest.emoji || '🔊'} ${latest.name}`
+      : `${latest.emoji || '🔊'} ${latest.name} (+${active.length - 1})`;
+    const label = node('span', summary, 'sb-playing-label');
+    const stopBtn = iconButton('Stop all soundboard audio', 'square', async () => {
       try {
         await this.store.host('soundboard', { op: 'stop', channel_id: call.channel });
       } catch {}
     });
     stopBtn.classList.add('sb-stop-btn');
+    stopBtn.dataset.action = 'soundboard-stop-bar';
     call.soundboardBar.replaceChildren(label, stopBtn);
     call.soundboardBar.hidden = false;
   }
 
+  ensureSoundboardListener(call, channel) {
+    if (this.networkOffline || this.call !== call || !call.connected || call.soundboardListener || call.net === 'failed') return;
+    clearTimeout(call.soundboardRetry);
+    call.soundboardRetry = null;
+    const media = SOUNDBOARD_TRACKS.map((track) => {
+      const el = node('audio');
+      el.dataset.source = 'soundboard';
+      el.dataset.track = String(track);
+      return el;
+    });
+    this.outputs.append(...media);
+    let listener;
+    const close = () => { peer.close(); media.forEach((el) => this.discard(el)); };
+    const peer = new Peer(this.store, channel, () => {
+      if (this.call !== call || call.soundboardListener !== listener) return;
+      close();
+      call.soundboardListener = null;
+      if (call.connected && (!call.net || call.net === 'unstable') && !this.networkOffline) {
+        clearTimeout(call.soundboardRetry);
+        call.soundboardRetry = setTimeout(() => {
+          call.soundboardRetry = null;
+          if (this.call === call && call.connected && (!call.net || call.net === 'unstable') && !this.networkOffline) {
+            this.ensureSoundboardListener(call, channel);
+          }
+        }, 2000);
+      }
+    });
+    listener = { close, peer, connected: false };
+    call.soundboardListener = listener;
+    peer.start(SOUNDBOARD_TRACKS.map((track, i) => ({
+      map: { kind: 'audio', track, codec: 'opus', direction: 'watch' },
+      receive: (remote) => this.attach(media[i], remote),
+    })), () => {
+      listener.connected = true;
+    }).catch((error) => peer.fail(error));
+  }
+
   syncMics(room) {
     const call = this.call;
-    const tracks = room.tracks.filter((t) =>
-      t.kind === 'audio' && t.codec === 'opus' && (
-        (t.audio_kind === 'microphone' && t.member_id !== this.memberId) ||
-        t.audio_kind === 'soundboard'
-      )
+    if (!call || this.networkOffline) return;
+    const mics = room.tracks.filter((t) =>
+      t.kind === 'audio' && t.codec === 'opus' &&
+      t.audio_kind === 'microphone' && t.member_id !== this.memberId
     ).sort((a, b) => a.track - b.track);
-    // The gateway accepts up to sixteen m-lines and closes the receiver if
-    // any pinned publication ends. The publisher stays connected throughout.
+    // Microphones batch up to sixteen m-lines per receiver; all soundboard
+    // audio shares one dedicated persistent receiver watching the reserved
+    // soundboard tracks (240..254) without pinning generations, so bursts of
+    // overlapping clips open zero new sessions and never disturb microphones.
     const wanted = new Map();
-    for (let i = 0; i < tracks.length; i += 16) {
-      const batch = tracks.slice(i, i + 16);
+    for (let i = 0; i < mics.length; i += 16) {
+      const batch = mics.slice(i, i + 16);
       wanted.set(batch.map((t) => publicationKey(room.channel, t)).join(','), batch);
     }
     for (const [key, listener] of call.listeners) {
@@ -1938,264 +4736,682 @@ export class RoomMedia {
       const media = batch.map((track) => {
         const el = node('audio');
         el.dataset.memberId = String(track.member_id);
-        if (track.audio_kind === 'soundboard') el.dataset.source = 'soundboard';
         return el;
       });
       this.outputs.append(...media);
+      // A receiver is part of the call's media path: its failure goes
+      // through the same recovery as the publisher's (mediaFailed).
+      const mediaGen = call.mediaGen || 0;
       const peer = new Peer(this.store, room.channel, (error) => {
-        if (this.call !== call) return;
+        if (this.call !== call || call.listeners.get(key) !== listener) return;
         close();
         call.listeners.delete(key);
-        this.report(error, room.channel);
+        // The gateway also closes a receiver when one of its publications
+        // ends: once presence drops it, rebuild without a reconnect state.
+        const timers = (call.listenerTimers ||= new Set());
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          if (this.call !== call || (call.mediaGen || 0) !== mediaGen || call.net === 'failed' || this.networkOffline) return;
+          const now = this.rooms.get(room.channel);
+          const ended = !now || batch.some(t => !now.tracks.some(x => publicationKey(room.channel, x) === publicationKey(room.channel, t)));
+          if (ended || error?.message === 'source_unavailable') { if (now) this.syncMics(now); this.checkHealth(call); }
+          else this.mediaFailed(call, error);
+        }, 1500);
+        timers.add(timer);
       });
       const close = () => { peer.close(); media.forEach((el) => this.discard(el)); };
-      call.listeners.set(key, { close });
+      const listener = { close, peer, connected: false };
+      call.listeners.set(key, listener);
       peer.start(batch.map((track, i) => ({
         map: watchMap(track), receive: (remote) => this.attach(media[i], remote),
-      }))).catch((error) => peer.fail(error));
+      })), () => {
+        listener.connected = true;
+        this.checkHealth(call);
+      }).catch((error) => peer.fail(error));
     }
+    this.ensureSoundboardListener(call, room.channel);
   }
 
-  endCall() {
+  // The host moved this member to another room (rc.4 move_voice_member):
+  // the call follows, the same way it joined.
+  followMove(from, to) {
+    if (this.call?.channel !== from) return;
+    const mode = this.call.listening ? 'listen' : 'mic';
+    this.endCall();
+    this.openRoom?.(to);
+    if (this.rooms.has(to)) this.confirmJoin(to, mode);
+  }
+  // Disconnected by a moderator: the call ends here too.
+  followDisconnect(channel) {
+    if (this.call?.channel === channel) this.endCall();
+  }
+  endCall({ preserveInterrupted = false } = {}) {
     const call = this.call;
     if (!call) return;
     if (this.screenShare?.active?.channel === call.channel) this.screenShare.stop();
+    if (!preserveInterrupted) {
+      this.interruptedCall = null;
+      if (!this.networkOffline || (!this.watching.size && !this.screenShare?.active)) {
+        clearTimeout(this.offlineGraceTimer);
+        this.offlineGraceTimer = null;
+      }
+    }
     const wasConnected = call.connected;
+    const active = document.activeElement;
+    const focusLost = !active || active === document.body || this.mount.contains(active);
+    clearTimeout(call.deadline);
+    clearTimeout(call.retry);
+    clearTimeout(call.autoRetry);
+    clearInterval(call.gateTimer);
+    call.gateTimer = 0;
+    call.gateClock?.stop();
+    call.gateClock = null;
+    // A publish still waiting on presence must not start a publisher after Leave.
+    call.publishGen = (call.publishGen || 0) + 1;
+    call.mediaGen = (call.mediaGen || 0) + 1;
+    if (call.listenerTimers) { for (const t of call.listenerTimers) clearTimeout(t); call.listenerTimers.clear(); }
+    removeSurface(this.connectionPop);
     this.call = null;
+    this.updateGameOverlay?.();
+    // Out of the room as this page draws it now, not when the host's next
+    // presence says so (app.mjs keeps replies it sent before it heard of
+    // the Leave from listing this member there again).
+    this.left = { channel: call.channel, n: (this.left?.n ?? 0) + 1 };
+    const room = this.rooms.get(call.channel);
+    if (room?.occupants?.includes(this.memberId)) room.occupants = room.occupants.filter((id) => id !== this.memberId);
+    this.notice.classList.add('is-announcement');
+    this.notice.textContent = preserveInterrupted ? 'Offline · Voice paused in ' + call.name + '.' : 'Left ' + call.name + '.';
+    this.callDock.replaceChildren();
+    call.settled.done(false);
     this.stopSpeakingMonitor();
     if (wasConnected) {
-      playChime('leave', this.chimesEnabled);
+      playChime('leave', this.chimesEnabled, this.outputId);
       this.onRoomChange?.();
     }
     call.life.abort();
+    call.stopDeviceMonitor?.();
     this.stopPreview(call);
     stopStream(call.stream);
     call.sendTrack?.stop();
+    call.nsNode?.destroy();
+    call.nsNode = null;
+    call.nsActive = false;
     call.transmit?.close().catch(() => {});
     call.publisher?.close();
+    call.publisher = null;
     call.listeners.forEach((listener) => listener.close());
-    if (call.dialog?.open) call.dialog.close();
-    call.dialog?.remove();
+    clearTimeout(call.soundboardRetry);
+    call.soundboardRetry = null;
+    call.soundboardListener?.close();
+    call.soundboardListener = null;
     this.screenShare?.bindDock(null,null);
-    this.deafened = false;
+    // Mute and deafen are the person's state, not the call's: they carry
+    // over to the next call (the me strip shows and changes them anywhere).
+    this.premuted = !!call.muted;
     for (const audio of this.outputs.querySelectorAll('audio')) {
-      audio.muted = audio.dataset.sinkOnly === 'true';
+      audio.muted = audio.dataset.sinkOnly === 'true' || !!this.deafened;
     }
     if (this.boostCtx && !this.memberPipes.size) {
       this.boostCtx.close().catch(() => {});
       this.boostCtx = null;
     }
-    this.voiceBar.replaceChildren();
+    this.replaceVoiceBar();
     this.redraw();
+    this.announce(preserveInterrupted ? 'Offline. Voice paused in ' + call.name : 'Left ' + call.name);
+    // Focus was on a control that is gone: the room's Join, else the
+    // picture still playing or the viewer bar, else the room's sidebar
+    // entry or the stage; never the page.
+    if (focusLost && (!document.activeElement || document.activeElement === document.body || !document.activeElement.isConnected)) {
+      this.lastFocus = null;
+      this.focusFirst([
+        ...(this.selectedRoom === call.channel ? this.joinArea.querySelectorAll('.join-prompt [aria-checked=true], [data-action=show-join]') : []),
+        ...this.tiles.querySelectorAll('.media-tile:not([hidden])'),
+        ...this.viewerBar.querySelectorAll('button'),
+        this.rooms.get(call.channel)?.channelButton,
+      ]) || this.rescueFocus();
+    }
+  }
+
+  // The call's controls drawn anew: what goes is removed closed (its Voice
+  // controls popover, if open, through the page's surface manager).
+  replaceVoiceBar(...nodes) {
+    const keep = new Set(nodes);
+    removeSurface(...[...this.voiceBar.children].filter((n) => !keep.has(n)));
+    this.voiceBar.replaceChildren(...nodes);
   }
 
   watch(channel, track) {
     const room = this.rooms.get(channel);
     const key = publicationKey(channel, track);
-    if (!room || this.watching.has(key) || this.watching.size >= 2 ||
-        !room.tracks.some((t) => publicationKey(channel, t) === key)) return;
+    if (this.watching.has(key)) return this.watching.get(key).settled.promise;
+    if (this.networkOffline || !room || track.member_id === this.memberId || this.watching.size >= 2 ||
+        !room.tracks.some((t) => publicationKey(channel, t) === key)) return Promise.resolve(false);
     this.notice.textContent = '';
+    this.clearEnded();
     this.stageView = 'stream';
+    // A stream opened beside another shows at the same size (drawStage).
+    this.focusTile = null;
     const name = room.members.get(track.member_id) || 'Member';
     const figure = node('figure', '', 'media-tile');
+    figure.tabIndex = 0;
+    figure.setAttribute('aria-label', name + '’s stream');
     const video = node('video');
     video.muted = video.playsInline = video.disableRemotePlayback = true;
-    video.setAttribute('aria-label', name + '’s stream');
-    video.ondblclick = () => {
+    video.setAttribute('aria-hidden', 'true');
+    // A phone fills the screen its own way (mobile.mjs: two streams, the
+    // window when fullscreen is refused, the safe areas).
+    const toggleFull = () => {
+      if (this.onFullscreen?.(figure)) return;
       if (document.fullscreenElement === figure) document.exitFullscreen?.().catch(() => {});
       else figure.requestFullscreen?.().catch(() => {});
     };
+    video.ondblclick = toggleFull;
 
-    const topOverlay = node('div', '', 'stream-hero-top');
-    const tally = node('span', '', 'tally-pill');
-    tally.append(node('span', '', 'live-dot'), document.createTextNode('Live · ' + name + '’s stream'));
-    const specPill = node('span', formatSpec(track), 'spec-pill tabular');
-    specPill.hidden = !specPill.textContent;
-    topOverlay.append(tally, specPill);
-
-    const updateSpec = () => {
-      const text = formatSpec(view.track, video.videoWidth, video.videoHeight);
-      specPill.textContent = text;
-      specPill.hidden = !text;
+    // Top left: LIVE, who and what, how many watch (mockup streamOv `who`).
+    const who = node('div', '', 'ov tl');
+    const whoGlass = node('span', '', 'glass stream-who');
+    const viewers = node('span', '', 'glass viewer-count');
+    who.append(node('span', 'LIVE', 'live'), whoGlass, viewers);
+    const paintWho = live => {
+      const title = live.title ? ' · ' + streamTitle(live.title, name) : '';
+      if (whoGlass.dataset.title !== title) {
+        whoGlass.dataset.title = title;
+        whoGlass.replaceChildren(this.memberBadge(live.member_id), node('b', name), node('span', title, 'stream-title'));
+      }
+      viewers.hidden = !Number.isSafeInteger(live.viewers) || live.viewers < 0;
+      if (!viewers.hidden) {
+        viewers.replaceChildren(svgIcon('eye', 'xs'), String(live.viewers));
+        viewers.title = live.viewers + ' watching';
+        viewers.setAttribute('aria-label', viewers.title);
+      }
     };
-    video.onloadedmetadata = updateSpec;
-    video.onresize = updateSpec;
-
-    const caption = node('figcaption', '', 'stream-hero-bar');
-    const barLeft = node('div', '', 'stream-bar-left');
-    const barRight = node('div', '', 'stream-bar-right');
-    const state = node('span', 'Connecting…', 'stream-connecting');
-    const game = button('', () => this.toggleGame(view));
-    game.classList.add('stream-audio-btn');
-    game.append(svgIcon('volume-2'), node('span', 'Listen to game'));
-
-    const volWrap = node('div', '', 'stream-vol-wrap');
-    const volSlider = node('input', '', 'studio-range stream-vol-slider');
+    // Top right: the quality chip, full and short (mockup `qual`).
+    const quality = node('div', '', 'ov tr');
+    const chip = button('', () => toggleStats());
+    chip.className = 'glass mono spec-pill';
+    chip.dataset.shortcutFor = 'stream-stats';
+    chip.dataset.title = 'Stream quality and stats';
+    chip.setAttribute('aria-expanded', 'false');
+    const dot = node('span', '', 'gd');
+    const full = node('span', '', 'qfull'), short = node('span', '', 'qshort');
+    const duoQuality = node('span','','duo-quality');
+    chip.append(dot, full, short, duoQuality);
+    quality.append(chip);
+    // Bottom left: this stream's own volume (mockup `svol`).
+    const volume = node('div', '', 'ov bl stream-volume');
+    const volGlass = node('span', '', 'glass vol');
+    const speaker = button('', () => { view.autoSound = false; this.toggleGame(view); });
+    speaker.className = 'stream-speaker';
+    speaker.dataset.action = 'stream-audio';
+    const volSlider = node('input', '', 'tr studio-range stream-vol-slider');
     volSlider.type = 'range';
     volSlider.min = '0';
     volSlider.max = '100';
-    const initPct = Math.round((this.gameVolume ?? 1) * 100);
+    // The stream's own volume as this member last set it for this person
+    // (rc.8), else the game audio volume from Settings.
+    const initPct = this.streamVolumeOf(track.member_id) ?? Math.round((this.gameVolume ?? 0.7) * 100);
     volSlider.value = String(initPct);
-    volSlider.setAttribute('aria-label', 'Game audio volume');
+    volSlider.setAttribute('aria-label', name + '’s stream volume');
     syncRangeFill(volSlider);
-    const volReadout = node('span', initPct + '%', 'stream-vol-readout tabular');
+    const volReadout = node('span', initPct + '%', 'mono stream-vol-readout');
     volSlider.oninput = () => {
       const pct = Number(volSlider.value);
       syncRangeFill(volSlider);
       volReadout.textContent = pct + '%';
-      if (this.onGameVolumeChange) this.onGameVolumeChange(pct);
-      else this.setVolumes({ voiceVolume: Math.round((this.voiceVolume ?? 1) * 100), gameVolume: pct });
+      view.volume = pct / 100;
+      view.autoSound = false;
+      if (this.game?.view === view) this.game.audio.volume = this.duckedGameVolume(view);
+      else if (pct > 0 && view.gameTrack) this.toggleGame(view);
     };
-    volWrap.append(volSlider, volReadout);
-    barLeft.append(game, volWrap, state);
+    volSlider.onchange = () => this.rememberStreamVolume(track.member_id, Number(volSlider.value));
+    volGlass.append(speaker, volSlider, volReadout);
+    volume.append(volGlass);
 
-    const statsBox = node('div', '', 'stream-stats-overlay tabular');
+    // Bottom right: Stop watching, Stats, Pop out, Theater, Fullscreen.
+    const actions = node('div', '', 'ov br stream-actions');
+    const stop = button('', () => this.stopWatch(key, true));
+    stop.className = 'glass stream-stop';
+    stop.append(svgIcon('x', 'xs'), node('span', 'Stop watching', 'stop-label'));
+    const statsBtn = button('', () => toggleStats());
+    const pop = button('', () => {
+      if (document.pictureInPictureElement === video) document.exitPictureInPicture().catch(e => this.report(e));
+      else video.requestPictureInPicture?.().catch(e => this.report(e));
+    });
+    pop.disabled = !document.pictureInPictureEnabled;
+    const theaterBtn = button('', () => this.setTheater(!this.theater));
+    theaterBtn.setAttribute('aria-pressed', String(this.theater));
+    const fullBtn = button('', toggleFull);
+    // Phone: the stream's volume opens from a 44 px button (mockup mvid).
+    const volBtn = button('', () => {
+      const open = !figure.classList.contains('show-volume');
+      // One panel at a time over a small picture: volume or stats.
+      if (open && !statsBox.hidden) toggleStats(false);
+      figure.classList.toggle('show-volume', open);
+      volBtn.setAttribute('aria-expanded', String(open));
+      if (open) volSlider.focus();
+    });
+    volBtn.className = 'glass ibtn stream-vol-btn';
+    volBtn.setAttribute('aria-expanded', 'false');
+    volBtn.setAttribute('aria-label', 'Stream volume');
+    volBtn.title = 'Stream volume';
+    volBtn.append(svgIcon('vol', 's'));
+    const keyed = [['stop', stop, 'Stop watching', 'x'], ['stats', statsBtn, 'Stats', 'chart'], ['pop', pop, 'Pop out', 'pip'], ['theater', theaterBtn, 'Theater', 'panel'], ['full', fullBtn, 'Fullscreen', 'max']];
+    for (const [id, control, label, symbol] of keyed) {
+      control.dataset.streamAction = id;
+      control.dataset.shortcutFor = 'stream-' + id;
+      control.dataset.title = label;
+      control.setAttribute('aria-label', id === 'stop' ? 'Stop watching ' + name + '’s stream' : label);
+      if (id !== 'stop') {
+        control.className = 'glass ibtn';
+        control.append(svgIcon(symbol, 'xs'));
+      }
+    }
+    statsBtn.setAttribute('aria-pressed', 'false');
+    actions.append(stop, statsBtn, pop, theaterBtn, volBtn, fullBtn);
+
+    // Stream stats (mockup parts › stats): inside the picture, scrolls when
+    // the picture is short. The panel is a focusable region, so the keyboard
+    // scrolls it (arrows, Page Down); Esc returns to the control that opened it.
+    const statsBox = node('div', '', 'stream-stats-overlay panel');
     statsBox.hidden = true;
-
-    const statsBtn = button('', () => {
-      const open = statsBox.hidden;
+    statsBox.setAttribute('role', 'region');
+    statsBox.setAttribute('aria-label', name + '’s stream stats');
+    statsBox.tabIndex = 0;
+    let statsOpener = null;
+    // Esc still closes the panel after Tab has moved focus out of the
+    // picture (the figure's own keydown no longer sees it). Anything that
+    // handled Esc itself (a menu, a dialog) marks the event and wins.
+    const statsEscape = e => {
+      if (e.key !== 'Escape' || e.defaultPrevented || statsBox.hidden || figure.contains(e.target)) return;
+      toggleStats(false);
+    };
+    const toggleStats = (open = statsBox.hidden) => {
+      document.removeEventListener('keydown', statsEscape);
+      if (open) document.addEventListener('keydown', statsEscape);
+      if (open && figure.classList.contains('show-volume')) {
+        figure.classList.remove('show-volume');
+        volBtn.setAttribute('aria-expanded', 'false');
+      }
+      const wasOpen = !statsBox.hidden;
       statsBox.hidden = !open;
       statsBtn.classList.toggle('is-active', open);
       statsBtn.setAttribute('aria-pressed', String(open));
+      chip.setAttribute('aria-expanded', String(open));
       if (open) {
-        let prevBytes = 0, prevTs = 0;
-        const sample = async () => {
-          const pc = view.peer?.pc;
-          if (!pc || statsBox.hidden) return;
-          try {
-            const report = await pc.getStats();
-            let inbound = null, outbound = null, codec = null, pair = null;
-            report.forEach((s) => {
-              if (s.type === 'inbound-rtp' && s.kind === 'video') inbound = s;
-              else if (s.type === 'outbound-rtp' && s.kind === 'video') outbound = s;
-              else if (s.type === 'candidate-pair' && (s.selected || s.nominated)) pair = s;
-            });
-            if (inbound?.codecId) codec = report.get(inbound.codecId);
-            const lines = [];
-            const w = video.videoWidth || inbound?.frameWidth || 0;
-            const h = video.videoHeight || inbound?.frameHeight || 0;
-            const fps = inbound?.framesPerSecond ? Math.round(inbound.framesPerSecond) : (track?.format?.fps || 0);
-            if (w && h) lines.push(`Video: ${w}×${h}${fps ? ` @ ${fps} fps` : ''}`);
-            const codecName = codec?.mimeType?.split('/')[1]?.toUpperCase() || String(track?.codec || '').toUpperCase();
-            const decImpl = String(inbound?.decoderImplementation || '').toLowerCase();
-            const decTag = !decImpl ? ''
-              : (decImpl.includes('libvpx') || decImpl.includes('dav1d') || decImpl.includes('ffmpeg') || decImpl.includes('openh264') || decImpl.includes('software')) ? ' (SW)' : ' (HW)';
-            if (codecName) lines.push(`Codec: ${codecName}${decTag}`);
-            if (inbound && typeof inbound.bytesReceived === 'number') {
-              if (prevTs > 0 && inbound.timestamp > prevTs) {
-                const mbps = ((inbound.bytesReceived - prevBytes) * 8) / ((inbound.timestamp - prevTs) * 1000);
-                lines.push(`Bitrate: ${mbps.toFixed(2)} Mbps`);
-              }
-              prevBytes = inbound.bytesReceived;
-              prevTs = inbound.timestamp;
-            }
-            const netParts = [];
-            if (pair && typeof pair.currentRoundTripTime === 'number') {
-              netParts.push(`RTT: ${Math.round(pair.currentRoundTripTime * 1000)} ms`);
-            }
-            if (inbound && typeof inbound.jitterBufferDelay === 'number' && inbound.jitterBufferEmittedCount > 0) {
-              const jbMs = Math.round((inbound.jitterBufferDelay / inbound.jitterBufferEmittedCount) * 1000);
-              netParts.push(`Buffer: ${jbMs} ms`);
-            }
-            if (netParts.length) lines.push(netParts.join(' · '));
-            if (inbound && typeof inbound.packetsLost === 'number' && typeof inbound.packetsReceived === 'number') {
-              const total = inbound.packetsLost + inbound.packetsReceived;
-              const pct = total > 0 ? ((inbound.packetsLost / total) * 100).toFixed(2) : '0.00';
-              const dropped = typeof inbound.framesDropped === 'number' ? ` · Dropped: ${inbound.framesDropped}` : '';
-              lines.push(`Loss: ${pct}% (${inbound.packetsLost})${dropped}`);
-            }
-            const limit = qualityLimit(outbound);
-            if (limit) lines.push(`Limited by: ${limit}`);
-            const ownShare = this.screenShare?.active;
-            if (track.member_id === this.memberId && ownShare?.channel === channel && ownShare.track === track.track) {
-              if (ownShare.statsSummary) lines.push(`Send: ${ownShare.statsSummary}`);
-              if (ownShare.diagnostics) lines.push(ownShare.diagnostics);
-            }
-            statsBox.textContent = lines.length ? lines.join('\n') : 'Collecting stats…';
-          } catch (error) {
-            console.warn('Noise: could not read stream stats', error);
-          }
-        };
-        sample();
-        view.statsTimer = setInterval(sample, 1000);
-      } else if (view.statsTimer) {
-        clearInterval(view.statsTimer);
-        view.statsTimer = null;
+        this.sampleView(view);
+        if (!wasOpen) {
+          const from = document.activeElement;
+          statsOpener = figure.contains(from) && from !== statsBox ? from : figure;
+          statsBox.scrollTop = 0;
+          statsBox.focus({preventScroll:true});
+        }
+      } else if (wasOpen && (statsBox.contains(document.activeElement) || document.activeElement === document.body)) {
+        (statsOpener?.isConnected && statsOpener.checkVisibility() ? statsOpener : figure).focus({preventScroll:true});
       }
-    });
-    statsBtn.classList.add('stream-action-btn');
-    statsBtn.dataset.action = 'toggle-stats';
-    statsBtn.setAttribute('aria-pressed', 'false');
-    statsBtn.append(svgIcon('activity'), node('span', 'Stats'));
-
-    const theaterBtn = button('', () => this.setTheater(!this.theater));
-    theaterBtn.classList.add('stream-action-btn');
-    theaterBtn.dataset.action = 'toggle-theater';
-    theaterBtn.setAttribute('aria-pressed', String(this.theater));
-    theaterBtn.classList.toggle('is-active', this.theater);
-    theaterBtn.append(svgIcon('theater'), node('span', 'Theater'));
-
-    const stop = button('', () => this.stopWatch(key));
-    stop.classList.add('stream-action-btn', 'is-stop');
-    stop.setAttribute('aria-label', 'Stop watching ' + name + '’s stream');
-    stop.append(svgIcon('x'), node('span', 'Stop watching'));
-
-    barRight.append(statsBtn, theaterBtn, stop);
-    caption.append(barLeft, barRight);
+    };
+    const state = node('span', 'Connecting…', 'stream-connecting shimmer');
+    // The browser held the stream's sound back (autoplay): one clear way on.
+    const soundBtn = button('', () => { if (this.game?.view === view) this.play(this.game.audio); });
+    soundBtn.className = 'glass stream-sound';
+    soundBtn.dataset.action = 'stream-sound';
+    soundBtn.append(svgIcon('vol', 'xs'), node('span', 'Click for sound'));
+    soundBtn.hidden = true;
     const previewCaption = node('div', '', 'share-offer-footer watched-preview-footer');
     const info = node('div', '', 'share-offer-info');
-    info.append(node('strong', name + '’s stream', 'share-offer-title'), node('small', 'Live in ' + room.name, 'share-offer-sub'));
+    info.append(node('strong', name + '’s stream', 'share-offer-title'), node('small', 'Watching · live in ' + room.name, 'share-offer-sub'));
+    // Already watched: Grid offers Focus, not Watch (W14).
     const expand = button('', () => this.setStageView('stream'));
     expand.classList.add('watch-cta');
-    expand.setAttribute('aria-label', 'Open ' + name + '’s stream');
-    expand.append(svgIcon('play-solid'), node('span', 'Watch'));
+    expand.setAttribute('aria-label', 'Show ' + name + '’s stream in Focus');
+    expand.append(svgIcon('focus'), node('span', 'Focus'));
     previewCaption.append(info, expand);
-    figure.append(video, topOverlay, statsBox, caption, previewCaption);
-    const view = { channel, key, track, figure, video, game, volWrap, volSlider, volReadout, theaterBtn, specPill, statsTimer: null };
+    const picture = node('div', '', 'stream-picture');
+    picture.append(video, who, quality, volume, actions, statsBox, soundBtn, state);
+    figure.append(picture, previewCaption);
+    figure.onkeydown = e => {
+      if (e.key === 'Escape' && (!statsBox.hidden || figure.classList.contains('show-volume'))) {
+        if (!statsBox.hidden) toggleStats(false);
+        else {
+          const fromVolume = figure.querySelector('.stream-volume')?.contains(document.activeElement);
+          figure.classList.remove('show-volume');
+          volBtn.setAttribute('aria-expanded', 'false');
+          (fromVolume && volBtn.checkVisibility() ? volBtn : figure).focus({preventScroll:true});
+        }
+        e.stopPropagation();
+        e.preventDefault();
+      }
+    };
+    // Resolves true once the stream's connection is up, false if it stops first.
+    const legId = 'leg-' + (++this.nextLegSeq);
+    const view = { started: Date.now(), channel, key, legId, track, publication: track, name, figure, video, speaker, soundBtn, autoSound: true, volumeBox: volume, volSlider, volReadout, theaterBtn,
+      chip, dot, full, short, duoQuality, statsBox, statsBtn, toggleStats, statsEscape, paintWho, stats: null, trace: [],
+      framesPresented: 0, lastPresentedAt: null, vfcHandle: null, vfcSupported: typeof video.requestVideoFrameCallback === 'function', settled: settleable() };
+    view.volume = initPct / 100;
+    // Right-click: the stream's own menu, in every layout (rc.8).
+    figure.addEventListener('contextmenu', (e) => {
+      if (!this.onStreamMenu || e.target.closest('input')) return;
+      e.preventDefault();
+      this.onStreamMenu(view, e);
+    });
     this.watching.set(key, view);
+    this.bindFocusTile(figure);
     this.tiles.append(figure);
+    // The Fullscreen control says what it does now (rc.3 F-21).
+    view.paintFull = () => {
+      const on = document.fullscreenElement === figure;
+      fullBtn.dataset.title = on ? 'Exit fullscreen' : 'Fullscreen';
+      fullBtn.setAttribute('aria-label', fullBtn.dataset.title);
+      fullBtn.setAttribute('aria-pressed', String(on));
+      paintHints(figure);
+    };
+    document.addEventListener('fullscreenchange', view.paintFull);
+    paintHints(figure);
+    this.paintChip(view);
     this.redraw();
     this.updateGameAudio(view, track, room);
-    const peer = view.peer = new Peer(this.store, channel, (error) => {
-      this.stopWatch(key);
-      this.report(error, channel);
-    });
-    video.onplaying = () => {
-      state.remove();
-      updateSpec();
+    const receive = (publication) => {
+      if (this.watching.get(key) !== view || view.stopping || view.peer || this.networkOffline) return;
+      view.publication = publication;
+      const peer = view.peer = new Peer(this.store, channel, (error) => {
+        if (this.watching.get(key) !== view || view.peer !== peer || view.stopping) return;
+        this.stopWatch(key);
+        this.report(error, channel);
+      });
+      video.onplaying = () => {
+        state.remove();
+        this.paintChip(view);
+      };
+      video.onresize = () => {
+        if (view.stats && video.videoWidth && video.videoHeight) {
+          view.stats.width = video.videoWidth;
+          view.stats.height = video.videoHeight;
+        }
+        this.paintChip(view);
+        if (!view.statsBox.hidden) this.paintViewStats(view);
+        this.fitStreams();
+      };
+      if (view.vfcSupported) {
+        const onFrame = () => {
+          if (this.watching.get(key) !== view || view.stopping) {
+            view.vfcHandle = null;
+            return;
+          }
+          view.vfcHandle = video.requestVideoFrameCallback(onFrame);
+          view.framesPresented = (view.framesPresented || 0) + 1;
+          view.lastPresentedAt = Date.now();
+        };
+        view.vfcHandle = video.requestVideoFrameCallback(onFrame);
+      }
+      // One sampler per stream: its chip, its stats panel and (when it is the
+      // visible stream) the statusline all read this stream's own numbers.
+      view.sampler = setInterval(() => this.sampleView(view), 1000);
+      peer.start([{ map: watchMap(publication), receive: (remote, receiver) => {
+        view.videoReceiver = receiver;
+        view.playoutMs = 50;
+        this.attach(video, remote);
+      } }], () => {
+        view.settled.done(true);
+        view.connected = true;
+        this.autoSound(view);
+      }).catch((error) => peer.fail(error));
     };
-    peer.start([{ map: watchMap(track), receive: (remote) => this.attach(video, remote) }]).catch((error) => peer.fail(error));
+    this.decodeState(track).then(problem => {
+      if (this.watching.get(key) !== view || view.stopping) return;
+      if (!problem) { receive(track); return; }
+      state.remove();
+      const mid = node('div','','decode-state');
+      const title = problem === 'unsupported' ? 'This device can’t play this stream.' : '4K AV1 is too heavy for this device';
+      mid.append(node('b',title),node('span',problem === 'unsupported' ? 'No ' + track.codec.toUpperCase() + ' decoder' : 'Software decoding would stutter.'));
+      const actions = node('div');
+      const light = room.tracks.find(t=>t.rendition_of===track.track && t.member_id===track.member_id && t.codec===track.codec && t.format?.height <= 1080);
+      if (problem === 'heavy' && light) actions.append(button('Watch at 1080p',()=>{ view.decodeOverlay = false; video.removeAttribute('poster'); mid.remove(); receive(light); figure.focus(); }));
+      if (problem === 'heavy') {
+        // The decoder's estimate is not the last word: the member may try the
+        // full stream anyway (a fast CPU often keeps up).
+        const anyway = button('Watch anyway', () => { view.decodeOverlay = false; video.removeAttribute('poster'); mid.remove(); receive(track); figure.focus(); });
+        if (light) anyway.classList.add('ghost');
+        actions.append(anyway);
+        const guidance = node('small', 'This device reports that software decoding at the source resolution would drop frames.');
+        guidance.hidden = true;
+        const why = button('Why?', () => {
+          guidance.hidden = !guidance.hidden;
+          why.setAttribute('aria-expanded', String(!guidance.hidden));
+        });
+        why.classList.add('why');
+        why.setAttribute('aria-expanded', 'false');
+        actions.append(why);
+        mid.append(actions, guidance);
+      } else mid.append(actions);
+      const callLine = node('small',this.call ? 'You’re still in ' + this.call.name + ' · ' : '');
+      const destination = this.call?.channel === channel ? 'the ' + room.name + ' call' : view.origin?.label || room.name;
+      const back = button('Back to ' + destination,()=>this.stopWatch(key,true));
+      back.className = 'back'; callLine.append(back); mid.append(callLine);
+      picture.append(mid); view.decodeOverlay = true; this.paintStills(); this.announce(title); mid.querySelector('button').focus();
+      // A heavy stream can still be watched (at 1080p or anyway), and that
+      // connection settles the original Watch; leaving settles it false.
+      if (problem === 'unsupported') view.settled.done(false);
+    });
+    return view.settled.promise;
+  }
+
+  async decodeState(track) {
+    if (!SUPPORTED_VIDEO_CODECS.includes(track.codec) || !codecs('video',track.codec).length) return 'unsupported';
+    if (track.codec !== 'av1' || !(track.format?.height >= 2160)) return null;
+    const info = await this.decoderInfo(track.codec,track.format);
+    if (info?.supported === false) return 'unsupported';
+    return info?.smooth === false && info.powerEfficient === false ? 'heavy' : null;
+  }
+
+  async decoderInfo(codec,format) {
+    try { return await navigator.mediaCapabilities?.decodingInfo({type:'webrtc',video:{
+      contentType:'video/' + codec.toUpperCase(),width:format.width,height:format.height,
+      framerate:format.fps || 60,bitrate:format.bitrate || 15000000}}); } catch { return null; }
+  }
+
+  async reportDecoders(call) {
+    const room = this.rooms.get(call?.channel);
+    const occupancy = room?.preview?.members.find(m => m.member_id === this.memberId)?.occupancy;
+    const client_id = this.clientId?.();
+    if (this.networkOffline || !call?.connected || !room?.streaming || !Number.isSafeInteger(occupancy) || !client_id || call.decoderReporting === occupancy) return;
+    call.decoderReporting = occupancy;
+    try {
+      const reports = await Promise.all(['av1','h264','vp9','vp8','h265'].map(async codec=>{
+        const info = await this.decoderInfo(codec,{width:2560,height:1440,fps:60});
+        return {codec,state:!codecs('video',codec).length || info?.supported === false ? 'unsupported' :
+          !info ? 'unknown' : info.powerEfficient ? 'hardware' : 'software'};
+      }));
+      if (this.call !== call || this.networkOffline) { call.decoderReporting = false; return; }
+      await this.store.host('streaming',{op:'report_decoders',channel:call.channel,occupancy,client_id,reports});
+    } catch { call.decoderReporting = false; }
+  }
+
+  // A stream's numbers from its own receiver, about once a second.
+  async sampleView(view) {
+    const pc = view.peer?.pc;
+    if (!pc || this.watching.get(view.key) !== view || view.stopping || view.samplingPc === pc) return;
+    view.samplingPc = pc;
+    let report;
+    try {
+      report = await pc.getStats().catch(() => null);
+    } finally {
+      if (view.samplingPc === pc) view.samplingPc = null;
+    }
+    if (!report || this.watching.get(view.key) !== view || view.stopping || view.peer?.pc !== pc) return;
+    recordReceiverSample(view, report, { blocked: this.blocked?.has?.(view.video) });
+    updateVideoPlayout(view);
+    if (!view.legId) {
+      this.nextLegSeq = (this.nextLegSeq || 0) + 1;
+      view.legId = 'leg-' + this.nextLegSeq;
+    }
+    const legId = view.legId;
+    const trace = view.trace;
+    if (this.legTraces) {
+      this.legTraces.set(legId, trace);
+      while (this.legTraces.size > 8) {
+        const oldest = this.legTraces.keys().next().value;
+        if (oldest === undefined) break;
+        this.legTraces.delete(oldest);
+      }
+    }
+    this.paintChip(view);
+    if (!view.statsBox.hidden) this.paintViewStats(view);
+  }
+
+  getDiagnosticTraces() {
+    const out = {};
+    for (const [legId, entries] of this.legTraces || []) {
+      out[legId] = entries.map((e) => ({ ...e }));
+    }
+    return out;
+  }
+
+  // A watched stream's menu (its right-click, rc.8): pop out, focus,
+  // fullscreen, its sound and stop, the controls its picture offers.
+  streamMenu(view) {
+    const control = (id) => view.figure.querySelector('[data-stream-action="' + id + '"]');
+    const entries = [];
+    const pop = control('pop');
+    if (pop && !pop.disabled) entries.push({ symbol: 'pip', label: document.pictureInPictureElement === view.video ? 'Back from pop-out' : 'Pop out', key: 'pop', run: () => pop.click() });
+    const leads = this.stageView !== 'grid' && (this.focusTile === view.figure || this.stage.dataset.streamCount === '1');
+    if (!leads) entries.push({ symbol: 'focus', label: 'Focus', key: 'focus', run: () => { this.focusTile = view.figure; this.setStageView('stream'); } });
+    const full = document.fullscreenElement === view.figure;
+    entries.push({ symbol: 'max', label: full ? 'Exit fullscreen' : 'Fullscreen', key: 'full', run: () => control('full')?.click() });
+    if (view.gameTrack) {
+      const on = this.game?.view === view;
+      entries.push({ symbol: on ? 'volx' : 'vol', label: on ? 'Mute stream audio' : 'Play stream audio', key: 'audio', run: () => this.toggleGame(view) });
+    }
+    entries.push('sep', { symbol: 'x', label: 'Stop watching', key: 'stop', run: () => this.stopWatch(view.key, true) });
+    return entries;
+  }
+
+  paintChip(view) {
+    const s = view.stats;
+    const publication = view.publication || view.track;
+    // Prefer live decoded video dimensions over cached stats; never fabricate
+    // decoded dimensions or measured FPS from source rendition metadata.
+    const width = view.video?.videoWidth || s?.width || 0;
+    const height = view.video?.videoHeight || s?.height || 0;
+    const fps = Number.isFinite(s?.fps) ? s.fps : null;
+    const codec = s?.codec || String(publication?.codec || '').toUpperCase();
+    const full = [codec, width && height ? width + '×' + height : '', fps != null ? fps + ' fps' : '', s?.mbps != null ? s.mbps.toFixed(1) + ' Mbps' : ''].filter(Boolean).join(' · ');
+    const tier = height >= 2160 ? '4K' : height >= 1440 ? '1440p' : height ? height + 'p' : '';
+    const shortTier = tier ? (fps != null ? (fps === 0 ? tier + ' · 0 fps' : tier + fps) : tier) : (fps != null ? fps + ' fps' : '');
+    const short = [codec, shortTier].filter(Boolean).join(' · ');
+    if (view.full.textContent !== full) view.full.textContent = full;
+    if (view.short.textContent !== short) view.short.textContent = short;
+    const duo = [codec, tier, fps != null ? fps + ' fps' : ''].filter(Boolean).join(' · ');
+    if (view.duoQuality.textContent !== duo) view.duoQuality.textContent = duo;
+    view.chip.hidden = !full;
+    view.dot.hidden = s?.hw == null && !s?.sustainedFreeze;
+    view.dot.classList.toggle('amber', s?.hw === false || s?.sustainedFreeze === true);
+    const label = 'Stream quality: ' + full + (s?.hw === true ? ', hardware decode' : s?.hw === false ? ', software or limited decode' : '') + (s?.limitingReason ? ', ' + s.limitingReason : '') + '. Open stats';
+    if (view.chip.getAttribute('aria-label') !== label) view.chip.setAttribute('aria-label', label);
+    // The tooltip names the current Stats key, also right after a rebind.
+    const key = shortcutLabel('stream-stats');
+    const title = 'Stream quality and stats' + (key ? ' (' + key + ')' : '');
+    if (view.chip.title !== title) view.chip.title = title;
+  }
+
+  paintViewStats(view) {
+    const s = view.stats || {};
+    const fmtAgo = (ms) => ms == null ? null : (ms / 1000).toFixed(1) + 's ago';
+    const lastFrame = s.msSinceDecoded != null
+      ? fmtAgo(s.msSinceDecoded) + (s.msSincePresented != null ? ' (shown ' + fmtAgo(s.msSincePresented) + ')' : '')
+      : (s.playbackState === 'startup' ? 'none yet' : null);
+    const lossDisplay = s.recentLoss != null ? s.recentLoss : s.loss;
+    const rows = [
+      ['codec', s.codec ? s.codec + (s.hw === true ? ' · hw decode' : s.hw === false ? ' · software or limited' : '') : null],
+      ['received', s.width && s.height ? s.width + '×' + s.height : null],
+      ['frame rate', s.fps != null ? s.fps + (s.sourceFps ? ' / ' + s.sourceFps : '') + ' fps' : (s.sourceFps ? '— / ' + s.sourceFps + ' fps' : null), !s.sustainedFreeze && s.fps != null && s.sourceFps && s.fps >= s.sourceFps * 0.95],
+      ['last frame', lastFrame, !s.sustainedFreeze && s.msSinceDecoded != null && s.msSinceDecoded < 1000],
+      ['bitrate', s.mbps != null ? s.mbps.toFixed(1) + ' Mbps' : null],
+      ['jitter buffer', s.buffer != null ? s.buffer + ' ms' : null],
+      ['dropped · freezes', s.dropped != null || s.freezes != null ? (s.dropped ?? '—') + ' · ' + (s.freezes ?? '—') + (s.freezes > 0 && s.freezesDur > 0 ? ` (${s.freezesDur.toFixed(1)}s)` : '') : null, !s.sustainedFreeze && s.dropped === 0],
+      ['keyframes', s.keyFrames != null ? String(s.keyFrames) : null],
+      ['packet loss', lossDisplay != null ? lossDisplay.toFixed(2) + ' %' : null, lossDisplay === 0],
+      ['path', s.path],
+    ];
+    if (s.playbackState && s.playbackState !== 'active') rows.push(['state', s.playbackState]);
+    if (s.limitingReason) rows.push(['limiting', s.limitingReason]);
+    const list = node('div', '', 'kv');
+    for (const [label, value, good] of rows) list.append(node('span', label), node('b', value ?? '—', good ? 'g' : ''));
+    view.statsBox.replaceChildren(list);
   }
 
   updateGameAudio(view, live, room) {
     view.track = live;
-    const gameTrack = room.tracks.find((t) => t.track === live.game_audio_track &&
+    if (view.publication && view.publication.track !== live.track) {
+      const rendition = room.tracks.find((t) => t.track === view.publication.track && t.kind === 'video' && t.member_id === live.member_id);
+      view.publication = rendition || live;
+    } else {
+      view.publication = live;
+    }
+    view.paintWho(live);
+    const gameTrack = live.member_id !== this.memberId && room.tracks.find((t) => t.track === live.game_audio_track &&
       t.kind === 'audio' && t.audio_kind === 'game' && t.codec === 'opus' && t.member_id === live.member_id);
     const key = gameTrack && publicationKey(view.channel, gameTrack);
-    if (this.game?.view === view && this.game.key !== key) this.stopGame();
+    const follow = this.game?.view === view && this.game.key !== key;
+    if (follow) this.stopGame();
     view.gameTrack = gameTrack;
-    view.game.hidden = !gameTrack;
-    if (view.volWrap) view.volWrap.hidden = !gameTrack;
-    const active = this.game?.view === view;
-    view.game.setAttribute('aria-pressed', String(active));
-    view.game.classList.toggle('is-active', active);
+    if (follow && gameTrack) this.toggleGame(view);
+    else this.autoSound(view);
+    // A stream without its own audio has no volume to set.
+    view.volumeBox.hidden = !gameTrack;
+    view.figure.classList.toggle('has-audio', !!gameTrack);
+    this.paintSpeaker(view);
+  }
+
+  // A stream's own sound plays with its picture (Watch is the gesture),
+  // also when its sound is published after the picture (rc.8), unless the
+  // viewer chose otherwise or already hears another stream's. That happens
+  // once, when it is ready to sound: if another stream has the game audio
+  // then, the chance is used up all the same, so it never comes on later
+  // by itself (when that other stream is muted or stops).
+  autoSound(view) {
+    if (!view.autoSound || !view.connected || !view.gameTrack || view.stopping || this.networkOffline || !this.watching.has(view.key)) return;
+    view.autoSound = false;
+    if (!this.game) this.toggleGame(view);
+  }
+
+  streamVolumes() {
+    try { return JSON.parse(localStorage.getItem('noise.web.streamVolumes.v1') || '{}') || {}; } catch { return {}; }
+  }
+  streamVolumeOf(memberId) {
+    const pct = this.streamVolumes()[memberId];
+    return Number.isInteger(pct) && pct >= 0 && pct <= 100 ? pct : null;
+  }
+  rememberStreamVolume(memberId, pct) {
+    if (!Number.isInteger(pct) || pct < 0 || pct > 100) return;
+    try { localStorage.setItem('noise.web.streamVolumes.v1', JSON.stringify({ ...this.streamVolumes(), [memberId]: pct })); } catch {}
+  }
+
+  paintSpeaker(view) {
+    const on = this.game?.view === view;
+    view.soundBtn.hidden = !(on && this.blocked.has(this.game.audio));
+    // Click for sound used from the keyboard: focus stays on the picture's sound.
+    if (view.soundBtn.hidden && document.activeElement === view.soundBtn) view.speaker.focus({ preventScroll: true });
+    view.speaker.replaceChildren(svgIcon(on ? 'vol' : 'volx', 'xs'),node('span',on ? 'Game audio on · Mute' : 'Listen to game','game-label'));
+    view.speaker.setAttribute('aria-pressed', String(on));
+    view.speaker.setAttribute('aria-label', on ? 'Mute ' + view.name + '’s stream' : 'Play ' + view.name + '’s stream audio');
+    view.speaker.title = on ? 'Mute game audio' : 'Listen to game';
   }
 
   toggleGame(view) {
     const already = this.game?.view === view;
     this.stopGame();
-    if (already || !view.gameTrack || !this.watching.has(view.key)) return;
+    if (already || this.networkOffline || view.stopping || !view.gameTrack || !this.watching.has(view.key)) return;
     const audio = node('audio');
     audio.dataset.source = 'game';
+    audio.muted = !!this.deafened;
     this.outputs.append(audio);
     const peer = new Peer(this.store, view.channel, (error) => {
+      if (this.game?.peer !== peer) return;
       this.stopGame();
       this.report(error, view.channel);
     });
     this.game = { view, key: publicationKey(view.channel, view.gameTrack), audio, peer };
-    view.game.replaceChildren(svgIcon('volume-2'), node('span', 'Mute game'));
-    view.game.setAttribute('aria-pressed', 'true');
-    view.game.classList.add('is-active');
+    audio.volume = this.duckedGameVolume(view);
+    this.paintSpeaker(view);
     peer.start([{ map: watchMap(view.gameTrack), receive: (track) => this.attach(audio, track) }]).catch((error) => peer.fail(error));
   }
 
@@ -2205,15 +5421,123 @@ export class RoomMedia {
     this.game = null;
     peer.close();
     this.discard(audio);
-    view.game.replaceChildren(svgIcon('volume-2'), node('span', 'Listen to game'));
-    view.game.setAttribute('aria-pressed', 'false');
-    view.game.classList.remove('is-active');
+    this.paintSpeaker(view);
   }
 
-  stopWatch(key) {
+  clearEnded() {
+    clearTimeout(this.endedTimer);
+    this.ended?.el.remove();
+    this.ended = null;
+  }
+
+  // A stream still watched in another room once `view` stops, unless you
+  // are in `view`'s room's call (you stay on its stage).
+  watchedElsewhere(view) {
+    if (this.call?.channel === view.channel) return null;
+    return [...this.watching.values()].find((other) => other !== view && other.channel !== view.channel) ?? null;
+  }
+
+  // The room whose stage shows once `view` stops (as returnFromWatch
+  // decides), or null when it goes back to a chat: the phone layout leaves
+  // its fullscreen first when no watched stream would be on that stage.
+  stageAfterStop(view) {
+    if (this.selectedRoom !== view.channel) return this.selectedRoom ?? null;
+    if (this.activeViews(view.channel).some((other) => other !== view)) return view.channel;
+    const other = this.watchedElsewhere(view);
+    if (other) return other.channel;
+    return this.call?.channel === view.channel || !view.origin ? view.channel : null;
+  }
+
+  returnFromWatch(view) {
+    if (this.selectedRoom !== view.channel || this.activeViews(view.channel).length) return;
+    // Two streams in two rooms (WP13): the other one's stage shows.
+    const other = this.watchedElsewhere(view);
+    if (other) { this.openRoom?.(other.channel); return; }
+    if (this.call?.channel !== view.channel && view.origin) this.restoreOrigin?.(view.origin);
+    if (this.selectedRoom !== view.channel) return;
+    if (this.call?.channel !== view.channel) this.showJoin(view.channel);
+    (this.joinArea.querySelector('.join-prompt [aria-checked=true]') || this.participants.querySelector('.tile-watch') || this.stage).focus({preventScroll:true});
+  }
+
+  // The stream stopped while it was on screen: its last picture stays,
+  // darkened, under the notice for five seconds, then the viewer goes back
+  // where they pressed Watch (or stays in their call).
+  streamEnded(view) {
+    const visible = this.selectedRoom === view.channel && !this.life.signal.aborted && !view.figure.hidden;
+    let still = null;
+    if (visible && view.video.videoWidth) {
+      still = node('canvas', '', 'ended-frame');
+      still.width = Math.min(1280, view.video.videoWidth);
+      still.height = Math.round(still.width * view.video.videoHeight / view.video.videoWidth);
+      try { still.getContext('2d').drawImage(view.video, 0, 0, still.width, still.height); } catch { still = null; }
+    }
+    const stopped = this.stopWatch(view.key);
+    if (this.watching.get(view.key) === view) stopped.then(() => this.endedNotice(view, visible, still));
+    else this.endedNotice(view, visible, still);
+  }
+
+  endedNotice(view, visible, still) {
+    if (this.life?.signal?.aborted || !visible || this.selectedRoom !== view.channel || this.activeViews(view.channel).length) return;
+    // Another stream of the watch session still on in another room: its
+    // stage takes over at once, as when one is stopped (WP13).
+    if (this.watchedElsewhere(view)) {
+      this.announce(view.name + ' stopped streaming');
+      this.returnFromWatch(view);
+      return;
+    }
+    this.clearEnded();
+    const room = this.rooms.get(view.channel);
+    const destination = this.call?.channel === view.channel ? 'the ' + (room?.name || 'voice') + ' call' : view.origin?.label || room?.name || 'the room';
+    const finish = () => { this.clearEnded(); this.drawStage(); this.returnFromWatch(view); };
+    const el = node('figure', '', 'media-tile stream-ended');
+    const picture = node('div', '', 'stream-picture stv');
+    if (still) picture.append(still);
+    // Announced once, by the call's announcer below; the notice itself is
+    // not a second live region.
+    const mid = node('div', '', 'mid');
+    const back = button('Back to ' + destination, finish);
+    back.dataset.action = 'ended-back';
+    mid.append(node('b', view.name + ' stopped streaming'), document.createTextNode('You watched for ' + formatDuration(Date.now() - view.started)), back);
+    picture.append(mid);
+    el.append(picture);
+    this.ended = { channel: view.channel, el };
+    this.tiles.append(el);
+    this.drawStage();
+    back.focus();
+    this.announce(view.name + ' stopped streaming');
+    this.endedTimer = setTimeout(finish, 5000);
+  }
+
+  // Before a watched stream's tile goes, beforeStopWatch (the phone layout)
+  // may ask for a moment (a promise): a fullscreen that would show nothing
+  // once it goes is left first, so no frame shows an empty fullscreen. The
+  // promise resolves as soon as that fullscreen is gone, however it ends
+  // (the exit tried again while the browser refuses it, then waited for),
+  // so the tile and its stream stay until then; a second stop meanwhile
+  // waits too.
+  // Resolves once the tile has gone. `restore`: a stop by the viewer, who
+  // then goes back where they pressed Watch (returnFromWatch).
+  stopWatch(key, restore = false) {
     const view = this.watching.get(key);
-    if (!view) return;
-    if (view.statsTimer) { clearInterval(view.statsTimer); view.statsTimer = null; }
+    if (!view) return Promise.resolve();
+    if (view.stopping) return view.stopping;
+    const first = this.beforeStopWatch?.(view);
+    if (first) {
+      view.stopping = Promise.resolve(first).catch(() => {}).then(() => this.finishStopWatch(key, view, restore));
+      return view.stopping;
+    }
+    this.finishStopWatch(key, view, restore);
+    return Promise.resolve();
+  }
+
+  finishStopWatch(key, view, restore = false) {
+    if (this.watching.get(key) !== view) return;
+    view.settled.done(false);
+    clearInterval(view.sampler);
+    if (view.vfcHandle != null) view.video?.cancelVideoFrameCallback?.(view.vfcHandle);
+    view.vfcHandle = null;
+    document.removeEventListener('keydown', view.statsEscape);
+    document.removeEventListener('fullscreenchange', view.paintFull);
     this.watching.delete(key);
     if (this.game?.view === view) this.stopGame();
     view.peer?.close();
@@ -2221,9 +5545,11 @@ export class RoomMedia {
     view.figure.remove();
     if (!this.activeViews(this.selectedRoom).length && this.theater) this.setTheater(false);
     this.redraw();
+    if (restore) this.returnFromWatch(view);
   }
 
   removeRoom(channel) {
+    if (this.prompt?.channel === channel) this.dismissJoin();
     this.rooms.get(channel)?.controls.replaceChildren();
     this.rooms.delete(channel);
     if (this.call?.channel === channel) this.endCall();
@@ -2234,10 +5560,32 @@ export class RoomMedia {
   retainRooms(ids) {
     const allowed = new Set(ids);
     for (const channel of this.rooms.keys()) if (!allowed.has(channel)) this.removeRoom(channel);
+    if (this.interruptedCall && !allowed.has(this.interruptedCall.channel)) {
+      this.interruptedCall = null;
+      this.drawIssue();
+      this.drawRejoinBar();
+    }
   }
 
   reset() {
+    clearInterval(this.stateClock);
+    clearTimeout(this.offlineGraceTimer);
+    this.offlineGraceTimer = null;
+    this.networkOffline = false;
+    this.hostDown = false;
+    this.screenShare?.setNetworkOffline?.(false);
+    this.interruptedCall = null;
+    this.dismissJoin();
+    this.clearEnded();
+    this.stopStills();
+    this.stillPublisher?.stop();
+    this.stillPublisher = null;
+    this.legTraces?.clear();
     this.retainRooms([]);
+    if (this.call) this.endCall();
+    for (const key of [...this.watching.keys()]) this.stopWatch(key);
+    this.stopGame();
+    this.drawRejoinBar();
     this.notice.textContent = '';
   }
 

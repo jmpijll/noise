@@ -14,7 +14,7 @@ param(
     [string]$RtcIp,
     [int]$SampleMs = 2500,
     [int]$CloseTimeoutMs = 12000,
-    [ValidateSet('', 'remove_member', 'sign_out', 'skip')][string]$RevokeMode = '',
+    [ValidateSet('', 'kick_member', 'sign_out', 'skip')][string]$RevokeMode = '',
     [switch]$NativeAv1,
     [switch]$LiveNativeShare,
     [switch]$CodecFallback,

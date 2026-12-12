@@ -24,6 +24,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 
 use crate::native_video::decoder::PresentationSink;
+use crate::native_video::decoder::presentation::{compare_u16_id, u16_circular_diff};
 
 use super::pool::{self, PoolTelemetry, VerifiedSinkTarget, WindowPool};
 use super::{Times, checked_marker, micros};
@@ -609,20 +610,6 @@ fn summarize_samples(
         },
         slots: [left_events, right_events],
     }
-}
-
-fn compare_u16_id(prev: u16, curr: u16) -> Ordering {
-    if curr == prev {
-        Ordering::Equal
-    } else if curr.wrapping_sub(prev) < 0x8000 {
-        Ordering::Greater
-    } else {
-        Ordering::Less
-    }
-}
-
-fn u16_circular_diff(a: u16, b: u16) -> u16 {
-    a.wrapping_sub(b).min(b.wrapping_sub(a))
 }
 
 #[cfg(test)]

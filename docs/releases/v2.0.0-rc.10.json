@@ -1,0 +1,36 @@
+{
+  "label": "PUBLIC PLAYTEST   /   RC10",
+  "headline": "More game. Less clutter.",
+  "cards": [
+    [
+      "STREAMING",
+      "Steadier screen sharing",
+      "Fewer rapid quality changes. Your local preview pauses out of view. Stream stats wrap to fit, with the capture path shown."
+    ],
+    [
+      "VOICE INVITES",
+      "One ping. A way back.",
+      "Voice invites stay in DMs. Close the popup and join later while the invitation is still active."
+    ],
+    [
+      "PROFILES",
+      "In motion",
+      "GIF avatars and four gradient themes. Two move softly. Motion is optional."
+    ],
+    [
+      "SOUND",
+      "Subtle cues",
+      "Share, invite and copy cues. Mute them separately from voice sounds."
+    ],
+    [
+      "WORKSPACE",
+      "A cleaner room",
+      "Full server icons, smooth row highlights, matching LIVE and WATCH tags. Click pickers again to close. No duplicate roles or extra chat label."
+    ],
+    [
+      "SETTINGS",
+      "Your call",
+      "Shortcut hints and the bottom stats bar start hidden. Turn them on in Accessibility and Developer settings."
+    ]
+  ]
+}

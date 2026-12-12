@@ -28,7 +28,7 @@ async fn join(login: &Login, channel: i64, role: Value) -> Result<Peer> {
         .as_i64()
         .context("missing voice participant ID")?;
     let mut role = role;
-    if who["media_audio_sources"] == true && role["kind"] == "audio" {
+    if role["kind"] == "audio" {
         role["audio_source"] = json!(noise_relay::rtc::AudioSource::Microphone);
     }
     member_request(

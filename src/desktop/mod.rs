@@ -5,15 +5,36 @@
 //! Mute/Deafen hooks, Windows system tray, dark DWM titlebar, single-instance lock,
 //! persistent WebView2 profile, and pure-Rust GitHub Releases update checks.
 
+pub mod caption;
+mod caption_window;
+pub mod ducking;
+pub mod host_state;
+mod frames;
+mod fullscreen;
+mod gateway;
 pub mod config;
+pub mod game_follow;
 pub mod hotkeys;
 pub mod icon;
+pub mod log;
 mod native_share;
+mod notify;
+mod overlay;
+mod placement;
+mod session_store;
+pub mod reachability;
+mod servers;
+mod share_sources;
+mod streaming;
 pub mod updater;
+mod watchdog;
 
 use std::{
     borrow::Cow,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use serde::Deserialize;
@@ -23,15 +44,15 @@ use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     platform::windows::WindowExtWindows,
-    window::{Icon as WindowIcon, WindowBuilder},
+    window::{Icon as WindowIcon, Window, WindowBuilder},
 };
 use tray_icon::{
     Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
 };
 use wry::{
-    NewWindowResponse, PermissionKind, PermissionResponse, WebContext, WebViewBuilder,
-    WebViewBuilderExtWindows, http,
+    NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebContext,
+    WebViewBuilder, WebViewBuilderExtWindows, http,
 };
 
 use crate::desktop::{
@@ -40,42 +61,108 @@ use crate::desktop::{
     icon::render_noise_icon_rgba,
 };
 
+/// Noise for Windows' version: a release candidate says so (2.0.0-rc.3;
+/// `[package.metadata.noise] desktop_prerelease` in Cargo.toml).
+pub const VERSION: &str = env!("NOISE_DESKTOP_VERSION");
+
 const LAUNCHER_URL: &str = "http://noise.localhost/";
 const LAUNCHER_HTML: &str = include_str!("launcher.html");
+/// Every page keeps running while hidden (an open server stays online, in
+/// voice too): no timer throttling, backgrounding or occlusion.
+const BROWSER_ARGS: &str = "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --autoplay-policy=no-user-gesture-required";
 
 const BRIDGE_JS: &str = r#"(function () {
   if (window.__noiseDesktop) return;
   let nextId = 1;
+  const docToken = Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
   const pending = new Map();
   function invoke(cmd, payload) {
     return new Promise((resolve, reject) => {
       const id = nextId++;
       pending.set(id, { resolve, reject });
       try {
-        window.ipc.postMessage(JSON.stringify({ id, cmd, payload: payload || {} }));
+        window.ipc.postMessage(JSON.stringify({ id, doc: docToken, cmd, payload: payload || {} }));
       } catch (err) {
         pending.delete(id);
         reject(err);
       }
     });
   }
+  // Sensitive native actions (source picker, global key capture, opening an
+  // external browser link) require a click or key press in the top-level page
+  // (the app checks the page's origin, document and window state again).
+  function gesture(cmd, payload, why) {
+    if (window !== window.top || !(navigator.userActivation && navigator.userActivation.isActive)) {
+      return Promise.reject(new Error(why || 'Open the picker from a click'));
+    }
+    return invoke(cmd, payload);
+  }
   window.__noiseDesktop = {
     platform: 'windows',
+    gatewayRetry: true,
     invoke,
     getState: () => invoke('getState'),
     startNativeShare: (opts) => invoke('startNativeShare', opts),
-    stopNativeShare: () => invoke('stopNativeShare'),
+    stopNativeShare: (opts) => invoke('stopNativeShare', opts),
+    openSharePicker: () => gesture('openSharePicker', {}),
+    listShareSources: (pickerId) => invoke('listShareSources', { pickerId }),
+    selectShareSource: (pickerId, id) => gesture('selectShareSource', { pickerId, id }),
+    closeSharePicker: (pickerId) => invoke('closeSharePicker', { pickerId }),
+    updateNativeShare: (opts) => invoke('updateNativeShare', opts),
+    cancelShareUpdate: (opts) => invoke('cancelShareUpdate', opts),
+    // The page's session ended in place (sign-out, a lost room): the app
+    // retires its pickers, handles, frame operations and share, or only the
+    // selections when the named share (`keepShareId`) stays live.
+    retireShares: (opts) => invoke('retireNativeShares', opts),
     setPrefs: (prefs) => invoke('setPrefs', prefs),
+    // The page's sign-in for this server, kept across restarts (DPAPI).
+    saveSession: (session) => invoke('saveSession', { session: JSON.stringify(session || {}) }),
+    loadSession: () => invoke('loadSession').then((s) => (s ? JSON.parse(s) : null)),
+    clearSession: () => invoke('clearSession'),
     openLauncher: () => invoke('openLauncher'),
     openServer: (url, name) => invoke('openServer', { url, name }),
     removeServer: (url) => invoke('removeServer', { url }),
-    capturePttKey: () => invoke('capturePttKey'),
+    capturePttKey: () => gesture('capturePttKey', {}, 'Start key capture from a click'),
+    // Whether the app's push to talk key is physically down now (the app
+    // also brings its own held state in line).
+    pttKeyDown: () => invoke('pttKeyState'),
+    // A global mute or deafen combination ({ vk, mods, label }); rejects
+    // "Cancelled" on Escape. `setPrefs` takes it as muteVk/muteMods or
+    // deafenVk/deafenMods and rejects a binding the app refuses.
+    captureHotkey: (opts) => gesture('captureHotkey', opts || {}, 'Start key capture from a click'),
+    cancelCaptureHotkey: () => invoke('cancelCapturePttKey'),
     checkUpdates: () => invoke('checkUpdates'),
-    openExternal: (url) => invoke('openExternal', { url }),
+    openExternal: (url) => gesture('openExternal', { url }, 'Open links from a click'),
+    reachabilityProbe: (accepted) => invoke('reachabilityProbe', accepted),
+    reportGameOverlay: (payload) => {
+      if (window !== window.top) return;
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'reportGameOverlay', payload })); } catch {}
+    },
     reportVoiceState: (state) => {
       try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'reportVoiceState', payload: state || {} })); } catch {}
     },
-    __resolve(id, ok, value) {
+    // The app's push to talk ({ ptt: pressed }), mute or deafen key
+    // ({ action: 'toggle-mute' | 'toggle-deafen' }) pressed in this page
+    // while another open server is in voice: the app's hook does not see
+    // keys while Noise is in front, so the page hands them on.
+    voiceKey: (key) => {
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'voiceKey', payload: key || {} })); } catch {}
+    },
+    // The page's unread counts ({ dms, mentions }), for the server rail of
+    // the other open servers (`noise-desktop-servers`).
+    reportUnread: (counts) => {
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'reportUnread', payload: counts || {} })); } catch {}
+    },
+    // A Noise-branded Windows notification ({ title, body, channelId }); a
+    // click shows Noise and fires `noise-desktop-notification` with channelId.
+    notify: (note) => {
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'notify', payload: note || {} })); } catch {}
+    },
+    setRemoteSpeech: (active) => {
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'setRemoteSpeech', payload: { active: active === true } })); } catch {}
+    },
+    __resolve(id, ok, value, doc) {
+      if (doc !== undefined && doc !== docToken) return;
       const entry = pending.get(id);
       if (!entry) return;
       pending.delete(id);
@@ -83,50 +170,189 @@ const BRIDGE_JS: &str = r#"(function () {
       else entry.reject(new Error(typeof value === 'string' ? value : 'Desktop command failed'));
     },
   };
+  // A blocking script dialog stops the page's script, and with it the
+  // app's liveness check: the app hears when one opens and closes.
+  for (const name of ['alert', 'confirm', 'prompt']) {
+    const real = window[name];
+    if (typeof real !== 'function') continue;
+    const note = (open) => {
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'scriptDialog', payload: { open } })); } catch {}
+    };
+    window[name] = function (...args) {
+      note(true);
+      try { return real.apply(this, args); } finally { note(false); }
+    };
+  }
 })();"#;
 
 #[derive(Debug)]
 enum UserEvent {
-    Ipc { origin_url: String, body: String },
-    IpcReply { id: u64, ok: bool, value: Value },
-    ShareStatus { id: u64, state: &'static str },
-    ShareExit(u64),
+    /// A message from page `page` (`servers.rs`: an open server, or the
+    /// launcher).
+    Ipc { page: u64, origin_url: String, body: String },
+    IpcReply { id: u64, doc_gen: u64, doc_token: Option<String>, ok: bool, value: Value },
+    /// v1 streaming bridge (WP8): a line from a share's helper, its exit,
+    /// a host write's outcome, a finished catalogue listing, and the
+    /// encoder capability probe.
+    ShareHelper { token: u64, line: crate::share_bridge::HelperLine },
+    ShareHelperExit(u64),
+    /// A write to a v1 helper's stdin failed (WP14 item 26).
+    ShareHelperWriteFailed(u64),
+    ShareWrite { token: u64, update: Option<u64>, outcome: crate::share_bridge::WriteOutcome },
+    ShareSources {
+        doc: crate::share_bridge::Document,
+        sources: Vec<crate::share_bridge::NativeSource<share_sources::SourceKey>>,
+    },
+    /// A direct child frame of the top-level page was created, posted a
+    /// message from its document `doc`, or lost that document (navigation,
+    /// or the frame was destroyed). See `frames.rs`.
+    FrameCreated { key: u64 },
+    FrameMessage { key: u64, doc: u64, source: String, body: String },
+    FrameGone { key: u64, doc: u64, destroyed: bool },
+    ShareCaps(Option<crate::share_bridge::Caps>),
+    /// The host presence probe for a v1 start: streaming v1 advertised,
+    /// and the host's native endpoint.
+    ShareHost { token: u64, streaming: bool, endpoint: native_share::NativeEndpoint },
+    /// Periodic game-follow scan trigger while a native window share is live.
+    ShareFollowTick,
+    /// Finished background window/process scan for game-follow.
+    ShareFollowScanned {
+        token: u64,
+        windows: Vec<game_follow::WindowInfo>,
+        game_alive: bool,
+    },
     Hotkey(HotkeyEvent),
     TrayShow,
     TrayToggleMute,
     TrayToggleDeafen,
+    TrayStopSharing,
     TraySwitchServer,
     TrayExit,
+    /// A top-level navigation started (WebView2 NavigationStarting) or the
+    /// new document committed (ContentLoading): the native titlebar returns
+    /// until the page asks for custom chrome (`captionStyle`). Pages that
+    /// never ask (the launcher, older Noise servers) keep the native titlebar.
+    NavigationStarted(u64),
+    /// A top-level navigation finished (WebView2 NavigationCompleted). A page
+    /// that survived a cancelled navigation is asked to resend its style.
+    NavigationFinished(u64),
+    /// The page entered or left element fullscreen (WebView2
+    /// ContainsFullScreenElementChanged).
+    FullScreenElement { page: u64, full: bool },
+    /// Alt+Space in the page (first press, Noise in front).
+    SystemMenu,
+    /// Fit the fullscreen window to its monitor again (after a move, resize
+    /// or DPI change; queued so it runs after tao's own handling).
+    RefitFullscreen,
+    /// The display resolution or layout changed (WM_DISPLAYCHANGE), which
+    /// can come without a move, resize or DPI event.
+    DisplayChanged,
+    /// A WebView2 process failed; only browser / main-renderer failures clear
+    /// remote speech (`WebViewFailureKind::clears_remote_speech`).
+    WebViewProcessFailed { page: u64, kind: ducking::WebViewFailureKind },
+    /// A Noise notification was clicked (F-10).
+    NotificationClicked,
+    /// The WebView liveness check is due (`watchdog::TICK`); sent then.
+    WatchdogTick(std::time::Instant),
+    /// A spaced-out recovery reload of `page` is due (its number; a newer
+    /// navigation or reload of that page makes it stale).
+    DelayedReload { page: u64, generation: u64 },
+    /// The person chose to restart Noise after it gave up restarting itself.
+    RestartRequested,
+    /// A server page's main document finished loading (WebView2
+    /// NavigationCompleted): its HTTP status (0 without one), IsSuccess and
+    /// WebErrorStatus (`gateway::classify`).
+    MainDocumentLoaded { page: u64, status: u16, success: bool, web_error: i32 },
+    /// The check that Noise started in `page`'s document `generation`
+    /// (`gateway::APP_PROBE`).
+    AppProbed { page: u64, generation: u64, started: Option<bool> },
+    /// An automatic retry of `page`'s failed load is due (stale once the
+    /// page navigated).
+    GatewayRetry { page: u64, generation: u64 },
+    /// The page answered liveness beat `seq`.
+    WatchdogAnswered { page: u64, seq: u64 },
+    /// Voice moved away from `page` (its document `doc_gen`) a while ago:
+    /// it should have left its call by now.
+    LeaveVoiceCheck { page: u64, doc_gen: u64 },
+    /// The audio ducking worker acknowledged (or rejected) an in-flight
+    /// `setPrefs({ duckPercent })` apply.
+    PrefsDuckApplied {
+        id: u64,
+        doc_gen: u64,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Deserialize)]
 struct IpcMessage {
     #[serde(default)]
     id: u64,
+    #[serde(default)]
+    doc: Option<String>,
     cmd: String,
     #[serde(default)]
     payload: Value,
 }
 
 pub fn run() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // A restart after a stalled WebView (F-04): the old instance may still be
+    // shutting down and holding the single-instance lock.
+    let relaunched = match args.iter().position(|a| a == "--relaunch-after") {
+        Some(at) => {
+            args.drain(at..(at + 2).min(args.len()));
+            true
+        }
+        None => false,
+    };
+    // Automatic restarts so far (Unix seconds), for the restart cap.
+    let restarts = match args.iter().position(|a| a == "--restart-history") {
+        Some(at) => {
+            let raw = args.get(at + 1).cloned().unwrap_or_default();
+            args.drain(at..(at + 2).min(args.len()));
+            watchdog::parse_history(&raw)
+        }
+        None => Vec::new(),
+    };
+    // The build's self-check (desktop/build.ps1). Read-only: it never
+    // creates, repairs or replaces the settings file (RC9 audit 6), and a
+    // file that cannot be read or is damaged fails the check.
     if args.iter().any(|a| a == "--check-config") {
-        let cfg = DesktopConfig::load();
         let rgba = render_noise_icon_rgba(32);
         assert_eq!(rgba.len(), 32 * 32 * 4);
         assert!(normalize_server_url("noise.example.com").is_some());
-        println!(
-            "noise-desktop ok version={} servers={}",
-            env!("CARGO_PKG_VERSION"),
-            cfg.servers.len()
-        );
+        let path = config::config_path();
+        let (settings, servers) = match DesktopConfig::read_from(&path) {
+            Ok(cfg) => ("ok", cfg.servers.len()),
+            Err(config::ReadError::Missing) => ("missing", 0),
+            Err(config::ReadError::Unreadable(e)) => {
+                eprintln!("noise-desktop settings unreadable: {}: {e}", path.display());
+                std::process::exit(2);
+            }
+            Err(config::ReadError::Malformed { error, .. }) => {
+                eprintln!("noise-desktop settings damaged: {}: {error}", path.display());
+                std::process::exit(2);
+            }
+        };
+        println!("noise-desktop ok version={VERSION} servers={servers} settings={settings}");
         return;
     }
 
-    let _instance_guard = match acquire_single_instance() {
+    // Opened before the lock and held by the running instance, so a show
+    // request left by a later launch outlives that launch.
+    let show_pending = ShowPending::open();
+    let mut lock = acquire_single_instance();
+    if relaunched {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while lock.is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            lock = acquire_single_instance();
+        }
+    }
+    let _instance_guard = match lock {
         Some(g) => g,
         None => {
-            focus_existing_window();
+            focus_existing_window(show_pending.as_ref());
             return;
         }
     };
@@ -134,27 +360,39 @@ pub fn run() {
     let mut config = DesktopConfig::load();
     let cli_target = args.into_iter().find_map(|a| normalize_server_url(&a));
     if let Some((url, name)) = cli_target {
-        config.upsert_server(url.clone(), Some(name));
-        let _ = config.save();
+        config.upsert_server(url, Some(name));
+        if let Err(e) = config.save() {
+            log::line("config", &format!("could not save the server opened from the command line: {e}"));
+        }
     }
 
-    let initial_url = config
-        .last_server
-        .clone()
-        .unwrap_or_else(|| LAUNCHER_URL.to_owned());
-
     let shared_cfg = Arc::new(Mutex::new(config.clone()));
-    let pending_capture_id = Arc::new(Mutex::new(None::<u64>));
+    let pending_capture = Mutex::new(None::<PendingCapture>);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-
+    // What this GPU can encode, for `getState().streaming` (an NVENC
+    // session test in the hidden helper; no capture).
+    {
+        let proxy_caps = proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy_caps.send_event(UserEvent::ShareCaps(native_share::probe_caps()));
+        });
+    }
+    // The WebView liveness check (F-04).
+    {
+        let proxy_beat = proxy.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(watchdog::TICK);
+                if proxy_beat.send_event(UserEvent::WatchdogTick(std::time::Instant::now())).is_err() {
+                    break;
+                }
+            }
+        });
+    }
     // Start low-level Win32 keyboard + mouse hook thread for instant global PTT & hotkeys.
-    hotkeys::update_settings(
-        config.prefs.global_hotkeys,
-        config.prefs.ptt_enabled,
-        config.prefs.ptt_vk,
-    );
+    hotkeys::update_settings(&config.prefs);
     {
         let proxy_hk = proxy.clone();
         hotkeys::start(move |ev| {
@@ -171,14 +409,35 @@ pub fn run() {
         .with_window_icon(win_icon)
         .build(&event_loop)
         .expect("failed to create Noise desktop window");
+    // Where it was last time, if that is still on a monitor (F-15).
+    if let Some(saved) = config.window
+        && placement::restore(native_hwnd(window.hwnd()), &saved)
+    {
+        window.set_maximized(true);
+    }
+    // Before anything pumps messages (WebView2 setup does): a second launch
+    // during startup asks this window to show itself; display changes refit
+    // a fullscreen window; key capture only accepts input while this window is
+    // in the foreground.
+    hotkeys::set_capture_window(window.hwnd());
+    install_window_hook(window.hwnd(), proxy.clone());
+    // A launch that gave up waiting for this window left a show request.
+    if show_pending.as_ref().is_some_and(ShowPending::take) {
+        let _ = proxy.send_event(UserEvent::TrayShow);
+    }
 
     enable_dark_titlebar(window.hwnd());
+    // Without decorations the window keeps its shadow and the invisible
+    // left/right/bottom resize borders; `caption_window` adds native caption
+    // buttons and a top resize strip above the WebView.
+    window.set_undecorated_shadow(true);
 
     // System tray menu & icon
     let tray_menu = Menu::new();
     let item_show = MenuItem::new("Show Noise", true, None);
-    let item_mute = MenuItem::new("Mute / Unmute Mic (Ctrl+Shift+M)", true, None);
-    let item_deafen = MenuItem::new("Deafen / Undeafen (Ctrl+Shift+D)", true, None);
+    let item_mute = MenuItem::new("", true, None);
+    let item_deafen = MenuItem::new("", true, None);
+    let item_stop_share = MenuItem::new("Not sharing", false, None);
     let item_switch = MenuItem::new("Switch Server…", true, None);
     let item_exit = MenuItem::new("Exit Noise", true, None);
     let _ = tray_menu.append_items(&[
@@ -186,6 +445,7 @@ pub fn run() {
         &PredefinedMenuItem::separator(),
         &item_mute,
         &item_deafen,
+        &item_stop_share,
         &item_switch,
         &PredefinedMenuItem::separator(),
         &item_exit,
@@ -194,8 +454,13 @@ pub fn run() {
     let id_show: MenuId = item_show.id().clone();
     let id_mute: MenuId = item_mute.id().clone();
     let id_deafen: MenuId = item_deafen.id().clone();
+    let id_stop_share: MenuId = item_stop_share.id().clone();
     let id_switch: MenuId = item_switch.id().clone();
     let id_exit: MenuId = item_exit.id().clone();
+    TRAY_ITEMS.with(|t| {
+        *t.borrow_mut() = Some((item_mute.clone(), item_deafen.clone(), item_stop_share.clone()))
+    });
+    refresh_tray(&config.prefs, None);
 
     let rgba32 = render_noise_icon_rgba(32);
     let tray_icon = TrayIconImage::from_rgba(rgba32, 32, 32)
@@ -209,6 +474,12 @@ pub fn run() {
                 .ok()
         });
 
+    if let Some(tray) = &tray_icon {
+        let proxy_note = proxy.clone();
+        notify::install(tray.window_handle() as isize, move || {
+            let _ = proxy_note.send_event(UserEvent::NotificationClicked);
+        });
+    }
     {
         let proxy_menu = proxy.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
@@ -218,6 +489,8 @@ pub fn run() {
                 let _ = proxy_menu.send_event(UserEvent::TrayToggleMute);
             } else if ev.id == id_deafen {
                 let _ = proxy_menu.send_event(UserEvent::TrayToggleDeafen);
+            } else if ev.id == id_stop_share {
+                let _ = proxy_menu.send_event(UserEvent::TrayStopSharing);
             } else if ev.id == id_switch {
                 let _ = proxy_menu.send_event(UserEvent::TraySwitchServer);
             } else if ev.id == id_exit {
@@ -245,55 +518,30 @@ pub fn run() {
 
     let data_dir = webview_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
-    let mut web_context = WebContext::new(Some(data_dir));
 
-    let proxy_ipc = proxy.clone();
-    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_background_color((20, 21, 24, 255))
-        .with_additional_browser_args(
-            "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion --autoplay-policy=no-user-gesture-required",
-        )
-        .with_custom_protocol("noise".into(), |_id, _req| {
-            http::Response::builder()
-                .status(200)
-                .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
-                .body(Cow::Borrowed(LAUNCHER_HTML.as_bytes()))
-                .unwrap()
-        })
-        .with_initialization_script(BRIDGE_JS)
-        .with_permission_handler(|kind| match kind {
-            PermissionKind::Microphone
-            | PermissionKind::Camera
-            | PermissionKind::ClipboardRead
-            | PermissionKind::Notifications
-            | PermissionKind::Autoplay
-            | PermissionKind::AutomaticDownloads
-            | PermissionKind::WindowManagement
-            | PermissionKind::Other => PermissionResponse::Allow,
-            _ => PermissionResponse::Default,
-        })
-        .with_new_window_req_handler(|url, _features| {
-            if url.starts_with("https://") || url.starts_with("http://") {
-                open_external_url(&url);
-            }
-            NewWindowResponse::Deny
-        })
-        .with_ipc_handler(move |req: http::Request<String>| {
-            let origin_url = req.uri().to_string();
-            let body = req.into_body();
-            let _ = proxy_ipc.send_event(UserEvent::Ipc { origin_url, body });
-        })
-        .with_url(&initial_url)
-        .build(&window)
-        .expect("failed to initialize Edge WebView2 (ensure Microsoft Edge WebView2 Runtime is installed)");
-
-    let mut active_url = initial_url;
+    let mut chrome = Chrome::new();
     let mut really_exit = false;
-    let mut share: Option<native_share::NativeShare> = None;
-    let mut next_share_id = 0u64;
+    let mut streaming = streaming::Streaming::new();
+    // Every open server keeps its own WebView (P8-M, `servers.rs`); the
+    // last server opened comes back first, or else the launcher.
+    let mut pages = Pages::new(WebContext::new(Some(data_dir)), Arc::clone(&shared_cfg), streaming.ancestor());
+    let first = match config.last_server.as_deref() {
+        Some(url) => pages.servers.open(url),
+        None => pages.servers.show(servers::LAUNCHER),
+    };
+    pages.apply(first, &window, &mut chrome, &mut streaming, &proxy);
+    pages.retarget(&mut streaming, &proxy);
+    let mut ducking = ducking::win::DuckingController::start(config.prefs.duck_percent, pages.excluded_roots());
+    let mut prefs_queue = PrefsQueue::default();
+    // `getState` calls waiting for the encoder probe.
+    let mut caps_waiting: Vec<CapsWait> = Vec::new();
+    let mut recovery = Recovery { restarts };
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        *control_flow = pages.overlay.pump().map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        // Pages to open, show or close, or a page's voice or unread counts
+        // changed: settled after the event.
+        let mut steps: Option<Vec<servers::Step>> = None;
 
         match event {
             Event::WindowEvent {
@@ -302,30 +550,301 @@ pub fn run() {
             } => {
                 let min_tray = shared_cfg.lock().unwrap().prefs.minimize_to_tray;
                 if !really_exit && min_tray && tray_icon.is_some() {
+                    save_placement(&window, &shared_cfg);
+                    cancel_capture(&pending_capture, &pages, None);
                     window.set_visible(false);
+                    hide_if_still_visible(&window);
+                    drive(&window, &mut chrome, host_state::Event::Hidden);
                 } else {
                     *control_flow = ControlFlow::Exit;
                 }
             }
+            // Size, DPI or position changed: the pages fill the window, the
+            // state machine sees minimised / restored, the caption windows
+            // are placed again, a fullscreen window refits to its (possibly
+            // new) monitor after tao is done.
+            Event::WindowEvent {
+                event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. },
+                ..
+            } => {
+                pages.fit(&window);
+                geometry_changed(&window, &mut chrome, &proxy);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Moved(_),
+                ..
+            } => geometry_changed(&window, &mut chrome, &proxy),
+            // The caption buttons dim while the window is inactive, and any
+            // armed key capture cancels when focus leaves Noise.
+            Event::WindowEvent {
+                event: WindowEvent::Focused(focused),
+                ..
+            } => {
+                if !focused {
+                    cancel_capture(&pending_capture, &pages, None);
+                }
+                // The hook may have missed the push to talk key's press or
+                // release while Noise was in front (F-02).
+                hotkeys::resync_ptt();
+                caption_window::invalidate();
+            }
             Event::UserEvent(user_ev) => match user_ev {
+                // A page's document epoch moves at NavigationStarting and
+                // again when the new document commits: its pickers, handles,
+                // pending calls, key captures and native shares are retired,
+                // and its call is gone.
+                UserEvent::NavigationStarted(page) => {
+                    let Some(view) = pages.views.get_mut(&page) else { return };
+                    view.watchdog.navigation_started(std::time::Instant::now());
+                    view.load.navigation_started();
+                    view.custom = false;
+                    let old_doc = view.doc_gen;
+                    // A reload of this page still waiting is not needed
+                    // after its navigation; other pages' reloads stay.
+                    view.reloads.navigated();
+                    cancel_capture(&pending_capture, &pages, Some(old_doc));
+                    pages.new_doc(page);
+                    if pages.share_page == Some(page)
+                        && let Some(ctx) = pages.share_ctx(&proxy)
+                    {
+                        streaming.retire(&ctx);
+                    }
+                    pages.servers.navigated(page);
+                    if pages.servers.shown() == page {
+                        drive(&window, &mut chrome, host_state::Event::Navigation);
+                    }
+                    steps = Some(Vec::new());
+                }
+                UserEvent::NavigationFinished(page) => {
+                    if let Some(view) = pages.views.get_mut(&page) {
+                        view.watchdog.navigation_finished();
+                        dispatch_window_event(&view.webview, "noise-desktop-chrome", &json!({}));
+                    }
+                    ducking.set_excluded_roots(pages.excluded_roots());
+                }
+                UserEvent::WebViewProcessFailed { page, kind } => {
+                    apply_webview_process_failed(kind, || {
+                        if let Some(doc) = pages.views.get(&page).map(|v| v.doc_gen) {
+                            cancel_capture(&pending_capture, &pages, Some(doc));
+                            pages.new_doc(page);
+                        }
+                        ducking.set_remote_speech(false);
+                        if matches!(
+                            kind,
+                            ducking::WebViewFailureKind::BrowserProcessExited
+                                | ducking::WebViewFailureKind::RenderProcessExited
+                        ) {
+                            if pages.share_page == Some(page)
+                                && let Some(ctx) = pages.share_ctx(&proxy)
+                            {
+                                streaming.retire(&ctx);
+                            }
+                            pages.servers.navigated(page);
+                        }
+                    });
+                    steps = Some(Vec::new());
+                    ducking.set_excluded_roots(pages.excluded_roots());
+                    log::line("webview", &format!("process failed: {kind:?}"));
+                    match kind {
+                        // The WebView is gone with its browser process; only
+                        // a new one (a new Noise) can show the page again.
+                        ducking::WebViewFailureKind::BrowserProcessExited => {
+                            recovery.relaunch(control_flow, &mut really_exit, &proxy);
+                        }
+                        ducking::WebViewFailureKind::RenderProcessExited
+                        | ducking::WebViewFailureKind::RenderProcessUnresponsive => {
+                            if let Some(view) = pages.views.get_mut(&page) {
+                                recovery.reload(page, view, control_flow, &mut really_exit, &proxy);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                UserEvent::DelayedReload { page, generation } => {
+                    if !really_exit
+                        && let Some(view) = pages.views.get_mut(&page)
+                        && view.reloads.due(generation)
+                    {
+                        let _ = view.webview.reload();
+                    }
+                }
+                UserEvent::RestartRequested => {
+                    recovery.restarts.clear();
+                    recovery.relaunch(control_flow, &mut really_exit, &proxy);
+                }
+                // A server page that did not load (RC9 audit 5): its own
+                // bounded retries, apart from the watchdog's.
+                UserEvent::MainDocumentLoaded { page, status, success, web_error } => {
+                    let Some(view) = pages.views.get_mut(&page) else { return };
+                    let plan = view.load.completed(gateway::classify(status, success, web_error));
+                    steps = Some(pages.load_plan(page, plan, &proxy));
+                }
+                UserEvent::AppProbed { page, generation, started } => {
+                    let Some(view) = pages.views.get_mut(&page) else { return };
+                    let plan = view.load.probed(generation, started, std::time::Instant::now());
+                    steps = Some(pages.load_plan(page, plan, &proxy));
+                }
+                UserEvent::GatewayRetry { page, generation } => {
+                    if !really_exit
+                        && let Some(view) = pages.views.get_mut(&page)
+                        && view.load.due(generation)
+                    {
+                        log::line("servers", "retrying a server that did not load");
+                        view.retry_document();
+                        pages.notify_launcher();
+                    }
+                }
+                // Every open page is checked, shown or not: a hidden server
+                // that stalls would drop offline (and out of voice) unseen.
+                UserEvent::WatchdogTick(sent) => {
+                    let now = std::time::Instant::now();
+                    let ids: Vec<u64> = pages.views.keys().copied().collect();
+                    for page in ids {
+                        let Some(view) = pages.views.get_mut(&page) else { continue };
+                        // Backoff and terminal HTTP errors belong to the
+                        // page-specific retry plan, not the hang watchdog.
+                        if view.load.failure().is_some() && !view.load.retrying() {
+                            continue;
+                        }
+                        match view.watchdog.tick(sent, now, watchdog::modal_epoch()) {
+                            watchdog::Action::Wait => {}
+                            watchdog::Action::Beat(seq) => {
+                                let proxy_beat = proxy.clone();
+                                let _ = view.webview.evaluate_script_with_callback("1", move |_| {
+                                    let _ = proxy_beat.send_event(UserEvent::WatchdogAnswered { page, seq });
+                                });
+                            }
+                            watchdog::Action::Reload => {
+                                log::line("webview", "the page stopped answering; reloading");
+                                recovery.reload(page, view, control_flow, &mut really_exit, &proxy);
+                            }
+                            watchdog::Action::Relaunch => {
+                                log::line("webview", "the page did not come back after a reload; restarting Noise");
+                                recovery.relaunch(control_flow, &mut really_exit, &proxy);
+                            }
+                        }
+                    }
+                }
+                UserEvent::WatchdogAnswered { page, seq } => {
+                    if pages.views.get_mut(&page).is_some_and(|v| v.watchdog.answered(seq)) {
+                        log::line("webview", "the page answers again");
+                    }
+                }
+                UserEvent::PrefsDuckApplied {
+                    id,
+                    doc_gen: req_doc_gen,
+                    result,
+                } => {
+                    let outcomes = {
+                        let mut cfg = shared_cfg.lock().unwrap();
+                        prefs_queue.finish_duck_apply(
+                            id,
+                            req_doc_gen,
+                            result,
+                            &mut cfg,
+                            &hotkeys::keyboard_hook(),
+                            ducking.is_available(),
+                            DesktopConfig::save,
+                            |req_id, next_doc_gen, pct| {
+                                let proxy_ack = proxy.clone();
+                                ducking.set_duck_percent_async(pct, move |res| {
+                                    let _ = proxy_ack.send_event(UserEvent::PrefsDuckApplied {
+                                        id: req_id,
+                                        doc_gen: next_doc_gen,
+                                        result: res,
+                                    });
+                                });
+                            },
+                            |prev_pct| ducking.set_duck_percent_fire_and_forget(prev_pct),
+                        )
+                    };
+                    deliver_prefs_outcomes(&mut pages, outcomes);
+                }
+                // A stream shown fullscreen fills its monitor, with the
+                // caption buttons and resize strip out of its way (the shown
+                // page's; a hidden page's applies when it is shown).
+                UserEvent::FullScreenElement { page, full } => {
+                    if let Some(view) = pages.views.get_mut(&page) {
+                        view.fullscreen = full;
+                    }
+                    if pages.servers.shown() == page {
+                        drive(&window, &mut chrome, host_state::Event::FullscreenElement(full));
+                    }
+                }
+                UserEvent::RefitFullscreen => {
+                    chrome.refit_queued = false;
+                    sync(&window, &mut chrome);
+                    let (visible, iconic) = native_visibility(&window);
+                    if chrome.host.fullscreen() && visible && !iconic {
+                        let _ = fullscreen::reassert(native_hwnd(window.hwnd()));
+                    }
+                }
+                UserEvent::DisplayChanged => {
+                    pages.fit(&window);
+                    geometry_changed(&window, &mut chrome, &proxy);
+                }
+                UserEvent::SystemMenu => open_system_menu(&window),
+                // Shown first, then the state machine (a deferred fullscreen
+                // enter or exit must not run on a hidden or minimised window).
                 UserEvent::TrayShow => {
                     window.set_visible(true);
                     window.set_minimized(false);
-                    window.set_focus();
+                    drive(&window, &mut chrome, host_state::Event::Shown);
+                    reassert_fullscreen(&window, &chrome);
+                    bring_to_front(&window);
                 }
-                UserEvent::TrayToggleMute => {
-                    dispatch_window_event(&webview, "noise-desktop-action", &json!({ "action": "toggle-mute" }));
-                }
-                UserEvent::TrayToggleDeafen => {
-                    dispatch_window_event(&webview, "noise-desktop-action", &json!({ "action": "toggle-deafen" }));
-                }
-                UserEvent::TraySwitchServer => {
+                UserEvent::NotificationClicked => {
                     window.set_visible(true);
                     window.set_minimized(false);
-                    window.set_focus();
-                    share.take();
-                    active_url = LAUNCHER_URL.to_owned();
-                    let _ = webview.load_url(LAUNCHER_URL);
+                    drive(&window, &mut chrome, host_state::Event::Shown);
+                    reassert_fullscreen(&window, &chrome);
+                    bring_to_front(&window);
+                    // The server that sent it is shown, on that
+                    // conversation (F-10).
+                    let target = NOTIFY_TARGET.with(|t| t.borrow_mut().take());
+                    if let Some((origin, channel)) = target
+                        && let Some(page) = pages.servers.by_origin(&origin)
+                    {
+                        let show = pages.servers.show(page);
+                        settle(&mut pages, show, &window, &mut chrome, &mut streaming, &ducking, tray_icon.as_ref(), &shared_cfg, &proxy);
+                        if let Some(view) = pages.views.get(&page) {
+                            dispatch_window_event_for_origin(
+                                &view.webview,
+                                &origin,
+                                "noise-desktop-notification",
+                                &json!({ "channelId": channel }),
+                            );
+                        }
+                    }
+                }
+                // The tray and the global keys act on the server in voice
+                // (or else the shown one).
+                UserEvent::TrayToggleMute => {
+                    if let Some(view) = pages.target_view() {
+                        dispatch_window_event(&view.webview, "noise-desktop-action", &json!({ "action": "toggle-mute" }));
+                    }
+                }
+                UserEvent::TrayToggleDeafen => {
+                    if let Some(view) = pages.target_view() {
+                        dispatch_window_event(&view.webview, "noise-desktop-action", &json!({ "action": "toggle-deafen" }));
+                    }
+                }
+                UserEvent::TrayStopSharing => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.stop_active(&ctx);
+                    }
+                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                }
+                // The launcher, as Add server: every open server stays.
+                UserEvent::TraySwitchServer => {
+                    pages.return_to = None;
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    drive(&window, &mut chrome, host_state::Event::Shown);
+                    reassert_fullscreen(&window, &chrome);
+                    bring_to_front(&window);
+                    cancel_capture(&pending_capture, &pages, None);
+                    steps = Some(pages.servers.show(servers::LAUNCHER));
                 }
                 UserEvent::TrayExit => {
                     really_exit = true;
@@ -333,176 +852,860 @@ pub fn run() {
                 }
                 UserEvent::Hotkey(hk) => match hk {
                     HotkeyEvent::PttChanged(pressed) => {
-                        dispatch_window_event(
-                            &webview,
-                            "noise-desktop-ptt",
-                            &json!({ "pressed": pressed }),
-                        );
+                        if let Some(view) = pages.target_view() {
+                            dispatch_window_event(&view.webview, "noise-desktop-ptt", &json!({ "pressed": pressed }));
+                        }
                     }
                     HotkeyEvent::ToggleMute => {
-                        dispatch_window_event(
-                            &webview,
-                            "noise-desktop-action",
-                            &json!({ "action": "toggle-mute" }),
-                        );
+                        if let Some(view) = pages.target_view() {
+                            dispatch_window_event(&view.webview, "noise-desktop-action", &json!({ "action": "toggle-mute" }));
+                        }
                     }
                     HotkeyEvent::ToggleDeafen => {
-                        dispatch_window_event(
-                            &webview,
-                            "noise-desktop-action",
-                            &json!({ "action": "toggle-deafen" }),
-                        );
+                        if let Some(view) = pages.target_view() {
+                            dispatch_window_event(&view.webview, "noise-desktop-action", &json!({ "action": "toggle-deafen" }));
+                        }
                     }
                     HotkeyEvent::CapturedPttKey { vk, label } => {
-                        if let Some(id) = pending_capture_id.lock().unwrap().take() {
-                            resolve_ipc(&webview, id, true, &json!({ "vk": vk, "label": label }));
+                        if let Some(cap) = pending_capture.lock().unwrap().take()
+                            && let Some(view) = pages.by_doc(cap.doc_gen)
+                        {
+                            resolve_ipc_doc(
+                                &view.webview,
+                                cap.id,
+                                cap.doc_token.as_deref(),
+                                true,
+                                &json!({ "vk": vk, "label": label }),
+                            );
+                        }
+                    }
+                    HotkeyEvent::CapturedHotkey { vk, mods, label } => {
+                        if let Some(cap) = pending_capture.lock().unwrap().take()
+                            && let Some(view) = pages.by_doc(cap.doc_gen)
+                        {
+                            resolve_ipc_doc(
+                                &view.webview,
+                                cap.id,
+                                cap.doc_token.as_deref(),
+                                true,
+                                &json!({ "vk": vk, "mods": mods, "label": label }),
+                            );
+                        }
+                    }
+                    HotkeyEvent::CaptureCancelled => {
+                        if let Some(cap) = pending_capture.lock().unwrap().take()
+                            && let Some(view) = pages.by_doc(cap.doc_gen)
+                        {
+                            resolve_ipc_doc(
+                                &view.webview,
+                                cap.id,
+                                cap.doc_token.as_deref(),
+                                false,
+                                &json!("Cancelled"),
+                            );
                         }
                     }
                 },
-                UserEvent::ShareStatus { id, state } => {
-                    if share.as_ref().is_some_and(|s| s.id == id) {
-                        dispatch_window_event(&webview, "noise-desktop-share", &json!({ "shareId": id, "state": state }));
+                // Replies go to the document that asked, if it is still there.
+                UserEvent::IpcReply {
+                    id,
+                    doc_gen: reply_doc_gen,
+                    doc_token,
+                    ok,
+                    value,
+                } => {
+                    if let Some(view) = pages.by_doc(reply_doc_gen) {
+                        resolve_ipc_doc(&view.webview, id, doc_token.as_deref(), ok, &value);
                     }
                 }
-                UserEvent::ShareExit(id) => {
-                    if share.as_ref().is_some_and(|s| s.id == id) {
-                        let mut child = share.take().unwrap();
-                        let detail = if child.wait() {
-                            json!({ "shareId": id, "state": "ended" })
-                        } else {
-                            json!({ "shareId": id, "state": "error", "message": "Native capture stopped. Check GPU support and the relay connection." })
-                        };
-                        dispatch_window_event(&webview, "noise-desktop-share", &detail);
+                // Native sharing runs in the page it is bound to
+                // (`Pages::share_page`).
+                UserEvent::ShareHelper { token, line } => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.helper_line(&ctx, token, line);
+                    }
+                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                }
+                UserEvent::ShareHelperExit(token) => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.helper_exit(&ctx, token);
+                    }
+                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                }
+                UserEvent::ShareHelperWriteFailed(token) => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.helper_write_failed(&ctx, token);
+                    }
+                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                }
+                UserEvent::ShareWrite { token, update, outcome } => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.write_done(&ctx, token, update, outcome);
+                    }
+                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                }
+                UserEvent::ShareSources { doc, sources } => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.sources(&ctx, doc, sources);
                     }
                 }
-                UserEvent::IpcReply { id, ok, value } => {
-                    resolve_ipc(&webview, id, ok, &value);
+                UserEvent::ShareHost { token, streaming: advertised, endpoint } => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.host_probed(&ctx, token, advertised, &endpoint);
+                    }
                 }
-                UserEvent::Ipc { origin_url, body } => {
+                UserEvent::ShareFollowTick => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.poll_follow(&ctx);
+                    }
+                }
+                UserEvent::ShareFollowScanned { token, windows, game_alive } => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.follow_scanned(&ctx, token, windows, game_alive);
+                    }
+                }
+                UserEvent::FrameCreated { key } => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.frame_created(&ctx, key);
+                    }
+                }
+                UserEvent::FrameMessage { key, doc, source, body } => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.frame_message(&ctx, key, doc, &source, &body);
+                    }
+                }
+                UserEvent::FrameGone { key, doc, destroyed } => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.frame_gone(&ctx, key, doc, destroyed);
+                    }
+                }
+                UserEvent::ShareCaps(caps) => {
+                    streaming.set_caps(caps);
+                    let cfg = shared_cfg.lock().unwrap().clone();
+                    for wait in caps_waiting.drain(..) {
+                        let Some(view) = pages.by_doc(wait.doc_gen) else { continue };
+                        let class = streaming::Streaming::classify(&wait.origin_url, &view.url);
+                        let streaming_state = streaming.state(class).ok().flatten();
+                        let mut state = state_json(&cfg, &view.url, streaming_state, ducking.is_available(), pages.servers.status());
+                        state["loadProblems"] = pages.load_problems(&cfg);
+                        resolve_ipc_doc(&view.webview, wait.id, wait.doc_token.as_deref(), true, &state);
+                    }
+                }
+                // A page that kept its call after voice moved (an older
+                // server's client without `leave-voice`): reloading it ends
+                // the call; the page comes back online.
+                UserEvent::LeaveVoiceCheck { page, doc_gen } => {
+                    if let Some(view) = pages.views.get(&page)
+                        && view.doc_gen == doc_gen
+                        && pages.servers.in_call(page)
+                        && pages.servers.voice() != Some(page)
+                    {
+                        log::line("servers", "a server kept its call after voice moved; reloading it");
+                        let _ = view.webview.reload();
+                    }
+                }
+                UserEvent::Ipc { page, origin_url, body } => {
                     let Ok(msg) = serde_json::from_str::<IpcMessage>(&body) else {
                         return;
                     };
-                    let trusted = shared_cfg.lock().unwrap().is_trusted_origin(&origin_url);
+                    let Some(view) = pages.views.get_mut(&page) else { return };
+                    // Any page (the launcher too) may block on a script dialog.
+                    if msg.cmd == "scriptDialog" {
+                        view.watchdog.script_dialog(msg.payload.get("open").and_then(Value::as_bool) == Some(true));
+                        return;
+                    }
+                    // Each page only ever trusts the server it was opened for.
+                    let trusted = shared_cfg.lock().unwrap().is_active_trusted_origin(&origin_url, &view.url);
                     if !trusted {
                         if msg.id > 0 {
-                            resolve_ipc(&webview, msg.id, false, &json!("Untrusted origin"));
+                            resolve_ipc_doc(
+                                &view.webview,
+                                msg.id,
+                                msg.doc.as_deref(),
+                                false,
+                                &json!("Untrusted origin"),
+                            );
                         }
                         return;
                     }
-                    handle_ipc(
+                    // Repainting a speaking ring must not rebuild the tray,
+                    // retarget sharing or settle every server.
+                    if msg.cmd == "reportGameOverlay" {
+                        if pages.servers.voice() == Some(page) {
+                            pages.overlay.report(&msg.payload);
+                            *control_flow = pages.overlay.pump().map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+                        }
+                        return;
+                    }
+                    steps = Some(handle_ipc(
                         &msg,
-                        &webview,
+                        page,
+                        &origin_url,
+                        &window,
                         &tray_icon,
                         &shared_cfg,
-                        &pending_capture_id,
-                        &mut active_url,
-                        &origin_url,
-                        &mut share,
-                        &mut next_share_id,
+                        &pending_capture,
+                        &mut pages,
+                        &mut chrome,
+                        &mut streaming,
+                        &ducking,
+                        &mut prefs_queue,
+                        &mut caps_waiting,
                         &proxy,
-                    );
+                    ));
                 }
             },
-            Event::LoopDestroyed => { share.take(); }
+            Event::LoopDestroyed => {
+                pages.overlay.clear();
+                hotkeys::stop();
+                caption_window::shutdown();
+                ducking.shutdown();
+                streaming.shutdown();
+            }
             _ => {}
         }
+        // Helper commits, exits and tray Stop can arrive without a page
+        // change. Publish the owner flag and rebind after the last stop.
+        let owner = pages.share_page.filter(|_| streaming.active_share_title().is_some());
+        if pages.servers.set_sharing(owner) {
+            steps.get_or_insert_with(Vec::new);
+        }
+        if let Some(steps) = steps {
+            settle(&mut pages, steps, &window, &mut chrome, &mut streaming, &ducking, tray_icon.as_ref(), &shared_cfg, &proxy);
+        }
         if *control_flow == ControlFlow::Exit {
-            share.take();
+            save_placement(&window, &shared_cfg);
+            hotkeys::stop();
+            caption_window::shutdown();
+            ducking.shutdown();
+            streaming.shutdown();
         }
     });
 }
 
-fn handle_ipc(
-    msg: &IpcMessage,
-    webview: &wry::WebView,
-    tray_icon: &Option<tray_icon::TrayIcon>,
+/// A `getState` call waiting for the encoder probe.
+struct CapsWait {
+    doc_gen: u64,
+    id: u64,
+    doc_token: Option<String>,
+    origin_url: String,
+}
+
+/// How long a page asked to leave voice may take before it is reloaded.
+const LEAVE_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// One page's WebView: an open server's, or the launcher's.
+struct View {
+    webview: wry::WebView,
+    /// The URL it was opened at, without an invite's fragment: the only
+    /// origin trusted in it.
+    url: String,
+    /// Its current document's number, unique across pages: a reply is
+    /// delivered only to the document that asked (`Pages::by_doc`).
+    doc_gen: u64,
+    watchdog: watchdog::Watchdog,
+    /// Its automatic reloads, apart from the other pages'.
+    reloads: watchdog::PageReloads,
+    /// Its main document's loads and their retries (RC9 audit 5).
+    load: gateway::PageLoad,
+    /// The current document asked for custom chrome (`captionStyle`).
+    custom: bool,
+    /// The current document holds an element fullscreen.
+    fullscreen: bool,
+}
+
+impl View {
+    fn retry_document(&self) {
+        let target = self.load.retry_url(&self.url);
+        // Navigating to the same fragment can be a same-document navigation
+        // in WebView2, leaving the failed gateway response on the screen.
+        if self.webview.url().is_ok_and(|current| current == target) {
+            let _ = self.webview.reload();
+        } else {
+            let _ = self.webview.load_url(target);
+        }
+    }
+}
+
+/// The open pages (`servers.rs` decides which; this carries it out on the
+/// WebViews), sharing one WebView2 environment, so one browser process.
+struct Pages {
+    servers: servers::Servers,
+    views: std::collections::HashMap<u64, View>,
+    context: WebContext,
+    env: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
+    cfg: Arc<Mutex<DesktopConfig>>,
+    /// Every page's child frames (`frames.rs`).
+    frames: frames::SharedFrames,
+    /// The origin that may embed the bundled frames: the share page's.
+    ancestor: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    /// Whether this runtime serves the bundled frames (known with the first page).
+    serving: Option<bool>,
+    next_doc: u64,
+    /// The page native sharing is bound to: the target when last settled.
+    share_page: Option<u64>,
+    /// The voice page and open-server status the pages last heard of.
+    voice_seen: Option<u64>,
+    overlay: overlay::Overlay,
+    status_seen: Value,
+    /// The server page the launcher stands in for while it fails to load:
+    /// shown again once Noise starts in it, unless the person went
+    /// elsewhere meanwhile.
+    return_to: Option<u64>,
+}
+
+impl Pages {
+    fn new(
+        context: WebContext,
+        cfg: Arc<Mutex<DesktopConfig>>,
+        ancestor: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+    ) -> Self {
+        let overlay = overlay::Overlay::new(cfg.lock().unwrap().prefs.game_overlay);
+        Self {
+            servers: servers::Servers::default(),
+            overlay,
+            views: std::collections::HashMap::new(),
+            context,
+            env: None,
+            cfg,
+            frames: frames::SharedFrames::default(),
+            ancestor,
+            serving: None,
+            next_doc: 0,
+            share_page: None,
+            voice_seen: None,
+            status_seen: Value::Null,
+            return_to: None,
+        }
+    }
+
+    /// Page `page` has a new document.
+    fn new_doc(&mut self, page: u64) {
+        self.next_doc += 1;
+        if let Some(view) = self.views.get_mut(&page) {
+            view.doc_gen = self.next_doc;
+        }
+    }
+
+    /// The page whose current document is `doc_gen`.
+    fn by_doc(&self, doc_gen: u64) -> Option<&View> {
+        self.views.values().find(|v| v.doc_gen == doc_gen)
+    }
+
+    /// The server the tray and the global keys act on.
+    fn target_view(&self) -> Option<&View> {
+        let target = self.servers.target();
+        (target != servers::LAUNCHER).then(|| self.views.get(&target)).flatten()
+    }
+
+    fn share_ctx<'a>(&'a self, proxy: &'a EventLoopProxy<UserEvent>) -> Option<streaming::Context<'a>> {
+        let view = self.views.get(&self.share_page?)?;
+        Some(streaming::Context { webview: &view.webview, active_url: &view.url, proxy })
+    }
+
+    /// Noise's own processes, for audio ducking: every page shares one
+    /// WebView2 browser process.
+    fn excluded_roots(&self) -> Vec<u32> {
+        self.views
+            .values()
+            .next()
+            .map_or_else(|| vec![std::process::id()], |v| noise_excluded_roots(&v.webview))
+    }
+
+    /// Every page fills the window's client area.
+    fn fit(&self, window: &Window) {
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        for view in self.views.values() {
+            let _ = view.webview.set_bounds(page_bounds(window));
+        }
+    }
+
+    fn create(
+        &mut self,
+        id: u64,
+        url: &str,
+        window: &Window,
+        streaming: &mut streaming::Streaming,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) -> wry::Result<()> {
+        use wry::WebViewExtWindows;
+        let (proxy_ipc, proxy_load, proxy_nav) = (proxy.clone(), proxy.clone(), proxy.clone());
+        let nav_cfg = Arc::clone(&self.cfg);
+        let page_url = url.to_owned();
+        let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_bounds(page_bounds(window))
+            .with_visible(false)
+            .with_background_color((20, 21, 24, 255))
+            .with_additional_browser_args(BROWSER_ARGS)
+            .with_initialization_script(BRIDGE_JS)
+            .with_on_page_load_handler(move |event, _url| {
+                let _ = proxy_load.send_event(match event {
+                    PageLoadEvent::Started => UserEvent::NavigationStarted(id),
+                    PageLoadEvent::Finished => UserEvent::NavigationFinished(id),
+                });
+            })
+            .with_navigation_handler(move |target| {
+                let allowed = page_may_navigate(&nav_cfg.lock().unwrap(), &page_url, &target);
+                if allowed {
+                    let _ = proxy_nav.send_event(UserEvent::NavigationStarted(id));
+                }
+                allowed
+            })
+            .with_permission_handler(desktop_permission)
+            // The page draws every context menu itself (rc.4): WebView2's own
+            // (Back, Reload, Save as, Inspect) never shows, even where the page
+            // has none.
+            .with_default_context_menus(false)
+            .with_new_window_req_handler(|url, _features| {
+                if let Some(clean) = validate_external_url(&url) {
+                    open_external_url(&clean);
+                }
+                NewWindowResponse::Deny
+            })
+            // The page's layout assumes 100 %: no Ctrl+wheel / Ctrl+plus zoom.
+            .with_hotkeys_zoom(false)
+            .with_ipc_handler(move |req: http::Request<String>| {
+                let origin_url = req.uri().to_string();
+                let body = req.into_body();
+                let _ = proxy_ipc.send_event(UserEvent::Ipc { page: id, origin_url, body });
+            });
+        if id == servers::LAUNCHER {
+            builder = builder.with_custom_protocol("noise".into(), |_id, _req| {
+                http::Response::builder()
+                    .status(200)
+                    .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .body(Cow::Borrowed(LAUNCHER_HTML.as_bytes()))
+                    .unwrap()
+            });
+        }
+        if let Some(env) = &self.env {
+            builder = builder.with_environment(env.clone());
+        }
+        let webview = builder.build_as_child(window)?;
+        let _ = webview.zoom(1.0);
+        // Alt+Space, element fullscreen and process failures come from the
+        // WebView2 controller.
+        install_webview_hooks(&webview, window.hwnd(), proxy.clone(), id);
+        let serving = frames::install(&webview, id, proxy.clone(), self.ancestor.clone(), &self.frames);
+        // Observe the first navigation, including immediate local failures.
+        webview.load_url(url)?;
+        if self.serving.is_none() {
+            self.serving = Some(serving);
+            streaming.set_frames(self.frames.clone(), serving);
+        }
+        if self.env.is_none() {
+            self.env = Some(webview.environment());
+        }
+        self.next_doc += 1;
+        self.views.insert(
+            id,
+            View {
+                webview,
+                url: servers::without_fragment(url).to_owned(),
+                doc_gen: self.next_doc,
+                watchdog: watchdog::Watchdog::default(),
+                reloads: watchdog::PageReloads::default(),
+                load: gateway::PageLoad::opening(url),
+                custom: false,
+                fullscreen: false,
+            },
+        );
+        // The caption windows stay above the new page's host window.
+        caption_window::relayout();
+        Ok(())
+    }
+
+    /// Carry out `steps` (`servers.rs`) on the WebViews.
+    fn apply(
+        &mut self,
+        steps: Vec<servers::Step>,
+        window: &Window,
+        chrome: &mut Chrome,
+        streaming: &mut streaming::Streaming,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
+        use servers::Step;
+        let mut queue: std::collections::VecDeque<Step> = steps.into();
+        while let Some(step) = queue.pop_front() {
+            match step {
+                Step::Create { id, url } => {
+                    if let Err(error) = self.create(id, &url, window, streaming, proxy) {
+                        self.creation_failed(&error);
+                        if let Some(origin) = config::url_origin(&url) {
+                            queue.extend(self.servers.close(&origin));
+                        }
+                    }
+                }
+                Step::Navigate { id, url } => {
+                    if let Some(view) = self.views.get_mut(&id) {
+                        view.load.replace_request(&url);
+                        view.url = servers::without_fragment(&url).to_owned();
+                        if view.load.failure().is_some() {
+                            view.retry_document();
+                        } else {
+                            let _ = view.webview.load_url(&url);
+                        }
+                    }
+                }
+                Step::Show(id) => {
+                    if id != servers::LAUNCHER {
+                        self.return_to = None;
+                    }
+                    if id == servers::LAUNCHER
+                        && !self.views.contains_key(&id)
+                        && let Err(error) = self.create(id, LAUNCHER_URL, window, streaming, proxy)
+                    {
+                        self.creation_failed(&error);
+                    }
+                    let Some(view) = self.views.get(&id) else { continue };
+                    // Shown before the others hide: no empty frame between.
+                    let _ = view.webview.set_visible(true);
+                    let _ = view.webview.focus();
+                    let (custom, fullscreen) = (view.custom, view.fullscreen);
+                    // It sends its header and colours again.
+                    dispatch_window_event(&view.webview, "noise-desktop-chrome", &json!({}));
+                    for (other, view) in &self.views {
+                        if *other != id {
+                            let _ = view.webview.set_visible(false);
+                        }
+                    }
+                    // The launcher is made again when next asked for.
+                    if id != servers::LAUNCHER {
+                        self.remove_view(servers::LAUNCHER);
+                    }
+                    let chrome_event = if custom { host_state::Event::CustomChrome(true) } else { host_state::Event::Navigation };
+                    drive(window, chrome, chrome_event);
+                    drive(window, chrome, host_state::Event::FullscreenElement(fullscreen));
+                    caption_window::relayout();
+                }
+                Step::Close(id) => {
+                    if self.share_page == Some(id)
+                        && let Some(ctx) = self.share_ctx(proxy)
+                    {
+                        streaming.retire(&ctx);
+                    }
+                    self.remove_view(id);
+                }
+                Step::LeaveVoice(id) => {
+                    if let Some(view) = self.views.get(&id) {
+                        dispatch_window_event(&view.webview, "noise-desktop-action", &json!({ "action": "leave-voice" }));
+                        let (proxy, doc_gen) = (proxy.clone(), view.doc_gen);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(LEAVE_GRACE);
+                            let _ = proxy.send_event(UserEvent::LeaveVoiceCheck { page: id, doc_gen });
+                        });
+                    }
+                }
+                Step::VoiceMoved { id, from } => {
+                    let name = server_name(&self.cfg.lock().unwrap(), &from);
+                    if let Some(view) = self.views.get(&id) {
+                        dispatch_window_event(&view.webview, "noise-desktop-voice-moved", &json!({ "from": name }));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Carry out `gateway`'s plan for page `page`'s load; returns the page
+    /// changes it needs. A failed page that is shown gives way to the
+    /// launcher (Retry, or another server), which gives way back once it
+    /// starts. Other pages, and their calls, are left alone.
+    fn load_plan(&mut self, page: u64, plan: gateway::Plan, proxy: &EventLoopProxy<UserEvent>) -> Vec<servers::Step> {
+        let Some(view) = self.views.get(&page) else { return Vec::new() };
+        let origin = config::url_origin(&view.url).unwrap_or_default();
+        match plan {
+            gateway::Plan::Nothing => Vec::new(),
+            // The answer, or "unknown" after `PROBE_TIMEOUT` (a page that
+            // cannot run script, such as WebView2's own error page, may
+            // never answer); whichever comes second changes nothing.
+            gateway::Plan::Probe(generation) => {
+                let proxy_answer = proxy.clone();
+                let _ = view.webview.evaluate_script_with_callback(gateway::APP_PROBE, move |result| {
+                    let started = gateway::parse_probe(&result);
+                    let _ = proxy_answer.send_event(UserEvent::AppProbed { page, generation, started });
+                });
+                let proxy_timeout = proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(gateway::PROBE_TIMEOUT);
+                    let _ = proxy_timeout.send_event(UserEvent::AppProbed { page, generation, started: None });
+                });
+                Vec::new()
+            }
+            gateway::Plan::Failed { retry } => {
+                let why = view.load.failure().map(gateway::Failure::message).unwrap_or_default();
+                match retry {
+                    Some((wait, generation)) => {
+                        log::line("servers", &format!("{origin} did not load; retrying in {} s: {why}", wait.as_secs()));
+                        let proxy = proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(wait);
+                            let _ = proxy.send_event(UserEvent::GatewayRetry { page, generation });
+                        });
+                    }
+                    None => log::line("servers", &format!("{origin} did not load; waiting for Retry: {why}")),
+                }
+                self.notify_launcher();
+                if self.servers.shown() == page {
+                    self.return_to = Some(page);
+                    return self.servers.show(servers::LAUNCHER);
+                }
+                Vec::new()
+            }
+            gateway::Plan::Recovered => {
+                log::line("servers", &format!("{origin} loaded again"));
+                self.notify_launcher();
+                if self.return_to == Some(page) && self.servers.shown() == servers::LAUNCHER {
+                    self.return_to = None;
+                    return self.servers.show(page);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// The person chose Retry for server page `page` (the launcher stays
+    /// until it starts, then shows it).
+    fn manual_retry(&mut self, page: u64) {
+        if let Some(view) = self.views.get_mut(&page) {
+            view.load.manual_retry();
+            log::line("servers", "retrying a server that did not load, as asked");
+            view.retry_document();
+            self.return_to = Some(page);
+        }
+        self.notify_launcher();
+    }
+
+    /// The launcher, if open, reads the servers' state again.
+    fn notify_launcher(&self) {
+        if let Some(view) = self.views.get(&servers::LAUNCHER) {
+            dispatch_window_event(&view.webview, "noise-desktop-servers", &json!({ "openServers": self.servers.status() }));
+        }
+    }
+
+    /// Open servers whose page did not load, for the launcher.
+    fn load_problems(&self, cfg: &DesktopConfig) -> Value {
+        let now = std::time::Instant::now();
+        let mut problems: Vec<(u64, Value)> = self
+            .views
+            .iter()
+            .filter(|(id, _)| **id != servers::LAUNCHER)
+            .filter_map(|(id, view)| {
+                let failure = view.load.failure()?;
+                let origin = config::url_origin(&view.url).unwrap_or_default();
+                Some((
+                    *id,
+                    json!({
+                        "url": view.url,
+                        "name": server_name(cfg, &origin),
+                        "message": failure.message(),
+                        "retryIn": view.load.retry_in(now).map(|d| d.as_secs()),
+                        "automatic": failure.transient(),
+                        "retrying": view.load.retrying(),
+                    }),
+                ))
+            })
+            .collect();
+        problems.sort_by_key(|(id, _)| *id);
+        Value::Array(problems.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// Close page `id`'s WebView, forgetting its frames.
+    fn remove_view(&mut self, id: u64) {
+        if self.views.remove(&id).is_some() {
+            self.frames.borrow_mut().forget_page(id);
+        }
+    }
+
+    /// The first page cannot be made: there is no WebView2 to show anything.
+    fn creation_failed(&self, error: &wry::Error) {
+        if self.env.is_none() {
+            let detail = error.to_string();
+            log::line("webview", &format!("failed to initialize Edge WebView2: {detail}"));
+            eprintln!("failed to initialize Edge WebView2: {detail}");
+            if should_show_startup_dialog() {
+                show_startup_error(&webview2_startup_error_message(&detail));
+            }
+            std::process::exit(1);
+        }
+        log::line("servers", &format!("could not open a page: {error}"));
+    }
+
+    /// A live helper stays with its original page. Only unused picker
+    /// state follows navigation. Closing the owner still stops capture.
+    fn retarget(&mut self, streaming: &mut streaming::Streaming, proxy: &EventLoopProxy<UserEvent>) {
+        let target = self.servers.share_target();
+        if self.share_page == Some(target) {
+            return;
+        }
+        if let Some(ctx) = self.share_ctx(proxy) {
+            streaming.retire(&ctx);
+        }
+        self.share_page = Some(target);
+        *self.ancestor.borrow_mut() = self.views.get(&target).and_then(|v| frames::ancestor_for(&v.url));
+    }
+}
+
+/// The window's client area, for a page.
+fn page_bounds(window: &Window) -> wry::Rect {
+    let size = window.inner_size();
+    wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+        size: wry::dpi::PhysicalSize::new(size.width, size.height).into(),
+    }
+}
+
+/// A page stays on the origin it was opened for (`about:blank`, and its own
+/// `blob:` URLs, aside): another server opens in its own page.
+fn page_may_navigate(cfg: &DesktopConfig, page_url: &str, target: &str) -> bool {
+    let inner = target.strip_prefix("blob:").unwrap_or(target);
+    cfg.is_allowed_navigation(target)
+        && (target == "about:blank" || config::url_origin(inner).is_some_and(|o| Some(o) == config::url_origin(page_url)))
+}
+
+/// The saved name of the server at `origin`, or its host.
+fn server_name(cfg: &DesktopConfig, origin: &str) -> String {
+    cfg.servers
+        .iter()
+        .find(|s| config::url_origin(&s.url).as_deref() == Some(origin))
+        .map(|s| s.name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| url::Url::parse(origin).ok().and_then(|u| u.host_str().map(str::to_owned)))
+        .unwrap_or_else(|| origin.to_owned())
+}
+
+/// After a change to the open pages, their voice or unread counts: carry
+/// out `steps`, bind native sharing to the target page, tell every page the
+/// servers' status when it changed, and bring the tray in line.
+#[allow(clippy::too_many_arguments)]
+fn settle(
+    pages: &mut Pages,
+    steps: Vec<servers::Step>,
+    window: &Window,
+    chrome: &mut Chrome,
+    streaming: &mut streaming::Streaming,
+    ducking: &ducking::win::DuckingController,
+    tray: Option<&tray_icon::TrayIcon>,
     shared_cfg: &Arc<Mutex<DesktopConfig>>,
-    pending_capture_id: &Arc<Mutex<Option<u64>>>,
-    active_url: &mut String,
-    origin_url: &str,
-    share: &mut Option<native_share::NativeShare>,
-    next_share_id: &mut u64,
     proxy: &EventLoopProxy<UserEvent>,
 ) {
-    match msg.cmd.as_str() {
-        "getState" => {
-            let cfg = shared_cfg.lock().unwrap().clone();
-            resolve_ipc(
-                webview,
-                msg.id,
-                true,
-                &json!({
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "servers": cfg.servers,
-                    "activeUrl": active_url,
-                    "nativeShareAvailable": native_share::helper().is_some(),
-                    "prefs": cfg.prefs,
-                }),
-            );
+    pages.apply(steps, window, chrome, streaming, proxy);
+    pages.retarget(streaming, proxy);
+    let voice = pages.servers.voice();
+    if voice != pages.voice_seen {
+        pages.overlay.clear();
+        pages.voice_seen = voice;
+        ducking.set_remote_speech(false);
+    }
+    let status = pages.servers.status();
+    if status != pages.status_seen {
+        for view in pages.views.values() {
+            dispatch_window_event(&view.webview, "noise-desktop-servers", &json!({ "openServers": status }));
         }
-        "setPrefs" => {
-            let mut cfg = shared_cfg.lock().unwrap();
-            apply_partial_prefs(&mut cfg.prefs, &msg.payload);
-            set_launch_on_startup(cfg.prefs.launch_on_startup);
-            hotkeys::update_settings(
-                cfg.prefs.global_hotkeys,
-                cfg.prefs.ptt_enabled,
-                cfg.prefs.ptt_vk,
-            );
-            let _ = cfg.save();
-            let updated = cfg.prefs.clone();
-            drop(cfg);
-            dispatch_window_event(webview, "noise-desktop-prefs", &json!(updated));
-            resolve_ipc(webview, msg.id, true, &json!(updated));
+        pages.status_seen = status;
+    }
+    let prefs = shared_cfg.lock().unwrap().prefs.clone();
+    refresh_tray(&prefs, Some(pages.servers.voice_state()));
+    refresh_tray_tooltip(tray);
+    refresh_tray_share(tray, streaming.active_share_title());
+}
+
+/// Answer page `page`'s command; returns the page changes it asks for.
+#[allow(clippy::too_many_arguments)]
+fn handle_ipc(
+    msg: &IpcMessage,
+    page: u64,
+    origin_url: &str,
+    window: &Window,
+    tray_icon: &Option<tray_icon::TrayIcon>,
+    shared_cfg: &Arc<Mutex<DesktopConfig>>,
+    pending_capture: &Mutex<Option<PendingCapture>>,
+    pages: &mut Pages,
+    chrome: &mut Chrome,
+    streaming: &mut streaming::Streaming,
+    ducking: &ducking::win::DuckingController,
+    prefs_queue: &mut PrefsQueue,
+    caps_waiting: &mut Vec<CapsWait>,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Vec<servers::Step> {
+    let Some(view) = pages.views.get(&page) else { return Vec::new() };
+    let (doc_gen, page_url) = (view.doc_gen, view.url.clone());
+    let doc = msg.doc.as_deref();
+    let reply = |pages: &Pages, ok: bool, value: &Value| {
+        if let Some(view) = pages.views.get(&page) {
+            resolve_ipc_doc(&view.webview, msg.id, doc, ok, value);
         }
-        "startNativeShare" => {
-            if share.is_some() {
-                resolve_ipc(
-                    webview,
-                    msg.id,
-                    false,
-                    &json!("Native capture is already running"),
-                );
-                return;
-            }
-            *next_share_id += 1;
-            match native_share::NativeShare::start(
-                *next_share_id,
-                &msg.payload,
-                active_url,
-                origin_url,
-                proxy.clone(),
-            ) {
-                Ok(child) => {
-                    let id = child.id;
-                    *share = Some(child);
-                    resolve_ipc(webview, msg.id, true, &json!({ "shareId": id }));
+    };
+    let class = streaming::Streaming::classify(origin_url, &page_url);
+    // v1 streaming (WP8): picker, start/stop with a startId, updates; only
+    // in the page sharing is bound to. The tray can always stop it.
+    if streaming::COMMANDS.contains(&msg.cmd.as_str()) {
+        if pages.share_page != Some(page) {
+            match msg.cmd.as_str() {
+                // Already so: nothing of this page's is shared or picked.
+                "retireNativeShares" | "stopNativeShare" | "closeSharePicker" | "cancelShareUpdate" => {
+                    reply(pages, true, &json!(true));
                 }
-                Err(error) => resolve_ipc(webview, msg.id, false, &json!(error.to_string())),
+                _ => reply(pages, false, &json!("Inactive server")),
             }
+            return Vec::new();
         }
-        "stopNativeShare" => {
-            if config::url_origin(origin_url) != config::url_origin(active_url) {
-                resolve_ipc(webview, msg.id, false, &json!("Inactive server"));
-                return;
+        let ctx = streaming::Context { webview: &view.webview, active_url: &page_url, proxy };
+        streaming.ipc(&ctx, &msg.cmd, msg.id, &msg.payload, class, origin_url);
+        return Vec::new();
+    }
+    match msg.cmd.as_str() {
+        "getState" => match streaming.state(class) {
+            Ok(streaming_state) => {
+                let cfg = shared_cfg.lock().unwrap().clone();
+                let mut state = state_json(&cfg, &page_url, streaming_state, ducking.is_available(), pages.servers.status());
+                state["loadProblems"] = pages.load_problems(&cfg);
+                reply(pages, true, &state);
             }
-            if let Some(child) = share.take() {
-                let id = child.id;
-                drop(child);
-                dispatch_window_event(
-                    webview,
-                    "noise-desktop-share",
-                    &json!({ "shareId": id, "state": "ended" }),
-                );
-            }
-            resolve_ipc(webview, msg.id, true, &json!(true));
+            // Answered when the encoder probe has finished.
+            Err(()) => caps_waiting.push(CapsWait {
+                doc_gen,
+                id: msg.id,
+                doc_token: msg.doc.clone(),
+                origin_url: origin_url.to_owned(),
+            }),
+        },
+        "setPrefs" => {
+            let outcomes = {
+                let mut cfg = shared_cfg.lock().unwrap();
+                prefs_queue.enqueue_and_pump(
+                    msg.id,
+                    doc_gen,
+                    msg.doc.clone(),
+                    msg.payload.clone(),
+                    &mut cfg,
+                    &hotkeys::keyboard_hook(),
+                    ducking.is_available(),
+                    DesktopConfig::save,
+                    |req_id, req_doc_gen, pct| {
+                        let proxy_ack = proxy.clone();
+                        ducking.set_duck_percent_async(pct, move |res| {
+                            let _ = proxy_ack.send_event(UserEvent::PrefsDuckApplied {
+                                id: req_id,
+                                doc_gen: req_doc_gen,
+                                result: res,
+                            });
+                        });
+                    },
+                )
+            };
+            deliver_prefs_outcomes(pages, outcomes);
         }
+        // Add server: the launcher is shown; every open server stays.
         "openLauncher" => {
-            share.take();
-            *active_url = LAUNCHER_URL.to_owned();
-            let _ = webview.load_url(LAUNCHER_URL);
-            resolve_ipc(webview, msg.id, true, &json!(true));
+            pages.return_to = None;
+            cancel_capture(pending_capture, pages, None);
+            reply(pages, true, &json!(true));
+            return pages.servers.show(servers::LAUNCHER);
         }
+        // Shown, opened if it is not open yet (another page).
         "openServer" => {
             let raw = msg
                 .payload
@@ -517,22 +1720,85 @@ fn handle_ipc(
             match normalize_server_url(raw) {
                 Some((url, default_name)) => {
                     let mut cfg = shared_cfg.lock().unwrap();
+                    if let Err(reason) = check_open_server_allowed(&cfg, origin_url, &url) {
+                        drop(cfg);
+                        reply(pages, false, &json!(reason));
+                        return Vec::new();
+                    }
+                    // Kept in memory even when it cannot be saved: the
+                    // server is trusted for this run, and the launcher
+                    // says the list was not saved (`settingsProblem`).
                     cfg.upsert_server(url.clone(), name.or(Some(default_name)));
-                    let _ = cfg.save();
+                    let saved = cfg.save().inspect_err(|e| log::line("config", &format!("could not save the server list: {e}"))).is_ok();
                     drop(cfg);
-                    share.take();
-                    *active_url = url.clone();
-                    let _ = webview.load_url(&url);
-                    resolve_ipc(webview, msg.id, true, &json!({ "url": url }));
+                    cancel_capture(pending_capture, pages, None);
+                    // A server whose page failed to load is retried; the
+                    // launcher stays until it starts (RC9 audit 5).
+                    if !url.contains('#')
+                        && let Some(id) = config::url_origin(&url).and_then(|o| pages.servers.by_origin(&o))
+                        && pages.views.get(&id).is_some_and(|v| v.load.failure().is_some())
+                    {
+                        reply(pages, true, &json!({ "url": url, "saved": saved, "retrying": true }));
+                        pages.manual_retry(id);
+                        if pages.servers.shown() != servers::LAUNCHER {
+                            return pages.servers.show(servers::LAUNCHER);
+                        }
+                        return Vec::new();
+                    }
+                    reply(pages, true, &json!({ "url": url, "saved": saved }));
+                    pages.return_to = None;
+                    return pages.servers.open(&url);
                 }
                 None => {
-                    resolve_ipc(
-                        webview,
-                        msg.id,
-                        false,
-                        &json!("Enter a valid HTTPS server domain, URL, or invite link."),
-                    );
+                    reply(pages, false, &json!("Enter a valid HTTPS server domain, URL, or invite link."));
                 }
+            }
+        }
+        // F-11: a server's own page only; per origin.
+        "saveSession" | "loadSession" | "clearSession" => {
+            let origin = config::url_origin(origin_url)
+                .filter(|o| Some(o) == config::url_origin(&page_url).as_ref() && !config::is_launcher_origin(origin_url));
+            let Some(origin) = origin else {
+                reply(pages, false, &json!("Inactive server"));
+                return Vec::new();
+            };
+            // Replies go only to the document that asked, and only while
+            // its WebView still shows this origin.
+            match msg.cmd.as_str() {
+                "saveSession" => {
+                    let session = msg.payload.get("session").and_then(Value::as_str).unwrap_or("");
+                    let ok = serde_json::from_str::<Value>(session)
+                        .is_ok_and(|v| v["token"].is_string() && v["pin"].is_string())
+                        && session_store::save(&origin, session);
+                    resolve_ipc_for_origin(&view.webview, &origin, msg.id, doc, ok, &json!(ok));
+                }
+                "loadSession" => {
+                    resolve_ipc_for_origin(&view.webview, &origin, msg.id, doc, true, &json!(session_store::load(&origin)));
+                }
+                _ => {
+                    session_store::clear(&origin);
+                    resolve_ipc_for_origin(&view.webview, &origin, msg.id, doc, true, &json!(true));
+                }
+            }
+        }
+        // The launcher's Retry for a server whose page did not load.
+        "retryServer" => {
+            if !config::is_launcher_origin(origin_url) {
+                reply(pages, false, &json!("Inactive server"));
+                return Vec::new();
+            }
+            let target = msg
+                .payload
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(config::url_origin)
+                .and_then(|origin| pages.servers.by_origin(&origin));
+            match target {
+                Some(id) => {
+                    pages.manual_retry(id);
+                    reply(pages, true, &json!(true));
+                }
+                None => reply(pages, false, &json!("That server is not open.")),
             }
         }
         "removeServer" => {
@@ -541,94 +1807,759 @@ fn handle_ipc(
                 .get("url")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            // Removed only once the shorter list is saved: otherwise the
+            // server stays, in memory as on disk, and the launcher says so.
             let mut cfg = shared_cfg.lock().unwrap();
+            let before = cfg.clone();
             cfg.remove_server(url);
-            let _ = cfg.save();
-            resolve_ipc(webview, msg.id, true, &json!(true));
-        }
-        "capturePttKey" => {
-            if let Some(prev) = pending_capture_id.lock().unwrap().replace(msg.id) {
-                resolve_ipc(webview, prev, false, &json!("Cancelled"));
+            if let Err(e) = cfg.save() {
+                *cfg = before;
+                drop(cfg);
+                log::line("config", &format!("could not save the server list: {e}"));
+                reply(pages, false, &json!(format!("Noise for Windows could not save the server list, so the server was kept: {e}")));
+                return Vec::new();
             }
-            hotkeys::begin_capture_ptt();
+            drop(cfg);
+            reply(pages, true, &json!(true));
+            // Its kept sign-in goes with it (F-11), and its page if open
+            // (not the page asking: a server that removed this member
+            // keeps showing why).
+            if let Some(origin) = config::url_origin(url) {
+                session_store::clear(&origin);
+                if pages.servers.by_origin(&origin).is_some_and(|id| id != page) {
+                    return pages.servers.close(&origin);
+                }
+            }
         }
+        "pttKeyState" => {
+            reply(pages, true, &json!(hotkeys::resync_ptt()));
+        }
+        "capturePttKey" | "captureHotkey" => {
+            if config::is_launcher_origin(origin_url) {
+                reply(pages, false, &json!("Inactive server"));
+                return Vec::new();
+            }
+            let (request, hook) = if msg.cmd == "capturePttKey" {
+                (CaptureRequest::Ptt, hotkeys::ptt_capture_hook())
+            } else {
+                let allow_modifiers = msg.payload.get("allowModifiers").and_then(Value::as_bool).unwrap_or(true);
+                (CaptureRequest::Hotkey { allow_modifiers }, hotkeys::keyboard_hook())
+            };
+            let cap = PendingCapture {
+                id: msg.id,
+                doc_gen,
+                doc_token: msg.doc.clone(),
+            };
+            match begin_capture(pending_capture, cap, request, hook, is_foreground_window(window)) {
+                Ok(Some(prev)) => {
+                    if let Some(prev_view) = pages.by_doc(prev.doc_gen) {
+                        resolve_ipc_doc(&prev_view.webview, prev.id, prev.doc_token.as_deref(), false, &json!("Cancelled"));
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => reply(pages, false, &json!(reason)),
+            }
+        }
+        // Cancels both `capturePttKey` and `captureHotkey` (`CAPTURE_MODE` = NONE).
         "cancelCapturePttKey" => {
-            hotkeys::cancel_capture_ptt();
-            if let Some(prev) = pending_capture_id.lock().unwrap().take() {
-                resolve_ipc(webview, prev, false, &json!("Cancelled"));
-            }
+            cancel_capture(pending_capture, pages, None);
             if msg.id > 0 {
-                resolve_ipc(webview, msg.id, true, &json!(true));
+                reply(pages, true, &json!(true));
             }
         }
         "checkUpdates" => {
+            let Some(guard) = try_begin_update_check() else {
+                reply(pages, false, &json!("An update check is already running"));
+                return Vec::new();
+            };
             let id = msg.id;
+            let doc_token = msg.doc.clone();
             let proxy_bg = proxy.clone();
-            std::thread::spawn(move || match updater::check_latest_release_blocking() {
-                Ok(status) => {
-                    let _ = proxy_bg.send_event(UserEvent::IpcReply {
-                        id,
-                        ok: true,
-                        value: serde_json::to_value(status).unwrap_or(Value::Null),
-                    });
-                }
-                Err(err) => {
-                    let _ = proxy_bg.send_event(UserEvent::IpcReply {
-                        id,
-                        ok: false,
-                        value: json!(err.to_string()),
-                    });
-                }
+            // The server this page is for (or, from the launcher, the one
+            // opened last) may offer an installer GitHub does not list (a
+            // release candidate): only a saved server's origin is asked.
+            let host_origin = {
+                let cfg = shared_cfg.lock().unwrap();
+                let page_or_last = if config::is_launcher_origin(&page_url) { cfg.last_server.clone() } else { Some(page_url.clone()) };
+                page_or_last.filter(|u| cfg.is_saved_server_origin(u)).and_then(|u| config::url_origin(&u))
+            };
+            let spawned = std::thread::Builder::new()
+                .name("noise-update-check".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    let (ok, value) = match updater::check_updates_blocking(host_origin) {
+                        Ok(status) => (true, serde_json::to_value(status).unwrap_or(Value::Null)),
+                        Err(err) => (false, json!(err.to_string())),
+                    };
+                    let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
+                });
+            if let Err(err) = spawned {
+                reply(pages, false, &json!(err.to_string()));
+            }
+        }
+        // Owner health page: the outside reachability test, after the
+        // member accepted the owner's request in the page (`health.mjs`).
+        "reachabilityProbe" => {
+            if config::url_origin(origin_url) != config::url_origin(&page_url) {
+                reply(pages, false, &json!("Inactive server"));
+                return Vec::new();
+            }
+            let id = msg.id;
+            let doc_token = msg.doc.clone();
+            let proxy_bg = proxy.clone();
+            let started = reachability::start(&page_url, &msg.payload, move |result| {
+                let (ok, value) = match result {
+                    Ok(report) => (true, report),
+                    Err(error) => (false, json!(error)),
+                };
+                let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
             });
+            if let Err(error) = started {
+                reply(pages, false, &json!(error));
+            }
         }
         "openExternal" => {
-            if let Some(url) = msg.payload.get("url").and_then(Value::as_str)
-                && (url.starts_with("https://") || url.starts_with("http://"))
-            {
-                open_external_url(url);
-            }
-            if msg.id > 0 {
-                resolve_ipc(webview, msg.id, true, &json!(true));
+            let valid = msg
+                .payload
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(validate_external_url);
+            match valid {
+                Some(clean) => {
+                    open_external_url(&clean);
+                    if msg.id > 0 {
+                        reply(pages, true, &json!(true));
+                    }
+                }
+                None => {
+                    if msg.id > 0 {
+                        reply(pages, false, &json!("Invalid URL"));
+                    }
+                }
             }
         }
+        // Custom chrome (mockup `winctl`): the page reserves the top right of
+        // its header and sends presentation data only, the header height and
+        // theme colours, both validated and clamped. The buttons themselves
+        // are native (`caption_window`); no page message can minimise,
+        // maximise or close the window. A hidden page's request is kept for
+        // when it is shown (it sends its style again then).
+        "captionStyle" => {
+            if config::url_origin(origin_url) != config::url_origin(&page_url) {
+                reply(pages, false, &json!("Inactive server"));
+                return Vec::new();
+            }
+            let enabled = msg.payload.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(view) = pages.views.get_mut(&page) {
+                view.custom = enabled;
+            }
+            if pages.servers.shown() != page {
+                reply(pages, true, &json!({ "custom": enabled }));
+                return Vec::new();
+            }
+            if enabled {
+                let height = msg.payload.get("height").and_then(Value::as_f64).unwrap_or(f64::NAN);
+                let colors = caption::Colors::from_json(msg.payload.get("colors").unwrap_or(&Value::Null));
+                chrome.style = (caption::clamp_header(height), colors);
+                caption_window::set_style(chrome.style.0, chrome.style.1);
+            }
+            // Applied now, or when fullscreen ends (host_state).
+            drive(window, chrome, host_state::Event::CustomChrome(enabled));
+            if let Some(view) = pages.views.get(&page) {
+                let _ = view.webview.zoom(1.0);
+            }
+            let custom = enabled && chrome.host.custom_accepted();
+            reply(pages, custom || !enabled, &json!({ "custom": custom }));
+        }
+        // Any open server's page notifies, shown or not; a click shows it.
+        "notify" => {
+            let text = |key: &str, max: usize| {
+                msg.payload.get(key).and_then(Value::as_str).unwrap_or("").chars().take(max).collect::<String>()
+            };
+            let (title, body) = (text("title", 120), text("body", 400));
+            if let Some(tray) = tray_icon
+                && !body.is_empty()
+                && !config::is_launcher_origin(origin_url)
+                && let Some(origin) = config::url_origin(origin_url)
+                && config::url_origin(&page_url).as_deref() == Some(origin.as_str())
+            {
+                let channel = msg.payload.get("channelId").and_then(Value::as_u64);
+                NOTIFY_TARGET.with(|t| *t.borrow_mut() = Some((origin, channel)));
+                let title = if title.is_empty() { "Noise".to_owned() } else { title };
+                notify::show(tray.window_handle() as isize, &title, &body);
+            }
+        }
+        // A page in a call takes voice; the server that had it leaves.
         "reportVoiceState" => {
-            if let Some(tray) = tray_icon {
-                let connected = msg
-                    .payload
-                    .get("connected")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let muted = msg
-                    .payload
-                    .get("muted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let deafened = msg
-                    .payload
-                    .get("deafened")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let tip = if !connected {
-                    "Noise"
-                } else if deafened {
-                    "Noise — In voice (Deafened)"
-                } else if muted {
-                    "Noise — In voice (Muted)"
-                } else {
-                    "Noise — In voice (Live)"
-                };
-                let _ = tray.set_tooltip(Some(tip));
+            let flag = |key: &str| msg.payload.get(key).and_then(Value::as_bool).unwrap_or(false);
+            let (connected, muted, deafened) = (flag("connected"), flag("muted"), flag("deafened"));
+            let steps = pages.servers.report_call(page, connected.then_some((muted, deafened)));
+            if deafened && pages.servers.voice() == Some(page) {
+                ducking.set_remote_speech(false);
+            }
+            return steps;
+        }
+        // The page's unread counts, for the other pages' server rail.
+        "reportUnread" => {
+            let count = |key: &str| {
+                msg.payload.get(key).and_then(Value::as_u64).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
+            };
+            pages.servers.report_unread(page, count("dms"), count("mentions"));
+        }
+        // A voice key pressed in the shown page goes to the server in
+        // voice: only from the shown page of a window in front, and a press
+        // only while that key is physically down (another server's page
+        // cannot key this one's microphone).
+        "voiceKey" => {
+            let Some(voice) = pages.servers.voice().filter(|v| *v != page) else { return Vec::new() };
+            if pages.servers.shown() != page || !is_foreground_window(window) {
+                return Vec::new();
+            }
+            let prefs = shared_cfg.lock().unwrap().prefs.clone();
+            let event = match (msg.payload.get("ptt").and_then(Value::as_bool), msg.payload.get("action").and_then(Value::as_str)) {
+                (Some(false), _) => Some(("noise-desktop-ptt", json!({ "pressed": false }))),
+                (Some(true), _) if hotkeys::resync_ptt() => Some(("noise-desktop-ptt", json!({ "pressed": true }))),
+                (None, Some(action @ ("toggle-mute" | "toggle-deafen"))) => {
+                    let vk = if action == "toggle-mute" { prefs.mute_vk } else { prefs.deafen_vk };
+                    (prefs.global_hotkeys && hotkeys::key_down(vk))
+                        .then(|| ("noise-desktop-action", json!({ "action": action, "from": "page" })))
+                }
+                _ => None,
+            };
+            if let (Some((name, detail)), Some(view)) = (event, pages.views.get(&voice)) {
+                dispatch_window_event(&view.webview, name, &detail);
+            }
+        }
+        "setRemoteSpeech" => {
+            if pages.servers.voice() == Some(page) {
+                ducking.set_remote_speech_held(parse_remote_speech(&msg.payload));
             }
         }
         _ => {
             if msg.id > 0 {
-                resolve_ipc(webview, msg.id, false, &json!("Unknown desktop command"));
+                reply(pages, false, &json!("Unknown desktop command"));
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// `getState()` for the page opened at `page_url`. `streaming` is the v1
+/// capability, present only for a server's page when the helper and an
+/// encoder are there; `open_servers` is `Servers::status`.
+fn state_json(
+    cfg: &DesktopConfig,
+    page_url: &str,
+    streaming: Option<Value>,
+    ducking_available: bool,
+    open_servers: Value,
+) -> Value {
+    let mut state = json!({
+        "version": VERSION,
+        "servers": cfg.servers,
+        "openServers": open_servers,
+        "activeUrl": page_url,
+        "nativeShareAvailable": native_share::helper().is_some(),
+        "duckingAvailable": ducking_available,
+        "prefs": cfg.prefs,
+        // RC9 audit 6: settings that could not be read or saved.
+        "settingsProblem": config::problem(),
+    });
+    if let Some(streaming) = streaming {
+        state["streaming"] = streaming;
+    }
+    state
+}
+
+fn parse_remote_speech(payload: &Value) -> bool {
+    payload
+        .as_bool()
+        .or_else(|| payload.get("active").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+fn should_deliver_reply(reply_doc_gen: u64, current_doc_gen: u64) -> bool {
+    reply_doc_gen == current_doc_gen
+}
+
+/// Committed prefs go to every page; each reply only to the document that
+/// asked, if it is still there.
+fn deliver_prefs_outcomes(pages: &mut Pages, outcomes: Vec<PrefsOutcome>) {
+    for outcome in outcomes {
+        match outcome {
+            PrefsOutcome::Committed {
+                id,
+                doc_gen,
+                doc_token,
+                prefs,
+            } => {
+                pages.overlay.configure(prefs.game_overlay);
+                set_launch_on_startup(prefs.launch_on_startup);
+                hotkeys::update_settings(&prefs);
+                refresh_tray(&prefs, None);
+                for view in pages.views.values() {
+                    dispatch_window_event(&view.webview, "noise-desktop-prefs", &json!(prefs));
+                }
+                // Fix B: drop stale replies belonging to a prior document so
+                // page A's delayed id=1 never settles page B's id=1.
+                if let Some(view) = pages.by_doc(doc_gen) {
+                    resolve_ipc_doc(&view.webview, id, doc_token.as_deref(), true, &json!(prefs));
+                }
+            }
+            PrefsOutcome::Rejected {
+                id,
+                doc_gen,
+                doc_token,
+                error,
+            } => {
+                if let Some(view) = pages.by_doc(doc_gen) {
+                    resolve_ipc_doc(&view.webview, id, doc_token.as_deref(), false, &json!(error));
+                }
             }
         }
     }
 }
 
-fn apply_partial_prefs(prefs: &mut DesktopPrefs, patch: &Value) {
+struct QueuedPrefs {
+    id: u64,
+    doc_gen: u64,
+    doc_token: Option<String>,
+    patch: Value,
+}
+
+struct InFlightPrefs {
+    id: u64,
+    doc_gen: u64,
+    doc_token: Option<String>,
+    /// Only the candidate prefs (NEVER a stale `DesktopConfig` snapshot!) so
+    /// concurrent server-list edits are preserved at commit time (Fix A).
+    next_prefs: DesktopPrefs,
+    prev_duck_percent: u8,
+}
+
+#[derive(Debug)]
+enum PrefsOutcome {
+    Committed {
+        id: u64,
+        doc_gen: u64,
+        doc_token: Option<String>,
+        prefs: DesktopPrefs,
+    },
+    Rejected {
+        id: u64,
+        doc_gen: u64,
+        doc_token: Option<String>,
+        error: String,
+    },
+}
+
+/// Maximum queued `setPrefs` updates waiting behind an in-flight ducking apply.
+const MAX_QUEUED_PREFS: usize = 64;
+
+/// Serializes `setPrefs` writes in invocation order and ensures any patch that
+/// sets `duckPercent` does not persist, commit, or resolve until the audio
+/// ducking worker acknowledges applying it.
+#[derive(Default)]
+struct PrefsQueue {
+    in_flight: Option<InFlightPrefs>,
+    queued: std::collections::VecDeque<QueuedPrefs>,
+}
+
+impl PrefsQueue {
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_and_pump<FSave, FDispatch>(
+        &mut self,
+        id: u64,
+        doc_gen: u64,
+        doc_token: Option<String>,
+        patch: Value,
+        cfg: &mut DesktopConfig,
+        hook: &Result<(), String>,
+        ducking_available: bool,
+        mut save: FSave,
+        mut dispatch_duck: FDispatch,
+    ) -> Vec<PrefsOutcome>
+    where
+        FSave: FnMut(&DesktopConfig) -> std::io::Result<()>,
+        FDispatch: FnMut(u64, u64, u8),
+    {
+        if self.queued.len() >= MAX_QUEUED_PREFS {
+            return vec![PrefsOutcome::Rejected {
+                id,
+                doc_gen,
+                doc_token,
+                error: "Too many pending preference updates.".to_owned(),
+            }];
+        }
+        self.queued.push_back(QueuedPrefs {
+            id,
+            doc_gen,
+            doc_token,
+            patch,
+        });
+        let mut outcomes = Vec::new();
+        self.pump(
+            cfg,
+            hook,
+            ducking_available,
+            &mut save,
+            &mut dispatch_duck,
+            &mut outcomes,
+        );
+        outcomes
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_duck_apply<FSave, FDispatch, FRollback>(
+        &mut self,
+        id: u64,
+        doc_gen: u64,
+        result: Result<(), String>,
+        cfg: &mut DesktopConfig,
+        hook: &Result<(), String>,
+        ducking_available: bool,
+        mut save: FSave,
+        mut dispatch_duck: FDispatch,
+        mut rollback_duck: FRollback,
+    ) -> Vec<PrefsOutcome>
+    where
+        FSave: FnMut(&DesktopConfig) -> std::io::Result<()>,
+        FDispatch: FnMut(u64, u64, u8),
+        FRollback: FnMut(u8),
+    {
+        let mut outcomes = Vec::new();
+        if let Some(in_flight) = self.in_flight.take() {
+            if in_flight.id != id || in_flight.doc_gen != doc_gen {
+                self.in_flight = Some(in_flight);
+                return outcomes;
+            }
+            match result {
+                Ok(()) => {
+                    // Fix A: merge into the CURRENT `cfg` at commit time so
+                    // server-list edits made while waiting for the worker ack
+                    // are never overwritten by a stale config snapshot.
+                    let mut merged = cfg.clone();
+                    merged.prefs = in_flight.next_prefs.clone();
+                    match save(&merged) {
+                        Ok(()) => {
+                            cfg.prefs = merged.prefs.clone();
+                            outcomes.push(PrefsOutcome::Committed {
+                                id: in_flight.id,
+                                doc_gen: in_flight.doc_gen,
+                                doc_token: in_flight.doc_token,
+                                prefs: merged.prefs,
+                            });
+                        }
+                        Err(_) => {
+                            rollback_duck(in_flight.prev_duck_percent);
+                            outcomes.push(PrefsOutcome::Rejected {
+                                id: in_flight.id,
+                                doc_gen: in_flight.doc_gen,
+                                doc_token: in_flight.doc_token,
+                                error: "Noise for Windows could not save this setting.".to_owned(),
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    outcomes.push(PrefsOutcome::Rejected {
+                        id: in_flight.id,
+                        doc_gen: in_flight.doc_gen,
+                        doc_token: in_flight.doc_token,
+                        error,
+                    });
+                }
+            }
+        }
+        self.pump(
+            cfg,
+            hook,
+            ducking_available,
+            &mut save,
+            &mut dispatch_duck,
+            &mut outcomes,
+        );
+        outcomes
+    }
+
+    fn pump<FSave, FDispatch>(
+        &mut self,
+        cfg: &mut DesktopConfig,
+        hook: &Result<(), String>,
+        ducking_available: bool,
+        save: &mut FSave,
+        dispatch_duck: &mut FDispatch,
+        outcomes: &mut Vec<PrefsOutcome>,
+    ) where
+        FSave: FnMut(&DesktopConfig) -> std::io::Result<()>,
+        FDispatch: FnMut(u64, u64, u8),
+    {
+        while self.in_flight.is_none()
+            && let Some(req) = self.queued.pop_front()
+        {
+            let mut next_prefs = cfg.prefs.clone();
+            if let Err(error) =
+                apply_partial_prefs(&mut next_prefs, &req.patch, hook.clone(), ducking_available)
+            {
+                outcomes.push(PrefsOutcome::Rejected {
+                    id: req.id,
+                    doc_gen: req.doc_gen,
+                    doc_token: req.doc_token,
+                    error,
+                });
+                continue;
+            }
+            if req.patch.get("duckPercent").is_some() {
+                let pct = next_prefs.duck_percent;
+                let prev = cfg.prefs.duck_percent;
+                let req_id = req.id;
+                let req_doc_gen = req.doc_gen;
+                self.in_flight = Some(InFlightPrefs {
+                    id: req_id,
+                    doc_gen: req_doc_gen,
+                    doc_token: req.doc_token,
+                    next_prefs,
+                    prev_duck_percent: prev,
+                });
+                dispatch_duck(req_id, req_doc_gen, pct);
+                break;
+            }
+            let mut merged = cfg.clone();
+            merged.prefs = next_prefs.clone();
+            match save(&merged) {
+                Ok(()) => {
+                    cfg.prefs = next_prefs.clone();
+                    outcomes.push(PrefsOutcome::Committed {
+                        id: req.id,
+                        doc_gen: req.doc_gen,
+                        doc_token: req.doc_token,
+                        prefs: next_prefs,
+                    });
+                }
+                Err(_) => {
+                    outcomes.push(PrefsOutcome::Rejected {
+                        id: req.id,
+                        doc_gen: req.doc_gen,
+                        doc_token: req.doc_token,
+                        error: "Noise for Windows could not save this setting.".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Validates a `setPrefs` patch, atomically persists via `save`, and commits
+/// to `cfg` only if validation and persistence both succeed.
+#[cfg(test)]
+fn commit_prefs_patch<F>(
+    cfg: &mut DesktopConfig,
+    patch: &Value,
+    hook: Result<(), String>,
+    ducking_available: bool,
+    save: F,
+) -> Result<DesktopPrefs, String>
+where
+    F: FnOnce(&DesktopConfig) -> std::io::Result<()>,
+{
+    let mut next_cfg = cfg.clone();
+    apply_partial_prefs(&mut next_cfg.prefs, patch, hook, ducking_available)?;
+    save(&next_cfg).map_err(|_| "Noise for Windows could not save this setting.".to_owned())?;
+    cfg.prefs = next_cfg.prefs.clone();
+    Ok(next_cfg.prefs)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CaptureRequest {
+    Ptt,
+    Hotkey { allow_modifiers: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCapture {
+    id: u64,
+    doc_gen: u64,
+    doc_token: Option<String>,
+}
+
+static UPDATE_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct UpdateCheckGuard;
+
+impl Drop for UpdateCheckGuard {
+    fn drop(&mut self) {
+        UPDATE_CHECK_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn try_begin_update_check() -> Option<UpdateCheckGuard> {
+    if UPDATE_CHECK_RUNNING.swap(true, Ordering::SeqCst) {
+        None
+    } else {
+        Some(UpdateCheckGuard)
+    }
+}
+
+/// Only the launcher may enroll a brand-new server origin into `cfg.servers`.
+/// An active server page (the server rail in `shell.js`) may only switch to a
+/// server that is already saved.
+fn check_open_server_allowed(
+    cfg: &DesktopConfig,
+    origin_url: &str,
+    target_url: &str,
+) -> Result<(), &'static str> {
+    if config::is_launcher_origin(origin_url) || cfg.is_saved_server_origin(target_url) {
+        Ok(())
+    } else {
+        Err("Add new servers from the Noise launcher.")
+    }
+}
+
+/// Validate an external HTTP(S) URL before handing it to `ShellExecuteW`.
+fn validate_external_url(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 2048 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    let normalized = parsed.as_str();
+    if normalized.len() > 2048 || normalized.chars().any(char::is_control) {
+        return None;
+    }
+    Some(normalized.to_owned())
+}
+
+fn is_foreground_window(window: &Window) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = native_hwnd(window.hwnd());
+    let (visible, iconic) = native_visibility(window);
+    // SAFETY: query on our own top-level window handle.
+    visible && !iconic && unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// Cancel the armed key capture (`of`: only if document `of` armed it); the
+/// document that asked hears "Cancelled" if it is still there.
+fn cancel_capture(pending_capture: &Mutex<Option<PendingCapture>>, pages: &Pages, of: Option<u64>) {
+    let mut slot = pending_capture.lock().unwrap();
+    if let (Some(doc), Some(cap)) = (of, slot.as_ref())
+        && cap.doc_gen != doc
+    {
+        return;
+    }
+    hotkeys::cancel_capture_ptt();
+    if let Some(prev) = slot.take()
+        && let Some(view) = pages.by_doc(prev.doc_gen)
+    {
+        resolve_ipc_doc(&view.webview, prev.id, prev.doc_token.as_deref(), false, &json!("Cancelled"));
+    }
+}
+
+/// Start a native key capture when Noise is in the foreground and the required
+/// hook is installed, or refuse at once without starting capture or touching an
+/// already-pending capture.
+fn begin_capture(
+    pending_capture: &Mutex<Option<PendingCapture>>,
+    request_cap: PendingCapture,
+    request: CaptureRequest,
+    hook: Result<(), String>,
+    window_focused: bool,
+) -> Result<Option<PendingCapture>, String> {
+    if !window_focused {
+        return Err("Focus Noise to set a global key.".to_owned());
+    }
+    hook?;
+    let prev = pending_capture.lock().unwrap().replace(request_cap);
+    match request {
+        CaptureRequest::Ptt => hotkeys::begin_capture_ptt(),
+        CaptureRequest::Hotkey { allow_modifiers } => hotkeys::begin_capture_hotkey(allow_modifiers),
+    }
+    Ok(prev)
+}
+
+/// Apply a `setPrefs` patch, all of it or none. It is refused with the
+/// reason, and nothing changes, when a known field has the wrong type or
+/// range, when a global mute or deafen binding is one the app cannot use
+/// (`hotkeys::check_bindings`), when a rebind cannot activate because
+/// global keys do not work (`hook`: `hotkeys::keyboard_hook()`), or when
+/// `duckPercent` is invalid or native ducking is unavailable.
+fn apply_partial_prefs(
+    prefs: &mut DesktopPrefs,
+    patch: &Value,
+    hook: Result<(), String>,
+    ducking_available: bool,
+) -> Result<(), String> {
+    let fields = patch.as_object().ok_or("Invalid preferences")?;
+    for (key, value) in fields {
+        match key.as_str() {
+            "minimizeToTray" | "launchOnStartup" | "globalHotkeys" | "pttEnabled" => {
+                if !value.is_boolean() {
+                    return Err(format!("Invalid {key}"));
+                }
+            }
+            "pttVk" | "muteVk" | "muteMods" | "deafenVk" | "deafenMods" => {
+                if value.as_u64().is_none_or(|v| u32::try_from(v).is_err()) {
+                    return Err(format!("Invalid {key}"));
+                }
+            }
+            "pttLabel" => {
+                if !value.is_string() {
+                    return Err(format!("Invalid {key}"));
+                }
+            }
+            "gameOverlay" => {
+                serde_json::from_value::<overlay::Corner>(value.clone())
+                    .map_err(|_| "Invalid overlay position".to_owned())?;
+            }
+            "duckPercent" => {
+                if !ducking_available {
+                    return Err("This version of Noise for Windows cannot lower other apps.".to_owned());
+                }
+                let ok = value
+                    .as_u64()
+                    .and_then(|v| u8::try_from(v).ok())
+                    .is_some_and(ducking::is_valid_duck_percent);
+                if !ok {
+                    return Err("duckPercent must be 0, 20 or 50.".to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut next = prefs.clone();
+    apply_prefs_patch(&mut next, patch);
+    if ["muteVk", "muteMods", "deafenVk", "deafenMods"].into_iter().any(|key| fields.contains_key(key)) {
+        let ptt = next.ptt_enabled.then_some(next.ptt_vk);
+        hotkeys::check_bindings((next.mute_vk, next.mute_mods), (next.deafen_vk, next.deafen_mods), ptt)?;
+        hook?;
+    }
+    *prefs = next;
+    Ok(())
+}
+
+fn apply_prefs_patch(prefs: &mut DesktopPrefs, patch: &Value) {
+    let number = |key: &str| patch.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
+    if let Some(vk) = number("muteVk") {
+        prefs.mute_vk = vk;
+    }
+    if let Some(mods) = number("muteMods") {
+        prefs.mute_mods = mods;
+    }
+    if let Some(vk) = number("deafenVk") {
+        prefs.deafen_vk = vk;
+    }
+    if let Some(mods) = number("deafenMods") {
+        prefs.deafen_mods = mods;
+    }
+    prefs.mute_label = hotkeys::combo_label((prefs.mute_vk, prefs.mute_mods));
+    prefs.deafen_label = hotkeys::combo_label((prefs.deafen_vk, prefs.deafen_mods));
+    if let Some(corner) = patch.get("gameOverlay")
+        && let Ok(value) = serde_json::from_value(corner.clone())
+    {
+        prefs.game_overlay = value;
+    }
     if let Some(v) = patch.get("minimizeToTray").and_then(Value::as_bool) {
         prefs.minimize_to_tray = v;
     }
@@ -652,17 +2583,66 @@ fn apply_partial_prefs(prefs: &mut DesktopPrefs, patch: &Value) {
     {
         prefs.ptt_label = v.trim().chars().take(40).collect();
     }
+    if let Some(v) = patch
+        .get("duckPercent")
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+    {
+        prefs.duck_percent = v;
+    }
 }
 
 fn resolve_ipc(webview: &wry::WebView, id: u64, ok: bool, value: &Value) {
+    resolve_ipc_doc(webview, id, None, ok, value);
+}
+
+/// A reply holding `origin`'s secrets (its kept session): evaluated only
+/// while the WebView's page is that origin, and guarded in the script
+/// itself too (the page may change between the check and the evaluation).
+fn resolve_ipc_for_origin(
+    webview: &wry::WebView,
+    origin: &str,
+    id: u64,
+    doc_token: Option<&str>,
+    ok: bool,
+    value: &Value,
+) {
+    if id == 0 || webview.url().ok().and_then(|u| config::url_origin(&u)).as_deref() != Some(origin) {
+        return;
+    }
+    let origin_json = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".into());
+    let _ = webview.evaluate_script(&format!(
+        "location.origin === {origin_json} && {}",
+        resolve_script(id, doc_token, ok, value)
+    ));
+}
+
+fn resolve_ipc_doc(
+    webview: &wry::WebView,
+    id: u64,
+    doc_token: Option<&str>,
+    ok: bool,
+    value: &Value,
+) {
     if id == 0 {
         return;
     }
+    let _ = webview.evaluate_script(&resolve_script(id, doc_token, ok, value));
+}
+
+fn resolve_script(id: u64, doc_token: Option<&str>, ok: bool, value: &Value) -> String {
     let val_json = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
-    let script = format!(
-        "window.__noiseDesktop && window.__noiseDesktop.__resolve({id}, {ok}, {val_json});"
-    );
-    let _ = webview.evaluate_script(&script);
+    match doc_token {
+        Some(tok) => {
+            let tok_json = serde_json::to_string(tok).unwrap_or_else(|_| "\"\"".into());
+            format!(
+                "window.__noiseDesktop && window.__noiseDesktop.__resolve({id}, {ok}, {val_json}, {tok_json});"
+            )
+        }
+        None => format!(
+            "window.__noiseDesktop && window.__noiseDesktop.__resolve({id}, {ok}, {val_json});"
+        ),
+    }
 }
 
 fn dispatch_window_event(webview: &wry::WebView, name: &str, detail: &Value) {
@@ -674,7 +2654,20 @@ fn dispatch_window_event(webview: &wry::WebView, name: &str, detail: &Value) {
     let _ = webview.evaluate_script(&script);
 }
 
-#[cfg(windows)]
+/// `dispatch_window_event` into a page of `origin` only.
+fn dispatch_window_event_for_origin(webview: &wry::WebView, origin: &str, name: &str, detail: &Value) {
+    if webview.url().ok().and_then(|u| config::url_origin(&u)).as_deref() != Some(origin) {
+        return;
+    }
+    let detail_json = serde_json::to_string(detail).unwrap_or_else(|_| "{}".into());
+    let origin_json = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".into());
+    let script = format!(
+        "location.origin === {origin_json} && window.dispatchEvent(new CustomEvent({:?}, {{ detail: {detail_json} }}));",
+        name
+    );
+    let _ = webview.evaluate_script(&script);
+}
+
 fn enable_dark_titlebar(hwnd_raw: isize) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -689,10 +2682,672 @@ fn enable_dark_titlebar(hwnd_raw: isize) {
     }
 }
 
-#[cfg(not(windows))]
-fn enable_dark_titlebar(_hwnd_raw: isize) {}
+/// The page's custom chrome and the host window state (`host_state`), and
+/// the native steps that follow from them.
+struct Chrome {
+    host: host_state::Host,
+    /// The page's latest header height (CSS px) and colours.
+    style: (f64, caption::Colors),
+    /// A fullscreen refit is already queued.
+    refit_queued: bool,
+}
 
-#[cfg(windows)]
+impl Chrome {
+    fn new() -> Self {
+        Self {
+            host: host_state::Host::default(),
+            style: (caption::DEFAULT_HEADER, caption::Colors::default()),
+            refit_queued: false,
+        }
+    }
+}
+
+/// Feed `event` to the state machine and perform its steps in order; the
+/// two steps that can fail report back and the machine continues. The
+/// visibility Win32 reports is fed first (see `sync`).
+fn drive(window: &Window, chrome: &mut Chrome, event: host_state::Event) {
+    sync(window, chrome);
+    step_host(window, chrome, event);
+}
+
+/// Bring the state machine in line with the window's actual visibility
+/// (it can be shown, hidden or restored by paths that bypass tao and the
+/// app), performing any steps that follows from it.
+fn sync(window: &Window, chrome: &mut Chrome) {
+    let (visible, iconic) = native_visibility(window);
+    if let Some(event) = chrome.host.observed(visible, iconic) {
+        step_host(window, chrome, event);
+    }
+}
+
+/// Size, position, DPI or display changed: visibility synced, the caption
+/// windows placed again, and a fullscreen window refit to its (possibly
+/// new) monitor once tao is done.
+fn geometry_changed(window: &Window, chrome: &mut Chrome, proxy: &EventLoopProxy<UserEvent>) {
+    sync(window, chrome);
+    caption_window::relayout();
+    if chrome.host.fullscreen() && !chrome.refit_queued {
+        chrome.refit_queued = proxy.send_event(UserEvent::RefitFullscreen).is_ok();
+    }
+}
+
+/// tao skips `ShowWindow` when its cached flags already say hidden, and the
+/// cache can be stale; make sure a close to the tray really hides.
+fn hide_if_still_visible(window: &Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    if native_visibility(window).0 {
+        // SAFETY: hiding our own top-level window.
+        unsafe {
+            let _ = ShowWindow(native_hwnd(window.hwnd()), SW_HIDE);
+        }
+    }
+}
+
+fn step_host(window: &Window, chrome: &mut Chrome, event: host_state::Event) {
+    use host_state::{Effect, Event};
+    let hwnd = window.hwnd();
+    let mut next = Some(event);
+    // Each reply resolves one pending step; a handful is the most a chain
+    // can take (create, then enter, then the rest).
+    for _ in 0..8 {
+        let Some(event) = next.take() else { return };
+        for effect in chrome.host.step(event) {
+            match effect {
+                Effect::CreateCaptions => {
+                    let ok = caption_window::create(hwnd).is_ok();
+                    if ok {
+                        caption_window::set_style(chrome.style.0, chrome.style.1);
+                    }
+                    next = Some(Event::CaptionsCreated(ok));
+                }
+                Effect::ShowCaptions => caption_window::set_visible(true),
+                Effect::HideCaptions => caption_window::set_visible(false),
+                Effect::CustomFrame(custom) => window.set_decorations(!custom),
+                Effect::EnterFullscreen => {
+                    let ok = fullscreen::enter(native_hwnd(hwnd)).is_ok();
+                    next = Some(Event::FullscreenEntered(ok));
+                }
+                Effect::ExitFullscreen { minimized } => fullscreen::exit(native_hwnd(hwnd), minimized),
+            }
+        }
+    }
+}
+
+/// Ask for the foreground once with plain `SetForegroundWindow`; Windows'
+/// rules decide and a refusal stands (tao's `set_focus` would inject an Alt
+/// press to get round them, and this path can be reached by a message any
+/// process can post).
+fn bring_to_front(window: &Window) {
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    // SAFETY: our own top-level window.
+    unsafe {
+        let _ = SetForegroundWindow(native_hwnd(window.hwnd()));
+    }
+}
+
+/// tao rewrites the whole frame style when its flags change (show, hide,
+/// restore); a window that is still fullscreen gets its fullscreen frame
+/// back.
+fn reassert_fullscreen(window: &Window, chrome: &Chrome) {
+    if chrome.host.fullscreen() {
+        let _ = fullscreen::reassert(native_hwnd(window.hwnd()));
+    }
+}
+
+/// Whether the window is visible and whether it is minimised, from Win32.
+fn native_visibility(window: &Window) -> (bool, bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let hwnd = native_hwnd(window.hwnd());
+    // SAFETY: queries on our own top-level window.
+    unsafe { (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool()) }
+}
+
+fn native_hwnd(hwnd: isize) -> windows::Win32::Foundation::HWND {
+    windows::Win32::Foundation::HWND(hwnd as *mut _)
+}
+
+fn noise_excluded_roots(webview: &wry::WebView) -> Vec<u32> {
+    use wry::WebViewExtWindows;
+    let mut roots = vec![std::process::id()];
+    let mut browser_pid = 0u32;
+    // SAFETY: COM query on wry's live ICoreWebView2 on the UI thread.
+    if unsafe { webview.webview().BrowserProcessId(&mut browser_pid) }.is_ok()
+        && browser_pid != 0
+        && !roots.contains(&browser_pid)
+    {
+        roots.push(browser_pid);
+    }
+    roots
+}
+
+/// Keep the window's placement for the next start (F-15).
+fn save_placement(window: &Window, shared_cfg: &Arc<Mutex<DesktopConfig>>) {
+    let Some(now) = placement::capture(native_hwnd(window.hwnd())) else { return };
+    let mut cfg = shared_cfg.lock().unwrap();
+    if cfg.window != Some(now) {
+        cfg.window = Some(now);
+        if let Err(e) = cfg.save() {
+            log::line("config", &format!("could not save the window placement: {e}"));
+        }
+    }
+}
+
+thread_local! {
+    /// The tray's mute, deafen, and share items, and the last voice/share
+    /// state reported.
+    static TRAY_ITEMS: std::cell::RefCell<Option<(MenuItem, MenuItem, MenuItem)>> = const { std::cell::RefCell::new(None) };
+    static TRAY_VOICE: std::cell::Cell<(bool, bool, bool)> = const { std::cell::Cell::new((false, false, false)) };
+    static TRAY_SHARE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The server origin and conversation the last notification named,
+    /// for its click (F-10).
+    static NOTIFY_TARGET: std::cell::RefCell<Option<(String, Option<u64>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tray labels for the current keys and voice state (rc.3 F-12).
+fn tray_labels(prefs: &config::DesktopPrefs, (connected, muted, deafened): (bool, bool, bool)) -> (String, String) {
+    let key = |label: &str| {
+        if prefs.global_hotkeys && !label.is_empty() {
+            format!(" ({label})")
+        } else {
+            String::new()
+        }
+    };
+    // Out of voice the page reports no mute state: the items stay toggles.
+    let (mute, deafen) = match (connected, muted, deafened) {
+        (false, ..) => ("Mute or unmute microphone", "Deafen or undeafen"),
+        // Deafened is muted too, and unmuting waits for the undeafen.
+        (true, _, true) => ("Muted while deafened", "Undeafen"),
+        (true, m, d) => (
+            if m { "Unmute microphone" } else { "Mute microphone" },
+            if d { "Undeafen" } else { "Deafen" },
+        ),
+    };
+    (format!("{mute}{}", key(&prefs.mute_label)), format!("{deafen}{}", key(&prefs.deafen_label)))
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_names_the_current_keys_and_state() {
+        let mut prefs = config::DesktopPrefs { mute_label: "F8".into(), ..Default::default() };
+        assert_eq!(tray_labels(&prefs, (true, true, false)).0, "Unmute microphone (F8)");
+        assert_eq!(tray_labels(&prefs, (true, false, false)).1, "Deafen (Ctrl Shift D)");
+        assert_eq!(tray_labels(&prefs, (true, true, true)).1, "Undeafen (Ctrl Shift D)");
+        assert_eq!(tray_labels(&prefs, (true, true, true)).0, "Muted while deafened (F8)");
+        assert_eq!(tray_labels(&prefs, (false, false, false)).0, "Mute or unmute microphone (F8)");
+        prefs.global_hotkeys = false;
+        assert_eq!(tray_labels(&prefs, (true, false, false)).0, "Mute microphone");
+    }
+}
+
+/// Relabel the tray's mute and deafen items; `voice` is a new state report.
+fn refresh_tray(prefs: &config::DesktopPrefs, voice: Option<(bool, bool, bool)>) {
+    if let Some(v) = voice {
+        TRAY_VOICE.with(|c| c.set(v));
+    }
+    let state = TRAY_VOICE.with(std::cell::Cell::get);
+    let (mute, deafen) = tray_labels(prefs, state);
+    TRAY_ITEMS.with(|t| {
+        if let Some((m, d, _)) = t.borrow().as_ref() {
+            m.set_text(mute);
+            // The mute item does nothing while deafened (the page answers
+            // "Undeafen first"), so it is shown disabled.
+            m.set_enabled(!(state.0 && state.2));
+            d.set_text(deafen);
+        }
+    });
+}
+
+fn tray_tooltip_text((connected, muted, deafened): (bool, bool, bool), share_title: Option<&str>) -> String {
+    let base = if !connected {
+        "Noise"
+    } else if deafened {
+        "Noise — In voice (Deafened)"
+    } else if muted {
+        "Noise — In voice (Muted)"
+    } else {
+        "Noise — In voice (Live)"
+    };
+    match share_title {
+        Some(title) if !title.is_empty() => format!("{base} · Sharing {title}"),
+        Some(_) => format!("{base} · Sharing"),
+        None => base.to_owned(),
+    }
+}
+
+fn refresh_tray_tooltip(tray: Option<&tray_icon::TrayIcon>) {
+    let Some(tray) = tray else { return };
+    let voice = TRAY_VOICE.with(std::cell::Cell::get);
+    let tip = TRAY_SHARE.with(|s| tray_tooltip_text(voice, s.borrow().as_deref()));
+    let _ = tray.set_tooltip(Some(&tip));
+}
+
+/// Update the tray's "Stop sharing" menu item and tooltip when share state
+/// changes. Noise's share indicator stays in the Noise window and tray rather
+/// than floating over fullscreen games.
+fn refresh_tray_share(tray: Option<&tray_icon::TrayIcon>, title: Option<&str>) {
+    let changed = TRAY_SHARE.with(|s| {
+        let mut slot = s.borrow_mut();
+        if slot.as_deref() == title {
+            false
+        } else {
+            *slot = title.map(str::to_owned);
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
+    TRAY_ITEMS.with(|t| {
+        if let Some((_, _, stop_share)) = t.borrow().as_ref() {
+            match title {
+                Some(name) if !name.is_empty() => {
+                    let short: String = name.chars().take(48).collect();
+                    stop_share.set_text(format!("Stop sharing · {short}"));
+                    stop_share.set_enabled(true);
+                }
+                Some(_) => {
+                    stop_share.set_text("Stop sharing");
+                    stop_share.set_enabled(true);
+                }
+                None => {
+                    stop_share.set_text("Not sharing");
+                    stop_share.set_enabled(false);
+                }
+            }
+        }
+    });
+    refresh_tray_tooltip(tray);
+}
+
+/// Recovery from a stalled or failed WebView (F-04), bounded: each page's
+/// reloads are spaced out and stop after a few (`watchdog::PageReloads`),
+/// automatic restarts stop after `watchdog::restart_history` allows no
+/// more, and Noise then asks the person instead of restarting in a loop.
+#[derive(Default)]
+struct Recovery {
+    /// Automatic restarts before this instance (`--restart-history`).
+    restarts: Vec<u64>,
+}
+
+impl Recovery {
+    fn reload(
+        &mut self,
+        page: u64,
+        view: &mut View,
+        control_flow: &mut ControlFlow,
+        really_exit: &mut bool,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
+        if *really_exit {
+            return;
+        }
+        let (plan, generation) = view.reloads.plan(std::time::Instant::now());
+        match plan {
+            watchdog::ReloadPlan::Now => {
+                let _ = view.webview.reload();
+            }
+            watchdog::ReloadPlan::After(wait) => {
+                log::line("webview", &format!("reloading in {} s", wait.as_secs()));
+                let proxy = proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(wait);
+                    let _ = proxy.send_event(UserEvent::DelayedReload { page, generation });
+                });
+            }
+            watchdog::ReloadPlan::Escalate => {
+                log::line("webview", "reloading has not helped; restarting Noise");
+                self.relaunch(control_flow, really_exit, proxy);
+            }
+        }
+    }
+
+    /// Start a new Noise and end this one: a WebView whose browser process
+    /// died or stopped serving cannot be brought back in place. The new
+    /// instance waits for this one's single-instance lock; if teardown
+    /// hangs on the dead WebView, this process exits anyway after a few
+    /// seconds. Once only: an exit already under way is left alone.
+    fn relaunch(&mut self, control_flow: &mut ControlFlow, really_exit: &mut bool, proxy: &EventLoopProxy<UserEvent>) {
+        if *really_exit {
+            return;
+        }
+        let Some(history) = watchdog::restart_history(&self.restarts, watchdog::unix_now()) else {
+            log::line("webview", "Noise restarted itself twice within two minutes; asking before restarting again");
+            show_problem(proxy);
+            return;
+        };
+        // The new Noise first: only once it runs is this one's WebView ended.
+        let started = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe)
+                .args([
+                    "--relaunch-after",
+                    &std::process::id().to_string(),
+                    "--restart-history",
+                    &watchdog::format_history(&history),
+                ])
+                .spawn()
+        });
+        match started {
+            Ok(_) => {
+                // A hung browser process would otherwise be shared by the
+                // new Noise's WebView (same profile folder) and hang it too.
+                end_webview_processes();
+                *really_exit = true;
+                *control_flow = ControlFlow::Exit;
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    std::process::exit(0);
+                });
+            }
+            Err(e) => {
+                log::line("webview", &format!("restart failed: {e}"));
+                show_problem(proxy);
+            }
+        }
+    }
+}
+
+fn webview2_startup_error_message(detail: &str) -> String {
+    format!(
+        "Noise could not start Microsoft Edge WebView2.\n\n\
+         Run Noise-Setup.exe to install or repair the Microsoft Edge WebView2 Runtime, then try again.\n\n\
+         Details: {detail}"
+    )
+}
+
+fn should_show_startup_dialog() -> bool {
+    std::env::var_os("NOISE_TEST_DISPOSABLE_GUEST").is_none()
+}
+
+fn show_startup_error(message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::{PCWSTR, w};
+    let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated UTF-16 message with static title, owned by no window.
+    unsafe {
+        MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("Noise"), MB_OK | MB_ICONERROR);
+    }
+}
+
+/// "Noise had a problem": asked once at a time, on its own thread so the
+/// event loop keeps running; Retry restarts Noise (`RestartRequested`).
+fn show_problem(proxy: &EventLoopProxy<UserEvent>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if SHOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{IDRETRY, MB_ICONWARNING, MB_RETRYCANCEL, MessageBoxW};
+        use windows::core::w;
+        // SAFETY: a modal message box with static strings, owned by no window.
+        let choice = unsafe {
+            MessageBoxW(
+                None,
+                w!("Noise had a problem and stopped responding.\n\nChoose Retry to restart Noise."),
+                w!("Noise"),
+                MB_RETRYCANCEL | MB_ICONWARNING,
+            )
+        };
+        SHOWN.store(false, Ordering::SeqCst);
+        if choice == IDRETRY {
+            let _ = proxy.send_event(UserEvent::RestartRequested);
+        }
+    });
+}
+
+/// The WebView2 browser process of this Noise (`BrowserProcessId`), kept
+/// for `end_webview_processes`.
+static BROWSER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// End this Noise's own WebView2 browser processes: its direct children
+/// named msedgewebview2.exe, and the browser process the WebView reported
+/// (which need not be a direct child) if it is still msedgewebview2.exe.
+/// Their renderers go with them.
+fn end_webview_processes() {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let me = std::process::id();
+    let browser = BROWSER_PID.load(std::sync::atomic::Ordering::SeqCst);
+    let mut targets = Vec::new();
+    // SAFETY: Toolhelp enumeration into a size-initialised entry; the
+    // snapshot and process handles are closed here.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return };
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            let ours = entry.th32ParentProcessID == me || (browser != 0 && entry.th32ProcessID == browser);
+            if ours && name.eq_ignore_ascii_case("msedgewebview2.exe") {
+                targets.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+        targets.sort_unstable();
+        targets.dedup();
+        for pid in targets {
+            if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                let _ = TerminateProcess(process, 1);
+                let _ = CloseHandle(process);
+                log::line("webview", &format!("ended browser process {pid}"));
+            }
+        }
+    }
+}
+
+fn apply_webview_process_failed(kind: ducking::WebViewFailureKind, clear_speech: impl FnOnce()) {
+    if kind.clears_remote_speech() {
+        clear_speech();
+    }
+}
+
+fn map_process_failed_kind(
+    raw: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND,
+) -> ducking::WebViewFailureKind {
+    use ducking::WebViewFailureKind;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
+    };
+    match raw {
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
+            WebViewFailureKind::BrowserProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+            WebViewFailureKind::RenderProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => {
+            WebViewFailureKind::RenderProcessUnresponsive
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
+            WebViewFailureKind::FrameRenderProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED => {
+            WebViewFailureKind::UtilityProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED => {
+            WebViewFailureKind::SandboxHelperProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED => {
+            WebViewFailureKind::GpuProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED => {
+            WebViewFailureKind::PpapiPluginProcessExited
+        }
+        COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED => {
+            WebViewFailureKind::PpapiBrokerProcessExited
+        }
+        _ => WebViewFailureKind::Unknown,
+    }
+}
+
+/// What the app grants the page without asking. Clipboard reading is the
+/// page's own Paste (its text-field menu, rc.4): WebView2 would otherwise
+/// prompt with its own dialog for every paste. Only the allowed Noise
+/// servers ever load in the webview (the navigation handler).
+fn desktop_permission(kind: PermissionKind) -> PermissionResponse {
+    match kind {
+        PermissionKind::Microphone
+        | PermissionKind::Notifications
+        | PermissionKind::Autoplay
+        | PermissionKind::ClipboardRead => PermissionResponse::Allow,
+        _ => PermissionResponse::Default,
+    }
+}
+
+/// WebView2 controller hooks:
+/// - Alt+Space: WebView2 keeps it from the host window (WebView2Feedback
+///   #1703). It arrives here as a system key; the first press with Alt held
+///   (not auto-repeat) while Noise is the foreground window is marked
+///   handled and reported; `UserEvent::SystemMenu` opens the menu after
+///   checking again that Noise is in front. No page message is involved.
+/// - Element fullscreen (a stream): reported to the event loop.
+/// - WebView2 process failure: reported so native audio ducking restores at once.
+///
+/// Each is reported for `page`, the open server (or launcher) it belongs to.
+fn install_webview_hooks(webview: &wry::WebView, parent: isize, proxy: EventLoopProxy<UserEvent>, page: u64) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+        COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    };
+    use webview2_com::{
+        AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
+        NavigationCompletedEventHandler, ProcessFailedEventHandler,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use wry::WebViewExtWindows;
+    const VK_SPACE: u32 = 0x20;
+
+    let parent = native_hwnd(parent);
+    let proxy_keys = proxy.clone();
+    let keys = AcceleratorKeyPressedEventHandler::create(Box::new(move |_controller, args| {
+        let Some(args) = args else { return Ok(()) };
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+        let mut key = 0u32;
+        let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        // SAFETY: COM calls on the event's own arguments, on the UI thread.
+        unsafe {
+            args.KeyEventKind(&mut kind)?;
+            args.VirtualKey(&mut key)?;
+            args.PhysicalKeyStatus(&mut status)?;
+            if kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                && key == VK_SPACE
+                && status.IsMenuKeyDown.as_bool()
+                && GetForegroundWindow() == parent
+            {
+                args.SetHandled(true)?;
+                if !status.WasKeyDown.as_bool() {
+                    let _ = proxy_keys.send_event(UserEvent::SystemMenu);
+                }
+            }
+        }
+        Ok(())
+    }));
+    let proxy_full = proxy.clone();
+    let fullscreen = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+        if let Some(core) = sender {
+            let mut full = windows::core::BOOL::default();
+            // SAFETY: a COM query on the sender, on the UI thread.
+            unsafe { core.ContainsFullScreenElement(&mut full)? };
+            let _ = proxy_full.send_event(UserEvent::FullScreenElement { page, full: full.as_bool() });
+        }
+        Ok(())
+    }));
+    let proxy_failed = proxy.clone();
+    let process_failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
+        let kind = args
+            .and_then(|a| {
+                let mut raw = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                // SAFETY: COM query on the event args on the UI thread.
+                unsafe { a.ProcessFailedKind(&mut raw).ok()? };
+                Some(map_process_failed_kind(raw))
+            })
+            .unwrap_or(ducking::WebViewFailureKind::Unknown);
+        let _ = proxy_failed.send_event(UserEvent::WebViewProcessFailed { page, kind });
+        Ok(())
+    }));
+    // A server page's main document: its HTTP status (RC9 audit 5). The
+    // launcher is built in and never judged.
+    let completed = (page != servers::LAUNCHER).then(|| {
+        NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_WEB_ERROR_STATUS, ICoreWebView2NavigationCompletedEventArgs2,
+            };
+            use windows::core::Interface;
+            let Some(args) = args else { return Ok(()) };
+            let mut success = windows::core::BOOL::default();
+            let mut web_error = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+            let mut status = 0i32;
+            // SAFETY: COM queries on the event's own arguments, on the UI thread.
+            unsafe {
+                args.IsSuccess(&mut success)?;
+                args.WebErrorStatus(&mut web_error)?;
+                if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                    let _ = args2.HttpStatusCode(&mut status);
+                }
+            }
+            let _ = proxy.send_event(UserEvent::MainDocumentLoaded {
+                page,
+                status: u16::try_from(status).unwrap_or(0),
+                success: success.as_bool(),
+                web_error: web_error.0,
+            });
+            Ok(())
+        }))
+    });
+    let mut token = 0i64;
+    let mut browser_pid = 0u32;
+    // SAFETY: registering handlers on wry's live controller and core webview
+    // (they live as long as the webview; the tokens are not needed), and a
+    // query of its browser process id.
+    unsafe {
+        if webview.webview().BrowserProcessId(&mut browser_pid).is_ok() {
+            BROWSER_PID.store(browser_pid, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _ = webview.controller().add_AcceleratorKeyPressed(&keys, &mut token);
+        let _ = webview.webview().add_ContainsFullScreenElementChanged(&fullscreen, &mut token);
+        let _ = webview.webview().add_ProcessFailed(&process_failed, &mut token);
+        if let Some(completed) = &completed {
+            let _ = webview.webview().add_NavigationCompleted(completed, &mut token);
+        }
+    }
+}
+
+/// Open the system menu for Alt+Space, if Noise is still the shown,
+/// foreground window now that the request is handled.
+fn open_system_menu(window: &Window) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, PostMessageW, SC_KEYMENU, WM_SYSCOMMAND,
+    };
+    let hwnd = native_hwnd(window.hwnd());
+    // SAFETY: a query and a posted message to our own top-level window.
+    unsafe {
+        let (visible, iconic) = native_visibility(window);
+        if GetForegroundWindow() != hwnd || !visible || iconic {
+            return;
+        }
+        let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_KEYMENU as usize), LPARAM(0x20));
+    }
+}
+
 fn open_external_url(url: &str) {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -710,13 +3365,8 @@ fn open_external_url(url: &str) {
     }
 }
 
-#[cfg(not(windows))]
-fn open_external_url(_url: &str) {}
-
-#[cfg(windows)]
 struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
 
-#[cfg(windows)]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         unsafe {
@@ -725,13 +3375,149 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-#[cfg(windows)]
+/// The registered window message a second launch broadcasts so the running
+/// instance shows itself (with the same test-instance suffix as the lock).
+fn show_message() -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+    let name = format!("NoiseDesktopShow_v1{}", instance_suffix());
+    let name = windows::core::HSTRING::from(name);
+    // SAFETY: a plain registration with a NUL-terminated name.
+    unsafe { RegisterWindowMessageW(windows::core::PCWSTR(name.as_ptr())) }
+}
+
+/// Debug builds only: NOISE_DESKTOP_INSTANCE names a separate lock and show
+/// message, so a test copy can run next to an installed Noise (with its own
+/// LOCALAPPDATA).
+fn instance_suffix() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(s) = std::env::var("NOISE_DESKTOP_INSTANCE").ok().filter(|s| !s.is_empty()) {
+        return format!("_{s}");
+    }
+    String::new()
+}
+
+/// The window property that marks the Noise window for a second launch
+/// (same test-instance suffix as the lock).
+fn window_marker() -> windows::core::HSTRING {
+    windows::core::HSTRING::from(format!("NoiseDesktopWindow_v1{}", instance_suffix()))
+}
+
+thread_local! {
+    static WINDOW_HOOK: std::cell::RefCell<Option<(u32, EventLoopProxy<UserEvent>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+const WINDOW_HOOK_ID: usize = 0x4e53_484f;
+
+/// Subclass the top-level window (tao exposes neither registered messages
+/// nor WM_DISPLAYCHANGE): the show message from a second launch becomes
+/// `TrayShow`, so the window is shown through tao (its cached visibility
+/// stays right) and brought to the front if Windows allows it;
+/// WM_DISPLAYCHANGE becomes `DisplayChanged`. The window is marked with a
+/// property so a second launch can find it (and grant the foreground to
+/// its process only). Torn down on WM_NCDESTROY.
+fn install_window_hook(hwnd: isize, proxy: EventLoopProxy<UserEvent>) {
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ChangeWindowMessageFilterEx, MSGFLT_ALLOW, RemovePropW, SetPropW, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
+        WM_NCDESTROY,
+    };
+
+    unsafe extern "system" fn hook(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if msg == WM_NCDESTROY {
+            WINDOW_HOOK.with(|h| h.borrow_mut().take());
+            // SAFETY: our subclass and property on the window being
+            // destroyed, on its thread.
+            unsafe {
+                let marker = window_marker();
+                let _ = RemovePropW(hwnd, windows::core::PCWSTR(marker.as_ptr()));
+                let _ = RemoveWindowSubclass(hwnd, Some(hook), WINDOW_HOOK_ID);
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+        }
+        // F-16: tao applies the DPI change first, then the window is fitted
+        // to its new monitor.
+        match msg {
+            // The liveness check pauses in size/move and menu loops (F-04).
+            WM_ENTERSIZEMOVE => {
+                watchdog::modal_loop(true);
+                placement::move_started();
+            }
+            WM_EXITSIZEMOVE => {
+                watchdog::modal_loop(false);
+                placement::move_ended(hwnd);
+            }
+            WM_ENTERMENULOOP => watchdog::modal_loop(true),
+            WM_EXITMENULOOP => watchdog::modal_loop(false),
+            WM_DPICHANGED => {
+                // SAFETY: the default handling first (tao's), then our fit.
+                let handled = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                placement::dpi_changed(hwnd);
+                return handled;
+            }
+            _ => {}
+        }
+        let event = WINDOW_HOOK.with(|h| {
+            let h = h.borrow();
+            let (show, proxy) = h.as_ref()?;
+            let event = if msg == *show && *show != 0 {
+                UserEvent::TrayShow
+            } else if msg == WM_DISPLAYCHANGE {
+                UserEvent::DisplayChanged
+            } else {
+                return None;
+            };
+            Some((event, proxy.clone()))
+        });
+        match event {
+            Some((UserEvent::TrayShow, proxy)) => {
+                let _ = proxy.send_event(UserEvent::TrayShow);
+                LRESULT(0)
+            }
+            Some((event, proxy)) => {
+                let _ = proxy.send_event(event);
+                // SAFETY: the default handling for a message we only observe.
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+            }
+            // SAFETY: as above.
+            None => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    let show = show_message();
+    let hwnd = native_hwnd(hwnd);
+    WINDOW_HOOK.with(|h| *h.borrow_mut() = Some((show, proxy)));
+    // SAFETY: our own top-level window, on its thread; the subclass and
+    // the property are removed on WM_NCDESTROY.
+    unsafe {
+        if show != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, show, MSGFLT_ALLOW, None);
+        }
+        if SetWindowSubclass(hwnd, Some(hook), WINDOW_HOOK_ID, 0).as_bool() {
+            let marker = window_marker();
+            let _ = SetPropW(hwnd, windows::core::PCWSTR(marker.as_ptr()), Some(HANDLE(std::ptr::without_provenance_mut(1))));
+        }
+    }
+}
+
 fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
-    use windows::core::w;
     unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\NoiseDesktopSingleInstance_v1")).ok()?;
+        let name = windows::core::HSTRING::from(format!(
+            "Local\\NoiseDesktopSingleInstance_v1{}",
+            instance_suffix()
+        ));
+        let handle = CreateMutexW(None, false, windows::core::PCWSTR(name.as_ptr())).ok()?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = windows::Win32::Foundation::CloseHandle(handle);
             return None;
@@ -740,18 +3526,1063 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 }
 
-#[cfg(windows)]
-fn focus_existing_window() {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
-    };
-    use windows::core::w;
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(None, w!("Noise"))
-            && !hwnd.0.is_null()
-        {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+/// A show request left for the running instance by a launch that could not
+/// find its window (it was still starting): a named auto-reset event, with
+/// the same test-instance suffix as the lock.
+struct ShowPending(windows::Win32::Foundation::HANDLE);
+
+impl ShowPending {
+    fn open() -> Option<Self> {
+        use windows::Win32::System::Threading::CreateEventW;
+        let name = windows::core::HSTRING::from(format!(
+            "Local\\NoiseDesktopShowPending_v1{}",
+            instance_suffix()
+        ));
+        // SAFETY: creates or opens a named auto-reset event, not signalled.
+        unsafe { CreateEventW(None, false, false, windows::core::PCWSTR(name.as_ptr())).ok().map(Self) }
+    }
+
+    fn set(&self) {
+        // SAFETY: our own event handle.
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetEvent(self.0);
         }
+    }
+
+    /// Whether a request was left (and clear it).
+    fn take(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: a zero-timeout wait on our own event handle.
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for ShowPending {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and closed once.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Ask the running instance to show itself. It shows itself through tao
+/// (calling `ShowWindow` from here would leave its cached visibility stale,
+/// so a later close to the tray would not hide it). Its window is found by
+/// its marker property, polling up to 5 s while it starts; this launch was
+/// started by the user, so it lets that window's process take the
+/// foreground, and only when it runs this same executable file. Still no
+/// window after the full 5 s: the request is left in `pending` for the
+/// running instance to pick up once its window is ready, and a marked
+/// window that came up after the last look is told directly.
+fn focus_existing_window(pending: Option<&ShowPending>) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW};
+    let show = show_message();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let marked = noise_windows();
+        if !marked.is_empty() {
+            post_show(show, &marked);
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // No marked window within the startup deadline: leave the request for
+    // the running instance first (it may still be starting) ...
+    match pending {
+        Some(pending) => pending.set(),
+        // SAFETY: a registered message posted to top-level windows; only
+        // Noise windows know it.
+        None if show != 0 => unsafe {
+            let _ = PostMessageW(Some(HWND_BROADCAST), show, WPARAM(0), LPARAM(0));
+        },
+        None => {}
+    }
+    // ... and tell it directly if it came up after the last look (a second
+    // show changes nothing).
+    let marked = noise_windows();
+    if !marked.is_empty() {
+        post_show(show, &marked);
+    }
+}
+
+/// Post the show message to the marked windows, granting the foreground to
+/// a window's process only when it runs this same executable file.
+fn post_show(show: u32, windows: &[windows::Win32::Foundation::HWND]) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW};
+    if show == 0 {
+        return;
+    }
+    for &hwnd in windows {
+        // SAFETY: a grant to one process and a registered message only
+        // Noise windows know.
+        unsafe {
+            if let Some(pid) = window_pid(hwnd)
+                && same_image(pid)
+            {
+                let _ = AllowSetForegroundWindow(pid);
+            }
+            let _ = PostMessageW(Some(hwnd), show, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// The top-level windows carrying the current marker.
+fn noise_windows() -> Vec<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetPropW};
+    struct Search {
+        marker: windows::core::HSTRING,
+        found: Vec<HWND>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `data` is the `Search` below, alive for the enumeration.
+        unsafe {
+            let search = &mut *(data.0 as *mut Search);
+            if !GetPropW(hwnd, windows::core::PCWSTR(search.marker.as_ptr())).is_invalid() {
+                search.found.push(hwnd);
+            }
+        }
+        true.into()
+    }
+    let mut search = Search {
+        marker: window_marker(),
+        found: Vec::new(),
+    };
+    // SAFETY: the callback runs synchronously, before `search` goes away.
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize));
+    }
+    search.found
+}
+
+fn window_pid(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    // SAFETY: a query into a stack out-param.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+/// Whether process `pid` runs the same executable file as this one: the
+/// same volume serial number and 128-bit file ID (not a path comparison).
+/// Unknown counts as not the same.
+fn same_image(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the pseudo-handle needs no closing; the other handle is
+    // closed before returning.
+    unsafe {
+        let Some(own) = image_identity(GetCurrentProcess()) else { return false };
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let other = image_identity(process);
+        let _ = CloseHandle(process);
+        other == Some(own)
+    }
+}
+
+/// The volume serial number and file ID of a process's executable file.
+///
+/// # Safety
+/// `process` must be a valid handle with query access.
+unsafe fn image_identity(process: windows::Win32::Foundation::HANDLE) -> Option<(u64, [u8; 16])> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
+        GetFileInformationByHandleEx, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    // Long paths included; the UTF-16 path is used as it is.
+    let mut path = vec![0u16; 32_768];
+    let mut len = (path.len() - 1) as u32;
+    // SAFETY: the buffer and its length are valid; the file handle is
+    // closed before returning; FILE_ID_INFO is plain data of the given size.
+    unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(path.as_mut_ptr()), &mut len)
+            .ok()?;
+        path[len as usize] = 0;
+        let file = CreateFileW(
+            windows::core::PCWSTR(path.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let mut info = FILE_ID_INFO::default();
+        let read = GetFileInformationByHandleEx(
+            file,
+            FileIdInfo,
+            &mut info as *mut FILE_ID_INFO as *mut core::ffi::c_void,
+            size_of::<FILE_ID_INFO>() as u32,
+        );
+        let _ = CloseHandle(file);
+        read.ok()?;
+        Some((info.VolumeSerialNumber, info.FileId.Identifier))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// rc.4: the page's own Paste reads the clipboard without WebView2's
+    /// prompt; the microphone, notifications and autoplay stay granted, and
+    /// everything else keeps WebView2's default.
+    #[test]
+    fn permissions_granted_to_the_page() {
+        for kind in [PermissionKind::Microphone, PermissionKind::Notifications, PermissionKind::Autoplay, PermissionKind::ClipboardRead] {
+            assert!(matches!(desktop_permission(kind), PermissionResponse::Allow), "{kind:?}");
+        }
+        for kind in [PermissionKind::Camera, PermissionKind::Geolocation, PermissionKind::FileSystemAccess, PermissionKind::Other] {
+            assert!(matches!(desktop_permission(kind), PermissionResponse::Default), "{kind:?}");
+        }
+    }
+
+    /// P8-M: each page stays on its own server; another server opens in its
+    /// own page, which only trusts its own origin.
+    #[test]
+    fn a_page_stays_on_its_own_server() {
+        let mut cfg = DesktopConfig::default();
+        cfg.upsert_server("https://a.example/client/".into(), Some("Alpha".into()));
+        cfg.upsert_server("https://b.example/client/".into(), None);
+        let a = "https://a.example/client/";
+        assert!(page_may_navigate(&cfg, a, "https://a.example/client/#pin.inv"));
+        assert!(page_may_navigate(&cfg, a, "https://a.example/invite/x"));
+        assert!(page_may_navigate(&cfg, a, "about:blank"));
+        assert!(page_may_navigate(&cfg, a, "blob:https://a.example/uuid"));
+        assert!(!page_may_navigate(&cfg, a, "https://b.example/client/"), "B opens in its own page");
+        assert!(!page_may_navigate(&cfg, a, "blob:https://b.example/uuid"));
+        assert!(!page_may_navigate(&cfg, a, "https://evil.example/"));
+        assert!(page_may_navigate(&cfg, LAUNCHER_URL, LAUNCHER_URL));
+        assert!(!page_may_navigate(&cfg, LAUNCHER_URL, a));
+        // Each page trusts only the server it was opened for.
+        assert!(cfg.is_active_trusted_origin(a, a));
+        assert!(!cfg.is_active_trusted_origin("https://b.example/client/", a));
+        // The voice-moved notice names the server.
+        assert_eq!(server_name(&cfg, "https://a.example"), "Alpha");
+        assert_eq!(server_name(&cfg, "https://b.example"), "b.example");
+        assert_eq!(server_name(&cfg, "https://gone.example:8443"), "gone.example");
+        assert!(BRIDGE_JS.contains("reportUnread:"));
+        assert!(BROWSER_ARGS.contains("IntensiveWakeUpThrottling"));
+    }
+
+    #[test]
+    fn overlay_position_defaults_off_persists_and_rejects_bad_patches() {
+        let mut prefs = DesktopPrefs::default();
+        assert_eq!(json!(prefs)["gameOverlay"], "off");
+        apply_partial_prefs_ok(&mut prefs, &json!({"gameOverlay": "bottom-right"})).unwrap();
+        let mut prefs: DesktopPrefs = serde_json::from_value(json!(prefs)).unwrap();
+        assert_eq!(prefs.game_overlay, overlay::Corner::BottomRight);
+        assert!(apply_partial_prefs_ok(&mut prefs, &json!({"gameOverlay": "middle"})).is_err());
+        assert_eq!(prefs.game_overlay, overlay::Corner::BottomRight);
+    }
+
+    /// WP14 item 34: `setPrefs` rebinds global mute and deafen, reports the
+    /// four values and their labels, and refuses a binding the app cannot
+    /// use without changing anything.
+    fn apply_partial_prefs_ok(prefs: &mut DesktopPrefs, patch: &Value) -> Result<(), String> {
+        apply_partial_prefs(prefs, patch, Ok(()), true)
+    }
+
+    /// WP14 round 2 (blocker 7). A malformed value refuses the whole patch:
+    /// no other field of it applies.
+    #[test]
+    fn a_malformed_pref_refuses_the_whole_patch() {
+        let mut prefs = DesktopPrefs::default();
+        let before = serde_json::to_value(&prefs).unwrap();
+        for patch in [
+            json!({"muteMods": "ctrl", "minimizeToTray": false}),
+            json!({"muteVk": 1u64 << 40, "minimizeToTray": false}),
+            json!({"deafenVk": -1, "minimizeToTray": false}),
+            json!({"muteMods": null, "minimizeToTray": false}),
+            json!({"minimizeToTray": "no"}),
+            json!({"duckPercent": 33, "minimizeToTray": false}),
+            json!({"duckPercent": "20", "minimizeToTray": false}),
+            json!({"duckPercent": 20.5, "minimizeToTray": false}),
+            json!({"duckPercent": -20, "minimizeToTray": false}),
+            json!({"duckPercent": null, "minimizeToTray": false}),
+            json!({"duckPercent": true, "minimizeToTray": false}),
+            json!(["muteVk"]),
+        ] {
+            assert!(apply_partial_prefs(&mut prefs, &patch, Ok(()), true).is_err(), "{patch}");
+            assert_eq!(serde_json::to_value(&prefs).unwrap(), before, "{patch} changed something");
+        }
+    }
+
+    /// WP14 item 34 (blocker 1). Without the keyboard hook, native capture
+    /// refuses at once with the hook's reason, starts no capture, and leaves
+    /// any already-pending capture id untouched. With the hook installed, both
+    /// capture modes start capture and replace a prior pending id.
+    #[test]
+    fn a_capture_without_the_keyboard_hook_is_refused() {
+        hotkeys::cancel_capture_ptt();
+        let cap = |id: u64| PendingCapture { id, doc_gen: 1, doc_token: Some("doc-1".into()) };
+        let pending = Mutex::new(Some(cap(41)));
+        let reason = "Windows did not install Noise's keyboard hook, so global keys cannot work";
+
+        for request in [
+            CaptureRequest::Ptt,
+            CaptureRequest::Hotkey { allow_modifiers: true },
+            CaptureRequest::Hotkey { allow_modifiers: false },
+        ] {
+            // Unfocused window is refused before checking/arming the hook.
+            assert!(begin_capture(&pending, cap(42), request, Ok(()), false).is_err());
+            assert_eq!(hotkeys::capture_mode(), hotkeys::CAPTURE_NONE);
+            assert_eq!(*pending.lock().unwrap(), Some(cap(41)));
+
+            assert_eq!(
+                begin_capture(&pending, cap(42), request, Err(reason.to_owned()), true),
+                Err(reason.to_owned())
+            );
+            assert_eq!(hotkeys::capture_mode(), hotkeys::CAPTURE_NONE);
+            assert_eq!(*pending.lock().unwrap(), Some(cap(41)));
+        }
+
+        assert_eq!(
+            begin_capture(&pending, cap(42), CaptureRequest::Ptt, Ok(()), true),
+            Ok(Some(cap(41)))
+        );
+        assert_eq!(hotkeys::capture_mode(), hotkeys::CAPTURE_PTT);
+        assert_eq!(*pending.lock().unwrap(), Some(cap(42)));
+
+        assert_eq!(
+            begin_capture(&pending, cap(43), CaptureRequest::Hotkey { allow_modifiers: true }, Ok(()), true),
+            Ok(Some(cap(42)))
+        );
+        assert_eq!(hotkeys::capture_mode(), hotkeys::CAPTURE_COMBO);
+        assert_eq!(*pending.lock().unwrap(), Some(cap(43)));
+
+        assert_eq!(
+            begin_capture(&pending, cap(44), CaptureRequest::Hotkey { allow_modifiers: false }, Ok(()), true),
+            Ok(Some(cap(43)))
+        );
+        assert_eq!(hotkeys::capture_mode(), hotkeys::CAPTURE_KEY);
+        assert_eq!(*pending.lock().unwrap(), Some(cap(44)));
+
+        hotkeys::cancel_capture_ptt();
+        assert_eq!(hotkeys::capture_mode(), hotkeys::CAPTURE_NONE);
+
+        let fresh = Mutex::new(None);
+        assert_eq!(
+            begin_capture(&fresh, cap(50), CaptureRequest::Hotkey { allow_modifiers: true }, Ok(()), true),
+            Ok(None)
+        );
+        assert_eq!(hotkeys::capture_mode(), hotkeys::CAPTURE_COMBO);
+        assert_eq!(*fresh.lock().unwrap(), Some(cap(50)));
+
+        hotkeys::cancel_capture_ptt();
+    }
+
+    #[test]
+    fn bridge_security_guards_open_server_external_url_update_check_and_prefs_queue() {
+        // 1. Server pages may switch only to already-saved servers; only the
+        //    launcher may enroll a new server origin.
+        let mut cfg = DesktopConfig::default();
+        cfg.upsert_server("https://room-a.example/client/".into(), Some("Room A".into()));
+        cfg.upsert_server("https://room-b.example/client/".into(), Some("Room B".into()));
+        assert!(check_open_server_allowed(&cfg, "http://noise.localhost/", "https://new.example/client/").is_ok());
+        assert!(check_open_server_allowed(&cfg, "https://room-a.example/client/", "https://room-b.example/client/").is_ok());
+        assert!(check_open_server_allowed(&cfg, "https://room-a.example/client/", "https://attacker.example/client/").is_err());
+
+        // 2. External URL validation rejects control chars, non-http(s), and oversized strings.
+        assert_eq!(
+            validate_external_url("https://github.com/jmpijll/noise/releases"),
+            Some("https://github.com/jmpijll/noise/releases".to_owned())
+        );
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "https://example.com/\0evil",
+            "https://example.com/\nheader",
+            "https://",
+            &format!("https://example.com/{}", "a".repeat(2050)),
+        ] {
+            assert_eq!(validate_external_url(bad), None, "must reject {bad:?}");
+        }
+
+        // 3. Only one concurrent update check may run, and drop releases the guard.
+        {
+            let _first = try_begin_update_check().expect("first update check must acquire");
+            assert!(try_begin_update_check().is_none(), "concurrent check must be refused");
+        }
+        assert!(try_begin_update_check().is_some(), "released after guard drop");
+
+        // 4. PrefsQueue bounds pending requests when a ducking apply is in flight.
+        let mut queue = PrefsQueue::default();
+        let mut cfg2 = DesktopConfig::default();
+        // First request enters in_flight (duckPercent).
+        let out0 = queue.enqueue_and_pump(
+            1,
+            1,
+            None,
+            json!({"duckPercent": 20}),
+            &mut cfg2,
+            &Ok(()),
+            true,
+            |_| Ok(()),
+            |_, _, _| {},
+        );
+        assert!(out0.is_empty());
+        for i in 0..MAX_QUEUED_PREFS {
+            let out = queue.enqueue_and_pump(
+                10 + i as u64,
+                1,
+                None,
+                json!({"minimizeToTray": false}),
+                &mut cfg2,
+                &Ok(()),
+                true,
+                |_| Ok(()),
+                |_, _, _| {},
+            );
+            assert!(out.is_empty());
+        }
+        let overflow = queue.enqueue_and_pump(
+            999,
+            1,
+            None,
+            json!({"minimizeToTray": false}),
+            &mut cfg2,
+            &Ok(()),
+            true,
+            |_| Ok(()),
+            |_, _, _| {},
+        );
+        assert!(matches!(overflow.as_slice(), [PrefsOutcome::Rejected { id: 999, .. }]));
+    }
+
+    /// WP14 round 2 (blocker 13). Without the keyboard hook, a rebind
+    /// reports that the binding cannot activate, and nothing is saved;
+    /// other prefs still apply.
+    #[test]
+    fn a_rebind_without_the_keyboard_hook_is_refused() {
+        let mut prefs = DesktopPrefs::default();
+        let before = serde_json::to_value(&prefs).unwrap();
+        let failed = || Err("Windows did not install Noise's keyboard hook, so global keys cannot work".to_owned());
+        let refused = apply_partial_prefs(&mut prefs, &json!({"muteVk": 0x75, "muteMods": 4}), failed(), true);
+        assert_eq!(refused, failed());
+        assert_eq!(serde_json::to_value(&prefs).unwrap(), before);
+        apply_partial_prefs(&mut prefs, &json!({"minimizeToTray": false}), failed(), true).unwrap();
+        assert!(!prefs.minimize_to_tray);
+    }
+
+    #[test]
+    fn set_prefs_rebinds_global_mute_and_deafen() {
+        let mut prefs = DesktopPrefs::default();
+        let reported = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(
+            (reported["muteVk"].as_u64(), reported["muteMods"].as_u64(), reported["muteLabel"].as_str()),
+            (Some(0x4D), Some(3), Some("Ctrl Shift M"))
+        );
+        assert_eq!(reported["deafenLabel"], "Ctrl Shift D");
+
+        let alt = u64::from(hotkeys::MOD_ALT);
+        apply_partial_prefs_ok(&mut prefs, &json!({"muteVk": 0x75, "muteMods": alt})).unwrap();
+        let reported = serde_json::to_value(&prefs).unwrap();
+        assert_eq!((reported["muteVk"].as_u64(), reported["muteLabel"].as_str()), (Some(0x75), Some("Alt F6")));
+        assert_eq!(reported["deafenLabel"], "Ctrl Shift D", "deafen unchanged");
+
+        let before = serde_json::to_value(&prefs).unwrap();
+        let refused = apply_partial_prefs_ok(&mut prefs, &json!({"deafenVk": 0x75, "deafenMods": alt, "minimizeToTray": false}));
+        assert_eq!(refused, Err("Alt F6 is already the global mute key".to_owned()));
+        assert_eq!(serde_json::to_value(&prefs).unwrap(), before, "a refused patch changes nothing");
+        assert!(apply_partial_prefs_ok(&mut prefs, &json!({"deafenMods": 0})).is_err());
+
+        // A saved config from before the change reads the defaults.
+        let old: DesktopPrefs = serde_json::from_value(json!({"globalHotkeys": true, "pttVk": 0xA5})).unwrap();
+        assert_eq!((old.mute_vk, old.mute_mods, old.deafen_vk), (0x4D, 3, 0x44));
+        // Other prefs still apply alone.
+        apply_partial_prefs_ok(&mut prefs, &json!({"minimizeToTray": false})).unwrap();
+        assert!(!prefs.minimize_to_tray);
+    }
+
+    /// Review M1: what server A's page and the launcher learn of server B,
+    /// opened by its invite link, holds none of the invite's fragment.
+    #[test]
+    fn other_pages_never_receive_an_invite_fragment() {
+        let invite = "https://b.example.com/client/#0123abcd.secret-token~room";
+        let mut cfg = DesktopConfig::default();
+        cfg.upsert_server(invite.to_owned(), None);
+        let mut open = servers::Servers::default();
+        open.open("https://a.example.com/client/");
+        open.open(invite);
+        open.open("https://b.example.com/client/#0123abcd.other-token");
+        for page_url in ["https://a.example.com/client/", LAUNCHER_URL] {
+            let state = state_json(&cfg, page_url, None, true, open.status()).to_string();
+            assert!(!state.contains("token") && !state.contains("0123abcd"), "{state}");
+            assert!(state.contains("https://b.example.com/client/"));
+        }
+        let event = json!({ "openServers": open.status() }).to_string();
+        assert!(!event.contains('#'), "{event}");
+    }
+
+    #[test]
+    fn get_state_and_set_prefs_follow_ducking_contract_v2() {
+        let mut cfg = DesktopConfig::default();
+        // Default on first install is Off (0), and getState reports duckingAvailable + prefs.duckPercent.
+        let open = servers::Servers::default().status();
+        let initial = state_json(&cfg, "https://noise.example.com/client/", None, true, open.clone());
+        assert_eq!(initial["duckingAvailable"], json!(true));
+        assert_eq!(initial["openServers"], json!([]));
+        assert_eq!(initial["prefs"]["duckPercent"], json!(0));
+        assert!(BRIDGE_JS.contains("setRemoteSpeech:"));
+
+        // Valid percentages (20, 50, 0) validate, persist, commit, and reflect in getState().
+        for pct in [20u8, 50, 0, 50] {
+            let committed = commit_prefs_patch(
+                &mut cfg,
+                &json!({"duckPercent": pct}),
+                Ok(()),
+                true,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(committed.duck_percent, pct);
+            assert_eq!(serde_json::to_value(&committed).unwrap()["duckPercent"], json!(pct));
+            let state = state_json(&cfg, "https://noise.example.com/client/", None, true, open.clone());
+            assert_eq!(state["prefs"]["duckPercent"], json!(pct));
+        }
+
+        // Invalid value is refused and changes nothing (not even sibling fields).
+        let before = serde_json::to_value(&cfg.prefs).unwrap();
+        let refused = commit_prefs_patch(
+            &mut cfg,
+            &json!({"duckPercent": 33, "minimizeToTray": false}),
+            Ok(()),
+            true,
+            |_| panic!("save must not be called on invalid duckPercent"),
+        );
+        assert_eq!(refused.unwrap_err(), "duckPercent must be 0, 20 or 50.");
+        assert_eq!(serde_json::to_value(&cfg.prefs).unwrap(), before);
+
+        // Save failure rolls back without mutating live prefs.
+        let save_err = commit_prefs_patch(
+            &mut cfg,
+            &json!({"duckPercent": 20}),
+            Ok(()),
+            true,
+            |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "disk full")),
+        );
+        assert!(save_err.is_err());
+        assert_eq!(cfg.prefs.duck_percent, 50);
+
+        // When duckingAvailable is false, duckPercent writes are refused without changing state,
+        // while unrelated prefs still apply.
+        let unavailable_state = state_json(&cfg, "https://noise.example.com/client/", None, false, open);
+        assert_eq!(unavailable_state["duckingAvailable"], json!(false));
+        let refused_unavail = commit_prefs_patch(
+            &mut cfg,
+            &json!({"duckPercent": 20, "minimizeToTray": false}),
+            Ok(()),
+            false,
+            |_| panic!("save must not be called when duckingAvailable is false"),
+        );
+        assert!(refused_unavail.is_err());
+        assert_eq!(cfg.prefs.duck_percent, 50);
+        assert!(cfg.prefs.minimize_to_tray);
+        commit_prefs_patch(
+            &mut cfg,
+            &json!({"minimizeToTray": false}),
+            Ok(()),
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(!cfg.prefs.minimize_to_tray);
+
+        // setRemoteSpeech payload parsing matches `active === true`.
+        assert!(parse_remote_speech(&json!({"active": true})));
+        assert!(parse_remote_speech(&json!(true)));
+        assert!(!parse_remote_speech(&json!({"active": false})));
+        assert!(!parse_remote_speech(&json!({"active": 1})));
+        assert!(!parse_remote_speech(&json!({})));
+    }
+
+    /// The shell's duck dispatch: apply on `worker`, then ack `(id, doc, result)`.
+    fn duck_on<'a>(
+        worker: &'a ducking::DuckingWorkerHandle<()>,
+        ack: &'a std::sync::mpsc::Sender<(u64, u64, Result<(), String>)>,
+    ) -> impl FnMut(u64, u64, u8) + 'a {
+        move |id, doc, pct| {
+            let tx = ack.clone();
+            worker.set_duck_percent_async(pct, move |r| {
+                let _ = tx.send((id, doc, r));
+            });
+        }
+    }
+
+    /// Blocker 7 & Blocker 10 bridge integration tests through `PrefsQueue`,
+    /// real `DuckingWorkerHandle` message queue, temp `desktop.json` persistence,
+    /// and `apply_webview_process_failed` / `map_process_failed_kind`.
+    #[test]
+    fn bridge_prefs_queue_waits_for_worker_ack_rolls_back_and_filters_webview_failures() {
+        use std::sync::{Condvar, mpsc};
+        use std::time::Duration;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        };
+
+        struct Gate(Arc<(Mutex<bool>, Condvar)>);
+        impl Gate {
+            fn new() -> Self {
+                Self(Arc::new((Mutex::new(false), Condvar::new())))
+            }
+            fn clone_handle(&self) -> Self {
+                Self(Arc::clone(&self.0))
+            }
+            fn pause(&self) {
+                *self.0.0.lock().unwrap() = true;
+            }
+            fn resume(&self) {
+                *self.0.0.lock().unwrap() = false;
+                self.0.1.notify_all();
+            }
+            fn wait(&self) {
+                let mut p = self.0.0.lock().unwrap();
+                while *p {
+                    p = self.0.1.wait(p).unwrap();
+                }
+            }
+        }
+
+        struct BridgeFakeMixer {
+            vol: Arc<Mutex<f32>>,
+            gate: Gate,
+        }
+        impl ducking::SessionMixer for BridgeFakeMixer {
+            type AnnouncedSession = ();
+            fn active_endpoint(&mut self) -> Option<String> {
+                Some("speakers".into())
+            }
+            fn sessions(&mut self, _: &str) -> Result<Vec<ducking::SessionInfo>, ducking::MixerError> {
+                Ok(vec![ducking::SessionInfo {
+                    id: "game".into(),
+                    persistent_id: Some("app:game".into()),
+                    pid: 500,
+                    is_system_sounds: false,
+                    expired: false,
+                    volume: Some(*self.vol.lock().unwrap()),
+                    muted: false,
+                }])
+            }
+            fn adopt_announced_session(&mut self, _: &str, _: ()) -> Result<Option<ducking::SessionInfo>, ducking::MixerError> {
+                Ok(None)
+            }
+            fn get_volume(&mut self, _: &str, _: &str) -> Result<f32, ducking::MixerError> {
+                Ok(*self.vol.lock().unwrap())
+            }
+            fn set_volume(&mut self, _: &str, _: &str, v: f32) -> Result<(), ducking::MixerError> {
+                self.gate.wait();
+                *self.vol.lock().unwrap() = v;
+                Ok(())
+            }
+            fn is_noise_process(&mut self, _: u32) -> bool {
+                false
+            }
+        }
+        struct MemStore(Vec<ducking::RecoveryEntry>);
+        impl ducking::RecoveryStore for MemStore {
+            fn load(&self) -> Vec<ducking::RecoveryEntry> { self.0.clone() }
+            fn save(&mut self, e: &[ducking::RecoveryEntry]) -> Result<(), String> { self.0 = e.to_vec(); Ok(()) }
+            fn clear(&mut self) { self.0.clear(); }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("desktop.json");
+        let mut cfg = DesktopConfig::default();
+        cfg.prefs.duck_percent = 50;
+        cfg.save_to(&cfg_path).unwrap();
+
+        let vol = Arc::new(Mutex::new(0.8f32));
+        let vol_worker = Arc::clone(&vol);
+        let gate = Gate::new();
+        let gate_worker = gate.clone_handle();
+
+        let mut worker = ducking::DuckingWorkerHandle::<()>::start_with(
+            50,
+            || Ok(()),
+            move |_| {
+                Ok(BridgeFakeMixer {
+                    vol: vol_worker,
+                    gate: gate_worker,
+                })
+            },
+            || MemStore(Vec::new()),
+        );
+        assert!(worker.is_available());
+
+        // Start speech -> game ducks 0.8 -> 0.4.
+        worker.set_remote_speech(true);
+        let (ack_tx, ack_rx) = mpsc::channel::<(u64, u64, Result<(), String>)>();
+
+        // Blocker 10: GPU process failure must NOT clear speech; game stays at 0.4.
+        let gpu_kind = map_process_failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED);
+        apply_webview_process_failed(gpu_kind, || worker.set_remote_speech(false));
+        worker.flush_for_test();
+        assert!((*vol.lock().unwrap() - 0.4).abs() < 1e-5);
+
+        // Main renderer exit MUST clear speech and restore 0.8.
+        let render_kind = map_process_failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED);
+        apply_webview_process_failed(render_kind, || worker.set_remote_speech(false));
+        worker.flush_for_test();
+        assert!((*vol.lock().unwrap() - 0.8).abs() < 1e-5);
+        assert!(map_process_failed_kind(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED).clears_remote_speech());
+
+        // Re-enter speech (game back at 0.4), pause worker before write, and
+        // send setPrefs({ duckPercent: 0 }) through PrefsQueue (Blocker 7).
+        worker.set_remote_speech(true);
+        worker.flush_for_test();
+        assert!((*vol.lock().unwrap() - 0.4).abs() < 1e-5);
+
+        gate.pause();
+        let mut queue = PrefsQueue::default();
+        let outcomes = queue.enqueue_and_pump(
+            1,
+            1,
+            Some("doc-1".into()),
+            json!({"duckPercent": 0}),
+            &mut cfg,
+            &Ok(()),
+            worker.is_available(),
+            |c| c.save_to(&cfg_path),
+            duck_on(&worker, &ack_tx),
+        );
+        // Reply must stay pending until worker finishes applying!
+        assert!(outcomes.is_empty());
+        assert!(matches!(
+            ack_rx.recv_timeout(Duration::from_millis(80)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(cfg.prefs.duck_percent, 50);
+        assert_eq!(DesktopConfig::load_from(&cfg_path).unwrap().prefs.duck_percent, 50);
+
+        // Resume worker -> restore lands -> ack arrives -> persists & commits 0.
+        gate.resume();
+        let (ack_id, ack_doc, ack_res) = ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!((ack_id, ack_doc), (1, 1));
+        let outcomes = queue.finish_duck_apply(
+            ack_id,
+            ack_doc,
+            ack_res,
+            &mut cfg,
+            &Ok(()),
+            worker.is_available(),
+            |c| c.save_to(&cfg_path),
+            |_, _, _| {},
+            |_| {},
+        );
+        assert!(matches!(outcomes.as_slice(), [PrefsOutcome::Committed { id: 1, prefs, .. }] if prefs.duck_percent == 0));
+        assert!((*vol.lock().unwrap() - 0.8).abs() < 1e-5);
+        assert_eq!(cfg.prefs.duck_percent, 0);
+        assert_eq!(DesktopConfig::load_from(&cfg_path).unwrap().prefs.duck_percent, 0);
+
+        // Overlapping writes [20, 0, 50] commit strictly in invocation order.
+        let mut ordered_commits = Vec::new();
+        for (req_id, pct) in [(10u64, 20u8), (11, 0), (12, 50)] {
+            let out = queue.enqueue_and_pump(
+                req_id,
+                1,
+                Some("doc-1".into()),
+                json!({"duckPercent": pct}),
+                &mut cfg,
+                &Ok(()),
+                worker.is_available(),
+                |c| c.save_to(&cfg_path),
+                duck_on(&worker, &ack_tx),
+            );
+            assert!(out.is_empty());
+        }
+        while ordered_commits.len() < 3 {
+            let (id, doc, res) = ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let outs = queue.finish_duck_apply(
+                id,
+                doc,
+                res,
+                &mut cfg,
+                &Ok(()),
+                worker.is_available(),
+                |c| c.save_to(&cfg_path),
+                duck_on(&worker, &ack_tx),
+                |prev| worker.set_duck_percent_fire_and_forget(prev),
+            );
+            for o in outs {
+                if let PrefsOutcome::Committed { prefs, .. } = o {
+                    ordered_commits.push(prefs.duck_percent);
+                }
+            }
+        }
+        assert_eq!(ordered_commits, vec![20, 0, 50]);
+        assert_eq!(cfg.prefs.duck_percent, 50);
+
+        // Fix E: Disk save failure after worker apply MUST roll back worker
+        // attenuation to 50 (0.4), verified via pure `flush_for_test()` (NEVER
+        // re-applying 50% from the test itself!).
+        let _ = queue.enqueue_and_pump(
+            13,
+            1,
+            Some("doc-1".into()),
+            json!({"duckPercent": 0}),
+            &mut cfg,
+            &Ok(()),
+            worker.is_available(),
+            |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "disk full")),
+            duck_on(&worker, &ack_tx),
+        );
+        let (id13, doc13, res13) = ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let out13 = queue.finish_duck_apply(
+            id13,
+            doc13,
+            res13,
+            &mut cfg,
+            &Ok(()),
+            worker.is_available(),
+            |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "disk full")),
+            |_, _, _| {},
+            |prev| worker.set_duck_percent_fire_and_forget(prev),
+        );
+        assert!(matches!(out13.as_slice(), [PrefsOutcome::Rejected { id: 13, .. }]));
+        assert_eq!(cfg.prefs.duck_percent, 50);
+        worker.flush_for_test();
+        assert!((*vol.lock().unwrap() - 0.4).abs() < 1e-5);
+
+        // Return to 0 before closing worker so final assertions check 0 -> refused 20.
+        let _ = queue.enqueue_and_pump(
+            14,
+            1,
+            Some("doc-1".into()),
+            json!({"duckPercent": 0}),
+            &mut cfg,
+            &Ok(()),
+            worker.is_available(),
+            |c| c.save_to(&cfg_path),
+            duck_on(&worker, &ack_tx),
+        );
+        let (id14, doc14, res14) = ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = queue.finish_duck_apply(
+            id14,
+            doc14,
+            res14,
+            &mut cfg,
+            &Ok(()),
+            worker.is_available(),
+            |c| c.save_to(&cfg_path),
+            |_, _, _| {},
+            |_| {},
+        );
+        assert_eq!(cfg.prefs.duck_percent, 0);
+
+        // Close worker -> next setPrefs({ duckPercent: 20 }) MUST reject and leave
+        // both persisted and live prefs at 0!
+        worker.shutdown();
+        let outcomes = queue.enqueue_and_pump(
+            2,
+            1,
+            Some("doc-1".into()),
+            json!({"duckPercent": 20}),
+            &mut cfg,
+            &Ok(()),
+            true,
+            |c| c.save_to(&cfg_path),
+            duck_on(&worker, &ack_tx),
+        );
+        assert!(outcomes.is_empty());
+        let (ack_id2, ack_doc2, ack_res2) = ack_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!((ack_id2, ack_doc2), (2, 1));
+        assert!(ack_res2.is_err());
+        let outcomes2 = queue.finish_duck_apply(
+            ack_id2,
+            ack_doc2,
+            ack_res2,
+            &mut cfg,
+            &Ok(()),
+            true,
+            |c| c.save_to(&cfg_path),
+            |_, _, _| {},
+            |_| {},
+        );
+        assert!(matches!(outcomes2.as_slice(), [PrefsOutcome::Rejected { id: 2, .. }]));
+        assert_eq!(cfg.prefs.duck_percent, 0);
+        assert_eq!(DesktopConfig::load_from(&cfg_path).unwrap().prefs.duck_percent, 0);
+    }
+
+    /// Fix A: A delayed `setPrefs` save MUST merge into the CURRENT `DesktopConfig`
+    /// so a server removal performed while waiting for the worker ack is never
+    /// resurrected on disk.
+    #[test]
+    fn r3_a_delayed_prefs_commit_does_not_resurrect_removed_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("desktop.json");
+        let mut cfg = DesktopConfig::default();
+        cfg.upsert_server("https://a.example.com/client/".into(), Some("Server A".into()));
+        cfg.upsert_server("https://b.example.com/client/".into(), Some("Server B".into()));
+        cfg.save_to(&cfg_path).unwrap();
+
+        let mut queue = PrefsQueue::default();
+        let mut dispatched = None;
+        let out = queue.enqueue_and_pump(
+            1,
+            1,
+            Some("doc-1".into()),
+            json!({"duckPercent": 20}),
+            &mut cfg,
+            &Ok(()),
+            true,
+            |c| c.save_to(&cfg_path),
+            |id, doc, pct| dispatched = Some((id, doc, pct)),
+        );
+        assert!(out.is_empty());
+        assert_eq!(dispatched, Some((1, 1, 20)));
+
+        // While the worker ack is held, user removes Server A and persists it.
+        cfg.remove_server("https://a.example.com/client/");
+        cfg.save_to(&cfg_path).unwrap();
+        assert_eq!(cfg.servers.len(), 1);
+
+        // Release the worker ack -> saves prefs without resurrecting Server A!
+        let done = queue.finish_duck_apply(
+            1,
+            1,
+            Ok(()),
+            &mut cfg,
+            &Ok(()),
+            true,
+            |c| c.save_to(&cfg_path),
+            |_, _, _| {},
+            |_| {},
+        );
+        assert!(matches!(done.as_slice(), [PrefsOutcome::Committed { id: 1, prefs, .. }] if prefs.duck_percent == 20));
+        let reloaded = DesktopConfig::load_from(&cfg_path).unwrap();
+        assert_eq!(reloaded.prefs.duck_percent, 20);
+        assert_eq!(reloaded.servers.len(), 1);
+        assert_eq!(reloaded.servers[0].url, "https://b.example.com/client/");
+    }
+
+    /// Fix B: A delayed reply from page A (`id = 1`, `doc_gen = 1`) MUST NOT
+    /// settle page B's request (`id = 1`, `doc_gen = 2`); page B settles only
+    /// with its own reply.
+    #[test]
+    fn r3_b_delayed_reply_from_old_document_never_settles_new_document_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("desktop.json");
+        let mut cfg = DesktopConfig::default();
+        cfg.save_to(&cfg_path).unwrap();
+
+        let mut queue = PrefsQueue::default();
+        let mut dispatched = Vec::new();
+
+        // Page A (doc_gen = 1) sends setPrefs({ duckPercent: 20 }) with id = 1.
+        let out_a = queue.enqueue_and_pump(
+            1,
+            1,
+            Some("doc-a".into()),
+            json!({"duckPercent": 20}),
+            &mut cfg,
+            &Ok(()),
+            true,
+            |c| c.save_to(&cfg_path),
+            |id, doc, pct| dispatched.push((id, doc, pct)),
+        );
+        assert!(out_a.is_empty());
+        assert_eq!(dispatched, vec![(1, 1, 20)]);
+
+        // Navigation moves the active document generation to 2 (Page B).
+        let current_doc_gen = 2u64;
+
+        // Page B (doc_gen = 2) starts its own setPrefs({ duckPercent: 50 }) with the SAME id = 1.
+        let out_b = queue.enqueue_and_pump(
+            1,
+            current_doc_gen,
+            Some("doc-b".into()),
+            json!({"duckPercent": 50}),
+            &mut cfg,
+            &Ok(()),
+            true,
+            |c| c.save_to(&cfg_path),
+            |id, doc, pct| dispatched.push((id, doc, pct)),
+        );
+        assert!(out_b.is_empty());
+
+        // Page A's delayed ack arrives first: router MUST drop delivery to Page B!
+        let outcomes_a = queue.finish_duck_apply(
+            1,
+            1,
+            Ok(()),
+            &mut cfg,
+            &Ok(()),
+            true,
+            |c| c.save_to(&cfg_path),
+            |id, doc, pct| dispatched.push((id, doc, pct)),
+            |_| {},
+        );
+        assert_eq!(outcomes_a.len(), 1);
+        let delivered_to_b_from_a: Vec<_> = outcomes_a
+            .iter()
+            .filter(|o| match o {
+                PrefsOutcome::Committed { doc_gen, .. } | PrefsOutcome::Rejected { doc_gen, .. } => {
+                    should_deliver_reply(*doc_gen, current_doc_gen)
+                }
+            })
+            .collect();
+        assert!(
+            delivered_to_b_from_a.is_empty(),
+            "Page A's delayed reply must never be delivered to Page B"
+        );
+        // Queue automatically dispatched Page B's request next.
+        assert_eq!(dispatched, vec![(1, 1, 20), (1, 2, 50)]);
+
+        // Now Page B's own ack arrives: router delivers ONLY Page B's reply (50, doc-b)!
+        let outcomes_b = queue.finish_duck_apply(
+            1,
+            2,
+            Ok(()),
+            &mut cfg,
+            &Ok(()),
+            true,
+            |c| c.save_to(&cfg_path),
+            |_, _, _| {},
+            |_| {},
+        );
+        let delivered_to_b: Vec<_> = outcomes_b
+            .iter()
+            .filter(|o| match o {
+                PrefsOutcome::Committed { doc_gen, .. } | PrefsOutcome::Rejected { doc_gen, .. } => {
+                    should_deliver_reply(*doc_gen, current_doc_gen)
+                }
+            })
+            .collect();
+        assert_eq!(delivered_to_b.len(), 1);
+        assert!(matches!(
+            delivered_to_b[0],
+            PrefsOutcome::Committed {
+                id: 1,
+                doc_gen: 2,
+                doc_token: Some(tok),
+                prefs
+            } if tok == "doc-b" && prefs.duck_percent == 50
+        ));
+        assert!(BRIDGE_JS.contains("if (doc !== undefined && doc !== docToken) return;"));
+    }
+
+    #[test]
+    fn webview2_startup_error_message_points_to_setup_and_preserves_detail() {
+        let msg = webview2_startup_error_message("HRESULT 0x80070002");
+        assert!(msg.contains("Microsoft Edge WebView2"), "{msg}");
+        assert!(msg.contains("Noise-Setup.exe"), "{msg}");
+        assert!(msg.contains("HRESULT 0x80070002"), "{msg}");
     }
 }

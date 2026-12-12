@@ -1,0 +1,206 @@
+// The Windows app's bundled source picker (src/desktop/picker/, WP8): run
+// the real picker document in a cross-origin frame of a test page in a
+// headless browser, with the app's frame channel (chrome.webview) replaced
+// by a relay to the test page. Checks the catalogue UI (tabs with counts,
+// tiles, filter, keyboard), the messages to the app, the theme guard, that
+// only the user's own input in the frame confirms a source (a script-made
+// click or key press does not), and that a hidden or covered frame reports
+// itself not visible (IntersectionObserver v2), which the app requires
+// before a confirmation.
+// Run: node --test --test-isolation=none scripts/test-desktop-picker.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import { launchBrowser } from './browser/cdp.mjs';
+
+const dir = new URL('../src/desktop/picker/', import.meta.url);
+const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
+const HOST = `<!doctype html><body style="margin:0"><iframe id="f" style="border:0;width:736px;height:268px"></iframe>
+<div id="cover" style="position:fixed;left:0;top:0;width:736px;height:268px;background:#000;display:none"></div>
+<script>
+window.posted = [];
+addEventListener('message', (e) => { if (e.data && e.data.fromPicker) posted.push(e.data.fromPicker); });
+window.send = (m) => document.getElementById('f').contentWindow.postMessage({ toPicker: m }, '*');
+</script></body>`;
+// The stand-in for WebView2's frame channel, in the picker frame only.
+const STUB = `if (location.pathname.endsWith('/picker.html')) {
+  const listeners = [];
+  window.chrome = { webview: {
+    postMessage: (m) => parent.postMessage({ fromPicker: JSON.parse(JSON.stringify(m)) }, '*'),
+    addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn); },
+  } };
+  addEventListener('message', (e) => { if (e.data && e.data.toPicker) listeners.forEach((fn) => fn({ data: e.data.toPicker })); });
+}`;
+const JPEG = '/9j/4AAQSkZJRgABAQ==';
+const sources = [
+  { id: '1', kind: 'game', title: 'Starfield', width: 3840, height: 2160, fps: 120, jpeg: JPEG },
+  { id: '2', kind: 'window', title: 'Visual Studio Code', width: 2560, height: 1440, fps: null, jpeg: null },
+  { id: '3', kind: 'window', title: 'Spotify', width: 1280, height: 800, fps: null, jpeg: null },
+  { id: '4', kind: 'screen', title: 'Display 1', width: 3840, height: 2160, fps: 60, jpeg: JPEG },
+];
+
+test('bundled picker frame', { timeout: 60000 }, async (t) => {
+  const server = http.createServer((req, res) => {
+    const path = new URL(req.url, 'http://x').pathname;
+    if (path === '/host.html') { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(HOST); }
+    const file = path.slice(1);
+    if (!/^[a-z]+\.(html|js|css)$/.test(file) || !fs.existsSync(new URL(file, dir))) { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'Content-Type': types[file.slice(file.lastIndexOf('.'))] });
+    res.end(fs.readFileSync(new URL(file, dir)));
+  });
+  // The same files on a second port: another origin of the same site, so
+  // the frame shares the page's process and the stub reaches it.
+  const frameServer = http.createServer(server.listeners('request')[0]);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  await new Promise((r) => frameServer.listen(0, '127.0.0.1', r));
+  const port = server.address().port, framePort = frameServer.address().port;
+  const browser = await launchBrowser({ label: 'picker' });
+  try {
+    await browser.send('Page.enable');
+    // A desktop-sized viewport: the sheet's frame is 760 px wide at most.
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 900, height: 600, deviceScaleFactor: 1, mobile: false });
+    await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: STUB });
+    // Cross-origin, as in the app: the picker on another port.
+    await browser.navigate(`http://127.0.0.1:${port}/host.html`);
+    const posted = () => browser.evaluate('posted.splice(0)');
+    // Every message the frame posted, in order; each wait consumes up to
+    // and including its match.
+    const queue = [];
+    const until = async (fn, what) => {
+      for (let i = 0; i < 100; i++) {
+        queue.push(...await posted());
+        const at = queue.findIndex(fn);
+        if (at >= 0) return queue.splice(0, at + 1).pop();
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.fail(`no ${what} in ${JSON.stringify(queue)}`);
+    };
+    const theme = new URLSearchParams({ fg: '#18181b', fg3: '#5c5c66', bg1: '#ededf0', bg2: '#f6f6f7', bg4:'#dfdfe0', amber: '#8a4b00', 'amber-ink':'#ffffff', 'amber-soft': 'rgba(255, 181, 98, 0.22)' });
+    await browser.evaluate(`document.getElementById('f').src = 'http://127.0.0.1:${framePort}/picker.html#${theme}'`);
+    await until((m) => m.op === 'hello', 'hello');
+    await browser.evaluate(`send({op:'bound'})`);
+    await until((m) => m.op === 'list', 'list after bound');
+    await browser.evaluate(`send(${JSON.stringify({ op: 'sources', sources })})`);
+
+    await t.test('the first source is selected and the frame reports itself visible', async () => {
+      await until((m) => m.op === 'state' && m.selected === '1' && m.visible === true, 'visible state');
+    });
+
+    // Inspect the frame's DOM from an isolated world (the page itself cannot
+    // reach into a cross-origin frame).
+    const frameEval = async (expression) => {
+      const { frameTree } = await browser.send('Page.getFrameTree');
+      const child = (frameTree.childFrames || []).find((f) => f.frame.url.includes('/picker.html'));
+      assert.ok(child, 'picker frame');
+      const { executionContextId } = await browser.send('Page.createIsolatedWorld', { frameId: child.frame.id, worldName: 'test' });
+      const r = await browser.send('Runtime.evaluate', { expression, contextId: executionContextId, returnByValue: true, userGesture: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+      return r.result.value;
+    };
+    await t.test('tabs with counts, tiles with title, class, size and fps', async () => {
+      const text = await frameEval(`[...document.querySelectorAll('.source-tabs button')].map(b => b.textContent)`);
+      // A fullscreen window (the game) is listed under Windows too (rc.3 F-09).
+      assert.deepEqual(text, ['All4', 'Games1', 'Windows3', 'Screens1', 'Use the Windows picker'], JSON.stringify(text));
+      const tiles = await frameEval(`[...document.querySelectorAll('.capture-source')].map(b => [b.dataset.id, b.textContent, b.getAttribute('aria-pressed'), !!b.querySelector('img').src])`);
+      assert.deepEqual(tiles[0], ['1', 'Starfield3840×2160 · 120 fps', 'true', true]);
+      assert.deepEqual(tiles[1], ['2', 'Visual Studio Code2560×1440', 'false', false]);
+      assert.equal(await frameEval(`document.querySelector('.source-filter span').textContent`), '3 shown · the row scrolls');
+      assert.equal(await frameEval(`document.querySelector('.source-filter input').placeholder`), 'Filter 4 sources…');
+      // The host's light theme passed the readability check.
+      assert.equal(await frameEval(`getComputedStyle(document.documentElement).getPropertyValue('--fg').trim()`), '#18181b');
+    });
+
+    await t.test('keyboard, filter, tabs and actions reach the app only', async () => {
+      await frameEval(`document.querySelector('.capture-source').focus(); document.querySelector('.capture-source').dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true}))`);
+      await until((m) => m.op === 'state' && m.selected === '2', 'arrow selection');
+      await frameEval(`(() => { const f = document.querySelector('.source-filter input'); f.value = 'spot'; f.dispatchEvent(new Event('input')); })()`);
+      await until((m) => m.op === 'state' && m.selected === '3', 'filtered selection');
+      await frameEval(`document.querySelector('.source-tabs button:nth-child(4)').click()`);
+      assert.equal(await frameEval(`document.querySelector('.source-filter span').textContent`), 'No matching sources');
+      await frameEval(`(() => { const f = document.querySelector('.source-filter input'); f.value = ''; f.dispatchEvent(new Event('input')); })()`);
+      await until((m) => m.op === 'state' && m.selected === '4', 'screen tab selection');
+      await frameEval(`document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))`);
+      await until((m) => m.op === 'cancel', 'cancel');
+      await frameEval(`document.querySelector('.system-picker').click()`);
+      await until((m) => m.op === 'system', 'system picker');
+    });
+
+    // Real input, as the user's mouse and keyboard deliver it.
+    // Real input to a cross-origin frame that just changed can be dropped
+    // by Chromium (seen here as flaky clicks): let it settle first.
+    const click = async ([x, y], clickCount = 1) => {
+      await new Promise((r) => setTimeout(r, 700));
+      await browser.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+      for (let n = 1; n <= clickCount; n++) {
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await browser.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: n });
+        }
+      }
+    };
+    const centre = (selector) => frameEval(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    const quiet = async (ms) => { await new Promise((r) => setTimeout(r, ms)); queue.push(...await posted()); return queue.splice(0); };
+
+    await t.test('only the user’s own click, double click or Enter in the frame confirms', async () => {
+      assert.equal(await frameEval(`document.querySelector('.confirm').textContent`), 'Go live');
+      // A script cannot confirm for the user, even with the frame's activation.
+      await frameEval(`document.querySelector('.confirm').click()`);
+      await frameEval(`document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}))`);
+      await frameEval(`document.querySelector('.capture-source').dispatchEvent(new MouseEvent('dblclick', {bubbles:true}))`);
+      assert.deepEqual((await quiet(300)).filter((m) => m.op === 'confirm'), []);
+      // The frame's Go live, clicked: the selection on show.
+      await click(await centre('.confirm'));
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'clicked confirm'), { op: 'confirm', selected: '4' });
+      // Enter after choosing a tile with the mouse.
+      await frameEval(`(() => { const f = document.querySelector('.source-filter input'); f.value = 'code'; f.dispatchEvent(new Event('input')); })()`);
+      await frameEval(`document.querySelector('.source-tabs button').click()`);
+      await click(await centre('.capture-source[data-id="2"]'));
+      await until((m) => m.op === 'state' && m.selected === '2', 'clicked tile');
+      for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'Enter confirm'), { op: 'confirm', selected: '2' });
+      // A double click on a tile.
+      await click(await centre('.capture-source[data-id="2"]'), 2);
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'double click confirm'), { op: 'confirm', selected: '2' });
+      // The app refused it (not shown long enough): the frame says why.
+      await browser.evaluate(`send({op:'unconfirmed'})`);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(await frameEval(`document.querySelector('.source-filter span').textContent`), 'Show the whole list to go live');
+    });
+
+    await t.test('a covered or translucent frame is not visible', async () => {
+      await browser.evaluate(`document.getElementById('cover').style.display = 'block'`);
+      await until((m) => m.op === 'state' && m.visible === false, 'covered');
+      await browser.evaluate(`document.getElementById('cover').style.display = 'none'`);
+      await until((m) => m.op === 'state' && m.visible === true, 'uncovered');
+      await browser.evaluate(`document.getElementById('f').style.opacity = '0.5'`);
+      await until((m) => m.op === 'state' && m.visible === false, 'translucent');
+      await browser.evaluate(`document.getElementById('f').style.opacity = '1'`);
+      await until((m) => m.op === 'state' && m.visible === true, 'opaque again');
+      // Too small to read, even if unobscured.
+      await browser.evaluate(`document.getElementById('f').style.height = '120px'`);
+      await until((m) => m.op === 'state' && m.visible === false, 'shrunk');
+    });
+
+    await t.test('transparent text with high uncomposited contrast falls back', async () => {
+      for (const fg of ['#18181b00','rgba(24,24,27,0.10)']) {
+        const translucent = new URLSearchParams(theme); translucent.set('fg',fg);
+        await browser.evaluate("document.getElementById('f').src = 'about:blank'");
+        await browser.evaluate(`document.getElementById('f').src = 'http://127.0.0.1:${framePort}/picker.html#${translucent}'`);
+        await until(m => m.op === 'hello','transparent theme loaded');
+        assert.equal(await frameEval("getComputedStyle(document.documentElement).getPropertyValue('--fg').trim()"), '#ececef');
+      }
+    });
+    await t.test('an unreadable host theme is ignored; Apply for a live change', async () => {
+      const bad = new URLSearchParams({ fg: '#111111', fg3: '#111111', bg1: '#101010', bg2: '#101010', amber: '#121212', action: 'apply' });
+      await browser.evaluate(`document.getElementById('f').src = 'about:blank'`);
+      await browser.evaluate(`document.getElementById('f').src = 'http://127.0.0.1:${framePort}/picker.html#${bad}'`);
+      await until((m) => m.op === 'hello', 'hello after reload');
+      assert.equal(await frameEval(`getComputedStyle(document.documentElement).getPropertyValue('--fg').trim()`), '#ececef');
+      assert.equal(await frameEval(`document.querySelector('.confirm').textContent`), 'Apply');
+    });
+  } finally {
+    await browser.close();
+    server.close();
+    frameServer.close();
+  }
+});

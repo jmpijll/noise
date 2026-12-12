@@ -21,9 +21,9 @@ try {
     if (-not (Test-Path -LiteralPath $exe)) { throw "Expected $exe to exist." }
 
     if ($Test) {
-        & $exe --check-config
-        if ($LASTEXITCODE) { throw 'Noise desktop self-check failed.' }
-        & cargo test --locked --features 'windows-desktop,windows-audio,opus-audio' --lib desktop::
+        & python scripts/test-rc-profile.py $exe
+        if ($LASTEXITCODE) { throw 'Noise desktop profile self-check failed.' }
+        & cargo test --locked --features $features --lib -- desktop:: share_bridge:: rtc::tests:: window_capture::share::tests::downstream window_capture::share::tests::manual --test-threads=2
         if ($LASTEXITCODE) { throw 'Noise desktop unit tests failed.' }
     }
     Write-Output $exe
