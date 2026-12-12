@@ -17,6 +17,11 @@ jobs:
       - run: rustup toolchain install 1.94.0 --profile minimal
       - run: rustup override set 1.94.0
       - run: ./desktop/build.ps1 -Configuration release -Test
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: node --version
       - name: Web and desktop bridge regressions with synthetic media
         shell: pwsh
         run: ./scripts/test-rc-client.ps1 -Binary target/release/noise-server.exe

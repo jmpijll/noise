@@ -20,7 +20,7 @@ try {
     if ($Suite -ne 'Browser') {
         foreach ($script in Get-ChildItem -LiteralPath scripts -Filter 'test-*.mjs' -File | Sort-Object Name) {
             if ($script.Name -in $integration) { continue }
-            Invoke-NoiseNodeCheck @('--test','--test-isolation=none',$script.FullName)
+            Invoke-NoiseNodeCheck @('--test',$script.FullName)
         }
         Invoke-NoiseNodeCheck @('scripts/check-theme-contrast.mjs')
     }
