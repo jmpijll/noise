@@ -1,0 +1,29 @@
+name: Release artwork
+on:
+  release:
+    types: [published]
+permissions:
+  contents: write
+jobs:
+  artwork:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Require and attach the release PNG
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$ ]]
+          art="docs/releases/$TAG.png"
+          test -s "$art"
+          file "$art" | grep -q 'PNG image data'
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "$TAG.png"; then
+            gh release download "$TAG" -p "$TAG.png" --dir "$RUNNER_TEMP"
+            cmp "$art" "$RUNNER_TEMP/$TAG.png"
+          else
+            gh release upload "$TAG" "$art"
+          fi

@@ -1,12 +1,20 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center"><img src="assets/icon.svg" width="82" height="82" alt=""></p>
+<h1 align="center">Noise</h1>
+<p align="center"><strong>Voice, chat and game sharing on a server you run yourself.</strong><br>
+Talk while you play, watch two friends’ streams side by side and keep your community’s history on your own host.</p>
+<p align="center"><a href="https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.10"><strong>Try 2.0 RC10</strong></a> &nbsp; · &nbsp; <a href="https://github.com/jmpijll/noise/tree/v2.0.0-rc.10#screenshots">Screenshots</a> &nbsp; · &nbsp; <a href="https://github.com/jmpijll/noise/blob/v2.0.0-rc.10/docs/playtest.md">Host a playtest</a> &nbsp; · &nbsp; <a href="https://github.com/jmpijll/noise/releases/latest">Stable release</a></p>
 
-# Noise
+[![RC10 public playtest. New stream controls, DM invites, animated avatars and themes, sound cues and a cleaner workspace.](https://raw.githubusercontent.com/jmpijll/noise/v2.0.0-rc.10/docs/releases/v2.0.0-rc.10.png)](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.10)
 
-Noise is a self-hosted voice, chat and game-sharing app. Join from Windows or a desktop Chromium browser, talk while you play, and watch two friends' games in one room.
+## Join the 2.0 public playtest
 
-The [server image](https://github.com/jmpijll/noise/pkgs/container/noise) is available as `ghcr.io/jmpijll/noise:1.3.0`.
+Open an invite in a current Chromium browser or [download the RC10 Windows installer](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Setup.exe). Windows adds a voice overlay, global keys and GPU capture. The installer is unsigned. Compare the SHA-256 with the [release checksums](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.10).
 
-**Noise v1.3.0.** Install the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/latest/download/Noise-Windows-x64.msi), or open the web invite from your host. You can also choose **Host a server** on the Windows welcome screen and invite native clients on your LAN. [Joining and hosting](docs/playtest.md) · [Windows guide](docs/native-client.md) · [Browser guide](docs/backend.md#web-chat)
+Hosting with Docker? Use the [RC10 source and setup guide](https://github.com/jmpijll/noise/tree/v2.0.0-rc.10#get-started). Use a new data directory for 2.0 and keep your 1.x backups intact. [Tell us how it went](https://github.com/jmpijll/noise/issues/new).
+
+## Stable 1.x
+
+The default branch remains on 1.x for existing hosts. Use a matching [Windows client](https://github.com/jmpijll/noise/releases/latest) or open your server’s web invite. [Joining and hosting](docs/playtest.md) · [Windows guide](docs/native-client.md) · [Browser guide](docs/backend.md#web-chat)
 
 ## Run a host on Windows with Docker
 
