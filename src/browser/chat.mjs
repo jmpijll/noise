@@ -747,6 +747,10 @@ export function safeHref(raw) {
   try { url = new URL(raw); } catch { return null; }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
   if (url.username || url.password) return null;
+  // Some URL parsers accept an empty or single-digit Punycode payload.
+  // One digit can only encode a C1 control or an incomplete sequence.
+  // Keep the text (and any following mention) visible as the host does.
+  if (/(?:^|\.)xn--[^.]{0,1}(?:\.|$)/i.test(url.hostname)) return null;
   return url.href;
 }
 

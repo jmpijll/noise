@@ -32,6 +32,12 @@ try {
     assert.equal(await read(opened), false, id + ' toggled closed');
   }
   console.log('PASS defaults and repeat-click pickers');
+  const links = await read(`(async () => {
+    const {safeHref} = await import('/client/chat.mjs');
+    return ['xn--', 'xn--a.com', 'xn--bcher-kva.de'].map(name => safeHref('https://' + name + '/@test'));
+  })()`);
+  assert.deepEqual(links, [null,null,'https://xn--bcher-kva.de/@test']);
+  console.log('PASS malformed IDN link boundaries and valid international host');
   await click('#open-settings');
   await click('[data-page=profile]');
   // A two-frame 64px GIF, with a different palette index on each frame.
