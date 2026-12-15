@@ -4,7 +4,7 @@ Noise for Windows shows a host's web client in Microsoft Edge WebView2 and adds 
 
 ## Install
 
-Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe) from the RC11 playtest; it is the recommended installer. It installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing (Windows 11 includes WebView2), then Noise for the current Windows user with a Start menu shortcut, and offers to launch Noise. Only the Visual C++ step asks for administrator rights. Builds are unsigned: compare the SHA-256 of your download with `SHA256SUMS.txt` on the release page, and when SmartScreen stops setup choose **More info**, then **Run anyway**. For silent or managed installs use the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Windows-x64.msi) (`msiexec /i Noise-Windows-x64.msi /qn`); it installs per user without administrator rights but needs both runtimes already present, and reports a missing Visual C++ runtime. The release also has a portable ZIP.
+Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Setup.exe) from the RC12 playtest; it is the recommended installer. It installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing (Windows 11 includes WebView2), then Noise for the current Windows user with a Start menu shortcut, and offers to launch Noise. Only the Visual C++ step asks for administrator rights. Builds are unsigned: compare the SHA-256 of your download with `SHA256SUMS.txt` on the release page, and when SmartScreen stops setup choose **More info**, then **Run anyway**. For silent or managed installs use the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Windows-x64.msi) (`msiexec /i Noise-Windows-x64.msi /qn`); it installs per user without administrator rights but needs both runtimes already present, and reports a missing Visual C++ runtime. The release also has a portable ZIP.
 
 ## Connect to a host
 
@@ -30,10 +30,16 @@ You are in voice on one server at a time. Joining a voice room on another server
 | Launch Noise on Windows startup | Starts Noise when you sign in to Windows. |
 | Global hotkeys | Mute and deafen also work while Noise is in the background, including in a fullscreen game. The keys default to <kbd>Ctrl+Shift+M</kbd> and <kbd>Ctrl+Shift+D</kbd>; change them in **Settings › Keybinds**. |
 | Global Push-to-Talk | Hold the chosen key, or Mouse 4, Mouse 5 or the middle button, to talk from any app. Off by default; the key defaults to Right Alt. |
-| Check for updates | Asks GitHub for the latest release when you click it, and offers the download if it is newer. |
+| Check for updates | Checks GitHub and your server’s download page. You can install official GitHub upgrades in the app. Server-only builds require a manual download. |
 | Lower other apps while people talk | In **Settings › Voice & audio**. Turns other apps down, such as your game and music, by 20 % or 50 % while someone else in the call speaks. Off leaves them alone. |
 
 **Settings › Keybinds** changes the keys. The global mute and deafen keys need <kbd>Ctrl</kbd>, <kbd>Alt</kbd> or <kbd>Win</kbd> with a key. The global push-to-talk key can be changed here too once it is turned on. The app records these keys itself and the page marks them **global**; it warns about a key that another action already uses.
+
+### Updating Noise
+
+While Noise is visible, it checks the connected server for interface changes about once a minute. **Reload** applies the new interface in the browser or Windows app. Choose **Later** to dismiss that offer for this session. Noise waits while your account is in voice on this server, including on another device, or while you’re sharing or watching here. Windows also checks its other open servers for calls and shares.
+
+If your server targets a newer Windows version, **Update Windows app** asks for confirmation in Windows. Noise downloads Setup from the official GitHub release, verifies its size and SHA-256, checks for calls again and closes to run Setup. Reopen Noise from Start when installation finishes. Stable installations stay on stable releases. Older clients with **Get Windows update** need one manual upgrade to enable in-app installation.
 
 ### Using the voice overlay
 

@@ -263,7 +263,7 @@ export function picker(share, channel, from, mode, confirm) {
   const sheet = share.sheet = el('dialog','','stream-sheet');
   sheet.channel = channel;
   sheet.setAttribute('aria-labelledby','stream-sheet-title');
-  sheet.innerHTML = `<header><h3 id="stream-sheet-title"></h3><button type="button" class="dismiss" aria-label="Close (Esc)"></button></header>
+  sheet.innerHTML = `<header><h3 id="stream-sheet-title"></h3><button type="button" class="dismiss" aria-label="Close" aria-keyshortcuts="Escape"></button></header>
     <iframe class="source-frame" title="Capture sources" hidden></iframe><p class="frame-status" role="status" hidden></p>
     <div class="source-tabs"></div><div class="source-wrap"><div class="source-list" role="group" aria-label="Capture sources"></div></div>
     <div class="source-status" role="status"></div>

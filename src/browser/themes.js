@@ -124,6 +124,10 @@
     body.dataset.shareDetails = shareDetails ? 'on' : 'off';
     body.dataset.statusline = statusline ? 'on' : 'off';
     body.dataset.shortcutHints = hints ? 'on' : 'off';
+    for (const control of document.querySelectorAll('[data-hint-key]')) {
+      control.dataset.hintTitle ??= control.title;
+      control.title = control.dataset.hintTitle + (hints ? ' (' + control.dataset.hintKey + ')' : '');
+    }
     if ($('shortcut-hints')) $('shortcut-hints').checked = hints;
     const animate = motion && !reduced.matches;
     const mode = animate ? 'on' : 'off';

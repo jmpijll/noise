@@ -2939,11 +2939,12 @@ section('update', async () => {
   assert.equal(await buildSeen(b), buildA);
   assert.equal(await buildSeen(tab2), buildA);
   // Build B: tab 1 offers Reload, takes it.
+  assert.equal(await visible(b, '#update-banner'), false, 'matching server build stays quiet');
   h.bumpShell();
   const buildB = h.worker.salt;
   const shellB = await shellOf(b);
   assert.notEqual(shellB.version, shellA.version);
-  await b.evaluate("navigator.serviceWorker.getRegistration('/client/').then((r) => r.update())");
+  await b.evaluate("window.dispatchEvent(new Event('online'))");
   await waitFor(b, 'update offered', `${q('#update-banner')}?.checkVisibility() && ${q('#update-banner')}.textContent.includes('new version')`, 30000);
   assert.deepEqual(await controllerVersion(b), { version: shellA.version, page: shellA.version }, 'tab 1 keeps build A until Reload');
   assert.equal(await buildSeen(b, '/client/live.css'), buildA);

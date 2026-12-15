@@ -50,7 +50,7 @@ export const DESKTOP_KEYS_STORE = 'noise.desktop.globalKeys.v1';
 // The Windows installer: this server's own copy when it serves one
 // (`/download/manifest.json`, NOISE_DOWNLOADS_DIR), else the matching GitHub
 // release. Looked up once per page.
-export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe';
+export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Setup.exe';
 let windowsSetup = null;
 export function windowsDownload() {
   windowsSetup ??= fetch('/download/manifest.json', { cache: 'no-cache' })
@@ -2171,6 +2171,14 @@ export class Settings {
       } else if (available) {
         status.replaceChildren(document.createTextNode('Noise ' + (latest || 'update') + ' is available' + (current ? ' (you have ' + current + ')' : '') + '. '));
         const safeUrl = safeHref(url);
+        if (info.source === 'github' && bridge.prepareUpdate && bridge.installUpdate && this.updateWindows) {
+          const install = document.createElement('button');
+          install.type = 'button';
+          install.className = 'chrome-btn is-active';
+          install.textContent = 'Update Windows app';
+          install.onclick = () => this.updateWindows(latest, status);
+          status.append(install, document.createTextNode(' '));
+        }
         if (safeUrl) {
           const link = document.createElement('a');
           link.href = safeUrl;

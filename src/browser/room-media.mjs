@@ -10,7 +10,7 @@ import { createGateClock, createVoiceNsNode, voiceNsSupported } from './voice-ns
 const pttKey = () => shortcutLabel('ptt');
 // `desktop`: the Windows app's push to talk key, when the app owns push to talk.
 const holdLabel = (desktop = '') => {
-  const key = desktop || pttKey();
+  const key = document.body.dataset.shortcutHints === 'on' && (desktop || pttKey());
   return 'Hold to talk' + (key ? ' (' + key + ')' : '');
 };
 
@@ -2908,7 +2908,7 @@ export class RoomMedia {
   // What option 1 says about the microphone: the input it will open by name
   // (once the browser shares device names) and how it transmits.
   micDetail(target) {
-    const transmit = this.preferences?.transmit === 'ptt' ? 'push to talk' + (pttKey() ? ' (' + pttKey() + ')' : '') : 'voice activity';
+    const transmit = this.preferences?.transmit === 'ptt' ? 'push to talk' + (document.body.dataset.shortcutHints === 'on' && pttKey() ? ' (' + pttKey() + ')' : '') : 'voice activity';
     const say = name => { target.textContent = 'Your mic opens: ' + name + ' · ' + transmit; };
     say(this.preferences?.inputId ? 'your saved microphone' : 'your default microphone');
     navigator.mediaDevices?.enumerateDevices?.().then(devices => {
@@ -2998,7 +2998,8 @@ export class RoomMedia {
       const detail = node('small', details[i]);
       if (i === 0) this.micDetail(detail);
       copy.append(detail);
-      option.append(node('b', String(i + 1)), copy);
+      option.setAttribute('aria-keyshortcuts', String(i + 1));
+      option.append(node('kbd', String(i + 1)), copy);
       if (i === previous) option.append(node('small', 'default', 'tag'));
       choices.append(option);
       return option;
@@ -3829,7 +3830,7 @@ export class RoomMedia {
     const c = call?.controls;
     if (!c) return;
     const deaf = !!this.deafened, listening = !!call.listening, muted = !!call.muted;
-    const keyed = (text, id) => shortcutLabel(id) ? text + ' (' + shortcutLabel(id) + ')' : text;
+    const keyed = (text, id) => document.body.dataset.shortcutHints === 'on' && shortcutLabel(id) ? text + ' (' + shortcutLabel(id) + ')' : text;
     let label, pressed = muted, disabled = false;
     // A moderator's server mute (rc.4): the host drops this mic's audio;
     // the button says so and waits until they unmute.
@@ -5441,7 +5442,7 @@ export class RoomMedia {
     const label = 'Stream quality: ' + full + (s?.hw === true ? ', hardware decode' : s?.hw === false ? ', software or limited decode' : '') + (s?.limitingReason ? ', ' + s.limitingReason : '') + '. Open stats';
     if (view.chip.getAttribute('aria-label') !== label) view.chip.setAttribute('aria-label', label);
     // The tooltip names the current Stats key, also right after a rebind.
-    const key = shortcutLabel('stream-stats');
+    const key = document.body.dataset.shortcutHints === 'on' && shortcutLabel('stream-stats');
     const title = 'Stream quality and stats' + (key ? ' (' + key + ')' : '');
     if (view.chip.title !== title) view.chip.title = title;
   }

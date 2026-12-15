@@ -24,7 +24,7 @@
 const sw = navigator.serviceWorker;
 const desktopApp = !!window.__noiseDesktop;
 const SCOPE = '/client/';
-const CHECK_EVERY = 60 * 60 * 1000; // ask the host for a new version at most hourly
+const CHECK_EVERY = 60_000;
 
 // The status bar / title bar colour follows the theme (custom themes too).
 const themeMeta = document.querySelector('meta[name="theme-color"]');
@@ -35,71 +35,210 @@ function syncThemeColor() {
 new MutationObserver(syncThemeColor).observe(document.body, { attributes: true, attributeFilter: ['data-theme', 'data-tone', 'style'] });
 syncThemeColor();
 
-let banner = null;
-function updateBanner(text) {
-  if (!banner) {
-    banner = document.createElement('div');
-    banner.id = 'update-banner';
-    banner.className = 'app-banner';
-    banner.setAttribute('role', 'status');
-    const message = document.createElement('span');
-    message.className = 'app-banner-text';
-    const reload = document.createElement('button');
-    reload.type = 'button';
-    reload.id = 'update-reload';
-    reload.className = 'chrome-btn is-active';
-    reload.textContent = 'Reload';
-    reload.onclick = applyUpdate;
-    const later = document.createElement('button');
-    later.type = 'button';
-    later.id = 'update-later';
-    later.className = 'chrome-btn';
-    later.textContent = 'Later';
-    later.onclick = () => { banner.hidden = true; };
-    banner.append(message, reload, later);
-    const workspace = document.querySelector('.workspace');
-    workspace?.insertBefore(banner, workspace.firstChild);
-  }
-  banner.querySelector('.app-banner-text').textContent = text;
-  banner.hidden = false;
+const bridge = window.__noiseDesktop;
+const build = document.querySelector('meta[name="noise-build"]')?.content;
+let registration = null, reloading = false, checking = false, checked = 0;
+let banner, offeredBuild = '', serverBuild = '', workerOffer = '', dismissed = '', nativeVersion = '', currentVersion = '';
+let desktopBusy = false, working = false, problem = '';
+let idle = () => true, confirmIdle = async () => true;
+
+// The app supplies local and account-wide call state, including listen-only.
+// Keep an offer pending through a call. Only a button press can apply it.
+export function setUpdateGuard(ready, verify) {
+  idle = ready;
+  confirmIdle = verify;
+  renderUpdate();
 }
 
-let registration = null;
-let reloading = false;
+const canUpdate = () => navigator.onLine !== false && !desktopBusy && idle();
+function desktopState(state) {
+  if (!state) return;
+  if (state.version) currentVersion = state.version;
+  if (Array.isArray(state.openServers)) desktopBusy = state.openServers.some(s => s.voice || s.sharing);
+  renderUpdate();
+}
+window.addEventListener('noise-desktop-servers', e => desktopState(e.detail));
+
+function release(v) {
+  if (typeof v !== 'string') return null;
+  const match = /^(\d{1,5})\.(\d{1,5})\.(\d{1,5})(?:-rc\.([1-9]\d{0,2}))?$/.exec(v);
+  if (!match || match.slice(1,4).some(s => +s > 65535 || String(+s) !== s)) return null;
+  return [+match[1], +match[2], +match[3], +(match[4] ?? 1000)];
+}
+export function newerWindows(next, current) {
+  const a = release(next), b = release(current);
+  if (!a || !b || (b[3] === 1000 && a[3] !== 1000)) return false;
+  const i = a.findIndex((part,i) => part !== b[i]);
+  return i >= 0 && a[i] > b[i];
+}
+
+function makeBanner() {
+  const bar = document.createElement('div');
+  bar.id = 'update-banner';
+  bar.className = 'app-banner';
+  bar.setAttribute('role','status');
+  const message = document.createElement('span');
+  message.className = 'app-banner-text';
+  bar.append(message);
+  function button(id, label, action) {
+    const control = document.createElement('button');
+    control.type = 'button';
+    control.id = id;
+    control.className = 'chrome-btn' + (id === 'update-later' ? '' : ' is-active');
+    control.textContent = label;
+    control.onclick = action;
+    bar.append(control);
+    return control;
+  }
+  const reload = button('update-reload', 'Reload', applyUpdate);
+  const install = button('update-windows', '', () => updateWindows(nativeVersion));
+  const later = button('update-later', 'Later', () => { dismissed = offerId(); renderUpdate(); });
+  const workspace = document.querySelector('.workspace');
+  workspace?.insertBefore(bar, workspace.firstChild);
+  return { bar, message, reload, install, later };
+}
+
+const offerId = () => (offeredBuild || workerOffer) + '/' + nativeVersion;
+export function renderUpdate() {
+  const reload = !!(workerOffer || serverBuild);
+  const install = !!bridge && newerWindows(nativeVersion, currentVersion);
+  if ((!reload && !install) || dismissed === offerId() || !canUpdate()) {
+    if (banner) banner.bar.hidden = true;
+    return;
+  }
+  banner ??= makeBanner();
+  banner.message.textContent = problem || (working ? 'Preparing update…' : [
+    reload && (workerOffer || 'A new version of Noise is ready.'),
+    install && 'Windows ' + nativeVersion + ' is available. You have ' + currentVersion + '.',
+  ].filter(Boolean).join(' '));
+  banner.reload.hidden = !reload;
+  banner.install.hidden = !install;
+  banner.install.textContent = bridge?.prepareUpdate ? 'Update Windows app' : 'Get Windows update';
+  banner.reload.disabled = banner.install.disabled = banner.later.disabled = working;
+  banner.bar.hidden = false;
+}
+
+async function verifiedIdle() {
+  if (!canUpdate() || !(await confirmIdle())) return false;
+  if (bridge?.getState) desktopState(await bridge.getState());
+  return canUpdate();
+}
+
+// Download requires a gesture. Windows independently verifies the official
+// release, asks for confirmation and rechecks every open server before exit.
+export async function updateWindows(version, status) {
+  if (working || !release(version)) return;
+  const tell = message => {
+    problem = message;
+    if (status) status.textContent = message;
+  };
+  if (!canUpdate()) { tell('Finish your call or share before updating.'); return; }
+  working = true;
+  tell('Preparing the Windows update…');
+  renderUpdate();
+  try {
+    if (!bridge?.prepareUpdate || !bridge.installUpdate) {
+      await bridge.openExternal('https://github.com/jmpijll/noise/releases/download/v' + version + '/Noise-Setup.exe');
+      tell('Run Setup once to enable future in-app updates.');
+      return;
+    }
+    if (!await bridge.prepareUpdate(version)) { tell('Update cancelled.'); return; }
+    if (!await verifiedIdle()) { tell('Update paused. Try again when all devices are out of voice.'); return; }
+    const installed = await bridge.installUpdate(version);
+    tell(installed ? 'Installing the update…' : 'Update cancelled.');
+  } catch (e) {
+    tell(e?.message || 'Windows update unavailable. Try again in Settings.');
+  } finally { working = false; renderUpdate(); }
+}
+
 async function applyUpdate() {
-  reloading = true;
-  const waiting = registration?.waiting;
-  // The new worker activates, the page is handed to it (controllerchange)
-  // and reloads once, now on the new shell.
-  if (waiting) waiting.postMessage({ type: 'skip-waiting' });
-  else location.reload();
+  if (working || reloading) return;
+  working = true;
+  problem = '';
+  renderUpdate();
+  try {
+    if (!await verifiedIdle()) { problem = 'Check that voice is idle and try again.'; return; }
+    const waiting = registration?.waiting;
+    if (!waiting) { location.reload(); return; }
+    reloading = true;
+    waiting.postMessage({ type: 'skip-waiting' });
+    setTimeout(() => {
+      if (!reloading) return;
+      reloading = working = false;
+      problem = 'Reload did not finish. Please try again.';
+      renderUpdate();
+    }, 10000);
+  } catch { reloading = false; problem = 'Could not check the call. Try again.'; }
+  finally { if (!reloading) { working = false; renderUpdate(); } }
 }
 
 function watch(reg) {
-  const offer = () => updateBanner('A new version of Noise is ready.');
-  const track = (worker) => {
-    if (!worker) return;
-    worker.addEventListener('statechange', () => {
-      // The first install has no controller yet: nothing to update.
-      if (worker.state === 'installed' && sw.controller) offer();
-    });
-  };
+  function offer() {
+    workerOffer = 'A new version of Noise is ready.';
+    renderUpdate();
+  }
+  const track = worker => worker?.addEventListener('statechange', () => {
+    if (worker.state === 'installed' && sw.controller) offer();
+  });
   if (reg.waiting && sw.controller) offer();
-  if (reg.installing) track(reg.installing);
+  track(reg.installing);
   reg.addEventListener('updatefound', () => track(reg.installing));
   let controlled = !!sw.controller;
-  sw.addEventListener('controllerchange', () => {
-    if (reloading) { location.reload(); return; }
-    // Another tab applied an update: this page still runs the old code.
-    if (controlled) updateBanner('Noise was updated in another tab. Reload to use the new version.');
+  sw.addEventListener('controllerchange', async () => {
+    const ours = reloading;
+    reloading = false;
+    if (ours) {
+      try { if (await verifiedIdle()) { location.reload(); return; } } catch {}
+      working = false;
+    }
+    if (controlled) {
+      workerOffer = 'Noise was updated in another tab. Reload to use the new version.';
+      renderUpdate();
+    }
     controlled = true;
   });
-  let checked = Date.now();
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden || Date.now() - checked < CHECK_EVERY) return;
-    checked = Date.now();
-    reg.update().catch(() => {});
-  });
+}
+
+// Independent of service workers. WebView2 deliberately has none and a tab
+// can remain open in the foreground through several server deployments.
+async function checkBuild(force = false) {
+  if (!build || checking || document.hidden || navigator.onLine === false || (!force && Date.now() - checked < 10000)) return;
+  checking = true;
+  checked = Date.now();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch('/client/version.json', { cache:'no-store', credentials:'omit', redirect:'error', signal:controller.signal });
+    if (!response.ok) {
+      // A host rolled back to an older release can still serve a new worker.
+      if (response.status === 404 && registration) await registration.update();
+      return;
+    }
+    const next = await response.json();
+    if (typeof next?.build !== 'string' || !/^[a-f0-9]{16}$/.test(next.build)) return;
+    if (bridge?.getState && !currentVersion) desktopState(await bridge.getState());
+    const previous = offerId();
+    nativeVersion = release(next.windows) ? next.windows : '';
+    offeredBuild = next.build !== build ? next.build : '';
+    if (previous !== offerId()) problem = '';
+    // A controlling worker answers navigation from its own cache. Wait
+    // for the replacement's installed event before showing Reload.
+    serverBuild = !desktopApp && sw?.controller ? '' : offeredBuild;
+    renderUpdate();
+    if (offeredBuild && registration && !registration.waiting && !registration.installing) {
+      await registration.update();
+    }
+  } catch { /* Offline, proxy failure or an older host. Keep the last valid offer. */ }
+  finally { clearTimeout(timeout); checking = false; }
+}
+
+if (build) {
+  setInterval(checkBuild, CHECK_EVERY);
+  window.addEventListener('focus', () => checkBuild());
+  window.addEventListener('online', () => checkBuild(true));
+  window.addEventListener('offline', renderUpdate);
+  document.addEventListener('visibilitychange', () => checkBuild());
+  checkBuild();
 }
 
 async function sweep(reason = 'session') {
@@ -137,6 +276,7 @@ async function start() {
     return; // no worker (a host without one, private browsing): the page works as before
   }
   watch(registration);
+  if (offeredBuild) checkBuild(true);
   sweep('load'); // a build no open page uses any more is removed
 }
 

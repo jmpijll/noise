@@ -26,6 +26,7 @@ const api = ['getState', 'startNativeShare', 'stopNativeShare', 'openSharePicker
   'listShareSources', 'selectShareSource', 'updateNativeShare', 'cancelShareUpdate', 'retireShares'];
 for (const name of api) assert.equal(typeof bridge[name], 'function', name);
 
+await assert.rejects(bridge.prepareUpdate('2.1.0'), /click/);
 await assert.rejects(bridge.openSharePicker(), /click/);
 await assert.rejects(bridge.selectShareSource('p', '1'), /click/);
 await assert.rejects(bridge.capturePttKey(), /click/);
@@ -47,6 +48,8 @@ bridge.retireShares({ keepShareId: 'n1' });
 bridge.capturePttKey();
 bridge.captureHotkey({ allowModifiers: true });
 bridge.openExternal('https://example.com');
+bridge.prepareUpdate('2.1.0');
+bridge.installUpdate('2.1.0');
 assert.deepEqual(posted.map(({ cmd, payload }) => [cmd, payload]), [
   ['openSharePicker', {}],
   ['selectShareSource', { pickerId: 'p', id: '3' }],
@@ -63,6 +66,8 @@ assert.deepEqual(posted.map(({ cmd, payload }) => [cmd, payload]), [
   ['capturePttKey', {}],
   ['captureHotkey', { allowModifiers: true }],
   ['openExternal', { url: 'https://example.com' }],
+  ['prepareUpdate', { version: '2.1.0' }],
+  ['installUpdate', { version: '2.1.0' }],
 ]);
 assert.ok(posted.every((m, i) => m.id === i + 1), 'call IDs count up');
 

@@ -70,6 +70,11 @@ html[data-phone-app] #compose-form {
   font-weight: 500;
   flex: none;
 }
+body[data-chrome="custom"] #update-banner {
+  padding-right: calc(var(--caption-reserve, 140px) + var(--sp-8));
+  -webkit-app-region: no-drag;
+}
+#update-banner [hidden],
 .app-banner[hidden] {
   display: none;
 }

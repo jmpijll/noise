@@ -173,7 +173,7 @@ try {
   check('2. the lightbox has no top bar; its controls are hidden until the pointer is over the picture, then show in its top right corner',
     !away.bar && away.opacity === 0 && over.opacity === 1 && over.inside && over.near, JSON.stringify({ away, over }));
   check('2. the controls are Download, Share and Close, each named with a tooltip',
-    JSON.stringify(over.buttons) === JSON.stringify(['Download|Download', 'Share|Share', 'Close viewer|Close (Esc)']), JSON.stringify(over.buttons));
+    JSON.stringify(over.buttons) === JSON.stringify(['Download|Download', 'Share|Share', 'Close viewer|Close']), JSON.stringify(over.buttons));
   // Share without a share sheet (headless): the message's link is copied, said by a toast.
   await b.evaluate(`Object.defineProperty(navigator, 'share', { value: undefined, configurable: true }); ${q('#lightbox-share')}.click()`);
   const shared = await settles(b, `!${q('#lightbox-toast')}.hidden && ${q('#lightbox-toast')}.textContent === 'Link copied' && (window.copied || '').includes('#m=')`);
@@ -288,10 +288,11 @@ try {
   const field = await b.evaluate(`(() => {
     const m = ${q('#message')}; m.value = 'hello there'; m.focus(); m.setSelectionRange(0, 5);
     const shown = m.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 600 }));
-    return { shown, open: ${isOpen('context-menu')}, items: ${menuItems('context-menu')}, label: ${q('#context-menu')}.getAttribute('aria-label') };
+    const hints = [...document.querySelectorAll('#context-menu .menu-meta')].filter(k => k.checkVisibility()).length;
+    return { shown, hints, open: ${isOpen('context-menu')}, items: ${menuItems('context-menu')}, label: ${q('#context-menu')}.getAttribute('aria-label') };
   })()`);
   check('7. right-click in the composer: the app\'s Cut, Copy, Paste, Select all, never the browser\'s', !field.shown && field.open && field.label === 'Edit' &&
-    JSON.stringify(field.items) === JSON.stringify(['CutCtrl X', 'CopyCtrl C', 'PasteCtrl V', 'Select allCtrl A']), JSON.stringify(field));
+    field.hints === 0 && JSON.stringify(field.items) === JSON.stringify(['CutCtrl X', 'CopyCtrl C', 'PasteCtrl V', 'Select allCtrl A']), JSON.stringify(field));
   await b.evaluate(`[...${q('#context-menu')}.querySelectorAll('button')].find((x) => x.dataset.key === 'copy').click()`);
   await settles(b, `window.copied === 'hello'`);
   const copiedSel = await b.evaluate(`({ copied: window.copied, active: document.activeElement === ${q('#message')}, sel: [${q('#message')}.selectionStart, ${q('#message')}.selectionEnd], value: ${q('#message')}.value })`);
@@ -362,7 +363,11 @@ try {
   await probe('member list header', q('#people-heading'));
   await probe('channel header title', q('#channel-name'));
   await probe('channel topic', q('#channel-topic'));
+  // The status line is opt-in. Exercise the visible target, not (0,0).
+  const enableStatus = await b.evaluate("!document.querySelector('#statusline-on').checked");
+  if (enableStatus) await b.evaluate("document.querySelector('#statusline-on').click()");
   await probe('statusline', q('#statusline'), 'context-menu');
+  if (enableStatus) await b.evaluate("document.querySelector('#statusline-on').click()");
   await probe('server rail', q('.server-rail'));
   await probe('user bar', q('#user-name'));
   await probe('typing area (empty)', q('#typing-bar'));

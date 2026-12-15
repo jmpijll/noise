@@ -4,9 +4,10 @@
 //! (`/download/manifest.json`, NOISE_DOWNLOADS_DIR), which GitHub does not
 //! list (RC9 audit 7). The check also reads that manifest from the server
 //! the person opened (a saved server's origin, never another source) and
-//! says where its answer came from. Nothing is downloaded or run here: the
-//! installer's address only opens in the browser, which shows the host's
-//! name, and the manifest's version is the host's claim about it.
+//! says where its answer came from. Host offers are manual downloads only.
+//! The separate install path trusts only the official GitHub release.
+
+pub(super) mod install;
 
 use std::time::Duration;
 

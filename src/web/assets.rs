@@ -456,6 +456,18 @@ pub(super) fn client_file(path: &str, test_hooks: bool) -> Option<ClientFile> {
         };
         return Some((mime, raw, gz, false));
     }
+    // A small, unversioned network check. Never include it in the offline shell.
+    if path == "/client/version.json" {
+        static INFO: OnceLock<Vec<u8>> = OnceLock::new();
+        let data = INFO.get_or_init(|| {
+            serde_json::to_vec(&serde_json::json!({
+                "build": b.version,
+                "windows": env!("NOISE_DESKTOP_VERSION"),
+            }))
+            .expect("client version JSON")
+        });
+        return Some(("application/json; charset=utf-8", data, None, false));
+    }
     if path == SERVICE_WORKER_PATH {
         let (raw, gz) = if test_hooks {
             (&b.hooked_worker[..], b.gzip_hooked_worker.as_deref())

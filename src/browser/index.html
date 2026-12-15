@@ -305,7 +305,7 @@
             <button type="button" class="icon-button" id="head-invite" hidden aria-label="Invite" title="Invite"><svg class="i s" aria-hidden="true"><use href="#i-adduser"/></svg></button>
           </span>
           <button type="button" class="icon-button" id="head-more" data-ctl="head:more" aria-label="More channel actions" title="More" aria-haspopup="menu" aria-controls="head-menu" aria-expanded="false"><svg class="i s" aria-hidden="true"><use href="#i-more"/></svg></button>
-          <button type="button" class="search" id="head-search" data-hook="search" aria-keyshortcuts="Control+F" title="Search messages (Ctrl F)"><svg class="i xs" aria-hidden="true"><use href="#i-search"/></svg><span class="jl">Search</span><span class="kbd">Ctrl F</span></button>
+          <button type="button" class="search" id="head-search" data-hook="search" aria-keyshortcuts="Control+F" title="Search messages" data-hint-key="Ctrl F"><svg class="i xs" aria-hidden="true"><use href="#i-search"/></svg><span class="jl">Search</span><span class="kbd">Ctrl F</span></button>
         </header>
         <div class="conv-body" id="conv-body">
         <div class="conversation-main" id="conversation-main">
@@ -332,13 +332,13 @@
             <div id="typing-bar" class="typing" aria-live="polite"><span class="dots3" aria-hidden="true"><i></i><i></i><i></i></span><span id="typing-text"></span></div>
             <aside id="desktop-hint" class="first-hint" aria-labelledby="desktop-hint-title" hidden>
               <svg class="i s" aria-hidden="true"><use href="#i-monitor"/></svg>
-              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
+              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
               <button type="button" class="icon-button" id="desktop-hint-close" aria-label="Dismiss the Windows app suggestion" title="Dismiss"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
             </aside>
             <form id="compose-form" class="comp">
               <div id="slash-pop" class="slash-pop" role="listbox" aria-label="Slash commands" tabindex="-1" hidden></div>
               <div id="mention-pop" class="slash-pop mention-pop" role="listbox" aria-label="Members to mention" tabindex="-1" hidden></div>
-              <div id="reply-bar" class="reply-bar" hidden><svg class="i xs" aria-hidden="true"><use href="#i-reply"/></svg><span id="reply-bar-text"></span><button type="button" id="reply-cancel" class="ib" aria-label="Cancel reply" title="Cancel reply (Esc)"><svg class="i xs" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+              <div id="reply-bar" class="reply-bar" hidden><svg class="i xs" aria-hidden="true"><use href="#i-reply"/></svg><span id="reply-bar-text"></span><button type="button" id="reply-cancel" class="ib" aria-label="Cancel reply" title="Cancel reply" data-hint-key="Esc"><svg class="i xs" aria-hidden="true"><use href="#i-x"/></svg></button></div>
               <div id="draft-files"></div>
               <label class="sr-only" for="message">Message</label>
               <textarea rows="1" id="message" placeholder="Write a message" maxlength="32768" aria-label="Message" aria-autocomplete="list" aria-controls="slash-pop" aria-describedby="compose-hint"></textarea>
@@ -348,7 +348,7 @@
                 <button type="button" id="gif-btn" data-ctl="composer:gif" class="chip" aria-label="GIFs" aria-haspopup="dialog" aria-expanded="false" title="GIFs">GIF</button>
                 <button type="button" id="slash-btn" class="chip cmdchip" title="Slash commands" aria-label="Slash commands"><span class="mono" aria-hidden="true">/</span> Commands</button>
                 <span class="hint" id="compose-hint"><span><span class="kbd">Enter</span> send</span><span><span class="kbd">Shift Enter</span> new line</span></span>
-                <button type="submit" id="send" class="send btn-accent" disabled aria-label="Send message" title="Send (Enter)"><svg class="i s" aria-hidden="true"><use href="#i-up"/></svg></button>
+                <button type="submit" id="send" class="send btn-accent" disabled aria-label="Send message" title="Send" data-hint-key="Enter"><svg class="i s" aria-hidden="true"><use href="#i-up"/></svg></button>
               </div>
             </form>
           </div>
@@ -362,7 +362,7 @@
         <div class="drawer-scrim" id="people-scrim" aria-hidden="true"></div>
         <aside class="threadpane" id="thread-pane" aria-labelledby="thread-heading" hidden>
           <div class="splitter pane-split" id="split-thread" role="separator" aria-orientation="vertical" aria-label="Thread pane width" aria-controls="thread-pane" tabindex="0" title="Drag to resize (double-click resets)"></div>
-          <header class="thr-h"><svg class="i xs" aria-hidden="true"><use href="#i-thread"/></svg><h2 id="thread-heading">Thread<span class="thr-h-sep" aria-hidden="true"> · </span><span class="sr-only">: </span><span id="thread-title"></span></h2><button type="button" id="thread-close" class="icon-button" aria-label="Close thread" title="Close thread (Esc)"><svg class="i xs" aria-hidden="true"><use href="#i-x"/></svg></button></header>
+          <header class="thr-h"><svg class="i xs" aria-hidden="true"><use href="#i-thread"/></svg><h2 id="thread-heading">Thread<span class="thr-h-sep" aria-hidden="true"> · </span><span class="sr-only">: </span><span id="thread-title"></span></h2><button type="button" id="thread-close" class="icon-button" aria-label="Close thread" title="Close thread" data-hint-key="Esc"><svg class="i xs" aria-hidden="true"><use href="#i-x"/></svg></button></header>
           <div id="thread-list" class="thread-list" role="log" aria-label="Thread replies" aria-live="polite"></div>
           <form id="thread-form" class="thread-comp">
             <div id="thread-slash-pop" class="slash-pop" role="listbox" aria-label="Slash commands" tabindex="-1" hidden></div>
@@ -373,7 +373,7 @@
               <button type="button" id="thread-gif" data-ctl="thread:gif" class="chip" aria-label="GIFs" aria-haspopup="dialog" aria-expanded="false" title="GIFs">GIF</button>
               <button type="button" id="thread-slash" class="chip cmdchip" aria-label="Slash commands" title="Slash commands"><span class="mono" aria-hidden="true">/</span></button>
             </span>
-            <button type="submit" id="thread-send" class="thread-send btn-accent" aria-label="Send reply" title="Send (Enter)" hidden><svg class="i s" aria-hidden="true"><use href="#i-up"/></svg></button>
+            <button type="submit" id="thread-send" class="thread-send btn-accent" aria-label="Send reply" title="Send" data-hint-key="Enter" hidden><svg class="i s" aria-hidden="true"><use href="#i-up"/></svg></button>
           </form>
         </aside>
         <div class="drawer-scrim" id="thread-scrim" aria-hidden="true"></div>
@@ -387,7 +387,7 @@
         <span class="seg sl-detail" id="sl-audio" hidden><span id="sl-audio-text"></span></span>
         <span class="seg sl-detail" id="sl-host" hidden><span id="sl-host-text"></span></span>
         <button type="button" class="seg" id="sl-palette" title="Command palette (Ctrl K)" data-shortcut-for="palette" data-title="Command palette" aria-haspopup="dialog"><span class="kbd" data-shortcut="palette">Ctrl K</span><span class="sl-label">commands</span></button>
-        <button type="button" class="seg" id="sl-shortcuts" data-hook="shortcuts" title="Keyboard shortcuts (?)" aria-haspopup="dialog"><span class="kbd">?</span><span class="sl-label">shortcuts</span></button>
+        <button type="button" class="seg" id="sl-shortcuts" data-hook="shortcuts" title="Keyboard shortcuts" data-hint-key="?" aria-haspopup="dialog"><span class="kbd">?</span><span class="sl-label">shortcuts</span></button>
       </footer>
     </div>
   </div>
@@ -510,7 +510,7 @@
           <span class="ctl"><label class="sel"><select id="prefs-input" aria-labelledby="sr-mic" aria-describedby="sd-mic scope-media"><option value="">System default</option></select><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></label><span id="settings-mic-test-btn"></span></span>
         </div>
         <div class="row" data-row="mode">
-          <div><b id="sr-mode">Input mode</b><small id="sd-mode">Push to talk uses <span class="kbd" id="mode-ptt-key">V</span>, set in <button type="button" class="link-btn" id="mode-keybinds">Keybinds</button>.</small></div>
+          <div><b id="sr-mode">Input mode</b><small id="sd-mode">Set the push-to-talk key<span class="ptt-hint"> (<span class="kbd" id="mode-ptt-key">V</span>)</span> in <button type="button" class="link-btn" id="mode-keybinds">Keybinds</button>.</small></div>
           <div class="seg2" role="radiogroup" aria-labelledby="sr-mode" aria-describedby="scope-media" id="prefs-transmit">
             <label><input type="radio" name="prefs-transmit" value="vad"><span>Voice activity</span></label><label><input type="radio" name="prefs-transmit" value="ptt"><span>Push to talk</span></label>
           </div>
@@ -741,7 +741,7 @@
       <h2 class="set-title" id="set-t-desktop">Windows app <span class="scope" data-scope="device" id="scope-desktop"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>This device</span></h2>
       <p class="set-sub">Noise for Windows settings on this computer.</p>
       <p id="windows-explanation" hidden>The Windows app can run in the system tray, use global hotkeys and check for updates. Open Noise for Windows to change these settings.</p>
-      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
+      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
       <div id="windows-controls" class="card pad">
         <div class="desktop-toggles">
           <label class="inline-check" hidden><input id="share-native-gpu" type="checkbox" checked aria-describedby="share-native-status">Native GPU capture (NVIDIA NVENC)</label>
@@ -897,7 +897,7 @@
     <label id="recovery-field" hidden>Save your recovery code<input id="recovery-code" readonly></label>
     <p id="account-status" role="status"></p><div class="dialog-actions"><button type="button" id="account-close">Close</button><button type="button" hidden id="copy-recovery">Copy code</button></div>
   </dialog>
-  <dialog id="context-dialog" class="context-dialog" aria-labelledby="context-heading"><header class="context-head"><h2 id="context-heading">Message</h2><button type="button" id="context-close" class="icon-button" aria-label="Close" title="Close (Esc)"><svg class="i xs" aria-hidden="true"><use href="#i-x"/></svg></button></header>
+  <dialog id="context-dialog" class="context-dialog" aria-labelledby="context-heading"><header class="context-head"><h2 id="context-heading">Message</h2><button type="button" id="context-close" class="icon-button" aria-label="Close" title="Close" data-hint-key="Esc"><svg class="i xs" aria-hidden="true"><use href="#i-x"/></svg></button></header>
     <p class="context-lead">Older than this device keeps, loaded from the server.</p>
     <div id="context-list" class="context-list" role="log" aria-label="The message and those around it"></div>
   </dialog>
@@ -937,9 +937,9 @@
       <img id="lightbox-img" alt="">
       <div id="lightbox-overlay" class="lightbox-overlay" role="toolbar" aria-label="Image actions">
         <a id="lightbox-download" class="lb-btn" target="_blank" rel="noopener noreferrer" aria-label="Download" title="Download"><svg class="i s" aria-hidden="true"><use href="#i-download"/></svg></a>
-        <button type="button" id="lightbox-copy" class="lb-btn" aria-label="Copy image" title="Copy image (Ctrl C)"><svg class="i s" aria-hidden="true"><use href="#i-copy"/></svg></button>
+        <button type="button" id="lightbox-copy" class="lb-btn" aria-label="Copy image" title="Copy image" data-hint-key="Ctrl C"><svg class="i s" aria-hidden="true"><use href="#i-copy"/></svg></button>
         <button type="button" id="lightbox-share" class="lb-btn" aria-label="Share" title="Share"><svg class="i s" aria-hidden="true"><use href="#i-export"/></svg></button>
-        <button type="button" id="lightbox-close" class="lb-btn" aria-label="Close viewer" title="Close (Esc)"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
+        <button type="button" id="lightbox-close" class="lb-btn" aria-label="Close viewer" title="Close" data-hint-key="Esc"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
     </div>
     <p id="lightbox-toast" class="lightbox-toast" role="status" aria-live="polite" hidden></p>

@@ -21,6 +21,13 @@ try {
   await read("document.querySelector('#username').value='testguest'; document.querySelector('#password').value='test-password-918'; document.querySelector('#login').requestSubmit()");
   const synced = () => until('client', () => read("!!document.querySelector('#menu-refresh')?.dataset.synced && !document.querySelector('#message')?.disabled"));
   await synced();
+  const version = await read(`fetch('/client/version.json',{cache:'no-store'}).then(async r=>({
+    ok:r.ok, cache:r.headers.get('cache-control'), info:await r.json(),
+    build:document.querySelector('meta[name=noise-build]').content
+  }))`);
+  assert.ok(version.ok && version.cache.includes('no-store'));
+  assert.equal(version.info.build,version.build);
+  assert.match(version.info.windows,/^\d+\.\d+\.\d+(-rc\.\d+)?$/);
   const sendAtEnd = () => read(`(() => {
     const button = document.querySelector('#compose-form .send');
     const bar = button.closest('.tb');
@@ -28,8 +35,9 @@ try {
     return Math.abs(gap - parseFloat(getComputedStyle(bar).paddingRight)) < 1;
   })()`);
   assert.ok(await sendAtEnd(), 'Send stays on the right without shortcut hints');
+  assert.equal(await read("document.querySelector('#send').title"),'Send');
   assert.equal(await read("document.body.dataset.shareDetails"), 'off');
-  const expected = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe';
+  const expected = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Setup.exe';
   assert.deepEqual(await read("[document.querySelector('#windows-get-link').href,document.querySelector('#desktop-hint-get').href]"), [expected,expected]);
   assert.deepEqual(await read("[document.body.dataset.statusline,document.body.dataset.shortcutHints,document.querySelector('#statusline').checkVisibility()]"), ['off','off',false]);
   for (const id of ['emoji', 'gif']) {
@@ -64,6 +72,10 @@ try {
   await click('#statusline-on');
   await click('#share-details-on');
   await click('[data-page=accessibility]');
+  await click('#shortcut-hints');
+  assert.equal(await read("document.querySelector('#send').title"),'Send (Enter)');
+  await click('#shortcut-hints');
+  assert.equal(await read("document.querySelector('#send').title"),'Send');
   await click('#shortcut-hints');
   await click('[data-page=notif]');
   // Render the actual cue envelope in memory without touching speakers.

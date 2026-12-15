@@ -1,0 +1,36 @@
+{
+  "label": "RC12   /   PUBLIC PLAYTEST",
+  "headline": "Update between calls.",
+  "cards": [
+    [
+      "WINDOWS",
+      "Update in the app",
+      "Get a prompt when your server calls for a newer Windows app. Confirm and Noise runs Setup."
+    ],
+    [
+      "WEB + WINDOWS",
+      "One-click reload",
+      "When the server has a new interface, choose Reload or save it for later."
+    ],
+    [
+      "ACCESSIBILITY",
+      "Quieter controls",
+      "Hide key hints on buttons, menus and tooltips. Your shortcuts still work."
+    ],
+    [
+      "VOICE",
+      "Calls come first",
+      "Reload waits for your call to end, even when you’re listening on another device."
+    ],
+    [
+      "DOWNLOADS",
+      "Verified setup",
+      "Noise verifies the size and SHA-256 of Setup against the official GitHub release."
+    ],
+    [
+      "KEYBOARD",
+      "Hints on demand",
+      "Turn hints back on in Accessibility. Keybinds always shows the keys you’ve assigned."
+    ]
+  ]
+}

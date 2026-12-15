@@ -1682,6 +1682,13 @@ pub(crate) async fn exchange_with(
 /// Shared outbound HTTP/1.1 + `rustls`/`webpki-roots` request helper used by
 /// health checks, outside probes, KLIPY GIF proxy, and the desktop updater.
 pub(crate) async fn exchange_opts(url: &str, opts: ExchangeOpts<'_>) -> Result<(u16, Vec<u8>)> {
+    let (status, data, _) = exchange_with_location(url, opts).await?;
+    Ok((status, data))
+}
+
+// Never follow redirects implicitly. Only the desktop updater needs Location
+// and it checks the exact HTTPS destination before making another request.
+pub(crate) async fn exchange_with_location(url: &str, opts: ExchangeOpts<'_>) -> Result<(u16, Vec<u8>, Option<String>)> {
     use http_body_util::{BodyExt, Full};
     use hyper::{Request, Uri};
     use hyper_util::rt::TokioIo;
@@ -1730,6 +1737,7 @@ pub(crate) async fn exchange_opts(url: &str, opts: ExchangeOpts<'_>) -> Result<(
             sender.send_request(request).await?
         };
         let status = response.status().as_u16();
+        let location = response.headers().get(hyper::header::LOCATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
         let mut body = response.into_body();
         let mut data = Vec::new();
         while let Some(frame) = body.frame().await {
@@ -1738,7 +1746,7 @@ pub(crate) async fn exchange_opts(url: &str, opts: ExchangeOpts<'_>) -> Result<(
                 data.extend_from_slice(chunk);
             }
         }
-        Ok::<_, anyhow::Error>((status, data))
+        Ok::<_, anyhow::Error>((status, data, location))
     };
     tokio::time::timeout(opts.timeout, work)
         .await

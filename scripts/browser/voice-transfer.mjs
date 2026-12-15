@@ -25,6 +25,11 @@ const setup = `
   window.trace = [];
   const original = window.fetch;
   window.fetch = async (...args) => {
+    if (args[0] === '/client/version.json' && window.offerUpdate) {
+      window.checkedVersion = true;
+      window.versionRequest = [args[1].cache,args[1].credentials];
+      return Response.json({build:window.nextBuild || 'fedcba9876543210',windows:window.nextWindows || '2.0.0-rc.11'});
+    }
     let command;
     try { command = JSON.parse(args[1]?.body).request.command; } catch {}
     if (window.holdRenewal && command?.voice?.renew) {
@@ -47,7 +52,7 @@ const setup = `
 `;
 const windows = `
   window.__noiseDesktop = { platform:'windows',
-    getState:async () => ({servers:[], openServers:[]}), reportUnread:() => {}, voiceKey:() => {},
+    getState:async () => ({version:'2.0.0-rc.11', servers:[], openServers:[]}), reportUnread:() => {}, voiceKey:() => {},
     invoke:async cmd => cmd === 'captionStyle' ? {custom:true} : true };
 `;
 const joinButton = '#voice-room-' + h.channels.lounge + ' [data-action=join-voice]';
@@ -101,6 +106,12 @@ try {
     const mode = listen ? 'Listening' : 'Voice connected';
     await click(b, joinButton);
     await waitFor(b, 'join options', '!!' + q('.join-options'));
+    const hints = "Array.from(document.querySelectorAll('.join-options kbd, .join-actions kbd')).filter(k=>k.offsetWidth).length";
+    assert.equal(await b.evaluate(hints), 0);
+    await b.evaluate("document.body.dataset.shortcutHints='on'");
+    assert.ok(await b.evaluate(hints) >= 5);
+    await b.evaluate("document.body.dataset.shortcutHints='off'");
+    assert.equal(await b.evaluate(hints), 0);
     if (listen) await click(b, '.join-options [data-option="2"]');
     await click(b, '.join-actions button:last-child');
     await owner(b,a,mode);
@@ -111,6 +122,10 @@ try {
       assert.deepEqual(await mics(), count);
       await a.send('Page.reload', {});
       await owner(b,a,mode);
+      await a.evaluate("window.offerUpdate=true; window.dispatchEvent(new Event('online')); void 0");
+      await waitFor(a, 'version checked during remote voice', 'window.checkedVersion === true');
+      await wait(100);
+      assert.equal(await a.evaluate("!!document.querySelector('#update-reload')?.offsetWidth"),false);
       for (const [w,h] of [[1240,800],[820,560],[390,844],[1240,800]]) await layout(a,w,h);
       for (const page of pages) await click(page, `#channels button[data-id="${h.channels.general}"]`);
       await layout(a,1440,900);
@@ -172,8 +187,51 @@ try {
     await checkRoster(listen);
     await click(b, '[data-action=leave-voice]');
     for (const page of pages) await waitFor(page, 'leave clears transfer', `!${call} && !${banner}`);
-    console.log('left, both idle');
+    await waitFor(a, 'idle server update visible', "!!document.querySelector('#update-reload')?.offsetWidth");
+    assert.equal(await a.evaluate("!!document.querySelector('#update-windows')?.offsetWidth"), false);
+    console.log('left, both idle, reload offered');
   }
+  assert.deepEqual(await a.evaluate('window.versionRequest'), ['no-store','omit']);
+  const showing = id => '!!document.querySelector("#update-' + id + '")?.offsetWidth';
+  await click(a, '#update-later');
+  await a.evaluate("window.checkedVersion=false; window.dispatchEvent(new Event('online')); void 0");
+  await waitFor(a, 'same build checked', 'window.checkedVersion');
+  assert.equal(await a.evaluate(showing('reload')), false);
+  await a.evaluate(`
+    window.nextBuild = document.querySelector('meta[name=noise-build]').content;
+    window.nextWindows = '2.0.0-rc.12';
+    window.installs = [];
+    window.__noiseDesktop.prepareUpdate = async v => {
+      if (!window.approve) return false;
+      if (window.stall) await new Promise(resolve => { window.complete = resolve; });
+      return true;
+    };
+    window.__noiseDesktop.installUpdate = async v => { window.installs.push(v); return true; };
+    window.dispatchEvent(new Event('online')); void 0`);
+  await waitFor(a,'new Windows release', showing('windows'));
+  assert.equal(await a.evaluate(showing('reload')), false);
+  await click(a,'#update-windows');
+  await waitFor(a,'native cancellation', "document.querySelector('#update-banner').textContent.includes('cancelled')");
+  assert.deepEqual(await a.evaluate('installs'), []);
+  await a.evaluate('window.approve = window.stall = true');
+  await click(a,'#update-windows');
+  await waitFor(a,'awaiting package', '!!window.complete');
+  const activity = voice => a.evaluate("window.dispatchEvent(new CustomEvent('noise-desktop-servers',{detail:{openServers:[{voice:" + voice + "}]}})); void 0");
+  await activity(true);
+  await a.evaluate('window.complete(); window.stall = false');
+  await wait(100);
+  assert.equal(await a.evaluate(showing('windows')), false);
+  assert.deepEqual(await a.evaluate('installs'), []);
+  await activity(false);
+  await click(a,'#update-windows');
+  await waitFor(a,'one upgrade requested','installs.length===1');
+  assert.deepEqual(await a.evaluate('installs'), ['2.0.0-rc.12']);
+  await a.evaluate("window.nextWindows='2.0.0-rc.9'; window.nextBuild='1234567890abcdef'; window.dispatchEvent(new Event('online')); void 0");
+  await waitFor(a,'older server only offers reload',showing('reload'));
+  assert.equal(await a.evaluate(showing('windows')),false);
+  await click(a, '#update-reload');
+  await waitFor(a,'signed back in after Windows reload','!window.offerUpdate && !!' + q(joinButton));
+  console.log('Windows bridge mock passed idle checks, cancellation, Later, version ordering and reload');
 } catch (error) {
   for (const b of pages) console.error(await b.evaluate(`({call:${call}, banner:${banner}, notice:${q('#notice')}?.textContent, mics:window.mics, trace:window.trace.slice(-15), description:${q('#channel-description')}?.textContent})`).catch(() => null));
   throw error;

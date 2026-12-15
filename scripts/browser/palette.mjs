@@ -453,7 +453,15 @@ try {
   // ------------------------------------------------ across a reload
   await signIn();
   assert.equal(await b.evaluate(q('#jump .kbd') + '.textContent'), 'Alt J');
+  assert.equal(await b.evaluate(q('#me-mute') + '.title'), 'Mute');
+  assert.equal(await b.evaluate(q('#jump .kbd') + '.checkVisibility()'), false);
+  await click(b, '#open-settings');
+  await click(b, '[data-page=accessibility]');
+  await click(b, '#shortcut-hints');
   assert.equal(await b.evaluate(q('#me-mute') + '.title'), 'Mute (Alt Shift M)');
+  await click(b, '#shortcut-hints');
+  assert.equal(await b.evaluate(q('#me-mute') + '.title'), 'Mute');
+  await click(b, '#settings-close');
   await press(b, 'j', { alt: true });
   await waitFor(b, 'Alt J after a reload', q('#palette') + '.open');
   await closePalette(b);

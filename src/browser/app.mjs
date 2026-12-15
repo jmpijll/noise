@@ -9,6 +9,7 @@ import { formatDuration as spanText } from './voice-preview.mjs';
 import { sendMetrics, toast } from './streaming.mjs';
 import { qualityReporter } from './stream-quality.mjs';
 import { ScreenShare } from './screen-share.mjs';
+import { setUpdateGuard, renderUpdate, updateWindows } from './pwa.mjs';
 import { syncMobile } from './mobile.mjs';
 import { AttachmentList, fileSize, readChatClipboard } from './attachments.mjs';
 import { canCompress, compressClip } from './chat-video.mjs';
@@ -36,7 +37,7 @@ const sessionKey = 'noise.web.session.v1';
 // A loaded shell starts a new retry budget for the next outage.
 try { sessionStorage.removeItem('noise.sw.retryAttempt'); } catch {}
 // Browser tabs can clone sessionStorage. Each open document owns its own lease.
-let presenceClient, pageHidden = false;
+let presenceClient, pageHidden = false, voiceStatusKnown = false;
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const dayLabel = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 const joinedDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
@@ -383,6 +384,7 @@ function loginScreen(message = '') {
   eventLoopCancel?.abort();
   eventLoopCancel = null;
   remoteVoice = null;
+  voiceStatusKnown = false;
   drawVoiceTransfer();
   $('offline-banner').hidden = true;
   clearInterval(offlineRetry);
@@ -403,6 +405,7 @@ function loginScreen(message = '') {
   $('share-link').value = '';
   const closingStore = store;
   store = null;
+  renderUpdate();
   settings?.close();
   profiles.clear();
   media?.close();
@@ -565,6 +568,7 @@ function enterLock() {
   if (sessionLocked) return false;
   sessionLocked = true;
   remoteVoice = null;
+  voiceStatusKnown = false;
   drawVoiceTransfer();
   cancelCompression();
   mgmt?.reset();
@@ -1240,7 +1244,7 @@ function contextMenuNodes(menu, anchor, entries) {
     if (it.key) b.dataset.key = it.key;
     if (it.popup) b.setAttribute('aria-haspopup', it.popup);
     b.append(svgUse(it.symbol || 'more', 's'), element('span', it.label));
-    if (it.hint) b.append(element('small', it.hint, 'menu-meta'));
+    if (it.hint) b.append(element('small', it.hint, 'menu-meta shortcut-hint'));
     // Not available to this member (rc.4): shown, with the reason, inert.
     if (it.disabled) {
       b.setAttribute('aria-disabled', 'true');
@@ -2568,6 +2572,7 @@ function placeMemberCard(card) {
 }
 
 function drawVoiceTransfer() {
+  renderUpdate();
   const bar = $('voice-transfer');
   if (!bar) return;
   const room = remoteVoice && media?.rooms.get(remoteVoice.channel_id);
@@ -2652,6 +2657,7 @@ function refreshOnline(current, claim = null, force = false) {
       }));
       if (current !== store || sessionLocked || !navigator.onLine || pageHidden) return;
       if (left && voice !== left.channel && !res.superseded && (leaveHeard?.n ?? 0) < left.n) leaveHeard = left;
+      voiceStatusKnown = true;
       remoteVoice = res.voice_elsewhere ?? null;
       if (remoteVoice && media.interruptedCall) {
         media.interruptedCall = null;
@@ -2678,6 +2684,7 @@ function refreshOnline(current, claim = null, force = false) {
     } catch (error) {
       if (rosterRequest !== request) return;
       remoteVoice = null;
+      voiceStatusKnown = false;
       drawVoiceTransfer();
       // Keep the last roster the host gave rather than blanking the pane.
       if (!lastOnlineMembers.length) drawOnlineMembers([], 'Online members unavailable.');
@@ -8992,7 +8999,9 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
     return;
   }
   if (guest) rememberJoinedGuest(guest);
+  voiceStatusKnown = false;
   store = current;
+  renderUpdate();
   scopeFavorites(current.p);
   media = new RoomMedia(current, who.member_id, $('room-media'), (e) => handleError(e, current));
   emojiCache = new CustomEmojiCache(current);
@@ -9003,6 +9012,7 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
     await refreshing;
     return store === current ? await refresh() : 'ok';
   }, media);
+  settings.updateWindows = updateWindows;
   settings.onExtrasChanged = async () => {
     await refreshExtras(current);
     if (store === current) renderFeed().catch(() => {});
@@ -9115,6 +9125,7 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
     view => media.rooms.get(view.channel)?.gameReports && media.game?.view === view ? media.game.peer.pc : null);
   share.onStopReporting = media.reportQuality.stop;
   share.onStateChange = () => {
+    renderUpdate();
     if (store === current) {
       const live = !!share.active?.live;
       if (live && share.active.metrics) {
@@ -10660,7 +10671,7 @@ installShortcuts({
   skip: (_id, e) => !!desktopKeyFor(e),
 });
 paintHints();
-window.addEventListener('noise:keybinds', () => { paintHints(); media?.drawStage?.(); });
+window.addEventListener('noise:keybinds', () => { paintHints(); syncNavFold(); media?.drawStage?.(); });
 // Noise for Windows (WebView2) injects `window.__noiseDesktop`; browsers see none of this.
 if (window.__noiseDesktop) {
   const openLauncher = () => {
@@ -10734,6 +10745,7 @@ window.addEventListener('offline', () => {
   syncInviteRows();
   offlineEpoch++;
   remoteVoice = null;
+  voiceStatusKnown = false;
   drawVoiceTransfer();
   if (media) media.handleOffline();
   else share?.stop();
@@ -10780,6 +10792,15 @@ document.addEventListener('visibilitychange', () => {
     if (!eventLoopCancel) startEventLoop(store);
   }
 });
+function updateIdle() {
+  return !pageHidden && !media?.call && !remoteVoice && !share?.active && !media?.watching?.size
+    && (!store || (voiceStatusKnown && !sessionLocked));
+}
+setUpdateGuard(updateIdle, async () => {
+  const current = store;
+  return !current || (await refreshOnline(current, null, true) === 'ok' && current === store && updateIdle());
+});
+
 loginScreen();
 function readInviteFromLocation() {
   if (!location.hash) return;

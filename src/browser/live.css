@@ -4544,6 +4544,7 @@ dialog.palette.top-tight .pal-scope-name { display: none; }
 .pal-scope > svg.i { flex: none; color: var(--fg2); }
 .pal-scope-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pal-scope:hover { background: var(--bg3); }
+body[data-shortcut-hints="on"] :is(.pal-close, .pal-more) > svg { display: none; }
 .pal-close { flex: none; cursor: pointer; position: relative; }
 /* Results scroll up and down only: a row too wide for a pinch-zoomed card
    is cut at the card's edge, never a sideways scrollbar over the rows. */
@@ -5152,8 +5153,8 @@ html[data-input="pointer"] :is(.voice-stage, .media-tile, .voice-participant):fo
 
 
 /* Preserve keyboard navigation and the dedicated key reference. */
-body:not([data-shortcut-hints="on"]) :is(.kbd, .esc-label, [data-shortcut], .pal-kbd, .pal-keys, .comp .hint):not(:is(#keybinds-page, #shortcut-sheet, .shortcut-sheet) *) {
-  display: none;
+body:not([data-shortcut-hints="on"]) :is(kbd, .kbd, .esc-label, [data-shortcut], .pal-kbd, .pal-keys, .pal-move, .pal-only, .comp .hint, .delete-tip, .ptt-hint, .edit-hint, .cx-k, .cx-k + .dv, .rfoot, .shortcut-hint):not(:is(#keybinds-page, #shortcut-sheet, .shortcut-sheet) *) {
+  display: none !important;
 }
 html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="off"] *::after {
   transition-duration: 0s !important;

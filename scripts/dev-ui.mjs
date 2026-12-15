@@ -549,6 +549,16 @@ function startProxy(port, getUpstream, fixture, worker = { enabled: false, salt:
       }
       // Any `?`, an empty query too, goes to the host, which refuses it.
       const query = req.url.includes('?');
+      // The local shell has its own salted version. Forwarding this check
+      // to the binary would offer a reload on every development page.
+      if (url.pathname === '/client/version.json' && !query && (req.method === 'GET' || req.method === 'HEAD')) {
+        const { version:build } = await shellBuild(table, worker);
+        const cargo = await fsp.readFile(path.join(ROOT, 'Cargo.toml'), 'utf8');
+        const windows = [/^version\s*=\s*"([^"]+)"/m, /^desktop_prerelease\s*=\s*"([^"]*)"/m]
+          .map(re => re.exec(cargo)?.[1]).filter(Boolean).join('-');
+        res.writeHead(200, {...BASE_HEADERS, 'cache-control':'no-store', 'content-type':'application/json; charset=utf-8'});
+        return res.end(req.method === 'HEAD' ? undefined : JSON.stringify({build, windows}));
+      }
       if (url.pathname === '/client/sw.js' && !query && (req.method === 'GET' || req.method === 'HEAD')) {
         worker.onAsset?.(url.pathname, req);
         const script = worker.enabled ? (await shellBuild(table, worker)).worker : RETIRE_WORKER;

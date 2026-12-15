@@ -394,6 +394,17 @@ fn events_wait_is_recognized_with_or_without_the_byte_prefilter() {
 }
 
 #[test]
+fn version_check_is_unversioned_and_matches_the_served_shell() {
+    let (mime, data, _, immutable) = client_file("/client/version.json", false).unwrap();
+    assert!(mime.starts_with("application/json") && !immutable);
+    let info: serde_json::Value = serde_json::from_slice(data).unwrap();
+    assert_eq!(info["build"], build().version);
+    assert_eq!(info["windows"], env!("NOISE_DESKTOP_VERSION"));
+    assert!(client_file(&format!("/client/v/{}/client/version.json", build().version), false).is_none());
+    assert!(!std::str::from_utf8(&build().worker).unwrap().lines().next().unwrap().contains("/client/version.json"));
+}
+
+#[test]
 fn the_hooked_page_names_its_build_and_its_worker_installs() {
     let version = &build().version;
     let page = std::str::from_utf8(&build().hooked_page).unwrap();

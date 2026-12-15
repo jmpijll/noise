@@ -30,7 +30,7 @@
 //           keywords?: '', suggest?: true, run() }
 import { icon } from './icons.mjs';
 import * as Keys from './shortcuts.mjs';
-import { el, kbd } from './dom.mjs';
+import { el, kbd, hintTitle } from './dom.mjs';
 
 // ------------------------------------------------------------ matching
 const WORD_EDGE = /[\s\-_./#@:·,()'’]/;
@@ -287,7 +287,9 @@ export class Palette {
     // The palette's Tab cycle is the box and Close: Shift Tab from the box,
     // or Tab when there is nothing to complete (always on a phone), goes to
     // Close, and Tab or Shift Tab there comes back.
-    const close = this.closeButton = el('button', 'kbd pal-close', 'Esc');
+    const close = this.closeButton = el('button', 'pal-close icon-button');
+    close.append(kbd('Esc'), icon('x', 0, 'xs'));
+    close.setAttribute('aria-keyshortcuts', 'Escape');
     close.type = 'button';
     close.setAttribute('aria-label', 'Close the palette');
     close.onclick = () => this.close();
@@ -875,7 +877,7 @@ export class Palette {
       right.setAttribute('aria-label', 'Actions for ' + this.scopeName(item));
       right.title = 'Actions for ' + this.scopeName(item);
       const what = el('span', 'pal-does', 'actions for ' + this.scopeName(item));
-      right.append(kbd('→'), ' ', what);
+      right.append(kbd('→'), icon('more', 0, 'xs'), ' ', what);
       right.onclick = () => { this.enterScope(item); this.input.focus({ preventScroll: true }); };
       buttons.push(right);
     }
@@ -887,7 +889,7 @@ export class Palette {
       back.setAttribute('aria-controls', 'palette-list');
       back.setAttribute('aria-label', 'Back to results');
       back.title = 'Back to results';
-      back.append(kbd('←'), ' ', el('span', 'pal-lbl', 'back'));
+      back.append(kbd('←'), icon('left', 0, 'xs'), ' ', el('span', 'pal-lbl', 'back'));
       back.onclick = () => { this.leaveScope(); this.input.focus({ preventScroll: true }); };
       buttons.push(back);
     }
@@ -1057,7 +1059,7 @@ export class ShortcutSheet {
     const close = el('button', 'icon-button sheet-close');
     close.type = 'button';
     close.setAttribute('aria-label', 'Close shortcuts');
-    close.title = 'Close (Esc)';
+    hintTitle(close, 'Close', 'Esc');
     close.append(icon('x', 0, 'xs'));
     close.onclick = () => d.close();
     head.append(title, close);

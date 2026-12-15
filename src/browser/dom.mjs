@@ -40,6 +40,14 @@ export function textElIf(tag, text = '', className = '') {
 /** A key cap: <span class="kbd">Ctrl</span>. */
 export const kbd = (text) => el('span', 'kbd', text);
 
+// Dynamic controls use the same attributes as the static buttons so
+// themes.js can repaint their titles immediately when hints are toggled.
+export function hintTitle(control, title, key) {
+  control.dataset.hintTitle = title;
+  control.dataset.hintKey = key;
+  control.title = document.body.dataset.shortcutHints === 'on' ? title + ' (' + key + ')' : title;
+}
+
 // ------------------------------------------------------------ popovers
 /** A length token from :root (--pop-edge, --pop-gap) in pixels. */
 export const cssPx = (name, fallback) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name)) || fallback;

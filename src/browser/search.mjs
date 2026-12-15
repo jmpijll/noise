@@ -29,7 +29,7 @@
 // time: changes meanwhile apply to its reply when it comes and ask for one
 // more run after it.
 import { icon } from './icons.mjs';
-import { elIf as el, kbd } from './dom.mjs';
+import { elIf as el, kbd, hintTitle } from './dom.mjs';
 import { fenceLine, parseMarkdown, visibleLinks } from './chat.mjs';
 
 const KINDS = ['from', 'in', 'has', 'during'];
@@ -662,7 +662,7 @@ export class MessageSearch {
     this.orderBtn.onclick = () => { this.order = this.order === 'newest' ? 'oldest' : 'newest'; this.run(); };
     const closeBtn = button('icon-button res-close', 'Close search');
     closeBtn.dataset.ctl = 'search:close';
-    closeBtn.title = 'Close search (Esc)';
+    hintTitle(closeBtn, 'Close search', 'Esc');
     closeBtn.append(icon('x', 0, 's'));
     closeBtn.onclick = () => this.close(false);
     head.append(this.count, this.orderBtn, closeBtn);

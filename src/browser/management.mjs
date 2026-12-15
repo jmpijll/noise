@@ -12,7 +12,7 @@
 // but disabled, with the reason in its tooltip (never just missing), and the
 // host's refusal shows inline where the action was asked for.
 import { icon } from './icons.mjs';
-import { textElIf as el } from './dom.mjs';
+import { textElIf as el, hintTitle } from './dom.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -393,7 +393,9 @@ export function createManagement(ctx) {
       const name = el('span', role.is_everyone ? '@everyone' : role.name, 'role-name');
       const count = el('small', role.is_everyone ? 'all' : String(role.member_ids?.length || 0), 'role-count tabular');
       li.append(grip, roleDot(role), name, count);
-      li.title = role.is_everyone ? 'Every member has this role' : movable(role) ? 'Drag to reorder (Alt ↑ / Alt ↓)' : (roleBlock(role) || '');
+      if (role.is_everyone) li.title = 'Every member has this role';
+      else if (movable(role)) hintTitle(li, 'Drag to reorder', 'Alt ↑ / Alt ↓');
+      else li.title = roleBlock(role) || '';
       li.setAttribute('aria-label', (role.is_everyone ? '@everyone' : role.name) + ', ' + (role.is_everyone ? 'every member' : (role.member_ids?.length || 0) + ' members') + (role.builtin ? ', built in' : ''));
       li.onclick = () => { rolesView.selected = role.role_id; drawRoles(list); rail.isConnected && rolesView.root.querySelector('.role-row[aria-selected=true]')?.focus(); };
       li.onkeydown = (e) => {

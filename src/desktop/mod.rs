@@ -145,6 +145,8 @@ const BRIDGE_JS: &str = r#"(function () {
     captureHotkey: (opts) => gesture('captureHotkey', opts || {}, 'Start key capture from a click'),
     cancelCaptureHotkey: () => invoke('cancelCapturePttKey'),
     checkUpdates: () => invoke('checkUpdates'),
+    prepareUpdate: (version) => gesture('prepareUpdate', { version }, 'Update Noise from a click'),
+    installUpdate: (version) => invoke('installUpdate', { version }),
     openExternal: (url) => gesture('openExternal', { url }, 'Open links from a click'),
     reachabilityProbe: (accepted) => invoke('reachabilityProbe', accepted),
     reportGameOverlay: (payload) => {
@@ -370,6 +372,7 @@ pub fn run() {
         }
     };
 
+    updater::install::cleanup(&config::app_data_dir().join("updates"));
     let mut config = DesktopConfig::load();
     let cli_target = args.into_iter().find_map(|a| normalize_server_url(&a));
     if let Some((url, name)) = cli_target {
@@ -1899,6 +1902,53 @@ fn handle_ipc(
                 reply(pages, true, &json!(true));
             }
         }
+        "prepareUpdate" | "installUpdate" => {
+            let version = msg.payload.get("version").and_then(Value::as_str).unwrap_or("");
+            if pages.servers.shown() != page || !is_foreground_window(window)
+                || !shared_cfg.lock().unwrap().is_saved_server_origin(&page_url)
+                || config::url_origin(origin_url) != config::url_origin(&page_url)
+                || doc.is_none_or(str::is_empty) || !updater::install::allowed(version, VERSION)
+            {
+                reply(pages, false, &json!("Open the current server to update to a newer Windows version."));
+                return Vec::new();
+            }
+            if pages.servers.voice().is_some() || streaming.active_share_title().is_some() {
+                reply(pages, false, &json!("Finish your call or share before updating."));
+                return Vec::new();
+            }
+            let Some(guard) = try_begin_update_check() else {
+                reply(pages, false, &json!("An update check is already running"));
+                return Vec::new();
+            };
+            if msg.cmd == "installUpdate" {
+                if updater::install::launch(version, doc_gen, doc.unwrap_or_default()).is_err() {
+                    reply(pages, false, &json!("Setup could not be verified or started. Please try again."));
+                } else {
+                    reply(pages, true, &json!(true));
+                    let _ = proxy.send_event(UserEvent::TrayExit);
+                }
+                return Vec::new();
+            }
+            // Web content cannot authorize an executable. Ask in a native
+            // dialog and bind that one approval to this version and document.
+            if !confirm_windows_update(native_hwnd(window.hwnd()), version) {
+                reply(pages, true, &json!(false));
+                return Vec::new();
+            }
+            let id = msg.id;
+            let version = version.to_owned();
+            let doc_token = msg.doc.clone();
+            let proxy_bg = proxy.clone();
+            let spawned = std::thread::Builder::new().name("noise-update-download".into()).spawn(move || {
+                let ok = updater::install::prepare(version, doc_gen, doc_token.clone().unwrap_or_default()).is_ok();
+                let value = if ok { json!(true) } else { json!("Could not download and verify the official release. Check Settings for other downloads.") };
+                drop(guard);
+                let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
+            });
+            if spawned.is_err() {
+                reply(pages, false, &json!("Unable to start the update."));
+            }
+        }
         "checkUpdates" => {
             let Some(guard) = try_begin_update_check() else {
                 reply(pages, false, &json!("An update check is already running"));
@@ -2423,6 +2473,16 @@ impl Drop for UpdateCheckGuard {
     fn drop(&mut self) {
         UPDATE_CHECK_RUNNING.store(false, Ordering::SeqCst);
     }
+}
+
+fn confirm_windows_update(hwnd: windows::Win32::Foundation::HWND, version: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
+    use windows::core::{PCWSTR, w};
+    let text: Vec<u16> = format!(
+        "Download and install Noise {version} from the official GitHub release?\n\nNoise will close after the download. Reopen it from Start when Setup finishes.\0"
+    ).encode_utf16().collect();
+    // SAFETY: the owner window and NUL-terminated prompt live through the modal call.
+    unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Update Noise for Windows"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES }
 }
 
 fn try_begin_update_check() -> Option<UpdateCheckGuard> {
