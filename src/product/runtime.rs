@@ -202,18 +202,15 @@ impl Product {
         });
     }
 
-    pub(super) fn evict_member_media(&self, member: i64) {
-        let peers: Vec<_> = self
-            .live
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|p| p.member == member)
+    // A transfer invalidates the old microphone. Leave independent video
+    // and watch connections on the other devices alone.
+    pub(super) fn close_member_mics(&self, member: i64) {
+        let peers: Vec<_> = self.live.lock().unwrap().values()
+            .filter(|p| p.member == member && voice_preview::is_open_mic(p))
             .cloned()
             .collect();
         for peer in peers {
-            peer.connection
-                .close(4u8.into(), b"active on another device");
+            peer.connection.close(4u8.into(), b"voice moved");
         }
     }
 

@@ -2,6 +2,15 @@ use anyhow::{Result, bail, ensure};
 use mini_cuda::{CUcontext, CUresult, DriverApi};
 use std::ptr;
 
+/// A helper can exit inside a driver call, before an error can be returned.
+/// Only emit fixed stage names in explicitly instrumented test processes.
+pub(super) fn startup_stage(name: &'static str) {
+    if std::env::var("NOISE_TEST_ENCODER_STAGES").as_deref() == Ok("1") {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "encoder_stage={name}");
+    }
+}
+
 pub(super) fn check(code: CUresult, operation: &str) -> Result<()> {
     if code == CUresult::CUDA_SUCCESS {
         return Ok(());
@@ -15,6 +24,7 @@ pub(super) fn check(code: CUresult, operation: &str) -> Result<()> {
 /// Windows DXGI identifier for the same CUDA ordinal used by the encoder.
 #[cfg(feature = "windows-capture")]
 pub(crate) fn adapter_luid() -> Result<i64> {
+    startup_stage("cuda_adapter_lookup");
     let api = mini_cuda::require_driver()?;
     let mut device = 0;
     let mut luid = [0; 8];
@@ -38,6 +48,7 @@ pub(super) struct Primary {
 
 impl Primary {
     pub(super) fn retain() -> Result<Self> {
+        startup_stage("cuda_load");
         let api = mini_cuda::require_driver()?;
         ensure!(
             api.cuDevicePrimaryCtxRelease_v2.is_some(),
@@ -47,8 +58,10 @@ impl Primary {
         let mut handle = ptr::null_mut();
         // The driver writes one scalar or handle into each out parameter.
         unsafe {
+            startup_stage("cuda_init");
             check((api.cuInit)(0), "cuInit")?;
             check((api.cuDeviceGet)(&mut device, 0), "cuDeviceGet")?;
+            startup_stage("cuda_retain");
             check(
                 (api.cuDevicePrimaryCtxRetain)(&mut handle, device),
                 "cuDevicePrimaryCtxRetain",

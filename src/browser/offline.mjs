@@ -120,6 +120,7 @@ async function transport(gate, token, area, command, pin, { cancel = null, keepa
   if (area === 'history' && command?.op === 'download_file') return fileTransport(token, command, pin, cancel);
   const background =
     area === 'events' ||
+    (area === 'streaming' && command.op === 'report_quality') ||
     (area === 'history' && ['sync', 'upload_chunk', 'download_chunk', 'download_file'].includes(command.op));
   const response = await fetch('/api/v1/request', {
     method: 'POST',

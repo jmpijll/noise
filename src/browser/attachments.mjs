@@ -1,4 +1,37 @@
+import { videoType } from './chat-video.mjs';
+
 const images = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/avif', 'image/gif']);
+
+// Like a native paste, take one file per item before considering text.
+// Chromium often provides the same screenshot as PNG, HTML and a URL.
+export async function readChatClipboard(clipboard) {
+  const files = [];
+  let text = '';
+  try {
+    for (const item of await clipboard.read()) {
+      const type = item.types.find(t => images.has(t) || videoType({ type: t }));
+      if (type) {
+        const blob = await item.getType(type);
+        const ext = type.split('/')[1].replace('quicktime', 'mov').replace('x-matroska', 'mkv');
+        files.push(blob instanceof File ? blob : new File([blob], 'clipboard-' + (files.length + 1) + '.' + ext, { type }));
+      } else {
+        // Preserve actual Files when a browser exposes them. Never invent
+        // attachments from the HTML/RTF alternatives of a text selection.
+        for (const t of item.types) {
+          if (t.startsWith('text/')) continue;
+          const file = await item.getType(t);
+          if (file instanceof File) { files.push(file); break; }
+        }
+        if (!files.length && item.types.includes('text/plain'))
+          text += await (await item.getType('text/plain')).text();
+      }
+    }
+  } catch {
+    if (files.length) throw new Error('incomplete clipboard');
+  }
+  if (files.length) return { files };
+  return { text: text || await clipboard.readText() };
+}
 // A file that is not an image downloads by itself once on screen only up to
 // this size (rc.3 PERF-04; offline.mjs FILE_AUTO_BYTES is the same limit for
 // the backfill); a bigger one waits for its Download button.
@@ -107,6 +140,24 @@ export class AttachmentList {
       else this.placeholder(row, file, name, key, onPreview, box, fetch);
       return row;
     }
+    const videoMime = !remove && videoType(file);
+    if (videoMime) row.videoKey = key;
+    if (videoMime && blob) {
+      row.classList.add('attachment-video');
+      const player = document.createElement('video');
+      player.controls = true;
+      player.playsInline = true;
+      player.preload = 'metadata';
+      player.setAttribute('aria-label', name);
+      player.onerror = () => {
+        const hint = document.createElement('span');
+        hint.className = 'video-unavailable';
+        hint.textContent = 'Can’t play here. Download the file below.';
+        player.replaceWith(hint);
+      };
+      player.src = this.url(blob.slice(0, blob.size, videoMime), key == null ? null : 'video|' + key);
+      row.append(player);
+    }
     const isImage = !!(blob && inlineImage);
     const downloadUrl = !remove && blob ? this.url(blob.slice(0, blob.size, 'application/octet-stream'), key == null ? null : 'dl|' + key) : null;
     if (isImage) {
@@ -139,12 +190,13 @@ export class AttachmentList {
         state.className = 'attachment-state';
         state.setAttribute('role', 'status');
         meta.append(state);
-        this.follow(row, state, file, name, key, fetch, (got, save) => {
+        this.follow(row, state, file, name, key, fetch, (got, save, play) => {
           const fresh = this.row({ ...file, blob: got }, { pending, onPreview, key });
           row.replaceWith(fresh);
           // Asked for with Download: saved as well.
           if (save) fresh.querySelector('a[download]')?.click();
-        }, { auto: !(size > AUTO_FILE_BYTES), save: true });
+          if (play) fresh.querySelector('video')?.play().catch(() => {});
+        }, { auto: !(size > AUTO_FILE_BYTES), save: true, video: !!videoMime });
       }
     }
     if (remove) {
@@ -210,7 +262,7 @@ export class AttachmentList {
   // its button (`label`). `save`: that button saves the file too, also when
   // its row was drawn again meanwhile (an edit, a reaction, the feed's
   // window moving on), unless the list was cleared since.
-  follow(el, state, file, name, key, fetch, landed, { auto = true, save = false, label = 'Download' } = {}) {
+  follow(el, state, file, name, key, fetch, landed, { auto = true, save = false, label = 'Download', video = false } = {}) {
     const row = el.closest?.('.attachment') ?? el;
     const loading = () => {
       // The shimmer says "coming"; a file waiting for its button, or for the
@@ -233,14 +285,21 @@ export class AttachmentList {
         get.className = 'attachment-retry attachment-fetch';
         get.textContent = label;
         get.setAttribute('aria-label', label + ' ' + name);
-        get.onclick = (e) => { e.stopPropagation(); run(true); };
+        get.onclick = (e) => { e.stopPropagation(); run(save); };
+        if (video) {
+          const play = get.cloneNode();
+          play.textContent = 'Play';
+          play.setAttribute('aria-label', 'Play ' + name);
+          play.onclick = (e) => { e.stopPropagation(); run(false); };
+          state.append(play);
+        }
         state.append(get);
         state.removeAttribute('aria-label');
       };
-      const run = (asked) => {
+      const run = (download) => {
         const generation = this.generation;
-        const orphan = asked && save ? (got) => { if (generation === this.generation) this.save(got, name); } : null;
-        this.fetchInto(el, state, name, key, fetch, loading, (got) => landed(got, asked && save), orphan);
+        const orphan = download ? (got) => { if (generation === this.generation) this.save(got, name); } : null;
+        this.fetchInto(el, state, name, key, fetch, loading, (got) => landed(got, download, video && !download), orphan);
       };
       ask();
       return;
@@ -259,7 +318,7 @@ export class AttachmentList {
     const generation = this.generation;
     const run = () => {
       loading();
-      fetch().then((got) => {
+      Promise.resolve().then(fetch).then((got) => {
         if (!got) throw new Error('unavailable');
         // The list was cleared meanwhile (channel left, signed out): the
         // bytes belong to nobody now.
@@ -267,8 +326,8 @@ export class AttachmentList {
         if (key != null) this.fetched.set(key, got);
         if (el.isConnected) landed(got);
         else orphan?.(got);
-      }, (error) => {
-        if (!el.isConnected) return;
+      }).catch((error) => {
+        if (generation !== this.generation || !el.isConnected) return;
         const box = el.closest('.attachment') ?? row;
         box.classList.remove('is-loading');
         box.classList.add('is-failed');

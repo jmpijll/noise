@@ -17,7 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const TICK_STRIDE = 1500; // RTP stamp = track + 1500 * tick (90 kHz / 60 fps)
-export const TICKS = 18000;
+export const TICKS = 720 * 60; // longest pre-encoded replay at 60 fps
 export const LATE_US = 75000;
 export const GAP_MS = 250;
 const CALLBACK = 'scheduled replay to video callback ';
@@ -28,6 +28,7 @@ export function schedule({ startMs, endMs, epochUs }, track) {
   const out = new Map();
   for (let i = 0; i < TICKS; i++) {
     const due = epochUs + Math.floor(i * 1000000 / 60);
+    if (due >= endMs * 1000) break;
     if (startMs * 1000 <= due && due < (endMs - 75) * 1000) out.set(track + TICK_STRIDE * i, due);
   }
   return out;

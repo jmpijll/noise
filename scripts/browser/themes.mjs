@@ -873,10 +873,12 @@ const STREAMING_STATES = [
   {
     name: 'golive',
     sizes: [[1440, 900], [390, 844]],
-    targets: () => ['.share-presets', '.grant-warning', '.source-filter input'],
+    targets: () => ['.share-presets', '.grant-warning', '.stream-sheet .submit'],
     async setup(app) {
+      await app.eval("if (!document.querySelector('#share-details-on').checked) document.querySelector('#share-details-on').click()");
       await streamingShot(app, 'golive');
-      await app.eval("document.querySelector('.grant-warning')?.scrollIntoView({ block: 'nearest' })");
+      // Frame the presets, diagnostic warning and action together on narrow screens.
+      await app.eval("document.querySelector('.stream-sheet .submit').scrollIntoView({ block: 'nearest' })");
     },
   },
   {

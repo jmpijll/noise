@@ -22,13 +22,26 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use mini_cuda::CUstream;
-use mini_nvcodec::guids::{NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_CODEC_AV1_GUID};
+use mini_nvcodec::guids::{
+    NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID,
+    NV_ENC_CODEC_HEVC_GUID, NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID,
+};
 use mini_nvcodec::nvenc_sys::*;
 use mini_nvcodec::{API_VERSION_LADDER, NvencApi, NvencApiVersion, NvencStatusCode};
 
-use super::super::cuda::Primary;
+use super::super::cuda::{Primary, startup_stage};
 use super::surface::{self, CudaInput, InputPathPreference, MappedInput};
-use super::{EncodeTiming, EncoderConfig, EncoderPreset, HdrBlockProfile, InputFormat, InputPath};
+use super::{EncodeTiming, EncoderConfig, EncoderPreset, HdrBlockProfile, InputFormat, InputPath, NativeCodec};
+
+impl NativeCodec {
+    fn guid(self) -> GUID {
+        match self {
+            Self::Av1 => NV_ENC_CODEC_AV1_GUID,
+            Self::Hevc => NV_ENC_CODEC_HEVC_GUID,
+            Self::H264 => NV_ENC_CODEC_H264_GUID,
+        }
+    }
+}
 
 enum InputBackend {
     None,
@@ -57,6 +70,8 @@ impl OpenError {
 }
 
 pub(super) struct Session {
+    pub(super) codec: NativeCodec,
+    pub(super) minimum_size: (u32, u32),
     // Function pointers from the exact API version accepted by this session.
     api: Box<NV_ENCODE_API_FUNCTION_LIST>,
     primary: Primary,
@@ -78,6 +93,7 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn open(
         config: &EncoderConfig,
+        codec: NativeCodec,
         format: InputFormat,
         input_pref: InputPathPreference,
         preset: EncoderPreset,
@@ -86,12 +102,17 @@ impl Session {
         let precise_hdr = profile.is_some();
         let primary = Primary::retain().map_err(OpenError::Fatal)?;
         let (encoder, rung, api) = {
+            startup_stage("cuda_enter");
             let _current = primary.enter().map_err(OpenError::Fatal)?;
+            startup_stage("nvenc_load");
             let nvenc = mini_nvcodec::require_nvenc().map_err(|e| OpenError::Fatal(e.into()))?;
+            startup_stage("nvenc_session");
             open_session(nvenc, primary.handle.cast()).map_err(OpenError::Fatal)?
         };
         // From here on, `Drop` cleans up whatever has been created.
         let mut session = Session {
+            codec,
+            minimum_size: (2, 2),
             api,
             primary,
             rung,
@@ -108,15 +129,18 @@ impl Session {
             frame_index: 0,
             last_timing: EncodeTiming::default(),
         };
+        startup_stage("nvenc_caps");
         let _current = session.primary.enter().map_err(OpenError::Fatal)?;
-        session.require_av1().map_err(OpenError::Fatal)?;
-        session.check_av1_caps(config).map_err(OpenError::Fatal)?;
+        session.require_codec().map_err(OpenError::Fatal)?;
+        session.check_caps(config).map_err(OpenError::Fatal)?;
         let stage_err = if precise_hdr {
             OpenError::HdrPrecision
         } else {
             OpenError::Fatal
         };
+        startup_stage("nvenc_configure");
         session.configure(config, false).map_err(stage_err)?;
+        startup_stage("nvenc_buffers");
         session.create_buffers(input_pref).map_err(stage_err)?;
         if let Some(profile) = profile {
             if !matches!(session.input, InputBackend::Cuda(_)) {
@@ -204,7 +228,7 @@ impl Session {
                 .nvEncGetEncodePresetConfigEx
                 .context("driver lacks nvEncGetEncodePresetConfigEx")?(
                 self.encoder,
-                NV_ENC_CODEC_AV1_GUID,
+                self.codec.guid(),
                 preset_guid,
                 tuning,
                 &mut *preset,
@@ -213,7 +237,7 @@ impl Session {
         self.check(status, "nvEncGetEncodePresetConfigEx")?;
 
         let mut encode_config: Box<NV_ENC_CONFIG> = Box::new(preset.presetCfg);
-        apply_config(&mut encode_config, config, self.format, self.rung);
+        apply_config(&mut encode_config, config, self.codec, self.format, self.rung);
         if self.precise_hdr() {
             let rc = &mut encode_config.rcParams;
             rc.qpMapMode = NV_ENC_QP_MAP_MODE::DELTA;
@@ -231,7 +255,7 @@ impl Session {
         // SAFETY: zero is valid; required fields set below.
         let mut init: Box<NV_ENC_INITIALIZE_PARAMS> = Box::new(unsafe { std::mem::zeroed() });
         init.version = self.rung.initialize_params_ver();
-        init.encodeGUID = NV_ENC_CODEC_AV1_GUID;
+        init.encodeGUID = self.codec.guid();
         init.presetGUID = preset_guid;
         init.encodeWidth = config.width;
         init.encodeHeight = config.height;
@@ -274,7 +298,7 @@ impl Session {
         }
     }
 
-    fn require_av1(&self) -> Result<()> {
+    fn require_codec(&self) -> Result<()> {
         let mut count = 0u32;
         // SAFETY: valid session, out-parameter.
         let status = unsafe {
@@ -308,13 +332,13 @@ impl Session {
         };
         self.check(status, "nvEncGetEncodeGUIDs")?;
         guids.truncate(written as usize);
-        if !guids.contains(&NV_ENC_CODEC_AV1_GUID) {
-            bail!("this NVIDIA GPU has no AV1 encoder (needs Ada Lovelace or newer)");
+        if !guids.contains(&self.codec.guid()) {
+            bail!("this NVIDIA GPU has no {} encoder", self.codec.media().name());
         }
         Ok(())
     }
 
-    fn query_av1_cap(&self, cap: NV_ENC_CAPS) -> Result<c_int> {
+    fn query_cap(&self, cap: NV_ENC_CAPS) -> Result<c_int> {
         // SAFETY: zero is valid; `version` and `capsToQuery` set below.
         let mut param: NV_ENC_CAPS_PARAM = unsafe { std::mem::zeroed() };
         param.version = self.rung.caps_param_ver();
@@ -326,7 +350,7 @@ impl Session {
                 .nvEncGetEncodeCaps
                 .context("driver lacks nvEncGetEncodeCaps")?(
                 self.encoder,
-                NV_ENC_CODEC_AV1_GUID,
+                self.codec.guid(),
                 &mut param,
                 &mut value,
             )
@@ -343,7 +367,7 @@ impl Session {
                 .nvEncGetInputFormatCount
                 .context("driver lacks nvEncGetInputFormatCount")?(
                 self.encoder,
-                NV_ENC_CODEC_AV1_GUID,
+                self.codec.guid(),
                 &mut count,
             )
         };
@@ -356,7 +380,7 @@ impl Session {
                 .nvEncGetInputFormats
                 .context("driver lacks nvEncGetInputFormats")?(
                 self.encoder,
-                NV_ENC_CODEC_AV1_GUID,
+                self.codec.guid(),
                 formats.as_mut_ptr(),
                 count,
                 &mut written,
@@ -366,54 +390,56 @@ impl Session {
         formats.truncate(written as usize);
         ensure!(
             formats.contains(&expected),
-            "this NVIDIA GPU AV1 encoder does not accept {} input buffers ({expected:?})",
+            "this NVIDIA GPU encoder does not accept {} input buffers ({expected:?})",
             self.format.name()
         );
         Ok(())
     }
 
-    fn check_av1_caps(&self, config: &EncoderConfig) -> Result<()> {
-        // Check hardware AV1 dimension bounds when reported by the driver.
-        if let Ok(min_w) = self.query_av1_cap(NV_ENC_CAPS::WIDTH_MIN)
+    fn check_caps(&mut self, config: &EncoderConfig) -> Result<()> {
+        // Check hardware dimension bounds when reported by the driver.
+        if let Ok(min_w) = self.query_cap(NV_ENC_CAPS::WIDTH_MIN)
             && min_w > 0
         {
+            self.minimum_size.0 = (min_w as u32).max(2);
             ensure!(
                 config.width >= min_w as u32,
-                "AV1 NVENC minimum width is {min_w}, got {}",
+                "NVENC minimum width is {min_w}, got {}",
                 config.width
             );
         }
-        if let Ok(max_w) = self.query_av1_cap(NV_ENC_CAPS::WIDTH_MAX)
+        if let Ok(max_w) = self.query_cap(NV_ENC_CAPS::WIDTH_MAX)
             && max_w > 0
         {
             ensure!(
                 config.width <= max_w as u32,
-                "AV1 NVENC maximum width is {max_w}, got {}",
+                "NVENC maximum width is {max_w}, got {}",
                 config.width
             );
         }
-        if let Ok(min_h) = self.query_av1_cap(NV_ENC_CAPS::HEIGHT_MIN)
+        if let Ok(min_h) = self.query_cap(NV_ENC_CAPS::HEIGHT_MIN)
             && min_h > 0
         {
+            self.minimum_size.1 = (min_h as u32).max(2);
             ensure!(
                 config.height >= min_h as u32,
-                "AV1 NVENC minimum height is {min_h}, got {}",
+                "NVENC minimum height is {min_h}, got {}",
                 config.height
             );
         }
-        if let Ok(max_h) = self.query_av1_cap(NV_ENC_CAPS::HEIGHT_MAX)
+        if let Ok(max_h) = self.query_cap(NV_ENC_CAPS::HEIGHT_MAX)
             && max_h > 0
         {
             ensure!(
                 config.height <= max_h as u32,
-                "AV1 NVENC maximum height is {max_h}, got {}",
+                "NVENC maximum height is {max_h}, got {}",
                 config.height
             );
         }
 
         if self.format.is_10bit() {
             let support_10bit = self
-                .query_av1_cap(NV_ENC_CAPS::SUPPORT_10BIT_ENCODE)
+                .query_cap(NV_ENC_CAPS::SUPPORT_10BIT_ENCODE)
                 .context("querying AV1 10-bit NVENC capability")?;
             ensure!(
                 support_10bit != 0,
@@ -714,7 +740,7 @@ impl Session {
         let size = lock.bitstreamSizeInBytes as usize;
         let data = lock.bitstreamBufferPtr.cast::<u8>();
         let packet = if size == 0 {
-            Err(anyhow!("NVENC returned an empty AV1 packet"))
+            Err(anyhow!("NVENC returned an empty video packet"))
         } else if data.is_null() {
             Err(anyhow!("NVENC returned a null bitstream pointer"))
         } else {
@@ -860,6 +886,7 @@ unsafe fn copy_packed_to_pitched(
 fn apply_config(
     encode: &mut NV_ENC_CONFIG,
     config: &EncoderConfig,
+    codec: NativeCodec,
     format: InputFormat,
     rung: NvencApiVersion,
 ) {
@@ -868,7 +895,11 @@ fn apply_config(
     } else {
         config.gop
     };
-    encode.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+    encode.profileGUID = match codec {
+        NativeCodec::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
+        NativeCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+        NativeCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
+    };
     encode.gopLength = gop;
     encode.frameIntervalP = 1;
 
@@ -877,6 +908,12 @@ fn apply_config(
     rc.averageBitRate = config.bitrate();
     rc.maxBitRate = config.bitrate();
     rc.vbvBufferSize = config.vbv_bits();
+    // Busy 1440p60 AV1 overshot a steady 7.5 Mbps request after about
+    // a minute with just one frame of VBV. Leave a second frame of
+    // headroom while keeping the same initial credit and no lookahead.
+    if codec == NativeCodec::Av1 && !format.is_10bit() {
+        rc.vbvBufferSize = rc.vbvBufferSize.saturating_mul(2);
+    }
     rc.vbvInitialDelay = config.vbv_bits();
     rc.multiPass = if format.quarter_resolution_rate_analysis() {
         NV_ENC_MULTI_PASS::TWO_PASS_QUARTER_RESOLUTION
@@ -887,6 +924,54 @@ fn apply_config(
     rc.set_enableLookahead(0);
     rc.set_zeroReorderDelay(1);
 
+    // Preserve the driver's preset for the selected codec. Each IDR must
+    // carry its own parameter sets so viewers can join between GOPs.
+    let set_sdr = |vui: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS| {
+        vui.videoSignalTypePresentFlag = 1;
+        vui.videoFullRangeFlag = 0;
+        vui.colourDescriptionPresentFlag = 1;
+        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES::BT709;
+        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC::BT709;
+        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS::BT709;
+    };
+    match codec {
+        NativeCodec::H264 => {
+            // SAFETY: the preset was queried with the H.264 GUID.
+            let h = unsafe { &mut encode.encodeCodecConfig.h264Config };
+            h.idrPeriod = gop;
+            h.set_repeatSPSPPS(1);
+            h.set_disableSPSPPS(0);
+            h.set_enableIntraRefresh(0);
+            h.chromaFormatIDC = 1;
+            set_sdr(&mut h.h264VUIParameters);
+            // H.264 gained its bit-depth fields in SDK 13.0 (HEVC and AV1 in
+            // 12.2). On a 12.2 driver these offsets are `reserved1`, which
+            // must stay zero or the driver may reject the configuration.
+            if rung >= NvencApiVersion::V13_0 {
+                h.inputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_8;
+                h.outputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_8;
+            }
+            return;
+        }
+        NativeCodec::Hevc => {
+            // SAFETY: the preset was queried with the HEVC GUID.
+            let h = unsafe { &mut encode.encodeCodecConfig.hevcConfig };
+            h.idrPeriod = gop;
+            h.set_repeatSPSPPS(1);
+            h.set_disableSPSPPS(0);
+            h.set_enableIntraRefresh(0);
+            h.set_chromaFormatIDC(1);
+            set_sdr(&mut h.hevcVUIParameters);
+            if rung >= NvencApiVersion::V12_2 {
+                h.inputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_8;
+                h.outputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_8;
+            } else {
+                h.set_pixelBitDepthMinus8(0);
+            }
+            return;
+        }
+        NativeCodec::Av1 => {}
+    }
     // SAFETY: the session encodes AV1, so `av1Config` is the active member.
     let av1 = unsafe { &mut encode.encodeCodecConfig.av1Config };
     av1.idrPeriod = gop;
@@ -1006,7 +1091,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_is_cbr_one_frame_vbv_without_reordering() {
+    fn h26x_sdr_configuration_repeats_parameter_sets_across_driver_versions() {
+        let config = EncoderConfig { width: 640, height: 360, fps: 30, kbps: 1000, gop: 30 };
+        for rung in [
+            NvencApiVersion::V12_0,
+            NvencApiVersion::V12_2,
+            NvencApiVersion::V13_0,
+            NvencApiVersion::V13_1,
+        ] {
+            for codec in [NativeCodec::H264, NativeCodec::Hevc] {
+                // The bit-depth fields exist from 12.2 for HEVC but only
+                // from 13.0 for H.264; before that they are reserved zeros.
+                let depth_from = if codec == NativeCodec::H264 {
+                    NvencApiVersion::V13_0
+                } else {
+                    NvencApiVersion::V12_2
+                };
+                // SAFETY: zero is a valid starting value for the C preset.
+                let mut encode: NV_ENC_CONFIG = unsafe { std::mem::zeroed() };
+                apply_config(&mut encode, &config, codec, InputFormat::Nv12Bt709, rung);
+                assert_eq!(encode.frameIntervalP, 1);
+                assert_eq!(encode.rcParams.averageBitRate, 1_000_000);
+                assert_eq!(encode.rcParams.vbvBufferSize, config.vbv_bits());
+                assert_eq!(encode.rcParams.vbvInitialDelay, config.vbv_bits());
+                // SAFETY: access the member initialized for this codec.
+                let (vui, depth) = unsafe {
+                    if codec == NativeCodec::H264 {
+                        assert_eq!(encode.profileGUID, NV_ENC_H264_PROFILE_HIGH_GUID);
+                        let h = encode.encodeCodecConfig.h264Config;
+                        assert_eq!((h.idrPeriod, h.repeatSPSPPS(), h.disableSPSPPS()), (30, 1, 0));
+                        assert_eq!(h.inputBitDepth, h.outputBitDepth);
+                        (h.h264VUIParameters, h.outputBitDepth)
+                    } else {
+                        assert_eq!(encode.profileGUID, NV_ENC_HEVC_PROFILE_MAIN_GUID);
+                        let h = encode.encodeCodecConfig.hevcConfig;
+                        assert_eq!((h.idrPeriod, h.repeatSPSPPS(), h.disableSPSPPS()), (30, 1, 0));
+                        (h.hevcVUIParameters, h.outputBitDepth)
+                    }
+                };
+                assert_eq!(vui.colourMatrix, NV_ENC_VUI_MATRIX_COEFFS::BT709);
+                assert_eq!(vui.videoFullRangeFlag, 0);
+                assert_eq!(depth, if rung >= depth_from {
+                    NV_ENC_BIT_DEPTH::DEPTH_8
+                } else {
+                    NV_ENC_BIT_DEPTH::INVALID
+                }, "{codec:?} at {rung:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn av1_sdr_keeps_one_frame_initial_credit_and_two_frame_vbv_without_reordering() {
         let config = EncoderConfig {
             width: 1280,
             height: 720,
@@ -1019,6 +1154,7 @@ mod tests {
         apply_config(
             &mut encode,
             &config,
+            NativeCodec::Av1,
             InputFormat::Nv12Bt709,
             NvencApiVersion::V13_1,
         );
@@ -1027,7 +1163,8 @@ mod tests {
         assert_eq!(encode.rcParams.rateControlMode, NV_ENC_PARAMS_RC_MODE::CBR);
         assert_eq!(encode.rcParams.averageBitRate, 4_000_000);
         assert_eq!(encode.rcParams.maxBitRate, 4_000_000);
-        assert_eq!(encode.rcParams.vbvBufferSize, 67_000);
+        assert_eq!(encode.rcParams.vbvBufferSize, 134_000);
+        assert_eq!(encode.rcParams.vbvInitialDelay, 67_000);
         assert_eq!(encode.rcParams.zeroReorderDelay(), 1);
         assert_eq!(encode.rcParams.enableLookahead(), 0);
         let av1 = unsafe { encode.encodeCodecConfig.av1Config };
@@ -1049,6 +1186,7 @@ mod tests {
         apply_config(
             &mut legacy,
             &infinite,
+            NativeCodec::Av1,
             InputFormat::Nv12Bt709,
             NvencApiVersion::V12_0,
         );
@@ -1076,7 +1214,7 @@ mod tests {
             NvencApiVersion::V13_1,
         ] {
             let mut encode: NV_ENC_CONFIG = unsafe { std::mem::zeroed() };
-            apply_config(&mut encode, &config, InputFormat::P010Bt2020Pq, rung);
+            apply_config(&mut encode, &config, NativeCodec::Av1, InputFormat::P010Bt2020Pq, rung);
             assert_eq!(encode.profileGUID, NV_ENC_AV1_PROFILE_MAIN_GUID);
             assert_eq!(encode.rcParams.rateControlMode, NV_ENC_PARAMS_RC_MODE::CBR);
             let av1 = unsafe { encode.encodeCodecConfig.av1Config };
@@ -1100,7 +1238,7 @@ mod tests {
 
         for rung in [NvencApiVersion::V12_0, NvencApiVersion::V12_1] {
             let mut encode: NV_ENC_CONFIG = unsafe { std::mem::zeroed() };
-            apply_config(&mut encode, &config, InputFormat::P010Bt2020Pq, rung);
+            apply_config(&mut encode, &config, NativeCodec::Av1, InputFormat::P010Bt2020Pq, rung);
             assert_eq!(encode.profileGUID, NV_ENC_AV1_PROFILE_MAIN_GUID);
             let av1 = unsafe { encode.encodeCodecConfig.av1Config };
             assert_eq!(av1.colorPrimaries, NV_ENC_VUI_COLOR_PRIMARIES::BT2020);

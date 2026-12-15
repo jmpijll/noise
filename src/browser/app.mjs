@@ -7,9 +7,11 @@ import { NoiseOffline, unreachable } from '../offline.mjs';
 import { RoomMedia, syncRangeFill, streamTitle, serverMutedMark } from './room-media.mjs';
 import { formatDuration as spanText } from './voice-preview.mjs';
 import { sendMetrics, toast } from './streaming.mjs';
+import { qualityReporter } from './stream-quality.mjs';
 import { ScreenShare } from './screen-share.mjs';
 import { syncMobile } from './mobile.mjs';
-import { AttachmentList, fileSize } from './attachments.mjs';
+import { AttachmentList, fileSize, readChatClipboard } from './attachments.mjs';
+import { canCompress, compressClip } from './chat-video.mjs';
 import { MessageSearch, termSpans } from './search.mjs';
 import { ContextWindow, FeedWindow } from './context-window.mjs';
 import { rememberedGuest, rememberJoinedGuest, forgetGuest, inviteParts, redeemInvite, makeInvite } from './invites.mjs';
@@ -53,7 +55,7 @@ let store,
   // my_permissions is read again with the next refresh.
   permsStale = true,
   emojiCache,
-  superseded = false,
+  remoteVoice = null,
   eventLoopCancel = null,
   soundboardClips = [],
   dmList = [],
@@ -240,6 +242,8 @@ const contentWatch = new Map(); // id -> Set of subscribers; '*' for all
 // id -> { body, gs: Set of spoiler g }. A row drawn again keeps them open.
 const revealedSpoilers = new Map();
 const drafts = new Map();
+const compressedOriginals = new WeakMap(), compressionNotes = new WeakMap();
+let clipJob = null;
 const fileDrafts = new Map(),
   attachmentPolicy = new Map();
 const draftFiles = new AttachmentList(),
@@ -378,8 +382,8 @@ function loginScreen(message = '') {
   if ($('account-editor').open) $('account-editor').close();
   eventLoopCancel?.abort();
   eventLoopCancel = null;
-  superseded = false;
-  if ($('superseded-banner')) $('superseded-banner').hidden = true;
+  remoteVoice = null;
+  drawVoiceTransfer();
   $('offline-banner').hidden = true;
   clearInterval(offlineRetry);
   emojiCache?.dispose();
@@ -423,6 +427,7 @@ function loginScreen(message = '') {
   slashSaved.clear();
   slashSubmitted.clear();
   draftRevisions.clear();
+  cancelCompression();
   fileDrafts.clear();
   attachmentPolicy.clear();
   drawDraftFiles();
@@ -559,6 +564,9 @@ let sessionLocked = false;
 function enterLock() {
   if (sessionLocked) return false;
   sessionLocked = true;
+  remoteVoice = null;
+  drawVoiceTransfer();
+  cancelCompression();
   mgmt?.reset();
   clearTimeout(inviteRowTimer);
   // A refusal can arrive on a chat request while media is still connected.
@@ -735,9 +743,9 @@ function syncCovered() {
   // the members drawer while nothing else is on top.
   const thread = threadCovers();
   const covered = top === 'nav' ? [main, $('statusline')]
-    : top === 'people' || (!top && thread) ? [rail, $('navigation'), $('channel-head'), $('stage-split'), $('statusline')]
-    : top === 'sheet' ? [rail, $('navigation'), $('split-left'), $('channel-head'), $('stage-split'), $('statusline')] : [];
-  for (const el of [rail, main, $('navigation'), $('split-left'), $('channel-head'), $('stage-split'), $('statusline')]) el.inert = covered.includes(el);
+    : top === 'people' || (!top && thread) ? [rail, $('navigation'), $('channel-head'), $('conversation-main'), $('statusline')]
+    : top === 'sheet' ? [rail, $('navigation'), $('split-left'), $('channel-head'), $('conversation-main'), $('statusline')] : [];
+  for (const el of [rail, main, $('navigation'), $('split-left'), $('channel-head'), $('conversation-main'), $('statusline')]) el.inert = covered.includes(el);
   // The thread pane: a named complementary landmark beside the channel; a
   // modal dialog as the drawer or phone sheet. The role follows the layout
   // in place (focus stays where it is).
@@ -1339,6 +1347,17 @@ function editMenu(field) {
     if (!(await writeClip(picked)) && !document.execCommand('copy')) status('Copy was blocked by the browser.');
   } });
   if (!locked) entries.push({ symbol: 'clipboard', label: 'Paste', hint: 'Ctrl V', key: 'paste', run: async () => {
+    if (field === $('message')) {
+      const current = store, id = channel?.channel_id, value = field.value;
+      let paste;
+      try { paste = await readChatClipboard(navigator.clipboard); } catch {}
+      if (current !== store || id !== channel?.channel_id || field.disabled || sessionLocked || field.value !== value) return;
+      if (paste?.text) { insert(paste.text); return; }
+      back();
+      if (paste?.files) addFiles(paste.files);
+      else status('Can’t read this clipboard item here. Try Ctrl+V or attach the file.');
+      return;
+    }
     let text = null;
     try { text = await navigator.clipboard.readText(); } catch {}
     if (text == null) { back(); status('Paste with Ctrl V: this browser keeps the clipboard from the page.'); return; }
@@ -1698,7 +1717,7 @@ function noteArrivals(s, fromEvent = false) {
   if (kind && readNotifyReady) notifyArrival(c, kind);
 }
 function notifyArrival(c, kind) {
-  if (superseded || sessionLocked || !readStates.has(c.channel_id)) return;
+  if (sessionLocked || !readStates.has(c.channel_id)) return;
   const mention = kind === 'mention';
   if (c.channel_id === channel?.channel_id && feedReadable()) return;
   const detail = { channel_id: c.channel_id, name: c.name, dm: !!c.isDm, kind: mention ? 'mention' : 'message' };
@@ -2548,37 +2567,34 @@ function placeMemberCard(card) {
   card.style.top = Math.max(edge, Math.min(window.innerHeight - height - edge, top0)) + 'px';
 }
 
-function enterSuperseded() {
-  if (superseded) return;
-  superseded = true;
-  // The event loop keeps running, for read states only (startEventLoop):
-  // reading on the active device clears this one's counts too.
-  media?.endCall();
-  share?.stop();
-  // Paused, this page hears no more typing: what it showed is dropped.
-  typingByChannel.clear();
-  renderTypingBar();
-  if ($('superseded-banner')) { $('superseded-banner').hidden = false; offerPrimary(); }
-  status('Active on another device.');
+function drawVoiceTransfer() {
+  const bar = $('voice-transfer');
+  if (!bar) return;
+  const room = remoteVoice && media?.rooms.get(remoteVoice.channel_id);
+  bar.hidden = !room || room.unavailable || !!media.call || sessionLocked || !navigator.onLine;
+  if (bar.hidden) return;
+  const name = $('voice-transfer-room');
+  if (name.textContent !== room.name) name.textContent = room.name;
+  const button = $('takeover-btn');
+  button.title = remoteVoice.mode === 'listen' ? 'Switch here as a listener'
+    : remoteVoice.mode === 'muted' || media.premuted ? 'Switch here with your microphone muted'
+    : 'Switch here with your microphone';
+  button.setAttribute('aria-label', button.title + ' in ' + room.name);
 }
 
-async function takeOverHere() {
-  const current = store;
-  if (!current) return;
-  superseded = false;
-  if ($('superseded-banner')) $('superseded-banner').hidden = true;
-  await refreshOnline(current, true);
-  if (store === current && !superseded) {
-    startEventLoop(current);
-    await refresh();
-  }
-}
+$('takeover-btn')?.addEventListener('click', () => {
+  const remote = remoteVoice;
+  if (!remote || !media || media.call || sessionLocked || !navigator.onLine) return;
+  media.confirmJoin(remote.channel_id, remote.mode === 'listen' ? 'listen' : 'mic', remote);
+});
 
-$('takeover-btn')?.addEventListener('click', () => { takeOverHere().catch(() => {}); });
+function voiceMode(call) {
+  return call.listening ? 'listen' : call.muted || media.deafened ? 'muted' : 'mic';
+}
 
 async function openDirectMessage(memberId) {
   const current = store;
-  if (!current || superseded) return;
+  if (!current) return;
   try {
     const dm = await current.host('account', { op: 'open_dm', member_id: memberId });
     if (store !== current) return;
@@ -2609,34 +2625,49 @@ function sinceLeave(fence, room, presence) {
   const me = settings.me.member_id, field = Array.isArray(presence.voice_members) ? 'voice_members' : 'members';
   return Array.isArray(presence[field]) && presence[field].includes(me) ? { ...presence, [field]: presence[field].filter((id) => id !== me) } : presence;
 }
-function refreshOnline(current, takeover = false) {
+function refreshOnline(current, claim = null, force = false) {
   if (!current || current !== store || sessionLocked || !navigator.onLine || pageHidden) return;
-  if (superseded && !takeover) return;
-  const voice = media?.call?.connected ? media.call.channel : null;
-  if (!takeover && rosterRequest?.current === current && rosterRequest.voice === voice) return rosterRequest.task;
-  const previous = rosterRequest?.task;
-  const request = { current, voice, takeover };
+  const previous = rosterRequest;
+  if (!claim && !force && previous?.current === current && previous.call === media?.call) return previous.task;
+  const request = { current, call: media?.call };
   rosterRequest = request;
   request.task = (async () => {
     try {
-      await previous;
-      if (rosterRequest !== request || current !== store || !navigator.onLine || pageHidden) return;
+      await previous?.task;
+      if (current !== store || sessionLocked || !navigator.onLine || pageHidden) return;
+      if (claim && media.call !== claim.call) return;
+      // Read the current lease *after* waiting. A refresh queued during a
+      // switch must renew the new call, never send a pre-switch leave.
+      const call = claim?.call ?? (media?.call?.voiceId ? media.call : null);
+      const voice = call?.channel ?? null;
+      const mode = call && (claim?.listening ? 'listen' : voiceMode(call));
+      const update = call && {
+        mode, connecting: !call.connected && !claim?.listening,
+        ...(claim ? { transfer_from: call.transfer?.id } : { renew: call.voiceId }),
+      };
       presenceClient ??= crypto.randomUUID();
       const left = media?.left;
       const res = await retryBusy(() => current.host('account', {
-        op: 'online_members', client_id: presenceClient, voice_channel: voice, takeover,
+        op: 'online_members', client_id: presenceClient, voice_channel: voice, takeover: false, voice: update,
       }));
-      // The host has heard this page is out of the room it left last.
+      if (current !== store || sessionLocked || !navigator.onLine || pageHidden) return;
       if (left && voice !== left.channel && !res.superseded && (leaveHeard?.n ?? 0) < left.n) leaveHeard = left;
-      if (rosterRequest === request && navigator.onLine) {
-        if (res.superseded) {
-          enterSuperseded();
-          return;
+      remoteVoice = res.voice_elsewhere ?? null;
+      if (remoteVoice && media.interruptedCall) {
+        media.interruptedCall = null;
+        media.drawRejoinBar();
+      }
+      if (call && media.call === call) {
+        if (res.superseded || !res.voice_id) {
+          media.endCall({ moved: true });
+          status(remoteVoice ? 'Voice is on another device.' : 'This call has ended.');
+        } else {
+          call.voiceId = res.voice_id;
+          call.voiceMode = mode;
         }
-        if (takeover && superseded) {
-          superseded = false;
-          if ($('superseded-banner')) $('superseded-banner').hidden = true;
-        }
+      }
+      drawVoiceTransfer();
+      if (rosterRequest === request) {
         const online = res.members || [];
         lastOnlineMembers = online;
         refreshMemberCard();
@@ -2646,6 +2677,8 @@ function refreshOnline(current, takeover = false) {
       return 'ok';
     } catch (error) {
       if (rosterRequest !== request) return;
+      remoteVoice = null;
+      drawVoiceTransfer();
       // Keep the last roster the host gave rather than blanking the pane.
       if (!lastOnlineMembers.length) drawOnlineMembers([], 'Online members unavailable.');
       handleError(error, current);
@@ -4225,7 +4258,7 @@ function openGifPicker(anchor, { send = sendQuickMessage, thread = false } = {})
 
 async function sendQuickMessage(text) {
   const current = store, selected = channel;
-  if (!current || !channelSupportsChat(selected) || superseded || sendOp || sessionLocked) return;
+  if (!current || !channelSupportsChat(selected) || sendOp || sessionLocked) return;
   const release = takeSend();
   // The reply this message carries: cleared once it is queued, unless a
   // newer reply target was chosen meanwhile.
@@ -4948,7 +4981,7 @@ function overlayOpen() {
 // (chatVisible), nothing covers it, it shows the present (not a search's
 // window of older messages), and the window has focus and is shown.
 function feedReadable() {
-  return !!store && !sessionLocked && !superseded && chatVisible() && !overlayOpen() && !contextWindow.open(channel?.channel_id) && document.hasFocus() && !document.hidden;
+  return !!store && !sessionLocked && chatVisible() && !overlayOpen() && !contextWindow.open(channel?.channel_id) && document.hasFocus() && !document.hidden;
 }
 // Reading happens only while the feed is readable: messages that arrive
 // while you are in a game, in Settings, or while a voice room's chat is
@@ -4959,7 +4992,7 @@ function feedReadable() {
 // Explicit actions (Esc, sending, jumping to the present) pass force.
 const READ_SIGNALS = new Set(['open', 'arrival', 'focus', 'input']);
 function markRead(force = false, cause = 'render') {
-  if (!store || sessionLocked || superseded || !chatVisible() || feedView.channel !== channel.channel_id || !feedView.latest) return;
+  if (!store || sessionLocked || !chatVisible() || feedView.channel !== channel.channel_id || !feedView.latest) return;
   if (!force) {
     if (!feedReadable()) { readHeld = true; return; }
     if (readHeld && !READ_SIGNALS.has(cause)) return;
@@ -6542,6 +6575,7 @@ let feedHold = null;
 // the browser puts it once the pane shows again (an offset kept from
 // before, clamped to what is drawn at that moment).
 let feedStuck = null;
+let observedFeedWidth = 0;
 function stickFeed() {
   const feed = $('feed');
   // The window drawn away from the present: its tail is drawn, then stuck
@@ -6609,9 +6643,12 @@ for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
 }
 $('feed').addEventListener('scroll', () => {
   const feed = $('feed');
-  // Still where stickFeed put it (or stuck to the end while the feed had no
-  // box), the feed grown or shown since: back to the end.
-  const stuck = feedPinned && !feedHold && (feedStuck === 'end' || feedStuck !== null && Math.abs(feed.scrollTop - feedStuck) <= 1);
+  // On rotation WebKit can rewrap the feed and adjust scrollTop before
+  // ResizeObserver sees the new width. Preserve an existing bottom pin
+  // through that adjustment, but never pull a reader back to the end.
+  const stuck = feedPinned && !feedHold && (feedStuck === 'end' ||
+    (feedStuck !== null && Math.abs(feed.scrollTop - feedStuck) <= 1) ||
+    (document.body.dataset.layout === 'phone' && observedFeedWidth > 0 && feed.offsetWidth !== observedFeedWidth));
   feedStuck = null;
   if (stuck && !nearBottom()) stickFeed();
   feedPinned = !feedHold && (stuck || nearBottom());
@@ -6668,7 +6705,11 @@ function syncScrollbar(feed = $('feed')) {
   const width = feed.offsetWidth - feed.clientWidth + 'px';
   if (feed.style.getPropertyValue('--feed-sb') !== width) feed.style.setProperty('--feed-sb', width);
 }
-new ResizeObserver(() => { syncScrollbar(); if (!keepHeld() && feedPinned) stickFeed(); }).observe($('feed'));
+new ResizeObserver(() => {
+  observedFeedWidth = $('feed').offsetWidth;
+  syncScrollbar();
+  if (!keepHeld() && feedPinned) stickFeed();
+}).observe($('feed'));
 document.fonts?.ready.then(() => { if (feedPinned) stickFeed(); });
 // Messages are focusable; arrow keys move between them (one tab stop).
 $('feed').addEventListener('keydown', (e) => {
@@ -6774,6 +6815,21 @@ const FOCUSABLE = 'button, a[href], textarea, input, select, [tabindex]';
 // row holding focus goes (deleted elsewhere), focus moves to the next
 // surviving row, else the previous one, else where onFocusLost says.
 function patchFeed(feed, items, { onFocusLost = null } = {}) {
+  // A reaction, sync or edit may rebuild a message while the clip is
+  // loading or playing. Retain the same controls and position only for
+  // the identical attachment ID and content hash in this same feed.
+  const redraw = (it, prior) => {
+    const fresh = it.build();
+    if (prior) for (const old of prior.querySelectorAll('.attachment')) {
+      if (!old.videoKey) continue;
+      const next = [...fresh.querySelectorAll('.attachment')].find(row => row.videoKey === old.videoKey);
+      if (!next) continue;
+      const player = old.querySelector('video');
+      if (player && player.src === next.querySelector('video')?.src) next.replaceWith(old);
+      else if (!player && old.classList.contains('is-loading') && !next.querySelector('video')) next.replaceWith(old);
+    }
+    return fresh;
+  };
   const menu = $('message-menu');
   const menuAnchor = menu.matches(':popover-open') ? surfaceOpener(menu) : null;
   const held = (node) => !!menuAnchor && node.contains(menuAnchor);
@@ -6805,7 +6861,7 @@ function patchFeed(feed, items, { onFocusLost = null } = {}) {
     const form = prior?.querySelector('.inline-edit-form');
     if (form) {
       if (prior.feedContent !== it.content) {
-        const fresh = it.build();
+        const fresh = redraw(it, prior);
         const target = prior === activeRow && !form.contains(active) ? counterpart(prior, fresh, active) : null;
         patchAround(prior, fresh, form);
         prior.feedSig = it.sig;
@@ -6821,7 +6877,7 @@ function patchFeed(feed, items, { onFocusLost = null } = {}) {
       return prior;
     }
     if (node && prior === node && (node.feedSig === it.sig || (held(node) && node.feedContent === it.content))) return node;
-    const fresh = it.build();
+    const fresh = redraw(it, prior);
     fresh.dataset.key = it.key;
     fresh.feedSig = it.sig;
     fresh.feedContent = it.content;
@@ -7056,7 +7112,7 @@ function threadCovers() {
   return threadView.root != null && PEOPLE_DRAWER.includes(currentLayout());
 }
 function threadReadable() {
-  return threadView.root != null && !!store && !sessionLocked && !superseded && threadView.channel === channel?.channel_id &&
+  return threadView.root != null && !!store && !sessionLocked && threadView.channel === channel?.channel_id &&
     !$('thread-pane').hidden && document.body.dataset.navOpen !== 'true' && document.body.dataset.peopleOpen !== 'true' &&
     !overlayOpen() && document.hasFocus() && !document.hidden;
 }
@@ -7412,7 +7468,7 @@ $('thread-gif').addEventListener('click', (e) => openGifPicker(e.currentTarget, 
 // stays.
 async function sendThreadQuick(text) {
   const current = store, c = threadView.channel, root = threadView.root;
-  if (!current || sessionLocked || superseded || root == null || c !== channel?.channel_id) return;
+  if (!current || sessionLocked || root == null || c !== channel?.channel_id) return;
   try {
     await current.queue(c, text, [], { thread_root_seq: root });
     if (current !== store) return;
@@ -7431,7 +7487,7 @@ $('thread-form').onsubmit = async (e) => {
   closeThreadLists();
   const input = $('thread-message');
   let body = input.value;
-  if (!body.trim() || threadSending || !store || sessionLocked || superseded || threadView.root == null) return;
+  if (!body.trim() || threadSending || !store || sessionLocked || threadView.root == null) return;
   const current = store, c = threadView.channel, root = threadView.root, key = threadKey();
   // A command: an action runs (the box clears once it did what it says); a
   // text command becomes the reply.
@@ -8175,6 +8231,7 @@ $('unsent-dialog').addEventListener('close', () => {
 });
 
 function selectChannel(next) {
+  if (clipJob && clipJob.id !== next?.channel_id) cancelCompression();
   if (channelSupportsChat(channel)) {
     // A draft the Commands chip set aside outlives an unused "/" (not one
     // whose command is still running: that command restores it when done).
@@ -8329,7 +8386,6 @@ async function runEventLoop(current, ctrl) {
       // since the wait was sent).
       const states = events.filter((ev) => (ev?.kind === 'chat' || ev?.kind === 'read') && ev.read).map((ev) => ev.read);
       applyReadStates(states, { notify: true, gen });
-      // Retention also applies to a session superseded on another device.
       for (const ev of events) {
         if (ev?.kind !== 'expired' || !Number.isSafeInteger(ev.channel_id) || !Array.isArray(ev.seqs) || !ev.seqs.length ||
             ev.seqs.length > 500 || !ev.seqs.every(Number.isSafeInteger) || !Array.isArray(ev.thread_roots_changed)) continue;
@@ -8353,10 +8409,6 @@ async function runEventLoop(current, ctrl) {
         if (pinsFetch) { pinsFetch = null; drawPinsMenu(); }
       }
       if (lost || events.some(ev => ev?.kind === 'expired')) fetchReadStates(current).catch(() => { resync = true; });
-      if (superseded) {
-        if (events.some((ev) => ev?.kind === 'channels' || ev?.kind === 'members' || ev?.kind === 'resync')) checkAccess(current);
-        continue;
-      }
       // Server health (health.mjs): the owner's page and a member's reachability prompt.
       if (events.some((ev) => ev?.kind === 'health' || ev?.kind === 'reachability')) dispatchEvent(new CustomEvent('noise:host-events', { detail: { store: current, events } }));
       let needFullRefresh = false;
@@ -8405,7 +8457,7 @@ async function runEventLoop(current, ctrl) {
           map.set(ev.member_id, Date.now() + ttlMs);
           renderTypingBar();
         } else if (ev.kind === 'superseded' && ev.member_id === settings?.me?.member_id) {
-          refreshOnline(current, false);
+          refreshOnline(current, null, true);
         }
       }
       // Reconcile against pending invites, never replay a stale alert from
@@ -8436,7 +8488,7 @@ async function runEventLoop(current, ctrl) {
       const unknownDm = [...chatChannels].some((id) => !knownChannel(id));
       if (needFullRefresh || presenceChanged || unknownDm) requestRefresh();
       else {
-        if (presenceRooms.size) refresh(false, presenceRooms);
+        if (presenceRooms.size) refresh(presenceRooms);
         for (const room of previewRooms) if (!presenceRooms.has(room)) refreshRoomPreview(current, room);
       }
     } catch (err) {
@@ -8491,8 +8543,7 @@ function channelsSignature(sectionSpecs, rooms, presences, visibleRooms) {
 
 // One refresh runs at a time. A request that arrives while one runs gets one
 // more pass after it, since the running pass may have read the host before
-// the change that prompted the request. Only the sign-in takeover passes
-// takeover=true; DOM handlers must call refresh() without arguments.
+// the change that prompted the request.
 // Resolves 'ok', 'busy' or 'error' (undefined when skipped).
 let refreshAgain = false;
 let offlineEpoch = 0;
@@ -8506,10 +8557,9 @@ function mergeScope(a, b) {
   for (const room of b) a.add(room);
   return a;
 }
-function refresh(takeover = false, rooms = null) {
-  takeover = takeover === true;
-  if (!store || sessionLocked || (superseded && !takeover)) return Promise.resolve();
-  pendingScope = mergeScope(pendingScope, rooms instanceof Set && !takeover ? rooms : 'all');
+function refresh(rooms = null) {
+  if (!store || sessionLocked) return Promise.resolve();
+  pendingScope = mergeScope(pendingScope, rooms instanceof Set ? rooms : 'all');
   if (refreshing) {
     refreshAgain = true;
     checkAccess(store);
@@ -8522,9 +8572,8 @@ function refresh(takeover = false, rooms = null) {
       refreshAgain = false;
       const scope = pendingScope ?? 'all';
       pendingScope = null;
-      result = await refreshOnce(current, takeover, scope);
-      takeover = false;
-    } while (refreshAgain && current === store && !sessionLocked && !superseded);
+      result = await refreshOnce(current, scope);
+    } while (refreshAgain && current === store && !sessionLocked);
     return result;
   })();
   refreshing = chain;
@@ -8544,7 +8593,7 @@ function checkAccess(current) {
 }
 const lastPresence = new Map();
 let lastPresenceStore = null;
-async function refreshOnce(current, takeover, scope = 'all') {
+async function refreshOnce(current, scope = 'all') {
   const notices = statusStamp;
   const epoch = offlineEpoch;
   const offlineStale = () => {
@@ -8566,14 +8615,14 @@ async function refreshOnce(current, takeover, scope = 'all') {
       const [{ reply: listReply, fresh, n }, directory, roster] = await Promise.all([
         retryBusy(() => current.listChannels()).then((list) => { if (list.fresh) applyAccess(current, list.reply, list.n, gen); return list; }),
         retryBusy(() => current.host('account', { op: 'list_members' })),
-        refreshOnline(current, takeover),
+        refreshOnline(current),
         readPerms ? retryBusy(() => mgmt.loadPermissions()).catch(() => { permsStale = true; }) : null,
       ]);
       // 'partial' when the roster or a room's presence kept its last good
       // state because the host stayed busy through the retries.
       const { channels, sections = [], dms = [], server } = listReply;
       let partial = roster === 'partial';
-      if (current !== store || !(navigator.onLine || current.offlineView) || superseded || offlineStale()) return;
+      if (current !== store || !(navigator.onLine || current.offlineView) || offlineStale()) return;
       // A newer list that says otherwise was applied (here or by an access
       // check) since this pass's: it draws nothing from its older one, and
       // another pass runs. Checked after every wait, up to the sidebar and
@@ -9014,7 +9063,11 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   };
   media.openPreferences = () => settings.open('media');
   media.onOpenSoundboard = (btn) => { openSoundboardPopover(btn).catch(() => {}); };
-  media.onBeforeJoin = () => { if (store === current) refreshOnline(current, true); };
+  media.onClaimVoice = async (call, listening) => {
+    if (store !== current) return false;
+    await refreshOnline(current, { call, listening });
+    return store === current && media?.call === call && !!call.voiceId;
+  };
   media.memberBadge = id => settings.badge('member', profiles.get(id), members.get(id) || 'Member');
   media.overlayHash = id => profiles.get(id)?.avatar_hash || '';
   media.overlayAvatar = (id, hash) => settings.overlayAvatar(id, hash);
@@ -9027,6 +9080,12 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   };
   media.onStateChange = () => {
     if (store !== current) return;
+    drawVoiceTransfer();
+    const call = media.call;
+    if (call?.voiceId && call.connected && call.voiceMode !== voiceMode(call)) {
+      call.voiceMode = voiceMode(call);
+      refreshOnline(current, null, true);
+    }
     // In the room now, however joined: its invite cards go.
     if (media.call?.connected) mgmt?.clearInvitesFor(media.call.channel);
     if (lastOnlineMembers.length && navigator.onLine) drawOnlineMembers(lastOnlineMembers);
@@ -9037,7 +9096,7 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   };
   media.onRoomChange = async () => {
     if (sessionLocked || current !== store) return;
-    await refreshOnline(current);
+    await refreshOnline(current, null, true);
     await refreshing;
     if (store === current && navigator.onLine && !pageHidden) refresh();
   };
@@ -9050,9 +9109,20 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
     return { pin: current.pin, session: token };
   });
   let wasSharing = false;
+  media.reportQuality = qualityReporter(current, () => store === current && !sessionLocked &&
+    settings.prefs.streamReports === true, undefined,
+    () => !media.networkOffline && !media.hostDown && navigator.onLine,
+    view => media.rooms.get(view.channel)?.gameReports && media.game?.view === view ? media.game.peer.pc : null);
+  share.onStopReporting = media.reportQuality.stop;
   share.onStateChange = () => {
     if (store === current) {
       const live = !!share.active?.live;
+      if (live && share.active.metrics) {
+        const sender = share.active;
+        const room = media.rooms.get(sender.channel);
+        const publication = room?.tracks.find(t => t.kind === 'video' && t.track === sender.track && t.member_id === media.memberId);
+        media.reportQuality(room, sender, publication, true);
+      }
       if (live !== wasSharing) {
         wasSharing = live;
         interactionCue(live ? 'share' : 'stop');
@@ -9166,8 +9236,8 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   syncOfflineBanner();
   status(current.offlineView ? '' : 'Loading channels…');
   await refreshExtras(current);
-  await refresh(true);
-  if (store === current && !superseded && !sessionLocked && !current.offlineView) {
+  await refresh();
+  if (store === current && !sessionLocked && !current.offlineView) {
     startEventLoop(current);
     mgmt?.loadPendingVoiceInvites?.();
   }
@@ -9212,8 +9282,8 @@ function tryOnline(asked = true) {
     if (who && typeof who === 'object') applyWho(current, who);
     await refreshExtras(current);
     if (current !== store) return;
-    await refresh(true);
-    if (store === current && !superseded && !sessionLocked) {
+    await refresh();
+    if (store === current && !sessionLocked) {
       startEventLoop(current);
       mgmt?.loadPendingVoiceInvites?.();
     }
@@ -9626,30 +9696,96 @@ $('copy-invite').onclick = async () => {
     $('invite-status').textContent = 'Copy the selected link.';
   }
 };
+// Compression is opt-in. The outbox sees only the file the sender approves.
+// Keep one encoder at a time and cancel it when leaving the conversation.
+function cancelCompression() {
+  const job = clipJob;
+  clipJob = null;
+  job?.controller.abort();
+}
+function swapDraft(id, before, after) {
+  fileDrafts.set(id, fileDrafts.get(id).map(f => f === before ? after : f));
+}
+async function prepareClip(file, id, limit) {
+  if (clipJob || sendOp || sessionLocked || channel?.channel_id !== id) return;
+  const job = clipJob = { file, id, controller: new AbortController(), percent: 0 };
+  drawDraftFiles();
+  try {
+    const result = await compressClip(file, limit, job.controller.signal, percent => {
+      if (clipJob !== job || job.percent === percent) return;
+      job.percent = percent;
+      job.label.textContent = 'Compressing ' + percent + '%';
+    });
+    if (clipJob !== job) return;
+    if (result.file) {
+      compressedOriginals.set(result.file, file);
+      swapDraft(id, file, result.file);
+    } else compressionNotes.set(file, result.reason);
+  } catch {
+    if (clipJob === job) compressionNotes.set(file, 'Compression failed · original kept');
+  } finally {
+    if (clipJob === job) {
+      clipJob = null;
+      drawDraftFiles();
+    }
+  }
+}
+function draftRow(file, id) {
+  const row = draftFiles.row(file, {
+    pending: true,
+    remove: () => {
+      if (file === clipJob?.file) cancelCompression();
+      fileDrafts.set(id, fileDrafts.get(id).filter(f => f !== file));
+      drawDraftFiles();
+    },
+  });
+  const limit = attachmentPolicy.get(id)?.bytes;
+  const original = compressedOriginals.get(file);
+  if (!original && !canCompress(file, limit)) return row;
+  const tools = element('div', '', 'clip-tools');
+  const label = element('span', '');
+  label.setAttribute('role', 'status');
+  const button = element('button', '');
+  button.type = 'button';
+  if (original) {
+    label.textContent = 'Saved ' + fileSize(original.size - file.size);
+    button.textContent = 'Undo';
+    button.onclick = () => {
+      if (sendOp) return;
+      swapDraft(id, file, original);
+      drawDraftFiles();
+    };
+  } else if (clipJob?.file === file) {
+    clipJob.label = label;
+    label.textContent = 'Compressing ' + clipJob.percent + '%';
+    button.textContent = 'Cancel';
+    button.onclick = () => { cancelCompression(); drawDraftFiles(); };
+  } else {
+    label.textContent = compressionNotes.get(file) || 'On this device';
+    if (file.size > limit) label.textContent += ' · Over ' + fileSize(limit) + ' limit';
+    button.textContent = 'Compress video';
+    button.disabled = !!clipJob;
+    button.onclick = () => prepareClip(file, id, limit);
+  }
+  tools.append(label, button);
+  row.append(tools);
+  return row;
+}
 function drawDraftFiles() {
   draftFiles.clear();
-  const files = fileDrafts.get(channel?.channel_id) || [];
-  $('draft-files').replaceChildren(
-    ...files.map((file) =>
-      draftFiles.row(file, {
-        pending: true,
-        remove: () => {
-          fileDrafts.set(
-            channel.channel_id,
-            files.filter((f) => f !== file),
-          );
-          drawDraftFiles();
-        },
-      }),
-    ),
-  );
+  const id = channel?.channel_id;
+  $('draft-files').replaceChildren(...(fileDrafts.get(id) || []).map(file => draftRow(file, id)));
   syncSend();
+}
+function filesBlocked(files) {
+  const limit = attachmentPolicy.get(channel?.channel_id)?.bytes;
+  return !!clipJob || files.some(file => !limit || file.size > limit);
 }
 function addFiles(selectedFiles) {
   if (!channelSupportsChat(channel) || $('attach').disabled) return;
   const policy = attachmentPolicy.get(channel.channel_id);
   const files = [...(fileDrafts.get(channel.channel_id) || []), ...selectedFiles];
-  const oversized = files.find((f) => f.size > policy.bytes);
+  const oversized = files.find((f) => f.size > policy.bytes && !canCompress(f, policy.bytes));
   if (oversized) { status(oversized.name + ' exceeds the ' + fileSize(policy.bytes) + ' per-file limit.'); return; }
   if (files.some((f) => !f.size)) { status('Empty files cannot be attached.'); return; }
   if (files.length > policy.count) { status('Choose up to ' + policy.count + ' attachments per message.'); return; }
@@ -9680,9 +9816,10 @@ conversation.ondrop = (e) => {
 // Send lights up only when there is something to send.
 function syncSend() {
   const input = $('message');
-  const hasContent = !!input.value.trim() || !!(fileDrafts.get(channel?.channel_id) || []).length;
+  const files = fileDrafts.get(channel?.channel_id) || [];
+  const hasContent = !!input.value.trim() || !!files.length;
   const send = $('send');
-  send.disabled = input.disabled || !!sendOp || slashRunning || !hasContent;
+  send.disabled = input.disabled || !!sendOp || slashRunning || !hasContent || filesBlocked(files);
   send.classList.toggle('is-ready', !send.disabled);
   $('slash-btn').disabled = input.disabled;
 }
@@ -10082,6 +10219,7 @@ async function submitCompose(done) {
     sessionLocked ||
     !channelSupportsChat(channel) ||
     $('message').disabled ||
+    filesBlocked(files) ||
     (!files.length && !$('message').value.trim())
   )
     return;
@@ -10154,7 +10292,7 @@ $('message').oninput = () => {
   slashSubmitted.delete(channel?.channel_id);
   const nowMs = Date.now();
   const value = $('message').value;
-  if (store && channelSupportsChat(channel) && !superseded && navigator.onLine && nowMs - lastTypingSent > 3000 && value.trim() && !value.startsWith('/')) {
+  if (store && channelSupportsChat(channel) && navigator.onLine && nowMs - lastTypingSent > 3000 && value.trim() && !value.startsWith('/')) {
     lastTypingSent = nowMs;
     store.host('typing', { op: 'set', channel_id: channel.channel_id }).catch(() => {});
   }
@@ -10595,6 +10733,8 @@ window.addEventListener('pageshow', () => {
 window.addEventListener('offline', () => {
   syncInviteRows();
   offlineEpoch++;
+  remoteVoice = null;
+  drawVoiceTransfer();
   if (media) media.handleOffline();
   else share?.stop();
   if (store) {
@@ -10630,13 +10770,13 @@ window.addEventListener('offline', () => {
 const testHooks = document.querySelector('meta[name="noise-test-hooks"][content="on"]') ? window.__noiseTest : undefined;
 setInterval(() => {
   // Offline (rc.3 FUNC-01) the offline banner's retries ask the host.
-  if (!store || !navigator.onLine || superseded || sessionLocked || store.offlineView) return;
-  if (document.hidden || refreshing || testHooks?.periodicRefresh === false) refreshOnline(store, false);
-  else refresh(false);
+  if (!store || !navigator.onLine || sessionLocked || store.offlineView) return;
+  if (document.hidden || refreshing || testHooks?.periodicRefresh === false) refreshOnline(store);
+  else refresh();
 }, 20000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && store && navigator.onLine && !superseded && !sessionLocked && !store.offlineView) {
-    refresh(false);
+  if (!document.hidden && store && navigator.onLine && !sessionLocked && !store.offlineView) {
+    refresh();
     if (!eventLoopCancel) startEventLoop(store);
   }
 });

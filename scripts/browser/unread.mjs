@@ -1,13 +1,13 @@
 // Unread, mentions and notification levels (UX work package 4), headless,
 // on the dev-ui harness: host read markers shared by two devices of one
-// member (reading on A clears B within 2 s, also while B is superseded);
+// member (reading on A clears B within 2 s);
 // closing a drawer or a voice room's chat never marks anything read;
 // @mention counts (code, edits, deletes and own messages never count); levels
 // and mutes change the sidebar and rail, survive a reload and reach the other
 // device; the rail's DM badge; the unread bar's Mark read; a locked session
 // hides private and DM counts (also after a locked reload) and a removed
 // member's page drops every count. Then what the review of work package 4
-// found: access lost on two devices (one superseded) and a lapsed lease
+// found: access lost on two devices and a lapsed lease
 // take the counts and an open notification menu with them; a dialog over
 // the feed reads nothing, nor does closing it; the voice chat's dot follows
 // the host; a timed mute ends on time after a locked reload and leaves no
@@ -88,11 +88,10 @@ async function open(label, who, { focus = true, width = 1440, height = 900 } = {
 const results = [];
 const check = (name, ok, detail = '') => { results.push([name, ok]); console.log((ok ? 'ok   ' : 'FAIL ') + name + (ok ? '' : ' ' + detail)); };
 try {
-  // Two devices of Jamie's. B signs in first and A takes over (sign-in
-  // takeover), so B is superseded: it keeps receiving read states.
+  // Both devices stay live and keep receiving read states.
   const B = await open('B', 'jamie', { focus: false });
   const A = await open('A', 'jamie');
-  await waitFor(B, 'B superseded', `${q('#superseded-banner')}?.hidden === false`, 20000);
+  assert.equal(await B.evaluate("document.querySelector('#voice-transfer').hidden"), true, 'idle devices have no transfer prompt');
   // B shows #announcements (its own message, muted), so its other rows count.
   await click(B, `#channels button[data-id="${ch.announcements}"]`);
 
@@ -255,7 +254,7 @@ try {
     await waitFor(b, name + ': unmuted', rowIs(ch.devBuilds, "!r.classList.contains('is-muted') && r.querySelector('.channel-badge')?.textContent === '2'"));
 
   // 5. The rail's DM badge counts unread DMs.
-  await waitFor(A, 'reloaded A is active again', `${q('#superseded-banner')}?.hidden !== false`);
+  await waitFor(A, 'reloaded A has no call', `${q('#voice-transfer')}?.hidden === true`);
   // A page notifies only once its first refresh after the load has run
   // (before that every count is the saved view's). That refresh is the only
   // one that marks the sync time, so its mark is the readiness signal.
@@ -276,9 +275,12 @@ try {
   await click(A, `#channels button[data-id="${ch.general}"]`);
   await waitFor(A, 'A on #general', `${q('#message')}.getAttribute('aria-label') === 'Message #general'`);
   await A.evaluate('document.hasFocus = () => false; void 0');
-  for (let i = 1; i <= 8; i++) await say('theo', ch.general, 'unread bar line ' + i + ' with some length to scroll past');
-  await waitFor(A, 'all unread lines and the divider rendered', `!!${post('unread bar line 1 ')} && !!${post('unread bar line 8')} && !!${q('#feed .newline')}`);
+  // Consecutive posts collapse into short rows. Leave enough scroll range
+  // to move the first unread completely above the feed.
+  for (let i = 1; i <= 16; i++) await say('theo', ch.general, 'unread bar line ' + i + ' with some length to scroll past');
+  await waitFor(A, 'all unread lines and the divider rendered', `!!${post('unread bar line 1 ')} && !!${post('unread bar line 16')} && !!${q('#feed .newline')}`);
   await size(A, 1440, 340);
+  await A.evaluate('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))');
   await A.evaluate(`(() => { const f = ${q('#feed')}, first = ${post('unread bar line 1 ')}; f.scrollTop += first.getBoundingClientRect().bottom - f.getBoundingClientRect().top + 8; f.dispatchEvent(new Event('scroll')); })()`);
   await waitFor(A, 'unread bar', `!${q('#unread-bar')}.hidden`);
   await waitFor(B, 'B: #general bold', rowIs(ch.general, "r.classList.contains('has-unread')"));
@@ -684,14 +686,14 @@ try {
   await G.close().catch(() => {});
   browsers.length = 0;
 
-  // 10. Jules loses Mods only with two devices open, E superseded and F
+  // 10. Jules loses Mods only with two devices open, E and F
   // with the channel's notification menu open: both drop its count, the
   // menu closes. Given back, both count it again; the store's lapsed-lease
   // signal then drops it.
   await say('jamie', ch.mods, '@Jules mods-only ping');
   const E = await open('E', 'jules', { focus: false });
   const F = await open('F', 'jules', { focus: false });
-  await waitFor(E, 'E superseded', `${q('#superseded-banner')}?.hidden === false`, 20000);
+  assert.equal(await E.evaluate("document.querySelector('#voice-transfer').hidden"), true, 'idle devices have no transfer prompt');
   for (const [name, b] of [['E', E], ['F', F]])
     await waitFor(b, name + ': #Mods counted', rowIs(ch.mods, "r.querySelector('.channel-badge')?.textContent === '1'"));
   // A mention while F is open notifies once; taken away and given back,
@@ -706,7 +708,7 @@ try {
   const menuGone = await settles(F, `!${menuOpen}`);
   const fDrop = await settles(F, noCount(ch.mods));
   const eDrop = await settles(E, noCount(ch.mods));
-  check('access lost: the count goes on both devices (one superseded) and the open menu closes', menuGone && fDrop && eDrop, JSON.stringify({ menuGone, fDrop, eDrop }));
+  check('access lost: the count goes on both devices and the open menu closes', menuGone && fDrop && eDrop, JSON.stringify({ menuGone, fDrop, eDrop }));
   await hostApi('jamie', 'account', { op: 'assign_role', role_id: modsRole, member_id: h.members.jules.member_id });
   // (Unread again from the baseline; the mention went with the access.)
   const fBack = await settles(F, rowIs(ch.mods, "r.classList.contains('has-unread')"), 10000);

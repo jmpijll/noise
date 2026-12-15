@@ -251,9 +251,45 @@ async function roomClick(b, sel) {
   }
   await click(b, { expr: inRoom(sel), label: 'the room’s ' + sel });
 }
-async function startShare(b, audio) {
+// Simulate an encoder a WebView lists but refuses on the transceiver.
+// Only the sender capabilities and the preview's decoder estimates are
+// synthetic. Signalling, H.264 fallback, sound and playback use the host.
+async function refuseHevcOnce(page) {
+  await page.evaluate(`(() => {
+    const caps = RTCRtpSender.getCapabilities.bind(RTCRtpSender);
+    RTCRtpSender.getCapabilities = kind => {
+      const result = caps(kind);
+      if (kind === 'video') result.codecs.unshift({mimeType:'video/H265',clockRate:90000});
+      return result;
+    };
+    navigator.mediaCapabilities.encodingInfo = async ({video}) => ({
+      supported:true, smooth:true, powerEfficient:/^video\\/(H264|H265)/i.test(video.contentType),
+    });
+    const request = window.fetch;
+    window.fetch = async (url, opts) => {
+      const res = await request(url, opts);
+      if (url !== '/api/v1/request' || !res.ok || !opts?.body) return res;
+      const {area,command} = JSON.parse(opts.body).request;
+      if (area !== 'streaming' || command.op !== 'preview') return res;
+      const data = await res.json();
+      data.result.decoders = [{member_id:42,state:'hardware'}];
+      data.result.decoder_states = {h265:['hardware'],h264:['hardware']};
+      return Response.json(data);
+    };
+    window.codecAttempts = [];
+    const select = RTCRtpTransceiver.prototype.setCodecPreferences;
+    RTCRtpTransceiver.prototype.setCodecPreferences = function(codecs) {
+      const type = codecs[0].mimeType.toLowerCase();
+      if (type.startsWith('video/')) codecAttempts.push(type);
+      if (type === 'video/h265') throw new DOMException('fixture','InvalidModificationError');
+      return select.call(this,codecs);
+    };
+  })()`);
+}
+async function startShare(b, audio, fallback = false) {
   await roomClick(b, '[data-action=share-screen]');
   await waitFor(b, 'share confirmation', query('.stream-sheet[open] .submit'));
+  if (fallback) await waitFor(b, 'HEVC auto preview', "document.querySelector('.codec-estimate')?.textContent === 'Auto · H265'");
   await click(b, '.stream-sheet .submit');
   await waitFor(
     b,
@@ -290,7 +326,14 @@ async function exerciseMedia(a, b, c) {
     stubDevices(b, '#1d4bc7', false),
     stubDevices(c, '#222', false),
   ]);
-  await startShare(a, true);
+  const fallback = !isPublic && process.argv.includes('--codec-fallback');
+  if (fallback) await refuseHevcOnce(a);
+  await startShare(a, true, fallback);
+  if (fallback) {
+    assert.deepEqual(await a.evaluate('codecAttempts'), ['video/h265','video/h264']);
+    assert.equal(await a.evaluate('testMedia.displayRequests'), 1);
+    console.log('Passed HEVC rejection and automatic H.264 retry on the same capture.');
+  }
   await startShare(b, false);
   const textChannel = '#channels .channel-section > button[data-id]';
   await c.evaluate("document.getElementById('message').value='Keep this draft'");

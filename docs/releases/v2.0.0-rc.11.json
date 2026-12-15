@@ -1,0 +1,36 @@
+{
+  "label": "RC11   /   PUBLIC PLAYTEST",
+  "headline": "Take your call with you.",
+  "cards": [
+    [
+      "VOICE",
+      "Switch devices",
+      "Switch a live call between Windows, web and phone. Mute and listen-only carry over."
+    ],
+    [
+      "CHAT",
+      "Stay signed in",
+      "Chat, typing and unread counts stay live on both devices. A second tab leaves your call in place."
+    ],
+    [
+      "VIDEO",
+      "Chat clips",
+      "Share short videos with on-device conversion for supported clips."
+    ],
+    [
+      "IPHONE",
+      "More space",
+      "A compact composer keeps chat in view when you type or rotate."
+    ],
+    [
+      "SHARING",
+      "More GPU options",
+      "Windows adds H.264 and HEVC on supported NVIDIA cards. Auto adapts to changing bandwidth."
+    ],
+    [
+      "AUDIO",
+      "Follow the game",
+      "App sound follows supported games. Quality edits keep your audio choice. Owners can check stream health."
+    ]
+  ]
+}

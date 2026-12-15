@@ -215,25 +215,52 @@ async fn run_with(
     }
     let encoder_and_scene_setup_us = setup.elapsed().as_micros() as u64;
     // Presence means a viewer can request the first frame immediately.
+    let login = Login::load(file)?;
+    #[cfg(all(test, feature = "windows-capture", feature = "opus-audio"))]
+    let game_track = replay::game_track(&login, track)?;
+    #[cfg(not(all(test, feature = "windows-capture", feature = "opus-audio")))]
+    let game_track = None;
+    #[cfg(test)]
+    let codec = replay::codec()?.media();
+    #[cfg(not(test))]
+    let codec = media::Codec::Av1;
+    let publisher = Av1Publisher::join_video(
+        &login,
+        channel,
+        track,
+        mode.format(config)?,
+        auto_upload,
+        game_track,
+        codec,
+    )
+    .await?;
+    let mut controls: JoinSet<Result<()>> = JoinSet::new();
+    #[cfg(all(test, feature = "windows-capture", feature = "opus-audio"))]
+    if let Some(lane) = game_track {
+        let sound = noise_relay::client::audio::Publisher::open_game(
+            &login,
+            channel,
+            lane,
+            publisher
+                .publication()
+                .context("missing parent publication")?,
+        )
+        .await?;
+        controls.spawn_blocking(move || replay::tones(sound, track, seconds));
+    }
     let Av1Publisher {
         endpoint,
         connection: conn,
         #[cfg(feature = "windows-capture")]
         viewer_feedback,
+        #[cfg(feature = "windows-capture")]
+        adaptive_viewer_feedback,
         ..
-    } = Av1Publisher::join(
-        &Login::load(file)?,
-        channel,
-        track,
-        mode.format(config)?,
-        auto_upload,
-    )
-    .await?;
+    } = publisher;
     let before_target = Instant::now();
     let granted = control::video_target(&conn, config.kbps).await?;
     let initial_target_round_trip_us = before_target.elapsed().as_micros() as u64;
     target.lock().unwrap().rate = granted;
-    let mut controls: JoinSet<Result<()>> = JoinSet::new();
     // Match the native Auto publisher's advisory viewer cap on generated
     // windows. Never feed an adapted ceiling back into the host allocator.
     #[cfg(feature = "windows-capture")]
@@ -246,11 +273,15 @@ async fn run_with(
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticks.tick().await;
-                let Ok(hint) = control::viewer_hint(&link).await else { continue };
+                let started = tokio::time::Instant::now();
+                let result = if adaptive_viewer_feedback {
+                    control::adaptive_viewer_hint(&link).await
+                } else {
+                    control::viewer_hint(&link).await
+                };
+                let Ok(hint) = result else { continue };
                 let mut state = hints.lock().unwrap();
-                if filter.needs_confirmation(hint, state.rate) {
-                    ticks.reset_after(Duration::from_millis(50));
-                }
+                ticks.reset_after(filter.poll_delay(hint, state.rate, started.elapsed()));
                 state.viewer_ceiling = filter.sample_for_grant(hint, state.rate);
                 eprintln!("viewer_feedback={}", json!({
                     "track": track, "elapsed_ms": setup.elapsed().as_millis(),
@@ -289,10 +320,13 @@ async fn run_with(
             let granted = control::video_target(&rate_conn, config.kbps).await?;
             let rtt = begin.elapsed().as_micros() as u64;
             if trace_manual {
-                eprintln!("viewer_feedback={}", json!({
-                    "track": track, "elapsed_ms": setup.elapsed().as_millis(),
-                    "grant": granted, "effective": rate.lock().unwrap().effective()
-                }));
+                eprintln!(
+                    "viewer_feedback={}",
+                    json!({
+                        "track": track, "elapsed_ms": setup.elapsed().as_millis(),
+                        "grant": granted, "effective": rate.lock().unwrap().effective()
+                    })
+                );
             }
             if previous == granted {
                 let mut samples = timings.lock().unwrap();
@@ -410,7 +444,12 @@ async fn run_with(
     );
     sending?;
     produced?;
-    println!("track={track} av1_frames={unit_count} upload_deadlines_missed={dropped}");
+    let name = match codec {
+        media::Codec::H264 => "h264",
+        media::Codec::H265 => "h265",
+        _ => "av1",
+    };
+    println!("track={track} {name}_frames={unit_count} upload_deadlines_missed={dropped}");
     Ok(())
 }
 

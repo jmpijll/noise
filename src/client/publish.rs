@@ -1,5 +1,5 @@
 //! Publishing over an authenticated native media connection.
-use crate::{invite, product};
+use crate::{invite, product, rtc::media::{self, Codec}};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,19 +50,24 @@ pub async fn member_request(
     Ok(reply["result"].clone())
 }
 
-/// Live AV1 media connection and control capabilities from the admission reply.
-pub struct Av1Publisher {
+/// Compatibility name for AV1 fixtures and existing publishers.
+pub type Av1Publisher = VideoPublisher;
+
+/// The wire codec is selected once and matches the admitted publication.
+pub struct VideoPublisher {
+    codec: Codec,
     pub endpoint: quinn::Endpoint,
     pub connection: quinn::Connection,
     /// The host's `video_format` also takes a new frame rate (`format_fps`);
     /// an older host takes only a new geometry.
     pub fps_updates: bool,
     pub viewer_feedback: bool,
+    pub adaptive_viewer_feedback: bool,
     track: u8,
     resize: Option<(super::Login, i64, u64)>,
 }
 
-impl Av1Publisher {
+impl VideoPublisher {
     /// Publish one AV1 track on its own pinned native connection. Use the
     /// advertised controls for grant updates and requests for a fresh keyframe.
     pub async fn join(
@@ -87,6 +92,20 @@ impl Av1Publisher {
         ordered_video: bool,
         audio_track: Option<u8>,
     ) -> Result<Self> {
+        Self::join_video(login, channel, track, format, ordered_video, audio_track, Codec::Av1).await
+    }
+
+    pub async fn join_video(
+        login: &super::Login,
+        channel: i64,
+        track: u8,
+        format: VideoFormat,
+        ordered_video: bool,
+        audio_track: Option<u8>,
+        codec: Codec,
+    ) -> Result<Self> {
+        ensure!(matches!(codec, Codec::Av1 | Codec::H264 | Codec::H265), "unsupported native codec");
+        ensure!(codec == Codec::Av1 || format.color == VideoColor::Sdr, "native H.26x requires SDR");
         format.check()?;
         let pin = invite::parse_pin(&login.pin)?;
         let mode = login.transport.with_env_override()?;
@@ -95,7 +114,7 @@ impl Av1Publisher {
         } else {
             super::connect_with(&login.address, pin, mode).await?
         };
-        let mut role = json!({"kind":"video","track":track,"codec":"av1","format":format});
+        let mut role = json!({"kind":"video","track":track,"codec":codec.name(),"format":format});
         if let Some(audio_track) = audio_track {
             role["audio_track"] = json!(audio_track);
         }
@@ -109,8 +128,10 @@ impl Av1Publisher {
         Ok(Self {
             endpoint,
             connection: conn,
+            codec,
             fps_updates: joined["format_fps"] == true,
             viewer_feedback: joined["viewer_feedback"] == true,
+            adaptive_viewer_feedback: joined["adaptive_viewer_feedback"] == true,
             track,
             resize: joined["format_generation"]
                 .as_u64()
@@ -177,7 +198,7 @@ impl Av1Publisher {
         deadline: tokio::time::Instant,
     ) -> Result<bool> {
         let packet =
-            crate::rtc::media::encode_av1(self.track, sequence, timestamp, keyframe, payload)?;
+            media::encode_video_codec(self.codec, self.track, sequence, timestamp, keyframe, payload)?;
         crate::frame::send_video_confirmed(&self.connection, packet, deadline).await
     }
 }

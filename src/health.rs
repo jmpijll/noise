@@ -78,6 +78,8 @@ pub(crate) struct WatchSample {
     pub track: u8,
     pub viewer_kbps: Option<u32>,
     pub queue_ms: u64,
+    /// Largest primary queue age observed since the previous sample on this leg.
+    pub peak_queue_ms: u64,
     pub queued_frames: usize,
     pub shedding: bool,
     pub discarded: u64,
@@ -91,7 +93,7 @@ pub(crate) struct WatchSample {
 /// is a relaxed atomic op so media hot paths take no locks.
 #[derive(Default, Debug)]
 pub struct StreamMetrics {
-    samples: std::sync::Mutex<std::collections::VecDeque<WatchSample>>,
+    samples: Mutex<std::collections::VecDeque<(Instant, WatchSample)>>,
     last_remb_kbps: AtomicU64,
     last_host_target_kbps: AtomicU64,
     last_viewer_bwe_kbps: AtomicU64,
@@ -220,18 +222,44 @@ impl StreamMetrics {
         self.watch_keyframe_requests.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn sample(&self, sample: WatchSample) {
+    pub(crate) fn sample(&self, sample: WatchSample) -> bool {
         // Never block a media shard behind an owner dashboard read.
         if let Ok(mut samples) = self.samples.try_lock() {
             if samples.len() == 256 {
                 samples.pop_front();
             }
-            samples.push_back(sample);
+            samples.push_back((Instant::now(), sample));
+            return true;
+        }
+        false
+    }
+
+    // Keep the wall timestamp for display only. Retention uses insertion
+    // order and elapsed time, even across a system clock correction.
+    pub(crate) fn expire_samples(&self, now: Instant) {
+        let mut samples = self.samples.lock().unwrap();
+        while samples.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_secs(300)) {
+            samples.pop_front();
         }
     }
 
-    pub(crate) fn recent(&self) -> Vec<WatchSample> {
-        self.samples.lock().unwrap().iter().copied().collect()
+    pub(crate) fn recent(&self, wall_ms: u64) -> Vec<WatchSample> {
+        self.recent_at(Instant::now(), wall_ms)
+    }
+
+    fn recent_at(&self, now: Instant, wall_ms: u64) -> Vec<WatchSample> {
+        self.expire_samples(now);
+        self.samples.lock().unwrap().iter().map(|(at, sample)| {
+            let mut row = *sample;
+            let elapsed = now.saturating_duration_since(*at).as_millis() as u64;
+            let estimated = wall_ms.saturating_sub(elapsed);
+            // Keep stable timestamps across polls, except for samples racing
+            // the overview clock or a clock adjustment of a full sample or more.
+            if row.at_ms > wall_ms || row.at_ms.abs_diff(estimated) >= 1_000 {
+                row.at_ms = estimated;
+            }
+            row
+        }).collect()
     }
 
     pub fn snapshot(&self) -> StreamMetricsSnapshot {
@@ -2156,6 +2184,31 @@ pub(crate) async fn test_serve_stall() -> (u16, tokio::task::JoinHandle<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_history_expires_even_when_idle_and_the_wall_clock_jumps() {
+        let metrics = StreamMetrics::default();
+        metrics.sample(WatchSample { at_ms: u64::MAX, ..Default::default() });
+        let at = metrics.samples.lock().unwrap()[0].0;
+        assert_eq!(metrics.recent_at(at + Duration::from_secs(5), 10_000)[0].at_ms, 5_000);
+        assert_eq!(metrics.recent_at(at + Duration::from_millis(299_999), 12_345).len(), 1);
+        metrics.expire_samples(at + Duration::from_secs(300));
+        assert!(metrics.samples.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn relay_history_clamps_concurrent_samples_and_preserves_normal_timestamps() {
+        let metrics = StreamMetrics::default();
+        let before = Instant::now();
+        assert!(metrics.sample(WatchSample { at_ms: 10_010, ..Default::default() }));
+        let guard = metrics.samples.lock().unwrap();
+        let at = guard[0].0;
+        assert!(!metrics.sample(WatchSample::default()));
+        drop(guard);
+        assert_eq!(metrics.recent_at(before, 10_000)[0].at_ms, 10_000);
+        assert_eq!(metrics.recent_at(at + Duration::from_secs(1), 11_011)[0].at_ms, 10_010);
+        assert_eq!(metrics.recent_at(at + Duration::from_secs(1), 30_000)[0].at_ms, 29_000);
+    }
 
     #[test]
     fn vantage_classifies_private_and_public_addresses() {

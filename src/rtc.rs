@@ -87,8 +87,10 @@ const SEND_BUFFER_VIDEO_MIN: usize = 1024;
 const SEND_BUFFER_VIDEO_DEFAULT: usize = 2048;
 const SEND_BUFFER_VIDEO_MAX: usize = 4096;
 const SEND_BUFFER_VIDEO_MS: usize = 750;
-const REORDERING_VIDEO_MIN: usize = 512;
-const REORDERING_VIDEO_MAX: usize = 1024;
+// str0m 0.26 counts complete segments behind a missing frame here.
+// Packet storage for fragmented keyframes has a separate bound. Keep
+// about 250 ms at 60 fps, with extra room for HEVC slice boundaries.
+const REORDER_VIDEO_SEGMENTS: usize = 15;
 /// Allow NACK retransmissions up to 35% of sent bytes so 10–20% loss links can
 /// recover frames instead of str0m's 15% default clearing all queued resends.
 const VIDEO_RTX_RATIO_CAP: f32 = 0.35;
@@ -118,7 +120,7 @@ const FRAME_DEADLINE: Duration = Duration::from_millis(250);
 const FRAME_READ: Duration = Duration::from_secs(1);
 /// Hold a native frame that overtook an earlier one at most this long.
 const REORDER_WAIT: Duration = Duration::from_millis(40);
-/// Most frames held per watched track while waiting for a missing one.
+/// Initial window and fallback limit for large buffered pictures.
 const REORDER_HELD: usize = 8;
 const HOUSEKEEPING: Duration = Duration::from_millis(50);
 /// Coalesce key frame requests for one watched track.
@@ -260,6 +262,8 @@ pub struct Offer {
 #[derive(Clone, Debug, Serialize)]
 pub struct Answer {
     pub sdp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_id: Option<u64>,
 }
 
 /// What the host learns from browser sessions for room previews (UX work
@@ -468,14 +472,10 @@ enum ControlCmd {
 }
 
 impl Gateway {
-    pub(crate) fn viewer_hint(&self, channel: i64, track: u8) -> Option<u32> {
-        self.inner.track_bwe.lock().unwrap().effective_for((channel, track))
-    }
-
-    /// Browser legs watching a relay-native sender probe toward its current
-    /// host grant, as they do for a browser publisher's grant.
-    pub(crate) fn note_relayed_grant(&self, channel: i64, track: u8, kbps: u32) {
-        self.inner.track_bwe.lock().unwrap().note_relayed_grant((channel, track), kbps, Instant::now());
+    /// Refresh probe headroom and read feedback under one lock so that
+    /// another watch cannot apply a cut between the two decisions.
+    pub(crate) fn viewer_hint(&self, channel: i64, track: u8, grant: u32, adaptive: bool) -> Option<u32> {
+        self.inner.track_bwe.lock().unwrap().relay_hint((channel, track), grant, adaptive, Instant::now())
     }
 
     pub async fn bind(config: RtcConfig, upstream: Upstream) -> Result<Gateway> {
@@ -597,6 +597,10 @@ impl Gateway {
 
     /// Admit a browser offer: join the native sessions it maps, then answer.
     pub async fn answer(&self, offer: Offer) -> Result<Answer> {
+        self.answer_with_voice(offer, None).await
+    }
+
+    pub(crate) async fn answer_with_voice(&self, offer: Offer, voice_id: Option<&str>) -> Result<Answer> {
         validate(&offer)?;
         let parsed = SdpOffer::from_sdp_string(&offer.sdp).map_err(|_| Error::InvalidOffer)?;
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
@@ -666,7 +670,6 @@ impl Gateway {
             &offer.tracks,
             &offer.sdp,
             host_budget,
-            video_target,
             watch_video_kbps,
         );
         let sdp = session.negotiate(
@@ -677,7 +680,7 @@ impl Gateway {
         )?;
         let local_ufrag = extract_ice_ufrag_from_sdp(&sdp);
         session.local_ufrag = local_ufrag.clone();
-        let native = self.join_all(&offer).await?;
+        let native = self.join_all(&offer, voice_id).await?;
         if session
             .pending_permit
             .as_ref()
@@ -691,6 +694,7 @@ impl Gateway {
         session.observer = self.inner.config.observer.as_ref().and_then(Observer::get);
         session.metrics = self.inner.config.metrics;
         // From here on the session owns the connections and closes them on drop.
+        let watch_id = native.watch_id;
         session.start(
             native,
             &offer.tracks,
@@ -730,10 +734,10 @@ impl Gateway {
             return Err(Error::UpstreamUnavailable.into());
         }
         ufrag_guard.disarm();
-        Ok(Answer { sdp })
+        Ok(Answer { sdp, watch_id })
     }
 
-    async fn join_all(&self, offer: &Offer) -> Result<Native> {
+    async fn join_all(&self, offer: &Offer, voice_id: Option<&str>) -> Result<Native> {
         let up = &self.inner.upstream;
         let mut joins = JoinSet::new();
         let watched: Vec<u8> = offer
@@ -752,6 +756,9 @@ impl Gateway {
                 let mut role = json!({"kind":kind,"track":entry.track,"codec":codec});
                 if let Some(source) = entry.audio_source {
                     role["audio_source"] = json!(source);
+                }
+                if entry.kind == Kind::Audio && let Some(id) = voice_id {
+                    role["voice_id"] = json!(id);
                 }
                 joins.spawn(join(
                     up.endpoint.clone(),
@@ -794,15 +801,16 @@ impl Gateway {
                 .map_err(|_| Error::UpstreamUnavailable)
                 .and_then(|r| r)
             {
-                Ok((Some(index), conn, peer)) => {
+                Ok((Some(index), conn, peer, _)) => {
                     native.publish.push((index, conn));
                     if let Some(peer) = peer {
                         native.publish_peers.insert(index, peer);
                     }
                 }
-                Ok((None, conn, peer)) => {
+                Ok((None, conn, peer, watch_id)) => {
                     native.watch = Some(conn);
                     native.watch_peer = peer;
+                    native.watch_id = watch_id;
                 }
                 // Report a policy denial in preference to a transport failure.
                 Err(e) => {

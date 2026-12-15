@@ -1071,6 +1071,9 @@ async fn overview(product: &Arc<Product>, session: String) -> Result<Value> {
             "worse": worse,
         })
     });
+    // DB and filesystem reads can span a relay tick. Export both histories
+    // against the same fresh clock used by the dashboard's age filter.
+    let now = now_ms();
     Ok(json!({
         "now_ms": now,
         "version": env!("CARGO_PKG_VERSION"),
@@ -1094,7 +1097,8 @@ async fn overview(product: &Arc<Product>, session: String) -> Result<Value> {
             "history": series,
             "peak": peak,
             "metrics": health.stream_metrics.snapshot(),
-            "watch_samples": health.stream_metrics.recent(),
+            "watch_samples": health.stream_metrics.recent(now.max(0) as u64),
+            "client_samples": product.streaming.as_ref().map(|state| state.recent_quality(product.now_ms(), now)).unwrap_or_default(),
         },
         "container": {
             "source": cgroup.as_ref().map(|c| format!("cgroup v{}", c.version)),

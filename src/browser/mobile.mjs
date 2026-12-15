@@ -31,6 +31,21 @@ const desktopApp = !!window.__noiseDesktop;
 const isPhone = () => body.dataset.layout === 'phone';
 const touch = () => matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0;
 
+// Home-screen launches can report either signal. Keep normal tab zoom
+// available, including when a standalone window moves to a wider layout.
+const standalone = matchMedia('(display-mode: standalone)');
+function syncHomeScreen() {
+  const installed = !desktopApp && isPhone() && (navigator.standalone || standalone.matches);
+  root.toggleAttribute('data-phone-app', installed);
+}
+syncHomeScreen();
+standalone.addEventListener('change', syncHomeScreen);
+window.addEventListener('noise:layout', syncHomeScreen);
+// WebKit also exposes its own page gesture independent of touch-action.
+document.addEventListener('gesturestart', (event) => {
+  if (root.hasAttribute('data-phone-app')) event.preventDefault();
+}, { capture: true, passive: false });
+
 let current = { media: null, channel: null, server: '' };
 let lastText = null; // the last text channel opened: { id, name }
 
@@ -229,9 +244,11 @@ function orientation() {
   return side;
 }
 function openKeyboard() {
+  // Retapping a focused field (e.g. to move the caret after rotation)
+  // must not briefly restore the full toolbar under the user's finger.
+  if (!keyboardUp) risen = false;
   keyboardUp = true;
   shortDrop = 0;
-  risen = false;
   near = null;
   remeasure();
 }
@@ -280,18 +297,41 @@ function measure() {
   const vv = window.visualViewport;
   const scale = vv?.scale || 1;
   const shown = (vv?.height ?? innerHeight) * scale; // on screen, in layout pixels
-  const open = keyboardShown(orientation(), shown, touch() && editing());
-  if (!isPhone()) {
+  const phone = isPhone();
+  // iOS reports the smaller visual dimensions in innerWidth/innerHeight
+  // during a pinch or keyboard pan. Bound offsets by the layout viewport
+  // instead, before writing styles, so the real pan isn't clamped to zero.
+  const layoutHeight = phone && vv ? root.clientHeight : innerHeight;
+  const layoutWidth = phone && vv ? root.clientWidth : innerWidth;
+  const iosApp = phone && navigator.standalone && scale === 1;
+  const typing = touch() && editing();
+  // On resume iOS temporarily restores the tall viewport, then shrinks
+  // it again without a new tap. With a solid status bar the keyboard
+  // can reduce the visual height without panning the page at all.
+  if (iosApp && typing && layoutHeight - shown > DISMISS_NEAR) {
+    keyboardUp = risen = true;
+  }
+  const open = keyboardShown(orientation(), shown, typing);
+  let height = vv?.height ?? innerHeight;
+  // When rotating while pinched, Safari can include the browser toolbar
+  // in the visual height. Keep the controls within the scaled layout.
+  if (scale > 1) height = Math.min(height, layoutHeight / scale);
+  body.toggleAttribute('data-keyboard-inset', phone && open && risen);
+  body.toggleAttribute('data-short-zoom', phone && scale > 1 && height < 230);
+  if (!phone) {
     for (const name of ['--app-h', '--app-w', '--app-top', '--app-left']) root.style.removeProperty(name);
     setKeyboard(false);
     return;
   }
   // The app fills the visual viewport (also zoomed in), so the composer and
   // Send sit on the keyboard, in view.
-  root.style.setProperty('--app-h', Math.round(vv?.height ?? innerHeight) + 'px');
+  root.style.setProperty('--app-h', Math.round(height) + 'px');
   root.style.setProperty('--app-w', Math.round(vv?.width ?? innerWidth) + 'px');
-  root.style.setProperty('--app-top', Math.round(vv?.offsetTop ?? 0) + 'px');
-  root.style.setProperty('--app-left', Math.round(vv?.offsetLeft ?? 0) + 'px');
+  // Ignore rubber-band offsets beyond the layout viewport. Keep real
+  // keyboard panning and zoom, even if Safari reports them before focus.
+  const offset = (value, range) => Math.round(Math.max(0, Math.min(value, range))) + 'px';
+  root.style.setProperty('--app-top', vv ? offset(vv.offsetTop, layoutHeight - vv.height) : '0px');
+  root.style.setProperty('--app-left', vv ? offset(vv.offsetLeft, layoutWidth - vv.width) : '0px');
   setKeyboard(open);
 }
 function setKeyboard(open) {
@@ -785,6 +825,10 @@ export function syncMobile({ media, channel, server }) {
 window.visualViewport?.addEventListener('resize', remeasure);
 window.visualViewport?.addEventListener('scroll', remeasure);
 window.addEventListener('resize', remeasure);
+window.addEventListener('pageshow', remeasure);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) remeasure();
+});
 window.addEventListener('noise:layout', () => { remeasure(); draw(); });
 navigator.virtualKeyboard?.addEventListener?.('geometrychange', remeasure);
 // What brings an on-screen keyboard up (keyboard model v2): a touch or pen

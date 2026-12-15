@@ -150,9 +150,15 @@ function h264Rank(sdpFmtpLine = '') {
 
 // Sender/receiver codec preferences for one transceiver. Video keeps the
 // matching `video/rtx` entries so NACK retransmission stays negotiated.
-export function preferredCodecs(kind, codec, sending = false) {
+export function preferredCodecs(kind, codec, sending = false, preferBaseline = false) {
   let chosen = codecs(kind, codec, sending);
   if (!chosen.length || kind !== 'video') return chosen;
+  // The host can answer High first regardless of offer order. The share
+  // retries with the normal list if this narrower offer is unsupported.
+  if (sending && preferBaseline && codec === 'h264') {
+    const baseline = chosen.filter(c => /profile-level-id=42e0/i.test(c.sdpFmtpLine));
+    if (baseline.length) chosen = baseline;
+  }
   if (codec === 'h264' && chosen.length > 1) {
     chosen = [...chosen].sort((a, b) => h264Rank(a.sdpFmtpLine) - h264Rank(b.sdpFmtpLine));
   }
@@ -278,11 +284,17 @@ export class Peer {
       }
     };
     pc.onconnectionstatechange = pc.oniceconnectionstatechange = onState;
-    const transceivers = entries.map(({ map, track, sendEncodings }) => {
+    const transceivers = entries.map(({ map, track, sendEncodings, preferBaseline }) => {
       const tx = pc.addTransceiver(track || map.kind, { direction: track ? 'sendonly' : 'recvonly', ...(track && sendEncodings && { sendEncodings }) });
-      const allowed = preferredCodecs(map.kind, map.codec, !!track);
+      const allowed = preferredCodecs(map.kind, map.codec, !!track, preferBaseline);
       if (!allowed.length || !tx.setCodecPreferences) throw Error('unsupported_codec');
-      tx.setCodecPreferences(allowed);
+      try { tx.setCodecPreferences(allowed); }
+      catch (error) {
+        // Some WebViews enumerate a profile they reject on the transceiver.
+        if (map.kind === 'video' && ['InvalidModificationError', 'NotSupportedError'].includes(error.name))
+          throw Error('unsupported_codec', { cause: error });
+        throw error;
+      }
       return tx;
     });
     this.audioTx = transceivers.find((tx, i) => entries[i].track && entries[i].map.kind === 'audio') || null;
@@ -292,10 +304,8 @@ export class Peer {
         // Audio stays tight (15 ms); video trades ~50 ms for NACK/RTX recovery
         // on real links so single-packet loss does not trigger a freeze/PLI.
         const targetMs = event.track.kind === 'audio' ? 15 : 50;
-        try {
-          if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = targetMs;
-          if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = targetMs / 1000;
-        } catch {}
+        try { if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = targetMs; } catch {}
+        try { if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = targetMs / 1000; } catch {}
       }
       const entry = entries[transceivers.indexOf(event.transceiver)];
       if (entry?.receive) entry.receive(event.track, receiver);
@@ -307,10 +317,12 @@ export class Peer {
     await gather(pc, signal);
     const tracks = entries.map(({ map }, i) => ({ ...map, mid: transceivers[i].mid }));
     const offer = { channel: this.channel, sdp: pc.localDescription.sdp, tracks };
+    if (this.voiceId) offer.voice_id = this.voiceId;
     const videoBitrate = entries.find((e) => e.track && e.map.kind === 'video')?.sendEncodings?.[0]?.maxBitrate;
     if (videoBitrate > 0) offer.video_target_kbps = Math.round(videoBitrate / 1000);
     const answer = await this.store.host('rtc', offer);
     signal.throwIfAborted();
+    this.watchId = answer?.watch_id;
     this.negotiatedVideoMaxKbps = parseNegotiatedVideoMaxKbps(answer?.sdp);
     this.timer = setTimeout(() => this.fail(kinded(Error('Could not reach the host’s media port.'), 'path')), 15000);
     await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
@@ -946,7 +958,16 @@ export class RoomMedia {
     const previewEvents = { signal: this.life.signal };
     window.addEventListener('blur', () => { this.previewBlurred = true; refreshPreview(); }, previewEvents);
     window.addEventListener('focus', () => { this.previewBlurred = false; refreshPreview(); }, previewEvents);
-    document.addEventListener('visibilitychange', refreshPreview, previewEvents);
+    // WebKit can interrupt the Web Audio graph while the RTC peer stays connected.
+    const resumeMic = () => { if (!document.hidden) this.resumeMic(); };
+    document.addEventListener('resume', resumeMic, previewEvents);
+    window.addEventListener('pageshow', resumeMic, previewEvents);
+    window.addEventListener('focus', resumeMic, previewEvents);
+    document.addEventListener('visibilitychange', () => {
+      resumeMic();
+      for (const view of this.watching.values()) this.reportQuality?.frame?.(view, null);
+      refreshPreview();
+    }, previewEvents);
     document.addEventListener('fullscreenchange', refreshPreview, previewEvents);
     this.life.signal.addEventListener('abort', () => this.drawSender(null), { once: true });
     document.addEventListener('pointerdown', this.hideRevealed, { capture: true, signal: this.life.signal });
@@ -1845,12 +1866,19 @@ export class RoomMedia {
     const channel = room.channel_id;
     controls.hidden = this.selectedRoom === channel;
     this.screenShare?.observe(channel,presence);
-    const catalog = { streaming:presence.streaming_version === 1, preview: presence.voice_preview?.version === 1 ? presence.voice_preview : null, channel, name: room.name, tracks: presence.tracks || [], occupants: presence.voice_members ?? presence.members,
+    const catalog = { streaming:presence.streaming_version === 1, qualityReports:presence.stream_quality_version === 1,
+      playbackReports:presence.stream_quality_playback === true,
+      pressureReports:presence.stream_quality_pressure === true,
+      gapReports:presence.stream_quality_gaps === true,
+      lossPeakReports:presence.stream_quality_loss_peak === true,
+      gameReports:presence.stream_quality_game === true,
+      preview: presence.voice_preview?.version === 1 ? presence.voice_preview : null, channel, name: room.name, tracks: presence.tracks || [], occupants: presence.voice_members ?? presence.members,
       soundboard: soundboardList(presence), members, controls, channelButton: group.querySelector('.voice-channel'),
       serverMuted: Array.isArray(presence.server_muted_members) ? presence.server_muted_members : [] };
     this.rooms.set(channel, catalog);
     if (this.call?.channel === channel) {
       this.publishMuteState();
+      this.reportDecoders(this.call);
       if (this.call.connected) this.syncSoundboardBar();
     }
     for (const [key, view] of this.watching) {
@@ -1875,6 +1903,12 @@ export class RoomMedia {
     if (!catalog || this.life.signal.aborted) return;
     this.screenShare?.observe(channel,presence);
     catalog.streaming = presence.streaming_version === 1;
+    catalog.qualityReports = presence.stream_quality_version === 1;
+    catalog.playbackReports = presence.stream_quality_playback === true;
+    catalog.pressureReports = presence.stream_quality_pressure === true;
+    catalog.gapReports = presence.stream_quality_gaps === true;
+    catalog.lossPeakReports = presence.stream_quality_loss_peak === true;
+    catalog.gameReports = presence.stream_quality_game === true;
     catalog.tracks = presence.tracks || [];
     catalog.occupants = presence.voice_members ?? presence.members;
     catalog.soundboard = soundboardList(presence);
@@ -1894,6 +1928,7 @@ export class RoomMedia {
     this.applySpeakingClasses();
     if (this.call?.channel === channel) {
       this.publishMuteState();
+      this.reportDecoders(this.call);
       if (this.call.connected) this.syncSoundboardBar();
     }
     catalog.unavailable = false;
@@ -1995,7 +2030,10 @@ export class RoomMedia {
     }
     this.syncStillPublisher();
     if (!room || room.unavailable) this.drawSender(null);
-    for (const view of this.watching.values()) view.figure.hidden = view.channel !== this.selectedRoom;
+    for (const view of this.watching.values()) {
+      view.figure.hidden = view.channel !== this.selectedRoom;
+      if (view.figure.hidden) this.reportQuality?.frame?.(view, null);
+    }
     if (!room || room.unavailable) {
       this.voiceBar.classList.remove('on-stage');
       this.previewHeading.hidden = this.viewerBar.hidden = this.callDock.hidden = true;
@@ -2366,7 +2404,8 @@ export class RoomMedia {
     dot.classList.toggle('amber', sw || !!constraint);
     const chip = tile.querySelector('.sender-chip');
     if (chip) {
-      const tip = [constraint, active.diagnostics].filter(Boolean).join('\n');
+      const details = document.body?.dataset.shareDetails === 'on' ? active.diagnostics : null;
+      const tip = [constraint, details].filter(Boolean).join('\n');
       if (tip && chip.title !== tip) chip.title = tip;
       else if (!tip && chip.title) chip.removeAttribute('title');
     }
@@ -2614,7 +2653,7 @@ export class RoomMedia {
     const room = share && this.rooms.get(share.channel);
     const own = room?.tracks.find(t => t.kind === 'video' && t.rendition_of == null && t.member_id === this.memberId && t.track === share.track);
     const track = share?.stream?.getVideoTracks()[0];
-    const wanted = room?.preview?.allow_stills === true && own && track?.readyState === 'live'
+    const wanted = !this.networkOffline && room?.preview?.allow_stills === true && own && track?.readyState === 'live'
       ? [share.channel, own.track, own.generation].join('/') : '';
     if (this.stillPublisher?.key === wanted && this.stillPublisher.track === track) return;
     this.stillPublisher?.stop();
@@ -2826,7 +2865,7 @@ export class RoomMedia {
   // Starts the call the way the join prompt's main button does (W3: /join,
   // the palette): an open prompt closes first, and a prompt for this room
   // settles with the call's outcome.
-  confirmJoin(channel, mode) {
+  confirmJoin(channel, mode, transfer = null) {
     const prompt = this.prompt;
     if (prompt) {
       this.prompt = null;
@@ -2834,7 +2873,7 @@ export class RoomMedia {
       this.joinArea.replaceChildren();
     }
     this.joinDismissed = channel;
-    const started = this.beginCall(channel, mode);
+    const started = this.beginCall(channel, mode, transfer);
     if (prompt?.channel === channel) started.then(prompt.result.done);
     else prompt?.result.done(false);
     return started;
@@ -3013,7 +3052,7 @@ export class RoomMedia {
     else this.stage.scrollTop = top;
   }
 
-  beginCall(channel, mode) {
+  beginCall(channel, mode, transfer = null) {
     if (this.networkOffline) return Promise.resolve(false);
     const room = this.rooms.get(channel);
     if (!room || room.unavailable) return Promise.resolve(false);
@@ -3024,11 +3063,10 @@ export class RoomMedia {
     this.interruptedCall = null;
     if (this.call) this.endCall();
     else this.drawRejoinBar();
-    this.onBeforeJoin?.();
     this.notice.textContent = '';
     const call = this.call = {
       channel, name: room.name, listeners: new Map(), connected: false, mode: this.preferences?.transmit ?? 'vad', gain: (this.preferences?.micGain ?? 100)/100,
-      muted: !!this.premuted, pressed: false, life: new AbortController(), settled: settleable(),
+      transfer, muted: !!this.premuted || transfer?.mode === 'muted', pressed: false, life: new AbortController(), settled: settleable(),
       mic: { value: this.preferences?.inputId || '' }, echo: { checked: !!this.preferences?.echo },
       net: '', micIssue: '', attempt: 0, since: null,
     };
@@ -3090,6 +3128,7 @@ export class RoomMedia {
     if (reachable && this.networkOffline) return;
     const was = this.hostDown;
     this.hostDown = !reachable;
+    if (this.hostDown) this.reportQuality?.pause?.();
     const call = this.call;
     if (!call || was === this.hostDown) return;
     if (this.hostDown) {
@@ -3286,7 +3325,32 @@ export class RoomMedia {
     if (sending && receiving) this.setNet(call, '');
   }
 
+  // Prepare local audio first. Only the user's join/switch may claim the
+  // room. Every later publisher (including reconnects) uses that same ID.
+  async claimVoice(call, listening) {
+    if (!call.claiming) call.claiming = this.onClaimVoice(call, listening);
+    const accepted = await call.claiming;
+    if (this.call !== call) return false;
+    if (!accepted) {
+      this.endCall({ moved: true });
+      this.announce('Could not join voice. Check the current call and try again.');
+    }
+    return accepted;
+  }
+
   listen(call, micIssue = '') {
+    if (this.onClaimVoice && !call.voiceId) {
+      if (call.transfer && micIssue) {
+        this.endCall({ moved: true });
+        this.announce('Microphone unavailable. The call stayed on your other device.');
+        return;
+      }
+      // A host event can queue a renewal before the claim's continuation.
+      // It must see the listener state even in that interval.
+      call.listening = true;
+      this.claimVoice(call, true).then(ok => { if (ok && this.call === call) this.listen(call, micIssue); });
+      return;
+    }
     call.connected = call.listening = true;
     call.micIssue = micIssue;
     call.publisherUp = false;
@@ -3308,6 +3372,16 @@ export class RoomMedia {
       ...(id ? {deviceId: {exact: id}} : {}),
       echoCancellation: call.echo.checked, ...this.micConstraints(),
     }, video: false});
+  }
+
+  resumeMic() {
+    const call = this.call;
+    const ctx = call?.transmit;
+    if (!call?.connected || call.listening || !call.sendTrack?.enabled ||
+        (ctx?.state !== 'interrupted' && ctx?.state !== 'suspended')) return;
+    const mic = call.stream?.getAudioTracks()[0];
+    // Never re-request capture or override a user or system mute.
+    if (mic?.enabled && !mic.muted && mic.readyState === 'live') ctx.resume().catch(() => {});
   }
 
   monitorMic(call, stream) {
@@ -3348,9 +3422,12 @@ export class RoomMedia {
       } catch { /* The track's ended event remains available. */ }
     };
     track.onended = lost;
+    track.onunmute = () => {
+      if (this.call === call && call.stream === stream) this.resumeMic();
+    };
     navigator.mediaDevices.addEventListener('devicechange', devicesChanged);
     call.stopDeviceMonitor = () => {
-      track.onended = null;
+      track.onended = track.onunmute = null;
       navigator.mediaDevices.removeEventListener('devicechange', devicesChanged);
     };
   }
@@ -3616,6 +3693,8 @@ export class RoomMedia {
     if (this.networkOffline || this.call !== call) return;
     const gen = call.publishGen = (call.publishGen || 0) + 1;
     try {
+      if (this.onClaimVoice && !call.voiceId && !await this.claimVoice(call, false)) return;
+      if (this.networkOffline || this.call !== call || call.publishGen !== gen) return;
       const presence = await this.store.host('presence', { channel: call.channel });
       if (this.networkOffline || this.call !== call || call.publishGen !== gen) return;
       call.hostOk = true;
@@ -3631,6 +3710,7 @@ export class RoomMedia {
           this.publish(call);
         } else this.mediaFailed(call, error);
       });
+      peer.voiceId = call.voiceId;
       peer.start([{
         map: { kind: 'audio', codec: 'opus', direction: 'publish', track, audio_source: { kind: 'microphone' } },
         track: call.sendTrack,
@@ -4150,6 +4230,7 @@ export class RoomMedia {
     call.dockShare = dockShare;
     call.controls = { mute, deafen, dockMute, dockDeafen, muteSplit, deafSplit };
     this.callDock.replaceChildren(dock);
+    this.paintStatus(call);
     this.paintControls();
     paintHints(this.voiceBar);
     paintHints(this.callDock);
@@ -4210,6 +4291,7 @@ export class RoomMedia {
       call.sendTrack.enabled = enabled;
       const mic = call.stream?.getAudioTracks()[0];
       if (mic) mic.enabled = enabled;
+      if (enabled && this.call === call) this.resumeMic();
       this.updateGameOverlay?.();
     }
     if (call.hold) {
@@ -4785,7 +4867,7 @@ export class RoomMedia {
   followDisconnect(channel) {
     if (this.call?.channel === channel) this.endCall();
   }
-  endCall({ preserveInterrupted = false } = {}) {
+  endCall({ preserveInterrupted = false, moved = false } = {}) {
     const call = this.call;
     if (!call) return;
     if (this.screenShare?.active?.channel === call.channel) this.screenShare.stop();
@@ -4802,6 +4884,7 @@ export class RoomMedia {
     clearTimeout(call.deadline);
     clearTimeout(call.retry);
     clearTimeout(call.autoRetry);
+    clearTimeout(call.decoderReporting?.timer);
     clearInterval(call.gateTimer);
     call.gateTimer = 0;
     call.gateClock?.stop();
@@ -4816,18 +4899,18 @@ export class RoomMedia {
     // Out of the room as this page draws it now, not when the host's next
     // presence says so (app.mjs keeps replies it sent before it heard of
     // the Leave from listing this member there again).
-    this.left = { channel: call.channel, n: (this.left?.n ?? 0) + 1 };
-    const room = this.rooms.get(call.channel);
-    if (room?.occupants?.includes(this.memberId)) room.occupants = room.occupants.filter((id) => id !== this.memberId);
+    if (!moved) {
+      this.left = { channel: call.channel, n: (this.left?.n ?? 0) + 1 };
+      const room = this.rooms.get(call.channel);
+      if (room?.occupants?.includes(this.memberId)) room.occupants = room.occupants.filter((id) => id !== this.memberId);
+    }
     this.notice.classList.add('is-announcement');
     this.notice.textContent = preserveInterrupted ? 'Offline · Voice paused in ' + call.name + '.' : 'Left ' + call.name + '.';
     this.callDock.replaceChildren();
     call.settled.done(false);
     this.stopSpeakingMonitor();
-    if (wasConnected) {
-      playChime('leave', this.chimesEnabled, this.outputId);
-      this.onRoomChange?.();
-    }
+    if (wasConnected && !moved) playChime('leave', this.chimesEnabled, this.outputId);
+    if (wasConnected || call.claiming) this.onRoomChange?.();
     call.life.abort();
     call.stopDeviceMonitor?.();
     this.stopPreview(call);
@@ -4949,7 +5032,8 @@ export class RoomMedia {
     volSlider.max = '100';
     // The stream's own volume as this member last set it for this person
     // (rc.8), else the game audio volume from Settings.
-    const initPct = this.streamVolumeOf(track.member_id) ?? Math.round((this.gameVolume ?? 0.7) * 100);
+    const savedPct = this.streamVolumeOf(track.member_id);
+    const initPct = savedPct ?? Math.round((this.gameVolume ?? 1) * 100);
     volSlider.value = String(initPct);
     volSlider.setAttribute('aria-label', name + '’s stream volume');
     syncRangeFill(volSlider);
@@ -5086,7 +5170,9 @@ export class RoomMedia {
     const view = { started: Date.now(), channel, key, legId, track, publication: track, name, figure, video, speaker, soundBtn, autoSound: true, volumeBox: volume, volSlider, volReadout, theaterBtn,
       chip, dot, full, short, duoQuality, statsBox, statsBtn, toggleStats, statsEscape, paintWho, stats: null, trace: [],
       framesPresented: 0, lastPresentedAt: null, vfcHandle: null, vfcSupported: typeof video.requestVideoFrameCallback === 'function', settled: settleable() };
-    view.volume = initPct / 100;
+    // A displayed default is not an override. Keep following Settings
+    // until the viewer adjusts this person's stream slider.
+    view.volume = savedPct == null ? null : savedPct / 100;
     // Right-click: the stream's own menu, in every layout (rc.8).
     figure.addEventListener('contextmenu', (e) => {
       if (!this.onStreamMenu || e.target.closest('input')) return;
@@ -5131,14 +5217,18 @@ export class RoomMedia {
         this.fitStreams();
       };
       if (view.vfcSupported) {
-        const onFrame = () => {
+        const onFrame = (now, metadata) => {
           if (this.watching.get(key) !== view || view.stopping) {
             view.vfcHandle = null;
             return;
           }
           view.vfcHandle = video.requestVideoFrameCallback(onFrame);
           view.framesPresented = (view.framesPresented || 0) + 1;
+          // A single callback can cover several submissions to the compositor.
+          view.compositorFrames = metadata?.presentedFrames;
+          view.compositorAt = metadata?.presentationTime ?? now;
           view.lastPresentedAt = Date.now();
+          this.reportQuality?.frame?.(view, now);
         };
         view.vfcHandle = video.requestVideoFrameCallback(onFrame);
       }
@@ -5152,6 +5242,7 @@ export class RoomMedia {
       } }], () => {
         view.settled.done(true);
         view.connected = true;
+        this.reportQuality?.(this.rooms.get(view.channel), view, view.publication, false);
         this.autoSound(view);
       }).catch((error) => peer.fail(error));
     };
@@ -5160,8 +5251,9 @@ export class RoomMedia {
       if (!problem) { receive(track); return; }
       state.remove();
       const mid = node('div','','decode-state');
-      const title = problem === 'unsupported' ? 'This device can’t play this stream.' : '4K AV1 is too heavy for this device';
-      mid.append(node('b',title),node('span',problem === 'unsupported' ? 'No ' + track.codec.toUpperCase() + ' decoder' : 'Software decoding would stutter.'));
+      const codecName = ({h265:'HEVC',h264:'H.264'})[track.codec] || track.codec.toUpperCase();
+      const title = problem === 'unsupported' ? 'This device can’t play this stream.' : '4K ' + codecName + ' may stutter';
+      mid.append(node('b',title),node('span',problem === 'unsupported' ? 'No ' + codecName + ' decoder' : 'This device may struggle at full resolution.'));
       const actions = node('div');
       const light = room.tracks.find(t=>t.rendition_of===track.track && t.member_id===track.member_id && t.codec===track.codec && t.format?.height <= 1080);
       if (problem === 'heavy' && light) actions.append(button('Watch at 1080p',()=>{ view.decodeOverlay = false; video.removeAttribute('poster'); mid.remove(); receive(light); figure.focus(); }));
@@ -5171,7 +5263,7 @@ export class RoomMedia {
         const anyway = button('Watch anyway', () => { view.decodeOverlay = false; video.removeAttribute('poster'); mid.remove(); receive(track); figure.focus(); });
         if (light) anyway.classList.add('ghost');
         actions.append(anyway);
-        const guidance = node('small', 'This device reports that software decoding at the source resolution would drop frames.');
+        const guidance = node('small', 'This device reports that software decoding at the source resolution may drop frames.');
         guidance.hidden = true;
         const why = button('Why?', () => {
           guidance.hidden = !guidance.hidden;
@@ -5196,33 +5288,73 @@ export class RoomMedia {
 
   async decodeState(track) {
     if (!SUPPORTED_VIDEO_CODECS.includes(track.codec) || !codecs('video',track.codec).length) return 'unsupported';
-    if (track.codec !== 'av1' || !(track.format?.height >= 2160)) return null;
+    if (!['av1','h264','h265'].includes(track.codec) || !(track.format?.height >= 2160)) return null;
     const info = await this.decoderInfo(track.codec,track.format);
-    if (info?.supported === false) return 'unsupported';
+    // Generic H.26x estimates omit the negotiated profile. If RTP advertises
+    // the codec, leave the option to try the actual stream.
+    if (info?.supported === false) return track.codec === 'av1' ? 'unsupported' : 'heavy';
     return info?.smooth === false && info.powerEfficient === false ? 'heavy' : null;
   }
 
   async decoderInfo(codec,format) {
-    try { return await navigator.mediaCapabilities?.decodingInfo({type:'webrtc',video:{
-      contentType:'video/' + codec.toUpperCase(),width:format.width,height:format.height,
-      framerate:format.fps || 60,bitrate:format.bitrate || 15000000}}); } catch { return null; }
+    let timer;
+    try {
+      const probe = navigator.mediaCapabilities?.decodingInfo({type:'webrtc',video:{
+        contentType:'video/' + codec.toUpperCase(),width:format.width,height:format.height,
+        framerate:format.fps || 60,bitrate:format.bitrate || 15000000}});
+      if (!probe) return null;
+      return await Promise.race([probe, new Promise(resolve => {
+        timer = setTimeout(() => resolve(null), 1000);
+      })]);
+    } catch { return null; }
+    finally { clearTimeout(timer); }
   }
 
   async reportDecoders(call) {
-    const room = this.rooms.get(call?.channel);
-    const occupancy = room?.preview?.members.find(m => m.member_id === this.memberId)?.occupancy;
+    if (!call?.connected || this.call !== call || this.networkOffline || this.hostDown) return;
+    const lease = () => {
+      const room = this.rooms.get(call.channel);
+      return room?.streaming ? room.preview?.members?.find(m => m.member_id === this.memberId)?.occupancy : undefined;
+    };
+    const occupancy = lease();
     const client_id = this.clientId?.();
-    if (this.networkOffline || !call?.connected || !room?.streaming || !Number.isSafeInteger(occupancy) || !client_id || call.decoderReporting === occupancy) return;
-    call.decoderReporting = occupancy;
+    if (!Number.isSafeInteger(occupancy) || !client_id) return;
+    // A quiet room can go 20 seconds without a refresh. Retry transient
+    // failures independently of rendering, only for this call and lease.
+    let state = call.decoderReporting;
+    if (state?.occupancy !== occupancy || state.client_id !== client_id) {
+      clearTimeout(state?.timer);
+      state = call.decoderReporting = {occupancy, client_id, attempts:0};
+    }
+    if (state.blocked) return;
+    state.blocked = true;
+    let complete = false;
     try {
       const reports = await Promise.all(['av1','h264','vp9','vp8','h265'].map(async codec=>{
         const info = await this.decoderInfo(codec,{width:2560,height:1440,fps:60});
         return {codec,state:!codecs('video',codec).length || info?.supported === false ? 'unsupported' :
           !info ? 'unknown' : info.powerEfficient ? 'hardware' : 'software'};
       }));
-      if (this.call !== call || this.networkOffline) { call.decoderReporting = false; return; }
-      await this.store.host('streaming',{op:'report_decoders',channel:call.channel,occupancy,client_id,reports});
-    } catch { call.decoderReporting = false; }
+      if (this.call !== call || !call.connected || this.networkOffline || this.hostDown ||
+          call.decoderReporting !== state || lease() !== occupancy || this.clientId?.() !== client_id) return;
+      const signature = reports.map(r => r.state).join(',');
+      if (state.sent !== signature) {
+        await this.store.host('streaming',{op:'report_decoders',channel:call.channel,occupancy,client_id,reports});
+        state.sent = signature;
+      }
+      complete = reports.every(r => r.state !== 'unknown');
+    } catch {
+      // The first post can race the host's lease registration.
+    } finally {
+      const delay = [1000, 5000, 30000][state.attempts++];
+      if (!complete && delay && this.call === call && call.decoderReporting === state) {
+        state.timer = setTimeout(() => {
+          if (call.decoderReporting !== state) return;
+          state.blocked = false;
+          this.reportDecoders(call);
+        }, delay);
+      }
+    }
   }
 
   // A stream's numbers from its own receiver, about once a second.
@@ -5239,6 +5371,8 @@ export class RoomMedia {
     if (!report || this.watching.get(view.key) !== view || view.stopping || view.peer?.pc !== pc) return;
     recordReceiverSample(view, report, { blocked: this.blocked?.has?.(view.video) });
     updateVideoPlayout(view);
+    if (view.stats) view.stats.playoutMs = view.playoutMs;
+    this.reportQuality?.(this.rooms.get(view.channel), view, view.publication, false);
     if (!view.legId) {
       this.nextLegSeq = (this.nextLegSeq || 0) + 1;
       view.legId = 'leg-' + this.nextLegSeq;
@@ -5318,7 +5452,7 @@ export class RoomMedia {
     const lastFrame = s.msSinceDecoded != null
       ? fmtAgo(s.msSinceDecoded) + (s.msSincePresented != null ? ' (shown ' + fmtAgo(s.msSincePresented) + ')' : '')
       : (s.playbackState === 'startup' ? 'none yet' : null);
-    const lossDisplay = s.recentLoss != null ? s.recentLoss : s.loss;
+    const lossDisplay = s.recentLoss === undefined ? s.loss : s.recentLoss;
     const rows = [
       ['codec', s.codec ? s.codec + (s.hw === true ? ' · hw decode' : s.hw === false ? ' · software or limited' : '') : null],
       ['received', s.width && s.height ? s.width + '×' + s.height : null],
@@ -5350,10 +5484,20 @@ export class RoomMedia {
     const gameTrack = live.member_id !== this.memberId && room.tracks.find((t) => t.track === live.game_audio_track &&
       t.kind === 'audio' && t.audio_kind === 'game' && t.codec === 'opus' && t.member_id === live.member_id);
     const key = gameTrack && publicationKey(view.channel, gameTrack);
-    const follow = this.game?.view === view && this.game.key !== key;
-    if (follow) this.stopGame();
+    // Audio can disappear for several presence updates during a source
+    // switch. Follow the listener's selected picture, even when its old
+    // peer ended first. Never retry a failed generation on every redraw.
+    const selection = this.gameSelection;
+    const follow = selection?.view === view && selection.key !== key;
+    if (follow && this.game?.view === view) {
+      // We are stopping a working peer because its listing changed.
+      // The same publication may return. Keep failed peers' keys intact
+      // so an unchanged listing cannot start a retry loop.
+      selection.key = null;
+      this.stopGame();
+    }
     view.gameTrack = gameTrack;
-    if (follow && gameTrack) this.toggleGame(view);
+    if (follow && gameTrack && !this.networkOffline) this.toggleGame(view);
     else this.autoSound(view);
     // A stream without its own audio has no volume to set.
     view.volumeBox.hidden = !gameTrack;
@@ -5399,6 +5543,7 @@ export class RoomMedia {
   toggleGame(view) {
     const already = this.game?.view === view;
     this.stopGame();
+    this.gameSelection = null;
     if (already || this.networkOffline || view.stopping || !view.gameTrack || !this.watching.has(view.key)) return;
     const audio = node('audio');
     audio.dataset.source = 'game';
@@ -5410,6 +5555,7 @@ export class RoomMedia {
       this.report(error, view.channel);
     });
     this.game = { view, key: publicationKey(view.channel, view.gameTrack), audio, peer };
+    this.gameSelection = { view, key: this.game.key };
     audio.volume = this.duckedGameVolume(view);
     this.paintSpeaker(view);
     peer.start([{ map: watchMap(view.gameTrack), receive: (track) => this.attach(audio, track) }]).catch((error) => peer.fail(error));
@@ -5521,6 +5667,7 @@ export class RoomMedia {
     const view = this.watching.get(key);
     if (!view) return Promise.resolve();
     if (view.stopping) return view.stopping;
+    this.reportQuality?.stop?.(view);
     const first = this.beforeStopWatch?.(view);
     if (first) {
       view.stopping = Promise.resolve(first).catch(() => {}).then(() => this.finishStopWatch(key, view, restore));
@@ -5539,6 +5686,7 @@ export class RoomMedia {
     document.removeEventListener('keydown', view.statsEscape);
     document.removeEventListener('fullscreenchange', view.paintFull);
     this.watching.delete(key);
+    if (this.gameSelection?.view === view) this.gameSelection = null;
     if (this.game?.view === view) this.stopGame();
     view.peer?.close();
     this.discard(view.video);
@@ -5568,6 +5716,7 @@ export class RoomMedia {
   }
 
   reset() {
+    this.reportQuality?.reset?.();
     clearInterval(this.stateClock);
     clearTimeout(this.offlineGraceTimer);
     this.offlineGraceTimer = null;

@@ -28,6 +28,8 @@ mod share_sources;
 mod streaming;
 pub mod updater;
 mod watchdog;
+#[cfg(test)]
+mod webview_graphics;
 
 use std::{
     borrow::Cow,
@@ -70,6 +72,17 @@ const LAUNCHER_HTML: &str = include_str!("launcher.html");
 /// Every page keeps running while hidden (an open server stays online, in
 /// voice too): no timer throttling, backgrounding or occlusion.
 const BROWSER_ARGS: &str = "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --autoplay-policy=no-user-gesture-required";
+
+fn browser_args(adapter: Option<(i32, u32)>) -> String {
+    match adapter {
+        Some((hi, lo)) => format!("{BROWSER_ARGS} --use-angle=d3d11 --use-adapter-luid={hi},{lo}"),
+        None => BROWSER_ARGS.to_owned(),
+    }
+}
+
+// A cold Windows process launch alone can take 1.5 s. Start in parallel
+// with window creation and bound total waiting, including helper launch.
+const ADAPTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 const BRIDGE_JS: &str = r#"(function () {
   if (window.__noiseDesktop) return;
@@ -373,10 +386,12 @@ pub fn run() {
     let proxy = event_loop.create_proxy();
     // What this GPU can encode, for `getState().streaming` (an NVENC
     // session test in the hidden helper; no capture).
+    let adapter_start = std::time::Instant::now();
+    let (adapter_tx, adapter_rx) = std::sync::mpsc::channel();
     {
         let proxy_caps = proxy.clone();
         std::thread::spawn(move || {
-            let _ = proxy_caps.send_event(UserEvent::ShareCaps(native_share::probe_caps()));
+            let _ = proxy_caps.send_event(UserEvent::ShareCaps(native_share::probe_caps(adapter_tx)));
         });
     }
     // The WebView liveness check (F-04).
@@ -524,7 +539,21 @@ pub fn run() {
     let mut streaming = streaming::Streaming::new();
     // Every open server keeps its own WebView (P8-M, `servers.rs`); the
     // last server opened comes back first, or else the launcher.
-    let mut pages = Pages::new(WebContext::new(Some(data_dir)), Arc::clone(&shared_cfg), streaming.ancestor());
+    // The environment is shared by all pages. A slow or crashed helper
+    // must not hold up the UI for the full encoder timeout.
+    let adapter = adapter_rx
+        .recv_timeout(ADAPTER_TIMEOUT.saturating_sub(adapter_start.elapsed()))
+        .ok()
+        .flatten();
+    if adapter.is_some() {
+        log::line("probe", "Default D3D11 device unavailable. Trying alternate hardware for WebView2.");
+    }
+    let mut pages = Pages::new(
+        WebContext::new(Some(data_dir)),
+        Arc::clone(&shared_cfg),
+        streaming.ancestor(),
+        browser_args(adapter),
+    );
     let first = match config.last_server.as_deref() {
         Some(url) => pages.servers.open(url),
         None => pages.servers.show(servers::LAUNCHER),
@@ -1133,6 +1162,7 @@ struct Pages {
     servers: servers::Servers,
     views: std::collections::HashMap<u64, View>,
     context: WebContext,
+    browser_args: String,
     env: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
     cfg: Arc<Mutex<DesktopConfig>>,
     /// Every page's child frames (`frames.rs`).
@@ -1159,6 +1189,7 @@ impl Pages {
         context: WebContext,
         cfg: Arc<Mutex<DesktopConfig>>,
         ancestor: std::rc::Rc<std::cell::RefCell<Option<String>>>,
+        browser_args: String,
     ) -> Self {
         let overlay = overlay::Overlay::new(cfg.lock().unwrap().prefs.game_overlay);
         Self {
@@ -1166,6 +1197,7 @@ impl Pages {
             overlay,
             views: std::collections::HashMap::new(),
             context,
+            browser_args,
             env: None,
             cfg,
             frames: frames::SharedFrames::default(),
@@ -1239,7 +1271,7 @@ impl Pages {
             .with_bounds(page_bounds(window))
             .with_visible(false)
             .with_background_color((20, 21, 24, 255))
-            .with_additional_browser_args(BROWSER_ARGS)
+            .with_additional_browser_args(&self.browser_args)
             .with_initialization_script(BRIDGE_JS)
             .with_on_page_load_handler(move |event, _url| {
                 let _ = proxy_load.send_event(match event {
@@ -1653,7 +1685,7 @@ fn handle_ipc(
             return Vec::new();
         }
         let ctx = streaming::Context { webview: &view.webview, active_url: &page_url, proxy };
-        streaming.ipc(&ctx, &msg.cmd, msg.id, &msg.payload, class, origin_url);
+        streaming.ipc(&ctx, msg, class, origin_url);
         return Vec::new();
     }
     match msg.cmd.as_str() {
@@ -2590,10 +2622,6 @@ fn apply_prefs_patch(prefs: &mut DesktopPrefs, patch: &Value) {
     {
         prefs.duck_percent = v;
     }
-}
-
-fn resolve_ipc(webview: &wry::WebView, id: u64, ok: bool, value: &Value) {
-    resolve_ipc_doc(webview, id, None, ok, value);
 }
 
 /// A reply holding `origin`'s secrets (its kept session): evaluated only

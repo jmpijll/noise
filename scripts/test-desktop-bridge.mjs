@@ -87,4 +87,17 @@ await assert.rejects(frame.bridge.captureHotkey({ allowModifiers: true }), /clic
 await assert.rejects(frame.bridge.openExternal('https://example.com'), /click/);
 assert.equal(frame.posted.length, 0);
 
-console.log('desktop bridge: 9 checks passed');
+// A hidden server can remain loaded. A start retired on that page must
+// settle, even if a replacement document has reused the same numeric ID.
+const hidden = install(), replacement = install();
+const started = hidden.bridge.startNativeShare({startId:'a'});
+const unrelated = replacement.bridge.startNativeShare({startId:'b'});
+const {id,doc} = hidden.posted[0];
+assert.equal(id, replacement.posted[0].id);
+replacement.bridge.__resolve(id, false, 'Document retired', doc);
+hidden.bridge.__resolve(id, false, 'Document retired', doc);
+await assert.rejects(started, /Document retired/);
+replacement.bridge.__resolve(id, true, {shareId:'b1'}, replacement.posted[0].doc);
+assert.deepEqual(await unrelated, {shareId:'b1'});
+
+console.log('desktop bridge: 10 checks passed');

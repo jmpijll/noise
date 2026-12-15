@@ -310,8 +310,9 @@ where
         }
         let mut dropped = 0;
         let mut stamps = Restamp::default();
+        let mut pending = None;
         while active() && lane.game_active()? {
-            while let Ok(feed) = feeds.try_recv() {
+            while let Some(feed) = pending.take().or_else(|| feeds.try_recv().ok()) {
                 if let Some(old) = capture.take() {
                     dropped += old.dropped_packets();
                     let _ = old.stop();
@@ -323,7 +324,14 @@ where
                 thread::sleep(Duration::from_millis(10));
                 continue;
             };
-            if let Some(pcm) = current.recv_timeout(Duration::from_millis(20))?
+            let read = current.recv_timeout(Duration::from_millis(20));
+            // A switch can land during the blocking read. Neither the old
+            // samples nor an exit error belongs to the new source.
+            pending = feeds.try_recv().ok();
+            if pending.is_some() {
+                continue;
+            }
+            if let Some(pcm) = read?
                 && active()
                 && let Err(error) = lane.send(stamps.stamp(pcm.first_frame, Instant::now()), &pcm.samples)
             {
@@ -654,6 +662,68 @@ mod tests {
                 "a new binding cannot take the lane (dropped: {dropped_by_timeout})"
             );
             assert!(begun.elapsed() < CLEANUP, "{:?}", begun.elapsed());
+        }
+    }
+
+    // A Hold may arrive while the old process has a read in flight. Its
+    // last buffer or exit error must not cross into the new picture.
+    #[cfg(feature = "opus-audio")]
+    #[tokio::test]
+    async fn switch_discards_in_flight_pcm_and_old_process_exit() {
+        struct Lane(mpsc::Sender<(u64, i16)>, bool);
+        impl GameLane for Lane {
+            fn game_active(&self) -> Result<bool> {
+                Ok(!self.1)
+            }
+            fn send(&mut self, stamp: u64, pcm: &[i16]) -> Result<()> {
+                self.0.send((stamp, pcm[0]))?;
+                self.1 = pcm[0] == 3;
+                Ok(())
+            }
+        }
+        struct Generated {
+            switch: Option<mpsc::Sender<Feed<Self>>>,
+            next: i16,
+            exit: bool,
+        }
+        impl PcmSource for Generated {
+            fn recv_timeout(&mut self, _: Duration) -> Result<Option<PcmFrame>> {
+                let value = self.next;
+                self.next += 1;
+                if value == 2 {
+                    let switch = self.switch.take().unwrap();
+                    switch.send(Feed::Hold).unwrap();
+                    switch.send(Feed::Capture(Self { switch: None, next: 3, exit: false })).unwrap();
+                    ensure!(!self.exit, "old process exited");
+                }
+                Ok(Some(PcmFrame {
+                    samples: [value; FRAMES_PER_PACKET * CHANNELS],
+                    first_frame: if value == 2 { FRAMES_PER_PACKET as u64 } else { 0 },
+                    qpc_100ns: None,
+                    discontinuity: false,
+                }))
+            }
+            fn dropped_packets(&self) -> u64 {
+                0
+            }
+            fn stop(self) -> Result<()> {
+                Ok(())
+            }
+        }
+        for exit in [false, true] {
+            let (send, received) = mpsc::channel();
+            let (switch, feeds) = mpsc::channel();
+            drive_game_lane(
+                Lane(send, false),
+                Feed::Capture(Generated { switch: Some(switch), next: 1, exit }),
+                std::future::pending(),
+                None,
+                feeds,
+                |_, _| unreachable!(),
+            ).await.unwrap();
+            let frames: Vec<_> = received.into_iter().collect();
+            assert_eq!(frames.iter().map(|(_, sample)| *sample).collect::<Vec<_>>(), [1, 3]);
+            assert!(frames[1].0 >= FRAMES_PER_PACKET as u64);
         }
     }
 

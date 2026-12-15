@@ -2,7 +2,7 @@
 // the real picker document in a cross-origin frame of a test page in a
 // headless browser, with the app's frame channel (chrome.webview) replaced
 // by a relay to the test page. Checks the catalogue UI (tabs with counts,
-// tiles, filter, keyboard), the messages to the app, the theme guard, that
+// tiles, keyboard), the messages to the app, the theme guard, that
 // only the user's own input in the frame confirms a source (a script-made
 // click or key press does not), and that a hidden or covered frame reports
 // itself not visible (IntersectionObserver v2), which the app requires
@@ -105,20 +105,16 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
       const tiles = await frameEval(`[...document.querySelectorAll('.capture-source')].map(b => [b.dataset.id, b.textContent, b.getAttribute('aria-pressed'), !!b.querySelector('img').src])`);
       assert.deepEqual(tiles[0], ['1', 'Starfield3840×2160 · 120 fps', 'true', true]);
       assert.deepEqual(tiles[1], ['2', 'Visual Studio Code2560×1440', 'false', false]);
-      assert.equal(await frameEval(`document.querySelector('.source-filter span').textContent`), '3 shown · the row scrolls');
-      assert.equal(await frameEval(`document.querySelector('.source-filter input').placeholder`), 'Filter 4 sources…');
+      assert.equal(await frameEval(`document.querySelector('.source-actions span').textContent`), '');
+      assert.equal(await frameEval(`document.querySelector('input[type=search]') === null`), true);
       // The host's light theme passed the readability check.
       assert.equal(await frameEval(`getComputedStyle(document.documentElement).getPropertyValue('--fg').trim()`), '#18181b');
     });
 
-    await t.test('keyboard, filter, tabs and actions reach the app only', async () => {
+    await t.test('keyboard, tabs and actions reach the app only', async () => {
       await frameEval(`document.querySelector('.capture-source').focus(); document.querySelector('.capture-source').dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true}))`);
       await until((m) => m.op === 'state' && m.selected === '2', 'arrow selection');
-      await frameEval(`(() => { const f = document.querySelector('.source-filter input'); f.value = 'spot'; f.dispatchEvent(new Event('input')); })()`);
-      await until((m) => m.op === 'state' && m.selected === '3', 'filtered selection');
       await frameEval(`document.querySelector('.source-tabs button:nth-child(4)').click()`);
-      assert.equal(await frameEval(`document.querySelector('.source-filter span').textContent`), 'No matching sources');
-      await frameEval(`(() => { const f = document.querySelector('.source-filter input'); f.value = ''; f.dispatchEvent(new Event('input')); })()`);
       await until((m) => m.op === 'state' && m.selected === '4', 'screen tab selection');
       await frameEval(`document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))`);
       await until((m) => m.op === 'cancel', 'cancel');
@@ -152,7 +148,6 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
       await click(await centre('.confirm'));
       assert.deepEqual(await until((m) => m.op === 'confirm', 'clicked confirm'), { op: 'confirm', selected: '4' });
       // Enter after choosing a tile with the mouse.
-      await frameEval(`(() => { const f = document.querySelector('.source-filter input'); f.value = 'code'; f.dispatchEvent(new Event('input')); })()`);
       await frameEval(`document.querySelector('.source-tabs button').click()`);
       await click(await centre('.capture-source[data-id="2"]'));
       await until((m) => m.op === 'state' && m.selected === '2', 'clicked tile');
@@ -164,7 +159,7 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
       // The app refused it (not shown long enough): the frame says why.
       await browser.evaluate(`send({op:'unconfirmed'})`);
       await new Promise((r) => setTimeout(r, 100));
-      assert.equal(await frameEval(`document.querySelector('.source-filter span').textContent`), 'Show the whole list to go live');
+      assert.equal(await frameEval(`document.querySelector('.source-actions span').textContent`), 'Show the whole list to go live');
     });
 
     await t.test('a covered or translucent frame is not visible', async () => {

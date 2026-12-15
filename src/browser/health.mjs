@@ -161,6 +161,98 @@ function chainStep(part, version) {
 // data is in a table below.
 const VW = 960;
 const VH = 120;
+// Group snapshots by transport leg, keeping senders and viewers distinct
+// even if a publisher restarts on the same track number.
+function latestSamples(samples, now, key) {
+  const latest = new Map();
+  for (const s of samples || []) {
+    if (!(s.at_ms <= now && now - s.at_ms < 300000)) continue;
+    const id = key(s);
+    if (id != null && (!latest.has(id) || latest.get(id).at_ms < s.at_ms)) latest.set(id, s);
+  }
+  return [...latest.values()].sort((a,b) => b.at_ms - a.at_ms).slice(0, 16);
+}
+
+export function relayQualitySamples(samples, now) {
+  return latestSamples(samples, now, s => s.leg + '/' + s.track);
+}
+
+// Older hosts only have the instantaneous reading. Keep each track separate
+// even when two tracks use the same receive connection.
+export function relayQueuePeaks(samples, now) {
+  const peaks = new Map();
+  for (const s of samples || []) {
+    if (!(s.at_ms <= now && now - s.at_ms <= 60000)) continue;
+    const peak = s.peak_queue_ms ?? s.queue_ms;
+    if (!Number.isFinite(peak)) continue;
+    const key = s.leg + '/' + s.track;
+    peaks.set(key, Math.max(peaks.get(key) ?? 0, peak));
+  }
+  return peaks;
+}
+
+export function clientQualityRows(samples, now) {
+  return latestSamples(samples, now, s => s.metrics ? s.leg : null).map(s => {
+    const m = s.metrics;
+    const path = {browser:'Browser sender', nvenc:'NVENC sender', viewer:'Viewer'}[s.path];
+    const text = [];
+    const add = (value, label, unit = '') => {
+      if (value != null) text.push(label + value + unit);
+    };
+    if (s.browser_reason) text.push(s.browser_reason.replaceAll('_',' '));
+    if (s.hardware != null) text.push(s.hardware ? 'hardware' : 'software');
+    if (s.state && s.state !== 'none') text.push(s.state === 'cpu' ? 'CPU limited' : s.state);
+    const output = m.width && m.height ? m.width + '×' + m.height : null;
+    const source = m.capture_width && m.capture_height ? m.capture_width + '×' + m.capture_height : null;
+    if (source && source !== output) {
+      text.push('capture ' + source + (output ? ' → encoded ' + output : ''));
+    } else if (output) text.push(output);
+    add(m.requested_fps, 'requested ', ' fps');
+    add(m.capture_fps, 'capture ', ' fps');
+    add(m.fps, s.path === 'viewer' ? 'decoded ' : 'encoded ', ' fps');
+    add(m.min_fps, 'low ', ' fps');
+    add(m.compositor_fps, 'compositor ', ' fps');
+    for (const [k, label] of [['kbps','payload'], ['requested_kbps','requested'], ['grant_kbps','grant'],
+      ['target_kbps','target'], ['available_kbps','estimated upload'], ['viewer_kbps','viewer cap'], ['uplink_kbps','uplink cap']]) {
+      if (m[k] != null) text.push(label + ' ' + rateText(m[k]));
+    }
+    // The browser can shrink a picture even when the sender requests 1×.
+    if (m.scale_pct != null && (m.scale_pct !== 100 || (source && output && source !== output)))
+      text.push('requested downscale ' + m.scale_pct / 100 + '×');
+    for (const type of ['encode','decode']) {
+      if (m[type + '_us'] != null) text.push(type + ' ' + nf(m[type + '_us'] / 1000, 1) + ' ms');
+    }
+    add(m.rtt_ms, 'RTT ', ' ms');
+    if (m.loss_bp != null) text.push((s.path === 'browser' ? 'uplink loss ' : 'loss ') + m.loss_bp / 100 + '%');
+    if (m.max_loss_bp > 0) text.push('peak uplink loss ' + m.max_loss_bp / 100 + '%');
+    add(m.jitter_ms, 'jitter ', ' ms');
+    add(m.packet_delay_ms, 'send queue ', ' ms');
+    add(m.max_packet_delay_ms, 'peak ', ' ms');
+    add(m.h264_qp, 'H.264 QP ', '');
+    add(m.buffer_ms, 'buffer ', ' ms');
+    add(m.buffer_target_ms, 'buffer target ', ' ms');
+    add(m.buffer_min_ms, 'buffer minimum ', ' ms');
+    add(m.max_frame_age_ms, 'oldest frame ', ' ms');
+    add(m.max_callback_gap_ms, 'longest callback gap ', ' ms');
+    add(m.presentation_age_ms, 'presentation age ', ' ms');
+    add(m.freezes, '', ' freezes');
+    add(m.freeze_ms, 'total freeze time ', ' ms');
+    add(m.dropped, '', ' WebRTC drops');
+    if (m.playback_dropped != null && m.playback_total != null)
+      text.push('player dropped ' + m.playback_dropped + ' of ' + m.playback_total);
+    add(m.keyframes, '', ' keyframes');
+    add(m.plis, '', ' PLIs');
+    add(m.nacks, '', ' NACKs');
+    add(m.rtx_packets, '', ' retransmitted packets');
+    add(m.playout_ms, 'playout target ', ' ms');
+    add(m.game_jitter_ms, 'game audio jitter ', ' ms');
+    add(m.game_buffer_ms, 'game audio buffer ', ' ms');
+    add(m.game_lost, 'game audio packets lost since last report ', '');
+    add(m.game_concealed_ms, 'game audio concealed since last report ', ' ms');
+    return [`${path} #${s.leg} · track ${s.track} · ${s.codec.toUpperCase()} · last report ${new Date(s.at_ms).toLocaleTimeString()}`, text.join(' · ')];
+  });
+}
+
 function chart(video, now, admission) {
   // A bucket that began moments ago has no sample yet; it is not downtime.
   const points = (video.history || []).filter((p, i, all) => !(i === all.length - 1 && p.kbps == null && now - p.start_ms < 30000));
@@ -259,10 +351,6 @@ function chart(video, now, admission) {
 
   const rows = points.filter((p) => p.kbps != null).reverse();
   const m = video.metrics;
-  const legs = new Map();
-  for (const sample of video.watch_samples || []) {
-    legs.set(sample.leg + '/' + sample.track, sample);
-  }
   const transportRows = m ? [
     ['Sender REMB / host target', `${m.remb_kbps ? rateText(m.remb_kbps) : '—'} / ${m.host_target_kbps ? rateText(m.host_target_kbps) : '—'}`],
     ['Viewer-leg BWE (scaled / raw)', `${m.viewer_bwe_kbps ? rateText(m.viewer_bwe_kbps) : '—'} / ${m.viewer_bwe_raw_kbps ? rateText(m.viewer_bwe_raw_kbps) : '—'}`],
@@ -272,9 +360,9 @@ function chart(video, now, admission) {
       `${m.publish_queue_drops} / ${m.publish_in_flight_drops} / ${m.relay_read_drops} / ${m.relay_full_drops} / ${m.relay_delivery_drops} / ${m.watch_queue_drops} / ${m.watch_order_gaps}`],
     ['PLIs (sent / coalesced / watch req)', `${m.publish_plis_sent} / ${m.publish_plis_coalesced} / ${m.watch_keyframe_requests}`],
   ] : [];
-  const recent = (video.watch_samples || []).filter(s => now - s.at_ms <= 60000 && s.at_ms <= now);
-  if (recent.length) {
-    transportRows.push(['Peak sampled queue in retained last-minute data', Math.max(...recent.map(s => s.queue_ms)) + ' ms']);
+  const peaks = relayQueuePeaks(video.watch_samples, now);
+  if (peaks.size) {
+    transportRows.push(['Peak sampled queue in retained last-minute data', Math.max(...peaks.values()) + ' ms']);
   }
   for (const kind of ['read', 'write']) {
     const stats = admission?.[kind];
@@ -282,14 +370,17 @@ function chart(video, now, admission) {
       stats.queue_full + ' full, ' + stats.queue_timeouts + ' timed out, ' +
       (stats.peak_wait_us / 1000).toFixed(1) + ' ms peak wait, ' + (stats.peak_work_us / 1000).toFixed(1) + ' ms peak work']);
   }
-  for (const sample of [...legs.values()].sort((a, b) => b.at_ms - a.at_ms).slice(0, 16)) {
+  for (const sample of relayQualitySamples(video.watch_samples, now)) {
+    const peak = peaks.get(sample.leg + '/' + sample.track);
     transportRows.push([
-      'Viewer leg ' + sample.leg + ' · track ' + sample.track + ' · ' + new Date(sample.at_ms).toLocaleTimeString(),
+      'Viewer leg ' + sample.leg + ' · track ' + sample.track + ' · last sample ' + new Date(sample.at_ms).toLocaleTimeString(),
       [sample.viewer_kbps != null ? rateText(sample.viewer_kbps) + ' estimate' : 'No estimate',
-        sample.queue_ms + ' ms queue', sample.discarded + ' shed', sample.write_failures + ' write failures',
+        sample.queue_ms + ' ms queue', peak != null && peak > sample.queue_ms && peak + ' ms recent peak',
+        sample.discarded + ' shed', sample.write_failures + ' write failures',
         sample.keyframe_requests + ' keyframe requests', sample.shedding && 'Waiting for recovery'].filter(Boolean).join(' · ')
     ]);
   }
+  const clientRows = clientQualityRows(video.client_samples, now);
   const table = h('details', { class: 'hl-table', 'data-open-key': 'chart-table' },
     h('summary', { 'data-key': 'chart-table', text: 'Show as table' }),
     rows.length
@@ -297,6 +388,9 @@ function chart(video, now, admission) {
         h('thead', {}, h('tr', {}, h('th', { scope: 'col', text: '15 minutes from' }), h('th', { scope: 'col', text: 'Video payload out' }))),
         h('tbody', {}, ...rows.map((p) => h('tr', {}, h('td', { text: new Date(p.start_ms).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) }), h('td', { text: rateText(p.kbps) }))))))
       : h('p', { class: 'hl-note', text: 'No samples in the last 24 hours.' }),
+    clientRows.length ? h('div', { class: 'hl-note', 'data-part': 'stream-clients' },
+      h('strong', { text:'Client reports · last 5 minutes' }),
+      ...clientRows.map(([name, summary]) => h('p', {}, h('b',{text:name}), h('br'), summary))) : null,
     transportRows.length
       ? h('div', { class: 'hl-note', 'data-part': 'stream-metrics' },
         h('strong', { text: 'Stream transport' }),
@@ -472,7 +566,7 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
     part(view, 'checks', JSON.stringify([d.checks, d.reachability, minute, ui.ask, ui.askStatus, ui.members]), () => checksCard(d, now));
     let cols = view.querySelector(':scope > [data-slot="cols"]');
     if (!cols) view.append(cols = h('div', { class: 'hl-cols', 'data-slot': 'cols' }));
-    part(cols, 'chart', JSON.stringify([d.video.history, d.video.peak, d.video.budget_kbps, d.video.metrics, d.video.watch_samples, d.database_admission]), () => chart(d.video, now, d.database_admission));
+    part(cols, 'chart', JSON.stringify([d.video.history, d.video.peak, d.video.budget_kbps, d.video.metrics, d.video.watch_samples, d.video.client_samples, d.database_admission, minute]), () => chart(d.video, now, d.database_admission));
     part(cols, 'backup', JSON.stringify([d.volume, d.storage, d.steps.stop, d.steps.backup, d.steps.run_from, minute, ui.backupHow]), () => backupCard(d, now));
     if (needsFocus) {
       needsFocus = false;

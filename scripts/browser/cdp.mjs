@@ -331,6 +331,9 @@ export class CdpBrowser {
 
 export async function launchBrowser({
   disableGpu = process.env.NOISE_TEST_BROWSER_SOFTWARE === '1',
+  adapter = process.env.NOISE_TEST_DXGI_LUID,
+  disableVideoDecodeAcceleration = false,
+  disableVideoEncodeAcceleration = false,
   label = 'peer',
   browser = 'auto',
   spkiPins = [],
@@ -344,7 +347,6 @@ export async function launchBrowser({
   const found = findBrowser(browser);
   // Use only for an explicitly selected test adapter on a hybrid host.
   // A DXGI LUID is local to this boot. Never change OS graphics policy.
-  const adapter = process.env.NOISE_TEST_DXGI_LUID;
   if (adapter) {
     const [high, low] = adapter.split(',').map(Number);
     if (process.platform !== 'win32' || !headless || disableGpu ||
@@ -377,6 +379,10 @@ export async function launchBrowser({
 
   if (autoSelectDesktop) args.push('--auto-select-desktop-capture-source=Entire screen');
   if (disableGpu) args.push('--disable-gpu', '--disable-accelerated-video-decode', '--disable-accelerated-video-encode');
+  else {
+    if (disableVideoDecodeAcceleration) args.push('--disable-accelerated-video-decode');
+    if (disableVideoEncodeAcceleration) args.push('--disable-accelerated-video-encode');
+  }
   if (headless) {
     args.push('--headless=new');
   }

@@ -16,7 +16,7 @@ const STRIP: u32 = 2048;
 pub(super) fn fitted_size((w, h): (u32, u32)) -> Result<(u32, u32)> {
     ensure!(
         (2..=16384).contains(&w) && (2..=16384).contains(&h),
-        "source dimensions cannot be encoded as AV1 4:2:0: {w}x{h}"
+        "source dimensions cannot be encoded as 4:2:0: {w}x{h}"
     );
     if w <= MAX.0 && h <= MAX.1 {
         return Ok((w & !1, h & !1));

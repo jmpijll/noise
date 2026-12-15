@@ -3,6 +3,14 @@ import { removeSurface } from './extras.mjs';
 import { label as keyLabel } from './shortcuts.mjs';
 import { textEl as el, placePopup, followViewport } from './dom.mjs';
 
+export const INACTIVE_SHARE_MESSAGE = 'Another server controls screen sharing. Stop sharing or leave voice there first.';
+
+export function hasStreamingBridge(desktop, state) {
+  return (state.streaming == null || state.streaming.version === 1) &&
+    ['startNativeShare','openSharePicker','closeSharePicker','listShareSources','selectShareSource',
+      'updateNativeShare','cancelShareUpdate'].every(k => typeof desktop?.[k] === 'function');
+}
+
 export const presets = {
   Auto: [1440, 60, 15, 'fits the budget'],
   Smooth: [1440, 120, 20, '1440p120 · ~20 Mbps'],
@@ -36,7 +44,7 @@ export function sendMetrics(active, dimensions = false) {
   return [m.codec?.toUpperCase(), m.height && (dimensions && m.width ? m.width + '×' + m.height : tier(m.height)),
     Number.isFinite(m.fps) && m.fps + ' fps', Number.isFinite(m.mbps) && m.mbps.toFixed(1) + ' Mbps up',
     dimensions && Number.isInteger(m.effective_kbps) && rate(m.effective_kbps) + ' Mbps target',
-    dimensions && Number.isInteger(m.host_grant_kbps) && m.host_grant_kbps < m.requested_kbps && 'Host limit ' + rate(m.host_grant_kbps) + ' Mbps',
+    dimensions && Number.isInteger(m.host_grant_kbps) && m.host_grant_kbps < m.requested_kbps && 'Sender grant ' + rate(m.host_grant_kbps) + ' Mbps',
     dimensions && Number.isInteger(m.viewer_ceiling_kbps) && Number.isInteger(m.host_grant_kbps) && m.viewer_ceiling_kbps < m.host_grant_kbps && m.effective_kbps === m.viewer_ceiling_kbps && 'Viewer bandwidth',
     dimensions && Number.isInteger(m.uplink_ceiling_kbps) && Number.isInteger(m.host_grant_kbps) && m.uplink_ceiling_kbps < m.host_grant_kbps && m.effective_kbps === m.uplink_ceiling_kbps && 'Upload bandwidth',
     dimensions && (active.nativeReady ? 'Native capture' : active.stream && 'Browser capture'),
@@ -45,7 +53,10 @@ export function sendMetrics(active, dimensions = false) {
 export function senderConstraintText(active) {
   if (!active) return '';
   const m = active.metrics || {};
-  if (active.allocation?.limiting_reason === 'no_viewers' || m.host_grant_kbps === 0) return 'Waiting for viewers';
+  const grant = active.allocation;
+  // With a bound viewer a zero budget can also produce a zero grant.
+  // Prefer the allocator's reason over a possibly older encoder sample.
+  if (grant?.limiting_reason === 'no_viewers' || (!grant && m.host_grant_kbps === 0)) return 'Waiting for viewers';
   if (active.limit === 'cpu') return "Sender's CPU is limiting the frame rate";
   if (Number.isInteger(m.viewer_ceiling_kbps) && Number.isInteger(m.host_grant_kbps) && m.viewer_ceiling_kbps < m.host_grant_kbps && m.effective_kbps === m.viewer_ceiling_kbps) {
     return 'Viewer bandwidth is limiting quality';
@@ -53,14 +64,24 @@ export function senderConstraintText(active) {
   if (Number.isInteger(m.uplink_ceiling_kbps) && Number.isInteger(m.host_grant_kbps) && m.uplink_ceiling_kbps < m.host_grant_kbps && m.effective_kbps === m.uplink_ceiling_kbps) {
     return 'Upload bandwidth is limiting quality';
   }
-  if (active.allocation?.limiting_reason === 'server_upload') return 'Server upload budget is limiting quality';
+  // The host knows its grant. It cannot say whether the sender is hitting
+  // that ceiling, especially when WebRTC also sees a slower receiver.
+  if (grant?.limiting_reason === 'server_upload' &&
+      Number.isInteger(grant.effective_kbps) && grant.effective_kbps < grant.requested_kbps) {
+    return 'Server cap ' + rate(grant.effective_kbps) + ' Mbps of ' + rate(grant.requested_kbps) + ' Mbps requested';
+  }
   if (Number.isInteger(m.host_grant_kbps) && Number.isInteger(m.requested_kbps) && m.host_grant_kbps < m.requested_kbps) {
-    return 'Server upload budget is limiting quality (' + rate(m.host_grant_kbps) + ' Mbps)';
+    // The encoder can still have the previous grant during a live switch.
+    // Only the allocation above identifies a server budget constraint.
+    return 'Sender has ' + rate(m.host_grant_kbps) + ' of ' + rate(m.requested_kbps) + ' Mbps requested';
   }
   // WebRTC reports "bandwidth" for a receiver or relay cap too.
   if (active.limit === 'bandwidth') return active.stream ? 'Bandwidth is limiting quality' : 'Upload bandwidth is limiting quality';
   if (active.fpsWarning) return active.fpsWarning;
-  if (active.negotiatedCapWarning) return active.negotiatedCapWarning;
+  // On a streaming-aware host the SDP ceiling may simply be its total
+  // budget. Wait for the matching allocation before attributing a limit.
+  if (active.negotiatedCapWarning && (active.committedKbps == null || grant?.requested_kbps === active.committedKbps))
+    return active.negotiatedCapWarning;
   return '';
 }
 export function grantText(a) {
@@ -82,7 +103,7 @@ export function toast(kind, title, detail, action, invoke) {
   const copy = el('div');
   copy.append(el('b', title), el('small', detail));
   const b = btn(action, () => { box.remove(); invoke(); });
-  box.append(icon(kind === 'grant' ? 'alert' : 'micoff'), copy, b);
+  box.append(icon(kind === 'mic' ? 'micoff' : 'alert'), copy, b);
   let stack = document.querySelector('.stream-toast-stack');
   if (!stack) {
     stack = el('div', '', 'stream-toast-stack');
@@ -92,6 +113,18 @@ export function toast(kind, title, detail, action, invoke) {
   else stack.append(box);
   setTimeout(() => { if (!box.contains(document.activeElement)) box.remove(); }, 12000);
   return box;
+}
+
+function browserAudio(active) {
+  const track = active?.stream?.getAudioTracks().find(t => t.readyState !== 'ended');
+  const tab = active?.stream?.getVideoTracks?.()[0]?.getSettings?.().displaySurface === 'browser';
+  return { track, label:tab ? 'Tab audio' : 'Source audio', tab };
+}
+
+function captureLabel(active) {
+  const path = active.nativePending || active.nativeReady ? 'NVIDIA NVENC' : 'Browser capture';
+  const codec = active.metrics?.codec || active.codec;
+  return codec ? path + ' · ' + codec.toUpperCase() : path;
 }
 
 export function sharingMenu(share, from, grantFocus = false) {
@@ -110,24 +143,40 @@ export function sharingMenu(share, from, grantFocus = false) {
     menu.append(item);
     return item;
   };
-  menu.append(el('h3', 'Sharing ' + (active.title || 'screen') + (Number.isInteger(active.viewers) ? ' · ' + active.viewers + ' watching' : '')));
+  const heading = el('h3', 'Sharing ' + (active.title || 'screen') + (Number.isInteger(active.viewers) ? ' · ' + active.viewers + ' watching' : ''));
+  heading.append(el('span',captureLabel(active),'share-path'));
+  if (active.captureNotice) heading.append(el('span',active.captureNotice,'share-path'));
+  menu.append(heading);
   const edit = mode => { close(); share.configure(active.channel, from, mode); };
   const supported = active.nativePending ? !!share.caps : !!active.peer?.pc;
   const change = row('win','Change source…','', () => edit('source'));
-  change.disabled = !supported || !!active.switching;
+  change.disabled = !supported || !!active.switching || !!share.networkOffline;
   const options = active.options;
   const quality = row('chart','Quality', (options?.preset || 'Custom') + ' · ' + tier(options?.resolution || share.preferences.resolution) + (options?.fps || share.preferences.fps), () => edit('quality'));
+  if (active.fpsWarning || (active.want4k60 && !active.promoted4k60)) {
+    quality.querySelector('small').append(el('span', ' · ' + (active.fpsWarning ||
+      (active.metrics?.hw === false ? 'At 30 fps while using software encoding'
+        : active.slow4kEncode ? 'At 30 fps while the encoder needs more time per frame'
+        : 'At 30 fps until the picture and connection are stable'))));
+  }
   quality.querySelector('small').append(icon('right',14));
-  quality.disabled = !supported || !!active.switching;
+  quality.disabled = !supported || !!active.switching || !!share.networkOffline;
+  if (share.networkOffline) change.title = quality.title = 'Reconnect before changing your stream';
   const grant = row('zap','Server grant',grantText(active.allocation));
   grant.tabIndex = -1;
   grant.dataset.grant = '';
-  const audio = row('vol','Audio', ({off:'Off',app:'This app only',system:'Whole system',source:'Selected source audio'}[options?.audioMode] || (active.stream?.getAudioTracks().length ? 'Source audio' : 'Off')), () => edit('audio'));
-  const browserSound = !active.nativePending && !!active.stream?.getAudioTracks().length;
+  const sound = browserAudio(active);
+  const browserSound = !active.nativePending && !!sound.track;
+  const audioLabel = active.nativePending
+    ? (active.appAudioPaused ? 'App audio paused' : {app:'Shared app only',system:'All PC audio except Noise'}[options?.audioMode] || 'Off')
+    : browserSound && sound.track.enabled && options?.audioMode !== 'off' ? sound.label : 'Off';
+  const audio = row('vol','Audio',audioLabel, () => edit('audio'));
   audio.disabled = !supported || !!active.switching || (!active.nativePending && !browserSound);
   if (!active.nativePending && !browserSound) {
     audio.title = 'Choose Change source to select picture and sound together.';
     audio.querySelector('small').append(el('span',' · Change source to choose sound'));
+  } else if (active.appAudioPaused) {
+    audio.querySelector('small').append(el('span',' · Can resume when Noise follows a game'));
   } else if (active.audioNotice) audio.querySelector('small').append(el('span',' · '+active.audioNotice));
   audio.querySelector('small').append(icon('right',14));
   if (!supported) change.title = quality.title = audio.title = 'This capture helper requires stopping and starting a new share';
@@ -145,6 +194,11 @@ export function sharingMenu(share, from, grantFocus = false) {
   stop.classList.add('danger');
   const key = keyLabel('golive');
   if (key) stop.querySelector('small').append(el('kbd',key));
+  if (document.body.dataset.shareDetails === 'on' && active.diagnostics) {
+    const details = el('details', '', 'share-diagnostics');
+    details.append(el('summary', 'Sender statistics'), el('div', active.diagnostics));
+    menu.append(details);
+  }
   document.body.append(menu);
   menu.surfaceSource = from;
   window.NoiseShell.showFrom(menu, from);
@@ -178,6 +232,7 @@ export function picker(share, channel, from, mode, confirm) {
   const active = share.active;
   const room = share.room(channel);
   const native = !!share.caps && (!active || active.nativePending);
+  const diagnostics = document.body.dataset.shareDetails === 'on';
   const sourcesShown = native && ['start','source'].includes(mode);
   // The Windows app shows its catalogue in a frame it serves itself: this
   // page never sees source titles or thumbnails, only the choice the user
@@ -187,33 +242,75 @@ export function picker(share, channel, from, mode, confirm) {
   const fixedRate = live && !native && !room?.streaming;
   const presetTable = native ? presets : webPresets(active?.hw4k60 === true);
   const opts = {...{preset:'Auto', resolution:1440, fps:60, bitrate:native ? 15 : 18, codec:'auto', audioMode:'app', cursor:false, maintainFps:true, hdr:false}, ...active?.options};
+  const suggestion = native && !live ? share.nativeSuggestion?.(channel) : null;
+  if (native && !live) opts.codec = suggestion?.codec || share.preferences?.codec || 'auto';
+  if (native && !live) {
+    // Match the browser share sheet. A saved cap, lower resolution or
+    // non-default cadence should not be replaced by 1440p60 / 15 Mbps.
+    const {resolution = 2160, fps = 60, bitrate = 0} = share.preferences || {};
+    if (bitrate > 0 || resolution < 1440 || fps !== 60) {
+      // Settings describe an upper bound. Only an explicit rate choice
+      // in this sheet should bypass viewer and uplink adaptation.
+      Object.assign(opts, {preset:'Custom', resolution, fps, adaptiveRate:true,
+        bitrate:bitrate || (resolution <= 720 ? 8 : resolution <= 1080 ? 12 : resolution <= 1440 ? 15 : 30)});
+    }
+  }
   if (live) opts.codec = active.metrics?.codec || active.codec || opts.codec;
-  // The audio default ("<window> only", as drawn) waits for the catalogue to
-  // choose a window; only the user's own choice replaces it.
-  const defaultAudio = opts.audioMode;
-  let audioChosen = false;
+  if (native && !live && share.preferences?.audio === false) opts.audioMode = 'off';
+  // Keep the user's choice across catalogue refreshes. A display has
+  // no app of its own. Never widen app capture to system loopback.
+  let audioChoice = native && active?.appAudioPaused && mode === 'audio' ? 'app' : opts.audioMode;
   const sheet = share.sheet = el('dialog','','stream-sheet');
   sheet.channel = channel;
   sheet.setAttribute('aria-labelledby','stream-sheet-title');
   sheet.innerHTML = `<header><h3 id="stream-sheet-title"></h3><button type="button" class="dismiss" aria-label="Close (Esc)"></button></header>
     <iframe class="source-frame" title="Capture sources" hidden></iframe><p class="frame-status" role="status" hidden></p>
     <div class="source-tabs"></div><div class="source-wrap"><div class="source-list" role="group" aria-label="Capture sources"></div></div>
-    <div class="source-filter"><label class="filter-field"><input type="search" aria-label="Filter sources"></label><span></span></div>
+    <div class="source-status" role="status"></div>
     <section class="share-quality"><h4>Quality</h4><div class="share-presets"></div><div class="share-custom"></div></section>
     <div class="share-estimate"></div><div class="share-opts"></div>
     <footer><small></small><button type="button" class="cancel">Cancel</button><button type="button" class="btn-accent submit"></button></footer>`;
   const q = s => sheet.querySelector(s);
-  q('.dismiss').append(icon('x',16)); q('.filter-field').prepend(icon('search',14));
+  q('.dismiss').append(icon('x',16));
   const roomName = room?.name || 'this room';
   const remote = room?.tracks.find(t => t.kind === 'video' && t.rendition_of == null && t.member_id !== share.memberId());
   q('h3').textContent = ({start:'Go live in ' + roomName,source:'Change source',quality:'Stream quality',audio:'Stream audio'})[mode];
-  q('h3').append(el('small', (native ? 'Windows app' : 'Browser capture') + (remote ? ' · ' + (room.members.get(remote.member_id) || 'Another member') + ' is live too · viewers can watch both side by side' : '')));
-  q('footer small').append(icon('shield',16), 'People who can open ' + roomName + ' can watch, in voice or not. Change source, quality or audio later from Sharing.');
-  if (room?.streaming && ['source','start'].includes(mode)) q('footer small').append(' The selected source name is visible to the room.');
+  if (mode === 'source') {
+    q('h3').append(el('small',captureLabel(active) + (opts.sourceRate && !fixedRate
+      ? ' · Keeps your codec. Bitrate adjusts to the new source.'
+      : ' · Keeps your codec and bitrate target.')));
+  } else if (mode === 'start' && active?.captureNotice) {
+    q('h3').append(el('small','Browser capture · ' + active.captureNotice,'capture-notice'));
+  } else if (suggestion) {
+    const notice = el('small',suggestion.notice,'capture-notice');
+    q('h3').append(notice);
+    if (navigator.mediaDevices?.getDisplayMedia) {
+      notice.append(' ',btn('Use browser capture instead', () => {
+        if (closed || accepted || !sheet.open) return;
+        accepted = true;
+        sheet.close();
+        confirm({browserCapture:true, reason:suggestion.reason,
+          notice:suggestion.reason === 'native_retry' ? 'Native ' + suggestion.failed + ' could not start.' :
+            'Your preferred codec is unavailable on this NVIDIA encoder.'});
+      },'grant-warning'));
+    }
+  }
+  if (remote) q('h3').append(el('small', (room.members.get(remote.member_id) || 'Another member') + ' is also live.'));
+  q('footer small').append(icon('shield',16), 'People who can open ' + roomName + ' can watch without joining.');
+  if (room?.streaming && ['source','start'].includes(mode)) q('footer small').append(' The room sees the source name.');
   q('.submit').append(icon('radio',16), mode === 'start' ? 'Go live' : 'Apply', el('kbd','Enter'));
   let source = active?.source, list = [], kind = 'all', urls = [], revision = 0, closed = false, accepted = false, timer;
   const bridge = window.__noiseDesktop;
   const pickerSession = sourcesShown ? bridge.openSharePicker() : null;
+  // The system picker belongs to the same desktop owner as the catalogue.
+  // On a different server it would fail again even with a fresh gesture.
+  pickerSession?.catch(error => {
+    if (error?.message !== 'Inactive server' || !sheet.open || share.sheet !== sheet) return;
+    sheet.close();
+    share.error = {channel, text:INACTIVE_SHARE_MESSAGE};
+    share.announce?.(INACTIVE_SHARE_MESSAGE);
+    share.draw();
+  });
   const clearUrls = () => { urls.forEach(URL.revokeObjectURL); urls = []; };
   const frameStatus = q('.frame-status');
   // Until the frame is there to offer it (a frame that never loads, a
@@ -248,11 +345,11 @@ export function picker(share, channel, from, mode, confirm) {
       }
     } else if (sourcesShown && !system) {
       try { sourceHandle = await bridge.selectShareSource(await pickerSession,source.id); }
-      catch { q('.source-filter span').textContent = 'Source unavailable · choose again'; return; }
+      catch { q('.source-status').textContent = 'Source unavailable · choose again'; return; }
     }
     if (closed || !sheet.open) return;
-    // The frame's display: whole-system audio unless chosen (F-08).
-    if (framed && source?.kind === 'screen' && !audioChosen && opts.audioMode === 'app') opts.audioMode = 'system';
+    // The private picker only reveals the source kind at confirmation.
+    if (framed && !system && source?.kind === 'screen' && opts.audioMode === 'app') opts.audioMode = 'off';
     // App audio stays requested for the Windows picker too: the app answers
     // Off with "App audio unavailable for this source" when it cannot prove
     // the chosen window's process.
@@ -270,20 +367,31 @@ export function picker(share, channel, from, mode, confirm) {
     const label = el('label',name + ' '), select = el('select');
     for (const [value,text] of values) select.add(new Option(text, value));
     select.value = String(opts[key]);
-    select.onchange = () => { opts[key] = typeof opts[key] === 'number' ? Number(select.value) : select.value; update(); };
+    select.onchange = () => {
+      opts[key] = typeof opts[key] === 'number' ? Number(select.value) : select.value;
+      if (key === 'bitrate') opts.adaptiveRate = opts.sourceRate = false;
+      update();
+    };
     label.append(select); parent.append(label);
     return select;
   }
   const presetsBox = q('.share-presets');
+  const summary = {Auto:'Balanced', Smooth:'Fast action', Sharp:'Fine detail', Custom:'Set your own'};
   for (const [name,[resolution,fps,bitrate,cost]] of Object.entries(presetTable)) {
-    const b = btn('', () => { Object.assign(opts, {preset:name,resolution,fps,bitrate:fixedRate ? active.options.bitrate : bitrate}); update(); });
+    const b = btn('', () => {
+      if (name === 'Custom') opts.preset = name;
+      else Object.assign(opts, {preset:name,resolution,fps,adaptiveRate:false,sourceRate:false,
+        bitrate:fixedRate ? active.options.bitrate : bitrate});
+      update();
+    });
     if (fixedRate && name !== 'Custom' && bitrate !== active.options.bitrate) {
       b.disabled = true; b.title = 'Start a new share to change the host bitrate target';
     }
-    b.append(el('b',name),el('small',cost)); presetsBox.append(b);
+    b.append(el('b',name),el('small',diagnostics ? cost : summary[name])); presetsBox.append(b);
   }
   const custom = q('.share-custom');
   const codecs = native ? share.caps.codecs : active?.live ? [active.codec] : [...new Set((globalThis.RTCRtpSender?.getCapabilities('video')?.codecs || []).map(c=>c.mimeType.split('/')[1].toLowerCase()).filter(c=>['h264','h265','vp8','vp9','av1'].includes(c)))];
+  if (!live && !codecs.includes(opts.codec)) opts.codec = 'auto';
   const codec = field(custom,'Codec','codec',[...new Set(['auto',...codecs])].map(c => [c,c.toUpperCase()]));
   codec.disabled = live;
   if (live) codec.title = 'Start a new share to change codec';
@@ -294,13 +402,54 @@ export function picker(share, channel, from, mode, confirm) {
   rateField.disabled = fixedRate;
   if (fixedRate) rateField.title = 'This host accepts bitrate at the start of a share';
   const optsBox = q('.share-opts');
-  const audio = field(optsBox,'Audio','audioMode',native
-    ? [['off','Off'],['app','This app only'],['system','Whole system']]
-    : [['off','Off'],['source','Selected source audio']]);
-  { const set = audio.onchange; audio.onchange = () => { audioChosen = true; set(); }; }
-  if (!native) {
-    audio.options[1].disabled = mode !== 'source' && !active?.stream?.getAudioTracks().length;
-    if (audio.options[1].disabled) opts.audioMode = 'off';
+  const audioBox = el('div','','share-audio');
+  optsBox.append(audioBox);
+  const audio = field(audioBox,'Stream audio','audioMode',native
+    ? [['off','Off'],['app','Shared app only'],['system','All PC audio']]
+    : [['off','Off'],['source','Source audio']]);
+  const explanation = el('div','','share-audio-detail');
+  const scope = el('span');
+  const mic = el('small','Your mic stays separate in voice chat.');
+  explanation.id = 'share-audio-detail';
+  explanation.setAttribute('role','status');
+  explanation.append(scope, mic);
+  audioBox.append(explanation);
+  audio.setAttribute('aria-describedby',explanation.id);
+  audio.onchange = () => { audioChoice = audio.value; update(); };
+  const currentSound = browserAudio(active).track;
+  if (currentSound && mode !== 'source') {
+    currentSound.addEventListener('ended',updateAudio,{once:true});
+    sheet.addEventListener('close',()=>currentSound.removeEventListener('ended',updateAudio),{once:true});
+  }
+  function updateAudio() {
+    // The quality sheet has no audio selector. Keep the current binding
+    // even if the source came from game follow rather than this picker.
+    if (mode === 'quality') return;
+    const sound = browserAudio(active);
+    const screen = !framed && source?.kind === 'screen';
+    const changing = mode === 'source';
+    const unavailable = !native && !changing && !sound.track;
+    const followedApp = !changing && !source && active?.appAudioAvailable === true;
+    audio.options[1].disabled = native ? !framed && !followedApp && (!source || screen) : unavailable;
+    audio.options[1].text = native ? (!framed && source && !screen ? source.title + ' only' : 'Shared app only')
+      : changing ? 'Ask for audio' : sound.label;
+    opts.audioMode = audioChoice !== 'system' && audio.options[1].disabled ? 'off' : audioChoice;
+    audio.value = opts.audioMode;
+    audio.disabled = unavailable;
+    const detail = unavailable ? 'No audio was included. Choose a tab with audio in the browser picker.'
+      : opts.audioMode === 'system' ? 'Viewers hear all apps and notifications except Noise.'
+      : opts.audioMode === 'app' && mode === 'audio' && active?.appAudioPaused
+        ? 'App audio stopped. It can resume when Noise follows a game. Choose Off to keep it muted.'
+      : opts.audioMode === 'app' ? (framed
+        ? 'Viewers hear the selected app. Full screens share video only.'
+        : 'Viewers hear only this app, including its other windows.')
+      : opts.audioMode === 'source' ? (changing
+        ? 'Enable audio in the browser picker if offered.'
+        : sound.tab ? 'Viewers hear only the shared tab.' : 'Viewers hear the audio you allowed in the browser picker.')
+      : screen ? 'Video only. Choose All PC audio to include sound.'
+      : 'Video only. Viewers hear no sound from the share.';
+    if (scope.textContent !== detail) scope.textContent = detail;
+    audioBox.classList.toggle('all-audio', opts.audioMode === 'system');
   }
   function check(name,key) {
     const label = el('label'), box = el('input'); box.type = 'checkbox'; box.checked = opts[key];
@@ -310,9 +459,9 @@ export function picker(share, channel, from, mode, confirm) {
   }
   const cursor = check('Show my cursor','cursor');
   if (!native && !navigator.mediaDevices?.getSupportedConstraints?.().cursor) { cursor.disabled = true; cursor.title = 'Cursor capture is controlled by this browser'; }
-  check('Prioritize frame rate when bandwidth drops','maintainFps');
+  const motion = check('Prioritize frame rate','maintainFps');
   const hdr = check('HDR','hdr');
-  const tabs = q('.source-tabs'), strip = q('.source-list'), filter = q('input[type=search]');
+  const tabs = q('.source-tabs'), strip = q('.source-list');
   const tabButtons = Object.keys(kinds).map(k => {
     const b = btn('', () => { kind = k; renderSources(true); });
     tabs.append(b); return b;
@@ -321,7 +470,6 @@ export function picker(share, channel, from, mode, confirm) {
   const pickerLink = el('span','Not listed? ','picker-link'); pickerLink.append(fallback); tabs.append(pickerLink);
   const more = btn('›', () => strip.scrollBy({left:strip.clientWidth,behavior:'smooth'}),'sources-next');
   more.setAttribute('aria-label','More sources'); q('.source-wrap').append(more);
-  filter.oninput = () => renderSources(true);
   strip.onkeydown = e => {
     const names = ['ArrowLeft','ArrowRight','Home','End'];
     if (!names.includes(e.key)) return;
@@ -334,10 +482,9 @@ export function picker(share, channel, from, mode, confirm) {
   function renderSources(resetScroll = false) {
     const oldFocus = strip.contains(document.activeElement) && document.activeElement.dataset.id;
     const left = resetScroll ? 0 : strip.scrollLeft;
-    const matches = list.filter(s => (kind === 'all' || s.kind === kind) && s.title.toLowerCase().includes(filter.value.toLowerCase()));
+    const matches = list.filter(s => kind === 'all' || s.kind === kind);
     const previousId = source?.id;
     source = matches.find(s => s.id === previousId) || matches[0];
-    filter.placeholder = 'Filter ' + list.length + ' sources…';
     tabButtons.forEach((b,i) => {
       const k = Object.keys(kinds)[i];
       b.replaceChildren(...(symbols[k] ? [icon(symbols[k],14)] : []),kinds[k],el('small', String(k === 'all' ? list.length : list.filter(s=>s.kind===k).length)));
@@ -358,7 +505,7 @@ export function picker(share, channel, from, mode, confirm) {
       b.append(image,label); strip.append(b);
     }
     const shown = Math.min(matches.length,innerWidth <= 600 ? 1 : 3);
-    q('.source-filter span').textContent = matches.length ? shown + ' shown' + (matches.length > shown ? ' · the row scrolls' : '') : 'No matching sources';
+    q('.source-status').textContent = matches.length ? '' : 'No sources in this category';
     more.hidden = matches.length <= shown;
     strip.onscroll = () => {more.disabled = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 2;};
     strip.scrollLeft = left;
@@ -372,7 +519,7 @@ export function picker(share, channel, from, mode, confirm) {
       const r = await window.__noiseDesktop.listShareSources(await pickerSession);
       if (closed || !sheet.open) return;
       list = r.sources.slice(0,64); renderSources();
-    } catch { if (!closed) { list = []; renderSources(); q('.source-filter span').textContent = 'Sources unavailable · use the Windows picker'; } }
+    } catch { if (!closed) { list = []; renderSources(); q('.source-status').textContent = 'Sources unavailable · use the Windows picker'; } }
     if (!closed && sheet.open) timer = setTimeout(refresh,3000);
   }
   function update() {
@@ -381,28 +528,37 @@ export function picker(share, channel, from, mode, confirm) {
     [...custom.querySelectorAll('select')].forEach((s,i)=>s.value = String(opts[['codec','resolution','fps','bitrate'][i]]));
     hdr.disabled = live || !native || !share.caps?.hdr || !['av1','auto'].includes(opts.codec);
     if (hdr.disabled && !live) opts.hdr = hdr.checked = false;
+    motion.parentElement.hidden = mode === 'audio' || (!diagnostics && custom.hidden);
+    optsBox.hidden = mode === 'quality' && motion.parentElement.hidden;
+    hdr.parentElement.hidden = mode === 'quality' || mode === 'audio' || (hdr.disabled && !hdr.checked && !diagnostics);
+    cursor.parentElement.hidden = mode === 'quality' || mode === 'audio' || (cursor.disabled && !diagnostics);
     hdr.title = live ? 'Start a new share to change HDR' : hdr.disabled ? 'HDR requires native 10-bit PQ AV1 capture' : '10-bit PQ AV1';
-    if (framed) audio.options[1].text = 'Selected window only';
-    else if (native) audio.options[1].text = source && source.kind !== 'screen' ? source.title + ' only' : 'This app only';
-    if (native && !framed) audio.options[1].disabled = !source || source.kind === 'screen';
-    // A display has no app of its own: unless chosen otherwise its audio
-    // is the whole system (Noise's own sound left out), rc.3 F-08.
-    if (audio.options[1].disabled && opts.audioMode === 'app') opts.audioMode = !audioChosen && source?.kind === 'screen' ? 'system' : 'off';
-    else if (native && !audioChosen && defaultAudio === 'app' && !audio.options[1].disabled) opts.audioMode = 'app';
-    audio.value = opts.audioMode;
+    updateAudio();
     const estimate = q('.share-estimate');
     const pipeline = el('div','','pipeline');
     const path = el('strong',native ? 'Native GPU capture' : 'Browser capture'); if (native) path.prepend(icon('zap',14));
+    const codecLabel = el('span', native ? share.caps.encoder + ' ' + (opts.codec === 'auto' ? share.caps.codecs[0] : opts.codec).toUpperCase() : (active?.codec || opts.codec).toUpperCase(), 'codec-estimate');
     pipeline.append(path,el('span',(source?.fps ? source.fps + ' → ' : '') + opts.fps + ' fps'),
-      el('span',native ? share.caps.encoder + ' ' + (opts.codec === 'auto' ? (share.caps?.codecs[0] || 'h264') : opts.codec).toUpperCase() : (active?.codec || 'Auto').toUpperCase()),
+      codecLabel,
       el('span',opts.preset + ': ' + tier(opts.resolution) + opts.fps + ' · target ' + opts.bitrate + ' Mbps'));
     const allocation = el('div','Allocator preview unavailable'), decoders = el('div','Decoder reports unavailable');
     const foot = el('div','','decode-estimate'); foot.append(decoders,el('small','estimates until you’re live'));
+    estimate.hidden = !diagnostics || mode !== 'start';
     estimate.replaceChildren(pipeline,allocation,foot);
     const rev = ++revision;
-    if (!room?.streaming || mode !== 'start') return;
-    share.store.host('streaming',{op:'preview',channel,requested_kbps:opts.bitrate*1000,codec:opts.codec === 'auto' ? (share.caps?.codecs[0] || 'h264') : opts.codec,width:Math.round(opts.resolution*16/9),height:opts.resolution,fps:opts.fps}).then(p => {
+    if (mode !== 'start') return;
+    share.previewShare(channel, {...opts}, native).then(({preview:p, order}) => {
       if (closed || rev !== revision) return;
+      const selected = order[0];
+      codecLabel.textContent = selected
+        ? (native ? share.caps.encoder + ' ' : '') + (opts.codec === 'auto' ? 'Auto · ' : '') + selected.toUpperCase()
+        : 'No supported encoder';
+      if (!selected) {
+        estimate.hidden = false;
+        estimate.replaceChildren(el('div', 'No supported encoder for this selection.', 'grant-warning'));
+        return;
+      }
+      if (!p) return;
       // Long lists name two and count the rest (rc.3, W22): "Mara, Jules and 14 others".
       const names = ids => {
         const all = ids.map(id=>room.members.get(id)||'Member');
@@ -411,8 +567,13 @@ export function picker(share, channel, from, mode, confirm) {
       };
       const budget = p.budget_kbps == null ? 'unlimited' : rate(p.budget_kbps);
       const current = (p.current_streams || []).map(s=>names([s.publisher])+' '+rate(s.grant_kbps)+' × '+s.copies).join(', ');
-      allocation.replaceChildren(el('span','Grants now '+rate(p.current_kbps)+'/'+budget+' Mbps'+(current?' ('+current+')':'')),el('span','with '+names(p.assumed_viewers)+' watching you: '+rate(p.projected_kbps)+'/'+budget));
-      allocation.append(el('span','Your grant '+rate(p.grant_kbps)+' Mbps per copy · '+rate(p.forwarded_kbps)+' Mbps forwarded'));
+      allocation.replaceChildren(el('span','Grants now '+rate(p.current_kbps)+'/'+budget+' Mbps'+(current?' ('+current+')':'')));
+      if (p.assumed_viewers.length) {
+        allocation.append(el('span','with '+names(p.assumed_viewers)+' watching you: '+rate(p.projected_kbps)+'/'+budget));
+        allocation.append(el('span','Your grant '+rate(p.grant_kbps)+' Mbps per copy · '+rate(p.forwarded_kbps)+' Mbps forwarded'));
+      } else {
+        allocation.append(el('span','No viewers in the estimate'));
+      }
       if (p.budget_kbps > 0) {
         const meter = el('span','','grant-meter'); meter.title = 'Projected allocator grants';
         const now = el('i'), extra = el('i'); now.style.width = 100*p.current_kbps/p.budget_kbps+'%'; extra.style.width = 100*Math.max(0,p.projected_kbps-p.current_kbps)/p.budget_kbps+'%';
@@ -422,21 +583,39 @@ export function picker(share, channel, from, mode, confirm) {
         const c = p.consequence;
         allocation.append(el('span','If '+names([c.viewer])+' also watches: '+(p.grant_kbps===c.own_kbps?'you stay at ':'your grant drops '+rate(p.grant_kbps)+' → ')+rate(c.own_kbps)+', '+names([c.publisher])+'’s stream drops '+rate(c.before_kbps)+' → '+rate(c.after_kbps)+' Mbps','grant-warning'));
       }
+      const reports = p.decoders.map((d,i) => ({
+        member_id: d.member_id,
+        state: p.decoder_states?.[selected]?.[i] ?? (p.codec === selected ? d.state : 'unknown'),
+      }));
       decoders.replaceChildren();
       for (const state of ['hardware','software','unsupported','unknown']) {
-        const ids = p.decoders.filter(d=>d.state === state).map(d=>d.member_id);
+        const ids = reports.filter(d=>d.state === state).map(d=>d.member_id);
         if (!ids.length) continue;
-        const report = el('span',names(ids)+': '+({hardware:p.codec.toUpperCase()+' hw decode',software:'software decode',unsupported:'unsupported',unknown:'not reported'}[state]),state==='hardware'?'hw':'');
+        const report = el('span',names(ids)+': '+({hardware:selected.toUpperCase()+' hw decode',software:'software decode',unsupported:'unsupported',unknown:'not reported'}[state]),state==='hardware'?'hw':'');
         if (state === 'hardware') report.prepend(icon('check',14));
         decoders.append(report);
       }
+      // Some rooms have no common native codec. Switching paths needs a real
+      // click and a new source choice. Never reuse the native picker handle.
+      if (native && reports.some(d => d.state === 'unsupported') && navigator.mediaDevices?.getDisplayMedia) {
+        const switchCapture = btn('Choose a compatible source with browser capture', () => {
+          if (closed || accepted || !sheet.open) return;
+          accepted = true;
+          sheet.close();
+          confirm({browserCapture:true});
+        }, 'grant-warning');
+        if (!diagnostics) {
+          estimate.hidden = false;
+          foot.replaceChildren(el('span', 'Some viewers can’t play this stream.'));
+          estimate.replaceChildren(foot);
+        }
+        foot.append(switchCapture);
+      }
     }).catch(()=>{});
   }
-  for (const s of ['.source-tabs','.source-wrap','.source-filter']) q(s).hidden = !sourcesShown || framed;
+  for (const s of ['.source-tabs','.source-wrap','.source-status']) q(s).hidden = !sourcesShown || framed;
   q('.share-quality').hidden = mode === 'audio';
-  q('.share-estimate').hidden = mode !== 'start';
-  optsBox.hidden = mode === 'quality';
-  if (mode === 'audio') [...optsBox.children].slice(1).forEach(e=>e.hidden=true);
+  audioBox.hidden = mode === 'quality';
   sheet.surfaceSource = from; document.body.append(sheet); sheet.showModal();
   q('.submit').disabled = sourcesShown && !framed;
   update();
@@ -452,7 +631,7 @@ export function picker(share, channel, from, mode, confirm) {
       frameFallback('Sources unavailable');
     });
     frame.focus();
-  } else if (sourcesShown) { filter.focus(); refresh(); } else q('.submit').focus();
+  } else if (sourcesShown) { tabButtons[0].focus(); refresh(); } else q('.submit').focus();
 }
 
 // A peer may report several video records for the same MID. A frame on a
@@ -463,21 +642,64 @@ export function selectVideoRtp(records, state, outbound = false) {
   let selected = null, best = -1;
   for (const s of records) {
     if (s.type !== (outbound ? 'outbound-rtp' : 'inbound-rtp') || s.kind !== 'video' || s.isRemote) continue;
-    const last = state.counters?.get(s.id);
+    const stored = state.counters?.get(s.id);
+    const last = stored?.ssrc === s.ssrc ? stored : undefined;
+    // Do not move a retired SSRC's baseline backwards on a late poll.
+    // The following fresh poll would otherwise look like new video.
+    const stale = last && s.timestamp <= last.timestamp;
     const frames = (outbound ? s.framesEncoded : s.framesDecoded) ?? 0;
     const bytes = (outbound ? s.bytesSent : s.bytesReceived) ?? 0;
-    counters.set(s.id, { frames, bytes });
+    counters.set(s.id, stale ? last : {frames, bytes, timestamp:s.timestamp, ssrc:s.ssrc});
     const retained = s.id === state.id;
-    const rank = frames > (last?.frames ?? 0) ? 4 : retained && frames > 0 ? 3 :
-      bytes > (last?.bytes ?? 0) ? 2 : frames > 0 ? 1 : 0;
+    const rank = !stale && frames > (last?.frames ?? 0) ? 4 : retained && frames > 0 ? 3 :
+      !stale && bytes > (last?.bytes ?? 0) ? 2 : frames > 0 ? 1 : 0;
     const score = rank * 2 + Number(retained);
     if (score > best) { selected = s; best = score; }
   }
   if (selected) {
+    // A stats poll can temporarily omit a retired SSRC. Keep its baseline
+    // for one more poll so a stalled current stream isn't displaced by an
+    // old frame count. Bound the extra history under SSRC churn.
+    if (state.counters) {
+      let carried = 0;
+      for (const [id,last] of state.counters) {
+        if (counters.has(id) || last.missed) continue;
+        counters.set(id,{...last,missed:true});
+        if (++carried === 16) break;
+      }
+    }
     state.counters = counters;
     state.id = selected.id;
   }
   return selected;
+}
+
+// During ICE restarts a nominated pair from the previous transport may
+// coexist with the new one. Only infer the pair when the link is absent
+// and the report gives us one unambiguous alternative.
+export function videoCandidatePair(report, rtp) {
+  let transport = report.get(rtp?.transportId);
+  if (!rtp?.transportId) {
+    const transports = Array.from(report.values()).filter(s => s.type === 'transport');
+    if (transports.length > 1) return null;
+    transport = transports[0];
+  }
+  const transportId = rtp?.transportId ?? transport?.id;
+  const usable = p => p?.type === 'candidate-pair' &&
+    (p.state == null || p.state === 'succeeded' || p.state === 'in-progress') &&
+    (!transportId || !p.transportId || p.transportId === transportId) &&
+    !(rtp?.timestamp - p.timestamp >= 4000);
+  if (transport?.selectedCandidatePairId) {
+    const pair = report.get(transport.selectedCandidatePairId);
+    return usable(pair) ? pair : null;
+  }
+  // An explicitly selected pair can be undergoing another connectivity
+  // check. A nomination alone does not provide the same assurance.
+  const pairs = Array.from(report.values()).filter(p => usable(p) &&
+    (!rtp?.transportId || p.transportId === rtp.transportId) && (p.selected || !p.state || p.state === 'succeeded'));
+  const selected = pairs.filter(p => p.selected);
+  const candidates = selected.length ? selected : pairs.filter(p => p.nominated);
+  return candidates.length === 1 ? candidates[0] : null;
 }
 
 // Fixed propagation delay doesn't require extra jitter buffering. On a
@@ -497,7 +719,9 @@ export function updateVideoPlayout(view) {
   // Serialization of a large video frame on a narrow link raises RTP
   // packet jitter even when complete frames arrive at a steady cadence.
   // Keep at least twice the measured jitter and require no frame drops.
-  const fullRate = s => s.dropped === 0 && s.decoded * 1000 >= 24 * s.dtMs;
+  // Fractional 24 fps and the phase of a ~1 second poll can leave 23
+  // complete frames in a healthy sample. Still reject a sustained 22 fps.
+  const fullRate = s => s.dropped === 0 && s.decoded * 1000 >= 22.5 * s.dtMs;
   const flowing = active && Number.isFinite(stats.dropped) && recent.every(fullRate);
   // Avoid starting a steady stream with several seconds of excess delay.
   // A single interval is sufficient only with measured, uninterrupted video
@@ -521,31 +745,33 @@ export function updateVideoPlayout(view) {
     (recovered || (stats.recentLoss === 0 && (short || early || (clean && (steady || smooth)))));
   const target = healthy ? 25 : 50;
   if (target === previous) return;
-  try {
-    if ('jitterBufferTarget' in videoReceiver) videoReceiver.jitterBufferTarget = target;
-    if ('playoutDelayHint' in videoReceiver) videoReceiver.playoutDelayHint = target / 1000;
-    view.playoutMs = target;
-  } catch { /* Optional receiver hints on older browsers. */ }
+  for (const [key,value] of [['jitterBufferTarget',target],['playoutDelayHint',target / 1000]]) {
+    if (!(key in videoReceiver)) continue;
+    try {
+      videoReceiver[key] = value;
+      view.playoutMs = target;
+    } catch { /* The other hint can still be supported. */ }
+  }
 }
 
 // Compute one watch leg's measured rates and stall state independently of the room UI.
 export function recordReceiverSample(view, report, { blocked, wallNow = Date.now() }) {
   const inbound = selectVideoRtp(report.values(), view.receiverSelection ||= {});
-  let pair = null, transport = null;
-  for (const s of report.values()) {
-    if (s.type === 'candidate-pair' && (s.selected || s.nominated) && s.state !== 'failed') pair ||= s;
-    else if (s.type === 'transport' && s.selectedCandidatePairId) transport ||= s;
-  }
-  if (transport) pair = report.get(transport.selectedCandidatePairId) || pair;
+  const pair = videoCandidatePair(report, inbound);
   const codec = inbound?.codecId && report.get(inbound.codecId);
   const publication = view.publication || view.track;
   const previous = view.prev;
-  const sameStream = !!(inbound && previous?.id === inbound.id);
+  const sameId = !!(inbound && previous?.id === inbound.id && previous.ssrc === inbound.ssrc);
   // Ignore duplicate or out-of-order cached stats replies for the same stream
   // so zero-dt samples never wipe bitrate or flip stall state.
-  if (sameStream && Number.isFinite(inbound.timestamp) && Number.isFinite(previous.at) && inbound.timestamp <= previous.at) {
+  if (sameId && Number.isFinite(inbound.timestamp) && Number.isFinite(previous.at) && inbound.timestamp <= previous.at) {
     return;
   }
+  // A replaced track can retain its stats id. Rebase counters without
+  // manufacturing a zero-throughput interval or carrying prior losses.
+  const sameStream = sameId &&
+    !(inbound.bytesReceived < previous.bytes || inbound.framesDecoded < previous.decoded ||
+      inbound.packetsReceived < previous.received);
   const dtMs = sameStream && inbound.timestamp > previous.at ? inbound.timestamp - previous.at : 0;
   let mbps = null;
   let bytesDelta = 0, freezesDelta = 0, freezesDurDelta = 0, framesDecodedDelta = 0, decodeTimeDelta = 0, droppedDelta = 0, lostDelta = 0, receivedDelta = 0, keyFramesDelta = 0, pausesDelta = 0;
@@ -568,7 +794,9 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
   let lastBytesAt = sameStream ? previous.lastBytesAt : null;
   if (inbound && dtMs > 0) {
     bytesDelta = Math.max(0, bytesReceived - previous.bytes);
-    mbps = (bytesDelta * 8) / (dtMs * 1000);
+    // A long poll gap invalidates rate averages, but does not mean an
+    // unchanged decode counter has just advanced on a static screen.
+    if (dtMs < 4000 && hasBytes && previous.hasBytes) mbps = (bytesDelta * 8) / (dtMs * 1000);
     freezesDelta = Math.max(0, totalFreezes - previous.freezes);
     freezesDurDelta = Math.max(0, totalFreezesDur - previous.freezesDur);
     framesDecodedDelta = Math.max(0, framesDecoded - previous.decoded);
@@ -583,15 +811,19 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
     if ((sameStream && framesDecodedDelta > 0) || (!sameStream && framesDecoded > 0)) lastDecodedAt = inbound.timestamp;
     if ((sameStream && bytesDelta > 0) || (!sameStream && bytesReceived > 0)) lastBytesAt = inbound.timestamp;
     view.prev = {
-      id: inbound.id, bytes: bytesReceived, at: inbound.timestamp, wallAt: wallNow,
+      id: inbound.id, ssrc: inbound.ssrc, bytes: bytesReceived, hasBytes, at: inbound.timestamp, wallAt: wallNow,
       freezes: totalFreezes, freezesDur: totalFreezesDur,
-      decoded: framesDecoded, decodeTime: totalDecodeTime,
+      decoded: framesDecoded, hasDecodedCounter, decodeTime: totalDecodeTime,
+      jitterBufferEmittedCount: inbound.jitterBufferEmittedCount,
+      jitterBufferDelay: inbound.jitterBufferDelay,
+      jitterBufferTargetDelay: inbound.jitterBufferTargetDelay,
+      jitterBufferMinimumDelay: inbound.jitterBufferMinimumDelay,
       dropped: framesDropped, lost, received, keyFrames: keyFramesDecoded, pauses: totalPauses,
       firstSampleAt, lastDecodedAt, lastBytesAt,
     };
   }
   view.sampleWindow ||= [];
-  if (inbound && sameStream && dtMs > 0) {
+  if (inbound && sameStream && dtMs > 0 && dtMs < 4000) {
     view.sampleWindow.push({
       dtMs,
       freezes: freezesDelta,
@@ -605,7 +837,7 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
       keyFrames: keyFramesDelta,
     });
     if (view.sampleWindow.length > 5) view.sampleWindow.shift();
-  } else if (inbound && !sameStream) {
+  } else if (inbound && (!sameStream || dtMs >= 4000)) {
     view.sampleWindow = [];
   }
   let recentFreezeDur = 0, recentFreezes = 0, windowDtMs = 0, windowBytes = 0, windowDecoded = 0, windowDecodeTime = 0, windowDropped = 0, windowLost = 0, windowReceived = 0, windowKeyFrames = 0;
@@ -627,11 +859,16 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
   const msSinceDecoded = inbound && lastDecodedAt != null ? Math.max(0, Math.round(inbound.timestamp - lastDecodedAt)) : null;
   const msSincePresented = view.vfcSupported && view.lastPresentedAt != null ? Math.max(0, Math.round(wallNow - view.lastPresentedAt)) : null;
   let fps = null;
-  if (Number.isFinite(inbound?.framesPerSecond)) {
+  // The browser's rolling FPS value may predate a pause or a cadence
+  // change. Use two comparable counter samples over the reported interval.
+  if (dtMs >= 500 && dtMs < 4000 && hasDecodedCounter && previous?.hasDecodedCounter &&
+      framesDecoded >= previous.decoded) {
+    fps = Math.round(framesDecodedDelta * 1000 / dtMs);
+  } else if (Number.isFinite(inbound?.framesPerSecond)) {
     fps = (hasDecodedCounter && msSinceDecoded != null && msSinceDecoded >= 2000 && framesDecodedDelta === 0)
       ? 0
       : Math.round(inbound.framesPerSecond);
-  } else if (hasDecodedCounter && dtMs > 0) {
+  } else if (hasDecodedCounter && previous?.hasDecodedCounter && framesDecoded >= previous.decoded && dtMs > 0) {
     fps = Math.round((framesDecodedDelta * 1000) / dtMs);
   }
   const sourceFps = Number.isFinite(publication?.format?.fps) ? publication.format.fps : null;
@@ -640,6 +877,22 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
   const isPaused = (view.video?.paused === true && view.connected === true && !blocked) ||
     publication?.paused === true ||
     (pausesDelta > 0 && recentFreezes === 0 && msSinceDecoded != null && msSinceDecoded < 2000);
+  // An interval without a callback cannot distinguish a real presentation
+  // stall from throttled JS. Report the callback age separately in that case.
+  const submitted = !isHidden && !isPaused && !blocked && !(msSincePresented >= 500) && Number.isSafeInteger(view.compositorFrames)
+    ? view.compositorFrames : null;
+  // The stats poll and the last compositor submission can be hundreds of
+  // milliseconds apart. Keep the frame count on its own monotonic clock.
+  const submittedAt = view.compositorAt;
+  const elapsed = submittedAt == null && previous?.submittedAt == null
+    ? dtMs : submittedAt - previous?.submittedAt;
+  const compositorFps = dtMs >= 500 && dtMs < 4000 && elapsed >= 500 && elapsed < 4000 && submitted != null &&
+    previous?.submitted != null && submitted > previous.submitted
+    ? Math.round((submitted - previous.submitted) * 1000 / elapsed) : null;
+  if (inbound) {
+    view.prev.submitted = submitted;
+    view.prev.submittedAt = submittedAt;
+  }
   const hasDecodedEver = lastDecodedAt != null || framesDecoded > 0;
   const startupElapsedMs = inbound ? Math.max(0, Math.round(inbound.timestamp - firstSampleAt)) : (view.started ? Math.max(0, wallNow - view.started) : 0);
   // Completed WebRTC freeze counters miss an ongoing stall whose counters stay
@@ -677,7 +930,14 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
   }
   const inPresentGrace = view.presentGraceAt != null && (streamClock - view.presentGraceAt) < 2000;
   const presentationAge = msSincePresented ?? (wallNow - (view.firstVisibleDecodeAt ?? wallNow));
-  const presentStall = view.vfcSupported && framesDecodedDelta > 0 && presentationAge >= 2000 && !inPresentGrace;
+  // Once presentation has stalled, a pause in decoding isn't recovery.
+  // A new callback, rebase or visibility transition ends this episode.
+  const stillWaiting = sameStream && view.presentationStalled &&
+    view.stalledPresentationAt === view.lastPresentedAt;
+  const presentStall = view.vfcSupported && !isHidden && !isPaused && presentationAge >= 2000 &&
+    (stillWaiting || (framesDecodedDelta > 0 && !inPresentGrace));
+  view.presentationStalled = presentStall;
+  view.stalledPresentationAt = view.lastPresentedAt;
   const startupStall = !hasDecodedEver && startupElapsedMs >= 3000;
   const sustainedFreeze = !isHidden && !isPaused && (completedFreeze || decodeStall || presentStall || startupStall);
   let playbackState = 'active';
@@ -711,9 +971,22 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
   const remote = pair?.remoteCandidateId && report.get(pair.remoteCandidateId);
   const width = view.video?.videoWidth || inbound?.frameWidth || 0;
   const height = view.video?.videoHeight || inbound?.frameHeight || 0;
-  const buffer = inbound?.jitterBufferEmittedCount > 0 ? Math.round((inbound.jitterBufferDelay / inbound.jitterBufferEmittedCount) * 1000) : null;
+  // These are cumulative totals per SSRC. Prefer the current window so
+  // a slow startup cannot mask a change of buffering later in the call.
+  function bufferDelay(name) {
+    const count = inbound?.jitterBufferEmittedCount;
+    const total = inbound?.[name];
+    if (!(count > 0) || !Number.isFinite(total) || total < 0) return null;
+    if (!sameStream || !Number.isFinite(previous[name]) || !Number.isFinite(previous.jitterBufferEmittedCount))
+      return Math.round(total * 1000 / count);
+    const emitted = count - previous.jitterBufferEmittedCount;
+    const delay = total - previous[name];
+    return emitted > 0 && delay >= 0 ? Math.round(delay * 1000 / emitted) : null;
+  }
+  const buffer = bufferDelay('jitterBufferDelay');
   const cumulativeLoss = (hasLost || hasReceived) && (received + lost) > 0 ? (100 * lost) / (received + lost) : null;
   view.stats = {
+    intervalMs: dtMs,
     codec: codec?.mimeType?.split('/')[1]?.toUpperCase() || String(publication?.codec || '').toUpperCase(),
     hw,
     width,
@@ -725,6 +998,8 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
     mbps,
     recentMbps: windowMbps,
     buffer,
+    bufferTarget: bufferDelay('jitterBufferTargetDelay'),
+    bufferMinimum: bufferDelay('jitterBufferMinimumDelay'),
     dropped: inbound?.framesDropped ?? null,
     recentDropped: view.sampleWindow.length ? windowDropped : null,
     freezes: inbound?.freezeCount ?? null,
@@ -733,6 +1008,7 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
     recentKeyFrames: view.sampleWindow.length ? windowKeyFrames : null,
     msSinceDecoded,
     msSincePresented,
+    compositorFps,
     playbackState,
     sustainedFreeze,
     limitingReason,

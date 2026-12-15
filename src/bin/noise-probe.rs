@@ -100,7 +100,7 @@ async fn main() -> Result<()> {
             return share_native::run(rest).await;
         }
         if cmd == "share-caps" {
-            return share_native::caps();
+            return share_native::caps(rest.len() == 1 && rest[0] == "--webview-adapter");
         }
     }
     if let [cmd, rest @ ..] = args.as_slice()

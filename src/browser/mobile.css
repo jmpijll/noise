@@ -7,15 +7,51 @@
    Wider layouts are untouched: the safe-area insets are 0 there.
 ============================================================ */
 
-/* Installed on a phone (viewport-fit=cover): keep clear of the notch, the
-   rounded corners and the home bar. iOS draws white status text over the
-   top inset (black-translucent); light themes put a dark band behind it. */
-.workspace {
-  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
-  box-shadow: inset 0 env(safe-area-inset-top, 0px) var(--status-band, transparent);
+/* The workspace and dialogs own the viewport. Only their internal panes
+   scroll, even when WebKit pans the document to focus an input. */
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
 }
-body[data-tone="light"] {
-  --status-band: var(--fg);
+html:has(body[data-layout="phone"]), body[data-layout="phone"] {
+  overflow: hidden;
+  overscroll-behavior: none;
+  height: 100%;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+body[data-layout="phone"] {
+  position: fixed;
+  inset: 0;
+  touch-action: manipulation;
+}
+/* Keep native one-finger scrolling in both directions, including horizontal
+   tabs, code blocks and the video pager. Browser tabs retain pinch zoom. */
+html[data-phone-app], html[data-phone-app] body {
+  touch-action: pan-x pan-y;
+}
+body[data-layout="phone"] :is(#entry, #invite, #feed, #channels, #thread-list, #online-members, .settings-pages, [data-settings], dialog) {
+  overscroll-behavior: none;
+}
+/* Avoid Safari zooming into small text fields on focus. */
+body[data-layout="phone"] :is(.workspace, #settings-editor, dialog, [popover]) :is(#message, textarea, select, input:not([type=checkbox],[type=radio],[type=range],[type=file])) {
+  font-size: max(16px, var(--msg-fs, 16px));
+}
+
+/* Let iOS place its status bar above the web view. Older Home Screen
+   installs can still report a top inset inside it. Honour that space. */
+.workspace {
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+}
+/* Keep an opaque, full-width surface at both edges so the status bar and
+   home indicator blend into the conversation, including in light themes. */
+html[data-phone-app] :is(body, .workspace, .channel-head) {
+  background-color: var(--bg2);
+}
+html[data-phone-app] #compose-form {
+  margin-bottom: max(0px, var(--sp-5) - var(--safe-bottom));
 }
 
 /* Banners: an update is ready (pwa.mjs), a call ended in the background
@@ -79,7 +115,9 @@ body[data-layout="phone"] #soundboard-popover .sb-clip-btn {
 /* kb: the app fills the visual viewport, so the composer stays on top of
    the on-screen keyboard (iOS scrolls the page; --app-top follows it) and,
    zoomed in, inside the part of the page on screen. */
-body[data-layout="phone"] .workspace {
+body[data-layout="phone"] .workspace,
+body[data-layout="phone"] .threadpane,
+body[data-layout="phone"] #settings-editor[open] {
   position: fixed;
   top: var(--app-top, 0px);
   left: var(--app-left, 0px);
@@ -87,16 +125,97 @@ body[data-layout="phone"] .workspace {
   height: var(--app-h, 100dvh);
   min-height: 0;
 }
-body[data-layout="phone"][data-keyboard="open"] .workspace {
-  padding-bottom: 0;
+body[data-layout="phone"] .threadpane {
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+}
+/* A tapped field can have a hardware keyboard. Only reclaim the bottom
+   inset after the visible viewport actually shrinks. */
+body[data-layout="phone"][data-keyboard-inset] { --safe-bottom: 0px; }
+body[data-layout="phone"] .stream-sheet[open] {
+  --sheet-edge: 6px;
+  inset: auto;
+  width: min(760px, calc(var(--app-w, 100vw) - var(--safe-left) - var(--safe-right) - 2 * var(--sheet-edge)));
+  max-height: calc(var(--app-h, 100dvh) - var(--safe-top) - var(--safe-bottom) - 2 * var(--sheet-edge));
+  left: calc(var(--app-left, 0px) + (var(--app-w, 100vw) + var(--safe-left) - var(--safe-right)) / 2);
+  top: calc(var(--app-top, 0px) + (var(--app-h, 100dvh) + var(--safe-top) - var(--safe-bottom)) / 2);
+  translate: -50% -50%;
+}
+/* A browser pinch can leave less room than four touch targets. Keep Send
+   in view, and let the tools wrap if the user expands them. */
+body[data-layout="phone"] .comp .tb {
+  container: compose-tools / inline-size;
+  flex-wrap: wrap;
+}
+@container compose-tools (width < 190px) {
+  .comp:not([data-unfold]) :is(#attach, #emoji-btn, #gif-btn) { display: none; }
+  .comp:not([data-unfold]) .compose-more { display: grid; }
 }
 /* With the keyboard open the chips fold into +, so the text field keeps its
    width; + unfolds them until the keyboard closes. */
-body[data-layout="phone"][data-keyboard="open"] .comp:not([data-unfold]) :is(#attach, #emoji-btn, #gif-btn) {
+body[data-layout="phone"]:is([data-keyboard="open"], [data-short-zoom]) .comp:not([data-unfold]) :is(#attach, #emoji-btn, #gif-btn) {
   display: none;
 }
-body[data-layout="phone"][data-keyboard="open"] .comp:not([data-unfold]) .compose-more {
+body[data-layout="phone"]:is([data-keyboard="open"], [data-short-zoom]) .comp:not([data-unfold]) .compose-more {
   display: grid;
+  grid-area: 3 / 1;
+}
+/* Wait for the keyboard to take space before moving the field. Moving it
+   on pointerdown can land the tap on the toolbar and drop focus. */
+body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not([data-unfold]) {
+  display: grid;
+  grid-template-columns: var(--tap) minmax(0, 1fr) var(--tap);
+  align-items: end;
+  padding: var(--sp-2);
+}
+body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not([data-unfold]) .tb {
+  display: contents;
+}
+body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not([data-unfold]) :is(#reply-bar, #draft-files) {
+  grid-column: 1 / -1;
+}
+body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not([data-unfold]) #message {
+  grid-area: 3 / 2;
+  min-width: 0;
+  max-height: calc(var(--app-h, 100dvh) * .4);
+  padding: var(--sp-5-5) var(--sp-3);
+}
+body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not([data-unfold]) .send {
+  grid-area: 3 / 3;
+}
+/* A wide Home Screen launch has room for all four tap targets beside
+   the field. Keep the field in the same place when the keyboard opens. */
+@media (min-width: 390px) and (orientation: portrait) {
+  html[data-phone-app] body:not([data-keyboard-inset]) #compose-form:not([data-unfold]) {
+    display: grid;
+    grid-template-columns: var(--tap) minmax(0, 1fr) var(--tap) auto var(--tap);
+    align-items: end;
+    padding: var(--sp-2);
+  }
+  html[data-phone-app] #compose-form:not([data-unfold]) .tb { display: contents; }
+  html[data-phone-app] #compose-form :is(#reply-bar, #draft-files) { grid-column: 1 / -1; }
+  html[data-phone-app] #compose-form:not([data-unfold]) #message {
+    grid-area: 3 / 2;
+    min-width: 0;
+    padding: var(--sp-5-5) var(--sp-3);
+  }
+  html[data-phone-app] #message::placeholder { white-space: nowrap; text-overflow: ellipsis; }
+  html[data-phone-app] #attach { grid-area: 3 / 1; }
+  html[data-phone-app] #emoji-btn { grid-area: 3 / 3; }
+  html[data-phone-app] #compose-form:not([data-unfold]) #gif-btn {
+    grid-area: 3 / 4;
+    margin: 0 var(--sp-2) 0 0;
+  }
+  html[data-phone-app] body:not([data-keyboard-inset]) #send { grid-area: 3 / 5; }
+}
+/* Pinched landscape Safari can leave just 125 CSS pixels for the chat. */
+body[data-layout="phone"][data-short-zoom] #channel-head {
+  height: var(--tap);
+  min-height: var(--tap);
+}
+body[data-layout="phone"][data-short-zoom] #typing-bar { display: none; }
+body[data-layout="phone"][data-short-zoom] #compose-form {
+  margin: 0 var(--sp-2);
+  padding: 0;
 }
 
 /* Phone tap targets in the feed and the composer: the author's avatar and

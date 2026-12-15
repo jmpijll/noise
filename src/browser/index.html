@@ -57,7 +57,7 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Noise">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <link rel="apple-touch-icon" href="/client/apple-touch-icon.png">
   <link rel="stylesheet" href="/client/tokens.css">
   <link rel="stylesheet" href="/client/client.css">
@@ -245,10 +245,6 @@
       </section>
       <p class="sr-only" id="inv-live" role="status" aria-live="polite"></p>
     </main>
-    <div id="superseded-banner" class="superseded-banner" hidden role="alert">
-      <span>Noise is active on another device. Voice and live updates are paused here.</span>
-      <button type="button" id="takeover-btn" data-primary-action class="chrome-btn is-active">Switch here</button>
-    </div>
     <div id="offline-banner" class="superseded-banner" hidden role="status">
       <span id="offline-banner-text">You’re offline. Showing messages saved on this device.</span>
       <button type="button" id="offline-banner-retry" class="chrome-btn is-active">Retry</button>
@@ -312,6 +308,12 @@
           <button type="button" class="search" id="head-search" data-hook="search" aria-keyshortcuts="Control+F" title="Search messages (Ctrl F)"><svg class="i xs" aria-hidden="true"><use href="#i-search"/></svg><span class="jl">Search</span><span class="kbd">Ctrl F</span></button>
         </header>
         <div class="conv-body" id="conv-body">
+        <div class="conversation-main" id="conversation-main">
+        <div class="voice-transfer" id="voice-transfer" hidden>
+          <svg class="i" aria-hidden="true"><use href="#i-vol"/></svg>
+          <span role="status"><strong id="voice-transfer-room"></strong><span>In voice on another device</span></span>
+          <button type="button" id="takeover-btn" class="chrome-btn">Switch here</button>
+        </div>
         <div class="stage-split" id="stage-split">
           <div id="room-media"></div>
           <div class="chat-panel" id="chat-panel">
@@ -330,7 +332,7 @@
             <div id="typing-bar" class="typing" aria-live="polite"><span class="dots3" aria-hidden="true"><i></i><i></i><i></i></span><span id="typing-text"></span></div>
             <aside id="desktop-hint" class="first-hint" aria-labelledby="desktop-hint-title" hidden>
               <svg class="i s" aria-hidden="true"><use href="#i-monitor"/></svg>
-              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
+              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
               <button type="button" class="icon-button" id="desktop-hint-close" aria-label="Dismiss the Windows app suggestion" title="Dismiss"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
             </aside>
             <form id="compose-form" class="comp">
@@ -350,6 +352,7 @@
               </div>
             </form>
           </div>
+        </div>
         </div>
         <aside class="peoplepane" id="people" aria-labelledby="people-heading">
           <div class="splitter pane-split" id="split-people" role="separator" aria-orientation="vertical" aria-label="Members pane width" aria-controls="people" tabindex="0" title="Drag to resize (double-click resets)"></div>
@@ -618,7 +621,7 @@
           </div>
         </div>
         <div class="row" data-row="codec">
-          <div><b id="sr-codec">Video codec</b><small id="sd-codec">Automatic picks the best your hardware can encode.</small></div>
+          <div><b id="sr-codec">Video codec</b><small id="sd-codec">Automatic checks your encoder and the room’s decoder reports when you start sharing.</small></div>
           <div class="seg2 wrap-segments" role="radiogroup" id="share-codec" aria-labelledby="sr-codec" aria-describedby="sd-codec scope-stream">
             <label><input type="radio" name="share-codec" value="auto"><span>Automatic</span></label>
             <label><input type="radio" name="share-codec" value="av1"><span>AV1</span></label>
@@ -640,8 +643,12 @@
           </div>
         </div>
         <div class="row" data-row="shareaudio">
-          <div><b id="sr-sa">Include source audio</b><small id="sd-sa">Share the sound of the window or screen when the browser offers it.</small></div>
+          <div><b id="sr-sa">Include audio by default</b><small id="sd-sa">Start with app or tab audio when available. Sharing all PC audio requires a separate choice. Your mic stays separate.</small></div>
           <input id="share-audio" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-sa" aria-describedby="sd-sa scope-stream">
+        </div>
+        <div class="row" data-row="streamreports">
+          <div><b id="sr-reports">Share stream diagnostics</b><small id="sd-reports">While sharing or watching, send video and shared sound performance readings to this server every five seconds. The owner can see them for up to five minutes. Reports exclude names, window titles, microphone readings and recordings.</small></div>
+          <input id="stream-reports" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-reports" aria-describedby="sd-reports scope-stream">
         </div>
         <div class="row" data-row="gamevol">
           <div><b id="sr-gv">Game audio volume</b><small id="sd-gv">How loud other people's shared game and stream audio is to you.</small></div>
@@ -723,6 +730,10 @@
           <div><b id="statusline-heading">Show connection stats</b><small id="statusline-hint">Add a bottom bar with call status, ping and stream details.</small></div>
           <input type="checkbox" id="statusline-on" role="switch" class="sw" aria-labelledby="statusline-heading" aria-describedby="statusline-hint scope-developer">
         </div>
+        <div class="row" data-row="share-details">
+          <div><b id="share-details-heading">Show sharing diagnostics</b><small id="share-details-hint">See capture, codec, bandwidth and viewer details before going live.</small></div>
+          <input type="checkbox" id="share-details-on" role="switch" class="sw" aria-labelledby="share-details-heading" aria-describedby="share-details-hint scope-developer">
+        </div>
       </div>
     </section>
 
@@ -730,10 +741,11 @@
       <h2 class="set-title" id="set-t-desktop">Windows app <span class="scope" data-scope="device" id="scope-desktop"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>This device</span></h2>
       <p class="set-sub">Noise for Windows settings on this computer.</p>
       <p id="windows-explanation" hidden>The Windows app can run in the system tray, use global hotkeys and check for updates. Open Noise for Windows to change these settings.</p>
-      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
+      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
       <div id="windows-controls" class="card pad">
         <div class="desktop-toggles">
-          <label class="inline-check" hidden><input id="share-native-gpu" type="checkbox" checked>Native GPU capture (NVENC AV1)</label>
+          <label class="inline-check" hidden><input id="share-native-gpu" type="checkbox" checked aria-describedby="share-native-status">Native GPU capture (NVIDIA NVENC)</label>
+          <small id="share-native-status" hidden></small>
           <label class="inline-check"><input id="desktop-tray" type="checkbox" data-desktop-pref="minimizeToTray">Minimize to system tray on close</label>
           <label class="inline-check"><input id="desktop-startup" type="checkbox" data-desktop-pref="launchOnStartup">Launch Noise on Windows startup</label>
           <label class="inline-check"><input id="desktop-hotkeys" type="checkbox" data-desktop-pref="globalHotkeys">Global hotkeys (mute and deafen work while Noise is in the background)</label>

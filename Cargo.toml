@@ -13,7 +13,7 @@ publish = false
 # 2.0.0 upgrades over it). Empty for a final release. The host's version is
 # `version` above.
 [package.metadata.noise]
-desktop_prerelease = "rc.10"
+desktop_prerelease = "rc.11"
 
 [[bin]]
 name = "Noise"
@@ -21,6 +21,8 @@ path = "src/desktop/main.rs"
 required-features = ["windows-desktop"]
 
 [features]
+# Local synthetic replay only. No timing hooks in the shipping binaries.
+replay-timing = []
 native-nvidia = ["dep:mini-cuda", "dep:mini-nvcodec"]
 opus-audio = ["dep:opus"]
 windows-capture = ["dep:windows"]

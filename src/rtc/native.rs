@@ -104,6 +104,7 @@ pub(super) struct Reorder {
     pub(super) next: Option<u8>,
     pub(super) last_rtp: Option<u32>,
     pub(super) held: Vec<(Instant, media::Media)>,
+    diag_skips: u8,
 }
 
 impl Reorder {
@@ -141,10 +142,19 @@ impl Reorder {
             return Vec::new();
         }
         self.held.push((now, unit));
-        if self.held.len() > REORDER_HELD {
-            self.skip();
+        // A paced, large delta can complete just behind a burst of tiny
+        // frames on independent QUIC streams. Allow a full send window
+        // only if all those frames together fit in one frame's byte budget.
+        // Keep the 40 ms deadline and the old bound for large pictures.
+        let mut ready = self.release();
+        while self.held.len() > REORDER_HELD
+            && (self.held.len() > VIDEO_IN_FLIGHT
+                || self.held.iter().map(|(_, m)| m.payload.len()).sum::<usize>() > frame::MAX_FRAME)
+        {
+            self.skip(now);
+            ready.extend(self.release());
         }
-        self.release()
+        ready
     }
 
     /// Give up on a missing frame once a later one waited long enough; the
@@ -155,7 +165,7 @@ impl Reorder {
             return Vec::new();
         }
         if self.held.iter().any(|(at, _)| now - *at >= REORDER_WAIT) {
-            self.skip();
+            self.skip(now);
         }
         self.release()
     }
@@ -164,13 +174,26 @@ impl Reorder {
         self.held.iter().map(|(at, _)| *at + REORDER_WAIT).min()
     }
 
-    pub(super) fn skip(&mut self) {
+    fn skip(&mut self, now: Instant) {
         let next = self.next.unwrap_or(0);
         self.next = self
             .held
             .iter()
             .map(|(_, unit)| unit.sequence)
             .min_by_key(|sequence| sequence.wrapping_sub(next));
+        if self.diag_skips < 32 && rtc_diag_enabled()
+            && let Some(skipped) = self.next.filter(|s| *s != next)
+            && let Some((at, first)) = self.held.iter().min_by_key(|(at, _)| *at)
+        {
+            eprintln!(
+                "RTC_REORDER track={} skipped={} held={} waited_ms={}",
+                first.track,
+                skipped.wrapping_sub(next),
+                self.held.len(),
+                now.saturating_duration_since(*at).as_millis(),
+            );
+            self.diag_skips += 1;
+        }
     }
 
     pub(super) fn release(&mut self) -> Vec<media::Media> {
@@ -224,11 +247,19 @@ pub(super) async fn watch(
     let mut reads = JoinSet::new();
     let mut requests = JoinSet::new();
     let mut order: HashMap<u8, Reorder> = HashMap::new();
+    #[cfg(feature = "replay-timing")]
+    let mut timing = allowed.keys().filter_map(|&track| {
+        crate::relay::replay_timing::Timing::local(&conn, track, id).map(|t| (track, t))
+    }).collect::<HashMap<_, _>>();
     loop {
         let deadline = order.values().filter_map(Reorder::deadline).min();
         tokio::select! {
             datagram = conn.read_datagram() => match datagram {
                 Ok(raw) => if let Some(media) = accept(raw, Kind::Audio) {
+                    #[cfg(feature = "replay-timing")]
+                    if let Some(timing) = timing.get_mut(&media.track) {
+                        timing.arrival();
+                    }
                     let _ = media_tx.try_send(MediaCmd {
                         id,
                         media: DecodedMedia::from_media(&media),
@@ -276,11 +307,11 @@ pub(super) async fn watch(
                     }
                 }
             }
-            Some(track) = keyframes.recv() => {
-                if requests.len() < KEYFRAME_REQUESTS {
-                    let conn = conn.clone();
-                    requests.spawn(async move { let _ = control::request_keyframe(&conn, track).await; });
-                }
+            // Leave accepted repairs in the bounded channel until a slot
+            // opens. Dequeuing and dropping them would consume the cooldown.
+            Some(track) = keyframes.recv(), if requests.len() < KEYFRAME_REQUESTS => {
+                let conn = conn.clone();
+                requests.spawn(async move { let _ = control::request_keyframe(&conn, track).await; });
             }
             Some(_) = requests.join_next(), if !requests.is_empty() => {}
         }

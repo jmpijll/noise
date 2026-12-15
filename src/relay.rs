@@ -19,6 +19,8 @@ use tokio::{
 };
 
 use crate::frame;
+#[cfg(feature = "replay-timing")]
+pub(crate) mod replay_timing;
 use crate::identity::RoomKey;
 use crate::{
     bandwidth::{Bandwidth, Viewer},
@@ -841,7 +843,7 @@ impl Membership {
                 }
                 (
                     Role::PublishFrames(track) | Role::PublishVideo(track),
-                    [control::VIEWER_HINT],
+                    [control::VIEWER_HINT] | [control::VIEWER_HINT, 1],
                 ) => {
                     let direct = self.room.subscribers[*track as usize]
                         .load().iter().any(|s| s.direct_viewer);
@@ -852,12 +854,13 @@ impl Membership {
                     };
                     // Browser watch legs otherwise probe only from rates already
                     // delivered, so a raised grant would climb one probe at a time.
-                    if let Some(gateway) = &gateway {
-                        gateway.note_relayed_grant(self.room.channel, *track, grant);
-                    }
-                    let hint = downstream_hint(direct, || {
-                        gateway?.viewer_hint(self.room.channel, *track)
+                    // Old clients also poll in Manual mode. Only the extended
+                    // Auto request may trigger a temporary cut and drain.
+                    let adaptive = !direct && message.len() == 2;
+                    let estimate = gateway.and_then(|gateway| {
+                        gateway.viewer_hint(self.room.channel, *track, grant, adaptive)
                     });
+                    let hint = downstream_hint(direct, || estimate);
                     // A viewer hint is advisory. A cancelled read must not tear
                     // down the publisher or hold up its keyframe requests.
                     if let Ok(Ok(())) = timeout(Duration::from_millis(250), tx.write_all(&hint.to_be_bytes())).await {
@@ -1125,12 +1128,18 @@ pub(crate) async fn run_session(
                 Role::Publish(track) => {
                     let mut packets = 0u64;
                     let mut send_errors = 0u64;
+                    #[cfg(feature = "replay-timing")]
+                    let mut timing = replay_timing::Timing::local(connection, *track, 0);
                     while let Ok(packet) = connection.read_datagram().await {
                         ensure!(
                             (2..=MAX_PACKET).contains(&packet.len()) && packet[0] == *track,
                             "invalid packet"
                         );
                         packets += 1;
+                        #[cfg(feature = "replay-timing")]
+                        if let Some(timing) = timing.as_mut() {
+                            timing.arrival();
+                        }
                         if server_muted
                             .as_ref()
                             .is_some_and(|flag| flag.load(Ordering::Acquire))

@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS active_member_clients(
     member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
     token_hash BLOB NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
     client_id TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    voice_id TEXT,
+    voice_mode TEXT
 );
 CREATE INDEX IF NOT EXISTS active_member_clients_updated
     ON active_member_clients(updated_at);
@@ -249,6 +251,16 @@ pub fn schema(db: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     verify_existing_schema(&tx)?;
     tx.execute_batch(SCHEMA)?;
+    // Older stores have only the account-wide active client columns.
+    if !tx.query_row::<bool, _, _>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('active_member_clients') WHERE name='voice_id')",
+        [], |r| r.get(0),
+    )? {
+        tx.execute_batch(
+            "ALTER TABLE active_member_clients ADD COLUMN voice_id TEXT;
+             ALTER TABLE active_member_clients ADD COLUMN voice_mode TEXT;",
+        )?;
+    }
     seed_fresh_store(&tx)?;
     ensure_private_channel_overrides(&tx)?;
     tx.execute_batch(PERMISSION_GENERATION_SCHEMA)?;

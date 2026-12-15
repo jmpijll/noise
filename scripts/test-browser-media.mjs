@@ -1436,6 +1436,8 @@ async function runGatewayIntegration(opts, recorder) {
         disableMdnsObfuscation: opts.disableMdnsObfuscation,
         presence: async () => (await noiseApiCall({ baseUrl: upstreamUrl, caPem: upstreamCertPem,
           session: sessionA, request: { area: 'presence', command: { channel: opts.channel } } })).result?.tracks || [],
+        videoHealth: async () => (await noiseApiCall({ baseUrl: upstreamUrl, caPem: upstreamCertPem,
+          session: sessionA, request: { area: 'health', command: { op: 'overview' } } })).result?.video,
       });
       return;
     }
@@ -2762,9 +2764,12 @@ async function runGatewayIntegration(opts, recorder) {
     }
     cleanupSummary.profilesRemoved = profileResults.every(Boolean);
     if (opts.threeShares && process.env.NOISE_RTC_DIAG === '1') {
-      // Only numeric fields from the test relay, never its general logs.
+      // Only numeric counters and known repair reasons from the test relay.
       for (const line of noiseLogs.split(/\r?\n/)) {
-        if (/^RTC_DIAG(?: [a-zA-Z_]+=-?[0-9]+)+$/.test(line)) console.error(line);
+        if (/^RTC_(?:DIAG|AUDIO|STEP)(?: [a-zA-Z_]+=-?[0-9]+)+$/.test(line) ||
+            /^RTC_REPAIR track=\d+ age_ms=\d+ cause=(Connected|Browser|OrderGap|Retry|Shed|Burst|Refused)$/.test(line)) {
+          console.error(line);
+        }
       }
     }
 

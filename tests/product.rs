@@ -997,12 +997,12 @@ async fn v13_features_end_to_end() -> Result<()> {
             .as_i64()
             .unwrap();
 
-        // 1. Single-active-client takeover + media eviction
+        // 1. Voice handoff within one login (two tabs).
         let p1 = ok(client
             .call(
                 Some(&alice_session),
                 "account",
-                json!({"op": "online_members", "client_id": "alice-desktop", "takeover": true}),
+                json!({"op": "online_members", "client_id": "alice-desktop", "voice_channel":voice_ch, "voice":{"mode":"mic"}}),
             )
             .await?);
         assert_eq!(p1["superseded"], false);
@@ -1013,11 +1013,11 @@ async fn v13_features_end_to_end() -> Result<()> {
             &host,
             &alice_session,
             voice_ch,
-            json!({"kind": "audio", "track": 1, "codec": "opus", "audio_source": {"kind": "microphone"}}),
+            json!({"kind": "audio", "track": 1, "codec": "opus", "audio_source": {"kind": "microphone"}, "voice_id":p1["voice_id"]}),
         )
         .await?;
 
-        // Alice opens device 2 (web) with takeover: true -> evicts device 1
+        // Even a legacy startup requesting takeover cannot disconnect voice.
         let p2 = ok(client
             .call(
                 Some(&alice_session),
@@ -1026,17 +1026,38 @@ async fn v13_features_end_to_end() -> Result<()> {
             )
             .await?);
         assert_eq!(p2["superseded"], false);
-        assert_eq!(p2["evicted_other"], true);
+        assert_eq!(p2["evicted_other"], false);
+        assert_eq!(p2["voice_elsewhere"]["channel_id"], voice_ch);
+        assert_eq!(p2["voice_elsewhere"]["id"], p1["voice_id"]);
+        assert!(alice_media.conn.close_reason().is_none());
 
-        // Device 1's background heartbeat (takeover: false) now sees superseded: true
-        let p1_after = ok(client
-            .call(
-                Some(&alice_session),
-                "account",
-                json!({"op": "online_members", "client_id": "alice-desktop", "takeover": false}),
-            )
-            .await?);
-        assert_eq!(p1_after["superseded"], true);
+        let beat = |id: &str, update: Value| json!({
+            "op":"online_members","client_id":id,"voice_channel":voice_ch,
+            "takeover":false,"voice":update,
+        });
+        let switch = beat("alice-web", json!({"mode":"listen","transfer_from":p1["voice_id"]}));
+        let moved = ok(client.call(Some(&alice_session), "account", switch.clone()).await?);
+        assert_eq!(moved["evicted_other"], true);
+        assert_ne!(moved["voice_id"], p1["voice_id"]);
+        let stale = beat("alice-desktop", json!({"mode":"mic","renew":p1["voice_id"]}));
+        let old = ok(client.call(Some(&alice_session), "account", stale.clone()).await?);
+        assert_eq!(old["superseded"], true);
+        assert_eq!(old["voice_elsewhere"]["id"], moved["voice_id"]);
+        assert_eq!(old["voice_elsewhere"]["mode"], "listen");
+        let back = beat("alice-desktop", json!({"mode":"listen","transfer_from":moved["voice_id"]}));
+        let again = ok(client.call(Some(&alice_session), "account", back).await?);
+        assert_eq!(again["evicted_other"], true);
+        assert_ne!(again["voice_id"], p1["voice_id"]);
+        for request in [switch, stale] {
+            let refused = ok(client.call(Some(&alice_session), "account", request).await?);
+            assert_eq!(refused["superseded"], true);
+            assert_eq!(refused["evicted_other"], false);
+        }
+        let idle = |id: &str| json!({"op":"online_members","client_id":id,"takeover":false});
+        ok(client.call(Some(&alice_session), "account", idle("alice-desktop")).await?);
+        let web = ok(client.call(Some(&alice_session), "account", idle("alice-web")).await?);
+        assert!(web["voice_elsewhere"].is_null());
+        assert_eq!(web["superseded"], false);
 
         // Device 1's live media connection was closed by eviction
         let deadline = Instant::now() + WAIT;
@@ -6137,9 +6158,9 @@ async fn live_upload_pacer_ignores_unauthenticated_junk_sessions() -> Result<()>
 /// Regression for rc.3 review item 8 (W12 host contract): typing events include
 /// `ttl_ms` (5000) and `at_ms` (host time); when another device supersedes a
 /// session, the member's typing entry is dropped immediately and subsequent
-/// `typing.set` calls from the superseded session emit no typing event.
+/// Opening another device preserves typing and both devices can emit events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn typing_events_include_ttl_and_suppress_superseded_session() -> Result<()> {
+async fn typing_events_include_ttl_and_work_across_sessions() -> Result<()> {
     use std::sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -6225,7 +6246,7 @@ async fn typing_events_include_ttl_and_suppress_superseded_session() -> Result<(
         assert_eq!(typing_ev["ttl_ms"], 5_000);
         assert_eq!(typing_ev["at_ms"], 1_760_000_000_000i64);
 
-        // Device 2 takes over ("active on another device").
+        // Device 2 opens the workspace.
         clock.store(1_760_000_001_000, Ordering::Release);
         let hb2 = ok(owner
             .call(
@@ -6234,19 +6255,19 @@ async fn typing_events_include_ttl_and_suppress_superseded_session() -> Result<(
                 json!({"op": "online_members", "client_id": "dev-2", "takeover": true}),
             )
             .await?);
-        assert_eq!(hb2["evicted_other"], true);
+        assert_eq!(hb2["evicted_other"], false);
 
-        // Typing entry for Mara was dropped immediately on takeover.
-        let list_after_takeover = ok(owner
+        // Opening a second device leaves the first typing entry intact.
+        let list_after_login = ok(owner
             .call(
                 Some(&owner_session),
                 "typing",
                 json!({"op": "list", "channel_id": accounts::GENERAL_TEXT}),
             )
             .await?);
-        assert_eq!(list_after_takeover["member_ids"], json!([]));
+        assert_eq!(list_after_login["member_ids"], json!([mara_id]));
 
-        // Advance seq past takeover events.
+        // Advance seq past login events.
         let drain = ok(owner
             .call(
                 Some(&owner_session),
@@ -6254,20 +6275,20 @@ async fn typing_events_include_ttl_and_suppress_superseded_session() -> Result<(
                 json!({"op": "wait", "since": seq, "timeout_ms": 150}),
             )
             .await?);
-        seq = drain["seq"].as_u64().context("seq after takeover")?;
+        seq = drain["seq"].as_u64().context("seq after login")?;
 
-        // Superseded device 1 attempts typing.set: ignored, no typing entry, no typing event.
+        // Device 1 still sends typing events after the cooldown.
         clock.store(1_760_000_002_000, Ordering::Release);
-        let superseded_set = ok(owner
+        let first_set = ok(owner
             .call(
                 Some(&mara_s1),
                 "typing",
                 json!({"op": "set", "channel_id": accounts::GENERAL_TEXT}),
             )
             .await?);
-        assert_eq!(superseded_set["member_ids"], json!([]));
+        assert_eq!(first_set["member_ids"], json!([mara_id]));
 
-        let ev_superseded = ok(owner
+        let ev_first = ok(owner
             .call(
                 Some(&owner_session),
                 "events",
@@ -6275,16 +6296,17 @@ async fn typing_events_include_ttl_and_suppress_superseded_session() -> Result<(
             )
             .await?);
         assert!(
-            !ev_superseded["events"]
+            ev_first["events"]
                 .as_array()
                 .context("events")?
                 .iter()
                 .any(|e| e["kind"] == "typing"),
-            "superseded session must not emit typing events: {ev_superseded}"
+            "first device should still emit typing events: {ev_first}"
         );
 
-        // Active device 2 sets typing: succeeds and emits typing event with updated at_ms.
-        clock.store(1_760_000_003_000, Ordering::Release);
+        seq = ev_first["seq"].as_u64().unwrap();
+        // Device 2 sets typing: succeeds and emits typing event with updated at_ms.
+        clock.store(1_760_000_004_000, Ordering::Release);
         let set2 = ok(owner
             .call(
                 Some(&mara_s2),
@@ -6308,7 +6330,7 @@ async fn typing_events_include_ttl_and_suppress_superseded_session() -> Result<(
             .find(|e| e["kind"] == "typing")
             .context("expected typing event from active device 2")?;
         assert_eq!(typing_ev2["ttl_ms"], 5_000);
-        assert_eq!(typing_ev2["at_ms"], 1_760_000_003_000i64);
+        assert_eq!(typing_ev2["at_ms"], 1_760_000_004_000i64);
 
         owner.close();
         host.stop().await

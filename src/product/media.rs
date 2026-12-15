@@ -28,6 +28,7 @@ pub(super) enum MediaRole {
         codec: Option<AudioCodec>,
         audio_source: Option<crate::rtc::AudioSource>,
         video_generation: Option<u64>,
+        voice_id: Option<String>,
     },
     Video {
         track: u8,
@@ -120,6 +121,9 @@ impl MediaRole {
 #[derive(Clone)]
 pub(super) struct Live {
     pub(super) connection: Connection,
+    /// Opaque within this process. A QUIC stable_id is an address and can
+    /// be reused before diagnostics from a previous connection expire.
+    pub(super) reporting_id: u64,
     pub(super) source_registration: Option<usize>,
     pub(super) watched_registrations: Vec<usize>,
     pub(super) generation: u64,
@@ -479,6 +483,10 @@ impl Product {
             }
             _ => None,
         };
+        let voice_id = match &join.role {
+            MediaRole::Audio { voice_id, .. } => voice_id.clone(),
+            _ => None,
+        };
         let codec = join.role.codec();
         let publications = match &join.role {
             MediaRole::Watch {
@@ -551,6 +559,9 @@ impl Product {
                 let presence_gate = is_mic.then(|| prod.lock_presence_gate());
                 let existing_lease_ticket = if is_mic {
                     let now_ms = prod.now_ms();
+                    accounts::workspace_presence::check_mic_owner(
+                        db, member, &session, channel, voice_id.as_deref(), now_ms,
+                    )?;
                     accounts::workspace_presence::member_voice_ticket_at(
                         db, member, channel, now_ms,
                     )?
@@ -712,7 +723,8 @@ impl Product {
                     }
                     // Opaque to clients, fresh across host restarts, and exact in JSON
                     // clients that represent numbers with IEEE-754 doubles.
-                    let generation = if track.is_some() {
+                    let report_watch = track.is_none() && prod.streaming.is_some() && worker_info.is_none();
+                    let reporting_id = if track.is_some() || report_watch {
                         let nonce: [u8; 8] =
                             ring::rand::generate(&ring::rand::SystemRandom::new())
                                 .map_err(|_| anyhow!("generating publication identity"))?
@@ -721,12 +733,19 @@ impl Product {
                     } else {
                         0
                     };
-                    if codec == Some("av1") && format.is_some() && worker_info.is_none() {
+                    let generation = if track.is_some() { reporting_id } else { 0 };
+                    if report_watch {
+                        joined["watch_id"] = reporting_id.into();
+                    }
+                    if matches!(codec, Some("av1" | "h264" | "h265"))
+                        && format.is_some() && worker_info.is_none()
+                    {
                         joined["format_generation"] = generation.into();
                         // `video_format` also takes a new frame rate.
                         joined["format_fps"] = true.into();
                         if prod.bandwidth.lock().unwrap().gateway.strong_count() > 0 {
                             joined["viewer_feedback"] = true.into();
+                            joined["adaptive_viewer_feedback"] = true.into();
                         }
                     }
                     let preview_on = prod.preview.is_some();
@@ -749,6 +768,7 @@ impl Product {
                         conn_cloned.stable_id(),
                         Live {
                             connection: conn_cloned.clone(),
+                            reporting_id,
                             source_registration,
                             watched_registrations,
                             generation,

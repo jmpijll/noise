@@ -273,7 +273,7 @@ pub(super) async fn update_source_format(
                 .ok_or(accounts::Denied::InvalidInput("source_unavailable"))?;
             ensure!(
                 publisher.session == session
-                    && publisher.codec == Some("av1")
+                    && matches!(publisher.codec, Some("av1" | "h264" | "h265"))
                     && publisher.rendition_of.is_none(),
                 accounts::Denied::Forbidden
             );

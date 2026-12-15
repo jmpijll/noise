@@ -49,7 +49,7 @@ impl LiveVideo {
     }
 }
 
-/// The encoded size for a source whose AV1-fitted size is `fitted`: the
+/// The encoded size for a source whose fitted size is `fitted`: the
 /// short side is capped at `resolution`, keeping the aspect, with even
 /// dimensions. Never larger than `fitted` (no upscaling).
 pub fn encoded_size(fitted: (u32, u32), resolution: u16) -> (u32, u32) {
@@ -180,6 +180,10 @@ pub enum Command<S> {
 /// Encoder measurements the worker reports about once a second.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Measured {
+    /// Fresh WGC pictures retained, independent of repeated encoded frames.
+    pub capture_fps: f64,
+    /// Mean wall time in encode_cached, absent for an idle encoder.
+    pub encode_ms: Option<f64>,
     /// Encoded pictures per second over the last window.
     pub fps: f64,
     /// Encoded megabits per second over the same window.
@@ -194,11 +198,15 @@ pub struct Measured {
 impl Measured {
     /// The helper's `metrics` line: measured values only. A window with no
     /// encoded bytes reports 0 Mbps, never the allocator's target.
-    pub fn line(&self) -> Value {
-        let mut line = json!({"event": "metrics", "codec": "av1", "hw": true,
+    pub fn line(&self, codec: crate::rtc::media::Codec) -> Value {
+        let mut line = json!({"event": "metrics", "codec": codec.name(), "hw": true,
+            "captureFps": (self.capture_fps * 10.0).round() / 10.0,
             "fps": (self.fps * 10.0).round() / 10.0,
             "mbps": (self.mbps.max(0.0) * 100.0).round() / 100.0,
             "width": self.width, "height": self.height});
+        if let Some(ms) = self.encode_ms {
+            line["encodeMs"] = json!((ms * 1000.0).round() / 1000.0);
+        }
         if let Some(jpeg) = &self.jpeg {
             line["jpeg"] = json!(jpeg);
         }
@@ -332,8 +340,8 @@ impl Handover {
     }
 
     /// The worker reported [`Event::Committed`] for `seq`: the host has the
-    /// new format.
-    pub fn video_landed(&mut self, seq: u64) -> Option<Step> {
+    /// new format. A retained audio binding may have ended since prepare.
+    pub fn video_landed(&mut self, seq: u64, retained_audio_ok: bool) -> Option<Step> {
         if seq != self.seq || !self.committed || self.video_landed {
             return None;
         }
@@ -342,7 +350,7 @@ impl Handover {
             return Some(Step::Install);
         }
         self.landed = true;
-        Some(Step::Landed { seq: self.seq, audio: true })
+        Some(Step::Landed { seq: self.seq, audio: retained_audio_ok })
     }
 
     /// The new audio is live (`ok`) or could not start.
@@ -510,6 +518,8 @@ impl<P> Switcher<P> {
 /// Encoded pictures and bytes per second, sampled about once a second.
 pub struct FpsMeter {
     since: Instant,
+    captures: u32,
+    encoding: Duration,
     frames: u32,
     bytes: u64,
 }
@@ -518,29 +528,41 @@ impl FpsMeter {
     pub fn new(now: Instant) -> Self {
         Self {
             since: now,
+            captures: 0,
+            encoding: Duration::ZERO,
             frames: 0,
             bytes: 0,
         }
     }
 
+    pub fn captured(&mut self) {
+        self.captures += 1;
+    }
+
     /// One encoded picture of `bytes`.
-    pub fn frame(&mut self, bytes: usize) {
+    pub fn frame(&mut self, bytes: usize, encoding: Duration) {
+        self.encoding += encoding;
         self.frames += 1;
         self.bytes += bytes as u64;
     }
 
     /// Pictures per second and encoded Mbps over the window ending now,
     /// once at least a second passed.
-    pub fn sample(&mut self, now: Instant) -> Option<(f64, f64)> {
+    pub fn sample(&mut self, now: Instant, width: u32, height: u32) -> Option<Measured> {
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < Duration::from_secs(1) {
             return None;
         }
         let seconds = elapsed.as_secs_f64();
-        let rates = (
-            f64::from(self.frames) / seconds,
-            self.bytes as f64 * 8.0 / 1_000_000.0 / seconds,
-        );
+        let rates = Measured {
+            capture_fps: f64::from(self.captures) / seconds,
+            encode_ms: (self.frames > 0).then(|| self.encoding.as_secs_f64() * 1000.0 / f64::from(self.frames)),
+            fps: f64::from(self.frames) / seconds,
+            mbps: self.bytes as f64 * 8.0 / 1_000_000.0 / seconds,
+            width,
+            height,
+            jpeg: None,
+        };
         *self = Self::new(now);
         Some(rates)
     }
@@ -1039,14 +1061,24 @@ mod tests {
     fn measured_fps_counts_encoded_pictures_per_window() {
         let start = Instant::now();
         let mut meter = FpsMeter::new(start);
-        for _ in 0..59 {
-            meter.frame(25_000);
+        for _ in 0..30 {
+            meter.captured();
+            meter.frame(25_000, Duration::from_millis(2));
+            meter.frame(25_000, Duration::from_millis(5));
         }
-        assert_eq!(meter.sample(start + Duration::from_millis(900)), None);
-        meter.frame(25_000);
-        assert_eq!(meter.sample(start + Duration::from_secs(1)), Some((60.0, 12.0)));
-        meter.frame(500_000);
-        assert_eq!(meter.sample(start + Duration::from_secs(3)), Some((0.5, 2.0)));
+        assert_eq!(meter.sample(start + Duration::from_millis(900), 1280, 720), None);
+        let s = meter.sample(start + Duration::from_secs(1), 1280, 720).unwrap();
+        assert_eq!((s.fps, s.mbps, s.capture_fps, s.encode_ms), (60.0, 12.0, 30.0, Some(3.5)));
+        let line = s.line(crate::rtc::media::Codec::H264);
+        assert_eq!(line["captureFps"], 30.0);
+        assert_eq!(line["encodeMs"], 3.5);
+        meter.frame(500_000, Duration::from_millis(1));
+        let s = meter.sample(start + Duration::from_secs(3), 1280, 720).unwrap();
+        assert_eq!((s.fps, s.mbps, s.capture_fps, s.encode_ms), (0.5, 2.0, 0.0, Some(1.0)));
+        meter.captured();
+        let idle = meter.sample(start + Duration::from_secs(4), 1280, 720).unwrap();
+        assert_eq!((idle.capture_fps, idle.fps, idle.encode_ms), (1.0, 0.0, None));
+        assert!(idle.line(crate::rtc::media::Codec::H264).get("encodeMs").is_none());
     }
 
     #[test]
@@ -1093,8 +1125,8 @@ mod tests {
         assert_eq!(h.commit(), Some(vec![Step::Hold]));
         assert_eq!(h.commit(), None);
         assert_eq!(h.audio_installed(true), None, "audio before the picture");
-        assert_eq!(h.video_landed(3), None, "another change's switch");
-        assert_eq!(h.video_landed(4), Some(Step::Install));
+        assert_eq!(h.video_landed(3, false), None, "another change's switch");
+        assert_eq!(h.video_landed(4, false), Some(Step::Install));
         assert_eq!(h.audio_installed(true), Some(Step::Landed { seq: 4, audio: true }));
         // Audio that cannot open fails the change before anything switched.
         let mut h = Handover::new(5, true);
@@ -1106,13 +1138,17 @@ mod tests {
         h.audio_prepared(true);
         h.video_prepared();
         h.commit();
-        h.video_landed(6);
+        h.video_landed(6, false);
         assert_eq!(h.audio_installed(false), Some(Step::Landed { seq: 6, audio: false }));
         // Audio unchanged: nothing to open or hold; the switch lands it.
         let mut h = Handover::new(7, false);
         assert_eq!(h.video_prepared(), Some(Step::Prepared { seq: 7 }));
         assert_eq!(h.commit(), Some(vec![]));
-        assert_eq!(h.video_landed(7), Some(Step::Landed { seq: 7, audio: true }));
+        assert_eq!(h.video_landed(7, true), Some(Step::Landed { seq: 7, audio: true }));
+        let mut h = Handover::new(8, false);
+        h.video_prepared();
+        h.commit();
+        assert_eq!(h.video_landed(8, false), Some(Step::Landed { seq: 8, audio: false }));
         // The worker reports the switch only when it applies the commit.
         let mut switcher = Switcher::new(video(), true);
         let mut preparer = Fake::default();
@@ -1125,12 +1161,13 @@ mod tests {
 
     #[test]
     fn metrics_report_measured_output_only() {
-        let idle = Measured { fps: 0.0, mbps: 0.0, width: 2560, height: 1440, jpeg: None };
-        let line = idle.line();
+        let idle = Measured { capture_fps: 0.0, encode_ms: None, fps: 0.0, mbps: 0.0, width: 2560, height: 1440, jpeg: None };
+        let line = idle.line(crate::rtc::media::Codec::Av1);
         assert_eq!(line["mbps"], json!(0.0), "never the allocator target");
         assert_eq!(line["fps"], json!(0.0));
-        let busy = Measured { fps: 59.94, mbps: 14.237, width: 2560, height: 1440, jpeg: Some("/9j/QQ==".into()) };
-        let line = busy.line();
+        let busy = Measured { fps: 59.94, mbps: 14.237, jpeg: Some("/9j/QQ==".into()), ..idle };
+        let line = busy.line(crate::rtc::media::Codec::H265);
+        assert_eq!(line["codec"], "h265");
         assert_eq!((line["fps"].clone(), line["mbps"].clone()), (json!(59.9), json!(14.24)));
         assert_eq!(line["jpeg"], "/9j/QQ==");
         assert_eq!(line["event"], "metrics");

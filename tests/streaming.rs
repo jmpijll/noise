@@ -741,6 +741,183 @@ async fn streaming_flag_off_is_stock() -> Result<()> {
 // ---------- Presence ----------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_quality_reports_are_bound_to_live_media_and_visible_only_in_owner_health() -> Result<()> {
+    bounded(async {
+        let rig = Rig::new().await?;
+        let (sender, _) = rig.member("Sender").await?;
+        let (viewer, _) = rig.member("Viewer").await?;
+        let _source = rig.publish(&sender, VOICE, 21, 18_000).await?;
+        let own = rig.presence(&sender, VOICE).await?;
+        assert_eq!(own["stream_quality_version"], 1);
+        assert_eq!(own["stream_quality_playback"], true);
+        assert_eq!(own["stream_quality_pressure"], true);
+        assert_eq!(own["stream_quality_gaps"], true);
+        assert_eq!(own["stream_quality_loss_peak"], true);
+        assert_eq!(own["stream_quality_game"], true);
+        let generation = root(&own, 21)["generation"].as_u64().unwrap();
+        let report = |path, id| json!({"op":"report_quality","channel":VOICE,"track":21,"generation":id,
+            "sample":{"path":path,"metrics":{"fps":24,"kbps":3700,"width":960,"height":540}}});
+        denied(&rig.streaming(&viewer, report("viewer", generation)).await?, "forbidden");
+        let watch = rig.watch(&viewer, VOICE, &[21]).await?;
+        denied(&rig.streaming(&viewer, report("browser", generation)).await?, "forbidden");
+        denied(&rig.streaming(&sender, report("nvenc", generation + 1)).await?, "forbidden");
+        for _ in 0..2 {
+            ok(rig.streaming(&sender, report("nvenc", generation)).await?);
+            ok(rig.streaming(&viewer, report("viewer", generation)).await?);
+        }
+        let mut bad = report("viewer", generation);
+        bad["sample"]["metrics"]["fps"] = json!(99999);
+        denied(&rig.streaming(&viewer, bad).await?, "invalid_request");
+        for metrics in [json!({"fps":24,"min_fps":25}), json!({"frame_age_ms":30,"max_frame_age_ms":29})] {
+            let mut inconsistent = report("viewer", generation);
+            inconsistent["sample"]["metrics"] = metrics;
+            denied(&rig.streaming(&viewer, inconsistent).await?, "invalid_request");
+        }
+        let mut wrong_codec = report("browser", generation);
+        for (role, current, peak) in [("browser", 20, 19), ("browser", 0, 10001), ("nvenc", 0, 5)] {
+            let mut bad_peak = report(role, generation);
+            bad_peak["sample"]["metrics"] = json!({"loss_bp":current,"max_loss_bp":peak});
+            denied(&rig.streaming(&sender, bad_peak).await?, "invalid_request");
+        }
+        let mut wrong_role = report("browser", generation);
+        for key in ["game_jitter_ms", "game_buffer_ms", "game_concealed_ms", "game_lost"] {
+            let mut wrong = report("browser", generation);
+            wrong["sample"]["metrics"][key] = json!(1);
+            denied(&rig.streaming(&sender, wrong).await?, "invalid_request");
+            let mut bad = report("viewer", generation);
+            bad["sample"]["metrics"][key] = json!(10001);
+            denied(&rig.streaming(&viewer, bad).await?, "invalid_request");
+        }
+        wrong_role["sample"]["metrics"]["max_callback_gap_ms"] = json!(420);
+        denied(&rig.streaming(&sender, wrong_role).await?, "invalid_request");
+        wrong_codec["sample"]["metrics"]["h264_qp"] = json!(38);
+        denied(&rig.streaming(&sender, wrong_codec).await?, "invalid_request");
+        let overview = json!({"op":"overview"});
+        denied(&rig.call(&viewer, "health", overview.clone()).await?, "forbidden");
+        let health = rig.owner("health", overview).await?;
+        let samples = health["video"]["client_samples"].as_array().context("missing client samples")?;
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0]["path"], "nvenc");
+        assert_eq!(samples[1]["path"], "viewer");
+        assert_eq!(samples[1]["metrics"]["fps"], 24);
+        assert_ne!(samples[0]["leg"], samples[1]["leg"]);
+        for sample in samples {
+            assert_eq!(sample["generation"], generation);
+            let age = health["now_ms"].as_i64().unwrap() - sample["at_ms"].as_i64().unwrap();
+            assert!((0..30_000).contains(&age), "unexpected report age {age}");
+            for key in ["session", "member_id", "title", "peer", "channel"] {
+                assert!(sample.get(key).is_none());
+            }
+        }
+        assert!(rig.presence(&viewer, VOICE).await?.get("client_samples").is_none());
+        // Reconnecting to the same track must not merge two legs or rate
+        // limit the first observation from the replacement connection.
+        drop(watch);
+        until(
+            "old watch gone",
+            || rig.presence(&sender, VOICE),
+            |p| root(p, 21)["viewers"] == 0,
+        )
+        .await?;
+        denied(&rig.streaming(&viewer, report("viewer", generation)).await?, "forbidden");
+        let _new_watch = rig.watch(&viewer, VOICE, &[21]).await?;
+        let mut first = report("viewer", generation);
+        first["sample"]["metrics"]["compositor_fps"] = json!(22);
+        first["sample"]["metrics"]["playback_total"] = json!(960);
+        denied(&rig.streaming(&viewer, first.clone()).await?, "invalid_request");
+        first["sample"]["metrics"]["playback_dropped"] = json!(961);
+        denied(&rig.streaming(&viewer, first.clone()).await?, "invalid_request");
+        first["sample"]["metrics"]["playback_dropped"] = json!(38);
+        first["sample"]["metrics"]["game_jitter_ms"] = json!(2);
+        first["sample"]["metrics"]["game_buffer_ms"] = json!(20);
+        first["sample"]["metrics"]["game_concealed_ms"] = json!(10);
+        first["sample"]["metrics"]["game_lost"] = json!(0);
+        ok(rig.streaming(&viewer, first).await?);
+        let overview = rig.owner("health", json!({"op":"overview"})).await?;
+        let later = overview["video"]["client_samples"].as_array().unwrap();
+        assert_eq!(later.len(), 3);
+        assert_ne!(later[1]["leg"], later[2]["leg"]);
+        assert_eq!(later[2]["metrics"]["compositor_fps"], 22);
+        assert_eq!(later[2]["metrics"]["playback_dropped"], 38);
+        assert_eq!(later[2]["metrics"]["playback_total"], 960);
+        assert_eq!(later[2]["metrics"]["game_jitter_ms"], 2);
+        assert_eq!(later[2]["metrics"]["game_buffer_ms"], 20);
+        assert_eq!(later[2]["metrics"]["game_concealed_ms"], 10);
+        assert_eq!(later[2]["metrics"]["game_lost"], 0);
+        rig.stop().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_pressure_reports_bind_to_codec_path_and_interval() -> Result<()> {
+    bounded(async {
+        let rig = Rig::new().await?;
+        let (sender, _) = rig.member("Sender").await?;
+        let mut role = video(21);
+        role["codec"] = json!("h264");
+        let _source = rig.media(&sender, VOICE, role).await?;
+        let own = rig.presence(&sender, VOICE).await?;
+        let generation = root(&own, 21)["generation"].as_u64().unwrap();
+        let report = |path, qp, peak| json!({"op":"report_quality","channel":VOICE,"track":21,"generation":generation,
+            "sample":{"path":path,"metrics":{"h264_qp":qp,"max_packet_delay_ms":peak,"packet_delay_ms":3}}});
+        for invalid in [report("browser", 52, 4), report("browser", 51, 2),
+            report("nvenc", 44, 3), report("viewer", 41, 12)] {
+            denied(&rig.streaming(&sender, invalid).await?, "invalid_request");
+        }
+        ok(rig.streaming(&sender, report("browser", 51, 250)).await?);
+        let health = rig.owner("health", json!({"op":"overview"})).await?;
+        let metrics = &health["video"]["client_samples"][0]["metrics"];
+        assert_eq!(metrics["max_packet_delay_ms"], 250);
+        assert_eq!(metrics["h264_qp"], 51);
+        rig.stop().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlapping_watches_on_one_session_report_separately() -> Result<()> {
+    bounded(async {
+        let rig = Rig::new().await?;
+        let (sender, _) = rig.member("Sender").await?;
+        let (viewer, _) = rig.member("Viewer").await?;
+        let _source = rig.publish(&sender, VOICE, 21, 18_000).await?;
+        let own = rig.presence(&sender, VOICE).await?;
+        let generation = root(&own, 21)["generation"].as_u64().unwrap();
+        let mut watches = Vec::new();
+        for _ in 0..2 {
+            let client = Client::connect(rig.host()).await?;
+            let reply = client.call(Some(&viewer), "media", json!({
+                "channel":VOICE,"role":{"kind":"watch","tracks":[21]}
+            })).await?;
+            watches.push((client, ok(reply)));
+        }
+        let report = |key: Value, fps| json!({"op":"report_quality","channel":VOICE,
+            "track":21,"generation":generation,
+            "sample":{"path":"viewer","watch_id":key,"metrics":{"fps":fps}}});
+        // A report without a handle cannot identify which leg it describes.
+        let mut ambiguous = report(Value::Null, 30);
+        ambiguous["sample"].as_object_mut().unwrap().remove("watch_id");
+        denied(&rig.streaming(&viewer, ambiguous).await?, "forbidden");
+        let a = watches[0].1["watch_id"].clone();
+        let b = watches[1].1["watch_id"].clone();
+        assert!(a.is_u64() && b.is_u64() && a != b);
+        denied(&rig.streaming(&viewer, report(json!(u64::MAX), 20)).await?, "forbidden");
+        ok(rig.streaming(&viewer, report(a.clone(), 60)).await?);
+        ok(rig.streaming(&viewer, report(b, 25)).await?);
+        let overview = rig.owner("health", json!({"op":"overview"})).await?;
+        let samples = overview["video"]["client_samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_ne!(samples[0]["leg"], samples[1]["leg"]);
+        assert_eq!(samples[0]["metrics"]["fps"], 60);
+        assert_eq!(samples[1]["metrics"]["fps"], 25);
+        assert!(samples.iter().all(|s| s.get("watch_id").is_none()));
+        rig.stop().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn presence_advertises_version_and_private_allocation() -> Result<()> {
     bounded(async {
         let rig = Rig::new().await?;
@@ -1125,6 +1302,39 @@ async fn set_publication_owner_generation_and_bounds() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uncapped_live_quality_switch_wakes_the_waiting_encoder() -> Result<()> {
+    bounded(async {
+        let rig = Rig::with(None, |hooks| hooks).await?;
+        let (sender, _) = rig.member("Sender").await?;
+        let live = rig.publish(&sender, VOICE, 21, 15_000).await?;
+        let generation = root(&rig.presence(&sender, VOICE).await?, 21)["generation"].clone();
+        let commit = |kbps: u32| {
+            rig.streaming(
+                &sender,
+                json!({"op":"set_publication","channel":VOICE,"track":21,"generation":generation,
+                    "title":"Test capture","requested_kbps":kbps}),
+            )
+        };
+        ok(commit(15_000).await?);
+        for (old, new) in [(15_000, 30_000), (30_000, 15_000)] {
+            // The helper changes its target before the desktop commits the
+            // new publication. No viewer churn or keyframe should be needed.
+            assert_eq!(control::video_target(&live.conn, new).await?, old);
+            let pending = control::next_video_update(&live.conn, new, old);
+            tokio::pin!(pending);
+            assert!(timeout(Duration::from_millis(100), &mut pending).await.is_err());
+            ok(commit(new).await?);
+            assert_eq!(
+                timeout(Duration::from_secs(2), pending).await.context("encoder still waiting after commit")??,
+                (false, new)
+            );
+        }
+        rig.stop().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn set_publication_commits_the_allocator_target() -> Result<()> {
     bounded(async {
         let rig = Rig::with(Some(30_000), |hooks| hooks).await?;
@@ -1280,6 +1490,9 @@ async fn report_decoders_bound_to_the_exact_lease() -> Result<()> {
         ok(rig.report(&theo, VOICE, json!(occupancy), "theo-tab", av1).await?);
         let p = rig.project(VOICE, 15_000).await?;
         assert_eq!(p["decoders"], json!([{"member_id":theo_id,"state":"software"}]));
+        assert_eq!(p["decoder_states"]["av1"], json!(["software"]));
+        assert_eq!(p["decoder_states"]["h265"], json!(["unknown"]));
+        assert_eq!(p["decoder_truncated"], false);
         // Another codec's estimate has no report for it.
         let mut h264 = preview(VOICE, 15_000);
         h264["codec"] = json!("h264");
@@ -1288,6 +1501,7 @@ async fn report_decoders_bound_to_the_exact_lease() -> Result<()> {
         // The caller's own report is not listed: decoders are other occupants'.
         let p = ok(rig.streaming(&theo, preview(VOICE, 15_000)).await?);
         assert_eq!(p["decoders"], json!([]));
+        assert_eq!(p["decoder_states"]["av1"], json!([]));
         rig.stop().await
     })
     .await
@@ -1327,11 +1541,13 @@ async fn report_decoders_bounds() -> Result<()> {
                     entry("vp8", "unknown"), entry("h265", "hardware")]),
             )
             .await?);
-        for (codec, state) in [("av1", "hardware"), ("h264", "software"), ("vp9", "unsupported"), ("vp8", "unknown")] {
+        for (codec, state) in [("av1", "hardware"), ("h264", "software"), ("vp9", "unsupported"), ("vp8", "unknown"), ("h265", "hardware")] {
             let mut command = preview(VOICE, 15_000);
             command["codec"] = json!(codec);
             let p = ok(rig.streaming(&rig.owner_session, command).await?);
             assert_eq!(p["decoders"], json!([{"member_id":theo_id,"state":state}]), "{codec}");
+            assert_eq!(p["decoder_states"][codec], json!([state]));
+            assert_eq!(p["decoder_states"]["h265"], json!(["hardware"]));
         }
         // The exact lease's report is replaced, not merged.
         ok(rig.report(&theo, VOICE, id, "tab", json!([])).await?);
@@ -2128,8 +2344,16 @@ async fn native_feedback_tracks_connected_browser_and_direct_subscriptions() -> 
         let rig = Rig::with(Some(60_000), move |h| web_hooks(h).with_rtc_addr(rtc)).await?;
         let (browser, _) = rig.member("Browser").await?;
         let (native, _) = rig.member("Direct").await?;
-        let source = rig.publish(&rig.owner_session, VOICE, 21, 25_000).await?;
+        let source = Client::connect(rig.host()).await?;
+        let joined = ok(source.call(Some(&rig.owner_session), "media", json!({
+            "channel": VOICE, "role": video(21)
+        })).await?);
+        assert_eq!(joined["viewer_feedback"], true);
+        assert_eq!(joined["adaptive_viewer_feedback"], true);
+        // A budgeted host reserves no bandwidth before the first viewer.
+        assert_eq!(control::video_target(&source.conn, 25_000).await?, 0);
         assert_eq!(control::viewer_hint(&source.conn).await?, None);
+        assert_eq!(control::adaptive_viewer_hint(&source.conn).await?, None);
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let local = socket.local_addr()?;
         let mut peer = str0m::RtcConfig::new()
@@ -2172,8 +2396,10 @@ async fn native_feedback_tracks_connected_browser_and_direct_subscriptions() -> 
             }
             Ok::<_, anyhow::Error>(())
         }).await.context("browser never supplied a viewer estimate")??;
+        assert!(control::adaptive_viewer_hint(&source.conn).await?.is_some());
         let direct = rig.watch(&native, VOICE, &[21]).await?;
         assert_eq!(control::viewer_hint(&source.conn).await?, None);
+        assert_eq!(control::adaptive_viewer_hint(&source.conn).await?, None);
         assert_eq!(control::video_target(&source.conn, 25_000).await?, 25_000);
         control::subscribe(&direct.conn, &[]).await?;
         assert!(control::viewer_hint(&source.conn).await?.is_some());

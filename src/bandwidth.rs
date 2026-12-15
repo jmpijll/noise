@@ -123,7 +123,14 @@ impl Bandwidth {
     /// the publisher's own requests until the track is unpublished or
     /// published again, and the grants are recomputed now.
     pub(crate) fn commit(&mut self, channel: i64, track: u8, requested: u32) -> u32 {
-        self.committed.insert((channel, track), requested);
+        let key = (channel, track);
+        self.committed.insert(key, requested);
+        // The helper can already be waiting for NEXT_VIDEO_UPDATE with
+        // the old grant when the desktop commits its new quality. Uncapped
+        // offers skip the allocator and its change notification.
+        if self.budget.is_none() && self.targets.get(&key) != Some(&requested) {
+            self.invalidate();
+        }
         self.offer(channel, track, requested)
     }
 
@@ -327,6 +334,19 @@ mod tests {
         rates.watch(2, Viewer::session("viewer"), 1, &[2]);
         assert_eq!(rates.offer(1, 1, 50_000), 50_000);
         assert_eq!(rates.offer(1, 2, 15_000), 12_000);
+    }
+
+    #[test]
+    fn a_zero_budget_distinguishes_a_blocked_viewer_from_an_empty_room() {
+        let mut rates = Bandwidth::new(Some(0));
+        assert_eq!(rates.offer(1, 21, 20_000), 0);
+        assert_eq!(rates.allocation(1, 21).unwrap().limiting_reason, Some("no_viewers"));
+        rates.watch(1, Viewer::session("viewer"), 1, &[21]);
+        let allocation = rates.allocation(1, 21).unwrap();
+        assert_eq!(allocation.effective_kbps, 0);
+        assert_eq!(allocation.limiting_reason, Some("server_upload"));
+        rates.leave(1);
+        assert_eq!(rates.allocation(1, 21).unwrap().limiting_reason, Some("no_viewers"));
     }
 
     #[test]

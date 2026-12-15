@@ -537,6 +537,8 @@ pub enum Effect<K> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Metrics {
     pub codec: Option<String>,
+    pub capture_fps: Option<f64>,
+    pub encode_ms: Option<f64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub fps: Option<f64>,
@@ -574,6 +576,8 @@ impl Metrics {
             width: dim("width", 7680),
             height: dim("height", 4320),
             fps: finite("fps", 240.0),
+            capture_fps: finite("captureFps", 1000.0),
+            encode_ms: finite("encodeMs", 100_000.0),
             mbps: finite("mbps", 1000.0),
             hw: value.get("hw").and_then(Value::as_bool),
             rates: Self::RATE_FIELDS.map(|name| {
@@ -595,6 +599,12 @@ impl Metrics {
         }
         if let Some(v) = self.fps {
             out.insert("fps".into(), json!((v * 10.0).round() / 10.0));
+        }
+        if let Some(v) = self.capture_fps {
+            out.insert("captureFps".into(), json!((v * 10.0).round() / 10.0));
+        }
+        if let Some(v) = self.encode_ms {
+            out.insert("encodeMs".into(), json!((v * 1000.0).round() / 1000.0));
         }
         if let Some(v) = self.mbps {
             out.insert("mbps".into(), json!((v * 100.0).round() / 100.0));
@@ -678,6 +688,7 @@ struct PendingUpdate {
     title: String,
     settings: Settings,
     audio: AudioPlan,
+    follow_app_audio: bool,
     notice: Option<&'static str>,
     /// For a source change, the new source's proven process.
     source_pid: Option<Option<u32>>,
@@ -714,6 +725,12 @@ struct Share {
     session: String,
     settings: Settings,
     audio: AudioPlan,
+    /// A process ending releases its binding, not the user's choice to
+    /// follow app audio. Never use this to restore system loopback.
+    follow_app_audio: bool,
+    /// One video-only retry for a revalidated follow target whose app
+    /// audio could not open. Explicit page changes never use this.
+    failed_follow_audio_pid: Option<u32>,
     notice: Option<&'static str>,
     /// The committed source's proven process (a catalogue window), kept
     /// apart from the audio plan: app audio can come back after Off.
@@ -783,16 +800,27 @@ impl Share {
         detail
     }
 
-    fn picture_event(&self, state: &str) -> Value {
-        let mut detail = self.event(state);
-        detail.insert("title".into(), json!(self.title));
+    // Both the status event and the update reply can reach the page last.
+    // They must agree on whether a muted binding can resume automatically.
+    fn describe_audio(&self, detail: &mut Map<String, Value>) {
         detail.insert("audioMode".into(), json!(self.audio.mode().as_str()));
+        if self.audio == AudioPlan::Off && self.follow_app_audio {
+            detail.insert("appAudioPaused".into(), json!(true));
+        }
         if let Some(notice) = self.notice {
             detail.insert("audioNotice".into(), json!(notice));
         }
+    }
+
+    fn picture_event(&mut self, state: &str) -> Value {
+        let mut detail = self.event(state);
+        detail.insert("title".into(), json!(self.title));
+        self.describe_audio(&mut detail);
         // Local pictures never go to the host page: only to the owning
         // document's bundled preview frames (`Effect::Frame`).
-        if let Some(metrics) = &self.metrics {
+        // A sample may precede ready. Deliver it exactly once. Audio loss
+        // and source changes also send status, but are not measurements.
+        if let Some(metrics) = self.metrics.take() {
             detail.insert("metrics".into(), metrics.to_json());
         }
         Value::Object(detail)
@@ -1030,13 +1058,12 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
 
     /// The page lost access to a room while its share elsewhere (`keep`)
     /// stays live: close the picker and drop every unused source handle,
-    /// as [`Bridge::retire`] would, without ending that share. `None` when
-    /// `keep` is not this document's share: the shell retires the document.
-    pub fn retire_selections(&mut self, doc: Document, keep: &str) -> Option<Vec<Effect<K>>> {
-        let kept = self
-            .share
-            .as_ref()
-            .is_some_and(|s| s.share_id == keep && s.doc == doc);
+    /// as [`Bridge::retire`] would, without ending that share. Until the
+    /// start reply arrives, the owning document only knows the start ID.
+    pub fn retire_selections(&mut self, doc: Document, keep: &str, start: &str) -> Option<Vec<Effect<K>>> {
+        let kept = self.share.as_ref().is_some_and(|s| {
+            s.doc == doc && (s.share_id == keep || (keep.is_empty() && s.start_id == start))
+        });
         if !self.current(doc) || !kept {
             return None;
         }
@@ -1655,6 +1682,8 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             session: request.session.clone(),
             settings: settings.clone(),
             audio,
+            follow_app_audio: matches!(audio, AudioPlan::App(_)),
+            failed_follow_audio_pid: None,
             notice,
             source_pid,
             audio_settled: audio == AudioPlan::Off,
@@ -1944,11 +1973,19 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         if success && committed {
             self.end("ended", None, false)
         } else if committed {
-            self.end(
+            let mut effects = self.end(
                 "error",
                 Some("Native capture stopped. Check GPU support and the relay connection."),
                 false,
-            )
+            );
+            // Only unexpected helper exits offer a fresh browser picker.
+            // A host refusal must never turn into a capture-path retry.
+            for effect in &mut effects {
+                if let Effect::Event(detail) = effect {
+                    detail["retryWithBrowser"] = json!(true);
+                }
+            }
+            effects
         } else {
             self.end("error", Some("Native capture could not start"), false)
         }
@@ -2056,7 +2093,9 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         let next = settings(
             &caps,
             request.resolution,
-            &request.codec,
+            // Auto resolves only on start. A live H.264 publication can
+            // coexist with HEVC first in the helper's preference list.
+            if request.codec == "auto" { &share.settings.codec } else { &request.codec },
             request.fps,
             request.kbps,
             &request.mode,
@@ -2083,6 +2122,9 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         let (audio, notice) = match &source {
             Some(SourcePlan::Chosen(s)) => resolve_audio(requested_audio, Some(s)),
             Some(SourcePlan::SystemPicker) => resolve_audio::<K>(requested_audio, None),
+            // Quality has no audio control. A stale page may send "off" after
+            // a launcher handoff, or an old "system" choice after audio loss.
+            None if change == Change::Quality => (share.audio, share.notice),
             None => match (requested_audio, share.source_pid) {
                 (AudioMode::App, Some(pid)) => (AudioPlan::App(pid), None),
                 (mode, _) => resolve_audio::<K>(mode, None),
@@ -2106,6 +2148,11 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             title,
             settings: next.clone(),
             audio,
+            follow_app_audio: if change == Change::Quality {
+                share.follow_app_audio
+            } else {
+                matches!(audio, AudioPlan::App(_))
+            },
             notice,
             source_pid,
         });
@@ -2137,14 +2184,25 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         source.title = clean_title(&source.title);
         source.jpeg = None;
         let settings = share.settings.clone();
-        let requested_audio = share.audio.mode();
+        let requested_audio = if share.follow_app_audio {
+            AudioMode::App
+        } else {
+            share.audio.mode()
+        };
         let (audio, notice) = resolve_audio(requested_audio, Some(&source));
+        let (audio, notice) = match audio {
+            AudioPlan::App(pid) if share.failed_follow_audio_pid == Some(pid) => {
+                (AudioPlan::Off, Some(UpdateFailure::Audio.message()))
+            }
+            _ => (audio, notice),
+        };
         let source_plan = SourcePlan::Chosen(source.clone());
         let source_pid = Some(proven_pid(&source_plan));
         let title = source.title;
         self.next_seq += 1;
         let seq = self.next_seq;
         let share = self.share.as_mut().expect("checked share");
+        share.failed_follow_audio_pid = None;
         share.update = Some(PendingUpdate {
             seq,
             request_id: String::new(),
@@ -2155,6 +2213,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             title,
             settings: settings.clone(),
             audio,
+            follow_app_audio: share.follow_app_audio,
             notice,
             source_pid,
         });
@@ -2306,6 +2365,8 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         share.title = update.title;
         share.settings = update.settings;
         share.audio = update.audio;
+        share.follow_app_audio = update.follow_app_audio;
+        share.failed_follow_audio_pid = None;
         share.notice = update.notice;
         if let Some(pid) = update.source_pid {
             share.source_pid = pid;
@@ -2323,17 +2384,19 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             let mut value = Map::new();
             value.insert("state".into(), json!("ready"));
             value.insert("title".into(), json!(share.title));
-            value.insert("audioMode".into(), json!(share.audio.mode().as_str()));
-            if let Some(notice) = share.notice {
-                value.insert("audioNotice".into(), json!(notice));
-            }
+            share.describe_audio(&mut value);
             effects.push(Effect::Reply {
                 id: reply,
                 ok: true,
                 value: Value::Object(value),
             });
         }
-        effects.push(Effect::Event(share.picture_event("metrics")));
+        let mut event = share.picture_event("metrics");
+        if update.reply.is_none() && update.source_pid.is_some() {
+            event["sourceChanged"] = json!(true);
+            event["appAudioAvailable"] = json!(share.source_pid.is_some());
+        }
+        effects.push(Effect::Event(event));
         effects
     }
 
@@ -2582,7 +2645,20 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             HelperLine::Committed { seq, audio } => self.update_landed(token, seq, audio),
             HelperLine::Audio { bound } => self.helper_audio(token, bound),
             HelperLine::UpdateFailed { seq, reason: UpdateFailure::Cancelled } => self.update_cancelled(token, seq),
-            HelperLine::UpdateFailed { seq, reason } => self.update_failed(token, seq, reason.message()),
+            HelperLine::UpdateFailed { seq, reason } => {
+                // A failed automatic switch is retried by the follower after
+                // a fresh scan. Avoid repeatedly blocking the game picture
+                // on an unavailable process-loopback stream.
+                if reason == UpdateFailure::Audio
+                    && let Some(share) = self.share_mut(token)
+                    && let Some(update) = share.update.as_ref()
+                    && update.seq == seq && !update.committed && update.reply.is_none()
+                    && let AudioPlan::App(pid) = update.audio
+                {
+                    share.failed_follow_audio_pid = Some(pid);
+                }
+                self.update_failed(token, seq, reason.message())
+            }
             HelperLine::AudioLost => self.audio_lost(token),
             HelperLine::SourceClosed => Vec::new(),
         }
@@ -3292,16 +3368,19 @@ mod tests {
         assert!(is_fence(&effects[0], token));
         let [_, Effect::Event(error)] = effects.as_slice() else { panic!("{effects:?}") };
         assert_eq!(error["state"], "error");
+        assert_eq!(error["retryWithBrowser"], true);
         assert!(error["message"].is_string());
     }
 
     #[test]
     fn metrics_keep_distinct_limits_and_a_zero_grant() {
         let line = json!({"requested_kbps": 50_000, "host_grant_kbps": 0,
+            "captureFps": 31.2, "encodeMs": 1.234,
             "viewer_ceiling_kbps": 11_000, "uplink_ceiling_kbps": 26_000,
             "effective_kbps": 0, "mbps": 0.0});
         assert_eq!(Metrics::from_json(&line).to_json(), line);
-        let invalid = json!({"viewer_ceiling_kbps": -1, "host_grant_kbps": "x"});
+        let invalid = json!({"viewer_ceiling_kbps": -1, "host_grant_kbps": "x",
+            "captureFps": 1001, "encodeMs": -10});
         assert_eq!(Metrics::from_json(&invalid).to_json(), json!({}));
     }
 
@@ -3461,7 +3540,7 @@ mod tests {
         assert_eq!(write.title, "Source 11");
         let effects = b.write_done(token, Some(plan.seq), WriteOutcome::Written);
         let Effect::Reply { id: 20, ok: true, value } = &effects[0] else { panic!("{effects:?}") };
-        assert_eq!(value, &json!({"state": "ready", "title": "Source 11", "audioMode": "off"}));
+        assert_eq!(value, &json!({"state": "ready", "title": "Source 11", "audioMode": "app"}));
         // The next update may start now.
         assert!(b.update(doc, &update_payload(&share_id, "r2", "quality"), 21).is_ok());
     }
@@ -3718,7 +3797,7 @@ mod review_fixes {
 
     /// Update `plan` through prepare, the helper's commit report (`audio`
     /// live or not) and the host write; returns the update's replies.
-    fn land(b: &mut B, token: u64, seq: u64, audio: bool) -> Vec<Value> {
+    pub(super) fn land(b: &mut B, token: u64, seq: u64, audio: bool) -> Vec<Value> {
         let mut effects = b.update_prepared(token, seq, None);
         effects.extend(line(b, token, &format!(r#"{{"event":"committed","seq":{seq},"audio":{audio}}}"#)));
         effects.extend(b.write_done(token, Some(seq), WriteOutcome::Written));
@@ -3768,9 +3847,50 @@ mod review_fixes {
         let replied = land(&mut b, token, plan.seq, false);
         assert_eq!(
             replied,
-            vec![json!({"state": "ready", "title": "Window 13", "audioMode": "off",
+            vec![json!({"state": "ready", "title": "Window 13", "audioMode": "off", "appAudioPaused": true,
                 "audioNotice": "Audio unavailable for this source"})]
         );
+    }
+
+    #[test]
+    fn h26x_switches_pin_codec_and_report_audio_loss_without_replaying_samples() {
+        for codec in ["h264", "h265"] {
+            let mut b = bridge();
+            b.set_caps(Caps::from_json(&json!({"codecs":["h265","h264"],"encoder":"NVENC"})));
+            let handle = pick(&mut b, 1, window(11, 40));
+            let mut request = start("s1", Some(&handle), "app");
+            request["codec"] = json!(codec);
+            let start = b.start(host(&b), &request, 5).unwrap();
+            let (token, id) = (start.token, start.share_id);
+            b.helper_published(token, 7, 3);
+            b.write_done(token, None, WriteOutcome::Written);
+            b.helper_picture(token);
+            line(&mut b, token, r#"{"event":"audio","state":"bound"}"#);
+            let sample = Metrics::from_json(&json!({"codec":codec,"fps":60,"requested_kbps":15000}));
+            let shown = events(&b.helper_metrics(token, sample, None));
+            assert_eq!(shown[0]["metrics"]["fps"], 60.0);
+            let mut quality = change(&id, "q", "quality", "app", None);
+            quality["codec"] = json!("auto");
+            quality["fps"] = json!(30);
+            quality["kbps"] = json!(6000);
+            let next = b.update(host(&b), &quality, 20).unwrap();
+            assert_eq!(next.settings.codec, codec);
+            b.update_prepared(token, next.seq, None);
+            let lost = events(&b.audio_lost(token));
+            assert!(lost[0].get("metrics").is_none());
+            b.update_landed(token, next.seq, false);
+            let effects = b.write_done(token, Some(next.seq), WriteOutcome::Written);
+            assert_eq!(replies(&effects)[0]["audioMode"], "off");
+            assert!(replies(&effects)[0]["audioNotice"].is_string());
+            assert!(events(&effects)[0].get("metrics").is_none());
+            let handle = pick(&mut b, 2, window(12, 50));
+            let mut source = change(&id, "w", "source", "app", Some(&handle));
+            source["codec"] = json!("auto");
+            let next = b.update(host(&b), &source, 21).unwrap();
+            assert_eq!(next.settings.codec, codec);
+            assert_eq!(next.audio, AudioPlan::App(50));
+            assert_eq!(land(&mut b, token, next.seq, true)[0]["audioMode"], "app");
+        }
     }
 
     /// Blocker 3: App → Off → App on the same window keeps its proven process.
@@ -3907,7 +4027,7 @@ mod review_fixes {
 #[cfg(test)]
 mod final_fixes {
     use super::*;
-    use super::review_fixes::{bridge, change, events, host, line, live, pick, replies, start, window, writes};
+    use super::review_fixes::{bridge, change, events, host, land, line, live, pick, replies, start, window, writes};
 
     type B = Bridge<u32>;
 
@@ -4019,7 +4139,7 @@ mod final_fixes {
         let effects = b.write_done(token, Some(plan.seq), WriteOutcome::Written);
         assert_eq!(
             replies(&effects),
-            vec![json!({"state": "ready", "title": "Window 11", "audioMode": "off",
+            vec![json!({"state": "ready", "title": "Window 11", "audioMode": "off", "appAudioPaused": true,
                 "audioNotice": "Audio unavailable for this source"})]
         );
         let shown = events(&b.helper_metrics(token, Metrics::default(), None));
@@ -4083,8 +4203,8 @@ mod final_fixes {
         let picker = b.open_picker(host(&b)).unwrap();
         let frame = b.frame_document(3);
         assert!(b.attach_picker_frame(frame));
-        assert_eq!(b.retire_selections(host(&b), "another"), None);
-        let effects = b.retire_selections(host(&b), &share_id).unwrap();
+        assert_eq!(b.retire_selections(host(&b), "another", ""), None);
+        let effects = b.retire_selections(host(&b), &share_id, "").unwrap();
         assert_eq!(effects, vec![Effect::Frame { doc: frame, message: json!({"op": "closed"}) }]);
         assert!(!b.picker_open(host(&b), &picker));
         assert!(b.busy());
@@ -4092,6 +4212,97 @@ mod final_fixes {
         assert_eq!(reuse.unwrap_err(), "Source selection expired");
         // The share itself is untouched.
         assert!(!events(&b.helper_metrics(token, Metrics::default(), None)).is_empty());
+    }
+
+    #[test]
+    fn losing_another_room_preserves_a_pending_start_only_for_its_document() {
+        let mut b = bridge();
+        let handle = pick(&mut b, 1, window(11, 40));
+        let plan = b.start(host(&b), &start("waiting", Some(&handle), "off"), 5).unwrap();
+        assert!(b.retire_selections(host(&b), "", "other").is_none());
+        assert!(b.retire_selections(b.frame_document(1), "", "waiting").is_none());
+        assert!(b.retire_selections(host(&b), "", "waiting").is_some());
+        b.helper_published(plan.token, 7, 3);
+        let done = b.write_done(plan.token, None, WriteOutcome::Written);
+        assert_eq!(replies(&done), vec![json!({"shareId":plan.share_id})]);
+    }
+
+    #[test]
+    fn game_follow_audio_failure_only_applies_to_the_same_process_and_update() {
+        let mut b = bridge();
+        let (token, _) = live(&mut b, window(11, 40), "app");
+        let fail = |seq, reason| HelperLine::UpdateFailed { seq, reason };
+        let first = b.auto_switch_source(token, window(21, 99)).unwrap();
+        b.helper_line(token, fail(first.seq, UpdateFailure::Audio));
+        let restart = b.auto_switch_source(token, window(22, 100)).unwrap();
+        assert_eq!(restart.audio, AudioPlan::App(100));
+        b.helper_line(token, fail(first.seq, UpdateFailure::Audio));
+        b.helper_line(token, fail(restart.seq, UpdateFailure::Source));
+        let retry = b.auto_switch_source(token, window(22, 100)).unwrap();
+        assert_eq!(retry.audio, AudioPlan::App(100));
+    }
+
+    #[test]
+    fn game_follow_can_retry_video_after_app_audio_preparation_fails() {
+        let mut b = bridge();
+        let (token, id) = live(&mut b, window(11, 40), "app");
+        let mut game = window(22, 99);
+        game.kind = SourceKind::Game;
+        let plan = b.auto_switch_source(token, game.clone()).unwrap();
+        assert_eq!(plan.audio, AudioPlan::App(99));
+        let failed_audio = |seq| HelperLine::UpdateFailed { seq, reason: UpdateFailure::Audio };
+        assert!(b.helper_line(token, failed_audio(plan.seq)).is_empty());
+        // The normal follow scan has to revalidate the window again.
+        let retry = b.auto_switch_source(token, game).unwrap();
+        assert_eq!(retry.audio, AudioPlan::Off);
+        b.update_prepared(token, retry.seq, None);
+        b.helper_line(token, HelperLine::Committed { seq: retry.seq, audio: true });
+        let settled = events(&b.write_done(token, Some(retry.seq), WriteOutcome::Written));
+        assert_eq!(settled[0]["audioMode"], "off");
+        assert_eq!(settled[0]["appAudioPaused"], true);
+        assert!(settled[0]["audioNotice"].is_string());
+        // A manual retry still needs to open the requested application.
+        let explicit = b.update(host(&b), &change(&id, "retry", "audio", "app", None), 21).unwrap();
+        assert_eq!(explicit.audio, AudioPlan::App(99));
+        assert!(matches!(b.helper_line(token, failed_audio(explicit.seq)).as_slice(),
+            [Effect::Reply { ok: false, .. }]));
+        let back = b.auto_switch_source(token, window(11, 40)).unwrap();
+        assert_eq!(back.audio, AudioPlan::App(40));
+    }
+
+    #[test]
+    fn game_exit_preserves_app_follow_but_explicit_off_and_lost_system_stay_silent() {
+        let mut b = bridge();
+        let (token, id) = live(&mut b, window(11, 40), "app");
+        let mut game = window(22, 99);
+        game.kind = SourceKind::Game;
+        let plan = b.auto_switch_source(token, game).unwrap();
+        land(&mut b, token, plan.seq, true);
+        let lost = events(&b.audio_lost(token));
+        assert_eq!(lost[0]["audioMode"], "off");
+        assert_eq!(lost[0]["appAudioPaused"], true);
+        // A quality edit while waiting for the launcher is not a mute.
+        let quality = b.update(host(&b), &change(&id, "q", "quality", "off", None), 21).unwrap();
+        assert_eq!(quality.audio, AudioPlan::Off);
+        land(&mut b, token, quality.seq, true);
+        let back = b.auto_switch_source(token, window(11, 40)).unwrap();
+        assert_eq!(back.audio, AudioPlan::App(40));
+        land(&mut b, token, back.seq, true);
+        let reconnect = b.auto_switch_source(token, window(23, 100)).unwrap();
+        assert_eq!(reconnect.audio, AudioPlan::App(100));
+        land(&mut b, token, reconnect.seq, true);
+        b.audio_lost(token);
+        let off = b.update(host(&b), &change(&id, "silence", "audio", "off", None), 22).unwrap();
+        let muted = land(&mut b, token, off.seq, true);
+        assert!(muted[0].get("appAudioPaused").is_none());
+        let silent = b.auto_switch_source(token, window(11, 40)).unwrap();
+        assert_eq!(silent.audio, AudioPlan::Off);
+        land(&mut b, token, silent.seq, true);
+        let system = b.update(host(&b), &change(&id, "pc", "audio", "system", None), 23).unwrap();
+        land(&mut b, token, system.seq, true);
+        b.audio_lost(token);
+        let next = b.auto_switch_source(token, window(24, 101)).unwrap();
+        assert_eq!(next.audio, AudioPlan::Off);
     }
 
     #[test]
@@ -4131,7 +4342,15 @@ mod final_fixes {
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0]["title"], "League of Legends (TM) Client");
         assert_eq!(evs[0]["audioMode"], "app");
+        assert_eq!(evs[0]["appAudioAvailable"], true);
         assert_eq!(b.active_share_summary(), Some((token, "League of Legends (TM) Client")));
+        let quality = b.update(host(&b), &change(&share_id, "quality", "quality", "off", None), 101).unwrap();
+        assert_eq!(quality.audio, AudioPlan::App(99));
+        assert_eq!(land(&mut b, token, quality.seq, true)[0]["audioMode"], "app");
+        let off = b.update(host(&b), &change(&share_id, "mute", "audio", "off", None), 102).unwrap();
+        assert_eq!(land(&mut b, token, off.seq, true)[0]["audioMode"], "off");
+        let stale = b.update(host(&b), &change(&share_id, "stale", "quality", "system", None), 103).unwrap();
+        assert_eq!(stale.audio, AudioPlan::Off);
     }
 
     /// W3: when process-loopback exclusion fails for system audio, audio stays

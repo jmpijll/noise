@@ -312,6 +312,7 @@ pub(super) async fn dispatch(
             client_id,
             voice_channel,
             takeover,
+            voice,
         }) => {
             // Acquire the SQLite writer (`BEGIN IMMEDIATE`) BEFORE taking
             // `presence_gate` (lock order: writer_slot -> SQLite writer ->
@@ -332,6 +333,7 @@ pub(super) async fn dispatch(
                         &client_id,
                         voice_channel,
                         takeover,
+                        voice.as_ref(),
                         |member| {
                             let gate = prod.lock_presence_gate();
                             let now_ms = prod.now_ms();
@@ -362,8 +364,11 @@ pub(super) async fn dispatch(
                         },
                     )?;
                     if reply["evicted_other"] == true {
-                        prod.evict_member_media(actor);
-                        prod.clear_member_typing(actor);
+                        // The joining page waits for this acknowledgement before
+                        // opening media. Old offers recheck the lease under the gate.
+                        prod.close_member_mics(actor);
+                    }
+                    if reply["voice_changed"] == true {
                         prod.emit(ServerEvent::Superseded { member_id: actor });
                     }
                     prod.reconcile_all_with_db(db, &gate);
@@ -1296,6 +1301,13 @@ pub(super) async fn dispatch(
                             // A grant change moves the revision too.
                             wide["grants"] = grants;
                             reply["streaming_version"] = 1.into();
+                            reply["stream_quality_version"] = 1.into();
+                            // Earlier v1 hosts reject unknown metric names.
+                            reply["stream_quality_playback"] = true.into();
+                            reply["stream_quality_pressure"] = true.into();
+                            reply["stream_quality_gaps"] = true.into();
+                            reply["stream_quality_loss_peak"] = true.into();
+                            reply["stream_quality_game"] = true.into();
                         }
                         // Where the Windows app sends a native share.
                         let (native_host, native_port) = health_api::member_native_endpoint(&prod);
@@ -1490,7 +1502,7 @@ pub(super) async fn dispatch(
             if set {
                 product.check_typing_rate(&token, now_ms)?;
             }
-            let (member, superseded) = product
+            let member = product
                 .with_read_db(move |db| {
                     let m = accounts::authenticate(db, &token)?;
                     if set {
@@ -1503,15 +1515,10 @@ pub(super) async fn dispatch(
                     } else {
                         accounts::require_chat_channel(db, m, channel_id)?;
                     }
-                    let superseded = if set {
-                        accounts::workspace_presence::is_session_superseded(db, m, &token, now_ms)?
-                    } else {
-                        false
-                    };
-                    Ok((m, superseded))
+                    Ok(m)
                 })
                 .await?;
-            let members = if set && !superseded {
+            let members = if set {
                 let (list, should_emit) = product.mark_typing(channel_id, member, now_ms);
                 if should_emit {
                     product.emit(ServerEvent::Typing {

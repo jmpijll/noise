@@ -58,7 +58,7 @@ function updateBanner(text) {
     later.onclick = () => { banner.hidden = true; };
     banner.append(message, reload, later);
     const workspace = document.querySelector('.workspace');
-    workspace?.insertBefore(banner, document.getElementById('superseded-banner') || workspace.firstChild);
+    workspace?.insertBefore(banner, workspace.firstChild);
   }
   banner.querySelector('.app-banner-text').textContent = text;
   banner.hidden = false;

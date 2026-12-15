@@ -87,9 +87,8 @@ fn forbidden() -> anyhow::Error {
 }
 
 pub const MAX_REQUEST: usize = 128 * 1024;
-/// The largest reply: room preview stills (four 64 KiB frames) and full-size
-/// member avatars (up to 256 KiB decoded in base64) exceed [`MAX_REQUEST`];
-/// every other reply keeps that limit.
+/// Only preview stills, avatar/emoji images and the owner health overview
+/// with its bounded relay and client histories may exceed [`MAX_REQUEST`].
 pub const MAX_RESPONSE: usize = 512 * 1024;
 /// Largest request body for commands carrying a full-size avatar image
 /// (`account.set_profile`), matching [`MAX_RESPONSE`].
@@ -108,7 +107,7 @@ fn allows_large_response(request: &[u8]) -> bool {
     label.starts_with("voice_preview.")
         || matches!(
             label.as_str(),
-            "account.get_member_avatar" | "account.get_emoji"
+            "account.get_member_avatar" | "account.get_emoji" | "health.overview"
         )
 }
 

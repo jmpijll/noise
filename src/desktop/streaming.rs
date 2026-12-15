@@ -19,7 +19,7 @@ use super::{
     frames::{self, SharedFrames},
     game_follow::{self, FollowDecision, GameFollower, WindowInfo},
     native_share::{self, Helper},
-    resolve_ipc,
+    resolve_ipc_doc,
     share_sources::{self, SourceKey},
 };
 use crate::share_bridge::{
@@ -69,6 +69,9 @@ pub(super) struct Streaming {
     /// Start plans waiting for the host presence probe, with the page's
     /// origin for the relay address.
     starting: HashMap<u64, Starting>,
+    // The bridge serializes starts and updates. Only one accepted IPC
+    // request can be waiting on a helper or a publication write.
+    pending_reply: Option<(u64, Option<String>)>,
     /// The top-level page's child frames (`None` in tests).
     frames: Option<SharedFrames>,
     /// The origin allowed to embed bundled documents, read by the server.
@@ -103,6 +106,7 @@ impl Streaming {
             helpers: HashMap::new(),
             caps_known: false,
             starting: HashMap::new(),
+            pending_reply: None,
             frames: None,
             ancestor: Rc::default(),
             servers: HashMap::new(),
@@ -144,6 +148,14 @@ impl Streaming {
         self.pending_follow = None;
         self.follow_seq = None;
         self.set_follow_active(false);
+    }
+
+    fn clear_helper_follow(&mut self, token: u64) {
+        if self.follower.as_ref().is_some_and(|(t, _)| *t == token)
+            || self.pending_follow.as_ref().is_some_and(|(t, _, _)| *t == token)
+        {
+            self.clear_follow();
+        }
     }
 
     fn follower_for(source: &SourcePlan<SourceKey>) -> Option<GameFollower> {
@@ -384,6 +396,11 @@ impl Streaming {
 
     /// A navigation started or committed, or the server changed.
     pub fn retire(&mut self, ctx: &Context) {
+        // A server switch may hide the original page without unloading it.
+        // Reject its pending call, never a new page's reused numeric ID.
+        if let Some((id, Some(doc))) = self.pending_reply.take() {
+            resolve_ipc_doc(ctx.webview, id, Some(&doc), false, &json!("Document retired"));
+        }
         *self.ancestor.borrow_mut() = frames::ancestor_for(ctx.active_url);
         share_sources::release_cache();
         self.starting.clear();
@@ -410,7 +427,11 @@ impl Streaming {
     pub fn apply(&mut self, ctx: &Context, effects: Vec<Effect<SourceKey>>) {
         for effect in effects {
             match effect {
-                Effect::Reply { id, ok, value } => resolve_ipc(ctx.webview, id, ok, &value),
+                Effect::Reply { id, ok, value } => {
+                    if let Some((_, doc)) = self.pending_reply.take_if(|(pending, _)| *pending == id) {
+                        resolve_ipc_doc(ctx.webview, id, doc.as_deref(), ok, &value);
+                    }
+                }
                 Effect::Event(detail) => {
                     dispatch_window_event(ctx.webview, "noise-desktop-share", &detail)
                 }
@@ -437,11 +458,7 @@ impl Streaming {
                 Effect::Kill { token } => {
                     // Its server stays until the fence completed (`Release`).
                     self.starting.remove(&token);
-                    if self.follower.as_ref().is_some_and(|(t, _)| *t == token)
-                        || self.pending_follow.as_ref().is_some_and(|(t, _, _)| *t == token)
-                    {
-                        self.clear_follow();
-                    }
+                    self.clear_helper_follow(token);
                     if let Some(helper) = self.helpers.remove(&token) {
                         // The bridge already invalidated the transaction;
                         // the process may take up to 750 ms to end.
@@ -485,14 +502,20 @@ impl Streaming {
     pub fn ipc(
         &mut self,
         ctx: &Context,
-        cmd: &str,
-        id: u64,
-        payload: &Value,
+        msg: &super::IpcMessage,
         class: Option<DocumentClass>,
         origin_url: &str,
     ) {
+        let (cmd, id, payload) = (msg.cmd.as_str(), msg.id, &msg.payload);
+        let reply = |result: Result<Value, &'static str>| {
+            let (ok, value) = match result {
+                Ok(value) => (true, value),
+                Err(error) => (false, json!(error)),
+            };
+            resolve_ipc_doc(ctx.webview, id, msg.doc.as_deref(), ok, &value);
+        };
         let Some(class) = class else {
-            resolve_ipc(ctx.webview, id, false, &json!("Inactive server"));
+            reply(Err("Inactive server"));
             return;
         };
         *self.ancestor.borrow_mut() = frames::ancestor_for(ctx.active_url);
@@ -501,12 +524,10 @@ impl Streaming {
         match cmd {
             "openSharePicker" => {
                 let result = self.bridge.open_picker(doc);
-                reply(ctx, id, result.map(Value::from));
+                reply(result.map(Value::from));
             }
             // The catalogue goes to the bundled picker frame only.
-            "listShareSources" => {
-                resolve_ipc(ctx.webview, id, false, &json!("Sources are listed in the picker"))
-            }
+            "listShareSources" => reply(Err("Sources are listed in the picker")),
             "selectShareSource" => {
                 let picker = text("pickerId");
                 let now = self.now_ms();
@@ -519,17 +540,18 @@ impl Streaming {
                 if result.is_ok() {
                     share_sources::release_cache();
                 }
-                reply(ctx, id, result);
+                reply(result);
             }
             "closeSharePicker" => {
                 self.bridge.close_picker(doc, &text("pickerId"));
                 share_sources::release_cache();
-                resolve_ipc(ctx.webview, id, true, &json!(true));
+                reply(Ok(json!(true)));
             }
             // Host support is read from presence first; the helper launches
             // when it returns (`host_probed`).
             "startNativeShare" => match self.bridge.start(doc, payload, id) {
                 Ok(plan) => {
+                    self.pending_reply = Some((id, msg.doc.clone()));
                     self.servers.insert(plan.token, ctx.active_url.to_owned());
                     // After an earlier share's fence, if one is still on its
                     // way (`Effect::Probe`).
@@ -541,15 +563,16 @@ impl Streaming {
                     let follower = Self::follower_for(&plan.source);
                     self.starting.insert(plan.token, Starting { plan, origin: origin_url.to_owned(), follower });
                 }
-                Err(error) => resolve_ipc(ctx.webview, id, false, &json!(error)),
+                Err(error) => reply(Err(error)),
             },
             "stopNativeShare" => {
                 let effects = self.bridge.stop(doc, payload);
                 self.apply(ctx, effects);
-                resolve_ipc(ctx.webview, id, true, &json!(true));
+                reply(Ok(json!(true)));
             }
             "updateNativeShare" => match self.bridge.update(doc, payload, id) {
                 Ok(plan) => {
+                    self.pending_reply = Some((id, msg.doc.clone()));
                     let token = plan.token;
                     let mut effects = Vec::new();
                     if let Some(source) = &plan.source {
@@ -561,12 +584,12 @@ impl Streaming {
                     });
                     self.apply(ctx, effects);
                 }
-                Err(error) => resolve_ipc(ctx.webview, id, false, &json!(error)),
+                Err(error) => reply(Err(error)),
             },
             "cancelShareUpdate" => {
                 let effects = self.bridge.cancel_update(doc, payload);
                 self.apply(ctx, effects);
-                resolve_ipc(ctx.webview, id, true, &json!(true));
+                reply(Ok(json!(true)));
             }
             // The page's session ended without a navigation (sign-out, a
             // lost room): retire the document as a navigation would, with
@@ -574,16 +597,16 @@ impl Streaming {
             // share still live in a room the page keeps (`keepShareId`)
             // goes on; only the selections are retired then.
             "retireNativeShares" => {
-                match self.bridge.retire_selections(doc, &text("keepShareId")) {
+                match self.bridge.retire_selections(doc, &text("keepShareId"), &text("keepStartId")) {
                     Some(effects) => {
                         share_sources::release_cache();
                         self.apply(ctx, effects);
                     }
                     None => self.retire(ctx),
                 }
-                resolve_ipc(ctx.webview, id, true, &json!(true));
+                reply(Ok(json!(true)));
             }
-            _ => resolve_ipc(ctx.webview, id, false, &json!("Unknown desktop command")),
+            _ => reply(Err("Unknown desktop command")),
         }
     }
 
@@ -727,9 +750,7 @@ impl Streaming {
         let Some(helper) = self.helpers.remove(&token) else {
             return; // Killed or exited: the bridge already settled it.
         };
-        if self.follower.as_ref().is_some_and(|(t, _)| *t == token) {
-            self.clear_follow();
-        }
+        self.clear_helper_follow(token);
         std::thread::spawn(move || drop(helper));
         let effects = self.bridge.helper_exit(token, false);
         self.apply(ctx, effects);
@@ -739,9 +760,7 @@ impl Streaming {
         let Some(mut helper) = self.helpers.remove(&token) else {
             return; // Killed: the bridge already settled it.
         };
-        if self.follower.as_ref().is_some_and(|(t, _)| *t == token) {
-            self.clear_follow();
-        }
+        self.clear_helper_follow(token);
         let success = helper.wait();
         let effects = self.bridge.helper_exit(token, success);
         self.apply(ctx, effects);
@@ -753,16 +772,19 @@ impl Streaming {
     }
 }
 
-fn reply(ctx: &Context, id: u64, result: Result<Value, &'static str>) {
-    match result {
-        Ok(value) => resolve_ipc(ctx.webview, id, true, &value),
-        Err(error) => resolve_ipc(ctx.webview, id, false, &json!(error)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_loss_during_source_change_releases_only_its_pending_follow() {
+        let mut streaming = Streaming::new();
+        streaming.pending_follow = Some((7, 42, None));
+        streaming.clear_helper_follow(6);
+        assert!(streaming.pending_follow.is_some());
+        streaming.clear_helper_follow(7);
+        assert!(streaming.pending_follow.is_none());
+    }
 
     #[test]
     fn routes_v1_messages() {

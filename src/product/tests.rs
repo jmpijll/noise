@@ -204,6 +204,7 @@ fn benchmark_presence_tracker_10k_rooms_one_tick() -> Result<()> {
                     id,
                     Live {
                         connection: server_conn.clone(),
+                        reporting_id: id as u64,
                         source_registration: None,
                         watched_registrations: Vec::new(),
                         generation: id as u64,

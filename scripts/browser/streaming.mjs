@@ -347,11 +347,17 @@ try {
     try {
       await b.send('Emulation.setDeviceMetricsOverride',{width,height,mobile:false,deviceScaleFactor:1});
       const ref=await inspectReference(b);
-      await fresh('join'); await goLiveSheet(a);
+      await fresh('join');
+      if (!await a.eval(q('#share-details-on')+'.checked')) await a.eval(q('#share-details-on')+'.click()');
+      await goLiveSheet(a);
       assert.equal(await a.eval(q('.source-tabs')+'.querySelectorAll("button").length'),5);
       assert.equal(await a.eval(q('.capture-source img')+'.naturalWidth'),480);
+      assert.ok(await a.eval(q('.share-estimate')+'.checkVisibility()'));
+      assert.equal(await a.eval("!!document.querySelector('.stream-sheet input[type=search]')"),false);
       await a.waitFor('projection',textOf('.share-estimate')+"?.includes('per copy')");
-      assert.match(await a.eval(textOf('.share-estimate')), /AV1 hw decode.*Jules: not reported/);
+      // The fixture only reports AV1 for some viewers. Auto now chooses
+      // the compatible H.264 fallback. Check AV1 separately under Custom.
+      assert.match(await a.eval(textOf('.share-estimate')), /NVENC Auto · H264.*Mara, Jules and Theo: not reported/);
       assert.match(await a.eval(textOf('.share-estimate')), /Mbps forwarded/);
       // As drawn (mockup:1144): the selected game window's own sound is the default.
       assert.match(await a.eval("(()=>{const s=document.querySelector('.share-opts select');return s.options[s.selectedIndex].text})()"), /^Starfall only$/);
@@ -363,9 +369,7 @@ try {
       await a.click('.source-tabs button:nth-child(2)');
       assert.equal(await a.eval("document.querySelectorAll('.capture-source').length"),1);
       await a.click('.source-tabs button');
-      await a.eval("const f=document.querySelector('.source-filter input');f.value='code';f.dispatchEvent(new Event('input'))");
-      assert.equal(await a.eval("document.querySelector('.capture-source').dataset.id"),'2');
-      await a.eval("f.value='';f.dispatchEvent(new Event('input'));document.querySelector('.capture-source').focus()");
+      await a.eval("document.querySelector('.capture-source').focus()");
       await a.key('ArrowRight','ArrowRight',39);
       assert.equal(await a.eval('document.activeElement.dataset.id'),'2');
       if (width===390) {
@@ -385,16 +389,18 @@ try {
       await a.eval("const c=document.querySelector('.share-custom select');c.value='h264';c.dispatchEvent(new Event('change'))");
       assert.ok(await a.eval(q('.share-opts label:last-child input')+'.disabled'));
       await a.eval("c.value='av1';c.dispatchEvent(new Event('change'))");
+      await a.waitFor('AV1 decoder reports',textOf('.share-estimate')+"?.includes('AV1 hw decode')");
+      assert.match(await a.eval(textOf('.share-estimate')), /AV1 hw decode.*Jules: not reported/);
       await a.click('.share-opts label:last-child input');
       assert.ok(await a.eval(q('.share-opts label:last-child input')+'.checked'));
       assert.match(await a.eval(textOf('dialog footer')), /People who can open Lounge can watch/);
-      pass(width+' E18–E20, E22–E23 tabs, filter, grid arrows, presets, codec, HDR and footer');
+      pass(width+' E18–E20, E22–E23 tabs, grid arrows, presets, codec, HDR and footer');
       await a.key('Escape','Escape',27);
       await a.waitFor('close','!'+q(sheet));
       await a.waitFor('opener focus',"document.activeElement.dataset.action==='share-voice-screen'");
       await a.click(liveButton); await a.waitFor('sources',q('.capture-source'));
       await a.click('.capture-source[data-id="2"]');
-      await a.eval(q('.source-filter input')+'.focus()');await a.key('Enter','Enter',13);
+      await a.eval(q('.submit')+'.focus()');await a.key('Enter','Enter',13);
       await a.waitFor('publisher',textOf('.sender-quality')+"?.includes('14.8 Mbps up')");
       assert.match(await a.eval(textOf('.sender-tile')),/You · Code editor/);
       await harness.watchFixtureShare(h);

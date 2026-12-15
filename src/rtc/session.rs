@@ -6,6 +6,8 @@ pub(super) struct Native {
     pub(super) watch: Option<Connection>,
     /// The host's id for the watch leg, when it reports one.
     pub(super) watch_peer: Option<u64>,
+    /// Opaque reporting handle, separate from the internal QUIC peer id.
+    pub(super) watch_id: Option<u64>,
     /// The host's ids for the publish legs (by track index), when it reports them.
     pub(super) publish_peers: HashMap<usize, u64>,
 }
@@ -28,7 +30,7 @@ pub(super) async fn join(
     channel: i64,
     role: Value,
     index: Option<usize>,
-) -> std::result::Result<(Option<usize>, Connection, Option<u64>), Error> {
+) -> std::result::Result<(Option<usize>, Connection, Option<u64>, Option<u64>), Error> {
     let connecting = endpoint
         .connect(addr, &server_name)
         .map_err(|_| Error::UpstreamUnavailable)?;
@@ -47,7 +49,12 @@ pub(super) async fn join(
     };
     let reply: Value = serde_json::from_slice(&reply).unwrap_or(Value::Null);
     if reply["ok"] == true {
-        Ok((index, conn, reply["result"]["peer"].as_u64()))
+        Ok((
+            index,
+            conn,
+            reply["result"]["peer"].as_u64(),
+            reply["result"]["watch_id"].as_u64(),
+        ))
     } else {
         conn.close(0u8.into(), b"join refused");
         let code = reply["error"].as_str().unwrap_or("request_failed");
@@ -68,6 +75,9 @@ pub(super) enum Route {
         track: u8,
         /// Next native frame sequence for video.
         sequence: u8,
+        /// Previous first packet, completed frame and RTP clock. Only
+        /// populated by the opt-in local media gap trace.
+        last_frame: Option<(Instant, Instant, u32)>,
         /// The host's id for this publish leg (room preview audio levels).
         peer: Option<u64>,
     },
@@ -308,6 +318,19 @@ impl Outgoing {
             .unwrap_or(Duration::ZERO)
     }
 
+    // A backlog can grow and drain between two owner health samples. Keep
+    // the instantaneous reading separate and reset only the interval peak.
+    pub(super) fn take_queue_sample(&mut self, now: Instant, pace_kbps: u32) -> crate::health::WatchSample {
+        let queue_ms = self.non_keyframe_queue_delay(now, pace_kbps).as_millis() as u64;
+        crate::health::WatchSample {
+            queue_ms,
+            peak_queue_ms: std::mem::take(&mut self.sample.peak_queue_ms).max(queue_ms),
+            queued_frames: self.inflight.len(),
+            shedding: self.shedding,
+            ..self.sample
+        }
+    }
+
     pub(super) fn shed_threshold(&self, now: Instant) -> Duration {
         // After this viewer has already drained a full queue and requested
         // repair, do not refill another quarter-second of dependent frames
@@ -341,14 +364,9 @@ impl Outgoing {
         self.shedding && !(keyframe && self.is_media_queue_drained())
     }
 
-    pub(super) fn recovery_due(&mut self, now: Instant) -> bool {
-        if self.shedding && self.is_media_queue_drained()
+    pub(super) fn recovery_due(&self, now: Instant) -> bool {
+        self.shedding && self.is_media_queue_drained()
             && self.last_shed_keyframe.is_none_or(|at| now.saturating_duration_since(at) >= SHED_KEYFRAME_INTERVAL)
-        {
-            self.last_shed_keyframe = Some(now);
-            return true;
-        }
-        false
     }
 
     pub(super) fn is_media_queue_drained(&self) -> bool {
@@ -458,6 +476,156 @@ impl Order {
     }
 }
 
+/// Chromium may keep 100+ ms of video queued on a clean short path even
+/// with a small receiver target. Only ask for immediate presentation after
+/// sustained clean feedback. Playout-delay persists across frames, so
+/// leave immediate mode on loss, stale feedback or a growing RTT.
+#[derive(Default)]
+pub(super) struct VideoPlayout {
+    clean_since: Option<Instant>,
+    last: Option<Instant>,
+    last_short: Option<Instant>,
+    last_repairable: Option<Instant>,
+    last_immediate: Option<Instant>,
+    last_max_ms: Option<u64>,
+    elevated: bool,
+    // Cumulative counters for bounded RTC_DIAG output. One-second
+    // snapshots alone miss most of the individual feedback samples.
+    deferred_rtt: u32,
+    reset_rtt: u32,
+    reset_loss: u32,
+    reset_busy: u32,
+    reset_stale: u32,
+}
+
+impl VideoPlayout {
+    fn reset(&mut self, reason: fn(&mut Self) -> &mut u32) {
+        self.elevated = false;
+        self.last_short = None;
+        if self.clean_since.take().is_some() {
+            let count = reason(self);
+            *count = count.saturating_add(1);
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        now: Instant,
+        last_input: Instant,
+        rtt_ms: Option<u64>,
+        loss: Option<f32>,
+        busy: bool,
+    ) {
+        // PeerStats can repeat the last reported RTT and rolling loss
+        // during a blackout. A timer tick is not fresh inbound traffic.
+        if self.stale(now) {
+            self.reset(|p| &mut p.reset_stale);
+        }
+        if now.saturating_duration_since(last_input) > Duration::from_millis(500) {
+            return;
+        }
+        // A short, lightly lossy leg can still fit a retransmission in
+        // the normal buffer. Never use this evidence to request zero delay.
+        if busy || loss.is_some_and(|l| !(0.0..=0.005).contains(&l))
+            || rtt_ms.is_some_and(|ms| ms >= 85)
+        {
+            self.last_repairable = None;
+        } else if loss.is_some() && rtt_ms.is_some_and(|ms| ms <= 35) {
+            self.last_repairable = Some(last_input.min(now));
+        }
+        // A single report can lack one metric. Do not alternate between
+        // immediate and buffered playback on a missing observation.
+        if busy {
+            self.reset(|p| &mut p.reset_busy);
+            return;
+        }
+        if loss.is_some_and(|l| l != 0.0) {
+            self.reset(|p| &mut p.reset_loss);
+            return;
+        }
+        // A 20 ms path can report 25–55 ms across adjacent TWCC batches.
+        // Bound the extra allowance by the last actual short measurement.
+        // Higher readings cannot renew it or clear a pending excursion.
+        let recent_short = !self.elevated && self.last_short.is_some_and(|at| {
+            now.saturating_duration_since(at) <= Duration::from_millis(500)
+        });
+        let short = if recent_short {
+            60
+        } else if self.clean_since.is_some() {
+            45
+        } else {
+            35
+        };
+        if let Some(rtt) = rtt_ms.filter(|&rtt| rtt > short) {
+            // str0m measures the most recent packet through receipt of
+            // its TWCC batch. Confirm one moderate excursion on a proven
+            // path. Never extend the freshness deadline on that sample.
+            if self.last_max_ms == Some(0) && self.clean_since.is_some()
+                && !self.elevated && rtt < 85 && loss == Some(0.0)
+            {
+                self.elevated = true;
+                self.deferred_rtt = self.deferred_rtt.saturating_add(1);
+                return;
+            }
+            self.reset(|p| &mut p.reset_rtt);
+            return;
+        }
+        if rtt_ms.is_none() || loss.is_none() {
+            return;
+        }
+        self.elevated = false;
+        self.last = Some(last_input.min(now));
+        if rtt_ms.is_some_and(|ms| ms <= 35) {
+            self.last_short = self.last;
+        }
+        self.clean_since.get_or_insert(now);
+    }
+
+    fn stale(&self, now: Instant) -> bool {
+        self.last
+            .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(500))
+    }
+
+    pub(super) fn max_ms(&mut self, now: Instant) -> Option<u64> {
+        let immediate = !self.stale(now)
+            && self
+                .clean_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(2));
+        // After a short impairment, allow the normal 50 ms watch buffer
+        // while feedback recovers. Removing the cap in one jump can add
+        // a 300 ms stall as the browser refills its estimated buffer.
+        if immediate {
+            self.last_immediate = Some(now);
+            self.last_max_ms = Some(0);
+        } else if let Some(last) = self.last_immediate {
+            // For isolated loss on a proven nearby path, keep a small
+            // repair window instead of letting the jitter buffer grow
+            // indefinitely. Once released, require clean feedback again.
+            let nearby = self.last_max_ms != Some(40_950)
+                && self.last_repairable.is_some_and(|t| {
+                    now.saturating_duration_since(t) <= Duration::from_millis(500)
+                });
+            self.last_max_ms = Some(if now.saturating_duration_since(last) < Duration::from_secs(4) {
+                50
+            } else if nearby {
+                30
+            } else {
+                40_950
+            });
+        }
+        self.last_max_ms
+    }
+}
+
+/// A lost reference must invalidate dependent frames. An independent frame
+/// after a gap is already a restart point. Leaving a hole immediately
+/// before it makes the QUIC receiver wait for a frame we never published.
+pub(super) fn publication_sequence(next: &mut u8, contiguous: bool, keyframe: bool) -> u8 {
+    let frame = next.wrapping_add(u8::from(!contiguous && !keyframe));
+    *next = frame.wrapping_add(1);
+    frame
+}
+
 pub(super) struct Session {
     pub(super) id: u64,
     pub(super) channel: i64,
@@ -486,6 +654,7 @@ pub(super) struct Session {
     viewer_estimate_is_twcc: bool,
     last_bwe_refresh: Instant,
     last_burst_loss: Option<Instant>,
+    native_pressure_until: Option<Instant>,
     feedback_resumed: Option<Instant>,
     short_feedback_gap: Option<(Instant, Instant)>,
     pub(super) track_bwe: Option<Arc<Mutex<TrackBwe>>>,
@@ -499,6 +668,7 @@ pub(super) struct Session {
     diag_session: TxDiagCounters,
     last_peer_loss: Option<f32>,
     last_peer_rtt_ms: Option<u64>,
+    video_playout: VideoPlayout,
     // Minimum RTT while the watch is healthy and the time of its most
     // recent healthy sample. A long interruption invalidates the baseline.
     clear_rtt: Option<(Duration, Instant)>,
@@ -567,7 +737,6 @@ impl Session {
         tracks: &[TrackMap],
         offer_sdp: &str,
         host_budget_kbps: Option<u32>,
-        publish_video_kbps: Option<u32>,
         watch_video_kbps: Option<u32>,
     ) -> Self {
         let now = Instant::now();
@@ -595,7 +764,11 @@ impl Session {
         let bwe_desired_kbps = effective_watch_rate.map_or(DEFAULT_BWE_DESIRED_KBPS, |r| {
             (r.saturating_mul(3) / 2).clamp(3_000, MAX_BWE_DESIRED_KBPS)
         });
-        let reordering_video = video_reordering_size(publish_video_kbps);
+        let reordering_video = if video(Codec::H265) {
+            2 * REORDER_VIDEO_SEGMENTS
+        } else {
+            REORDER_VIDEO_SEGMENTS
+        };
         let send_buffer_video = video_send_buffer_size(effective_watch_rate);
         let mut config = str0m::RtcConfig::new()
             .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
@@ -611,10 +784,11 @@ impl Session {
             .enable_h265(video(Codec::H265));
         if bwe_enabled {
             config = config
+                .set_extension(5, str0m::rtp::Extension::PlayoutDelay)
                 .enable_bwe(Some(Bitrate::kbps(u64::from(bwe_initial_kbps))))
                 // Inspect loss before the next GOP. Only video-only watch
                 // transports have BWE enabled. Keep cap refresh near 1 Hz.
-                .set_stats_interval(Some(Duration::from_millis(100)))
+                .set_stats_interval(Some(Duration::from_millis(50)))
                 .set_bwe_smoothing(false);
         }
         if video(Codec::H264) {
@@ -661,6 +835,7 @@ impl Session {
             viewer_estimate_is_twcc: false,
             last_bwe_refresh: now,
             last_burst_loss: None,
+            native_pressure_until: None,
             feedback_resumed: None,
             short_feedback_gap: None,
             track_bwe: None,
@@ -674,6 +849,7 @@ impl Session {
             diag_session: TxDiagCounters::default(),
             last_peer_loss: None,
             last_peer_rtt_ms: None,
+            video_playout: VideoPlayout::default(),
             clear_rtt: None,
             incoming_rate_window_start: now,
             incoming_rate_bytes: 0,
@@ -890,6 +1066,7 @@ impl Session {
                 tx,
                 track: entry.track,
                 sequence: 0,
+                last_frame: None,
                 peer: publish_peers.get(&index).copied(),
             };
             self.routes.insert(mid, route);
@@ -996,11 +1173,16 @@ impl Session {
                         (target, native)
                     };
                     self.grant_known = desired.is_some();
-                    let fresh = native && self.viewer_estimate_is_twcc
+                    let fresh = self.viewer_estimate_is_twcc
                         && now.saturating_duration_since(self.last_bwe_refresh) < Duration::from_secs(2);
                     let old_minimum = self.probe_recovery.minimum_kbps;
                     let rate = if let Some(rate) = desired {
-                        let busy = self.last_peer_loss.is_none_or(|loss| loss >= 0.02)
+                        let idle_browser = !native && !ProbeRecovery::active_browser_video(
+                            now.saturating_duration_since(self.incoming_rate_window_start),
+                            self.incoming_rate_kbps,
+                            self.viewer_bwe_kbps,
+                        );
+                        let busy = idle_browser || self.last_peer_loss.is_none_or(|loss| loss >= 0.02)
                             || self.outgoing.values().any(|o| o.shedding
                                 || o.non_keyframe_queue_delay(*now, self.effective_pace_kbps()) >= BWE_CONGESTION_QUEUE_DELAY);
                         self.probe_recovery.target(*now, rate, self.viewer_bwe_kbps.filter(|_| fresh), busy)
@@ -1057,7 +1239,7 @@ impl Session {
                         let probe_kbps = sess.probe_bytes.saturating_mul(8) / dt_ms;
                         let other_bytes = sess.other_rtp_bytes.saturating_add(sess.non_rtp_bytes);
                         eprintln!(
-                            "RTC_DIAG leg={} track={} age_ms={} dt_ms={} pri_kbps={} rtx_kbps={} pad_kbps={} probe_kbps={} pri_p={} rtx_p={} pad_p={} probe_p={} rtcp_B={} other_B={} kf_w={} dl_w={} shed_f={} shedding={} inflight={} q_pkts={} q_B={} q_ms={} raw_kbps={} bwe_kbps={} des_kbps={} loss_bp={} rtt_ms={} kf_req={} pli_in={}",
+                            "RTC_DIAG leg={} track={} age_ms={} dt_ms={} pri_kbps={} rtx_kbps={} pad_kbps={} probe_kbps={} pri_p={} rtx_p={} pad_p={} probe_p={} rtcp_B={} other_B={} kf_w={} dl_w={} shed_f={} shedding={} inflight={} q_pkts={} q_B={} q_ms={} raw_kbps={} bwe_kbps={} des_kbps={} loss_bp={} rtt_ms={} playout_max_ms={} pl_deferred={} pl_rtt={} pl_loss={} pl_busy={} pl_stale={} kf_req={} pli_in={}",
                             self.id,
                             track,
                             age_ms,
@@ -1085,31 +1267,26 @@ impl Session {
                             self.bwe_desired_kbps,
                             loss_bp,
                             rtt_ms,
+                            self.video_playout.last_max_ms.map_or(-1, |ms| ms as i64),
+                            self.video_playout.deferred_rtt,
+                            self.video_playout.reset_rtt,
+                            self.video_playout.reset_loss,
+                            self.video_playout.reset_busy,
+                            self.video_playout.reset_stale,
                             d.kf_requests,
                             d.pli_received,
                         );
                         self.diag_lines += 1;
                     }
                 }
-                if let Some(metrics) = self.metrics
-                    && now.saturating_duration_since(self.last_sample) >= Duration::from_secs(1)
-                {
+                let sample = self.metrics.filter(|_| {
+                    now.saturating_duration_since(self.last_sample) >= Duration::from_secs(1)
+                }).map(|metrics| {
                     self.last_sample = *now;
                     let at_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                    for &track in &self.watched_video_tracks {
-                        if let Some(out) = self.outgoing.get(&track) {
-                            metrics.sample(crate::health::WatchSample {
-                                at_ms, leg: self.id, track,
-                                viewer_kbps: self.viewer_bwe_kbps.map(|k| k / self.watched_video_tracks.len() as u32),
-                                queue_ms: out.non_keyframe_queue_delay(*now, self.effective_pace_kbps()).as_millis() as u64,
-                                queued_frames: out.inflight.len(),
-                                shedding: out.shedding,
-                                ..out.sample
-                            });
-                        }
-                    }
-                }
+                    (metrics, at_ms, self.effective_pace_kbps())
+                });
                 // Repeat unanswered requests: one lost request must not freeze a track.
                 // While shedding deltas under congestion, stay silent until the
                 // media queue drains, then request at most ~1 keyframe per second.
@@ -1131,18 +1308,34 @@ impl Session {
                     if queue_empty {
                         out.inflight.clear();
                     }
+                    // Read after checking the actual pacer. A stalled queue
+                    // can keep aging even when the publisher sends no frames.
+                    if let Some((metrics, at_ms, pace_kbps)) = sample {
+                        let reading = out.take_queue_sample(*now, pace_kbps);
+                        self.max_queue_delay_ms = self.max_queue_delay_ms.max(reading.queue_ms);
+                        metrics.record_queue_delay_ms(reading.queue_ms);
+                        if !metrics.sample(crate::health::WatchSample {
+                            at_ms, leg: self.id, track,
+                            viewer_kbps: self.viewer_bwe_kbps.map(|k| k / self.watched_video_tracks.len() as u32),
+                            ..reading
+                        }) {
+                            // A dashboard read held the ring. Carry the peak
+                            // until the next successful nonblocking write.
+                            out.sample.peak_queue_ms = reading.peak_queue_ms;
+                        }
+                    }
                     if out.shedding {
                         if out.recovery_due(*now) {
-                            stalled.push(track);
+                            stalled.push((track, WatchRepair::Shed));
                         }
                     } else if !out.order.started
                         && out.last_request.is_none_or(|at| *now - at >= KEYFRAME_RETRY)
                     {
-                        stalled.push(track);
+                        stalled.push((track, WatchRepair::Retry));
                     }
                 }
-                for track in stalled {
-                    self.want_keyframe(track, *now, false);
+                for (track, cause) in stalled {
+                    self.want_keyframe(track, *now, cause);
                 }
             }
         }
@@ -1368,7 +1561,7 @@ impl Session {
                 let now = Instant::now();
                 let video = self.watched_video_tracks.clone();
                 for track in video {
-                    self.want_keyframe(track, now, false);
+                    self.want_keyframe(track, now, WatchRepair::Connected);
                 }
             }
             // The browser closed the peer connection (DTLS close_notify).
@@ -1379,9 +1572,42 @@ impl Session {
                 self.last_peer_loss = stats.egress_loss_fraction;
                 self.last_peer_rtt_ms = stats.rtt.map(|rtt| rtt.as_millis() as u64);
                 let at = stats.timestamp;
+                if self.bwe_enabled {
+                    self.video_playout.observe(
+                        at,
+                        self.last_input,
+                        self.last_peer_rtt_ms,
+                        self.last_peer_loss,
+                        self.outgoing.values().any(|o| o.shedding),
+                    );
+                }
                 let baseline = self.clear_rtt
                     .filter(|&(_, seen)| at.saturating_duration_since(seen) < Duration::from_secs(10))
                     .map(|(rtt, _)| rtt);
+                // Sub-second feedback around synthetic cap transitions. Share
+                // the existing per-session diagnostic line budget.
+                #[cfg(feature = "replay-timing")]
+                if self.diag_enabled && self.diag_lines < MAX_DIAG_LINES
+                    && self.bwe_enabled && self.watched_video_tracks.as_slice() == [21]
+                    && stats.egress_loss_fraction.is_some_and(|v| v > 0.0)
+                    && self.connections.first().is_some_and(|c| c.remote_address().ip().is_loopback())
+                {
+                    eprintln!(
+                        "RTC_STEP leg={} at_ms={} age_ms={} loss_bp={} rtt_ms={} base_ms={} input_ms={} raw={} bwe={} media={} long_gap_ms={} short_gap_ms={}",
+                        self.id,
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+                        at.saturating_duration_since(self.created).as_millis(),
+                        (self.last_peer_loss.unwrap_or_default()*10000.0).round() as u32,
+                        self.last_peer_rtt_ms.unwrap_or_default(),
+                        baseline.unwrap_or_default().as_millis(),
+                        at.saturating_duration_since(self.last_input).as_millis(),
+                        self.last_bwe_raw_kbps.unwrap_or_default(), self.viewer_bwe_kbps.unwrap_or_default(),
+                        self.incoming_rate_kbps.unwrap_or_default(),
+                        self.feedback_resumed.map_or(-1, |x| at.saturating_duration_since(x).as_millis() as i64),
+                        self.short_feedback_gap.map_or(-1, |(_,x)| at.saturating_duration_since(x).as_millis() as i64)
+                    );
+                    self.diag_lines += 1;
+                }
                 if let Some(rtt) = stats.rtt
                     && stats.egress_loss_fraction.is_some_and(|loss| loss < 0.02)
                     && !self.outgoing.values().any(|o| o.shedding)
@@ -1423,6 +1649,23 @@ impl Session {
                     // baseline keep the original absolute 20 ms limit.
                     let recent = |then| at.saturating_duration_since(then) <= Duration::from_millis(250);
                     let long_gap = self.feedback_resumed.filter(|&then| recent(then));
+                    // A saturated downstream queue can show heavy loss and
+                    // a sustained RTT jump while the TWCC estimate still
+                    // exceeds the offered media. Exclude outages, stale
+                    // feedback, startup, idle sources and padding probes.
+                    if onset && long_gap.is_none() && self.viewer_estimate_is_twcc
+                        && self.probe_recovery.minimum_kbps == 0
+                        && stats.bwe_tx.is_some()
+                        && at.saturating_duration_since(self.last_input) < Duration::from_millis(60)
+                        && stats.rtt.zip(baseline).is_some_and(|(rtt, base)| {
+                            rtt.saturating_sub(base) >= Duration::from_millis(35)
+                        })
+                        && let (Some(media), Some(tb)) = (self.incoming_rate_kbps, &self.track_bwe)
+                        && at.saturating_duration_since(self.incoming_rate_window_start) < Duration::from_millis(600)
+                        && tb.lock().unwrap().note_native_pressure((self.channel, track), self.id, media, at)
+                    {
+                        self.native_pressure_until = Some(at + Duration::from_millis(100));
+                    }
                     let short_gap = self.short_feedback_gap.filter(|&(_, end)| {
                         recent(end)
                             && stats.rtt.is_some_and(|rtt| {
@@ -1471,7 +1714,7 @@ impl Session {
                             < Duration::from_millis(20)
                     {
                         let before = self.watch_kf_requests;
-                        self.want_keyframe(track, at, false);
+                        self.want_keyframe(track, at, WatchRepair::Burst);
                         if self.watch_kf_requests > before
                             && let Some(tb) = &self.track_bwe
                         {
@@ -1547,6 +1790,7 @@ impl Session {
                     tx,
                     track,
                     sequence,
+                    last_frame,
                     peer,
                 }) = self.routes.get_mut(&data.mid)
                 else {
@@ -1574,18 +1818,68 @@ impl Session {
                 let mut repair = false;
                 let mut clean_keyframe = false;
                 let encoded = match kind {
-                    Kind::Audio => media::encode_audio(*track, rtp_time, &data.data),
+                    Kind::Audio => {
+                        if self.diag_enabled && self.diag_lines < MAX_DIAG_LINES {
+                            let at = Instant::now();
+                            if let Some((first, done, stamp)) =
+                                last_frame.replace((data.network_time, at, rtp_time))
+                            {
+                                // Distinguish a gap at ingress from a jump in the
+                                // sender's 48 kHz media clock or a delayed release.
+                                let gap = at.saturating_duration_since(done).as_millis();
+                                let arrival = data
+                                    .network_time
+                                    .saturating_duration_since(first)
+                                    .as_millis();
+                                let media = rtp_time.wrapping_sub(stamp) / 48;
+                                if gap >= 45 || arrival >= 45 || media >= 45 || !data.contiguous {
+                                    eprintln!(
+                                        "RTC_AUDIO track={} age_ms={} gap_ms={} arrival_ms={} media_ms={} contiguous={}",
+                                        *track,
+                                        at.saturating_duration_since(self.created).as_millis(),
+                                        gap,
+                                        arrival,
+                                        media,
+                                        u8::from(data.contiguous),
+                                    );
+                                    self.diag_lines += 1;
+                                }
+                            }
+                        }
+                        media::encode_audio(*track, rtp_time, &data.data)
+                    }
                     Kind::Video => {
-                        if !data.contiguous {
-                            // Packets were lost before this frame: skip a
-                            // sequence number so native viewers resynchronise.
-                            *sequence = sequence.wrapping_add(1);
-                            repair = true;
+                        if self.diag_enabled && self.diag_lines < MAX_DIAG_LINES {
+                            let at = Instant::now();
+                            if let Some((first, done, stamp)) =
+                                last_frame.replace((data.network_time, at, rtp_time))
+                            {
+                                let gap = at.saturating_duration_since(done).as_millis();
+                                if gap >= 100 || !data.contiguous {
+                                    // Never print packets, absolute timestamps or client identifiers.
+                                    eprintln!(
+                                        "RTC_PUB track={} age_ms={} gap_ms={} arrival_ms={} media_ms={} assembly_ms={} frame_bytes={} contiguous={} keyframe={} remb_kbps={}",
+                                        *track,
+                                        at.saturating_duration_since(self.created).as_millis(),
+                                        gap,
+                                        data.network_time.saturating_duration_since(first).as_millis(),
+                                        rtp_time.wrapping_sub(stamp) / 90,
+                                        at.saturating_duration_since(data.network_time).as_millis(),
+                                        data.data.len(),
+                                        u8::from(data.contiguous),
+                                        u8::from(data.is_keyframe()),
+                                        self.cap.as_ref().and_then(|c| c.sent).map_or(0, |(kbps, _)| kbps),
+                                    );
+                                    self.diag_lines += 1;
+                                }
+                            }
                         }
                         let keyframe = data.is_keyframe();
+                        // Keep the existing PLI policy even for a reported
+                        // keyframe when ingress continuity is uncertain.
+                        repair = !data.contiguous;
                         clean_keyframe = keyframe && data.contiguous;
-                        let frame = *sequence;
-                        *sequence = sequence.wrapping_add(1);
+                        let frame = publication_sequence(sequence, data.contiguous, keyframe);
                         media::encode_video_codec(*codec, *track, frame, rtp_time, keyframe, &data.data)
                     }
                 };
@@ -1627,21 +1921,27 @@ impl Session {
                     }
                     // The browser lost a picture: it needs a key frame even if
                     // this gateway forwarded everything in order.
-                    self.want_keyframe(track, Instant::now(), false);
+                    self.want_keyframe(track, Instant::now(), WatchRepair::Browser);
                 }
             }
             _ => {}
         }
     }
 
-    /// Ask the native publisher of `track` for a key frame, coalesced unless
-    /// `bypass_first` is set for the first loss since the last clean keyframe.
-    pub(super) fn want_keyframe(&mut self, track: u8, now: Instant, bypass_first: bool) {
+    /// Ask the native publisher of `track` for a key frame.
+    /// Only a new order gap can bypass the cooldown.
+    pub(super) fn want_keyframe(&mut self, track: u8, now: Instant, cause: WatchRepair) {
+        // During a severe native downlink step, leave room for the first
+        // lower-rate picture. A keyframe from the source can still arrive
+        // earlier and end the wait without another shared request.
+        if matches!(cause, WatchRepair::Shed) && self.native_pressure_until.is_some_and(|until| now < until) {
+            return;
+        }
         let (Some(out), Some(control)) = (self.outgoing.get_mut(&track), &self.watch_control)
         else {
             return;
         };
-        let can_bypass = bypass_first
+        let can_bypass = matches!(cause, WatchRepair::OrderGap)
             && !out.watch_kf_in_flight
             && out
                 .last_request
@@ -1657,10 +1957,22 @@ impl Session {
                 return;
             }
             out.last_request = Some(now);
+            // A coalesced or refused request cannot repair the shed GOP.
+            // Start the longer cooldown only after enqueue succeeds.
+            if matches!(cause, WatchRepair::Shed) {
+                out.last_shed_keyframe = Some(now);
+            }
             out.watch_kf_in_flight = true;
             self.watch_kf_requests += 1;
             out.sample.keyframe_requests += 1;
             out.diag.kf_requests += 1;
+            if self.diag_enabled && self.diag_lines < MAX_DIAG_LINES {
+                eprintln!(
+                    "RTC_REPAIR track={track} age_ms={} cause={cause:?}",
+                    now.saturating_duration_since(self.created).as_millis(),
+                );
+                self.diag_lines += 1;
+            }
             if let Some(m) = self.metrics {
                 m.inc_watch_keyframe_requests();
             }
@@ -1830,14 +2142,18 @@ impl Session {
             // Rolling loss can be the tail of an outage that resends have
             // already repaired. Shorten the wait only while the backlog
             // cannot clear by itself.
-            let losing = self.last_peer_loss.is_some_and(|loss| loss >= 0.05)
-                && self.backlog_is_structural();
+            let structural = self.backlog_is_structural();
+            let losing = self.last_peer_loss.is_some_and(|loss| loss >= 0.05) && structural;
+            // TWCC still counts drops from the preceding second after the
+            // link clears. Use the same low-loss bound as the RTT baseline.
+            let clearing = !structural && self.last_peer_loss.is_some_and(|loss| loss < 0.02);
             let out = self.outgoing.get_mut(&unit.track).unwrap();
             if queue_empty {
                 out.inflight.clear();
             }
             let delay = out.non_keyframe_queue_delay(now, rate_kbps);
             let delay_ms = delay.as_millis() as u64;
+            out.sample.peak_queue_ms = out.sample.peak_queue_ms.max(delay_ms);
             if delay_ms > self.max_queue_delay_ms {
                 self.max_queue_delay_ms = delay_ms;
             }
@@ -1845,7 +2161,24 @@ impl Session {
                 m.record_queue_delay_ms(delay_ms);
             }
             let was_shedding = out.shedding;
-            let discard = out.shed(now, delay, unit.keyframe, losing);
+            // After repair, a large H.264 IDR can leave 50–125 ms of
+            // dependent video behind it even after loss stops. Re-entering
+            // shedding there starves the decoder until the next GOP and
+            // renews the short threshold indefinitely. Give this queue
+            // the same bounded drain time as an arriving repair. Never
+            // admit deltas after the prediction chain has already broken.
+            let drain = clearing && !was_shedding && delay < SHED_KEYFRAME_BACKLOG;
+            // The loss and delay are downstream of this pacer. Its own
+            // queue can be empty even while the viewer link is overflowing.
+            // Stop feeding the damaged prediction chain so the queue can
+            // drain, using the usual cache clear and keyframe recovery.
+            let discard = if !unit.keyframe && self.native_pressure_until.is_some_and(|until| now < until) {
+                out.shedding = true;
+                out.order.started = false;
+                true
+            } else {
+                !drain && out.shed(now, delay, unit.keyframe, losing)
+            };
             // The repair itself may be the first frame over the age limit.
             // Apply the same drain budget on that frame as on later repairs.
             if discard && unit.keyframe {
@@ -1866,7 +2199,7 @@ impl Session {
                 }
                 out.order.expected = Some(unit.sequence.wrapping_add(1));
                 if out.recovery_due(now) {
-                    self.want_keyframe(unit.track, now, false);
+                    self.want_keyframe(unit.track, now, WatchRepair::Shed);
                 }
                 if !was_shedding {
                     self.reset_rtx_cache(mid);
@@ -1908,6 +2241,13 @@ impl Session {
                 attempted = true;
                 wrote = rtc.writer(mid).is_some_and(|writer| {
                     let time = MediaTime::new(time, frequency);
+                    let writer = if unit.kind == Kind::Video
+                        && let Some(max) = self.video_playout.max_ms(now)
+                    {
+                        writer.playout_delay(MediaTime::from_millis(0), MediaTime::from_millis(max))
+                    } else {
+                        writer
+                    };
                     writer.write(pt, now, time, payload).is_ok()
                 });
                 wrote
@@ -1921,6 +2261,7 @@ impl Session {
                 if late_keyframe_base.is_some() {
                     out.inflight.clear();
                 }
+                self.native_pressure_until = None;
                 out.sample.last_keyframe_bytes = payload_len;
                 out.last_keyframe_sent_at = Some(now);
                 let channel = self.channel;
@@ -1981,9 +2322,27 @@ impl Session {
                     m.inc_watch_order_gaps();
                 }
             }
-            self.want_keyframe(unit.track, now, was_started && !refused);
+            let cause = if refused {
+                WatchRepair::Refused
+            } else if was_started {
+                WatchRepair::OrderGap
+            } else {
+                WatchRepair::Retry
+            };
+            self.want_keyframe(unit.track, now, cause);
         }
     }
+}
+
+#[derive(Debug)]
+pub(super) enum WatchRepair {
+    Connected,
+    Browser,
+    OrderGap,
+    Retry,
+    Shed,
+    Burst,
+    Refused,
 }
 
 pub(super) fn is_dynamic_pt(pt: u8) -> bool {

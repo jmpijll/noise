@@ -170,14 +170,80 @@ fn reorder_restores_frame_order_and_bounds_waiting() {
     assert!(order.expire(start + REORDER_WAIT / 2).is_empty());
     assert_eq!(sequences(order.expire(start + REORDER_WAIT)), [2, 3]);
     assert!(order.push(frame(1), start).is_empty());
-    // Holding is bounded.
-    for sequence in 6..6 + REORDER_HELD as u8 {
+    // Even tiny frames cannot exceed the send window.
+    let end = 6 + VIDEO_IN_FLIGHT as u8;
+    for sequence in 6..end {
         assert!(order.push(frame(sequence), start).is_empty());
     }
     assert_eq!(
-        sequences(order.push(frame(14), start)),
-        (6..=14).collect::<Vec<_>>()
+        sequences(order.push(frame(end), start)),
+        (6..=end).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn ingress_loss_delivers_a_restart_immediately_but_marks_dependent_frames() {
+    let now = Instant::now();
+    let mut next = 255;
+    let mut watch = Reorder::default();
+    let mut decoder = Order::new(Kind::Video);
+    for (i, (contiguous, keyframe, expected)) in [
+        (true, true, 255),
+        (false, true, 0),
+        (true, false, 1),
+        (false, false, 3),
+        (true, true, 4),
+    ].into_iter().enumerate() {
+        let seq = publication_sequence(&mut next, contiguous, keyframe);
+        assert_eq!(seq, expected);
+        let mut unit = frame(seq);
+        unit.rtp_time = i as u32 * 1500;
+        unit.keyframe = keyframe;
+        let at = now + Duration::from_millis(i as u64 * 60);
+        let ready = watch.push(unit, at);
+        let admit = decoder.admit(keyframe, seq, i as u32 * 1500);
+        if !contiguous && !keyframe {
+            assert!(ready.is_empty());
+            assert_eq!(sequences(watch.expire(at + REORDER_WAIT)), [seq]);
+            assert_eq!(admit, Admit::Drop(true));
+        } else {
+            assert_eq!(sequences(ready), [seq]);
+            assert!(matches!(admit, Admit::Send(_)));
+        }
+    }
+}
+
+#[test]
+fn paced_delta_overtaken_by_small_frames_keeps_its_deadline_and_byte_bound() {
+    let now = Instant::now();
+    let mut order = Reorder::default();
+    let mut key = frame(0);
+    key.keyframe = true;
+    assert_eq!(sequences(order.push(key, now)), [0]);
+    for n in 2..=18 {
+        assert!(order.push(frame(n), now).is_empty());
+    }
+    assert_eq!(order.deadline(), Some(now + REORDER_WAIT));
+    let mut large = frame(1);
+    large.payload = Bytes::from(vec![0; 356_261]);
+    assert_eq!(
+        sequences(order.push(large, now + Duration::from_millis(2))),
+        (1..=18).collect::<Vec<_>>()
+    );
+    // A real gap still expires, even when more than eight frames follow.
+    for n in 20..=30 {
+        assert!(order.push(frame(n), now).is_empty());
+    }
+    assert_eq!(sequences(order.expire(now + REORDER_WAIT)), (20..=30).collect::<Vec<_>>());
+    // Sparse arrivals can require more than one skip to restore the
+    // original bound when a large unit arrives behind small ones.
+    for n in (32..=52).step_by(2) {
+        assert!(order.push(frame(n), now).is_empty());
+    }
+    let mut big = frame(54);
+    big.payload = Bytes::from(vec![0; frame::MAX_FRAME - 1]);
+    assert_eq!(sequences(order.push(big, now)), [32, 34, 36, 38]);
+    assert_eq!(order.held.len(), REORDER_HELD);
 }
 
 fn video_outgoing(mid: Mid) -> Outgoing {
@@ -206,7 +272,7 @@ fn video_outgoing(mid: Mid) -> Outgoing {
 #[test]
 fn burst_loss_requests_one_reference_only_on_an_uncongested_single_watch() {
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut session = Session::new(0, 2, permit, None, &[], "", None, None, None);
+    let mut session = Session::new(0, 2, permit, None, &[], "", None, None);
     let (control, mut requests) = mpsc::channel(10);
     session.watch_control = Some(control);
     session.bwe_enabled = true;
@@ -304,7 +370,7 @@ fn burst_loss_requests_one_reference_only_on_an_uncongested_single_watch() {
 #[test]
 fn browser_plis_coalesce_per_track() {
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut session = Session::new(0, 2, permit, None, &[], "", None, None, None);
+    let mut session = Session::new(0, 2, permit, None, &[], "", None, None);
     let (control, mut requests) = mpsc::channel(4);
     session.watch_control = Some(control);
     for (mid, track) in [(Mid::from("a"), 1), (Mid::from("b"), 2)] {
@@ -399,6 +465,118 @@ fn rate_cap_engages_for_congested_viewer_without_host_budget_and_releases() {
 }
 
 #[test]
+fn native_pressure_is_scoped_to_the_reporting_viewer_and_current_grant() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(150);
+    let mut b = TrackBwe::default();
+    let key = (2, 21);
+    b.update_viewer_at(2, &[21], 1, 24_000, now);
+    b.update_viewer_at(2, &[21], 2, 26_000, now);
+    b.note_relayed_grant(key, 12_000, now);
+    assert!(!b.note_native_pressure(key, 1, 12_000, now), "grant without a hint consumer");
+    assert_eq!(b.native_hint(key, now), Some(24_000));
+    assert!(!b.note_native_pressure(key, 1, 12_000, now + Duration::from_millis(300)), "stale consumer");
+    b.note_native_pressure(key, 1, 6_000, now);
+    assert_eq!(b.native_hint(key, now), Some(24_000), "already constrained");
+    b.note_native_pressure(key, 1, 12_000, now);
+    assert_eq!(b.native_hint(key, later), Some(5_400));
+    assert_eq!(b.fresh_for(key, later), Some(24_000), "BWE stays measured");
+    assert_eq!(b.native_hint(key, now + Duration::from_millis(600)), Some(24_000));
+    b.update_viewer_at(2, &[21], 3, 25_000, now);
+    assert_eq!(b.native_hint(key, now), Some(24_000), "larger audience");
+    b.remove_viewer_at(2, &[21], 3, now);
+    b.update_viewer_at(2, &[21], 1, 800, now);
+    assert_eq!(b.native_hint(key, later), Some(26_000), "extreme outlier");
+    b.update_viewer_at(2, &[21], 1, 4_000, now);
+    assert_eq!(b.native_hint(key, later), Some(4_000), "real lower estimate wins");
+    b.note_relayed_grant(key, 18_000, later);
+    b.update_viewer_at(2, &[21], 1, 24_000, later);
+    assert_eq!(b.native_hint(key, later), Some(24_000));
+    b.note_native_pressure(key, 1, 18_000, later);
+    b.remove_viewer_at(2, &[21], 1, later);
+    assert_eq!(b.native_hint(key, later), Some(26_000));
+    b.update_viewer_at(2, &[21], 1, 23_000, later);
+    assert_eq!(b.native_hint(key, later), Some(23_000));
+}
+
+#[test]
+fn legacy_and_manual_reads_refresh_probe_headroom_without_arming_or_inheriting_pressure() {
+    let now = Instant::now();
+    let mut b = TrackBwe::default();
+    let key = (2, 21);
+    for tick in 0..=48 {
+        let at = now + Duration::from_millis(tick * 125);
+        let grant = if tick < 40 { 6_000 } else { 20_000 };
+        b.update_viewer_at(2, &[21], 1, 24_000, at);
+        assert_eq!(b.relay_hint(key, grant, false, at), Some(24_000));
+        assert_eq!(b.probe_target_at(2, &[21], at), Some(grant * 3 / 2));
+        assert!(!b.note_native_pressure(key, 1, grant, at));
+    }
+
+    let at = now + Duration::from_secs(6);
+    assert_eq!(b.relay_hint(key, 20_000, true, at), Some(24_000));
+    assert!(b.note_native_pressure(key, 1, 20_000, at));
+    assert_eq!(b.relay_hint(key, 20_000, true, at), Some(9_000));
+    assert_eq!(b.relay_hint(key, 20_000, false, at), Some(24_000));
+    assert!(!b.note_native_pressure(key, 1, 20_000, at));
+    assert_eq!(b.relay_hint(key, 20_000, true, at), Some(24_000));
+}
+
+#[test]
+fn native_pressure_needs_queued_loss_and_live_feedback() {
+    let run = |loss: f32, delay_ms: u64, blackout: bool, stale: bool| {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(3);
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let mut s = Session::new(1, 2, permit, None, &[], "", None, None);
+        s.created = start;
+        s.bwe_enabled = true;
+        s.watched_video_tracks.push(21);
+        s.outgoing.insert(21, video_outgoing(Mid::from("a")));
+        let shared: Arc<Mutex<TrackBwe>> = Arc::default();
+        s.track_bwe = Some(shared.clone());
+        let key = (2, 21);
+        let estimate = Bitrate::kbps(24_000);
+        s.event(Event::EgressBitrateEstimate(BweKind::Twcc { estimate, can_probe: true }));
+        shared.lock().unwrap().note_relayed_grant(key, 12_000, now);
+        shared.lock().unwrap().update_viewer_at(2, &[21], 1, 24_000, now);
+        shared.lock().unwrap().native_hint(key, now);
+        let stats = |timestamp, loss, ms| Event::PeerStats(str0m::stats::PeerStats {
+            peer_bytes_rx: 0, peer_bytes_tx: 0, bytes_rx: 0, bytes_tx: 0,
+            timestamp, bwe_tx: Some(estimate), egress_loss_fraction: Some(loss),
+            ingress_loss_fraction: None, rtt: Some(Duration::from_millis(ms)),
+            selected_candidate_pair: None,
+        });
+        s.incoming_rate_kbps = Some(12_000);
+        s.incoming_rate_window_start = now - Duration::from_millis(300);
+        s.last_input = now - Duration::from_millis(100);
+        s.event(stats(s.last_input, 0.0, 40));
+        if !stale {
+            if !blackout {
+                s.received_input(now - Duration::from_millis(50));
+            }
+            s.received_input(now);
+        }
+        s.event(stats(now, loss, 40 + delay_ms));
+        let hint = shared.lock().unwrap().native_hint(key, now);
+        // Rolling losses do not keep the initial ceiling alive.
+        for n in 1..=7 {
+            let at = now + Duration::from_millis(100 * n);
+            s.last_input = at;
+            s.incoming_rate_window_start = at;
+            s.event(stats(at, loss, 40 + delay_ms));
+        }
+        assert_eq!(shared.lock().unwrap().native_hint(key, now + Duration::from_millis(700)), Some(24_000));
+        hint
+    };
+    assert_eq!(run(0.15, 55, false, false), Some(5_400));
+    assert_eq!(run(0.15, 10, false, false), Some(24_000));
+    assert_eq!(run(0.01, 55, false, false), Some(24_000));
+    assert_eq!(run(0.15, 55, true, false), Some(24_000));
+    assert_eq!(run(0.15, 55, false, true), Some(24_000));
+}
+
+#[test]
 fn six_watch_legs_adapt_pairs_after_hold_guard_extremes_and_expire() {
     let mut bwe = TrackBwe::default();
     let t0 = Instant::now();
@@ -446,10 +624,10 @@ fn trace_is_bounded_and_reads_are_independent() {
     for leg in 0..300 {
         metrics.sample(crate::health::WatchSample { leg, ..Default::default() });
     }
-    let trace = metrics.recent();
+    let trace = metrics.recent(0);
     assert_eq!(trace.len(), 256);
     assert_eq!(trace[0].leg, 44);
-    assert_eq!(trace, metrics.recent());
+    assert_eq!(trace, metrics.recent(0));
 }
 
 #[test]
@@ -924,6 +1102,7 @@ fn outgoing_queue_delay_ignores_most_recent_keyframe_and_drains_on_rtp_tx() {
     let now = t0 + Duration::from_secs(2);
     out.on_rtp_transmitted(7000, true, now, rate_kbps);
     assert!(out.recovery_due(now));
+    out.last_shed_keyframe = Some(now);
     assert!(!out.recovery_due(now));
     assert!(out.recovery_due(now + SHED_KEYFRAME_INTERVAL));
     assert!(out.shed(now, Duration::ZERO, false, false));
@@ -968,7 +1147,7 @@ fn bwe_is_enabled_only_when_watching_video_without_watched_audio() {
     let sem = Arc::new(Semaphore::new(4));
     let s_video_only = Session::new(
         1, 2, sem.clone().try_acquire_owned().unwrap(), None,
-        std::slice::from_ref(&video_watch), "", None, None, Some(30_000),
+        std::slice::from_ref(&video_watch), "", None, Some(30_000),
     );
     assert!(s_video_only.bwe_enabled);
     assert_eq!(s_video_only.bwe_desired_kbps, 45_000);
@@ -977,13 +1156,13 @@ fn bwe_is_enabled_only_when_watching_video_without_watched_audio() {
 
     let s_mixed_watch = Session::new(
         2, 2, sem.clone().try_acquire_owned().unwrap(), None,
-        &[audio_watch, video_watch.clone()], "", None, None, Some(30_000),
+        &[audio_watch, video_watch.clone()], "", None, Some(30_000),
     );
     assert!(!s_mixed_watch.bwe_enabled);
 
     let s_pub_audio_watch_video = Session::new(
         3, 2, sem.try_acquire_owned().unwrap(), None,
-        &[audio_pub, video_watch], "", None, None, None,
+        &[audio_pub, video_watch], "", None, None,
     );
     assert!(s_pub_audio_watch_video.bwe_enabled);
     assert_eq!(s_pub_audio_watch_video.bwe_initial_kbps, DEFAULT_BWE_INITIAL_KBPS);
@@ -991,13 +1170,101 @@ fn bwe_is_enabled_only_when_watching_video_without_watched_audio() {
     assert!(s_pub_audio_watch_video.bwe_initial_kbps >= 20_000);
 }
 
+// Simulated clocks keep NACK backoff and network jitter out of the
+// segment-count check. Do not send RTCP back once media starts.
 #[test]
-fn video_buffers_scale_for_4k_rates() {
-    assert_eq!(video_reordering_size(Some(4_000)), 512);
-    assert_eq!(video_reordering_size(Some(20_000)), 800);
-    assert_eq!(video_reordering_size(Some(30_000)), 1024);
-    assert_eq!(video_reordering_size(None), 1024);
+fn whole_frame_loss_unblocks_on_complete_pictures_before_the_nack_timeout() {
+    let mut browser = str0m::RtcConfig::new()
+        .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+        .clear_codecs()
+        .enable_vp8(true)
+        .build(Instant::now());
+    let src = "127.0.0.1:31000".parse().unwrap();
+    let dst = "127.0.0.1:31001".parse().unwrap();
+    browser.add_local_candidate(Candidate::host(src, "udp").unwrap());
+    let mut api = browser.sdp_api();
+    let mid = api.add_media(MediaKind::Video, Flow::SendOnly, None, None, None);
+    let (offer, pending) = api.apply().unwrap();
+    let tracks = [TrackMap {
+        mid: mid.to_string(),
+        track: 21,
+        generation: None,
+        direction: Direction::Publish,
+        kind: Kind::Video,
+        codec: Some(Codec::Vp8),
+        audio_source: None,
+    }];
+    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut host = Session::new(1, 2, permit, None, &tracks, &offer.to_sdp_string(), None, None);
+    let answer = host.negotiate(dst, offer, &tracks, None).unwrap();
+    let reply = str0m::change::SdpAnswer::from_sdp_string(&answer).unwrap();
+    browser.sdp_api().accept_answer(pending, reply).unwrap();
+    let mut now = Instant::now();
+    let mut sent = 0u8;
+    let mut got_first = false;
+    let mut dropped = false;
+    let mut settle = 0;
+    for _ in 0..2000 {
+        now += Duration::from_millis(1);
+        browser.handle_input(Input::Timeout(now)).unwrap();
+        host.rtc.handle_input(Input::Timeout(now)).unwrap();
+        if browser.is_connected() && host.rtc.is_connected() && sent < 17 {
+            let writer = browser.writer(mid).unwrap();
+            let pt = writer.payload_params().find(|p| p.spec().codec == SdpCodec::Vp8).unwrap().pt();
+            let mut data = vec![0x50, 0x2a, 0, 0x9d, 1, 0x2a, 0x40, 1, 0xf0, 0, sent];
+            data.resize(64, 0);
+            sent += 1;
+            writer.write(pt, now, MediaTime::from_90khz(u64::from(sent) * 1500), data).unwrap();
+        }
+        for forward in [true, false] {
+            let (from, to) = if forward { (&mut browser, &mut host.rtc) } else { (&mut host.rtc, &mut browser) };
+            loop {
+                match from.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(t) => {
+                        if !forward && sent > 0 {
+                            continue;
+                        }
+                        if forward && sent > 0 && t.contents[0] & 0xc0 == 0x80
+                            && !(192..=223).contains(&t.contents[1]) && got_first && !dropped
+                        {
+                            dropped = true;
+                            continue;
+                        }
+                        to.handle_input(Input::Receive(now, Receive {
+                            proto: Protocol::Udp,
+                            source: t.source,
+                            destination: t.destination,
+                            contents: t.contents.as_ref().try_into().unwrap(),
+                        })).unwrap();
+                    }
+                    Output::Event(Event::MediaData(data)) if !forward => {
+                        if got_first {
+                            assert!(dropped);
+                            assert_eq!(sent, 17);
+                            assert_eq!(data.data[10], 2);
+                            assert!(!data.contiguous);
+                            return;
+                        }
+                        assert_eq!(data.data[10], 0);
+                        got_first = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if sent == 17 {
+            settle += 1;
+            if settle >= 30 {
+                break;
+            }
+        }
+    }
+    panic!("whole-frame gap still blocked after 15 complete frames: sent={sent}, first={got_first}, dropped={dropped}");
+}
 
+#[test]
+fn video_send_buffers_scale_for_4k_rates() {
     assert_eq!(video_send_buffer_size(Some(4_000)), 1024);
     assert!(video_send_buffer_size(Some(20_000)) >= 1500);
     assert!(video_send_buffer_size(Some(30_000)) >= 2400);
@@ -1043,6 +1310,182 @@ fn sdp_sections_require_unidirectional_media_with_mids() {
 }
 
 #[test]
+fn video_playout_needs_recent_clean_feedback_and_releases_a_sticky_limit() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut p = VideoPlayout::default();
+    assert_eq!(p.max_ms(start), None);
+    for i in 0..=20 {
+        p.observe(at(i * 100), at(i * 100), Some(36), Some(0.0), false);
+    }
+    assert_eq!(p.max_ms(at(2000)), None);
+    for i in 21..=40 {
+        p.observe(at(i * 100), at(i * 100), Some(25), Some(0.0), false);
+    }
+    assert_eq!(p.max_ms(at(4000)), None);
+    p.observe(at(4100), at(4100), Some(25), Some(0.0), false);
+    assert_eq!(p.max_ms(at(4100)), Some(0));
+    p.observe(at(4200), at(4200), Some(40), Some(0.0), false);
+    assert_eq!(p.max_ms(at(4200)), Some(0));
+    p.observe(at(4300), at(4300), None, Some(0.0), false);
+    p.observe(at(4400), at(4400), Some(12), None, false);
+    assert_eq!(p.max_ms(at(4400)), Some(0));
+    assert_eq!(p.max_ms(at(4701)), Some(50));
+    p.observe(at(5000), at(5000), Some(12), Some(0.0), false);
+    assert_eq!(p.max_ms(at(5000)), Some(50));
+    for (i, (rtt, loss, busy)) in [
+        (Some(12), Some(0.001), false),
+        (Some(85), Some(0.0), false),
+        (Some(12), Some(0.0), true),
+    ].into_iter().enumerate() {
+        let t = 5000 + i as u64 * 3000;
+        for n in 0..=20 {
+            p.observe(at(t + n * 100), at(t + n * 100), Some(12), Some(0.0), false);
+        }
+        assert_eq!(p.max_ms(at(t + 2000)), Some(0));
+        p.observe(at(t + 2100), at(t + 2100), rtt, loss, busy);
+        assert_eq!(p.max_ms(at(t + 2100)), Some(50));
+    }
+    assert_eq!(p.max_ms(at(17_000)), Some(40_950));
+}
+
+#[test]
+fn light_loss_on_a_short_path_keeps_repair_room_only_while_proven() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for (rtt, loss, busy, fresh) in [
+        (25, 0.006, false, true),
+        (25, 0.001, true, true),
+        (85, 0.001, false, true),
+        (25, 0.001, false, false),
+    ] {
+        let mut p = VideoPlayout::default();
+        for i in 0..=20 {
+            let t = at(i * 100);
+            p.observe(t, t, Some(25), Some(0.002), false);
+        }
+        assert_eq!(p.max_ms(at(2000)), None);
+        for i in 21..=41 {
+            let t = at(i * 100);
+            p.observe(t, t, Some(25), Some(0.0), false);
+        }
+        assert_eq!(p.max_ms(at(4100)), Some(0));
+        for i in 42..=100 {
+            let t = at(i * 100);
+            p.observe(t, t, Some(if i % 2 == 0 { 30 } else { 51 }), Some(0.002), false);
+            assert_eq!(p.max_ms(t), Some(if i < 81 { 50 } else { 30 }));
+        }
+        let t = at(10_600);
+        p.observe(t, if fresh { t } else { at(10_000) }, Some(rtt), Some(loss), busy);
+        assert_eq!(p.max_ms(t), Some(40_950));
+        p.observe(at(10_700), at(10_700), Some(25), Some(0.001), false);
+        assert_eq!(p.max_ms(at(10_700)), Some(40_950));
+        for i in 108..=128 {
+            let t = at(i * 100);
+            p.observe(t, t, Some(25), Some(0.0), false);
+        }
+        assert_eq!(p.max_ms(at(12_800)), Some(0));
+    }
+}
+
+#[test]
+fn video_playout_uses_recent_short_feedback_without_latching_moderate_delay() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut p = VideoPlayout::default();
+    for i in 0..=20 {
+        let t = at(i * 100);
+        let rtt = [25, 45, 54, 50, 37][i as usize % 5];
+        p.observe(t, t, Some(rtt), Some(0.0), false);
+    }
+    assert_eq!(p.max_ms(at(2000)), Some(0));
+    for i in 21..=27 {
+        let t = at(i * 100);
+        p.observe(t, t, Some(55), Some(0.0), false);
+    }
+    // The short sample aged out. Two more elevated readings confirmed
+    // the increase, despite fresh and lossless incoming traffic.
+    assert_eq!(p.max_ms(at(2700)), Some(50));
+    for i in 28..=70 {
+        let t = at(i * 100);
+        p.observe(t, t, Some(50), Some(0.0), false);
+    }
+    assert_eq!(p.max_ms(at(7000)), Some(40_950));
+}
+
+#[test]
+fn video_playout_confirms_moderate_rtt_but_never_extends_a_blackout() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let clean = || {
+        let mut p = VideoPlayout::default();
+        for i in 0..=20 {
+            let t = at(i * 100);
+            p.observe(t, t, Some(12), Some(0.0), false);
+        }
+        assert_eq!(p.max_ms(at(2000)), Some(0));
+        p
+    };
+    let mut p = clean();
+    for (ms, rtt) in [(2100, 46), (2200, 9), (2300, 79)] {
+        p.observe(at(ms), at(ms), Some(rtt), Some(0.0), false);
+        assert_eq!(p.max_ms(at(ms)), Some(0));
+    }
+    p.observe(at(2400), at(2400), Some(46), Some(0.0), false);
+    assert_eq!(p.max_ms(at(2400)), Some(50));
+
+    let mut p = clean();
+    for ms in (2100..=2500).step_by(100) {
+        p.observe(at(ms), at(2000), Some(12), Some(0.0), false);
+        assert_eq!(p.max_ms(at(ms)), Some(0));
+    }
+    assert_eq!(p.max_ms(at(2501)), Some(50));
+    p.observe(at(2600), at(2000), Some(12), Some(0.0), false);
+    p.observe(at(2700), at(2700), Some(12), Some(0.0), false);
+    assert_eq!(p.max_ms(at(2700)), Some(50));
+}
+
+#[test]
+fn hevc_negotiates_for_both_publishing_and_watching() {
+    for (direction, flow) in [
+        (Direction::Publish, Flow::SendOnly),
+        (Direction::Watch, Flow::RecvOnly),
+    ] {
+        let mut browser = str0m::RtcConfig::new()
+            .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+            .clear_codecs()
+            .set_extension(6, str0m::rtp::Extension::PlayoutDelay)
+            .enable_h265(true)
+            .build(Instant::now());
+        let addr = "127.0.0.1:9000".parse().unwrap();
+        browser.add_local_candidate(Candidate::host(addr, "udp").unwrap());
+        let mut api = browser.sdp_api();
+        let mid = api.add_media(MediaKind::Video, flow, None, None, None);
+        let (offer, pending) = api.apply().unwrap();
+        let tracks = [TrackMap {
+            mid: mid.to_string(),
+            track: 1,
+            generation: None,
+            direction,
+            kind: Kind::Video,
+            codec: Some(Codec::H265),
+            audio_source: None,
+        }];
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let mut session = Session::new(1, 2, permit, None, &tracks, &offer.to_sdp_string(), None, None);
+        let answer = session.negotiate(addr, offer, &tracks, None).unwrap();
+        assert!(answer.to_lowercase().contains(" h265/90000"), "{answer}");
+        assert_eq!(
+            answer.contains("a=extmap:6 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"),
+            matches!(direction, Direction::Watch),
+            "{answer}"
+        );
+        let reply = str0m::change::SdpAnswer::from_sdp_string(&answer).unwrap();
+        browser.sdp_api().accept_answer(pending, reply).unwrap();
+    }
+}
+
+#[test]
 fn h264_level_52_offer_negotiates_all_profiles_and_packetization_modes() {
     let mut config = str0m::RtcConfig::new()
         .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
@@ -1074,7 +1517,7 @@ fn h264_level_52_offer_negotiates_all_profiles_and_packetization_modes() {
         audio_source: None,
     }];
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut session = Session::new(1, 2, permit, None, &tracks, &offer.to_sdp_string(), None, None, None);
+    let mut session = Session::new(1, 2, permit, None, &tracks, &offer.to_sdp_string(), None, None);
     let answer = session.negotiate(addr, offer, &tracks, None).unwrap();
     for profile in ["640034", "4d0034", "42e034", "420034"] {
         for mode in [0, 1] {
@@ -1260,7 +1703,7 @@ fn quiet_estimate_survives_live_twcc_reports_but_not_silence() {
         audio_source: None,
     };
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut session = Session::new(1, 2, permit, None, &[watch], "", None, None, Some(20_000));
+    let mut session = Session::new(1, 2, permit, None, &[watch], "", None, Some(20_000));
     session.watched_video_tracks.push(1);
     let start = Instant::now();
     let estimate = Bitrate::kbps(8_000);
@@ -1315,7 +1758,7 @@ fn bwe_ignores_minor_twcc_jitter_and_discounts_only_real_congestion() {
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
     let mut session = Session::new(
         1, 2, permit, None,
-        std::slice::from_ref(&video_watch), "", None, None, Some(20_000),
+        std::slice::from_ref(&video_watch), "", None, Some(20_000),
     );
     session.watched_video_tracks.push(1);
     let emit = |s: &mut Session, kbps: u64| {
@@ -1372,7 +1815,7 @@ fn first_pli_bypass_enforces_one_second_floor_and_coalesces_rapid_repeats() {
     ];
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
     let mut session = Session::new(
-        1, 2, permit, None, &tracks, &offer.to_sdp_string(), None, Some(20_000), None,
+        1, 2, permit, None, &tracks, &offer.to_sdp_string(), None, None,
     );
     session.negotiate(addr, offer, &tracks, Some(20_000)).unwrap();
 
@@ -1403,16 +1846,16 @@ fn first_pli_bypass_enforces_one_second_floor_and_coalesces_rapid_repeats() {
     // Symmetric watch-side check: loss -> keyframe -> loss within 200 ms coalesces.
     let (kf_tx, mut kf_rx) = mpsc::channel(8);
     session.watch_control = Some(kf_tx);
-    session.want_keyframe(2, t0, true);
+    session.want_keyframe(2, t0, WatchRepair::OrderGap);
     assert_eq!(session.watch_kf_requests, 1);
     assert_eq!(kf_rx.try_recv().ok(), Some(2));
     // Clean keyframe arrives (`watch_kf_in_flight` cleared), then another loss 200 ms later.
     session.outgoing.get_mut(&2).unwrap().watch_kf_in_flight = false;
-    session.want_keyframe(2, t0 + Duration::from_millis(200), true);
+    session.want_keyframe(2, t0 + Duration::from_millis(200), WatchRepair::OrderGap);
     assert_eq!(session.watch_kf_requests, 1);
     assert!(kf_rx.try_recv().is_err());
     // After 1 s, the first-loss bypass fires again.
-    session.want_keyframe(2, t0 + Duration::from_secs(1), true);
+    session.want_keyframe(2, t0 + Duration::from_secs(1), WatchRepair::OrderGap);
     assert_eq!(session.watch_kf_requests, 2);
     assert_eq!(kf_rx.try_recv().ok(), Some(2));
 }
@@ -1613,7 +2056,7 @@ fn rate_aware_in_flight_slots_and_stream_metrics_work() {
 #[test]
 fn burst_loss_skips_duplicate_request_after_post_gap_keyframe_and_preserves_older_loss() {
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut session = Session::new(0, 2, permit, None, &[], "", None, None, None);
+    let mut session = Session::new(0, 2, permit, None, &[], "", None, None);
     let (control, mut requests) = mpsc::channel(10);
     session.watch_control = Some(control);
     session.bwe_enabled = true;
@@ -1803,18 +2246,52 @@ fn two_viewer_policy_adapts_after_transient_hold_protects_extreme_and_recovers()
 }
 
 #[test]
+fn shed_recovery_cooldown_starts_on_dispatch_only() {
+    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    let mut viewer = Session::new(1, 2, permit, None, &[], "", None, None);
+    viewer.outgoing.insert(21, video_outgoing(Mid::from("a")));
+    let (control, mut requests) = mpsc::channel(1);
+    viewer.watch_control = Some(control);
+    let now = Instant::now();
+    viewer.want_keyframe(21, now, WatchRepair::Browser);
+    viewer.outgoing.get_mut(&21).unwrap().shedding = true;
+    let attempt = |viewer: &mut Session, at| {
+        if viewer.outgoing[&21].recovery_due(at) {
+            viewer.want_keyframe(21, at, WatchRepair::Shed);
+        }
+    };
+    // The leg drained while the browser request was still coalescing.
+    attempt(&mut viewer, now + Duration::from_millis(80));
+    assert_eq!(viewer.outgoing[&21].last_shed_keyframe, None);
+    assert_eq!(viewer.watch_kf_requests, 1);
+    // The browser request still occupies the control queue after coalescing.
+    attempt(&mut viewer, now + KEYFRAME_COALESCE);
+    assert_eq!(viewer.outgoing[&21].last_shed_keyframe, None);
+    assert_eq!(requests.try_recv(), Ok(21));
+    let sent = now + KEYFRAME_COALESCE + HOUSEKEEPING;
+    attempt(&mut viewer, sent);
+    assert_eq!(requests.try_recv(), Ok(21));
+    assert_eq!(viewer.outgoing[&21].last_shed_keyframe, Some(sent));
+    attempt(&mut viewer, sent + SHED_KEYFRAME_INTERVAL - HOUSEKEEPING);
+    assert!(requests.try_recv().is_err());
+    attempt(&mut viewer, sent + SHED_KEYFRAME_INTERVAL);
+    assert_eq!(requests.try_recv(), Ok(21));
+    assert_eq!(viewer.watch_kf_requests, 3);
+}
+
+#[test]
 fn full_repair_channel_keeps_the_next_request_eligible() {
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut viewer = Session::new(1, 2, permit, None, &[], "", None, None, None);
+    let mut viewer = Session::new(1, 2, permit, None, &[], "", None, None);
     viewer.outgoing.insert(21, video_outgoing(Mid::from("a")));
     let (control, mut requests) = mpsc::channel(1);
     control.try_send(22).unwrap();
     viewer.watch_control = Some(control);
     let now = Instant::now();
-    viewer.want_keyframe(21, now, false);
+    viewer.want_keyframe(21, now, WatchRepair::Burst);
     assert_eq!(viewer.watch_kf_requests, 0);
     assert_eq!(requests.try_recv(), Ok(22));
-    viewer.want_keyframe(21, now, false);
+    viewer.want_keyframe(21, now, WatchRepair::Burst);
     assert_eq!(requests.try_recv(), Ok(21));
     assert_eq!(viewer.watch_kf_requests, 1);
 }
@@ -1824,7 +2301,7 @@ fn burst_loss_deduplicates_peer_and_post_repair_short_gaps_without_suppressing_n
     let shared: Arc<Mutex<TrackBwe>> = Arc::default();
     let make_viewer = |id: u64, created: Instant| {
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let mut session = Session::new(id, 2, permit, None, &[], "", None, None, None);
+        let mut session = Session::new(id, 2, permit, None, &[], "", None, None);
         session.created = created;
         session.last_input = created;
         session.bwe_enabled = true;
@@ -1980,7 +2457,6 @@ fn shedding_clears_stale_rtx_cache_on_entry_and_recovery_only() {
         &tracks,
         &offer.to_sdp_string(),
         None,
-        None,
         Some(12_000),
     );
     session.negotiate(addr, offer, &tracks, None).unwrap();
@@ -2079,7 +2555,6 @@ fn negotiated_video_watch() -> (Session, mpsc::Receiver<u8>, Instant) {
         &tracks,
         &offer.to_sdp_string(),
         None,
-        None,
         Some(12_000),
     );
     session.negotiate(addr, offer, &tracks, None).unwrap();
@@ -2101,6 +2576,47 @@ fn watch_frame(seq: u8, rtp_time: u32, keyframe: bool) -> DecodedMedia {
         sequence: seq,
         rtp_time,
         payload: Arc::from(&[0u8; 64][..]),
+    }
+}
+
+#[test]
+fn native_pressure_drains_once_and_accepts_an_early_independent_picture() {
+    for early in [false, true] {
+        let (mut s, mut requests, t0) = negotiated_video_watch();
+        let now = t0 + Duration::from_secs(3);
+        s.event(Event::EgressBitrateEstimate(BweKind::Twcc {
+            estimate: Bitrate::kbps(24_000),
+            can_probe: true,
+        }));
+        let mut b = TrackBwe::default();
+        b.note_relayed_grant((2, 21), 12_000, now);
+        b.update_viewer_at(2, &[21], s.id, 24_000, now);
+        b.native_hint((2, 21), now);
+        s.track_bwe = Some(Arc::new(Mutex::new(b)));
+        s.incoming_rate_kbps = Some(12_000);
+        s.incoming_rate_window_start = now - Duration::from_millis(300);
+        s.last_input = now - Duration::from_millis(50);
+        let Event::PeerStats(mut good) = watch_loss(s.last_input, 0.0) else { unreachable!() };
+        good.rtt = Some(Duration::from_millis(5));
+        s.event(Event::PeerStats(good));
+        s.send(watch_frame(0, 90_000, true), None, s.last_input);
+        s.received_input(now);
+        s.event(watch_loss(now, 0.12));
+        s.send(watch_frame(1, 91_500, false), None, now);
+        assert!(s.outgoing[&21].shedding);
+        assert_eq!(s.rtx_cache_resets, 1);
+        assert!(requests.try_recv().is_err());
+        s.outgoing.get_mut(&21).unwrap().inflight.clear();
+        if early {
+            s.send(watch_frame(2, 93_000, true), None, now + Duration::from_millis(50));
+            s.send(watch_frame(3, 94_500, false), None, now + Duration::from_millis(67));
+            assert!(!s.outgoing[&21].shedding);
+            assert!(requests.try_recv().is_err());
+        } else {
+            s.send(watch_frame(2, 93_000, false), None, now + Duration::from_millis(130));
+            assert_eq!(requests.try_recv(), Ok(21));
+            assert_eq!(s.rtx_cache_resets, 1);
+        }
     }
 }
 
@@ -2221,6 +2737,38 @@ fn repair_on_the_first_overdue_frame_obeys_the_same_backlog_budget() {
 }
 
 #[test]
+fn repaired_viewer_does_not_shed_every_gop_after_loss_clears() {
+    for (loss, rate, age, expect_shed) in [
+        (0.0, 3_900, 90, false),
+        (0.0046, 3_900, 90, false),
+        (0.0046, 2_000, 90, true),
+        (0.0046, 3_900, 125, true),
+        (0.02, 3_900, 90, true),
+        (0.0, 3_900, 125, true),
+        (0.0, 2_000, 90, true),
+        (0.1, 3_900, 90, true),
+    ] {
+        let (mut viewer, _requests, t0) = negotiated_video_watch();
+        viewer.send(watch_frame(0, 90_000, true), None, t0);
+        viewer.send(watch_frame(1, 91_500, false), None, t0 + Duration::from_millis(16));
+        viewer.event(watch_loss(t0 + Duration::from_millis(50), loss));
+        viewer.last_bwe_raw_kbps = Some(rate);
+        viewer.incoming_rate_kbps = Some(2_900);
+        let out = viewer.outgoing.get_mut(&21).unwrap();
+        out.last_shed_keyframe = Some(t0);
+        out.inflight.clear();
+        out.inflight.push_back(InflightFrame {
+            enqueued_at: t0 + Duration::from_millis(16),
+            rtp_time: 91_500,
+            keyframe: false,
+            bytes: 8_000,
+        });
+        viewer.send(watch_frame(2, 93_000, false), None, t0 + Duration::from_millis(16 + age));
+        assert_eq!(viewer.outgoing[&21].shedding, expect_shed);
+    }
+}
+
+#[test]
 fn keyframe_arriving_just_after_shed_onset_ends_the_stall_without_a_new_request() {
     let (mut session, mut requests, t0) = negotiated_video_watch();
     let at = |ms| t0 + Duration::from_millis(ms);
@@ -2270,6 +2818,57 @@ fn keyframe_arriving_just_after_shed_onset_ends_the_stall_without_a_new_request(
     session.outgoing.get_mut(&21).unwrap().inflight.clear();
     session.send(watch_frame(7, 100_500, false), None, at(212));
     assert_eq!(requests.try_recv(), Ok(21));
+}
+
+#[test]
+fn owner_queue_peak_survives_drain_and_resets_per_interval() {
+    let (mut session, _requests, t0) = negotiated_video_watch();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    session.send(watch_frame(0, 90_000, true), None, t0);
+    session.send(watch_frame(1, 91_500, false), None, at(16));
+    let out = session.outgoing.get_mut(&21).unwrap();
+    out.inflight.clear();
+    out.inflight.push_back(InflightFrame {
+        enqueued_at: at(16),
+        rtp_time: 91_500,
+        keyframe: false,
+        bytes: 25_000,
+    });
+    session.send(watch_frame(2, 93_000, false), None, at(160));
+    let out = session.outgoing.get_mut(&21).unwrap();
+    out.inflight.clear();
+    out.sample.discarded = 7;
+    let drained = out.take_queue_sample(at(1_000), 12_000);
+    assert_eq!((drained.queue_ms, drained.peak_queue_ms), (0, 144));
+    let clear = out.take_queue_sample(at(2_000), 12_000);
+    assert_eq!((clear.queue_ms, clear.peak_queue_ms, clear.discarded), (0, 0, 7));
+}
+
+#[tokio::test]
+async fn owner_queue_timer_tracks_aging_without_a_new_frame() {
+    static METRICS: std::sync::OnceLock<crate::health::StreamMetrics> = std::sync::OnceLock::new();
+    let metrics = METRICS.get_or_init(Default::default);
+    let (mut session, _requests, t0) = negotiated_video_watch();
+    session.metrics = Some(metrics);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let config = RtcConfig::new(addr, addr);
+    // Keep the pacer idle until the sample and simulate an outstanding
+    // delta which no further publisher frame arrives to measure.
+    let mut now = t0 + Duration::from_millis(1_100);
+    session.next = now + Duration::from_secs(1);
+    session.outgoing.get_mut(&21).unwrap().inflight.push_back(InflightFrame {
+        enqueued_at: t0 + Duration::from_millis(950),
+        rtp_time: 91_500,
+        keyframe: false,
+        bytes: 25_000,
+    });
+    assert!(session.pump(&socket, &config, &Mutex::new(TrackBwe::default()), &mut now, true));
+    let rows = metrics.recent(10_000);
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].queue_ms, rows[0].peak_queue_ms), (150, 150));
+    assert_eq!(metrics.snapshot().max_queue_delay_ms, 150);
+    assert_eq!(session.max_queue_delay_ms, 150);
 }
 
 #[test]

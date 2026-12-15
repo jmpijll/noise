@@ -43,6 +43,9 @@ const CHANNEL: i64 = accounts::GENERAL_VOICE;
 
 #[path = "support/host_basics.rs"]
 mod host_basics;
+#[cfg(all(windows, feature = "native-nvidia", feature = "windows-capture"))]
+#[path = "support/native_switch.rs"]
+mod native_switch;
 use host_basics::{bounded, hour_from_now, random_secret};
 
 struct Host {
@@ -2148,7 +2151,9 @@ async fn four_k_reordered_keyframe_passes_video_reordering_buffer() -> Result<()
             }
         });
         timeout(WAIT, connected.wait_for(|c| *c)).await??;
-        let expected_size = 460_000usize; // ~400 RTP packets (> old REORDERING_VIDEO = 256)
+        // The receive reorder limit counts complete segments, not the
+        // roughly 400 individual packets which make up this one picture.
+        let expected_size = 460_000usize;
         let mut intact = 0usize;
         for i in 0..3u16 {
             let kf = make_vp8(i, expected_size);
@@ -2173,4 +2178,88 @@ async fn four_k_reordered_keyframe_passes_video_reordering_buffer() -> Result<()
         Ok(())
     })
     .await
+}
+
+/// Fully headless. No window, desktop, microphone or outside host is used.
+#[cfg(all(windows, feature = "native-nvidia"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires H.264 and HEVC NVENC, plus ffmpeg"]
+async fn native_h26x_through_gateway_decodes_after_format_update() -> Result<()> {
+    use noise_relay::{
+        client::{Login, publish::{VideoPublisher, VideoColor, VideoFormat}},
+        native_video::encoder::{Encoder, EncoderConfig, NativeCodec},
+    };
+    use std::{io::Write, process::{Command, Stdio}};
+    bounded(async {
+        let host = Host::start_with(Some(25_000)).await?;
+        let gateway = host.gateway(|c| c.video_budget_kbps = Some(25_000)).await?;
+        let viewer = host.member("Viewer").await?;
+        let login = Login {
+            pin: noise_relay::invite::format_pin(&identity::fingerprint(&host.dir.join("client"))?),
+            session: host.member("Sender").await?,
+            address: host.addr.to_string(),
+            invite_hash: String::new(),
+            transport: transport::NativeTransport::Udp,
+        };
+        for (track, codec) in [(21, NativeCodec::H264), (22, NativeCodec::Hevc)] {
+            let initial = VideoFormat { width: 320, height: 180, fps: 30, color: VideoColor::Sdr };
+            let publisher = VideoPublisher::join_video(
+                &login, CHANNEL, track, initial, true, None, codec.media(),
+            ).await?;
+            let generation = publisher.publication().context("missing format generation")?.generation;
+            assert!(publisher.fps_updates);
+            // Host::gateway runs separately from product::serve, so no
+            // in-process viewer feedback is advertised in this fixture.
+            assert!(!publisher.viewer_feedback);
+            assert!(!publisher.adaptive_viewer_feedback);
+            assert_eq!(noise_relay::control::video_target(&publisher.connection, 3000).await?, 0);
+            publisher.update_format(VideoFormat { width: 640, height: 360, fps: 60, ..initial }).await?;
+            let mut cfg = str0m_config().clear_codecs();
+            if codec == NativeCodec::H264 {
+                cfg.codec_config().add_h264(114.into(), Some(115.into()), true, 0x640034);
+            } else {
+                cfg = cfg.enable_h265(true);
+            }
+            let (mut receiver, _) = browser_with_config(
+                &gateway, &viewer, &[(Direction::Watch, Kind::Video, track)],
+                Some(codec.media()), &[(track, generation)], cfg,
+            ).await?;
+            receiver.wait_connected().await?;
+            let frames = {
+                let config = EncoderConfig { width: 640, height: 360, fps: 60, kbps: 3000, gop: 60 };
+                let mut encoder = Encoder::new_sdr(config, codec)?;
+                let mut pixels = vec![128; config.nv12_len()];
+                let mut frames = vec![];
+                for i in 0..10 {
+                    for (n, p) in pixels[..640 * 360].iter_mut().enumerate() {
+                        *p = 16 + ((n / 640 + n % 640 + i * 4) % 220) as u8;
+                    }
+                    let data = encoder.encode(&pixels, i == 4)?;
+                    if i >= 4 { frames.push((data, encoder.last_keyframe())); }
+                }
+                frames
+            };
+            for (i, (data, key)) in frames.iter().enumerate() {
+                publisher.send_frame(i as u8, 90000 + i as u32 * 1500, *key, data,
+                    tokio::time::Instant::now() + WAIT).await?;
+                sleep(Duration::from_millis(17)).await;
+            }
+            let mid = receiver.mids[0];
+            let seen = collect(&mut receiver, |s| s.get(&mid).is_some_and(|f| f.len() == 6)).await;
+            let data = seen.get(&mid).context("no received video")?.concat();
+            let fmt = if codec == NativeCodec::H264 { "h264" } else { "hevc" };
+            let mut decoder = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-xerror", "-threads", "1",
+                    "-f", fmt, "-i", "pipe:0", "-f", "framehash", "pipe:1"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+            decoder.stdin.take().unwrap().write_all(&data)?;
+            let output = decoder.wait_with_output()?;
+            assert!(output.status.success(), "{fmt} decode failed");
+            let hashes = String::from_utf8(output.stdout)?;
+            assert_eq!(hashes.lines().filter(|l| !l.starts_with('#')).count(), 6, "{fmt}");
+            receiver.close.notify_one();
+            publisher.connection.close(0u32.into(), b"done");
+        }
+        Ok(())
+    }).await
 }

@@ -7,9 +7,13 @@ import { uploadSoundboardClip, formatDuration, unconfirmedWrite } from './extras
 import { mountKeybinds } from './keybinds.mjs';
 import { mountHealth, initReachability } from './health.mjs';
 import { safeHref } from './chat.mjs';
+import { hasStreamingBridge } from './streaming.mjs';
 const $ = (id) => document.getElementById(id);
-const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, interactionSounds: true, fps: 60, bitrate: 0, audio: true, resolution: 2160, codec: 'auto', nativeGpu: true };
+const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, interactionSounds: true, fps: 60, bitrate: 0, audio: true, streamReports: true, resolution: 2160, codec: 'auto', nativeGpu: true };
 const prefsKey = 'noise.web.media.v1';
+// An older tab can rewrite the whole media preferences object on any
+// volume change. Keep an explicit reporting choice independent of that blob.
+const reportsKey = 'noise.web.stream-reports.v1';
 // A save's message once the page has tried to refresh: the write succeeded
 // either way, but a busy host may have delayed the refresh or answered only
 // part of it (the roster or a room kept its last state).
@@ -46,7 +50,7 @@ export const DESKTOP_KEYS_STORE = 'noise.desktop.globalKeys.v1';
 // The Windows installer: this server's own copy when it serves one
 // (`/download/manifest.json`, NOISE_DOWNLOADS_DIR), else the matching GitHub
 // release. Looked up once per page.
-export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Setup.exe';
+export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe';
 let windowsSetup = null;
 export function windowsDownload() {
   windowsSetup ??= fetch('/download/manifest.json', { cache: 'no-cache' })
@@ -89,6 +93,11 @@ function loadPrefs() {
   if ([720, 1080, 1440, 2160].includes(prefs?.resolution)) result.resolution = prefs.resolution;
   if (['auto', 'av1', 'h265', 'h264', 'vp9', 'vp8'].includes(prefs?.codec)) result.codec = prefs.codec;
   if (typeof prefs?.nativeGpu === 'boolean') result.nativeGpu = prefs.nativeGpu;
+  try {
+    const choice = localStorage.getItem(reportsKey);
+    result.streamReports = choice == null ? prefs?.streamReports !== false : choice === 'on';
+    if (choice == null && !result.streamReports) localStorage.setItem(reportsKey, 'off');
+  } catch { result.streamReports = false; }
   if (typeof prefs?.audio === 'boolean') result.audio = prefs.audio;
   result.autoFallback = prefs?.autoFallback === true;
   result.joinMode = ['mic','listen','setup'].includes(prefs?.joinMode) ? prefs.joinMode : 'mic';
@@ -1286,6 +1295,22 @@ export class Settings {
   // ------------------------------------------------------------ other device settings: toasts and pages
   bindPrefs(on, media) {
     const signal = this.life.signal;
+    const reflectReports = enabled => {
+      this.prefs.streamReports = enabled;
+      $('stream-reports').checked = enabled;
+      if (!enabled) media.reportQuality?.reset?.();
+    };
+    window.addEventListener('storage', event => {
+      if (event.key !== reportsKey && event.key !== prefsKey && event.key !== null) return;
+      // Re-read the current value in case several events arrived together.
+      // Clearing storage is not an explicit request to resume an active call.
+      if (event.key === null || (event.key === reportsKey && event.newValue == null)) {
+        reflectReports(false);
+      } else {
+        const enabled = loadPrefs().streamReports;
+        if (!enabled || event.key === reportsKey) reflectReports(enabled);
+      }
+    }, {signal});
     const volumeReadouts = {
       'voice-volume': ['voice-volume-label', 'Voice volume'],
       'game-volume': ['game-volume-label', 'Game audio volume'],
@@ -1293,7 +1318,7 @@ export class Settings {
     };
     const toasts = {
       'voice-volume': 'Voice volume', 'game-volume': 'Game audio volume', 'soundboard-volume': 'Soundboard volume', 'prefs-chimes': 'Voice sounds', 'interaction-sounds': 'Interaction sounds',
-      'share-fps': 'Frame rate', 'share-bitrate': 'Maximum bitrate', 'share-resolution': 'Resolution', 'share-codec': 'Video codec', 'share-audio': 'Include source audio', 'share-native-gpu': 'Native GPU capture',
+      'share-fps': 'Frame rate', 'share-bitrate': 'Maximum bitrate', 'share-resolution': 'Resolution', 'share-codec': 'Video codec', 'share-audio': 'Include source audio', 'stream-reports': 'Stream diagnostics', 'share-native-gpu': 'Native GPU capture',
     };
     const describe = (el) => el.type === 'checkbox' ? (el.checked ? 'On' : 'Off') : el.tagName === 'SELECT' ? el.selectedOptions[0]?.textContent : el.value + '%';
     const updateVolumeReadout = (id, value) => {
@@ -1305,7 +1330,7 @@ export class Settings {
       if (out) out.textContent = value + '%';
       syncRangeFill($(id));
     };
-    for (const [id, key] of Object.entries({ 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'interaction-sounds': 'interactionSounds', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio', 'share-native-gpu': 'nativeGpu' })) {
+    for (const [id, key] of Object.entries({ 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'interaction-sounds': 'interactionSounds', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio', 'stream-reports': 'streamReports', 'share-native-gpu': 'nativeGpu' })) {
       const el = $(id);
       if (!el) continue;
       if (el.getAttribute('role') === 'radiogroup') {
@@ -1322,12 +1347,23 @@ export class Settings {
       updateVolumeReadout(id, el.value);
       const applyPref = () => {
         this.prefs[key] = (el.type === 'checkbox') ? el.checked : key === 'codec' ? el.value : Number(el.value);
+        if (key === 'streamReports') {
+          reflectReports(el.checked);
+          try { localStorage.setItem(reportsKey, el.checked ? 'on' : 'off'); }
+          catch {
+            reflectReports(false);
+            this.toast('Diagnostics are off for this tab. The browser could not save the setting.', 'err');
+            return false;
+          }
+        }
         try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); } catch {}
         updateVolumeReadout(id, el.value);
         media.setVolumes(this.prefs);
       };
-      on(id, 'input', applyPref);
-      on(id, 'change', () => { applyPref(); if (toasts[id]) this.toast(toasts[id] + ': ' + describe(el)); });
+      if (key !== 'streamReports') on(id, 'input', applyPref);
+      on(id, 'change', () => {
+        if (applyPref() !== false && toasts[id]) this.toast(toasts[id] + ': ' + describe(el));
+      });
     }
     // Appearance (themes.js owns the storage and the page; the toast confirms it).
     on('theme-library', 'change', (e) => { const name = e.target.closest('.theme-card')?.querySelector('b, strong, h4, span')?.textContent?.trim(); this.toast('Theme: ' + (name || e.target.value)); });
@@ -2043,6 +2079,14 @@ export class Settings {
       localStorage.setItem(DESKTOP_KEYS_STORE, JSON.stringify({ globalHotkeys: d.globalHotkeys !== false, muteVk: d.muteVk, muteMods: d.muteMods, deafenVk: d.deafenVk, deafenMods: d.deafenMods }));
     } catch {}
     $('share-native-gpu').parentElement.hidden = this.desktop.nativeShareAvailable !== true;
+    const nativeStatus = $('share-native-status');
+    const encoders = this.desktop.streaming?.codecs;
+    nativeStatus.hidden = this.desktop.nativeShareAvailable !== true;
+    nativeStatus.textContent = !hasStreamingBridge(window.__noiseDesktop, this.desktop)
+      ? 'This Windows client needs an update for native capture.'
+      : encoders?.length
+      ? 'Available at startup · ' + encoders.map(c => c.toUpperCase()).join(', ')
+      : 'No usable NVIDIA encoder detected at startup. Noise will use browser capture.';
     for (const input of document.querySelectorAll('[data-desktop-pref]')) {
       const value = this.desktop[input.dataset.desktopPref];
       if (typeof value === 'boolean') input.checked = value;

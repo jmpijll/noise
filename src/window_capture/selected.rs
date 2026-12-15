@@ -448,6 +448,15 @@ impl SelectedCapture {
         &self,
         config: crate::native_video::encoder::EncoderConfig,
     ) -> Result<SelectedEncoder> {
+        self.scaled_encoder_for(config, crate::native_video::encoder::NativeCodec::Av1)
+    }
+
+    #[cfg(feature = "native-nvidia")]
+    pub(super) fn scaled_encoder_for(
+        &self,
+        config: crate::native_video::encoder::EncoderConfig,
+        codec: crate::native_video::encoder::NativeCodec,
+    ) -> Result<SelectedEncoder> {
         let (w, h) = self.size();
         let (fw, fh) = self.encoder_size()?;
         ensure!(
@@ -463,7 +472,7 @@ impl SelectedCapture {
                 (config.width, config.height),
                 self.pixels,
             )?,
-            inner: super::CaptureEncoder::new(&self.device, &self.context, config, self.pixels)?,
+            inner: super::CaptureEncoder::with_codec(&self.device, &self.context, config, self.pixels, codec)?,
         })
     }
 

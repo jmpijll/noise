@@ -180,7 +180,8 @@ function canvas(w, h, bg) {
 // Initials avatars (32 × 32 RGBA), drawn once per seed in headless Chromium
 // with the client's own Figtree, so they read as clean bold initials.
 async function initialsAvatars(h, list) {
-  const launching = launchBrowser({ label: 'dev-ui-avatars', disableGpu: true, profileRoot: h.profiles });
+  // The media peers may target a specific GPU. Seed artwork always uses software.
+  const launching = launchBrowser({ label: 'dev-ui-avatars', disableGpu: true, adapter: null, profileRoot: h.profiles });
   h.launching.add(launching);
   let b;
   try { b = await launching; } finally { h.launching.delete(launching); }
@@ -1030,6 +1031,7 @@ export async function startDevUi(options = {}) {
     const httpPort = await pickFreeTcpPort('127.0.0.1');
     const rtcIp = pickLocalRtcIp(opt.rtcIp);
     const rtcPort = await pickFreeUdpPort(rtcIp);
+    h.localRtc = {ip:rtcIp, port:rtcPort};
     h.hostBase = upstream = 'http://127.0.0.1:' + httpPort;
     live();
     exec('init', state);
@@ -1039,41 +1041,55 @@ export async function startDevUi(options = {}) {
     const env = { ...process.env };
     for (const k in env) if (k.startsWith('NOISE_')) delete env[k];
     const logFile = path.join(tmp, 'host.log');
-    const logFd = fs.openSync(logFile, 'a');
-    child = spawn(binary, ['host', state, '127.0.0.1:0'], {
-      windowsHide: true,
-      stdio: ['ignore', logFd, logFd],
-      env: {
-        ...env,
-        NOISE_WEB_HTTP_ADDR: '127.0.0.1:' + httpPort,
-        NOISE_WEB_ORIGINS: [...origins, h.hostBase].join(','),
-        NOISE_RTC_ADDR: rtcIp + ':' + rtcPort,
-        // The host's own /client/ page then carries the test-hooks mark
-        // (the proxy's copy from src/browser never does).
-        ...(opt.testHooks ? { NOISE_WEB_TEST_HOOKS: '1' } : {}),
-        ...(h.demo ? DEMO.health.env : {}),
-        // The voice/streaming fixtures layer over a stock host, so turn the
-        // host's own default-on flags off when running those fixtures.
-        ...(['voice', 'streaming'].includes(opt.fixture)
-          ? { NOISE_VOICE_PREVIEW: '0', NOISE_STREAMING_V1: '0' }
+    const hostEnv = {
+      ...env,
+      NOISE_WEB_HTTP_ADDR: '127.0.0.1:' + httpPort,
+      NOISE_WEB_ORIGINS: [...origins, h.hostBase].join(','),
+      NOISE_RTC_ADDR: rtcIp + ':' + rtcPort,
+      // The host's own /client/ page then carries the test-hooks mark
+      // (the proxy's copy from src/browser never does).
+      ...(opt.testHooks ? { NOISE_WEB_TEST_HOOKS: '1' } : {}),
+      ...(h.demo ? DEMO.health.env : {}),
+      // The voice/streaming fixtures layer over a stock host, so turn the
+      // host's own default-on flags off when running those fixtures.
+      ...(['voice', 'streaming'].includes(opt.fixture)
+        ? { NOISE_VOICE_PREVIEW: '0', NOISE_STREAMING_V1: '0' }
+        : {}),
+      ...(opt.preview === 'host' ? { NOISE_VOICE_PREVIEW: '1' } : {}),
+      // The fixture's forwarding budget (decimal payload kbps).
+      ...(opt.streaming === 'host'
+        ? { NOISE_STREAMING_V1: '1', NOISE_VIDEO_BUDGET_KBPS: '81000' }
+        : opt.preview === 'host'
+          ? { NOISE_STREAMING_V1: '0' }
           : {}),
-        ...(opt.preview === 'host' ? { NOISE_VOICE_PREVIEW: '1' } : {}),
-        // The fixture's forwarding budget (decimal payload kbps).
-        ...(opt.streaming === 'host'
-          ? { NOISE_STREAMING_V1: '1', NOISE_VIDEO_BUDGET_KBPS: '81000' }
-          : opt.preview === 'host'
-            ? { NOISE_STREAMING_V1: '0' }
-            : {}),
-        ...opt.env,
-      },
-    });
-    fs.closeSync(logFd);
-    h.child = child;
+      ...opt.env,
+    };
     h.logFile = logFile;
-    await until('host health (see ' + logFile + ')', async () => {
-      if (child.exitCode !== null) throw Error('host exited with ' + child.exitCode);
-      return (await fetch(h.hostBase + '/health')).ok;
-    }, 20000);
+    async function launchHost() {
+      live();
+      const logFd = fs.openSync(logFile, 'a');
+      try {
+        child = h.child = spawn(binary, ['host', state, '127.0.0.1:0'], {
+          windowsHide: true, stdio: ['ignore', logFd, logFd], env: hostEnv,
+        });
+      } finally {
+        fs.closeSync(logFd);
+      }
+      await until('host health (see ' + logFile + ')', async () => {
+        if (child.exitCode !== null) throw Error('host exited with ' + child.exitCode);
+        return (await fetch(h.hostBase + '/health')).ok;
+      }, 20000);
+    }
+    await launchHost();
+    // Test-only crash/restart of this harness's own temporary host. Keep
+    // its database and origin but leave all in-memory media state behind.
+    if (opt.allowHostRestart) h.restartHost = async () => {
+      live();
+      const done = once(child, 'exit');
+      if (!child.kill()) throw Error('Failed to stop disposable host');
+      await done;
+      await launchHost();
+    };
 
     const upstreamApi = async (who, area, command) => {
       live();

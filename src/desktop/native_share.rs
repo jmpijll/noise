@@ -470,13 +470,14 @@ fn interpret_caps_probe(
 
 /// Ask the helper what this machine can encode (an NVENC session test, no
 /// capture). `None` when the helper is missing or the GPU cannot.
-pub(super) fn probe_caps() -> Option<Caps> {
+pub(super) fn probe_caps(adapter: mpsc::Sender<Option<(i32, u32)>>) -> Option<Caps> {
     let Some(path) = helper() else {
         super::log::line("probe", "share-caps skipped: noise-probe.exe is missing");
         return None;
     };
     let mut child = match Command::new(path)
         .arg("share-caps")
+        .arg("--webview-adapter")
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -495,8 +496,7 @@ pub(super) fn probe_caps() -> Option<Caps> {
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let mut line = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut line);
+        let line = read_probe(BufReader::new(stdout), adapter);
         let _ = tx.send(line);
     });
     let line = rx.recv_timeout(Duration::from_secs(8)).ok();
@@ -518,6 +518,22 @@ pub(super) fn probe_caps() -> Option<Caps> {
             None
         }
     }
+}
+
+// Keep a single-line caps response from an older helper intact. Accept
+// only two integers from the extra line, never arbitrary browser flags.
+pub(super) fn read_probe(
+    mut reader: impl BufRead,
+    adapter: mpsc::Sender<Option<(i32, u32)>>,
+) -> String {
+    let mut line = String::new();
+    let _ = reader.read_line(&mut line);
+    if let Some(value) = line.strip_prefix("webview-adapter ") {
+        let _ = adapter.send(serde_json::from_str(value.trim()).ok());
+        line.clear();
+        let _ = reader.read_line(&mut line);
+    }
+    line
 }
 
 /// Write a native share's committed title and target to the active host

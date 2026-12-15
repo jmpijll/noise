@@ -26,11 +26,16 @@ try {
     }
     if ($Suite -ne 'Unit') {
         Invoke-NoiseNodeCheck @('scripts/test-rc10-ui.mjs',$server)
+        Invoke-NoiseNodeCheck @('scripts/browser/chat-attachments.mjs',$server)
+        Invoke-NoiseNodeCheck @('scripts/browser/voice-transfer.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/password-and-offline-invites.mjs')
         Invoke-NoiseNodeCheck @('scripts/test-browser-offline.mjs',$server)
         Invoke-NoiseNodeCheck @('scripts/test-web-rooms.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/test-soundboard-burst.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/test-browser-media.mjs','--server-bin',$server,'--browser','auto')
+        Invoke-NoiseNodeCheck @('scripts/browser/stream-quality.mjs')
+        Invoke-NoiseNodeCheck @('scripts/browser/stream-quality.mjs','--bridge')
+        Invoke-NoiseNodeCheck @('scripts/browser/stream-quality.mjs','--lifecycle')
         Invoke-NoiseNodeCheck @('scripts/browser/web-stream-throughput.mjs')
         Invoke-NoiseNodeCheck @('scripts/browser/web-stream-throughput.mjs','--motion-recovery')
     }

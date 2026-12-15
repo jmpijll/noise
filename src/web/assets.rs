@@ -18,6 +18,8 @@ pub(super) const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/client/search.mjs", "text/javascript", include_bytes!("../browser/search.mjs")),
     ("/client/context-window.mjs", "text/javascript", include_bytes!("../browser/context-window.mjs")),
     ("/client/threads.mjs", "text/javascript", include_bytes!("../browser/threads.mjs")),
+    ("/client/chat-video.mjs", "text/javascript", include_bytes!("../browser/chat-video.mjs")),
+    ("/client/vendor/mediabunny.min.mjs", "text/javascript", include_bytes!("../browser/vendor/mediabunny.min.mjs")),
     ("/client/attachments.mjs", "text/javascript", include_bytes!("../browser/attachments.mjs")),
     ("/client/emoji-data.mjs", "text/javascript", include_bytes!("../browser/emoji-data.mjs")),
     ("/client/room-media.mjs", "text/javascript", include_bytes!("../browser/room-media.mjs")),
@@ -41,6 +43,7 @@ pub(super) const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/client/voice-preview.mjs", "text/javascript", include_bytes!("../browser/voice-preview.mjs")),
     ("/client/screen-share.mjs", "text/javascript", include_bytes!("../browser/screen-share.mjs")),
     ("/client/streaming.mjs", "text/javascript", include_bytes!("../browser/streaming.mjs")),
+    ("/client/stream-quality.mjs", "text/javascript", include_bytes!("../browser/stream-quality.mjs")),
     ("/client/invites.mjs", "text/javascript", include_bytes!("../browser/invites.mjs")),
     ("/client/invite-page.mjs", "text/javascript", include_bytes!("../browser/invite-page.mjs")),
     ("/client/settings.mjs", "text/javascript", include_bytes!("../browser/settings.mjs")),
@@ -169,7 +172,7 @@ pub(super) const BUILD_META: &str = r#"<meta name="noise-build" content="">"#;
 /// model without permitting JavaScript `eval`.
 /// `frame-src` admits only the Windows app's bundled source picker and
 /// preview frames (`src/desktop/frames.rs`), an origin no browser resolves.
-pub(super) const CLIENT_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' {fallback}; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob: https:; connect-src 'self'; manifest-src 'self'; frame-src https://picker.noise.invalid; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+pub(super) const CLIENT_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' {fallback}; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob: https:; media-src blob:; connect-src 'self'; manifest-src 'self'; frame-src https://picker.noise.invalid; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 /// This host's build of the client (UX work package 13).
 pub(super) struct Build {

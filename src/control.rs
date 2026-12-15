@@ -57,9 +57,19 @@ pub async fn video_target(connection: &Connection, requested_kbps: u32) -> Resul
 /// Advisory browser downlink estimate for the calling publisher's track.
 /// Zero on the wire means no fresh estimate. This never changes the grant.
 pub async fn viewer_hint(connection: &Connection) -> Result<Option<u32>> {
+    read_hint(connection, &[VIEWER_HINT]).await
+}
+
+/// Only a sender that will apply an early rate cut may opt in. Send this
+/// form only when the host advertised adaptive_viewer_feedback at join.
+pub async fn adaptive_viewer_hint(connection: &Connection) -> Result<Option<u32>> {
+    read_hint(connection, &[VIEWER_HINT, 1]).await
+}
+
+async fn read_hint(connection: &Connection, message: &[u8]) -> Result<Option<u32>> {
     timeout(IO_TIMEOUT, async {
         let (mut tx, mut rx) = connection.open_bi().await?;
-        tx.write_all(&[VIEWER_HINT]).await?;
+        tx.write_all(message).await?;
         tx.finish()?;
         let bytes = rx.read_to_end(4).await?;
         let kbps = u32::from_be_bytes(bytes.as_slice().try_into()?);

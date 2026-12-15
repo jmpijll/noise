@@ -23,11 +23,11 @@ use super::{
 use crate::{
     client::{
         Login,
-        publish::{Av1Publisher, VideoColor, VideoFormat},
+        publish::{VideoPublisher, VideoColor, VideoFormat},
         uplink::Uplink,
     },
     control, frame,
-    native_video::encoder::{EncodedRate, EncoderConfig},
+    native_video::encoder::{EncodedRate, EncoderConfig, NativeCodec},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -142,6 +142,7 @@ pub struct LiveLink {
 
 /// How a share starts and what may change while it is live.
 pub struct LiveOptions {
+    pub codec: NativeCodec,
     /// Frame rate and bitrate must equal the [`ShareSettings`]; the rate
     /// mode replaces [`ShareRateControl::mode`].
     pub video: LiveVideo,
@@ -221,6 +222,7 @@ impl SelectedSource {
             maintain_fps: true,
         };
         let live = LiveOptions {
+            codec: NativeCodec::Av1,
             video,
             link: None,
             preview: false,
@@ -260,7 +262,11 @@ impl SelectedSource {
             return Ok(report);
         }
         let format = video_format(self.size()?, &live.video, settings.color)?;
-        let join = Av1Publisher::join_with_lane(login, channel, track, format, true, live.audio_lane);
+        ensure!(live.codec == NativeCodec::Av1 || matches!(settings.color, CaptureColor::Sdr),
+            "HDR capture requires AV1");
+        let join = VideoPublisher::join_video(
+            login, channel, track, format, true, live.audio_lane, live.codec.media(),
+        );
         let publisher = tokio::select! {
             _ = stop.wait_for(|v| *v) => return Ok(report),
             joined = join => Arc::new(joined?),
@@ -281,7 +287,7 @@ impl SelectedSource {
         let mut controls = JoinSet::new();
         let (hint_tx, mut hint_rx) = watch::channel(None);
         if publisher.viewer_feedback {
-            controls.spawn(downstream(publisher.clone(), hint_tx, grant_rx.clone()));
+            controls.spawn(downstream(publisher.clone(), hint_tx, grant_rx.clone(), wanted.clone()));
         }
         controls.spawn(feedback(
             publisher.clone(),
@@ -292,6 +298,7 @@ impl SelectedSource {
         let (tx, mut rx) = mpsc::channel(2);
         let switch_events = live.link.as_ref().map(|l| l.events.clone());
         let worker = Worker {
+            codec: live.codec,
             source: self.clone(),
             color: settings.color,
             video: live.video,
@@ -394,7 +401,7 @@ impl SelectedSource {
                             None => break,
                         };
                         if unit.keyframe {
-                            recovery.pending = None;
+                            recovery.on_keyframe();
                         }
                         let publisher = publisher.clone();
                         let started = Instant::now();
@@ -446,6 +453,12 @@ pub struct ViewerRecovery {
 }
 
 impl ViewerRecovery {
+    /// An independent keyframe can satisfy a pending refresh before its
+    /// timer expires. Preserve the cooldown on requests already sent.
+    pub fn on_keyframe(&mut self) {
+        self.pending = None;
+    }
+
     pub fn request(&mut self, now: Instant, mode: ShareRateMode, status: ShareRateStatus) -> bool {
         let active = mode == ShareRateMode::Auto && status.effective_kbps > 0;
         let old = std::mem::replace(&mut self.previous, active.then_some(status));
@@ -499,6 +512,28 @@ pub struct Downstream {
 
 impl Downstream {
     pub const POLL: Duration = Duration::from_millis(125);
+
+    /// With a full high-rate grant and live viewer headroom, a single
+    /// 125 ms poll gap can fill a short downlink queue. Poll sooner only
+    /// while unconstrained, keeping normal recovery and idle cadence.
+    pub fn poll_delay(&self, hint: Option<u32>, grant: u32, elapsed: Duration) -> Duration {
+        // Count time spent waiting for QUIC against the base interval.
+        // On a slow uplink a "fast" poll must never delay the next read.
+        let remaining = Self::POLL.saturating_sub(elapsed);
+        if self.fast_poll(hint, grant) {
+            remaining.min(Duration::from_millis(50))
+        } else {
+            remaining
+        }
+    }
+
+    fn fast_poll(&self, hint: Option<u32>, grant: u32) -> bool {
+        self.needs_confirmation(hint, grant)
+            || (grant >= 6_000
+                && self.constrained.is_none()
+                && self.ceiling.is_some_and(|kbps| kbps >= grant)
+                && hint.is_some_and(|kbps| kbps >= grant))
+    }
 
     /// Recheck a meaningful loss of capacity once, without increasing the
     /// steady polling rate or acting on an unconfirmed drop.
@@ -634,24 +669,65 @@ impl Downstream {
 }
 
 async fn downstream(
-    p: Arc<Av1Publisher>,
+    p: Arc<VideoPublisher>,
     hints: watch::Sender<Option<u32>>,
     grant: watch::Receiver<u32>,
+    wanted: watch::Receiver<Wanted>,
+) -> Result<()> {
+    poll_viewer_hints(hints, grant, wanted, move |mode| {
+        let p = p.clone();
+        async move {
+            if mode == ShareRateMode::Auto && p.adaptive_viewer_feedback {
+                control::adaptive_viewer_hint(&p.connection).await
+            } else {
+                control::viewer_hint(&p.connection).await
+            }
+        }
+    }).await
+}
+
+async fn poll_viewer_hints<F: Future<Output = Result<Option<u32>>> + Send>(
+    hints: watch::Sender<Option<u32>>,
+    grant: watch::Receiver<u32>,
+    mut wanted: watch::Receiver<Wanted>,
+    query: impl Fn(ShareRateMode) -> F,
 ) -> Result<()> {
     let mut filter = Downstream::default();
-    let mut tick = tokio::time::interval(Downstream::POLL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut mode = wanted.borrow_and_update().mode;
+    let mut open = true;
+    let mut due = Instant::now();
     loop {
-        tick.tick().await;
-        // A missing hint cannot interrupt the independent, authoritative
-        // host grant and keyframe subscription.
-        let Ok(hint) = control::viewer_hint(&p.connection).await else {
+        // A mode change cancels even a stalled response. Manual still
+        // refreshes the gateway's probe headroom, without applying hints.
+        let (started, result) = tokio::select! {
+            biased;
+            changed = wanted.changed(), if open => {
+                open = changed.is_ok();
+                let next = wanted.borrow_and_update().mode;
+                if next != mode {
+                    mode = next;
+                    filter = Downstream::default();
+                    hints.send_if_modified(|previous| previous.take().is_some());
+                }
+                due = Instant::now();
+                continue;
+            }
+            response = async {
+                tokio::time::sleep_until(due).await;
+                let started = Instant::now();
+                (started, query(mode).await)
+            } => response,
+        };
+        if mode == ShareRateMode::Manual {
+            due = Instant::now() + Duration::from_secs(1);
+            continue;
+        }
+        let Ok(hint) = result else {
+            due = Instant::now() + Downstream::POLL;
             continue;
         };
         let current = *grant.borrow();
-        if filter.needs_confirmation(hint, current) {
-            tick.reset_after(Duration::from_millis(50));
-        }
+        due = Instant::now() + filter.poll_delay(hint, current, started.elapsed());
         let ceiling = filter.sample_for_grant(hint, current);
         hints.send_if_modified(|previous| {
             let changed = *previous != ceiling;
@@ -664,7 +740,7 @@ async fn downstream(
 /// Keep the host allocation for the requested rate current. A live change
 /// of the request asks the host again at once.
 async fn feedback(
-    p: Arc<Av1Publisher>,
+    p: Arc<VideoPublisher>,
     mut wanted: watch::Receiver<Wanted>,
     rate: watch::Sender<u32>,
     idr: Arc<AtomicBool>,
@@ -759,6 +835,15 @@ fn announced_format(format: VideoFormat, published: VideoFormat, fps_updates: bo
     }
 }
 
+/// A shell animation or a very small window can fall below NVENC's minimum.
+/// Check the actual fitted picture, including the even-pixel crop.
+pub(super) fn resize_fits(size: (u32, u32), resolution: u16, minimum: (u32, u32)) -> bool {
+    super::resize::fitted_size(size).is_ok_and(|fitted| {
+        let (width, height) = live::encoded_size(fitted, resolution);
+        width >= minimum.0 && height >= minimum.1
+    })
+}
+
 /// The published format for `size` at the requested resolution.
 fn video_format(size: (u32, u32), video: &LiveVideo, color: CaptureColor) -> Result<VideoFormat> {
     let (width, height) = live::encoded_size(super::resize::fitted_size(size)?, video.resolution);
@@ -785,6 +870,7 @@ fn start_capture(source: SelectedSource, color: CaptureColor, fps: u16) -> Resul
 }
 
 fn build_encoder(
+    codec: NativeCodec,
     capture: &SelectedCapture,
     color: CaptureColor,
     video: &LiveVideo,
@@ -797,10 +883,10 @@ fn build_encoder(
         kbps: video.requested_kbps,
         gop: video.fps.into(),
     };
-    let encoder = capture.scaled_encoder(match color {
+    let encoder = capture.scaled_encoder_for(match color {
         CaptureColor::Hdr => config.with_live_hdr_gop()?,
         CaptureColor::Sdr => config,
-    })?;
+    }, codec)?;
     Ok((encoder, format))
 }
 
@@ -821,6 +907,7 @@ struct Prepared {
 }
 
 struct Preparer {
+    codec: NativeCodec,
     current: SelectedSource,
     color: CaptureColor,
 }
@@ -833,7 +920,7 @@ impl live::Preparer for Preparer {
         let source = source.unwrap_or_else(|| self.current.clone());
         let capture = start_capture(source.clone(), self.color, video.fps).map_err(|_| Failure::Source)?;
         capture.set_cursor(video.cursor);
-        let encoder = build_encoder(&capture, self.color, video).map_err(|_| Failure::Source)?;
+        let encoder = build_encoder(self.codec, &capture, self.color, video).map_err(|_| Failure::Source)?;
         Ok(Prepared {
             source,
             capture,
@@ -866,7 +953,7 @@ impl live::Preparer for Preparer {
         };
         if resized {
             // Encode the new size from its first picture.
-            p.encoder = build_encoder(&p.capture, self.color, &p.video).ok();
+            p.encoder = build_encoder(self.codec, &p.capture, self.color, &p.video).ok();
             if p.encoder.is_none() {
                 return Readiness::Lost;
             }
@@ -892,6 +979,7 @@ fn ready_on(ready: &mut Option<tokio::sync::oneshot::Sender<()>>, usable: bool) 
 
 /// Everything the blocking capture worker owns.
 struct Worker {
+    codec: NativeCodec,
     source: SelectedSource,
     color: CaptureColor,
     video: LiveVideo,
@@ -918,19 +1006,18 @@ fn produce(mut w: Worker) -> Result<Rates> {
     let mut captures = 0u64;
     let mut previous_timestamp = None::<u64>;
     let mut active = 0;
-    let mut encoded_rate = EncodedRate::default();
     let mut first_after_pause = true;
     let mut sequence = 0u8;
     let mut clock: Option<SlotClock> = None;
     let mut switcher = live::Switcher::new(w.video, w.formats);
     let mut preparer = Preparer {
+        codec: w.codec,
         current: w.source.clone(),
         color: w.color,
     };
     let mut handover: Option<Prepared> = None;
     // A committed replacement, reported once its format went out.
     let mut switched_to: Option<u64> = None;
-    let mut meter = live::FpsMeter::new(std::time::Instant::now());
     let hdr = matches!(w.color, CaptureColor::Hdr);
     // Start paused until the desktop bridge signals that a preview frame is
     // actually visible, so hidden/minimized shares pay zero preview cost.
@@ -953,11 +1040,14 @@ fn produce(mut w: Worker) -> Result<Rates> {
             None => {
                 let capture = start_capture(preparer.current.clone(), w.color, video.fps)?;
                 capture.set_cursor(video.cursor);
-                let (encoder, format) = build_encoder(&capture, w.color, &video)?;
+                let (encoder, format) = build_encoder(w.codec, &capture, w.color, &video)?;
                 (capture, encoder, format, None)
             }
         };
         let mut pacing = live::Pacing::default();
+        // The correction belongs to this encoder. A replacement source can
+        // have a different size and frame rate even at the same grant.
+        let mut encoded_rate = EncodedRate::default();
         let fps = u32::from(video.fps);
         let announced = announced_format(format, w.published, w.fps_formats);
         if announced != w.published {
@@ -997,6 +1087,9 @@ fn produce(mut w: Worker) -> Result<Rates> {
             .filter(|_| !preview_failed)
             .map(|l| live::PreviewEncoder::new(l.events.clone()));
         let mut have_picture = picture.is_some();
+        let mut undersized = false;
+        // A source/size handover must not label previous frames with the new size.
+        let mut meter = live::FpsMeter::new(std::time::Instant::now());
         let mut dirty = have_picture;
         let mut preview_dirty = have_picture;
         let mut capture_time_100ns = picture.map_or(0, |p| p.time_100ns);
@@ -1054,14 +1147,8 @@ fn produce(mut w: Worker) -> Result<Rates> {
                     }
                 }
                 // Measurements, about once a second.
-                if let Some((measured, mbps)) = meter.sample(now) {
-                    let _ = link.events.send(live::Event::Measured(live::Measured {
-                        fps: measured,
-                        mbps,
-                        width: format.width.into(),
-                        height: format.height.into(),
-                        jpeg: None,
-                    }));
+                if let Some(sample) = meter.sample(now, format.width.into(), format.height.into()) {
+                    let _ = link.events.send(live::Event::Measured(sample));
                 }
                 // Live changes: prepare beside the running pipeline, switch
                 // on commit.
@@ -1182,9 +1269,19 @@ fn produce(mut w: Worker) -> Result<Rates> {
                     }
                     return Ok(rates);
                 }
-                CaptureEvent::Resized(..) => break,
+                CaptureEvent::Resized(width, height) => {
+                    if resize_fits((width, height), video.resolution, encoder.backend().minimum_size()) {
+                        break;
+                    }
+                    // This is still the same selected source. Keep its last
+                    // texture and clock until a usable size arrives. A real
+                    // source switch starts with its own prepared picture.
+                    undersized = true;
+                }
+                CaptureEvent::Frame(_) if undersized => {}
                 CaptureEvent::Frame(f) => {
                     encoder.retain_frame(&f)?;
+                    meter.captured();
                     #[cfg(test)]
                     { captures += 1; }
                     have_picture = true;
@@ -1257,11 +1354,10 @@ fn produce(mut w: Worker) -> Result<Rates> {
                 continue;
             };
             let force = w.idr.swap(false, Ordering::AcqRel) || first_at_size;
-            let target = if hdr {
-                encoded_rate.target(grant, first_after_pause)
-            } else {
-                grant
-            };
+            // CBR is approximate on busy content. Apply the same bounded
+            // payload correction to every codec, including SDR AV1, where
+            // six copies of a 7.5 Mbps target sustained nearly 49 Mbps.
+            let target = encoded_rate.target(grant, first_after_pause);
             let encode_kbps = if first_after_pause {
                 if hdr {
                     encoder.backend().cold_start_kbps(target)
@@ -1273,8 +1369,10 @@ fn produce(mut w: Worker) -> Result<Rates> {
             };
             // The encoder budgets per picture at its configured rate.
             encoder.set_bitrate(encode_kbps.saturating_mul(divisor))?;
+            let encoding = std::time::Instant::now();
             let payload = encoder.encode_cached(force)?;
-            if hdr && encode_kbps == target {
+            meter.frame(payload.len(), encoding.elapsed());
+            if encode_kbps == target {
                 encoded_rate.observe(payload.len() + crate::rtc::media::VIDEO_HEADER, fps / divisor);
             }
             let key = encoder.last_keyframe();
@@ -1286,7 +1384,6 @@ fn produce(mut w: Worker) -> Result<Rates> {
                 } else {
                     Duration::ZERO
                 };
-            meter.frame(payload.len());
             ready_on(&mut w.ready, usable_first_unit(key, &payload));
             permit.send(Output::Frame(Unit {
                 sequence,
@@ -1325,6 +1422,85 @@ mod browser_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manual_cancels_stalled_feedback_and_auto_reconfirms_from_scratch() {
+        use tokio::sync::oneshot;
+        let (hints, mut applied) = watch::channel(None);
+        let (_, grant) = watch::channel(12_000);
+        let auto = Wanted { requested_kbps: 12_000, mode: ShareRateMode::Auto };
+        let (change, wanted) = watch::channel(auto);
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let poller = poll_viewer_hints(hints, grant, wanted, |mode| {
+            let (send, receive) = oneshot::channel();
+            tx.send((mode, send)).unwrap();
+            async move { Ok(receive.await.unwrap()) }
+        });
+        let check = async {
+            for _ in 0..2 {
+                let (mode, reply) = requests.recv().await.unwrap();
+                assert_eq!(mode, ShareRateMode::Auto);
+                reply.send(Some(5_400)).unwrap();
+            }
+            applied.changed().await.unwrap();
+            assert_eq!(*applied.borrow_and_update(), Some(5_400));
+            let (_, stalled) = requests.recv().await.unwrap();
+            change.send_replace(Wanted { mode: ShareRateMode::Manual, ..auto });
+            let (mode, manual) = requests.recv().await.unwrap();
+            assert_eq!(mode, ShareRateMode::Manual);
+            assert!(stalled.is_closed());
+            assert_eq!(*applied.borrow_and_update(), None);
+            manual.send(Some(1_000)).unwrap();
+            change.send_replace(auto);
+            for _ in 0..2 {
+                let (mode, reply) = requests.recv().await.unwrap();
+                assert_eq!(mode, ShareRateMode::Auto);
+                assert_eq!(*applied.borrow(), None);
+                reply.send(Some(10_000)).unwrap();
+            }
+            applied.changed().await.unwrap();
+            assert_eq!(*applied.borrow(), Some(10_000));
+        };
+        tokio::select! {
+            result = poller => panic!("poller ended: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), check) => result.unwrap(),
+        }
+    }
+
+    #[test]
+    fn fast_poll_needs_active_high_rate_headroom_or_a_confirmation() {
+        let now = Instant::now();
+        let mut filter = Downstream::default();
+        assert!(!filter.fast_poll(None, 12_000));
+        for _ in 0..2 {
+            filter.sample_at(Some(20_000), 12_000, now);
+        }
+        assert!(filter.fast_poll(Some(20_000), 12_000));
+        for (rtt, wait) in [(0, 50), (20, 50), (80, 45), (150, 0)] {
+            let elapsed = Duration::from_millis(rtt);
+            assert_eq!(filter.poll_delay(Some(20_000), 12_000, elapsed), Duration::from_millis(wait));
+            assert_eq!(filter.poll_delay(None, 12_000, elapsed), Downstream::POLL.saturating_sub(elapsed));
+        }
+        assert!(!filter.fast_poll(Some(20_000), 3_000));
+        assert!(!filter.fast_poll(None, 12_000));
+        assert!(filter.fast_poll(Some(5_400), 12_000));
+        for _ in 0..2 {
+            filter.sample_at(Some(5_400), 12_000, now);
+        }
+        assert!(!filter.fast_poll(Some(5_400), 12_000));
+        assert!(!filter.fast_poll(Some(20_000), 12_000));
+    }
+
+    #[test]
+    fn transient_tiny_resizes_wait_for_an_encodable_picture() {
+        let minimum = (145, 49);
+        for size in [(1, 200), (100, 40), (145, 100), (160, 49), (5120, 60)] {
+            assert!(!resize_fits(size, 1440, minimum), "{size:?}");
+        }
+        for size in [(146, 50), (2560, 1440), (5120, 1440)] {
+            assert!(resize_fits(size, 1440, minimum), "{size:?}");
+        }
+    }
 
     /// WP14 item 29. Readiness follows usable encoded output: an empty or
     /// non-key first unit does not report ready; the first usable one does,
@@ -1366,6 +1542,23 @@ mod tests {
             assert!(!tick(ms+1, mode, grant, uplink, hint));
             assert!(!tick(ms+201, mode, grant, uplink, hint));
         }
+    }
+
+    #[test]
+    fn a_keyframe_during_the_drain_cancels_only_the_pending_repair() {
+        let start = Instant::now();
+        let auto = ShareRateMode::Auto;
+        let mut repair = ViewerRecovery::default();
+        let status = |viewer| ShareRateStatus::from_rates(auto, 12_000, 12_000, 12_000, viewer);
+        assert!(!repair.request(start, auto, status(None)));
+        assert!(!repair.request(start + Duration::from_millis(50), auto, status(Some(5_000))));
+        repair.on_keyframe();
+        assert!(!repair.request(start + Duration::from_millis(151), auto, status(Some(5_000))));
+        assert!(!repair.request(start + Duration::from_millis(800), auto, status(Some(2_000))));
+        assert!(repair.request(start + Duration::from_millis(900), auto, status(Some(2_000))));
+        repair.on_keyframe();
+        assert!(!repair.request(start + Duration::from_millis(960), auto, status(Some(900))));
+        assert!(!repair.request(start + Duration::from_millis(1060), auto, status(Some(900))));
     }
 
     #[test]

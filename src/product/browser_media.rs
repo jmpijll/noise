@@ -18,6 +18,7 @@ pub(super) struct Signal {
     sdp: String,
     tracks: Vec<rtc::TrackMap>,
     video_target_kbps: Option<u32>,
+    voice_id: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -212,7 +213,7 @@ pub(super) async fn answer(
     // Each native join rechecks access. Changes after admission close the
     // member's upstream connections and terminate the browser session.
     let answer = gateway
-        .answer(rtc::Offer {
+        .answer_with_voice(rtc::Offer {
             session,
             member_id: Some(member_id),
             channel,
@@ -220,7 +221,7 @@ pub(super) async fn answer(
             tracks: signal.tracks,
             video_target_kbps: signal.video_target_kbps,
             watch_video_kbps,
-        })
+        }, signal.voice_id.as_deref())
         .await?;
     Ok(serde_json::to_value(answer)?)
 }

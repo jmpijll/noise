@@ -860,9 +860,85 @@ fn cuda_adapter() -> Result<windows::Win32::Graphics::Dxgi::IDXGIAdapter> {
 /// that D3D11 interop is available on the encoder's device.
 #[cfg(feature = "native-nvidia")]
 pub fn check_native_capture_device() -> Result<()> {
-    let adapter = cuda_adapter()?;
-    create_on_adapter(Some(&adapter))?;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIFactory1,
+    };
+    // Enumerate before loading CUDA. A machine with no working NVIDIA
+    // D3D11 device cannot share natively, even if its integrated GPU works.
+    // SAFETY: all COM references are owned for the duration of each call.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+    let candidates = (0..)
+        .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
+        .filter_map(|adapter| {
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            if desc.VendorId != 0x10de || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                return None;
+            }
+            let id = desc.AdapterLuid;
+            let luid = (i64::from(id.HighPart) << 32) | i64::from(id.LowPart);
+            Some(
+                adapter
+                    .cast::<IDXGIAdapter>()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|a| create_on_adapter(Some(&a)).map(|_| luid)),
+            )
+        });
+    verify_interop(candidates, crate::native_video::adapter_luid)
+}
+
+#[cfg(feature = "native-nvidia")]
+fn verify_interop(
+    devices: impl Iterator<Item = Result<i64>>,
+    cuda_luid: impl FnOnce() -> Result<i64>,
+) -> Result<()> {
+    let mut last_error = None;
+    let mut usable = devices.filter_map(|device| match device {
+        Ok(luid) => Some(luid),
+        Err(error) => {
+            last_error = Some(error);
+            None
+        }
+    });
+    let Some(first) = usable.next() else {
+        return Err(last_error.unwrap_or_else(|| anyhow!("no NVIDIA D3D11 adapter")));
+    };
+    let cuda = cuda_luid()?;
+    ensure!(
+        first == cuda || usable.any(|id| id == cuda),
+        "CUDA adapter unavailable for D3D11"
+    );
     Ok(())
+}
+
+/// Used by the isolated helper before probing CUDA or NVENC.
+/// Don't override normal hybrid GPU selection if the default device works.
+/// The returned LUID is local to this boot and must never be persisted.
+#[cfg(feature = "native-nvidia")]
+pub fn webview_fallback_adapter() -> Option<(i32, u32)> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIFactory1,
+    };
+    if create_on_adapter(None).is_ok() {
+        return None;
+    }
+    // SAFETY: factory and enumerated COM references stay alive for each call.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    for index in 0.. {
+        let candidate = unsafe { factory.EnumAdapters1(index) }.ok()?;
+        let Ok(desc) = (unsafe { candidate.GetDesc1() }) else {
+            continue;
+        };
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let Ok(adapter) = candidate.cast::<IDXGIAdapter>() else {
+            continue;
+        };
+        if create_on_adapter(Some(&adapter)).is_ok() {
+            return Some((desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
+        }
+    }
+    None
 }
 
 pub(super) fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -938,6 +1014,20 @@ fn dual_marker_span(tile_width: u32, height: u32) -> (u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native-nvidia")]
+    #[test]
+    fn interop_skips_cuda_without_working_hardware_and_requires_the_exact_adapter() {
+        let no_cuda = || panic!("unexpected CUDA initialization");
+        assert!(verify_interop(std::iter::empty(), no_cuda).is_err());
+        let failed = || Err(anyhow!("D3D unavailable"));
+        let error = verify_interop([failed(), failed()].into_iter(), no_cuda).unwrap_err();
+        assert_eq!(error.to_string(), "D3D unavailable");
+        assert!(verify_interop([Ok(7), failed()].into_iter(), || Ok(9)).is_err());
+        verify_interop([failed(), Ok(7), Ok(9)].into_iter(), || Ok(9)).unwrap();
+        let first = std::iter::once(Ok(7)).chain(std::iter::from_fn(|| panic!("unused adapter")));
+        verify_interop(first, || Ok(7)).unwrap();
+    }
 
     #[test]
     fn marker_geometry_reference() {

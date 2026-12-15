@@ -208,7 +208,10 @@ pub(super) fn members_command(
             client_id,
             voice_channel,
             takeover,
-        } => workspace_presence::heartbeat(tx, actor, session, &client_id, voice_channel, takeover)?,
+            voice,
+        } => workspace_presence::heartbeat(
+            tx, actor, session, &client_id, voice_channel, takeover, voice.as_ref(),
+        )?,
         Command::LeaveWorkspace { client_id } => {
             workspace_presence::leave(tx, session, &client_id)?
         }

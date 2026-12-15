@@ -47,7 +47,7 @@ use anyhow::{Context, Result, ensure};
 use noise_relay::{
     client::{Login, playback::Publication},
     native_audio::{self, Capture, Feed, Source as AudioSource},
-    native_video::encoder::{Encoder, EncoderConfig},
+    native_video::encoder::{NativeCodec, probe_capture_codecs},
     window_capture::{
         live::{self, Handover, LiveVideo, Locked, SourceRequest, Step},
         selected::SelectedSource,
@@ -154,21 +154,19 @@ fn read_line(limit: u64) -> Result<Vec<u8>> {
 }
 
 /// Print what this machine can encode for the bridge's `getState`.
-pub fn caps() -> Result<()> {
-    // On a failed graphics driver the primary context call can fault in
-    // the vendor library. Check the required D3D11 device first.
+pub fn caps(report_adapter: bool) -> Result<()> {
+    if report_adapter {
+        // Even looking up the CUDA adapter can hang or fault. Give the
+        // shell its independent D3D11 result before entering that driver.
+        let fallback = noise_relay::window_capture::webview_fallback_adapter();
+        println!("webview-adapter {}", json!(fallback));
+        std::io::Write::flush(&mut std::io::stdout())?;
+    }
     noise_relay::window_capture::check_native_capture_device()
         .context("native sharing requires D3D11 on the CUDA adapter")?;
-    let config = EncoderConfig {
-        width: 640,
-        height: 360,
-        fps: 30,
-        kbps: 1000,
-        gop: 0,
-    };
-    Encoder::new(config).context("NVENC AV1 unavailable")?;
-    let hdr = Encoder::new_hdr_pq(config).is_ok();
-    emit(json!({"codecs": ["av1"], "encoder": "NVENC", "hdr": hdr}));
+    let (available, hdr) = probe_capture_codecs()?;
+    let codecs: Vec<_> = available.iter().map(|codec| codec.media().name()).collect();
+    emit(json!({"codecs": codecs, "encoder": "NVENC", "hdr": hdr}));
     Ok(())
 }
 
@@ -372,12 +370,15 @@ pub async fn run(args: &[OsString]) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("invalid stdin login JSON"))?;
     let config: Config = serde_json::from_slice(&read_line(16 * 1024)?)
         .map_err(|_| anyhow::anyhow!("invalid share configuration"))?;
+    let codec = NativeCodec::PREFERENCE.into_iter()
+        .find(|c| c.media().name() == config.video.codec)
+        .context("unsupported native capture codec")?;
     let start = config.video.live();
     ensure!(
         config.channel > 0
             && config.track != config.audio_track
             && start.valid()
-            && config.video.codec == "av1"
+            && (!config.video.hdr || codec == NativeCodec::Av1)
             && config.audio.valid(),
         "invalid share configuration"
     );
@@ -437,6 +438,7 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             ready: Some(ready),
         },
         LiveOptions {
+            codec,
             video: start,
             link: Some(LiveLink {
                 commands: worker_commands,
@@ -490,13 +492,19 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                 // Measured over the last second: encoded pictures, the
                 // encoded size and the bitrate actually produced.
                 Some(live::Event::Measured(m)) => {
-                    let mut line = m.line();
+                    let mut line = m.line(codec.media());
                     let rate = *rates.borrow();
-                    line["requested_kbps"] = json!(rate.requested_kbps);
-                    line["host_grant_kbps"] = json!(rate.host_grant_kbps);
-                    line["viewer_ceiling_kbps"] = json!(rate.viewer_ceiling_kbps);
-                    line["uplink_ceiling_kbps"] = json!(rate.uplink_ceiling_kbps);
-                    line["effective_kbps"] = json!(rate.effective_kbps);
+                    // A valid request is positive. Until the first allocator
+                    // update, the default status is unknown, not a zero grant.
+                    if rate.requested_kbps == 0 {
+                        line["requested_kbps"] = json!(start.requested_kbps);
+                    } else {
+                        line["requested_kbps"] = json!(rate.requested_kbps);
+                        line["host_grant_kbps"] = json!(rate.host_grant_kbps);
+                        line["viewer_ceiling_kbps"] = json!(rate.viewer_ceiling_kbps);
+                        line["uplink_ceiling_kbps"] = json!(rate.uplink_ceiling_kbps);
+                        line["effective_kbps"] = json!(rate.effective_kbps);
+                    }
                     emit(line);
                 }
                 // Smooth local self-preview picture (~24 fps, up to 720p).
@@ -504,7 +512,9 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                 // The host has the committed change's picture: its audio
                 // goes in now, then the change has landed.
                 Some(live::Event::Committed { seq }) => {
-                    let step = landing.as_mut().and_then(|l| l.handover.video_landed(seq));
+                    let step = landing.as_mut().and_then(|l| {
+                        l.handover.video_landed(seq, l.audio == audio_now)
+                    });
                     let mut installed = None;
                     match step {
                         Some(Step::Landed { seq, audio }) => {
@@ -772,6 +782,31 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn audio_switch_checks_the_included_or_excluded_process_tree() {
+        let app = Audio::App { pid: 40 };
+        let system = Audio::System { exclude: 81 };
+        assert_eq!(app.source(), Some(AudioSource::ProcessTree(40)));
+        assert_eq!(system.source(), Some(AudioSource::SystemExceptTree(81)));
+        assert_eq!(Audio::Off.source(), None);
+        assert!(!Audio::App { pid: 0 }.valid());
+        assert!(!Audio::System { exclude: 0 }.valid());
+        for (old, next, changes, opens) in [
+            (&app, app.clone(), false, false),
+            (&app, Audio::App { pid: 99 }, true, true),
+            (&app, system.clone(), true, true),
+            (&system, system.clone(), false, false),
+            (&system, Audio::System { exclude: 82 }, true, true),
+            (&system, Audio::Off, true, false),
+            (&Audio::Off, app.clone(), true, true),
+        ] {
+            // Preparation is lazy. Never poll a device-open future here.
+            let (change, open) = Change::new(1, next, None, old);
+            assert_eq!(change.handover.audio_changes(), changes);
+            assert_eq!(open.is_some(), opens);
+        }
+    }
 
     /// WP14 item 28. A binding that ignores its stop (stuck past the
     /// binding deadline) is dropped within the bound, not awaited for good.

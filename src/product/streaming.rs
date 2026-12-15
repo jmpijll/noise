@@ -52,12 +52,14 @@ use serde_json::{Value, json};
 use super::{Live, Product, ServerEvent, access, forbidden, invalid_request as invalid, voice_preview};
 use crate::{accounts, bandwidth::Viewer};
 
+mod telemetry;
+
 /// Streaming v1 toggle. On by default (when room previews are on); only the
 /// exact value `"0"` turns streaming v1 off (unset, empty, `"1"`, or any other
 /// value keeps it on).
 pub const ENV: &str = "NOISE_STREAMING_V1";
 
-/// Decoder report codecs, in Auto preference order, and report states.
+/// Supported decoder report codecs and report states. The sender ranks them.
 const CODECS: [&str; 5] = ["av1", "h264", "vp9", "vp8", "h265"];
 const STATES: [&str; 4] = ["hardware", "software", "unsupported", "unknown"];
 /// Bounds of a requested rate (decimal kbps) and a projected picture.
@@ -81,6 +83,12 @@ pub(super) const GRANT_SETTLE: Duration = Duration::from_millis(100);
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Command {
+    ReportQuality {
+        channel: i64,
+        track: u8,
+        generation: u64,
+        sample: telemetry::Sample,
+    },
     ReportDecoders {
         channel: i64,
         #[serde(default)]
@@ -143,6 +151,7 @@ fn publication_id(value: &Value) -> Result<Option<u64>> {
 type RoomGrant = (u8, u64, u32, u32);
 
 pub(super) struct State {
+    samples: Mutex<telemetry::History>,
     /// Per room, the grants last announced: (track, generation, requested,
     /// effective) for each root video publication.
     grants: Mutex<HashMap<i64, Vec<RoomGrant>>>,
@@ -158,6 +167,7 @@ struct Root {
 impl State {
     pub(super) fn new() -> Self {
         Self {
+            samples: Mutex::default(),
             grants: Mutex::default(),
         }
     }
@@ -174,6 +184,9 @@ impl State {
             .clone()
             .ok_or_else(|| anyhow!("invalid request"))?;
         match command {
+            Command::ReportQuality { channel, track, generation, sample } => {
+                self.report_quality(product, session, channel, track, generation, sample).await
+            }
             Command::ReportDecoders {
                 channel,
                 occupancy,
@@ -474,17 +487,25 @@ impl State {
                 })
             })
         });
+        // A single snapshot for Auto. Keep the existing per-codec preview
+        // intact for older pickers. Each column follows the same remote
+        // occupants, including missing/expired reports as unknown.
+        let state_for = |m: &i64, codec: &str| {
+            leases
+                .get(m)
+                .and_then(|l| l.decoders.as_ref())
+                .and_then(|d| d.iter().find(|(c, _)| *c == codec))
+                .map_or("unknown", |(_, s)| *s)
+        };
         let decoders: Vec<Value> = remote
             .iter()
-            .map(|&m| {
-                let state = leases
-                    .get(&m)
-                    .and_then(|l| l.decoders.as_ref())
-                    .and_then(|d| d.iter().find(|(c, _)| *c == codec))
-                    .map_or("unknown", |(_, s)| *s);
-                json!({"member_id": m, "state": state})
-            })
+            .map(|&m| json!({"member_id": m, "state": state_for(&m, codec)}))
             .collect();
+        let mut decoder_states = json!({});
+        for name in CODECS {
+            let states: Vec<_> = remote.iter().map(|m| state_for(m, name)).collect();
+            decoder_states[name] = json!(states);
+        }
         json!({
             "codec": codec,
             "budget_kbps": budget,
@@ -496,6 +517,8 @@ impl State {
             "assumed_viewers": assumed.iter().map(|(m, _)| *m).collect::<Vec<_>>(),
             "consequence": consequence,
             "decoders": decoders,
+            "decoder_states": decoder_states,
+            "decoder_truncated": occupants.len() > MAX_OCCUPANTS,
         })
     }
 

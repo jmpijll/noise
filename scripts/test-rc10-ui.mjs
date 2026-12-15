@@ -21,7 +21,15 @@ try {
   await read("document.querySelector('#username').value='testguest'; document.querySelector('#password').value='test-password-918'; document.querySelector('#login').requestSubmit()");
   const synced = () => until('client', () => read("!!document.querySelector('#menu-refresh')?.dataset.synced && !document.querySelector('#message')?.disabled"));
   await synced();
-  const expected = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Setup.exe';
+  const sendAtEnd = () => read(`(() => {
+    const button = document.querySelector('#compose-form .send');
+    const bar = button.closest('.tb');
+    const gap = bar.getBoundingClientRect().right - button.getBoundingClientRect().right;
+    return Math.abs(gap - parseFloat(getComputedStyle(bar).paddingRight)) < 1;
+  })()`);
+  assert.ok(await sendAtEnd(), 'Send stays on the right without shortcut hints');
+  assert.equal(await read("document.body.dataset.shareDetails"), 'off');
+  const expected = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe';
   assert.deepEqual(await read("[document.querySelector('#windows-get-link').href,document.querySelector('#desktop-hint-get').href]"), [expected,expected]);
   assert.deepEqual(await read("[document.body.dataset.statusline,document.body.dataset.shortcutHints,document.querySelector('#statusline').checkVisibility()]"), ['off','off',false]);
   for (const id of ['emoji', 'gif']) {
@@ -54,6 +62,7 @@ try {
   await until('profile saved', () => read("!!document.querySelector('[data-gif-avatar]:not(#profile-preview *)')"));
   await click('[data-page=developer]');
   await click('#statusline-on');
+  await click('#share-details-on');
   await click('[data-page=accessibility]');
   await click('#shortcut-hints');
   await click('[data-page=notif]');
@@ -90,6 +99,9 @@ try {
   await page.navigate(host.client);
   await synced();
   assert.deepEqual(await read("[document.body.dataset.theme,document.body.dataset.statusline,document.body.dataset.shortcutHints,document.documentElement.dataset.motion,document.querySelector('#interaction-sounds').checked]"),['aurora','on','on','off',false]);
+  assert.ok(await sendAtEnd(), 'Send stays on the right with shortcut hints');
+  assert.equal(await read("document.body.dataset.shareDetails"), 'on');
+  await read("document.querySelector('#share-details-on').click()");
   await until('GIF poster after reload', () => read("!!document.querySelector('canvas[data-gif-avatar]') && !document.querySelector('img[data-gif-avatar]')"));
   console.log('PASS themes, animated profile upload, static poster, offline sound and persisted preferences');
   const metrics = await read(`(() => {
@@ -104,6 +116,110 @@ try {
   })()`);
   assert.deepEqual(metrics,[0,0,0,'uppercase']);
   console.log('PASS stats, server icon and equal badges at 150% scaling');
+  // No screen capture. Exercise only the native picker's handoff to a
+  // new browser choice when a member cannot decode AV1.
+  await read(`(async () => {
+    const { ScreenShare } = await import('/client/screen-share.mjs');
+    window.__noiseDesktop = {
+      openSharePicker: async () => 1,
+      listShareSources: async () => ({sources:[]}),
+      closeSharePicker: async () => {},
+    };
+    const share = Object.assign(Object.create(ScreenShare.prototype), {
+      preferences:{codec:'auto'}, nativeAvailable:true, nativeRooms:new Set(),
+      caps:{codecs:['av1'],encoder:'NVENC'},
+      room:()=>({name:'Test',tracks:[],members:new Map(),streaming:true}),
+      store:{cancel:new AbortController(),host:async()=>({
+        codec:'av1',decoders:[{member_id:2,state:'unsupported'}],
+        current_streams:[],assumed_viewers:[],grant_kbps:0,forwarded_kbps:0,
+        current_kbps:0,projected_kbps:0,budget_kbps:null,
+      })},
+      start:(channel,options)=>{window.captureHandoff=[channel,options===undefined];},
+    });
+    void share.begin(42);
+  })()`);
+  await until('compatibility warning', () => read("!!document.querySelector('.stream-sheet .decode-estimate button.grant-warning')"));
+  assert.equal(await read("document.querySelector('.stream-sheet').innerText.includes('Grants now')"), false);
+  await click('.stream-sheet .decode-estimate button.grant-warning');
+  assert.deepEqual(await read('window.captureHandoff'),[42,true]);
+  console.log('PASS native AV1 incompatibility offers a fresh browser source choice');
+  await read(`(async () => {
+    const { ScreenShare } = await import('/client/screen-share.mjs');
+    const share = Object.assign(Object.create(ScreenShare.prototype), {
+      preferences:{codec:'auto'}, nativeAvailable:true, nativeRooms:new Set(),
+      caps:{codecs:['h265','h264'],encoder:'NVENC'},
+      room:()=>({name:'Test',tracks:[],members:new Map(),streaming:true}),
+      store:{cancel:new AbortController(),host:async area=>area==='presence'?{tracks:[]}:({
+        codec:'h265',decoders:[{member_id:2,state:'hardware'}],
+        decoder_states:{h265:['hardware'],h264:['hardware']},
+        current_streams:[],assumed_viewers:[],grant_kbps:0,forwarded_kbps:0,
+        current_kbps:0,projected_kbps:0,budget_kbps:null,
+      })},
+      getNativeCredentials:()=>({}), draw(){}, bannerParent:()=>document.body,
+    });
+    window.switchFixture = share;
+    window.__noiseDesktop.startNativeShare = async opts => {
+      window.nativeCodecRequest = [opts.codec,opts.mode,opts.color]; return {shareId:8};
+    };
+    void share.begin(42);
+  })()`);
+  await until('HEVC Auto estimate', () => read("document.querySelector('.stream-sheet .codec-estimate')?.textContent.includes('Auto · H265')"));
+  assert.equal(await read("document.querySelector('.stream-sheet .share-estimate').checkVisibility()"), false);
+  assert.equal(await read("!!document.querySelector('.stream-sheet input[type=search]')"), false);
+  assert.deepEqual(await read("[...document.querySelector('.stream-sheet .share-custom select').options].map(o=>o.value)"),['auto','h265','h264']);
+  await click('.stream-sheet .system-picker');
+  await until('HEVC native bridge request', () => read('!!window.nativeCodecRequest'));
+  assert.deepEqual(await read('window.nativeCodecRequest'),['h265','auto','sdr']);
+  console.log('PASS HEVC/H.264-only GPU picker and native Auto selection');
+  // The fake bridge has no capture implementation. A failed launch
+  // cannot consume another source until the user explicitly selects one.
+  await read(`(() => {
+    const share = switchFixture;
+    share.nativeStatus({state:'error',startId:share.active.startId,shareId:8});
+    void share.begin(42);
+  })()`);
+  await visible('.stream-sheet .capture-notice');
+  assert.match(await read("document.querySelector('.stream-sheet .capture-notice').textContent"),/try native H.264/);
+  assert.equal(await read('nativeCodecRequest[0]'),'h265');
+  await click('.stream-sheet .system-picker');
+  await until('H264 retry', () => read("nativeCodecRequest[0] === 'h264' && switchFixture.active.nativeId === 8"));
+  const updates = await read(`(async () => {
+    const s = switchFixture, a = s.active;
+    const event = data => s.nativeStatus({startId:a.startId,shareId:8,...data});
+    event({state:'ready',audioMode:'app',title:'Synthetic A',metrics:{codec:'h264',fps:60}});
+    const log = [];
+    window.__noiseDesktop.updateNativeShare = async change => {
+      log.push([change.change,change.codec,change.kbps,change.audioMode]);
+      return {state:'ready', audioMode:change.audioMode, title:change.change==='source'?'Synthetic B':a.title};
+    };
+    await s.change(a,{...a.options,preset:'Custom',resolution:1080,fps:30,bitrate:6},'quality');
+    const status = a.status, cleared = a.metrics === null;
+    await s.change(a,{...a.options,audioMode:'off'},'audio');
+    await s.change(a,{...a.options,source:{title:'Synthetic B'},audioMode:'app'},'source');
+    event({state:'metrics',title:'Synthetic C',sourceChanged:true,audioMode:'off',audioNotice:'Audio unavailable'});
+    const follow = [a.title,a.source,a.options.source,a.options.audioMode,a.audioNotice];
+    event({state:'metrics',audioMode:'app',metrics:{codec:'h264',fps:30}});
+    return {log,status,cleared,follow,noticeCleared:!a.audioNotice};
+  })()`);
+  assert.deepEqual(updates.log,[['quality','h264',6000,'app'],['audio','h264',6000,'off'],['source','h264',6000,'app']]);
+  assert.match(updates.status,/H264 .*30 fps .*6 Mbps target/);
+  assert.ok(updates.cleared && updates.noticeCleared);
+  assert.deepEqual(updates.follow,['Synthetic C',null,null,'off','Audio unavailable']);
+  console.log('PASS explicit native H.264 retry, bitrate, source, audio and game-follow state');
+  await read(`(() => {
+    window.__noiseDesktop.stopNativeShare = async()=>{};
+    const share=switchFixture;
+    share.stop();
+    share.preferences={codec:'av1',fps:30,resolution:1080,bitrate:10};
+    void share.begin(42);
+  })()`);
+  await visible('.stream-sheet .capture-notice');
+  assert.match(await read("document.querySelector('.stream-sheet .capture-notice').textContent"),/AV1 is unavailable/);
+  assert.deepEqual(await read("[...document.querySelectorAll('.stream-sheet .share-custom select')].map(e=>e.value)"),['auto','1080','30','10']);
+  await click('.stream-sheet .system-picker');
+  await until('native with saved limits', () => read("switchFixture.active?.nativeId === 8"));
+  assert.deepEqual(await read('[switchFixture.preferences.codec,switchFixture.active.codec,switchFixture.active.kbps,switchFixture.active.fps]'),['av1','h265',10000,30]);
+  console.log('PASS saved AV1 without AV1 hardware, disclosed native alternative and saved limits');
 } finally {
   try { await page?.close(); } finally { await host.dispose(); }
 }

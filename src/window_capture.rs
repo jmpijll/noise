@@ -8,7 +8,7 @@ pub use timer::replay_pacer;
 pub mod live;
 mod pool;
 #[cfg(feature = "native-nvidia")]
-pub use pool::check_native_capture_device;
+pub use pool::{check_native_capture_device, webview_fallback_adapter};
 pub(crate) mod texture;
 #[cfg(feature = "native-nvidia")]
 mod resize;
@@ -378,8 +378,21 @@ impl CaptureEncoder {
         config: EncoderConfig,
         pixels: SourcePixels,
     ) -> Result<Self> {
+        Self::with_codec(device, context, config, pixels, crate::native_video::encoder::NativeCodec::Av1)
+    }
+
+    fn with_codec(
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        config: EncoderConfig,
+        pixels: SourcePixels,
+        codec: crate::native_video::encoder::NativeCodec,
+    ) -> Result<Self> {
         let encoder = match pixels {
-            SourcePixels::Bgra8 => Encoder::new(config)?,
+            SourcePixels::Bgra8 => Encoder::new_sdr(config, codec)?,
+            SourcePixels::ScRgb16 if codec != crate::native_video::encoder::NativeCodec::Av1 => {
+                anyhow::bail!("HDR capture requires AV1")
+            }
             SourcePixels::ScRgb16 => Encoder::new_hdr_pq(config)?,
         };
         ensure!(
@@ -831,3 +844,6 @@ mod tests {
 #[cfg(all(test, feature = "native-nvidia"))]
 #[path = "window_capture/sc_rgb_tests.rs"]
 mod sc_rgb_tests;
+
+#[cfg(all(test, feature = "native-nvidia"))]
+mod h26x_tests;

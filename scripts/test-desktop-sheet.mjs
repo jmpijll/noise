@@ -30,7 +30,7 @@ window.__noiseDesktop = {
   openSharePicker: async () => { calls.push(['openSharePicker']); return 'picker-1'; },
   closeSharePicker: async (id) => { calls.push(['closeSharePicker', id]); },
   listShareSources: async () => { throw new Error('Sources are listed in the picker'); },
-  selectShareSource: async (id) => { calls.push(['selectShareSource', id]); return { handle: 'h1', kind: 'window', title: 'Code' }; },
+  selectShareSource: async (id) => { calls.push(['selectShareSource', id]); return { handle: 'h1', kind: window.fakeKind || 'window', title: 'Code' }; },
   startNativeShare: async (o) => { calls.push(['startNativeShare', o]); return { shareId: 'n1' }; },
   stopNativeShare: async (o) => { calls.push(['stopNativeShare', o]); },
   updateNativeShare: async () => ({ state: 'ready' }),
@@ -97,6 +97,158 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
       await run(`dispatchEvent(new CustomEvent('noise-desktop-picker', { detail: { pickerId: 'picker-1', action: 'confirm' } }))`);
       await waitFor('confirmed', `!!window.result`);
       assert.deepEqual(await browser.evaluate(`[result.sourceHandle, result.source, result.systemPicker]`), ['h1', { kind: 'window', title: 'Code' }, false]);
+      assert.equal(await browser.evaluate('result.audioMode'), 'app');
+    });
+
+    await t.test('a full display never silently turns app audio into PC audio', async () => {
+      await run("window.fakeKind='screen'");
+      for (const [preference, choice, expected] of [[true,null,'off'],[true,'system','system'],[false,null,'off']]) {
+        await run(`share.preferences.audio=${preference}; window.result=null;
+          share.configure(5, document.getElementById('from'), 'start').then(o=>{ window.result=o; })`);
+        await waitFor('audio choices', "!!document.querySelector('.stream-sheet[open] .share-audio select')");
+        const select = "document.querySelector('.share-audio select')";
+        assert.equal(await browser.evaluate(select+'.value'), preference ? 'app' : 'off');
+        if (choice) await run(`const s=${select};s.value='${choice}';s.dispatchEvent(new Event('change'))`);
+        const description = await browser.evaluate("document.getElementById('share-audio-detail').innerText");
+        assert.match(description, /mic stays separate/);
+        assert.match(description, choice ? /notifications except Noise/ : preference ? /Full screens share video only/ : /Video only/);
+        await run("dispatchEvent(new CustomEvent('noise-desktop-picker',{detail:{pickerId:'picker-1',action:'confirm'}}))");
+        await waitFor('display confirmed','!!window.result');
+        assert.equal(await browser.evaluate('result.audioMode'),expected);
+      }
+      await run("delete window.fakeKind; share.preferences.audio=true");
+    });
+
+    await t.test('saved Windows limits keep adaptation until the user chooses a rate', async () => {
+      const modes = await run(`
+        const from = document.getElementById('from'), bridge=window.__noiseDesktop;
+        const events=[], update=bridge.updateNativeShare;
+        const record = o=>events.push([o.mode,o.kbps,o.resolution]);
+        bridge.updateNativeShare=async o=>{record(o);return {state:'ready'};};
+        try {
+          for (const [bitrate,choice] of [[0,''],[25,''],[25,'rate'],[25,'sharp']]) {
+            const s=await make();
+            s.preferences={...s.preferences,resolution:1080,fps:60,bitrate,codec:'av1'};
+            s.bannerParent=()=>document.body;
+            const pick=s.configure(5,from,'start');
+            await new Promise(r=>setTimeout(r,10));
+            if(choice==='rate') {
+              const field=s.sheet.querySelectorAll('.share-custom select')[3];
+              field.value='20';field.dispatchEvent(new Event('change'));
+            } else if(choice==='sharp') s.sheet.querySelectorAll('.share-presets button')[2].click();
+            dispatchEvent(new CustomEvent('noise-desktop-picker',{detail:{pickerId:'picker-1',action:'confirm'}}));
+            const opts=await pick;
+            await s.start(5,opts,from);
+            record(calls.filter(([op])=>op==='startNativeShare').at(-1)[1]);
+            s.active.live=true;
+            await s.change(s.active,{...s.active.options},'quality');
+            await s.change(s.active,{...s.active.options},'source');
+            s.stop();
+          }
+          return events;
+        } finally { bridge.updateNativeShare=update; }
+      `);
+      assert.deepEqual(modes,[['auto',12000,1080],['auto',25000,1080],['manual',20000,1080],
+        ['manual',30000,2160]].flatMap(row=>[row,row,row]));
+    });
+
+    await t.test('game follow keeps audio through Custom quality and allows app audio after mute', async () => {
+      const state = await run(`
+        const s = await make(), from = document.getElementById('from');
+        const source = {kind:'window',title:'Launcher'};
+        s.active = {channel:5,live:true,nativePending:true,startId:'start',nativeId:'share',source,
+          options:{source,preset:'Auto',audioMode:'app',fps:60,bitrate:15,resolution:1440,codec:'av1',maintainFps:true}};
+        const changes = [];
+        s.change = (active,opts,mode) => { changes.push([mode,opts.audioMode,opts.maintainFps]); active.options=opts; };
+        s.nativeStatus({state:'metrics',startId:'start',shareId:'share',sourceChanged:true,
+          title:'Game',audioMode:'app',appAudioAvailable:true});
+        const quality = s.configure(5,from,'quality');
+        s.sheet.querySelector('.share-presets button:last-child').click();
+        const motion = [...s.sheet.querySelectorAll('label')].find(l=>l.textContent.includes('Prioritize frame rate')).querySelector('input');
+        const visible = [motion.checkVisibility(),s.sheet.querySelector('.share-audio select').checkVisibility()];
+        motion.click();
+        s.sheet.querySelector('.submit').click();
+        await quality;
+        const audio = async mode => {
+          const result = s.configure(5,from,'audio');
+          const choice = s.sheet.querySelector('.share-audio select');
+          const before = [choice.value,choice.options[1].disabled];
+          choice.value = mode; choice.dispatchEvent(new Event('change'));
+          s.sheet.querySelector('.submit').click();
+          await result;
+          return before;
+        };
+        const mute = await audio('off'), unmute = await audio('app');
+        s.nativeStatus({state:'metrics',startId:'start',shareId:'share',sourceChanged:true,
+          audioMode:'off',appAudioAvailable:false});
+        const noPid = await audio('off');
+        s.active = null; s.close();
+        return {visible,mute,unmute,noPid,changes};
+      `);
+      assert.deepEqual(state,{
+        visible:[true,false],mute:['app',false],unmute:['off',false],noPid:['off',true],
+        changes:[['quality','app',false],['audio','off',false],['audio','app',false],['audio','off',false]],
+      });
+    });
+
+    await t.test('a lost app binding explains automatic resume and offers a persistent mute', async () => {
+      const state = await run(`
+        const s = await make(), from = document.getElementById('from');
+        s.active = {channel:5,live:true,nativePending:true,startId:'start',nativeId:'share',
+          options:{preset:'Auto',audioMode:'app',fps:60,bitrate:15,resolution:1440,codec:'av1'}};
+        const status = detail => s.nativeStatus({state:'metrics',startId:'start',shareId:'share',...detail});
+        status({sourceChanged:true,title:'Game',audioMode:'app',appAudioAvailable:true});
+        // The helper may emit its status event before the IPC promise
+        // resolves. The result must not clear a paused audio binding.
+        const bridge=window.__noiseDesktop, update=bridge.updateNativeShare;
+        s.bannerParent=()=>document.body;
+        bridge.updateNativeShare=async () => {
+          const result={audioMode:'off',appAudioPaused:true};
+          status(result);
+          return {...result,state:'ready'};
+        };
+        try { await s.change(s.active,{...s.active.options},'audio'); }
+        finally { bridge.updateNativeShare=update; }
+        let applied;
+        s.change = (active,opts) => { applied=opts.audioMode; };
+        const pending = s.configure(5,from,'audio');
+        const choice = s.sheet.querySelector('.share-audio select');
+        const scope = s.sheet.querySelector('.share-audio-detail');
+        const before = [choice.value,scope.innerText];
+        choice.value='off'; choice.dispatchEvent(new Event('change'));
+        const after = scope.innerText;
+        s.sheet.querySelector('.submit').click();
+        await pending;
+        status({audioMode:'off'});
+        const paused = s.active.appAudioPaused;
+        s.active=null; s.close();
+        return {before,after,applied,paused};
+      `);
+      assert.equal(state.before[0],'app');
+      assert.match(state.before[1],/can resume.*Choose Off/);
+      assert.match(state.after,/Video only/);
+      assert.equal(state.applied,'off');
+      assert.equal(state.paused,false);
+    });
+
+    await t.test('browser tab audio, ended tracks and source changes describe the actual scope', async () => {
+      await run(`window.fakeAudio = Object.assign(new EventTarget(),{readyState:'live',enabled:true});
+        share.active={channel:5,live:true,codec:'h264',captureNotice:'Native capture failed on the previous attempt.',
+          options:{audioMode:'source',preset:'Auto',fps:60,bitrate:18,resolution:1440,codec:'h264'},
+          stream:{getAudioTracks:()=>[fakeAudio],getVideoTracks:()=>[{getSettings:()=>({displaySurface:'browser'})}]}};
+        share.observeBrowserAudio(share.active, fakeAudio);
+        share.configure(5,document.getElementById('from'),'audio');`);
+      assert.match(await browser.evaluate("document.querySelector('.share-audio-detail').innerText"), /only the shared tab/);
+      await run("fakeAudio.readyState='ended';fakeAudio.dispatchEvent(new Event('ended'))");
+      assert.deepEqual(await browser.evaluate("[share.active.options.audioMode,document.querySelector('.share-audio select').value,document.querySelector('.share-audio select').disabled]"),['off','off',true]);
+      await run("share.sheet.close()");
+      await waitFor('audio sheet removed',"!document.querySelector('.stream-sheet')");
+      await run("share.configure(5,document.getElementById('from'),'source')");
+      assert.match(await browser.evaluate("share.sheet.querySelector('h3').innerText"),/Browser capture · H264.*Keeps your codec/);
+      assert.equal(await browser.evaluate("share.sheet.querySelector('.share-audio select').options[1].disabled"),false);
+      await run("share.sheet.close()");
+      await waitFor('source sheet removed',"!document.querySelector('.stream-sheet')");
+      await run("share.active=null");
     });
 
     await t.test('App audio stays requested for the Windows picker and its notice shows', async () => {
@@ -141,6 +293,40 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
       assert.deepEqual(await browser.evaluate(`calls.filter((c) => c[0] === 'retireShares').at(-1)`), ['retireShares', { keepShareId: 'n5' }]);
       assert.equal(await browser.evaluate(`share.active?.nativeId`), 'n5');
       await run(`share.active = null;`);
+    });
+
+    await t.test('another server owning capture does not offer a second unusable picker', async () => {
+      const state = await run(`
+        const s = await make(), bridge = window.__noiseDesktop, open = bridge.openSharePicker;
+        bridge.openSharePicker = async () => { throw Error('Inactive server'); };
+        try {
+          const result = await s.begin(5,document.getElementById('from'));
+          return [result,!!s.sheet?.open,!!s.browserRetry,s.error?.text];
+        } finally { bridge.openSharePicker = open; s.close(); }
+      `);
+      assert.deepEqual(state.slice(0,3),[false,false,false]);
+      assert.match(state[3],/Another server/);
+    });
+
+    await t.test('a pending native start survives unrelated room loss and settles when its page retires', async () => {
+      const state = await run(`
+        const s = await make(), bridge = window.__noiseDesktop, start = bridge.startNativeShare;
+        let rejectStart;
+        bridge.startNativeShare = () => new Promise((_,reject)=>{rejectStart=reject;});
+        try {
+          s.nativeRooms.add(6);
+          const starting = s.start(5,{resolution:1440,fps:60,bitrate:15,codec:'av1',audioMode:'off',preset:'Auto'});
+          const settled = s.active.settled.promise;
+          await new Promise(resolve=>setTimeout(resolve,0));
+          const id = s.active.startId;
+          s.retainRooms([5]);
+          const keep = calls.filter(c=>c[0]==='retireShares').at(-1)[1];
+          rejectStart(Error('Document retired'));
+          await starting;
+          return [!!id && keep?.keepStartId===id,await settled,s.active,s.browserRetry,s.error];
+        } finally { bridge.startNativeShare = start; s.close(); }
+      `);
+      assert.deepEqual(state,[true,false,null,null,null]);
     });
 
     await t.test('retrying a failed unframed native source switch closes its picker session', async () => {
@@ -228,10 +414,16 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
         curTrack = t2;
         RoomMedia.prototype.syncStillPublisher.call(fake);
         const second = fake.stillPublisher;
-        second?.stop();
-        return { restarted: second !== first && second?.track === t2, stoppedOld };
+        fake.networkOffline = true;
+        RoomMedia.prototype.syncStillPublisher.call(fake);
+        const paused = fake.stillPublisher === null;
+        fake.networkOffline = false;
+        RoomMedia.prototype.syncStillPublisher.call(fake);
+        const resumed = fake.stillPublisher?.track === t2 && fake.stillPublisher !== second;
+        fake.stillPublisher?.stop();
+        return { restarted: second !== first && second?.track === t2, stoppedOld, paused, resumed };
       `);
-      assert.deepEqual(changed, { restarted: true, stoppedOld: true });
+      assert.deepEqual(changed, { restarted: true, stoppedOld: true, paused: true, resumed: true });
     });
 
     await t.test('health overview rejects unsafe javascript: update URLs', async () => {

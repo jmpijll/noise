@@ -1,4 +1,4 @@
-//! Synchronous low-delay AV1 encoding. Create and use each session on its media worker.
+//! Synchronous low-delay NVENC encoding. Create and use each session on its media worker.
 mod flat_blocks;
 mod nvenc;
 mod rate;
@@ -9,6 +9,74 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use mini_cuda::CUstream;
 use serde::Serialize;
+
+/// Fixed for the lifetime of a hardware publication, including source changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeCodec {
+    Av1,
+    Hevc,
+    H264,
+}
+
+impl NativeCodec {
+    pub const PREFERENCE: [Self; 3] = [Self::Av1, Self::Hevc, Self::H264];
+
+    pub fn media(self) -> crate::rtc::media::Codec {
+        use crate::rtc::media::Codec;
+        match self {
+            Self::Av1 => Codec::Av1,
+            Self::Hevc => Codec::H265,
+            Self::H264 => Codec::H264,
+        }
+    }
+
+    fn access_unit(self, bytes: Vec<u8>) -> Bytes {
+        // NVENC already emits Annex B for H.26x. An AV1 temporal delimiter
+        // here would corrupt the start of the first NAL.
+        match self {
+            Self::Av1 => ensure_temporal_delimiter(bytes),
+            Self::Hevc | Self::H264 => bytes,
+        }.into()
+    }
+}
+
+/// Probe each capture codec independently. Keep the primary context alive
+/// across opens to avoid repeated driver startup, without occupying two
+/// NVENC sessions at once. The desktop helper checks D3D11 first.
+pub fn probe_capture_codecs() -> Result<(Vec<NativeCodec>, bool)> {
+    let _primary = super::cuda::Primary::retain()?;
+    let config = EncoderConfig {
+        width: 640,
+        height: 360,
+        fps: 30,
+        kbps: 1000,
+        gop: 0,
+    };
+    probe_with(|codec, hdr| {
+        let encoder = if hdr {
+            Encoder::new_hdr_pq(config)?
+        } else {
+            Encoder::new_sdr(config, codec)?
+        };
+        Ok(encoder.supports_cuda_surface())
+    })
+}
+
+fn probe_with(mut open: impl FnMut(NativeCodec, bool) -> Result<bool>) -> Result<(Vec<NativeCodec>, bool)> {
+    let mut codecs = Vec::new();
+    for codec in NativeCodec::PREFERENCE {
+        match open(codec, false) {
+            Ok(true) => codecs.push(codec),
+            Ok(false) => eprintln!("{codec:?} lacks registered CUDA input"),
+            Err(e) => eprintln!("{codec:?} NVENC unavailable: {e:#}"),
+        }
+    }
+    if codecs.is_empty() {
+        bail!("no supported NVENC capture codec");
+    }
+    let hdr = codecs.contains(&NativeCodec::Av1) && open(NativeCodec::Av1, true).unwrap_or(false);
+    Ok((codecs, hdr))
+}
 
 /// How frame pixels reach NVENC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -81,7 +149,7 @@ pub struct EncoderConfig {
     pub width: u32,
     /// Even luma height in pixels.
     pub height: u32,
-    /// Nominal frame rate for rate control. Also sets the one-frame VBV.
+    /// Nominal frame rate for rate control and the initial VBV credit.
     pub fps: u32,
     /// CBR target and peak rate in kbit/s.
     pub kbps: u32,
@@ -181,7 +249,7 @@ impl EncoderConfig {
         self.kbps * 1000
     }
 
-    /// One-frame VBV in bits. This matches FFmpeg's
+    /// One frame of VBV credit in bits. This matches FFmpeg's
     /// `-bufsize {kbps.div_ceil(fps)}k`.
     fn vbv_bits(&self) -> u32 {
         self.kbps.div_ceil(self.fps).saturating_mul(1000)
@@ -238,7 +306,11 @@ impl HdrPrecision {
 impl Encoder {
     /// Open an 8-bit NV12 BT.709 (limited-range SDR) AV1 Main session.
     pub fn new(config: EncoderConfig) -> Result<Self> {
-        Self::open(config, InputFormat::Nv12Bt709, HdrPrecision::Off)
+        Self::new_sdr(config, NativeCodec::Av1)
+    }
+
+    pub fn new_sdr(config: EncoderConfig, codec: NativeCodec) -> Result<Self> {
+        Self::open(config, codec, InputFormat::Nv12Bt709, HdrPrecision::Off)
     }
 
     /// Open a 10-bit P010 BT.2020 NCL + SMPTE ST 2084 PQ (limited-range HDR)
@@ -246,6 +318,7 @@ impl Encoder {
     pub fn new_hdr_pq(config: EncoderConfig) -> Result<Self> {
         Self::open(
             config,
+            NativeCodec::Av1,
             InputFormat::P010Bt2020Pq,
             HdrPrecision::configured()?,
         )
@@ -259,12 +332,13 @@ impl Encoder {
     ) -> Result<Self> {
         Self::open(
             config,
+            NativeCodec::Av1,
             InputFormat::P010Bt2020Pq,
             HdrPrecision::Required(profile),
         )
     }
 
-    fn open(config: EncoderConfig, format: InputFormat, mode: HdrPrecision) -> Result<Self> {
+    fn open(config: EncoderConfig, codec: NativeCodec, format: InputFormat, mode: HdrPrecision) -> Result<Self> {
         config.validate()?;
         let input_pref = surface::input_preference_from_env()?;
         let (session, hdr_precision_fallback) = open_with_hdr_policy(mode, input_pref, |input, profile| {
@@ -275,7 +349,7 @@ impl Encoder {
                     "HDR source-fidelity requires NVENC P4; remove the conflicting NOISE_NVENC_PRESET override"
                 )));
             }
-            nvenc::Session::open(&config, format, input, preset, profile)
+            nvenc::Session::open(&config, codec, format, input, preset, profile)
         })?;
         Ok(Self {
             config,
@@ -295,6 +369,12 @@ impl Encoder {
     /// Active NVENC input path for this session.
     pub fn input_path(&self) -> InputPath {
         self.session.input_path()
+    }
+
+    /// Driver-reported lower bounds for this codec, or the 4:2:0 minimum
+    /// when unavailable. The final encoded dimensions must also be even.
+    pub fn minimum_size(&self) -> (u32, u32) {
+        self.session.minimum_size
     }
 
     /// Active NVENC preset for this session.
@@ -410,7 +490,7 @@ impl Encoder {
         }
         let (bytes, keyframe) = self.session.encode(frame, force_keyframe)?;
         self.last_keyframe = keyframe;
-        Ok(Bytes::from(ensure_temporal_delimiter(bytes)))
+        Ok(self.session.codec.access_unit(bytes))
     }
 
     /// Populate this session's registered pitched CUDA surface directly on the
@@ -436,7 +516,7 @@ impl Encoder {
     {
         let (bytes, keyframe) = self.session.encode_surface(force_keyframe, fill)?;
         self.last_keyframe = keyframe;
-        Ok(Bytes::from(ensure_temporal_delimiter(bytes)))
+        Ok(self.session.codec.access_unit(bytes))
     }
 }
 
@@ -497,6 +577,27 @@ fn ensure_temporal_delimiter(mut packet: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_probe_keeps_h26x_on_missing_av1_and_never_advertises_unusable_surfaces() {
+        use NativeCodec::{Av1, H264, Hevc};
+        for hevc in [true, false] {
+            let (available, hdr) = probe_with(|codec, hdr| {
+                assert!(!hdr);
+                match codec {
+                    Av1 => bail!("AV1 unavailable"),
+                    Hevc => Ok(hevc),
+                    H264 => Ok(true),
+                }
+            }).unwrap();
+            assert_eq!(available, if hevc { vec![Hevc, H264] } else { vec![H264] });
+            assert!(!hdr);
+        }
+        assert!(probe_with(|_, _| Ok(false)).is_err());
+        let (all, hdr) = probe_with(|_, hdr| Ok(!hdr)).unwrap();
+        assert_eq!(all, NativeCodec::PREFERENCE);
+        assert!(!hdr);
+    }
 
     fn config() -> EncoderConfig {
         EncoderConfig {
@@ -651,6 +752,49 @@ mod tests {
             ensure_temporal_delimiter(Vec::new()),
             TEMPORAL_DELIMITER.to_vec()
         );
+    }
+
+    #[test]
+    fn annex_b_access_units_keep_their_start_codes() {
+        for codec in [NativeCodec::H264, NativeCodec::Hevc] {
+            let frame = [0, 0, 0, 1, 0x67, 1, 2, 3];
+            assert_eq!(codec.access_unit(frame.to_vec()).as_ref(), frame);
+        }
+    }
+
+    /// Synthetic NV12 only. Decode from the forced IDR with no earlier
+    /// parameter sets, as a late viewer would.
+    #[test]
+    #[ignore = "requires H.264 and HEVC NVENC, plus ffmpeg"]
+    fn native_h26x_reconfigures_and_decodes_from_late_idr() -> Result<()> {
+        use std::{io::Write, process::{Command, Stdio}};
+        let config = EncoderConfig { gop: 0, ..config() };
+        for codec in [NativeCodec::Hevc, NativeCodec::H264] {
+            let mut encoder = Encoder::new_sdr(config, codec)?;
+            assert!(encoder.supports_cuda_surface());
+            let mut frame = vec![128; config.nv12_len()];
+            let mut segment = Vec::new();
+            for index in 0..10 {
+                if index == 2 { encoder.set_bitrate(600)?; }
+                if index == 7 { encoder.set_bitrate(1000)?; }
+                frame[..640 * 360].fill(32 + index * 16);
+                let bytes = encoder.encode(&frame, index == 4)?;
+                assert!(bytes.starts_with(&[0, 0, 0, 1]) || bytes.starts_with(&[0, 0, 1]));
+                assert_eq!(encoder.last_keyframe(), matches!(index, 0 | 4));
+                if index >= 4 { segment.extend_from_slice(&bytes); }
+            }
+            let format = if codec == NativeCodec::H264 { "h264" } else { "hevc" };
+            let mut decoder = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-xerror", "-threads", "1",
+                    "-f", format, "-i", "pipe:0", "-f", "framehash", "pipe:1"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+            decoder.stdin.take().unwrap().write_all(&segment)?;
+            let output = decoder.wait_with_output()?;
+            assert!(output.status.success(), "{format} decode failed");
+            let hashes = String::from_utf8(output.stdout)?;
+            assert_eq!(hashes.lines().filter(|l| !l.starts_with('#')).count(), 6, "{format}");
+        }
+        Ok(())
     }
 
     /// Real hardware round trip. Opt-in: `NOISE_NVENC_SMOKE=1 cargo test

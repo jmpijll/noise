@@ -56,6 +56,7 @@ async fn publish_generated_to_browser() -> Result<()> {
         color: CaptureColor::Sdr,
     };
     let live = LiveOptions {
+        codec: crate::native_video::encoder::NativeCodec::Av1,
         video: LiveVideo {
             fps: settings.fps,
             requested_kbps: settings.requested_kbps,

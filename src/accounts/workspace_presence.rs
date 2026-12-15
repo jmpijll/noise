@@ -104,6 +104,7 @@ pub(super) fn heartbeat(
     client: &str,
     channel: Option<i64>,
     takeover: Option<bool>,
+    voice: Option<&super::VoiceUpdate>,
 ) -> Result<Value> {
     heartbeat_at(
         tx,
@@ -112,6 +113,7 @@ pub(super) fn heartbeat(
         client,
         channel,
         takeover,
+        voice,
         clock_ms(),
         join_clock(),
         None,
@@ -151,6 +153,7 @@ pub(crate) fn heartbeat_at(
     client: &str,
     channel: Option<i64>,
     takeover: Option<bool>,
+    voice: Option<&super::VoiceUpdate>,
     now_ms: i64,
     join_us: i64,
     live_mic_start: Option<i64>,
@@ -181,48 +184,76 @@ pub(crate) fn heartbeat_at(
         None => None,
     };
 
-    // Single active client enforcement across Web & Desktop for the same identity.
-    // Callers that omit `takeover` retain legacy behavior; v1.3+ clients send `takeover: true`
-    // on connect/voice-join/"Switch here" and `takeover: false` on background heartbeats.
-    let mut superseded = false;
+    // Only the voice slot is exclusive. A login, resume or another tab's
+    // idle heartbeat never evicts media or deletes another client's presence.
+    let owner = voice_owner(tx, member, now_ms)?;
+    let mine = owner.as_ref().is_some_and(|o| o.token == token && o.client == client);
+    let other = owner.as_ref().filter(|_| !mine);
     let mut evicted_other = false;
-    if let Some(wants_takeover) = takeover {
-        let current_active: Option<(Vec<u8>, String)> = tx
-            .prepare_cached(
-                "SELECT token_hash, client_id FROM active_member_clients WHERE member_id = ?1",
-            )?
-            .query_row([member], |r| Ok((r.get(0)?, r.get(1)?)))
-            .ok();
-        let another_active = current_active
-            .as_ref()
-            .is_some_and(|(t, c)| t.as_slice() != token.as_slice() || c != client);
-        if another_active && !wants_takeover && channel.is_none() {
-            superseded = true;
-            tx.execute(
-                "DELETE FROM workspace_presence WHERE token_hash=?1 AND client_id=?2",
-                params![token, client],
-            )?;
+    let mut voice_id = None;
+    let mut changed = false;
+    let mut superseded = false;
+    if let Some(update) = voice {
+        ensure!(
+            channel.is_some() && matches!(update.mode.as_str(), "mic" | "muted" | "listen")
+                && !(update.renew.is_some() && update.transfer_from.is_some()),
+            Denied::InvalidInput("voice")
+        );
+        // Compare and swap under the same writer lock as the roster change.
+        superseded = if let Some(id) = &update.renew {
+            !mine || !owner.as_ref().is_some_and(|o| o.id == *id && Some(o.channel) == channel)
+        } else if let Some(from) = &update.transfer_from {
+            !other.is_some_and(|o| {
+                // A stale prompt must not take over a different call or
+                // enable a microphone after the source muted or switched to listen.
+                o.id == *from && Some(o.channel) == channel && match o.mode.as_deref() {
+                    Some("mic") => true,
+                    Some("muted") => update.mode != "mic",
+                    Some("listen") | None => update.mode == "listen",
+                    _ => false,
+                }
+            })
         } else {
-            if another_active {
-                evicted_other = true;
-                tx.execute(
-                    "DELETE FROM workspace_presence WHERE token_hash IN (
-                        SELECT token_hash FROM sessions WHERE member_id = ?1
-                     ) AND NOT (token_hash = ?2 AND client_id = ?3)",
-                    params![member, token, client],
-                )?;
-            }
-            tx.prepare_cached(
-                "INSERT INTO active_member_clients(member_id, token_hash, client_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(member_id) DO UPDATE SET
-                   token_hash = excluded.token_hash,
-                   client_id = excluded.client_id,
-                   updated_at = excluded.updated_at",
-            )?
-            .execute(params![member, token, client, now_ms])?;
-        }
+            other.is_some()
+        };
+    } else if channel.is_some() && other.is_some() {
+        // Old background heartbeats never take a call back. Preserve the
+        // pre-takeover protocol between legacy peers only.
+        superseded = takeover == Some(false) || other.is_some_and(|o| o.mode.is_some());
     }
+
+    if !superseded && channel.is_some() && (voice.is_some() || takeover.is_some()) {
+        evicted_other = other.is_some();
+        if evicted_other {
+            tx.execute(
+                "UPDATE workspace_presence SET voice_channel=NULL, voice_join_seq=NULL
+                 WHERE voice_channel IS NOT NULL AND token_hash IN (
+                    SELECT token_hash FROM sessions WHERE member_id=?1
+                 ) AND NOT (token_hash=?2 AND client_id=?3)",
+                params![member, token, client],
+            )?;
+        }
+        let mode = voice.map(|v| if v.connecting { "connecting" } else { v.mode.as_str() });
+        let renew = mine && owner.as_ref().is_some_and(|o| Some(o.channel) == channel)
+            && voice.is_none_or(|v| v.renew.is_some());
+        changed = !renew || owner.as_ref().is_some_and(|o| o.mode.as_deref() != mode);
+        voice_id = Some(tx.query_row::<String, _, _>(
+            "INSERT INTO active_member_clients(member_id,token_hash,client_id,updated_at,voice_id,voice_mode)
+             VALUES (?1,?2,?3,?4,lower(hex(randomblob(16))),?5)
+             ON CONFLICT(member_id) DO UPDATE SET
+               token_hash=excluded.token_hash,client_id=excluded.client_id,updated_at=excluded.updated_at,
+               voice_id=CASE WHEN ?6 THEN voice_id ELSE excluded.voice_id END,voice_mode=excluded.voice_mode
+             RETURNING voice_id",
+            params![member, token, client, now_ms, mode, renew],
+            |r| r.get(0),
+        )?);
+    } else if mine && channel.is_none() {
+        tx.execute("DELETE FROM active_member_clients WHERE member_id=?1", [member])?;
+        changed = true;
+    }
+    let elsewhere = other.filter(|o| !evicted_other && o.mode.as_deref() != Some("connecting")).map(|o| json!({
+        "channel_id": o.channel, "id": o.id, "mode": o.mode.as_deref().unwrap_or("listen"),
+    }));
 
     if !superseded {
         // A member keeps one room-session start while any unexpired lease or
@@ -263,7 +294,7 @@ pub(crate) fn heartbeat_at(
         tx.prepare_cached(
             "DELETE FROM workspace_presence WHERE token_hash=?1 AND client_id IN (
                 SELECT client_id FROM workspace_presence WHERE token_hash=?1 AND client_id!=?2
-                ORDER BY seen_at DESC,client_id LIMIT -1 OFFSET 15)",
+                ORDER BY voice_channel IS NOT NULL DESC,seen_at DESC,client_id LIMIT -1 OFFSET 15)",
         )?
         .execute(params![token, client])?;
     }
@@ -305,6 +336,9 @@ pub(crate) fn heartbeat_at(
         "members": members,
         "superseded": superseded,
         "evicted_other": evicted_other,
+        "voice_id": voice_id,
+        "voice_elsewhere": elsewhere,
+        "voice_changed": changed,
     }))
 }
 
@@ -322,28 +356,41 @@ pub(super) fn leave(tx: &Transaction<'_>, session: &str, client: &str) -> Result
     Ok(json!({"left": true}))
 }
 
-/// Returns `true` when `member` currently has an unexpired active client on a
-/// different session token ("active on another device"), meaning `session` has
-/// been replaced and must not emit live typing events.
-pub fn is_session_superseded(
-    db: &Connection,
-    member: i64,
-    session: &str,
-    now_ms: i64,
-) -> Result<bool> {
-    let cutoff = cutoff_at(now_ms);
-    let active: Option<Vec<u8>> = db
-        .prepare_cached(
-            "SELECT token_hash FROM active_member_clients
-             WHERE member_id = ?1 AND updated_at > ?2",
-        )?
-        .query_row(params![member, cutoff], |r| r.get(0))
-        .optional()?;
-    let Some(active_token) = active else {
-        return Ok(false);
+struct VoiceOwner {
+    token: Vec<u8>,
+    client: String,
+    channel: i64,
+    id: String,
+    mode: Option<String>,
+}
+
+// Join the actual lease: a moderator disconnect, deleted channel or expired
+// session invalidates ownership even before the next heartbeat or sweep.
+fn voice_owner(db: &Connection, member: i64, now_ms: i64) -> Result<Option<VoiceOwner>> {
+    Ok(db.prepare_cached(
+        "SELECT a.token_hash,a.client_id,p.voice_channel,a.voice_id,a.voice_mode
+         FROM active_member_clients a JOIN workspace_presence p USING(token_hash,client_id)
+         WHERE a.member_id=?1 AND a.updated_at>?2 AND p.seen_at>?2
+           AND p.voice_channel IS NOT NULL AND a.voice_id IS NOT NULL",
+    )?.query_row(params![member, cutoff_at(now_ms)], |r| {
+        Ok(VoiceOwner {
+            token: r.get(0)?, client: r.get(1)?, channel: r.get(2)?, id: r.get(3)?, mode: r.get(4)?,
+        })
+    }).optional()?)
+}
+
+pub(crate) fn check_mic_owner(
+    db: &Connection, member: i64, session: &str, channel: i64, id: Option<&str>, now_ms: i64,
+) -> Result<()> {
+    let owner = voice_owner(db, member, now_ms)?;
+    let allowed = match owner {
+        Some(o) if id.is_some() || o.mode.is_some() => {
+            id == Some(o.id.as_str()) && o.channel == channel && o.token == hash(SESSION, session)
+        }
+        _ => id.is_none(),
     };
-    let token = hash(SESSION, session);
-    Ok(active_token.as_slice() != token.as_slice())
+    ensure!(allowed, Denied::Forbidden);
+    Ok(())
 }
 
 /// Every voice room's listed roster: room -> (member, join ticket) for the
@@ -745,6 +792,7 @@ mod tests {
                     client_id: "browser".into(),
                     voice_channel: ch,
                     takeover: None,
+                    voice: None,
                 },
             )
         };
@@ -832,6 +880,45 @@ mod tests {
     }
 
     #[test]
+    fn only_a_current_call_can_be_moved_or_publish_audio() -> Result<()> {
+        let (mut db, tokens) = setup_presence_db(&[(10, "Alpha", "a")], &[(20, "Lounge")])?;
+        let token = &tokens[0];
+        let now = CLOCK_BASE_MS + 1;
+        let beat = |db: &mut Connection, client: &str, ch, voice: Value, t| -> Result<Value> {
+            let tx = db.transaction()?;
+            let update: Option<accounts::VoiceUpdate> = serde_json::from_value(voice)?;
+            let result = heartbeat_at(
+                &tx, 10, token, client, ch, Some(false), update.as_ref(), t, t * 1000, None,
+            )?;
+            tx.commit()?;
+            Ok(result)
+        };
+        let started = beat(&mut db, "a", Some(20), json!({"mode":"mic","connecting":true}), now)?;
+        let first = started["voice_id"].as_str().unwrap();
+        assert!(beat(&mut db, "b", None, Value::Null, now)?["voice_elsewhere"].is_null());
+        check_mic_owner(&db, 10, token, 20, Some(first), now)?;
+        beat(&mut db, "a", Some(20), json!({"mode":"muted","renew":first}), now)?;
+        let shown = beat(&mut db, "b", None, Value::Null, now)?;
+        assert_eq!(shown["voice_elsewhere"]["mode"], "muted");
+        let loud = json!({"mode":"mic","transfer_from":first});
+        assert_eq!(beat(&mut db, "b", Some(20), loud, now)?["superseded"], true);
+        let switch = json!({"mode":"muted","transfer_from":first});
+        let moved = beat(&mut db, "b", Some(20), switch.clone(), now)?;
+        let second = moved["voice_id"].as_str().unwrap();
+        assert!(check_mic_owner(&db, 10, token, 20, Some(first), now).is_err());
+        assert!(check_mic_owner(&db, 10, token, 20, None, now).is_err());
+        assert_eq!(beat(&mut db, "c", Some(20), switch, now)?["superseded"], true);
+        check_mic_owner(&db, 10, token, 20, Some(second), now)?;
+        let later = now + LEASE_MS;
+        let expired = beat(&mut db, "a", None, Value::Null, later)?;
+        assert!(expired["voice_elsewhere"].is_null());
+        let stale = json!({"mode":"muted","renew":second});
+        assert_eq!(beat(&mut db, "b", Some(20), stale, later)?["superseded"], true);
+        assert!(check_mic_owner(&db, 10, token, 20, Some(second), later).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn voice_roster_follows_join_order_not_member_id() -> Result<()> {
         let (mut db, tokens) = setup_presence_db(
             &[(10, "A", "a"), (11, "B", "b"), (12, "C", "c")],
@@ -845,6 +932,7 @@ mod tests {
                     client_id: client.into(),
                     voice_channel: ch,
                     takeover: None,
+                    voice: None,
                 },
             )
         };
@@ -914,7 +1002,7 @@ mod tests {
         let t0 = 1_000_000i64;
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 10, &silent, "web", Some(20), Some(false), t0, 100, None)?;
+            heartbeat_at(&tx, 10, &silent, "web", Some(20), Some(false), None, t0, 100, None)?;
             tx.commit()?;
         }
         assert_eq!(
@@ -926,7 +1014,7 @@ mod tests {
         let t_expired = t0 + LEASE_MS;
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 11, &bystander, "web", None, Some(false), t_expired, 200, None)?;
+            heartbeat_at(&tx, 11, &bystander, "web", None, Some(false), None, t_expired, 200, None)?;
             tx.commit()?;
         }
         // A's row is already gone from SQLite.
@@ -968,7 +1056,7 @@ mod tests {
         let t1 = t0 + 10_000;
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 10, &alpha, "web", Some(20), Some(false), t0, 100, None)?;
+            heartbeat_at(&tx, 10, &alpha, "web", Some(20), Some(false), None, t0, 100, None)?;
             tx.commit()?;
         }
         assert_eq!(
@@ -977,7 +1065,7 @@ mod tests {
         );
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 11, &bravo, "web", Some(20), Some(false), t1, 200, None)?;
+            heartbeat_at(&tx, 11, &bravo, "web", Some(20), Some(false), None, t1, 200, None)?;
             tx.commit()?;
         }
         assert_eq!(
@@ -991,7 +1079,7 @@ mod tests {
         let t2 = t0 + LEASE_MS;
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 10, &alpha, "web", Some(20), Some(false), t2, 300, None)?;
+            heartbeat_at(&tx, 10, &alpha, "web", Some(20), Some(false), None, t2, 300, None)?;
             tx.commit()?;
         }
         let events = announcer.reconcile_all(&all_voice_members_at(&db, t2)?, &no_mics);
@@ -1014,7 +1102,7 @@ mod tests {
         // ahead of Alpha and no event is emitted.
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 11, &bravo, "desktop", Some(20), None, t2 + 2_000, 400, None)?;
+            heartbeat_at(&tx, 11, &bravo, "desktop", Some(20), None, None, t2 + 2_000, 400, None)?;
             tx.commit()?;
         }
         assert!(
@@ -1061,8 +1149,8 @@ mod tests {
         {
             let tx = db.transaction()?;
             let a_mic = mics.get(&20).and_then(|m| m.get(&10).copied());
-            heartbeat_at(&tx, 10, &alpha, "web", Some(20), Some(false), t0, 150, a_mic)?;
-            heartbeat_at(&tx, 11, &bravo, "web", Some(20), Some(false), t0, 200, None)?;
+            heartbeat_at(&tx, 10, &alpha, "web", Some(20), Some(false), None, t0, 150, a_mic)?;
+            heartbeat_at(&tx, 11, &bravo, "web", Some(20), Some(false), None, t0, 200, None)?;
             tx.commit()?;
         }
         assert_eq!(
@@ -1075,7 +1163,7 @@ mod tests {
         let t_mid = t0 + LEASE_MS / 2;
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 11, &bravo, "web", Some(20), Some(false), t_mid, 250, None)?;
+            heartbeat_at(&tx, 11, &bravo, "web", Some(20), Some(false), None, t_mid, 250, None)?;
             tx.commit()?;
         }
         // Cross Alpha's lease expiry while Alpha's mic is still live; renew
@@ -1084,7 +1172,7 @@ mod tests {
         {
             let tx = db.transaction()?;
             let a_mic = mics.get(&20).and_then(|m| m.get(&10).copied());
-            heartbeat_at(&tx, 10, &alpha, "web", Some(20), Some(false), t_exp, 300, a_mic)?;
+            heartbeat_at(&tx, 10, &alpha, "web", Some(20), Some(false), None, t_exp, 300, a_mic)?;
             tx.commit()?;
         }
         assert_eq!(
@@ -1151,7 +1239,7 @@ mod tests {
         // B's heartbeat arrives before A's: each inherits their live mic start.
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 11, &b, "web", Some(20), Some(false), now_ms, 300, mics.get(&11).copied())?;
+            heartbeat_at(&tx, 11, &b, "web", Some(20), Some(false), None, now_ms, 300, mics.get(&11).copied())?;
             tx.commit()?;
         }
         assert_eq!(
@@ -1160,7 +1248,7 @@ mod tests {
         );
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 10, &a, "web", Some(20), Some(false), now_ms, 400, mics.get(&10).copied())?;
+            heartbeat_at(&tx, 10, &a, "web", Some(20), Some(false), None, now_ms, 400, mics.get(&10).copied())?;
             tx.commit()?;
         }
         assert_eq!(
@@ -1200,7 +1288,7 @@ mod tests {
         );
         {
             let tx = db.transaction()?;
-            heartbeat_at(&tx, 10, &a, "web", Some(20), Some(false), now_ms, 600, None)?;
+            heartbeat_at(&tx, 10, &a, "web", Some(20), Some(false), None, now_ms, 600, None)?;
             tx.commit()?;
         }
         assert_eq!(
@@ -1255,6 +1343,7 @@ mod tests {
             "web",
             Some(20),
             Some(false),
+            None,
             |_| Ok((gate.lock().unwrap(), clock.load(Ordering::Acquire), 100, None)),
         )?;
         drop(g);
@@ -1265,6 +1354,7 @@ mod tests {
             "web",
             Some(20),
             Some(false),
+            None,
             |_| Ok((gate.lock().unwrap(), clock.load(Ordering::Acquire), 200, None)),
         )?;
         drop(g);
@@ -1299,6 +1389,7 @@ mod tests {
                 "web",
                 Some(20),
                 Some(false),
+                None,
                 |_| {
                     let g = gate_for_worker.lock().unwrap();
                     let now_ms = clock_for_worker.load(Ordering::Acquire);
@@ -1343,6 +1434,7 @@ mod tests {
             "web",
             Some(20),
             Some(false),
+            None,
             |_| Ok((gate.lock().unwrap(), clock.load(Ordering::Acquire), 400, None)),
         )?;
         drop(g);
@@ -1502,6 +1594,7 @@ mod tests {
                         &cid,
                         ch,
                         None,
+                        None,
                         now_ms,
                         next_join(),
                         mic_start,
@@ -1548,6 +1641,7 @@ mod tests {
                                 c,
                                 ch,
                                 takeover,
+                                None,
                                 now_ms,
                                 next_join(),
                                 mic_start,
@@ -1620,6 +1714,7 @@ mod tests {
                             c,
                             None,
                             Some(false),
+                            None,
                             now_ms,
                             next_join(),
                             None,
@@ -1683,6 +1778,7 @@ mod tests {
                                 c,
                                 Some(room),
                                 Some(false),
+                                None,
                                 now_ms,
                                 next_join(),
                                 None,
@@ -1732,6 +1828,7 @@ mod tests {
                                 &tokens[m_idx],
                                 c,
                                 Some(room),
+                                None,
                                 None,
                                 now_ms,
                                 next_join(),
@@ -1846,6 +1943,7 @@ mod tests {
                                 c,
                                 Some(room),
                                 Some(false),
+                                None,
                                 now_ms,
                                 next_join(),
                                 None,

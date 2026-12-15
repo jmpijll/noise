@@ -215,6 +215,18 @@ impl OverrideTarget {
     }
 }
 
+/// A new join expects an empty slot. A transfer names the specific call
+/// seen on the other device. A renewal can only extend its own lease.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceUpdate {
+    pub mode: String,
+    #[serde(default)]
+    pub connecting: bool,
+    pub transfer_from: Option<String>,
+    pub renew: Option<String>,
+}
+
 /// Requests from native or web clients. `session` is the caller's bearer
 /// token, carried outside the command. Operations before `sign_out` work
 /// without a session.
@@ -295,6 +307,7 @@ pub enum Command {
         voice_channel: Option<i64>,
         #[serde(default)]
         takeover: Option<bool>,
+        voice: Option<VoiceUpdate>,
     },
     LeaveWorkspace {
         client_id: String,
@@ -716,6 +729,7 @@ pub(crate) fn heartbeat_with_gate<G>(
     client_id: &str,
     voice_channel: Option<i64>,
     takeover: Option<bool>,
+    voice: Option<&VoiceUpdate>,
     on_locked: impl FnOnce(i64) -> Result<(G, i64, i64, Option<i64>)>,
 ) -> Result<(i64, Value, G)> {
     let session = session.map_or_else(|| deny(Denied::Unauthenticated), Ok)?;
@@ -729,6 +743,7 @@ pub(crate) fn heartbeat_with_gate<G>(
         client_id,
         voice_channel,
         takeover,
+        voice,
         now_ms,
         join_us,
         mic_start,

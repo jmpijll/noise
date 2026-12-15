@@ -1499,8 +1499,11 @@ body[data-chrome="custom"] .workspace:has(#panes[hidden]) .win-titlebar {
   min-height: 0;
   display: flex;
 }
-.conv-body > .stage-split {
+.conversation-main {
+  display: flex;
+  flex-direction: column;
   flex: 1;
+  min-height: 0;
   min-width: 0;
 }
 
@@ -2885,6 +2888,40 @@ dialog[open]::backdrop {
 /* ============================================================
    v1.3.0 — TAKEOVER, SPEAKING RINGS, SOUNDBOARD, EMOJI, GIF, RICH CHAT
 ============================================================ */
+.voice-transfer {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 10px;
+  padding: 6px 16px;
+  container: voice-transfer / inline-size;
+  background: color-mix(in srgb, var(--red) 12%, var(--bg2));
+  border-inline-start: 4px solid var(--red);
+  border-bottom: 1px solid var(--red-line);
+  color: var(--fg);
+  font-size: var(--fs-6);
+}
+.voice-transfer[hidden] { display: none; }
+.voice-transfer > svg { flex: none; color: var(--red); }
+.voice-transfer > span { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.voice-transfer strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.voice-transfer span span { flex: none; }
+.voice-transfer button {
+  margin-left: auto;
+  flex: none;
+  min-height: 32px;
+  background: color-mix(in srgb, var(--red) 55%, #550014);
+  color: #fff;
+  border-color: var(--red);
+}
+.voice-transfer button:hover { background: color-mix(in srgb, var(--red) 45%, #430010); color: #fff; }
+@container voice-transfer (max-width: 520px) {
+  .voice-transfer > span { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; }
+}
+body[data-layout="phone"] .voice-transfer { padding: 4px 10px; gap: 8px; }
+body[data-layout="phone"] .voice-transfer > span { display: grid; gap: 1px; }
+body[data-layout="phone"] .voice-transfer button { min-height: 44px; }
+
 .superseded-banner {
   display: flex;
   align-items: center;
@@ -3820,6 +3857,23 @@ body[data-layout="phone"] #feed {
    with the media's rounded corners, at its own shape within --media-max-w ×
    --media-max-h; its name is its tooltip and alt text, and the lightbox's
    title. Until its bytes arrive a placeholder of the same size shimmers. */
+.post-main .attachment.attachment-video { width: min(100%, 480px); }
+.attachment-video video { display: block; width: 100%; max-height: min(56vh, 360px); background: #08090a; }
+.video-unavailable { display: block; padding: var(--sp-4) var(--sp-5) 0; }
+.attachment .attachment-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-meta:has(.attachment-state) { flex-wrap: wrap; row-gap: var(--sp-2); }
+.attachment-meta .attachment-state { flex-wrap: wrap; }
+.clip-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-5) var(--sp-3);
+  font-size: var(--fs-2);
+}
+.clip-tools button { color: var(--amber); padding: var(--sp-1) var(--sp-3); }
+.clip-tools button:hover { text-decoration: underline; }
 .post-main .attachment.attachment-media {
   display: block;
   width: fit-content;
@@ -4197,7 +4251,8 @@ body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) 
 .comp #gif-btn { margin: 0 var(--sp-1); }
 .comp .cmdchip .mono { color: var(--fg3); }
 .comp .hint {
-  margin-left: auto;
+  flex: 1;
+  justify-content: flex-end;
   margin-right: var(--sp-4);
   display: flex;
   align-items: center;
@@ -4210,6 +4265,7 @@ body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) 
 .comp .hint > span { display: inline-flex; align-items: center; gap: var(--sp-2); }
 .comp .hint .kbd { font-size: var(--fs-1); padding: var(--sp-1) var(--sp-2) var(--sp-0-5); color: var(--fg3); }
 .comp .send {
+  margin-left: auto;
   width: var(--ctl-h-md);
   height: var(--ctl-h-md);
   border-radius: var(--r-lg);
@@ -4225,8 +4281,6 @@ body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) 
 .comp .send.is-ready:hover { background: var(--amber); filter: brightness(1.06); }
 body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) .comp :is(.hint, .cmdchip),
 .stage-split.is-voice-chat > .chat-panel .comp :is(.hint, .cmdchip) { display: none; }
-body[data-layout="phone"] .comp .send,
-.stage-split.is-voice-chat > .chat-panel .comp .send { margin-left: auto; }
 .stage-split.is-voice-chat > .chat-panel .comp { margin: 0 var(--sp-5) var(--sp-5); }
 body[data-layout="phone"] .comp { margin: 0 var(--sp-5) var(--sp-5); }
 body[data-layout="phone"] .comp :is(.ib, .send) { width: var(--tap); height: var(--tap); border-radius: var(--r-xl); }

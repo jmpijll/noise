@@ -1518,11 +1518,8 @@ try {
     await key(b, 'Escape', {}, `${rowFor(mine.message_id)}.querySelector('.inline-edit-form textarea')`);
     await waitFor(b, 'note editor closed', `!${rowFor(mine.message_id)}.querySelector('.inline-edit-form')`);
   }
-  // A closed tab of this profile may still be the active client on the
-  // host: a refresh asks. Done when the host has answered a presence check
-  // (its handler runs in the same task as the reply's read) or the page
-  // already shows itself superseded; then this page takes the session back.
-  const takeBack = async () => {
+  // Reloading a tab should never require a workspace takeover.
+  const refreshPresence = async () => {
     await b.evaluate(`(() => {
       const real = window.fetch;
       window.presenceAnswered = false;
@@ -1540,12 +1537,8 @@ try {
       window.unhookPresence = () => { if (window.fetch !== real) window.fetch = real; };
       window.dispatchEvent(new Event('noise:refresh'));
     })()`);
-    await waitFor(b, 'presence checked', `window.presenceAnswered || !${q('#superseded-banner')}.hidden`, 30000);
+    await waitFor(b, 'presence checked', 'window.presenceAnswered', 30000);
     await b.evaluate('window.unhookPresence(); void 0');
-    if (await b.evaluate(`!${q('#superseded-banner')}.hidden`)) {
-      await click(b, '#takeover-btn');
-      await waitFor(b, 'session back here', `${q('#superseded-banner')}.hidden`, 30000);
-    }
   };
   // 14. Another tab of this profile (same browser, same IndexedDB) commits a
   // concealing edit while this page shows #clips with the picker open and
@@ -1584,7 +1577,7 @@ try {
     await b.send('Target.closeTarget', { targetId }, { sessionId: null });
     // The other tab may have taken the session over (the host may still say
     // so after it closed): ask with a refresh, and take it back.
-    await takeBack();
+    await refreshPresence();
     await resetSurfaces();
     await click(b, chan(general));
     await waitFor(b, 'back in general', `${q('#message')}.getAttribute('aria-label') === 'Message #general'`);
@@ -1646,7 +1639,7 @@ try {
     await tab.run('window.openGate(); void 0');
     await tab.close();
     await b.evaluate('window.holdEvents = null; window.releaseEvents(); void 0');
-    await takeBack();
+    await refreshPresence();
     await resetSurfaces();
   }
   // A second browser signed in as Rik (a plain member) for a private channel
@@ -3425,7 +3418,7 @@ try {
   for (const b of browsers) if (b.pageErrors?.length) console.error('page errors:', b.pageErrors);
   // Where each page was when it failed.
   for (const b of browsers) {
-    const state = await b.evaluate(`({ signIn: !document.querySelector('#entry').hidden, superseded: !document.querySelector('#superseded-banner')?.hidden,
+    const state = await b.evaluate(`({ signIn: !document.querySelector('#entry').hidden, voiceTransfer: !document.querySelector('#voice-transfer')?.hidden,
       composer: document.querySelector('#message')?.getAttribute('aria-label'), status: document.querySelector('#channel-description')?.textContent, login: document.querySelector('#login-status')?.textContent, url: location.pathname,
       last: [...document.querySelectorAll('#feed .post')].slice(-3).map((p) => p.textContent.slice(0, 60)) })`).catch((err) => err.message);
     console.error('[' + b.label + ']', JSON.stringify(state), b.consoleLogs.slice(-5));

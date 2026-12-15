@@ -27,7 +27,7 @@
   const DEFAULT_THEME = 'dark';
   let selected = DEFAULT_THEME;
   let density = 'default';
-  let statusline = false, hints = false, motion = true;
+  let statusline = false, shareDetails = false, hints = false, motion = true;
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const library = $('theme-library');
   const editor = $('theme-editor');
@@ -94,6 +94,7 @@
     if (DENSITIES.includes(saved?.density)) density = saved.density;
     // Earlier versions stored the old on-by-default value on every theme edit.
     statusline = saved?.developerStats === true;
+    shareDetails = saved?.shareDetails === true;
     hints = saved?.shortcutHints === true;
     motion = saved?.animations !== false;
   } catch { /* The editor also works for the current visit without storage. */ }
@@ -101,7 +102,7 @@
   function persist() {
     try {
       localStorage.setItem(storageKey, JSON.stringify({
-        theme: selected, density, developerStats: statusline, shortcutHints: hints, animations: motion, custom: [...savedThemes.values()],
+        theme: selected, density, developerStats: statusline, shareDetails, shortcutHints: hints, animations: motion, custom: [...savedThemes.values()],
       }));
     } catch {}
   }
@@ -120,6 +121,7 @@
       for (const key of appliedTokens) body.style.setProperty('--' + key, tokens[key]);
     } else body.dataset.tone = BUILT_INS.get(id)?.[1] ?? 'dark';
     body.dataset.density = density;
+    body.dataset.shareDetails = shareDetails ? 'on' : 'off';
     body.dataset.statusline = statusline ? 'on' : 'off';
     body.dataset.shortcutHints = hints ? 'on' : 'off';
     if ($('shortcut-hints')) $('shortcut-hints').checked = hints;
@@ -138,6 +140,7 @@
     if ($('reduce-help')) $('reduce-help').textContent = reduced.matches
       ? 'Reduced motion is enabled on your device.'
       : 'Keep themes and avatars still and skip interface animations.';
+    if ($('share-details-on')) $('share-details-on').checked = shareDetails;
     if ($('statusline-on')) $('statusline-on').checked = statusline;
     $('settings-edit-theme').hidden = !savedThemes.has(selected);
     for (const input of library.querySelectorAll('input')) input.checked = input.value === selected;
@@ -160,6 +163,9 @@
       paint(); persist();
     });
   }
+  $('share-details-on')?.addEventListener('change', (e) => {
+    shareDetails = e.target.checked; paint(); persist();
+  });
   $('statusline-on')?.addEventListener('change', (e) => {
     statusline = e.target.checked; paint(); persist();
     window.dispatchEvent(new CustomEvent('noise:statusline', { detail: statusline }));

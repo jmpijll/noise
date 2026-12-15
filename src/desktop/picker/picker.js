@@ -20,12 +20,12 @@
     screen: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/>',
   };
   const $ = (s) => document.querySelector(s);
-  const tabs = $('.source-tabs'), strip = $('.source-list'), filter = $('.source-filter input');
-  const status = $('.source-filter span'), more = $('.sources-next');
+  const tabs = $('.source-tabs'), strip = $('.source-list');
+  const status = $('.source-actions span'), more = $('.sources-next');
   // The host names the sheet's action (Go live or Apply) in the fragment.
   const go = el('button', new URLSearchParams(location.hash.slice(1)).get('action') === 'apply' ? 'Apply' : 'Go live', 'confirm');
   go.type = 'button';
-  $('.source-filter').append(go);
+  $('.source-actions').append(go);
   let list = [], kind = 'all', selected = null, visible = false, bound = false, closed = false, timer = 0, hellos = 0;
   // Keyed by source id so 3s refreshes diff cards in place and reuse decoded
   // thumbnail blob URLs when `s.jpeg` is unchanged.
@@ -149,7 +149,6 @@
   tabs.append(link);
   more.onclick = () => strip.scrollBy({ left: strip.clientWidth, behavior: 'smooth' });
   strip.onscroll = () => { more.disabled = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 2; };
-  filter.oninput = () => render(true);
   strip.onkeydown = (e) => {
     const names = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
     if (!names.includes(e.key)) return;
@@ -207,11 +206,9 @@
   function render(resetScroll = false) {
     const focused = strip.contains(document.activeElement) && document.activeElement.dataset.id;
     const left = resetScroll ? 0 : strip.scrollLeft;
-    const needle = filter.value.toLowerCase();
-    const matches = list.filter((s) => inTab(s, kind) && s.title.toLowerCase().includes(needle));
+    const matches = list.filter((s) => inTab(s, kind));
     const previous = selected;
     selected = (matches.find((s) => s.id === previous) || matches[0] || {}).id || null;
-    filter.placeholder = 'Filter ' + list.length + ' sources…';
     tabButtons.forEach((b, i) => {
       const k = Object.keys(kinds)[i];
       b.replaceChildren(...(symbols[k] ? [icon(k)] : []), kinds[k], el('small', String(list.filter((s) => inTab(s, k)).length)));
@@ -249,7 +246,7 @@
     const shown = Math.min(matches.length, innerWidth <= 600 ? 1 : 3);
     status.textContent = closed ? 'Sources unavailable · use the Windows picker'
       : !bound ? 'Loading sources…'
-      : matches.length ? shown + ' shown' + (matches.length > shown ? ' · the row scrolls' : '') : 'No matching sources';
+      : matches.length ? '' : 'No sources in this category';
     more.hidden = matches.length <= shown;
     go.disabled = !bound || !selected;
     if (resetScroll) strip.scrollLeft = 0;

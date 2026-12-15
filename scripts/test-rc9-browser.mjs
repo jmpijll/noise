@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-import { RoomMedia, SpeakingHold, parseNegotiatedVideoMaxKbps, preferredCodecs } from '../src/browser/room-media.mjs';
+import { Peer, RoomMedia, SpeakingHold, parseNegotiatedVideoMaxKbps, preferredCodecs } from '../src/browser/room-media.mjs';
 import {
   ScreenShare,
   reset4k60State,
@@ -146,15 +146,15 @@ test('motion controller ignores a single dip, steps down gradually, and restores
 test('4K60 promotion requires consecutive healthy full-size samples, not a bandwidth spike', async t => {
   let tick;
   t.mock.method(globalThis, 'setInterval', fn => { tick = fn; });
-  let now = 1000, frames = 0, bwe = 30e6;
+  let now = 1000, frames = 0, bwe = 30e6, height=1080, totalEncodeTime=0, powerEfficientEncoder;
   t.mock.method(Date, 'now', () => now);
   const changes = [];
-  const sender = {track:{kind:'video'},getParameters:()=>({encodings:[{maxFramerate:30}]})};
+  const sender = {track:{kind:'video',getSettings:()=>({height:2160})},getParameters:()=>({encodings:[{maxFramerate:30}]})};
   const pc = {
     getSenders: () => [sender],
     getStats: async () => new Map([
       ['out', {id:'out', kind:'video', type:'outbound-rtp', timestamp:now,
-        framesEncoded:frames, bytesSent:frames*500, frameHeight:2160}],
+        framesEncoded:frames, bytesSent:frames*500, frameHeight:height, totalEncodeTime, powerEfficientEncoder}],
       ['pair', {type:'candidate-pair', nominated:true, availableOutgoingBitrate:bwe}],
     ]),
   };
@@ -163,16 +163,43 @@ test('4K60 promotion requires consecutive healthy full-size samples, not a bandw
   share.apply4k60Transition = (_, fps) => changes.push(fps);
   share.active = {peer:{pc}, options:{fps:60}, want4k60:true};
   share.watchQuality(share.active);
+  for(let i=0;i<6;i++) {
+    now+=1000;
+    frames+=30;
+    await tick();
+  }
+  assert.deepEqual(changes, [],'a browser-downscaled stream is not evidence for 4K60');
+  height=2160;
+  for(let i=0;i<6;i++) {
+    now+=1000;
+    frames+=30;
+    totalEncodeTime+=30*0.021;
+    await tick();
+  }
+  assert.equal(share.active.slow4kEncode,true);
+  assert.deepEqual(changes, [],'bandwidth alone cannot justify doubling an overloaded 4K encoder');
+  powerEfficientEncoder=false;
+  for(let i=0;i<6;i++) {
+    now+=1000;
+    frames+=30;
+    totalEncodeTime+=30*0.010;
+    await tick();
+  }
+  assert.deepEqual(changes, [],'runtime software fallback overrides an optimistic hardware probe');
+  powerEfficientEncoder=true;
   for (const [rate, count] of [[30,30],[20,30],[30,30],[20,30],[30,30],[30,3],[30,30],[30,30]]) {
     now += 1000;
     frames += count;
+    totalEncodeTime+=count*0.012;
     bwe = rate * 1e6;
     await tick();
     assert.deepEqual(changes, []);
   }
   now += 1000;
   frames += 30;
+  totalEncodeTime+=30*0.012;
   await tick();
+  assert.equal(share.active.slow4kEncode,false);
   assert.deepEqual(changes, [60]);
 });
 
@@ -216,6 +243,72 @@ async function withFakeDocument(fn) {
     else globalThis.document = prevDoc;
   }
 }
+
+test('ending source audio in the chooser leaves a working picture-only publication', async t => {
+  const picture = {kind:'video', readyState:'live', label:'Window', getSettings:()=>({height:720}),
+    applyConstraints:async()=>{}, stop(){}};
+  const audio = Object.assign(new EventTarget(), {kind:'audio', readyState:'live', stop(){}});
+  const stream = {getVideoTracks:()=>[picture], getAudioTracks:()=>[audio], getTracks:()=>[picture,audio]};
+  let published;
+  t.mock.method(Peer.prototype, 'start', async entries => { published = entries.map(e=>e.track.kind); });
+  const share = Object.assign(Object.create(ScreenShare.prototype), {
+    nativeAvailable:false, preferences:{fps:30,bitrate:5,resolution:720,codec:'h264',audio:true},
+    rooms:new Map(), nativeRooms:new Set(), draw(){},
+    store:{host:async()=>({tracks:[]}),cancel:new AbortController()},
+    configure:async()=>{
+      audio.readyState='ended';
+      return {preset:'Custom',resolution:720,fps:30,bitrate:5,codec:'h264',audioMode:'source',maintainFps:true};
+    },
+  });
+  await withFakeNavigator({mediaDevices:{getSupportedConstraints:()=>({}),getDisplayMedia:async()=>stream}},
+    ()=>share.start(7, undefined, null));
+  assert.equal(share.active.options.audioMode, 'off');
+  assert.deepEqual(published, ['video']);
+});
+
+for (const refused of [true,false]) test(refused
+  ? 'a refused motion profile retries full H.264 once with the same live picture'
+  : 'a constrained profile does not inherit 4K60 hardware support from High', async t => {
+  const picture={ kind:'video', readyState:'live', label:'Window',
+    getSettings:()=>({width:1920,height:1080}), applyConstraints:async()=>{}, stop(){} };
+  const stream={getVideoTracks:()=>[picture],getAudioTracks:()=>[],getTracks:()=>[picture]};
+  const attempts=[];
+  let captures=0;
+  t.mock.method(Peer.prototype,'start',async ([entry])=>{
+    assert.equal(entry.track,picture);
+    attempts.push([entry.map.codec,entry.preferBaseline]);
+    if (refused && attempts.length===1) throw Error('unsupported_codec');
+  });
+  const share=Object.assign(Object.create(ScreenShare.prototype), {
+    nativeAvailable:false,preferences:{fps:60,bitrate:5,resolution:1080,codec:'h264',audio:false},
+    rooms:new Map(),nativeRooms:new Set(),draw(){},
+    store:{host:async()=>({tracks:[]}),cancel:new AbortController()},
+    configure:async()=>({preset:'Custom',resolution:1080,fps:60,bitrate:5,codec:'h264',audioMode:'off',maintainFps:true}),
+  });
+  const prev=Object.getOwnPropertyDescriptor(globalThis,'RTCRtpSender');
+  globalThis.RTCRtpSender={getCapabilities:()=>({codecs:[
+    {mimeType:'video/H264',sdpFmtpLine:'packetization-mode=1;profile-level-id=42e01f'},
+    {mimeType:'video/H264',sdpFmtpLine:'packetization-mode=1;profile-level-id=640033'},
+  ]})};
+  t.after(()=>{if(prev) Object.defineProperty(globalThis,'RTCRtpSender',prev); else delete globalThis.RTCRtpSender;});
+  await withFakeNavigator({userAgentData:{platform:'Windows'},
+    mediaCapabilities:{encodingInfo:async({video})=>({supported:true,smooth:true,powerEfficient:video.width===3840})},
+    mediaDevices:{getSupportedConstraints:()=>({}),getDisplayMedia:async()=>{captures++;return stream;}}},
+    ()=>share.start(7,undefined,null));
+  assert.deepEqual(attempts,refused ? [['h264',true],['h264',false]] : [['h264',true]]);
+  assert.equal(share.active.hw4k60,refused);
+  const active=share.active;
+  let params={encodings:[{maxFramerate:60,maxBitrate:5e6}]};
+  share.room=()=>({streaming:false});
+  const sender={track:picture,getParameters:()=>structuredClone(params),setParameters:async p=>{params=p;}};
+  active.peer.pc={getSenders:()=>[sender]};
+  await withFakeNavigator({mediaDevices:{getSupportedConstraints:()=>({})}},
+    ()=>share.changeBrowser(active,{...active.options,resolution:2160,bitrate:30},'quality',{},{}));
+  assert.equal(active.want4k60,refused,'only the broad offer can arm promotion on this device');
+  assert.equal(params.encodings[0].maxFramerate,30,'both start 4K cautiously');
+  if (!refused) assert.match(active.fpsWarning,/hardware 4K60 was not confirmed/);
+  assert.equal(captures,1);
+});
 
 async function withFakeNavigator(value, fn) {
   const desc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -609,7 +702,7 @@ test('S1: sender constraints appear on publishing tile and sendMetrics preserves
     assert.equal(senderConstraintText({ metrics: { host_grant_kbps: 4000, requested_kbps: 5000, viewer_ceiling_kbps: 2500, effective_kbps: 2500 } }), 'Viewer bandwidth is limiting quality');
     assert.equal(senderConstraintText({ limit: 'cpu' }), "Sender's CPU is limiting the frame rate");
     assert.equal(senderConstraintText({ limit: 'bandwidth' }), 'Upload bandwidth is limiting quality');
-    assert.equal(senderConstraintText({ allocation: { limiting_reason: 'server_upload' } }), 'Server upload budget is limiting quality');
+    assert.equal(senderConstraintText({ allocation: { limiting_reason: 'server_upload' } }), '');
     assert.equal(senderConstraintText({ fpsWarning: 'Could not switch to 4K60; staying at 4K30' }), 'Could not switch to 4K60; staying at 4K30');
 
     const media = Object.create(RoomMedia.prototype);
@@ -661,6 +754,8 @@ test('S1: bounded anonymous leg trace keeps counters and omits PII/chat/video/ad
           timestamp: i * 1000,
           bytesReceived: 1000 + i * 50000,
           framesDecoded: 1 + i * 30,
+          jitterBufferEmittedCount: 1 + i * 30,
+          jitterBufferDelay: (1 + i * 30) * 0.05,
           keyFramesDecoded: 1 + Math.floor(i / 10),
         });
         await receiver.sampleView(view);
@@ -674,7 +769,7 @@ test('S1: bounded anonymous leg trace keeps counters and omits PII/chat/video/ad
     assert.equal(lastLeg.length, 120, 'per-leg trace must stay bounded to 120 samples');
     const sample = lastLeg[lastLeg.length - 1];
     assert.equal(typeof sample.t, 'number');
-    assert.equal(typeof sample.queueMs, 'number');
+    assert.equal(sample.queueMs, 50);
     assert.equal(typeof sample.droppedTotal, 'number');
     assert.equal(typeof sample.keyFramesTotal, 'number');
     assert.equal(typeof sample.mbps, 'number');
@@ -1312,6 +1407,118 @@ test('S4: 4K60 transactional hysteresis (10s hold, doubling backoff) and negotia
   });
 });
 
+test('a same-picture quality edit retains a proven 4K60 rate and cancelling the chooser preserves an in-flight transition', async () => {
+  const mediaDevices = {getSupportedConstraints:()=>({}),getDisplayMedia:async()=>{throw Error('chooser dismissed');}};
+  await withFakeNavigator({mediaDevices}, async () => {
+    let params = {encodings:[{maxFramerate:60,maxBitrate:30e6}]};
+    const applied = [];
+    const track = {kind:'video',readyState:'live',applyConstraints:async c=>applied.push(c.frameRate.max)};
+    const video = {track,getParameters:()=>structuredClone(params),setParameters:async p=>{params=p;}};
+    const opts = {preset:'Custom',resolution:2160,bitrate:30,fps:60,maintainFps:true,audioMode:'off'};
+    const active = {options:opts,codec:'h264',hw4k60:true,peer:{pc:{getSenders:()=>[video]}}};
+    const share = Object.assign(Object.create(ScreenShare.prototype),{active,room:()=>({streaming:false})});
+    reset4k60State(active,true);
+    const promote = begin4k60Transition(active,60,2000);
+    commit4k60Gate(active,promote,2000);
+    await share.changeBrowser(active,{...opts,bitrate:25},'quality',{},{});
+    assert.deepEqual(applied,[60]);
+    assert.equal(params.encodings[0].maxFramerate,60);
+    assert.equal(params.encodings[0].maxBitrate,25e6);
+    assert.equal(active.promoted4k60,true);
+    assert.equal(active.last4kSwitchAt,2000);
+    const op=begin4k60Transition(active,30,15000);
+    await assert.rejects(share.changeBrowser(active,{...opts},'source',{},{}),/chooser dismissed/);
+    assert.equal(active.pending4kOp,op);
+    assert.equal(active.fps4kGen,op.gen);
+    const capped={...opts,bitrate:20,fps:120};
+    await share.changeBrowser(active,capped,'quality',{},{});
+    active.options=capped;
+    assert.equal(active.promoted4k60,false);
+    assert.equal(capped.fps,60);
+    assert.equal(params.encodings[0].maxFramerate,30);
+    assert.equal(step4k60Gate(active,{bwe:32e6}),null);
+    assert.match(share.sharingStatus(active),/24 Mbps/);
+  });
+});
+
+test('a same-size source switch keeps an active app downscale while a fresh encoder proves capacity',async()=>{
+  const picture=()=>({kind:'video',readyState:'live',label:'Synthetic',getSettings:()=>({height:1440}),
+    applyConstraints:async()=>{},stop(){this.readyState='ended';}});
+  const old=picture(), next=picture();
+  const stream={getVideoTracks:()=>[next],getAudioTracks:()=>[],getTracks:()=>[next]};
+  await withFakeNavigator({mediaDevices:{getSupportedConstraints:()=>({}),getDisplayMedia:async()=>stream}},async()=>{
+    let params={degradationPreference:'maintain-resolution',encodings:[{maxBitrate:18e6,maxFramerate:60,scaleResolutionDownBy:2}]};
+    const video={track:old,getParameters:()=>structuredClone(params),setParameters:async p=>{params=p;},
+      async replaceTrack(t){this.track=t;}};
+    const options={resolution:1440,fps:60,bitrate:18,audioMode:'off',maintainFps:true};
+    const active={options,peer:{pc:{getSenders:()=>[video]}},stream:{getTracks:()=>[old]}};
+    const share=Object.assign(Object.create(ScreenShare.prototype),{active,room:()=>({streaming:false})});
+    await share.changeBrowser(active,{...options},'source',{},{});
+    assert.equal(params.encodings[0].scaleResolutionDownBy,2);
+    assert.equal(params.degradationPreference,'maintain-resolution');
+    assert.equal(video.track,next);
+  });
+});
+
+test('a 4K cadence switch retains the H.264 starvation workaround on a fixed-size share',async()=>{
+  await withFakeNavigator({mediaDevices:{getSupportedConstraints:()=>({})}},async()=>{
+    let params={encodings:[{maxFramerate:30}]};
+    const track={kind:'video',contentHint:'motion',applyConstraints:async()=>{}};
+    const video={track,getParameters:()=>structuredClone(params),setParameters:async p=>{params=p;}};
+    const active={options:{resolution:2160,maintainFps:false},codec:'h264',peer:{pc:{getSenders:()=>[video]}}};
+    const share=Object.assign(Object.create(ScreenShare.prototype),{active});
+    await share.setBrowserFps(active,60);
+    assert.equal(params.encodings[0].maxFramerate,60);
+    assert.equal(track.contentHint,'motion');
+  });
+});
+
+test('changing a browser source recomputes automatic limits only on capable hosts and commits audio teardown atomically', async () => {
+  for (const [sourceRate,streaming,fail,expected,ended=false] of [
+    [true,true,false,21],[false,true,false,10],[true,false,false,10],
+    [true,true,true,10],[true,true,true,10,true],
+  ]) {
+    const picture = height => ({kind:'video',readyState:'live',label:'Synthetic',
+      getSettings:()=>({height,displaySurface:'monitor'}),applyConstraints:async()=>{},stop(){this.readyState='ended';}});
+    const old = picture(1080), next = picture(2160);
+    const sound = {kind:'audio',stop(){this.readyState='ended';}};
+    const stream={getVideoTracks:()=>[next],getAudioTracks:()=>[],getTracks:()=>[next]};
+    const mediaDevices={getSupportedConstraints:()=>({}),getDisplayMedia:async()=>stream};
+    await withFakeNavigator({mediaDevices},async()=>{
+      const options={preset:'Custom',sourceRate,resolution:2160,fps:30,bitrate:10,audioMode:'source',maintainFps:true};
+      let params={encodings:[{maxBitrate:10e6,maxFramerate:30}]};
+      const video={track:old,getParameters:()=>structuredClone(params),setParameters:async p=>{params=p;},
+        async replaceTrack(t){this.track=t;}};
+      const audio={track:sound,async replaceTrack(t){this.track=t;}};
+      let retired=0;
+      const active={options,peer:{pc:{getSenders:()=>[video]}},stream:{getTracks:()=>[old,sound]},
+        audioPeer:{close(){retired++;}},audioSender:audio};
+      const rates=[];
+      const share=Object.assign(Object.create(ScreenShare.prototype),{active,room:()=>({streaming}),
+        writeBrowserSettings:async (_,o)=>{
+          rates.push(o.bitrate);
+          if (ended) { assert.equal(audio.track,null); sound.stop(); }
+          if (fail) throw Error('host refused');
+        }});
+      const update=share.changeBrowser(active,{...options},'source',{},{});
+      if(fail) await assert.rejects(update,/host refused/); else await update;
+      assert.deepEqual(rates,streaming?[sourceRate?21:10]:[]);
+      assert.equal(params.encodings[0].maxBitrate,expected*1e6);
+      if(!fail) {
+        assert.equal(params.encodings[0].scaleResolutionDownBy,2);
+        assert.equal(params.degradationPreference,'maintain-resolution');
+      }
+      assert.equal(video.track,fail?old:next);
+      assert.equal((fail?next:old).readyState,'ended');
+      const restored = fail && !ended;
+      assert.equal(retired,restored?0:1);
+      assert.equal(active.audioSender,restored?audio:null);
+      assert.equal(audio.track,restored?sound:null);
+      if (ended) assert.equal(active.options.audioMode,'off');
+    });
+  }
+});
+
 test('S4: stale 4K60 transition cannot clobber concurrent quality change or mutate state after stop', async () => {
   await withFakeNavigator({ mediaDevices: { getSupportedConstraints: () => ({}) } }, async () => {
     let releaseOldApply;
@@ -1563,6 +1770,12 @@ test('S1: receiver ignores duplicate cached timestamps and avoids false presenta
     Object.assign(stat, { timestamp: 14000, bytesReceived: 450_000, framesDecoded: 240 });
     recordReceiverSample(view, report, { blocked: false, wallNow: 14000 });
     assert.equal(view.stats.sustainedFreeze, true);
+    assert.match(view.stats.limitingReason, /presentation/i);
+
+    // The decoder also stalls. This cannot count as a presentation recovery.
+    stat.timestamp = 14750;
+    recordReceiverSample(view, report, { blocked: false, wallNow: 14750 });
+    assert.equal(view.stats.playbackState, 'stalled');
     assert.match(view.stats.limitingReason, /presentation/i);
 
     // Fresh presentation clears stall; then 5 s static screen followed by 1 frame must not false-alarm
@@ -1940,6 +2153,8 @@ test('a short path with packet jitter needs continuous decoded video and zero dr
   assert.equal(target({ jitterMs: 13 }), 50);
   assert.equal(target({ dropped: null }), 50);
   assert.equal(target({}, { decoded: 22 }), 50);
+  assert.equal(target({}, { decoded: 23 }), 25);
+  assert.equal(target({}, { decoded: 24, dtMs: 1010 }), 25);
   assert.equal(target({}, { dropped: 1 }), 50);
   assert.equal(target({ recentLoss: 0.1 }), 50);
   assert.equal(target({ rtt: 44 }), 50);
@@ -2368,7 +2583,7 @@ test('S5: interrupted shares clean up late native start, stale browser configure
       const share = Object.assign(Object.create(ScreenShare.prototype), {
         nativeAvailable: true,
         preferences: { fps: 60, bitrate: 15, resolution: 1440, nativeGpu: true },
-        caps: { encoder: 'NVENC' },
+        caps: { encoder: 'NVENC', codecs: ['av1'] },
         rooms: new Map(),
         nativeRooms: new Set(),
         store: { host: async () => ({ tracks: [] }), cancel: new AbortController() },
@@ -2972,6 +3187,10 @@ test('preferredCodecs preserves video/rtx and ranks H.264 profiles consistently 
           'apt=96',
         ],
       );
+      const motion = preferredCodecs('video', 'h264', sending, true);
+      assert.deepEqual(motion, sending
+        ? [videoCaps[2], videoCaps[6]]
+        : h264, 'only senders prefer constrained baseline, keeping RTX and leaving receivers alone');
       const av1 = preferredCodecs('video', 'av1', sending);
       assert.deepEqual(av1.map((c) => c.mimeType), ['video/AV1', 'video/rtx']);
       const opus = preferredCodecs('audio', 'opus', sending);
@@ -2992,6 +3211,20 @@ test('three-shares.mjs passes analyzePixels:false, reuses fresh baselines safely
   assert.match(src, /scheduled replay to video callback /);
   assert.match(src, /decoded track observation /);
   assert.match(src, /onTime >= rank && gapMs <= 250/);
+});
+
+test('either playout hint can succeed when the other receiver setter rejects it',async()=>{
+  const {updateVideoPlayout}=await import('../src/browser/streaming.mjs');
+  for(const broken of ['jitterBufferTarget','playoutDelayHint']) {
+    const receiver={jitterBufferTarget:50,playoutDelayHint:0.05};
+    Object.defineProperty(receiver,broken,{set(){throw Error('unavailable');}});
+    const view={videoReceiver:receiver,sampleWindow:[{dtMs:1000,decoded:30,received:100,freezes:0,dropped:0,lost:0}],
+      stats:{playbackState:'active',recentLoss:0,dropped:0,rtt:14,jitterMs:3}};
+    updateVideoPlayout(view);
+    assert.equal(view.playoutMs,25);
+    if(broken==='jitterBufferTarget') assert.equal(receiver.playoutDelayHint,0.025);
+    else assert.equal(receiver.jitterBufferTarget,25);
+  }
 });
 
 test('fixed-resolution H264 protects motion only during sustained keyframe starvation', async t => {

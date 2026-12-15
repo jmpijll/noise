@@ -36,17 +36,15 @@ svg.i { width:14px; height:14px; flex:none; fill:none; stroke:currentColor; stro
 .capture-source b { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:500 13px var(--ui) }
 .capture-source small { margin-left:auto }
 .source-wrap .sources-next { position:absolute; right:8px; top:36%; width:32px; height:32px; border-radius:50%; background:var(--bg4); border:1px solid var(--line3); font-size:20px; box-shadow:var(--shadow-1) }
-.source-filter { margin:-5px 22px 4px; display:flex; gap:12px; align-items:center; font-size:12px; color:var(--fg3) }
-.source-filter input { min-width:0; width:240px; height:28px; background:var(--bg1); border:1px solid var(--line2); border-radius:7px; padding:4px 8px; color:var(--fg); font:500 13px var(--ui) }
-.source-filter .confirm { margin-left:auto; flex:none; height:30px; padding:0 14px; border:0; border-radius:8px; background:var(--amber); color:var(--amber-ink); font:600 13px var(--ui) }
-.source-filter .confirm:disabled { opacity:.45; cursor:default }
-.source-filter .confirm:focus-visible { outline:2px solid var(--amber); outline-offset:2px }
+.source-actions { margin:-5px 22px 4px; display:flex; gap:12px; align-items:center; font-size:12px; color:var(--fg3) }
+.source-actions .confirm { margin-left:auto; flex:none; height:30px; padding:0 14px; border:0; border-radius:8px; background:var(--amber); color:var(--amber-ink); font:600 13px var(--ui) }
+.source-actions .confirm:disabled { opacity:.45; cursor:default }
+.source-actions .confirm:focus-visible { outline:2px solid var(--amber); outline-offset:2px }
 @media (max-width:600px) {
   .source-tabs { flex-wrap:wrap; gap:0 12px; padding:0 12px }
   .source-wrap { padding:8px }
   .source-list { grid-auto-columns:100% }
-  .source-filter { margin:4px 12px 12px }
-  .source-filter input { width:55% }
+  .source-actions { margin:4px 12px 12px }
 }
 body.preview { background:transparent }
 body.preview img { display:block; width:100%; height:100%; object-fit:contain }

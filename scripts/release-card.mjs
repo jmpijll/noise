@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { launchBrowser } from './browser/cdp.mjs';
 
 const tag = process.argv[2];
-assert.match(tag || '', /^v\d+\.\d+\.\d+(-rc\.\d+)?$/);
+assert.match(tag || '', /^v\d+\.\d+\.\d+(-rc\.\d+)?(\+ui\.\d+)?$/);
 const base = 'docs/releases/' + tag;
 const { headline, label, cards } = JSON.parse(await readFile(base + '.json', 'utf8'));
 assert.equal(cards.length, 6);

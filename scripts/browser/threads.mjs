@@ -1003,6 +1003,28 @@ try {
   check('phone: the sheet is a modal dialog named by the pane header', sheetTree.role === 'dialog' && sheetTree.modal && sheetTree.name.startsWith('Thread'), JSON.stringify(sheetTree));
   const sheet = await A.evaluate(`(() => { const r = ${q('#thread-pane')}.getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })()`);
   check('phone: the pane is a full-screen sheet', JSON.stringify(sheet) === JSON.stringify([0, 0, 390, 844]), JSON.stringify(sheet));
+  // WebKit can pan and shrink just the visual viewport for a keyboard.
+  // Resizing the whole device here would let a layout-sized sheet pass.
+  const keyboardSheet = await A.evaluate(`(async () => {
+    const vv = visualViewport;
+    const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    try {
+      Object.defineProperty(vv, 'height', { configurable: true, value: 480 });
+      Object.defineProperty(vv, 'offsetTop', { configurable: true, value: 80 });
+      vv.dispatchEvent(new Event('resize'));
+      await settle();
+      const pane = document.querySelector('#thread-pane').getBoundingClientRect();
+      const send = document.querySelector('#thread-send').getBoundingClientRect();
+      return { top: pane.top, bottom: pane.bottom, send: send.bottom };
+    } finally {
+      delete vv.height;
+      delete vv.offsetTop;
+      vv.dispatchEvent(new Event('resize'));
+      await settle();
+    }
+  })()`);
+  check('phone: thread replies follow the keyboard viewport', keyboardSheet.top === 80 &&
+    keyboardSheet.bottom === 560 && keyboardSheet.send <= 560 && keyboardSheet.send > 480, JSON.stringify(keyboardSheet));
   const tiny = await tinyTargets(A, '#thread-pane');
   check('phone: every control in the sheet is a 44 px target', tiny.length === 0, JSON.stringify(tiny));
   const touchActions = await A.evaluate(`(() => {

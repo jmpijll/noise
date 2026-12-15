@@ -14,18 +14,18 @@
   <a href="#screenshots">Screenshots</a> ·
   <a href="docs/playtest.md#host-on-linux-or-unraid">Host a server</a> ·
   <a href="ROADMAP.md">Roadmap</a> ·
-  <a href="https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.10">Releases</a>
+  <a href="https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.11">Releases</a>
 </p>
 
 <p align="center"><strong>Windows x64 &nbsp; · &nbsp; Web &nbsp; · &nbsp; Docker &nbsp; · &nbsp; GPL-3.0-only</strong></p>
 
-[![Noise RC10. Steadier sharing, persistent room invitations, animated avatars, optional sounds and a cleaner workspace.](docs/releases/v2.0.0-rc.10.png)](docs/releases/v2.0.0-rc.10.md)
+[![Noise RC11. Move calls between devices, share games and chat on iPhone.](docs/releases/v2.0.0-rc.11.png)](docs/releases/v2.0.0-rc.11.md)
 
 ## Try the 2.0 public playtest
 
-[**Windows setup**](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Setup.exe) &nbsp; · &nbsp; [**Run your own host**](docs/playtest.md#host-on-linux-or-unraid) &nbsp; · &nbsp; [**RC10 notes and checksums**](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.10) &nbsp; · &nbsp; [**Report a problem**](https://github.com/jmpijll/noise/issues/new)
+[**Windows setup**](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe) &nbsp; · &nbsp; [**Run your own host**](docs/playtest.md#host-on-linux-or-unraid) &nbsp; · &nbsp; [**RC11 notes and checksums**](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.11) &nbsp; · &nbsp; [**Report a problem**](https://github.com/jmpijll/noise/issues/new)
 
-An invite is enough to join from a browser. For the Windows overlay and game capture, install the matching RC10 client. Hosting for the first time? Follow the [setup guide](docs/playtest.md) with the RC10 source tag.
+An invite is enough to join from a browser. For the Windows overlay and game capture, install the matching RC11 client. Hosting for the first time? Follow the [setup guide](docs/playtest.md) with the RC11 source tag.
 
 > [!IMPORTANT]
 > Keep 1.x servers and backups separate. Noise 2.0 requires a fresh data directory and matching 2.0 clients. Back up your existing 2.0 state before changing builds.
@@ -36,7 +36,7 @@ Noise is for a group of friends who want Discord's rooms and chat on a host they
 
 - **Talk while you play.** Voice rooms with Opus, mute and deafen, per-person volume from 0 to 200 %, speaking rings and a per-server soundboard. A live meter sets the voice-activity threshold, and noise suppression runs on your device. The Windows app adds push-to-talk, mute and deafen keys that work inside fullscreen games, and you choose the keys. It can also lower your game and music while other people talk.
 - **Look before you join.** Select a voice room to see who is in it. Join with your microphone, listen only, or check your devices first. Listen only never opens the microphone.
-- **Share your game.** Go live with a preset from 1440p60 to 4K60, or set the codec, frame rate and bitrate yourself. Streams use AV1, H.265, H.264, VP9 or VP8 at up to 4K and 120 fps, encoded in hardware where your browser and GPU support it. Auto picks the best codec your browser can send and tries the next one if the host cannot take it, ending at VP8; a codec you choose yourself is tried once. The Windows app has its own picker with live thumbnails of your games, windows and screens, and it can capture on the GPU and encode AV1 on an NVIDIA card. Change the source, quality or audio while you are live, without ending the stream.
+- **Share your game.** Go live with a preset from 1440p60 to 4K60, or set the codec, frame rate and bitrate yourself. Streams use AV1, H.265, H.264, VP9 or VP8 at up to 4K and 120 fps, encoded in hardware where your browser and GPU support it. Auto checks your encoder and the decoder reports from people in voice. It favors hardware AV1 or H.265 when compatible, retries other suitable codecs if negotiation fails, and keeps the codec fixed once live. A manual choice is tried once. The Windows app has its own picker with live thumbnails of your games, windows and screens, and probes NVIDIA NVENC for AV1, HEVC (H.265) and H.264. Auto uses the room’s decoder reports to choose among available hardware encoders. HEVC needs confirmed viewer support. Native HDR requires 10-bit AV1. Change the source, quality or audio while you are live, without ending the stream.
 - **See who’s talking.** The optional [Windows voice overlay](docs/native-client.md#using-the-voice-overlay) puts avatars in a corner of a windowed or borderless game and highlights the current speaker.
 - **Watch it whole.** The call stage letterboxes a stream instead of cropping it, with Focus and Grid views, a strip of the people in the call and the room's chat beside it. Watch two streams side by side and choose which game you hear. You can watch without joining voice, so your microphone stays closed.
 - **Chat that reads well.** Grouped messages, markdown with code blocks and Copy, spoilers, replies that jump to the original, reactions, edits, custom emoji, GIFs, file attachments, slash commands and direct messages. When someone goes live, a row in chat offers Watch.
@@ -76,7 +76,7 @@ Ask the owner for an invite, then pick how you join.
 
 | Client | Get it | Needs |
 | --- | --- | --- |
-| Windows app | [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Setup.exe), which installs the runtimes it needs; the [MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.10/Noise-Windows-x64.msi) for silent installs or the portable ZIP on [Releases](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.10) | Windows x64; setup adds the Visual C++ x64 runtime and WebView2 when missing |
+| Windows app | [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Setup.exe), which installs the runtimes it needs; the [MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.11/Noise-Windows-x64.msi) for silent installs or the portable ZIP on [Releases](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.11) | Windows x64; setup adds the Visual C++ x64 runtime and WebView2 when missing |
 | Browser | Open the web invite | A current desktop Chromium browser, such as Chrome or Edge |
 | Phone | Open the web invite, then add it to your home screen | Safari on iOS or Chrome on Android |
 
@@ -84,7 +84,7 @@ The invite page shows the server and who invited you; choose a display name to j
 
 ### Host a server
 
-From the [RC10 source](https://github.com/jmpijll/noise/tree/v2.0.0-rc.10), create the [host configuration](docs/playtest.md#host-on-linux-or-unraid) first. The server image is [`ghcr.io/jmpijll/noise:2.0.0-rc.10`](https://github.com/jmpijll/noise/pkgs/container/noise), and [`compose.yaml`](compose.yaml) starts it with a persistent volume.
+From the [RC11 source](https://github.com/jmpijll/noise/tree/v2.0.0-rc.11), create the [host configuration](docs/playtest.md#host-on-linux-or-unraid) first. The server image is [`ghcr.io/jmpijll/noise:2.0.0-rc.11`](https://github.com/jmpijll/noise/pkgs/container/noise), and [`compose.yaml`](compose.yaml) starts it with a persistent volume.
 
 ```sh
 docker compose --env-file ../host.env build server
@@ -109,13 +109,13 @@ To try a host on a Windows PC with Docker Desktop, follow [Run a host on Windows
 
 ## Know the boundaries
 
-RC10 is a playtest. The [release notes](docs/releases/v2.0.0-rc.10.md) include known limits and a quick test plan.
+RC11 is a playtest. The [release notes](docs/releases/v2.0.0-rc.11.md) include known limits and a quick test plan.
 
 | Area | Current boundary |
 | --- | --- |
 | Platforms | A Windows x64 app, desktop Chromium browsers and a web app for phones. Other desktop browsers are untested. There are no macOS, Linux or native phone apps. Phone browsers cannot share a screen, so phones talk and watch but do not go live. |
 | Builds | Noise-Setup.exe, the MSI and ZIP are unsigned, so Windows may warn before running them. |
-| Native capture | GPU capture in the Windows app needs an NVIDIA GPU with AV1 encoding, and HDR needs a 10-bit AV1 encoder. Other PCs share through the Windows or browser picker. |
+| Native capture | The Windows app checks for NVIDIA hardware encoding of AV1, HEVC or H.264. HDR needs 10-bit AV1. Other PCs share through the browser picker. |
 | Reachability | Every member must reach the host's WebRTC UDP port. The host advertises one address and there is no TURN relay, so a network that blocks UDP blocks calls. A host behind carrier-grade NAT needs IPv6, a VPS or another reachable PC. The outside test on the health page needs a member with the Windows app. |
 | Bandwidth | The host sends one copy of a stream to each viewer. Set a video budget to share the uplink fairly; the shipped `compose.yaml` does not set one. |
 | Smaller streams | Only on a host with an NVIDIA GPU and FFmpeg, such as the GPU image, and only for 8-bit SDR AV1 sources. |

@@ -72,6 +72,20 @@ pub(super) struct ProbeRecovery {
 }
 
 impl ProbeRecovery {
+    /// Browser publishers also follow the viewer estimate through REMB.
+    /// Only probe a busy picture. After a drop the encoder may be sending
+    /// well below its grant, but an idle desktop shouldn't get periodic
+    /// padding up to the viewer's last known capacity.
+    pub(super) fn active_browser_video(
+        window_age: Duration,
+        media_kbps: Option<u32>,
+        estimate: Option<u32>,
+    ) -> bool {
+        window_age < Duration::from_secs(1)
+            && matches!((media_kbps, estimate), (Some(rate), Some(bwe))
+                if rate > 0 && rate.saturating_mul(2) >= bwe)
+    }
+
     /// Two probe results can arrive between refreshes. Remember the high
     /// reading only to decide whether to probe again, never to grant media.
     pub(super) fn observe(&mut self, kbps: u32) {
@@ -202,6 +216,20 @@ pub(super) const PAIR_ADAPT_MIN_KBPS: u32 = 1_500;
 /// blackouts while still adapting promptly to a sustained link cap.
 pub(super) const PAIR_TRANSIENT_HOLD: Duration = Duration::from_millis(100);
 
+pub(super) struct RelayedGrant {
+    kbps: u32,
+    at: Instant,
+    last_hint: Option<Instant>,
+    // Viewer id, provisional ceiling and onset.
+    pressure: Option<(u64, u32, Instant)>,
+}
+
+impl RelayedGrant {
+    fn fresh(&self, now: Instant) -> Option<u32> {
+        (now.saturating_duration_since(self.at) < RELAYED_GRANT_TTL).then_some(self.kbps)
+    }
+}
+
 /// Cross-shard tracker mapping downstream browser viewer BWE estimates to
 /// browser video publishers on `(channel, track)`.
 ///
@@ -213,9 +241,8 @@ pub(super) struct TrackBwe {
     pub(super) viewers: HashMap<(i64, u8), HashMap<u64, (u32, Instant)>>,
     /// `(pub_id, initial request or latest nonzero grant)` per `(channel, track)`.
     pub(super) publishers: HashMap<(i64, u8), (u64, Option<u32>)>,
-    /// `(host grant, noted at)` of relay-native senders, which never register
-    /// above. Probe headroom only: it never stands in for viewer feedback.
-    pub(super) relayed: HashMap<(i64, u8), (u32, Instant)>,
+    /// Probe headroom and transient state for native publishers only.
+    pub(super) relayed: HashMap<(i64, u8), RelayedGrant>,
     last_relayed_sweep: Option<Instant>,
     /// For tracks with an asymmetric two-viewer pair above the extreme floor,
     /// remembers `(low_viewer_id, since)` so transient dips do not immediately
@@ -225,7 +252,7 @@ pub(super) struct TrackBwe {
     burst_repair: HashMap<(i64, u8), Instant>,
 }
 
-/// A native Auto sender asks for its viewer hint every 125 ms.
+/// Expire probe headroom if the native publisher stops asking for hints.
 const RELAYED_GRANT_TTL: Duration = Duration::from_secs(4);
 
 impl TrackBwe {
@@ -243,9 +270,7 @@ impl TrackBwe {
 
     fn pair_adapt_floor(&self, key: (i64, u8), now: Instant) -> u32 {
         match self.requested_for(key).or_else(|| {
-            self.relayed.get(&key).and_then(|&(kbps, at)| {
-                (now.saturating_duration_since(at) < RELAYED_GRANT_TTL).then_some(kbps)
-            })
+            self.relayed.get(&key).and_then(|grant| grant.fresh(now))
         }) {
             Some(demand) => PAIR_ADAPT_MIN_KBPS.clamp(demand / 5, demand / 2),
             None => PAIR_ADAPT_MIN_KBPS,
@@ -367,6 +392,7 @@ impl TrackBwe {
         requested_kbps: Option<u32>,
     ) {
         let key = (channel, track);
+        self.relayed.remove(&key);
         self.publishers.insert(key, (pub_id, requested_kbps));
         if self.viewers.contains_key(&key) {
             self.refresh_pair_low(key, Instant::now());
@@ -387,21 +413,88 @@ impl TrackBwe {
         }
     }
 
+    /// A native sender can keep sending at the old rate for several
+    /// hundred milliseconds while the measured estimate catches up.
+    /// Keep a one-shot advisory ceiling separate from measured BWE.
+    /// Never change grants, browser REMB or probing.
+    pub(super) fn note_native_pressure(&mut self, key: (i64, u8), viewer: u64, media: u32, now: Instant) -> bool {
+        let Some(sender) = self.relayed.get_mut(&key) else { return false };
+        // Direct subscriptions suppress viewer hints. A grant alone is
+        // insufficient evidence that anyone is reading the advisory rate.
+        let grant = sender.kbps;
+        if sender.last_hint.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(250))
+            || self.publishers.contains_key(&key)
+            || self.viewers.get(&key).is_none_or(|v| v.len() > 2 || !v.contains_key(&viewer))
+            || media < grant / 5 * 4 || media > grant.saturating_add(grant / 4)
+        {
+            return false;
+        }
+        // One multiplicative decrease with the usual 10% wire reserve.
+        // Leave low-rate sources and the extreme outlier policy alone.
+        let limit = grant.min(media) / 20 * 9;
+        if limit < PAIR_ADAPT_MIN_KBPS {
+            return false;
+        }
+        sender.pressure = Some((viewer, limit, now));
+        true
+    }
+
+    pub(super) fn relay_hint(
+        &mut self,
+        key: (i64, u8),
+        grant: u32,
+        adaptive: bool,
+        now: Instant,
+    ) -> Option<u32> {
+        self.note_relayed_grant(key, grant, now);
+        if adaptive {
+            return self.native_hint(key, now);
+        }
+        // A legacy or Manual read still refreshes the probe target. It
+        // also revokes a preceding Auto opt-in, even with no fresh BWE.
+        if let Some(sender) = self.relayed.get_mut(&key) {
+            sender.last_hint = None;
+            sender.pressure = None;
+        }
+        self.fresh_for(key, now)
+    }
+
+    pub(super) fn native_hint(&mut self, key: (i64, u8), now: Instant) -> Option<u32> {
+        let estimate = self.fresh_for(key, now)?;
+        if let Some(sender) = self.relayed.get_mut(&key) {
+            sender.last_hint = Some(now);
+            if let Some((id, limit, at)) = sender.pressure
+                && now.saturating_duration_since(at) < Duration::from_millis(600)
+                && let Some(viewers) = self.viewers.get(&key)
+                && viewers.len() <= 2
+                && let Some(&(kbps, seen)) = viewers.get(&id)
+                && now.saturating_duration_since(seen) < VIEWER_BWE_TTL
+                && (viewers.len() == 1 || kbps >= self.pair_adapt_floor(key, now))
+            {
+                return Some(estimate.min(limit));
+            }
+        }
+        Some(estimate)
+    }
+
     /// The relay's current grant for a native sender on `key` (0: none).
     pub(super) fn note_relayed_grant(&mut self, key: (i64, u8), kbps: u32, now: Instant) {
-        // Each sender polls four times a second. Avoid a full scan under the
-        // shared lock on every poll. Reads still check freshness per track.
+        // Avoid a full scan under the shared lock on every poll.
+        // Reads still check freshness per track.
         if self.last_relayed_sweep.is_none_or(|last| {
             now.saturating_duration_since(last) >= RELAYED_GRANT_TTL
         }) {
-            self.relayed
-                .retain(|_, &mut (_, at)| now.saturating_duration_since(at) < RELAYED_GRANT_TTL);
+            self.relayed.retain(|_, grant| grant.fresh(now).is_some());
             self.last_relayed_sweep = Some(now);
         }
         if kbps == 0 {
             self.relayed.remove(&key);
+        } else if let Some(sender) = self.relayed.get_mut(&key)
+            && sender.fresh(now) == Some(kbps)
+        {
+            sender.at = now;
         } else {
-            self.relayed.insert(key, (kbps, now));
+            self.relayed.insert(key, RelayedGrant { kbps, at: now, last_hint: None, pressure: None });
         }
         if self.viewers.contains_key(&key) {
             self.refresh_pair_low(key, now);
@@ -417,9 +510,7 @@ impl TrackBwe {
             let key = (channel, track);
             self.requested_for(key)
                 .or_else(|| {
-                    self.relayed.get(&key).and_then(|&(kbps, at)| {
-                        (now.saturating_duration_since(at) < RELAYED_GRANT_TTL).then_some(kbps)
-                    })
+                    self.relayed.get(&key).and_then(|grant| grant.fresh(now))
                 })
                 .map(|k| sum.saturating_add(k))
         })?;
@@ -491,6 +582,11 @@ impl TrackBwe {
         for &track in tracks {
             let key = (channel, track);
             let prev = self.fresh_for(key, now);
+            if let Some(sender) = self.relayed.get_mut(&key)
+                && sender.pressure.is_some_and(|(id, _, _)| id == viewer_id)
+            {
+                sender.pressure = None;
+            }
             let mut empty = false;
             if let Some(map) = self.viewers.get_mut(&key) {
                 map.remove(&viewer_id);
@@ -512,13 +608,6 @@ impl TrackBwe {
             }
         }
         wake
-    }
-}
-
-pub(super) fn video_reordering_size(rate_kbps: Option<u32>) -> usize {
-    match rate_kbps {
-        Some(kbps) => ((kbps as usize) / 25).clamp(REORDERING_VIDEO_MIN, REORDERING_VIDEO_MAX),
-        None => REORDERING_VIDEO_MAX,
     }
 }
 
@@ -629,6 +718,24 @@ impl RateCap {
 #[cfg(test)]
 mod probe_recovery_tests {
     use super::*;
+
+    #[test]
+    fn browser_recovery_needs_recent_demand_and_clear_feedback() {
+        let fresh = Duration::from_millis(400);
+        assert!(ProbeRecovery::active_browser_video(fresh, Some(2300), Some(3200)));
+        assert!(!ProbeRecovery::active_browser_video(fresh, Some(200), Some(3200)));
+        assert!(!ProbeRecovery::active_browser_video(fresh, None, Some(3200)));
+        assert!(!ProbeRecovery::active_browser_video(fresh, Some(2300), None));
+        assert!(!ProbeRecovery::active_browser_video(Duration::from_secs(1), Some(2300), Some(3200)));
+        let start = Instant::now();
+        let mut recovery = ProbeRecovery::default();
+        for sec in 0..=14 {
+            let busy = sec == 6;
+            let target = recovery.target(start + Duration::from_secs(sec), 27000, Some(3200), busy);
+            assert_eq!(target, if sec == 12 { 27000 } else { 18000 });
+            assert_eq!(recovery.minimum_kbps, if sec == 12 { 2720 } else { 0 });
+        }
+    }
 
     #[test]
     fn overwritten_capacity_jump_gets_one_clear_path_retry() {

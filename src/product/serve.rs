@@ -568,6 +568,10 @@ pub(super) async fn serve_until_with_hooks(
                     }
                     if sweep {
                         state.sweep();
+                        stream_metrics.expire_samples(std::time::Instant::now());
+                        if let Some(streaming) = &tick_product.streaming {
+                            streaming.expire_quality(tick_product.now_ms());
+                        }
                     } else {
                         state.speaking_tick(&tick_product);
                     }

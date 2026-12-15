@@ -509,7 +509,7 @@ section('web-app', async () => {
     viewport: ${q('meta[name=viewport]')}.content,
   })`);
   assert.equal(head.capable, 'yes');
-  assert.equal(head.bar, 'black-translucent');
+  assert.equal(head.bar, 'default', 'let iOS place and colour the Home Screen status bar');
   assert.match(head.viewport, /viewport-fit=cover/);
   assert.match(head.viewport, /interactive-widget=resizes-content/);
   assert.equal(await b.evaluate(`fetch(${JSON.stringify(head.touchIcon)}).then((r) => r.blob()).then(createImageBitmap).then((i) => i.width + 'x' + i.height)`), '180x180');
@@ -537,6 +537,292 @@ section('web-app', async () => {
   assert.deepEqual(b.pageErrors, [], 'no page errors');
   await closeBrowser(b);
   return `manifest, icons, iOS meta, installable, worker controls /client/; Cache Storage: the shell only (${shell.files.length} files), another app’s cache kept; /client/? refused (400)`;
+});
+
+// End the drag at rest. A tap during inertial scrolling stops the fling.
+async function swipePane(b, selector, direction) {
+  const { left, top, width, height } = await rect(b, selector);
+  for (let i = 0; i <= 8; i++) {
+    const point = { x: left + width * .55, y: top + height * (.5 + direction * (i - 4) / 16) };
+    await b.send('Input.dispatchTouchEvent', { type: i ? 'touchMove' : 'touchStart', touchPoints: [point] });
+    await wait(22);
+  }
+  await wait(160);
+  await b.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await wait(300);
+}
+
+// iPhone Safari can shrink innerHeight *and* pan the visual viewport by
+// the keyboard height. The document's layout size remains unchanged.
+async function checkWebKitPan(b) {
+  const views = await b.evaluate(`(async () => {
+    const vv = visualViewport, root = document.documentElement;
+    const w = root.clientWidth, h = root.clientHeight;
+    const saved = ['innerWidth', 'innerHeight'].map(name => Object.getOwnPropertyDescriptor(window, name));
+    const frame = async (x, y, scale) => {
+      const width = Math.round(w / scale), height = scale === 1 ? h - y : Math.round(h / scale);
+      for (const [obj, values] of [[window, { innerWidth: width, innerHeight: height }],
+        [vv, { width, height, offsetLeft: x, offsetTop: y, scale }]]) {
+        for (const [name, value] of Object.entries(values)) Object.defineProperty(obj, name, { configurable: true, value });
+      }
+      vv.dispatchEvent(new Event('resize'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const r = document.querySelector('.workspace').getBoundingClientRect();
+      return [r.left, r.top, r.width - width, r.height - height];
+    };
+    try {
+      return [await frame(0, 330, 1), await frame(100, 240, 2.2), await frame(0, 0, 1)];
+    } finally {
+      ['innerWidth', 'innerHeight'].forEach((name, i) => Object.defineProperty(window, name, saved[i]));
+      for (const name of ['width', 'height', 'offsetLeft', 'offsetTop', 'scale']) delete vv[name];
+      vv.dispatchEvent(new Event('resize'));
+    }
+  })()`);
+  assert.deepEqual(views, [[0, 330, 0, 0], [100, 240, 0, 0], [0, 0, 0, 0]], 'WebKit keyboard, pinch and reset');
+}
+
+async function checkZoomedLandscape(b) {
+  await b.send('Emulation.setSafeAreaInsetsOverride', { insets: { left: 62, right: 62, bottom: 20 } });
+  await device(b, 874, 292, true, [874, 402]);
+  // The simulator reported a visual height including the browser toolbar
+  // after rotating at 2.16x. Only ~135 CSS pixels were actually visible.
+  const view = await b.evaluate(`(async () => {
+    const vv = visualViewport;
+    const values = { width: 405, height: 186, offsetLeft: 30, offsetTop: 106, scale: 2.1587 };
+    try {
+      for (const [name, value] of Object.entries(values)) Object.defineProperty(vv, name, { configurable: true, value });
+      vv.dispatchEvent(new Event('resize'));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const box = id => document.querySelector(id).getBoundingClientRect();
+      const send = box('#send');
+      return { bottom: send.bottom - vv.offsetTop, width: send.width, history: box('#feed').height };
+    } finally {
+      for (const name of Object.keys(values)) delete vv[name];
+      vv.dispatchEvent(new Event('resize'));
+    }
+  })()`);
+  assert.ok(view.bottom <= 135 && view.width >= 44 && view.history >= 20, 'landscape at 2.16× ' + JSON.stringify(view));
+  await b.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 0, right: 0, bottom: 0 } });
+  await device(b, 390, 844, true);
+}
+
+// On iPhone rotation the new safe areas can apply to the old workspace
+// width. WebKit adjusts scrollTop before the feed's ResizeObserver runs.
+async function checkRotationAnchor(b) {
+  // Sign-in can finish before the demo's avatars and fonts have settled.
+  await b.evaluate('Promise.all([document.fonts.ready, ...Array.from(document.querySelectorAll("#feed img"), i => i.decode().catch(() => {}))]).then(() => true)');
+  await waitFor(b, 'scrollable chat', "document.querySelector('#feed').scrollHeight > document.querySelector('#feed').clientHeight + 80");
+  const positions = await b.evaluate(`(async () => {
+    const feed = document.querySelector('#feed');
+    const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const end = () => feed.scrollHeight - feed.clientHeight - feed.scrollTop;
+    const reflow = async () => {
+      feed.style.width = 'calc(100% - 124px)';
+      feed.scrollTop += 30;
+      feed.dispatchEvent(new Event('scroll'));
+      await settle();
+      const gap = end();
+      feed.style.removeProperty('width');
+      await settle();
+      return gap;
+    };
+    feed.scrollTop = feed.scrollHeight;
+    await settle();
+    const pinned = await reflow();
+    feed.scrollTop = 0;
+    await settle();
+    const reading = await reflow();
+    feed.scrollTop = feed.scrollHeight;
+    await settle();
+    return { pinned, reading };
+  })()`);
+  assert.ok(positions.pinned <= 1 && positions.reading > 48, 'rotation preserves the reader’s position ' + JSON.stringify(positions));
+}
+
+async function checkInstalledChat(b) {
+  await b.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, bottom: 34 } });
+  // A 16 Pro Max in standalone mode has 894 drawable points below the
+  // status bar. Both the chat and the composer must fit inside that area.
+  for (const [width, height] of [[440, 894], [390, 797]]) {
+    await device(b, width, height, true, [width, height + (width === 440 ? 62 : 47)]);
+    await waitFor(b, 'standalone drawable area', "document.querySelector('.workspace').getBoundingClientRect().height === " + height);
+    const form = await rect(b, '#compose-form');
+    assert.ok(form.height <= 60 && Math.abs(height - form.bottom - 34) <= 1, 'one row and one home indicator ' + JSON.stringify(form));
+    let right = form.left;
+    for (const id of ['#attach', '#message', '#emoji-btn', '#gif-btn', '#send']) {
+      const box = await rect(b, id);
+      assert.ok(box.width >= 44 && box.height >= 44 && box.left >= right && box.right <= form.right &&
+        box.top >= form.top && box.bottom <= form.bottom, 'separate touch target ' + id + ' ' + JSON.stringify(box));
+      right = box.right;
+    }
+    assert.ok((await rect(b, '#message')).width >= 170);
+  }
+  await b.evaluate("document.body.dataset.theme = 'paper'; document.body.dataset.tone = 'light'");
+  const surfaces = await b.evaluate(`['body', '.workspace', '#channel-head', '.conversation'].map(s => getComputedStyle(document.querySelector(s)).backgroundColor)`);
+  assert.ok(surfaces.every(c => c === 'rgb(247, 243, 234)'), 'continuous Paper surface ' + surfaces);
+  await b.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, bottom: 0 } });
+  await device(b, 390, 844, true);
+}
+
+// Same touch sequence against a browser tab and an iOS-style home-screen
+// launch. CDP's setPageScaleFactor bypasses gesture handling entirely.
+section('home-screen', async () => {
+  for (const installed of [false, true]) {
+    const b = await open('home-screen-' + installed, {
+      before: async (tab) => {
+        await tab.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: 'Object.defineProperty(navigator, "standalone", { value: ' + installed + ' })',
+        });
+      },
+    });
+    if (!installed) {
+      await checkRotationAnchor(b);
+      await checkWebKitPan(b);
+      await checkZoomedLandscape(b);
+    } else await checkInstalledChat(b);
+    for (let i = 0; i <= 10; i++) {
+      const touchPoints = [-1, 1].map((sign, id) => ({ id, x: 195 + sign * (34 + 10 * i), y: 310 }));
+      await b.send('Input.dispatchTouchEvent', { type: i ? 'touchMove' : 'touchStart', touchPoints });
+      await wait(25);
+    }
+    await b.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await wait(300);
+    const scale = await b.evaluate('visualViewport.scale');
+    assert.ok(installed ? scale === 1 : scale > 1.1, 'pinch scale ' + scale + ' installed=' + installed);
+    assert.equal(await b.evaluate("document.dispatchEvent(new Event('gesturestart', { cancelable: true }))"),
+      !installed, 'only a home-screen launch should cancel WebKit page gestures');
+    if (!installed) {
+      await b.send('Emulation.setPageScaleFactor', { pageScaleFactor: 2.2 });
+      await waitFor(b, 'narrow toolbar', "document.querySelector('#compose-more').checkVisibility() && Math.abs(visualViewport.scale - 2.2) < .01");
+      assert.ok(await inViewport(b, '#send') && await inViewport(b, '#compose-more'), 'Send and + stay in view at 2.2×');
+      await click(b, '#compose-more');
+      for (const id of ['#attach', '#emoji-btn', '#gif-btn', '#send']) {
+        assert.ok(await visible(b, id) && await inViewport(b, id), 'expanded toolbar at 2.2× ' + id);
+      }
+    } else {
+      await b.evaluate('document.querySelector("#feed").scrollTop = 0');
+      await swipePane(b, '#feed', 1);
+      assert.deepEqual(await b.evaluate('[scrollX, scrollY, visualViewport.offsetTop, document.querySelector("#feed").scrollTop]'),
+        [0, 0, 0, 0], 'pulling past the chat boundary leaves the page anchored');
+      await swipePane(b, '#feed', -1);
+      assert.ok(await b.evaluate('document.querySelector("#feed").scrollTop > 10'), 'the feed itself still scrolls');
+      await tap(b, '#message');
+      await device(b, 390, 480, true, [390, 844]);
+      await waitFor(b, 'keyboard inset', 'document.body.hasAttribute("data-keyboard-inset")');
+      const field = await rect(b, '#message');
+      const send = await rect(b, '#send');
+      assert.ok(field.width > 180 && field.right <= send.left && send.top < field.bottom &&
+        send.bottom <= 480, 'Send and message fit side by side above the keyboard');
+      await tap(b, '#compose-more');
+      assert.ok(await visible(b, '#emoji-btn'), 'expanded toolbar stays accessible');
+      assert.equal(await b.evaluate('document.activeElement.id'), 'message');
+      await b.evaluate('document.activeElement.blur()');
+      await b.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 62, bottom: 34 } });
+      await device(b, 402, 812, true, [402, 874]);
+      await waitFor(b, 'standalone within the drawable area', "document.querySelector('.workspace').getBoundingClientRect().bottom === 812");
+      // iOS refocuses the field after backgrounding without a touch.
+      await b.evaluate(`(() => {
+        document.querySelector('#message').focus();
+        Object.defineProperty(visualViewport, 'height', { configurable: true, value: 478 });
+        Object.defineProperty(visualViewport, 'offsetTop', { configurable: true, value: 334 });
+        visualViewport.dispatchEvent(new Event('resize'));
+      })()`);
+      await waitFor(b, 'resumed keyboard', 'document.body.hasAttribute("data-keyboard-inset")');
+      const resumed = await rect(b, '#send');
+      assert.ok(resumed.bottom > 790 && resumed.bottom <= 812, 'no second home indicator above keyboard');
+      await b.evaluate(`(() => {
+        delete visualViewport.height;
+        delete visualViewport.offsetTop;
+        document.activeElement.blur();
+        visualViewport.dispatchEvent(new Event('resize'));
+      })()`);
+      await waitFor(b, 'standalone after dismissal', "!document.body.hasAttribute('data-keyboard-inset') && document.querySelector('.workspace').getBoundingClientRect().bottom === 812");
+      assert.ok((await rect(b, '#send')).bottom <= 812, 'Send remains above the clipped screen edge');
+      await b.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, bottom: 34 } });
+      await b.evaluate(`(() => {
+        document.querySelector('#message').focus();
+        Object.defineProperty(visualViewport, 'height', { configurable: true, value: 416 });
+        visualViewport.dispatchEvent(new Event('resize'));
+      })()`);
+      await waitFor(b, 'solid status bar keyboard without a page pan', 'document.body.hasAttribute("data-keyboard-inset")');
+      assert.ok((await rect(b, '#send')).bottom <= 416, 'unpanned keyboard keeps Send visible');
+      await b.evaluate(`(() => {
+        delete visualViewport.height;
+        document.activeElement.blur();
+        visualViewport.dispatchEvent(new Event('resize'));
+      })()`);
+      await device(b, 402, 700, true, [402, 874]);
+      await waitFor(b, 'a shorter window is respected', "document.querySelector('.workspace').getBoundingClientRect().bottom === 700");
+    }
+    await closeBrowser(b);
+  }
+  return 'two-finger zoom in a tab only, home-screen typing and toolbar expansion';
+});
+
+// Exercise actual touch scrolling. Programmatic scrollTop changes would
+// miss first-swipe failures and scroll chaining into the document.
+section('phone-insets', async () => {
+  const b = await open('phone-insets');
+  // Representative CSS viewport and reserved edge sizes, in pixels.
+  for (const [w, h, top, side, bottom] of [
+    [375,667,0,0,0], [390,844,47,0,34], [430,932,59,0,34],
+    [360,800,30,0,48], [412,915,32,0,24], [844,390,0,47,21], [932,430,0,59,21],
+  ]) {
+    const label = w + 'x' + h;
+    await b.send('Emulation.setSafeAreaInsetsOverride', { insets: { top, left:side, right:side, bottom } });
+    await device(b, w, h, true);
+    await wait(300);
+    const safe = async (selector) => {
+      const r = await rect(b, selector);
+      assert.ok(r.width >= 44 && r.height >= 44 && r.top >= top && r.bottom <= h - bottom &&
+        r.left >= side && r.right <= w - side, label + ' ' + selector + ' ' + JSON.stringify(r));
+      assert.ok(await b.evaluate(`${q(selector)}.contains(document.elementFromPoint(${r.left + r.width / 2}, ${r.top + r.height / 2}))`), label + ' hit ' + selector);
+    };
+    await safe('#nav-toggle');
+    await safe('#compose-form .send');
+    if (w === 390) {
+      // Focusing a field alone shouldn't move Send under the home indicator.
+      await tap(b, '#message');
+      await wait(250);
+      await safe('#compose-form .send');
+      await device(b, w, h - 300, true, [w, h]);
+      await waitFor(b, 'software keyboard inset', 'document.body.hasAttribute("data-keyboard-inset")');
+      const send = await rect(b, '#compose-form .send');
+      assert.ok(send.bottom <= h - 300 && send.bottom > h - 300 - bottom, 'composer sits above the keyboard');
+      await device(b, w, h, true);
+      await b.evaluate('document.activeElement.blur()');
+      await wait(250);
+      await safe('#compose-form .send');
+    }
+    await b.evaluate('document.querySelector("#feed").scrollTop = 100000');
+    await wait(150);
+    const start = await b.evaluate('document.querySelector("#feed").scrollTop');
+    assert.ok(start > 20, label + ' has scrollable history');
+    await swipePane(b, '#feed', 1);
+    assert.ok(await b.evaluate('document.querySelector("#feed").scrollTop') < start - 10, label + ' first swipe moves chat');
+    await swipePane(b, '#feed', 1);
+    await safe('#nav-toggle');
+    await tap(b, '#nav-toggle');
+    await waitFor(b, 'drawer', "document.body.dataset.navOpen === 'true'");
+    await wait(200);
+    await safe('#open-settings');
+    await tap(b, '#open-settings');
+    await waitFor(b, 'settings', q('#settings-editor') + '.open');
+    await click(b, '[data-page=appearance]');
+    await wait(250);
+    await safe('#settings-close');
+    await b.evaluate('document.querySelector("[data-settings=appearance]").scrollTop = 0');
+    await swipePane(b, '[data-settings=appearance]', -1);
+    assert.ok(await b.evaluate('document.querySelector("[data-settings=appearance]").scrollTop') > 10, label + ' settings scroll');
+    await safe('#settings-close');
+    assert.deepEqual(await b.evaluate('[scrollX, scrollY, document.scrollingElement.scrollHeight]'), [0,0,h], label + ' document stays put');
+    await tap(b, '#settings-close');
+    await waitFor(b, label + ' settings dismissed', '!' + q('#settings-editor') + '.open', 3000);
+    if (await visible(b, '#drawer-scrim')) await click(b, '#drawer-scrim');
+    await wait(200);
+  }
+  await closeBrowser(b);
+  return '7 touch layouts with cutouts, gesture bars and navigation buttons, chat and settings scroll, close hit targets';
 });
 
 section('drawers', async () => {
@@ -3272,7 +3558,7 @@ section('offline-reload', async () => {
 
 // ------------------------------------------------------------------ run
 // Sections without media between those with it, so their waits overlap.
-const ORDER = ['web-app', 'call', 'drawers', 'update', 'two-streams', 'retire-dev-ui', 'retire-windows', 'eviction', 'watch-from-chat', 'teardown', 'release-swap', 'cross-room-switch', 'keyboard-turn', 'keyboard-chrome', 'keyboard-asym', 'keyboard-settle', 'keyboard-v2', 'fill-ends', 'fill-own-call', 'watch-entry', 'call-screen', 'fill-insets', 'portrait-pager', 'long-name', 'targets', 'soundboard-turn', 'picker-zoom', 'live-card', 'tablet-fill', 'cross-room', 'rebuild-deploy', 'old-tab-loss', 'offline-loss', 'offline-reload', 'host-manifest', 'desktop'];
+const ORDER = ['web-app', 'home-screen', 'phone-insets', 'call', 'drawers', 'update', 'two-streams', 'retire-dev-ui', 'retire-windows', 'eviction', 'watch-from-chat', 'teardown', 'release-swap', 'cross-room-switch', 'keyboard-turn', 'keyboard-chrome', 'keyboard-asym', 'keyboard-settle', 'keyboard-v2', 'fill-ends', 'fill-own-call', 'watch-entry', 'call-screen', 'fill-insets', 'portrait-pager', 'long-name', 'targets', 'soundboard-turn', 'picker-zoom', 'live-card', 'tablet-fill', 'cross-room', 'rebuild-deploy', 'old-tab-loss', 'offline-loss', 'offline-reload', 'host-manifest', 'desktop'];
 SECTIONS.sort((a, b) => ORDER.indexOf(a.name) - ORDER.indexOf(b.name));
 const failures = [];
 let passed = 0;
