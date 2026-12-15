@@ -2938,6 +2938,15 @@ section('update', async () => {
   await waitFor(tab2, 'tab 2 controlled', '!!navigator.serviceWorker.controller', 30000);
   assert.equal(await buildSeen(b), buildA);
   assert.equal(await buildSeen(tab2), buildA);
+  const rejoining = process.argv.includes('--rejoin');
+  if (rejoining) {
+    await b.evaluate(`document.querySelector('#voice-room-${h.channels.lounge} [data-action=join-voice]').click()`);
+    await waitFor(b, 'listen option', '!!document.querySelector(".join-options")');
+    await b.evaluate(`document.querySelector('.join-options [data-option="2"]').click();
+      document.querySelector('.join-actions button:last-child').click()`);
+    await waitFor(b, 'listener joined', "document.querySelector('.media-call')?.textContent.includes('Listening')");
+    await waitFor(tab2, 'other tab sees voice', "!document.querySelector('#voice-transfer').hidden");
+  }
   // Build B: tab 1 offers Reload, takes it.
   assert.equal(await visible(b, '#update-banner'), false, 'matching server build stays quiet');
   h.bumpShell();
@@ -2954,6 +2963,13 @@ section('update', async () => {
   await reloadedOn(b, 'tab 1 reloaded on build B', shellB.version);
   await waitFor(b, 'tab 1 signed in on build B', SIGNED_IN, 30000);
   assert.equal(await buildSeen(b), buildB, 'tab 1 now gets build B');
+  if (rejoining) {
+    await waitFor(b, 'listener rejoined new build', "document.querySelector('.media-call')?.textContent.includes('Listening')");
+    await waitFor(tab2, 'other tab still sees voice', "!document.querySelector('#voice-transfer').hidden");
+    assert.equal(await visible(tab2, '#update-banner'), false);
+    await b.evaluate("document.querySelector('[data-action=leave-voice]').click()");
+    console.log('PASS installed worker reload rejoined listen-only, second tab deferred');
+  }
   // Tab 2 has not reloaded: still build A for every file, told to reload.
   await waitFor(tab2, 'tab 2 told to reload', `${q('#update-banner')}?.checkVisibility() && ${q('#update-banner')}.textContent.includes('another tab')`, 20000);
   for (const file of ['/client/app.mjs', '/client/live.css', '/client/mobile.mjs', '/offline.mjs'])

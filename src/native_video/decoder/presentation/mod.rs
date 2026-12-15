@@ -504,6 +504,8 @@ struct SinkShared {
     closed: AtomicBool,
     drain_on_stop: AtomicBool,
     hwnd_raw: AtomicUsize,
+    presented: [Arc<AtomicUsize>; 2],
+    occluded: Arc<AtomicBool>,
 }
 
 impl SinkShared {
@@ -518,6 +520,7 @@ impl SinkShared {
 /// Single-owner decoder tap handle handed to `Device::open_presented` /
 /// `Decoder::new_presented`. Moves safely onto the decoder's `spawn_blocking` thread.
 pub struct SurfaceTap {
+    pub(super) embedded: bool,
     pub(super) readback: bool,
     pub(super) color: PresentationColor,
     slot_idx: usize,
@@ -625,44 +628,32 @@ impl SurfaceTap {
     }
 
     fn acquire_buffer(&mut self, coded: (u32, u32)) -> Result<CudaNv12Buffer> {
-        let need_alloc = {
+        let api = self.slot.primary.0.api;
+        let reuse = {
             let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = guard.coded {
-                ensure!(
-                    prev == coded,
-                    "presentation slot {} coded size changed from {}x{} to {}x{}",
-                    self.slot_idx,
-                    prev.0,
-                    prev.1,
-                    coded.0,
-                    coded.1
-                );
-            } else {
-                guard.coded = Some(coded);
-            }
+            guard.coded = Some(coded);
             if let Some(buf) = guard.free.pop() {
-                return Ok(buf);
-            }
-            if guard.allocated < guard.max_buffers {
+                Some(buf)
+            } else if guard.allocated < guard.max_buffers {
                 guard.allocated += 1;
-                true
-            } else if let Some(old_buf) = guard.pacer.reclaim_oldest() {
-                // Pool is at cap and presenter holds one buffer; reclaim the oldest
-                // unread queued buffer and disclose the drop immediately.
+                None
+            } else if let Some(old) = guard.pacer.reclaim_oldest() {
                 guard.dropped_before_present += 1;
-                return Ok(old_buf);
+                Some(old)
             } else {
-                false
+                anyhow::bail!("presentation slot {} staging pool exhausted", self.slot_idx);
             }
         };
-
-        ensure!(
-            need_alloc,
-            "presentation slot {} staging pool exhausted unexpectedly",
-            self.slot_idx
-        );
-
-        let api = self.slot.primary.0.api;
+        if let Some(buf) = reuse {
+            if buf.coded == coded {
+                return Ok(buf);
+            }
+            // Only retire a buffer once checked out exclusively. The presenter
+            // may still own another buffer from before this resize. Replace it
+            // lazily on its next checkout, without growing the bounded pool.
+            // SAFETY: the decoder thread holds the matching CUDA context.
+            cuda::check(unsafe { (api.cuMemFree_v2)(buf.ptr) }, "cuMemFree(resized staging)")?;
+        }
         let mut ptr: CUdeviceptr = 0;
         let mut pitch: usize = 0;
         let total_rows = coded.1 as usize + (coded.1 / 2) as usize;
@@ -720,6 +711,12 @@ impl PresentationDevice {
             .spawn(d3d::GraphicsDevice::create)
             .map(Self)
             .context("starting D3D device preparation")
+    }
+
+    /// Check the graphics path as well as NVDEC before advertising playback.
+    /// No swap chain or window is created during the probe.
+    pub fn check_available() -> Result<()> {
+        Self::prepare()?.take().map(drop)
     }
 
     fn take(self) -> Result<d3d::GraphicsDevice> {
@@ -888,6 +885,19 @@ impl PresentationSink {
         }
     }
 
+    /// A counter of updates accepted by DXGI. Reading it never holds up a
+    /// decoder or keeps the presentation device alive after teardown.
+    pub fn presentation_count(&self, slot: Slot) -> impl Fn() -> usize + Send + 'static {
+        let count = self.shared.presented[slot.index()].clone();
+        move || count.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A hidden or covered swap chain can legitimately stop presenting.
+    pub fn presentation_occluded(&self) -> impl Fn() -> bool + Send + 'static {
+        let occluded = self.shared.occluded.clone();
+        move || occluded.load(AtomicOrdering::Relaxed)
+    }
+
     /// Take the single-owner `SurfaceTap` for `Slot::Left` or `Slot::Right`.
     pub fn take_tap(&mut self, slot: Slot) -> Result<SurfaceTap> {
         self.taps[slot.index()]
@@ -1040,9 +1050,12 @@ fn run_presentation_thread(
             closed: AtomicBool::new(false),
             drain_on_stop: AtomicBool::new(false),
             hwnd_raw: AtomicUsize::new(hwnd.0 as usize),
+            occluded: Arc::default(),
+            presented: std::array::from_fn(|_| Arc::new(AtomicUsize::new(0))),
         });
         let taps = [
             Some(SurfaceTap {
+                embedded: window.panel().is_some(),
                 readback,
                 color: colors[0],
                 slot_idx: 0,
@@ -1050,6 +1063,7 @@ fn run_presentation_thread(
                 sink: Arc::clone(&shared),
             }),
             Some(SurfaceTap {
+                embedded: window.panel().is_some(),
                 readback,
                 color: colors[1],
                 slot_idx: 1,
@@ -1346,10 +1360,14 @@ fn run_presentation_thread(
             PresentOutcome::Failed(hr.0 as u32)
         };
 
-        if outcome == PresentOutcome::Success && config.pace_buffer_ms > 0 {
+        shared.occluded.store(outcome == PresentOutcome::Occluded, AtomicOrdering::Relaxed);
+        if outcome == PresentOutcome::Success {
             for (idx, upd) in updates.iter().enumerate() {
                 if upd.is_some() {
-                    shared.slots[idx].note_presented(present_return);
+                    shared.presented[idx].fetch_add(1, AtomicOrdering::Relaxed);
+                    if config.pace_buffer_ms > 0 {
+                        shared.slots[idx].note_presented(present_return);
+                    }
                 }
             }
         }

@@ -84,10 +84,67 @@ export function askConfirm({ title, lead = '', action = 'OK', danger = false } =
 // themes.js is a classic script: it asks through this.
 if (globalThis.window) globalThis.window.noiseAsk = askConfirm;
 
+// Group switches stay compatible with existing preferences. A preview ignores
+// disabled switches, but still uses the selected output and volume.
+export const cueGroups = {
+  chimes: {
+    memberJoin: 'Someone joins your channel', memberLeave: 'Someone leaves your channel',
+    join: 'You join voice', leave: 'You leave voice', move: 'You are moved',
+    lost: 'Connection lost', restored: 'Reconnected',
+    mute: 'Mute', unmute: 'Unmute', deafen: 'Deafen', undeafen: 'Undeafen',
+    press: 'Push to talk on', release: 'Push to talk off',
+  },
+  interactionSounds: {
+    live: 'Someone starts streaming', ended: 'Someone stops streaming',
+    share: 'You start streaming', stop: 'You stop streaming',
+    viewerJoin: 'A viewer joins your stream', viewerLeave: 'A viewer leaves your stream',
+    invite: 'Voice invite received', sent: 'Voice invite sent',
+    message: 'New message', mention: 'Mention', copy: 'Link copied',
+  },
+};
+export function cueEnabled(prefs, kind) {
+  const group = Object.hasOwn(cueGroups.chimes, kind) ? 'chimes' : 'interactionSounds';
+  return Object.hasOwn(cueGroups[group], kind) && prefs?.sounds !== false && prefs?.[group] !== false &&
+    (prefs?.cueChoices?.[kind] ?? !['press', 'release'].includes(kind));
+}
+
+// Respond to identities in the active call, never to microphone publications.
+// Switching tracks, replacing a window and republishing don't change the people.
+export function roomCues(call, presence, self, share) {
+  const people = presence.voice_members ?? presence.members;
+  if (!Array.isArray(people) || !people.includes(self)) {
+    call.cueRoster = null;
+    return [];
+  }
+  const videos = (presence.tracks || []).filter(t => t.kind === 'video');
+  const own = share?.live && share.channel === call.channel &&
+    videos.find(t => t.member_id === self && t.track === share.track &&
+      (share.generation == null || t.generation === share.generation));
+  const next = {
+    members: new Set(people.filter(id => id !== self)),
+    live: new Set(videos.filter(t => t.member_id !== self).map(t => t.member_id)),
+    share: own ? share : null, viewers: own?.viewers,
+  };
+  const last = call.cueRoster;
+  call.cueRoster = next;
+  if (!last) return [];
+  const events = [];
+  if ([...next.members].some(id => !last.members.has(id))) events.push('memberJoin');
+  if ([...last.members].some(id => !next.members.has(id))) events.push('memberLeave');
+  if ([...next.live].some(id => !last.live.has(id))) events.push('live');
+  if ([...last.live].some(id => !next.live.has(id) && next.members.has(id))) events.push('ended');
+  if (next.share && Number.isSafeInteger(next.viewers)) {
+    const before = next.share === last.share ? last.viewers : 0;
+    if (Number.isSafeInteger(before) && next.viewers !== before)
+      events.push(next.viewers > before ? 'viewerJoin' : 'viewerLeave');
+  }
+  return events;
+}
+
 // `outputId`: the speaker the call uses (an empty one is the default).
 let cueGeneration = 0;
-export async function playChime(kind, enabled = true, outputId = '') {
-  if (!enabled) return;
+export async function playChime(kind, enabled = true, outputId = '', volume = 100) {
+  if (!enabled || !Number.isFinite(volume) || volume <= 0) return;
   const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
   if (!Ctx) return;
   try {
@@ -105,7 +162,17 @@ export async function playChime(kind, enabled = true, outputId = '') {
       if (generation !== cueGeneration || performance.now() - requested > 250) return;
     }
     const now = chimeCtx.currentTime;
+    const notes = (...pitches) => pitches.map((f, i) => ({ f, t:i * .067, d:.125, g:.049 }));
     const tones = {
+      memberJoin: notes(440, 659.25), memberLeave: notes(659.25, 440),
+      move: notes(493.88, 392, 587.33), lost: notes(440, 329.63, 220),
+      restored: notes(329.63, 440, 659.25),
+      press: [{f: 740, t: 0, d: .044, g: .024}],
+      release: [{f: 494, t: 0, d: .048, g: .024}],
+      live: notes(329.63, 493.88, 659.25), ended: notes(493.88, 392, 329.63),
+      viewerJoin: notes(698.46, 880), viewerLeave: notes(880, 698.46),
+      sent: notes(392, 523.25, 392), message: notes(587.33), mention: notes(587.33, 783.99),
+
       share: [{ f: 392, t: 0, d: .115, g: .052 }, { f: 587.33, t: .06, d: .13, g: .046 }],
       stop: [{ f: 587.33, t: 0, d: .095, g: .04 }, { f: 392, t: .055, d: .12, g: .047 }],
       invite: [{ f: 523.25, t: 0, d: .14, g: .052 }, { f: 783.99, t: .075, d: .15, g: .042 }],
@@ -131,6 +198,7 @@ export async function playChime(kind, enabled = true, outputId = '') {
     }[kind];
     if (!tones) return;
     for (const tone of tones) {
+      tone.g *= Math.min(1, volume / 100);
       const osc = chimeCtx.createOscillator();
       const gain = chimeCtx.createGain();
       osc.type = 'sine';

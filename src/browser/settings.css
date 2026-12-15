@@ -362,6 +362,16 @@
 #settings-editor input.sw:disabled { opacity: 0.45; cursor: not-allowed; }
 #settings-editor input.sw:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
+#settings-editor .cue-list { padding: 0 var(--sp-8) var(--sp-4); color: var(--fg2); }
+#settings-editor .cue-list summary { cursor: pointer; font-weight: 600; padding-block: 10px; }
+#settings-editor .cue-list > div > div {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center; gap: 12px; min-height: 46px; border-top: 1px solid var(--line);
+}
+#settings-editor .cue-list label { color: var(--fg); margin: 0; cursor: pointer; }
+#settings-editor .cue-list button { width: auto; min-height: 40px; padding-inline: 12px; }
+#settings-editor #entrance-sound { width: min(220px, 100%); min-width: 0; }
+
 #settings-editor .row .range-field {
   display: flex;
   align-items: center;

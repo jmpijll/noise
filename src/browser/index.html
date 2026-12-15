@@ -332,7 +332,7 @@
             <div id="typing-bar" class="typing" aria-live="polite"><span class="dots3" aria-hidden="true"><i></i><i></i><i></i></span><span id="typing-text"></span></div>
             <aside id="desktop-hint" class="first-hint" aria-labelledby="desktop-hint-title" hidden>
               <svg class="i s" aria-hidden="true"><use href="#i-monitor"/></svg>
-              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
+              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.13/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
               <button type="button" class="icon-button" id="desktop-hint-close" aria-label="Dismiss the Windows app suggestion" title="Dismiss"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
             </aside>
             <form id="compose-form" class="comp">
@@ -671,15 +671,28 @@
           <div><b id="sr-dn">Desktop notifications</b><small id="sd-dn">Show a system notification for messages that mention you while Noise is in the background.</small><div class="sst" id="notif-desktop-state" role="status"></div></div>
           <input id="notif-desktop" type="checkbox" role="switch" class="sw" aria-labelledby="sr-dn" aria-describedby="sd-dn scope-notif">
         </div>
+        <div class="row" data-row="sounds">
+          <div><b id="sr-sounds">Notification sounds</b><small id="sd-sounds">Control all local cues on this device. Calls and soundboard audio have separate volume controls.</small></div>
+          <input id="prefs-sounds" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-sounds" aria-describedby="sd-sounds scope-notif">
+        </div>
+        <div class="row" data-row="cue-volume">
+          <div><b id="sr-cv">Sound volume</b><small id="sd-cv">Previews use this volume and your selected speaker.</small></div>
+          <label class="range-field"><span id="cue-volume-label" class="sr-only">Sound volume</span><input id="cue-volume" type="range" min="0" max="100" value="100" aria-labelledby="sr-cv" aria-describedby="sd-cv scope-notif"><output id="cue-volume-value" class="tabular">100%</output></label>
+        </div>
         <div class="row" data-row="chimes">
-          <div><b id="sr-ch">Voice sounds</b><small id="sd-ch">Short tones for joining, leaving, muting and deafening.</small></div>
+          <div><b id="sr-ch">Voice sounds</b><small id="sd-ch">People joining or leaving your call, microphone controls and connection changes.</small></div>
           <input id="prefs-chimes" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-ch" aria-describedby="sd-ch scope-notif">
         </div>
+        <details class="cue-list"><summary>Choose voice sounds</summary><div id="voice-cues"></div></details>
         <div class="row" data-row="interaction-sounds">
-          <div><b id="sr-cues">Interaction sounds</b><small id="sd-cues">Soft cues for starting or stopping a share, receiving a room invite and copying a link.</small></div>
+          <div><b id="sr-cues">Interaction sounds</b><small id="sd-cues">Streams, viewers, voice invites, eligible messages and links.</small></div>
           <input id="interaction-sounds" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-cues" aria-describedby="sd-cues scope-notif">
         </div>
-        <div class="row"><button id="preview-cue" class="btn" type="button">Preview sound</button></div>
+        <details class="cue-list"><summary>Choose interaction sounds</summary><div id="interaction-cues"></div></details>
+        <div class="row" data-row="entrance">
+          <div><b id="sr-entrance">Entrance sound</b><small id="sd-entrance">Optional soundboard clip everyone hears when you join voice here. Skipped on transfers, reloads and reconnects.</small></div>
+          <select id="entrance-sound" aria-labelledby="sr-entrance" aria-describedby="sd-entrance scope-notif"><option value="">Off</option></select>
+        </div>
         <div class="row" data-row="channel-notify">
           <div><b id="sr-cn">Channel notifications</b><small id="sd-cn">All messages, only @mentions, nothing, or a timed mute is set per channel from the bell in the channel header. <span class="scope sm" data-scope="account"><svg class="i" aria-hidden="true"><use href="#i-user"/></svg>Your account</span></small></div>
           <button type="button" class="btn" id="channel-notifications">Open channel notifications</button>
@@ -741,11 +754,12 @@
       <h2 class="set-title" id="set-t-desktop">Windows app <span class="scope" data-scope="device" id="scope-desktop"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>This device</span></h2>
       <p class="set-sub">Noise for Windows settings on this computer.</p>
       <p id="windows-explanation" hidden>The Windows app can run in the system tray, use global hotkeys and check for updates. Open Noise for Windows to change these settings.</p>
-      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
+      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.13/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
       <div id="windows-controls" class="card pad">
         <div class="desktop-toggles">
           <label class="inline-check" hidden><input id="share-native-gpu" type="checkbox" checked aria-describedby="share-native-status">Native GPU capture (NVIDIA NVENC)</label>
           <small id="share-native-status" hidden></small>
+          <label class="inline-check" hidden><input id="watch-native-gpu" type="checkbox" checked>Use NVIDIA hardware playback for new streams when available</label>
           <label class="inline-check"><input id="desktop-tray" type="checkbox" data-desktop-pref="minimizeToTray">Minimize to system tray on close</label>
           <label class="inline-check"><input id="desktop-startup" type="checkbox" data-desktop-pref="launchOnStartup">Launch Noise on Windows startup</label>
           <label class="inline-check"><input id="desktop-hotkeys" type="checkbox" data-desktop-pref="globalHotkeys">Global hotkeys (mute and deafen work while Noise is in the background)</label>

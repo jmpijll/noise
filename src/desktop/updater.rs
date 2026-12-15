@@ -4,8 +4,8 @@
 //! (`/download/manifest.json`, NOISE_DOWNLOADS_DIR), which GitHub does not
 //! list (RC9 audit 7). The check also reads that manifest from the server
 //! the person opened (a saved server's origin, never another source) and
-//! says where its answer came from. Host offers are manual downloads only.
-//! The separate install path trusts only the official GitHub release.
+//! says where its answer came from. In-app installs prefer the saved server's copy and independently
+//! verify it against the official GitHub release.
 
 pub(super) mod install;
 

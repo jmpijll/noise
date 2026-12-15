@@ -359,6 +359,24 @@ test('a replaced publisher cannot inherit an older in-flight request or stale me
   report.reset();
 });
 
+test('native playback reports its own watch id and separates decode and display rates', async()=>{
+  const {report,calls}=fixture();
+  const view={connected:true,nativeWatchId:71,stats:{fps:60,compositorFps:58,hw:true,mbps:10,intervalMs:1000}};
+  report(room,view,track,false);
+  await flush();
+  const {sample}=calls[0][1];
+  assert.equal(sample.watch_id,71);
+  assert.equal(sample.path,'viewer');
+  assert.equal(sample.metrics.fps,60);
+  assert.equal(sample.metrics.compositor_fps,58);
+  assert.equal(sample.metrics.kbps,10000);
+  for(const [transport,label] of [['native','Native viewer'],['webrtc','WebRTC viewer'],[undefined,'Viewer']]){
+    const [row]=clientQualityRows([{...sample,viewer_transport:transport,leg:2,track:21,codec:'h265',at_ms:1000}],1000);
+    assert.ok(row[0].startsWith(label+' #2'));
+  }
+  report.reset();
+});
+
 test('a new watch on the same publication starts a new reporting interval', async()=>{
   const {report,calls}=fixture();
   const view={connected:true,peer:{watchId:123},stats:{fps:30}};

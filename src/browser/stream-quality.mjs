@@ -128,7 +128,8 @@ export function qualityReporter(store, enabled, clock = () => performance.now(),
     }
     const {track, generation} = publication;
     const channel = room.channel;
-    const watch = !sending && Number.isSafeInteger(leg.peer?.watchId) ? leg.peer.watchId : null;
+    const watchId = leg.nativeWatchId ?? leg.peer?.watchId;
+    const watch = !sending && Number.isSafeInteger(watchId) ? watchId : null;
     if (history && (history.generation !== generation || history.track !== track ||
         history.channel !== channel || history.watch !== watch)) {
       history.pending?.abort();

@@ -37,7 +37,7 @@ try {
   assert.ok(await sendAtEnd(), 'Send stays on the right without shortcut hints');
   assert.equal(await read("document.querySelector('#send').title"),'Send');
   assert.equal(await read("document.body.dataset.shareDetails"), 'off');
-  const expected = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Setup.exe';
+  const expected = new URL('https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.13/Noise-Setup.exe',host.client).href;
   assert.deepEqual(await read("[document.querySelector('#windows-get-link').href,document.querySelector('#desktop-hint-get').href]"), [expected,expected]);
   assert.deepEqual(await read("[document.body.dataset.statusline,document.body.dataset.shortcutHints,document.querySelector('#statusline').checkVisibility()]"), ['off','off',false]);
   for (const id of ['emoji', 'gif']) {
@@ -91,7 +91,7 @@ try {
         createGain = () => ctx.createGain();
         createOscillator = () => ctx.createOscillator();
       };
-      document.querySelector('#preview-cue').click();
+      document.querySelector('#cue-share').closest('div').querySelector('button').click();
       const data = (await ctx.startRendering()).getChannelData(0);
       return Math.max(...data);
     } finally { window.AudioContext = Native; }

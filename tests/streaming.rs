@@ -912,6 +912,10 @@ async fn overlapping_watches_on_one_session_report_separately() -> Result<()> {
         assert_eq!(samples[0]["metrics"]["fps"], 60);
         assert_eq!(samples[1]["metrics"]["fps"], 25);
         assert!(samples.iter().all(|s| s.get("watch_id").is_none()));
+        assert!(samples.iter().all(|s| s["viewer_transport"] == "native"));
+        let mut spoof = report(a, 30);
+        spoof["sample"]["viewer_transport"] = json!("webrtc");
+        denied(&rig.streaming(&viewer, spoof).await?, "invalid_request");
         rig.stop().await
     })
     .await

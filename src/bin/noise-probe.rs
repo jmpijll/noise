@@ -26,6 +26,13 @@ mod timer;
 #[path = "probe/watch.rs"]
 mod watch;
 
+#[cfg(any(
+    test,
+    all(windows, feature = "native-nvidia", feature = "windows-capture")
+))]
+#[path = "probe/watch_native.rs"]
+mod watch_native;
+
 #[cfg(all(
     windows,
     feature = "windows-audio",
@@ -108,6 +115,28 @@ async fn main() -> Result<()> {
     {
         #[cfg(all(windows, feature = "native-nvidia", feature = "windows-capture"))]
         return watch::run(rest).await;
+        #[cfg(not(all(windows, feature = "native-nvidia", feature = "windows-capture")))]
+        {
+            let _ = rest;
+            bail!("native watch requires Windows and the native-nvidia,windows-capture features");
+        }
+    }
+    if let [cmd, rest @ ..] = args.as_slice()
+        && cmd == "watch-caps"
+    {
+        #[cfg(all(windows, feature = "native-nvidia", feature = "windows-capture"))]
+        return watch_native::caps(rest).await;
+        #[cfg(not(all(windows, feature = "native-nvidia", feature = "windows-capture")))]
+        {
+            let _ = rest;
+            bail!("native watch requires Windows and the native-nvidia,windows-capture features");
+        }
+    }
+    if let [cmd, rest @ ..] = args.as_slice()
+        && cmd == "watch-native"
+    {
+        #[cfg(all(windows, feature = "native-nvidia", feature = "windows-capture"))]
+        return watch_native::run(rest).await;
         #[cfg(not(all(windows, feature = "native-nvidia", feature = "windows-capture")))]
         {
             let _ = rest;

@@ -17,6 +17,15 @@ const size = (b,width,height) => b.send('Emulation.setDeviceMetricsOverride',
   { width, height, deviceScaleFactor:1, mobile:false });
 const setup = `
   window.mics = 0;
+  window.tones = [];
+  window.entrances = [];
+  const oscillator = AudioContext.prototype.createOscillator;
+  AudioContext.prototype.createOscillator = function() {
+    const osc = oscillator.call(this);
+    const set = osc.frequency.setValueAtTime.bind(osc.frequency);
+    osc.frequency.setValueAtTime = (f,t) => { tones.push(f); return set(f,t); };
+    return osc;
+  };
   const makeInput = AudioContext.prototype.createMediaStreamSource;
   AudioContext.prototype.createMediaStreamSource = function (stream) {
     if (stream === window.testMic) window.micContext = this;
@@ -32,11 +41,16 @@ const setup = `
     }
     let command;
     try { command = JSON.parse(args[1]?.body).request.command; } catch {}
+    if (command?.voice?.transfer_from && sessionStorage.getItem('holdTransfer')) {
+      sessionStorage.removeItem('holdTransfer');
+      await new Promise(resolve => { window.releaseTransfer = resolve; });
+    }
     if (window.holdRenewal && command?.voice?.renew) {
       window.holdRenewal = false;
       await new Promise(resolve => { window.releaseRenewal = resolve; });
     }
     const res = await original(...args);
+    if (command?.op === 'play' && command.clip_id) window.entrances.push((await res.clone().json()).ok);
     if (command?.op === 'online_members') {
       const r = (await res.clone().json()).result;
       window.trace.push([command.voice?.mode, r?.voice_elsewhere?.mode, r?.superseded]);
@@ -89,6 +103,12 @@ async function layout(b,width,height) {
 try {
   const login = process.argv.includes('--shared-session') ? h.members.jamie
     : await h.api(null, 'account', { op:'sign_in', username:'jamie', password:h.password });
+  if (process.argv.includes('--cues')) {
+    const {clip_id} = await h.api('jamie','account',{op:'begin_soundboard_upload',name:'Test entrance',emoji:'🔈',duration_ms:1000,volume:100});
+    const packet = Buffer.from([3,0,0xf8,0xff,0xfe]);
+    await h.api('jamie','account',{op:'upload_soundboard_chunk',clip_id,chunk_index:0,data_b64:Buffer.concat(Array(50).fill(packet)).toString('base64')});
+    await h.api('jamie','account',{op:'commit_soundboard_upload',clip_id,frame_count:50,duration_ms:1000});
+  }
   const a = await open('transfer-win', h.members.jamie.token, true);
   const b = await open('transfer-web', login.token, false);
   for (const page of pages) assert.equal(await page.evaluate(banner), false);
@@ -101,6 +121,86 @@ try {
         room.tracks.filter(t => mine(t.member_id) && t.audio_kind === 'microphone').length === (listen ? 0 : 1);
     });
   }
+  if (process.argv.includes('--cues')) {
+    const reload = "document.querySelector('#update-reload')";
+    await click(a, '#open-settings');
+    await waitFor(a, 'settings', "document.querySelector('#settings-editor').open");
+    await click(a, '.settings-pages [data-page=notif]');
+    await click(a, '.cue-list summary');
+    await waitFor(a, 'sound controls', "document.querySelector('#cue-memberJoin').offsetWidth");
+    assert.equal(await a.evaluate("document.querySelector('#cue-press').checked"),false);
+    await a.evaluate("const menu=document.querySelector('#entrance-sound');menu.selectedIndex=1;menu.dispatchEvent(new Event('change'));void 0");
+    assert.ok(await a.evaluate("[...document.querySelectorAll('.cue-list input, #prefs-sounds, #cue-volume, #entrance-sound')].every(e=>e.getAttribute('aria-describedby')?.includes('scope-notif'))"));
+    await click(a,'#cue-memberJoin');
+    await click(a,'#voice-cues button');
+    await waitFor(a, 'preview even when disabled', 'tones.includes(659.25)');
+    await a.evaluate("document.querySelector('#settings-editor').close(); tones.length=0; void 0");
+    const presence = async(on) => {
+      await h.api('theo','account',{op:'online_members',client_id:'cue-listener',voice_channel:on?h.channels.lounge:null, takeover:false,voice:on?{mode:'listen'}:null});
+      await a.evaluate("window.dispatchEvent(new Event('noise:refresh')); void 0");
+    };
+    for (const kind of ['mic','listen','muted','race','deafened']) {
+      await click(a, joinButton);
+      await waitFor(a, 'join options', '!!' + q('.join-options'));
+      await click(a, '.join-options [data-option="'+(kind==='listen'?2:1)+'"]');
+      await click(a,'.join-actions button:last-child');
+      const mode = kind === 'listen' ? 'Listening' : 'Voice connected';
+      await owner(a,b,mode);
+      if (kind === 'muted') await click(a,'[data-action=mute-mic]');
+      if (kind === 'deafened') await click(a, '#me-deafen');
+      await checkRoster(kind === 'listen');
+      await waitFor(a,'one authorised entrance','entrances.length === 1');
+      assert.deepEqual(await a.evaluate('entrances'), [true]);
+      if (kind === 'mic') {
+        await wait(650);
+        await a.evaluate("tones.length=0;void 0");
+        await presence(true);
+        await waitFor(a,'listener in room', "document.querySelector('#voice-room-"+h.channels.lounge+"').textContent.toLowerCase().includes('theo')");
+        assert.deepEqual(await a.evaluate('tones'),[]);
+        await presence(false);
+        await waitFor(a,'listener departure', "tones.includes(440)");
+        assert.deepEqual(await a.evaluate('tones'),[659.25,440]);
+        await a.evaluate("document.querySelector('#cue-memberJoin').click();tones.length=0;void 0");
+        await presence(true);
+        await waitFor(a, 'listener joined', 'tones.includes(440)');
+        await presence(true);
+        await wait(600);
+        assert.deepEqual(await a.evaluate('tones'),[440,659.25]);
+        await presence(false);
+        console.log('PASS individual toggle, preview, listener join/leave and duplicate refresh');
+      }
+      await a.evaluate("window.offerUpdate=true; window.nextWindows='2.0.0-rc.12'; window.dispatchEvent(new Event('online')); void 0");
+      await waitFor(a,'rejoin update',reload+"?.offsetWidth && "+reload+".textContent.includes('rejoin')");
+      assert.equal(await a.evaluate("!!document.querySelector('#update-windows')?.offsetWidth"),false);
+      if (kind === 'race') await a.evaluate("sessionStorage.setItem('holdTransfer','1')");
+      await click(a, '#update-reload');
+      await waitFor(a,'new document', "!window.offerUpdate && !!"+q(joinButton));
+      if (kind === 'race') {
+        await waitFor(a,'reload claim pending','!!window.releaseTransfer');
+        await click(b,'#takeover-btn');
+        await waitFor(b,'other device took voice',call+'?.includes("Voice connected")');
+        await a.evaluate('window.releaseTransfer(); void 0');
+        await owner(b,a,mode);
+        await checkRoster(false);
+        assert.ok(await a.evaluate('testMic.getAudioTracks().every(t=>t.readyState==="ended")'));
+        await click(b,'[data-action=leave-voice]');
+        for (const page of pages) await waitFor(page,'left after transfer',`!${call} && !${banner}`);
+        console.log('PASS another device taking voice beats a delayed reload');
+        continue;
+      }
+      await owner(a,b,mode);
+      await checkRoster(kind==='listen');
+      assert.equal(await a.evaluate('mics'),kind==='listen'?0:1);
+      assert.deepEqual(await a.evaluate('entrances'), []);
+      if (kind === 'muted' || kind === 'deafened') assert.ok(await a.evaluate('!testMic.getAudioTracks()[0].enabled'));
+      if (kind === 'deafened') assert.equal(await a.evaluate("document.querySelector('#me-deafen').getAttribute('aria-pressed')"),'true');
+      assert.equal(await a.evaluate("sessionStorage.getItem('noise.voice.update.v1')"),null);
+      assert.equal(await a.evaluate("document.querySelector('#cue-memberJoin').checked"),true);
+      console.log('PASS rejoined after update',kind);
+      await click(a, '[data-action=leave-voice]');
+      for (const page of pages) await waitFor(page,'left after reload',`!${call} && !${banner}`);
+    }
+  } else {
   const mics = () => Promise.all(pages.map(p => p.evaluate('mics')));
   for (const listen of [false,true]) {
     const mode = listen ? 'Listening' : 'Voice connected';
@@ -232,6 +332,7 @@ try {
   await click(a, '#update-reload');
   await waitFor(a,'signed back in after Windows reload','!window.offerUpdate && !!' + q(joinButton));
   console.log('Windows bridge mock passed idle checks, cancellation, Later, version ordering and reload');
+  }
 } catch (error) {
   for (const b of pages) console.error(await b.evaluate(`({call:${call}, banner:${banner}, notice:${q('#notice')}?.textContent, mics:window.mics, trace:window.trace.slice(-15), description:${q('#channel-description')}?.textContent})`).catch(() => null));
   throw error;

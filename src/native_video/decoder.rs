@@ -1,6 +1,11 @@
-//! Low-delay AV1 and VP8 decoding with NVDEC. The parser invokes its callbacks
-//! synchronously on the decode thread. Only the requested luma crop crosses
-//! from the GPU to host memory.
+//! Low-delay AV1, VP8, H.264, H.265 and VP9 decoding with NVDEC. The parser
+//! invokes its callbacks synchronously on the decode thread. Only the requested
+//! luma crop crosses from the GPU to host memory.
+//!
+//! AV1 and VP8 surfaces are allocated from the declared dimensions before any
+//! bitstream arrives. H.264, H.265 and VP9 code a padded picture whose size is
+//! only known from the sequence itself, so their surfaces are allocated in the
+//! first sequence callback, after that sequence has confirmed the declaration.
 //!
 //! `Device::open_hdr` opts into 10-bit BT.2020 PQ streams instead: frames are
 //! decoded to P016 at full resolution and only `HdrSamples` are read back
@@ -17,7 +22,8 @@ pub use presentation::{
 };
 
 use super::cuda::{Primary, check};
-use anyhow::{Context, Result, anyhow, ensure};
+use crate::rtc::media;
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use mini_cuda::{CUstream, DriverApi};
 use mini_nvcodec::{CuvidApi, cuvid_sys as nv};
 use std::{
@@ -59,9 +65,16 @@ struct State {
     cuda: &'static DriverApi,
     decoder: nv::CUvideodecoder,
     stream: CUstream,
+    /// Declared visible size; each sequence must confirm it.
     coded: (u32, u32),
-    #[cfg(feature = "windows-capture")]
+    /// Size of the mapped output surface.
     target: (u32, u32),
+    /// Fixed presentation canvas the visible picture is fitted into.
+    canvas: Option<(u32, u32)>,
+    /// Padded size of the surfaces `decoder` was created with.
+    allocated: Option<(u32, u32)>,
+    /// Decode surfaces owned by `decoder` and announced to the parser.
+    surfaces: u32,
     codec: nv::cudaVideoCodec,
     output: Output,
     /// Kernel module and buffers, present only for an HDR decoder.
@@ -111,6 +124,30 @@ unsafe fn callback(user: *mut c_void, op: impl FnOnce(&mut State) -> Result<i32>
 }
 
 const DECODE_SURFACES: u32 = 12;
+/// Hard driver limit on the surfaces one decoder can register.
+const MAX_DECODE_SURFACES: u32 = nv::MAX_NUM_REGISTERED_DECODE_SURFACES as u32;
+/// Largest coding block of any supported codec: the most padding a coded
+/// picture can carry beyond its visible area on either axis.
+const MAX_CODED_PADDING: u32 = 64;
+
+/// These codecs pad the coded picture to whole blocks and report the padded
+/// size only in their sequence, so their decoder is created from that sequence.
+fn sized_by_sequence(codec: nv::cudaVideoCodec) -> bool {
+    codec == nv::cudaVideoCodec::H264
+        || codec == nv::cudaVideoCodec::HEVC
+        || codec == nv::cudaVideoCodec::VP9
+}
+
+fn nv_codec(codec: media::Codec) -> Result<nv::cudaVideoCodec> {
+    Ok(match codec {
+        media::Codec::Av1 => nv::cudaVideoCodec::AV1,
+        media::Codec::Vp8 => nv::cudaVideoCodec::VP8,
+        media::Codec::H264 => nv::cudaVideoCodec::H264,
+        media::Codec::H265 => nv::cudaVideoCodec::HEVC,
+        media::Codec::Vp9 => nv::cudaVideoCodec::VP9,
+        media::Codec::Opus => bail!("opus is not a video codec"),
+    })
+}
 
 /// The sequence must match the surfaces created from the declared dimensions,
 /// including the visible area: a cropped stream would otherwise be scaled with
@@ -138,6 +175,9 @@ fn validate_format(
     let allowed_extent = |actual: u32, visible: u32| {
         actual == visible
             || (codec == nv::cudaVideoCodec::VP8 && actual == visible.next_multiple_of(16))
+            || (sized_by_sequence(codec)
+                && actual > visible
+                && actual - visible < MAX_CODED_PADDING)
     };
     ensure!(
         allowed_extent(format.coded_width, coded.0) && allowed_extent(format.coded_height, coded.1),
@@ -164,8 +204,13 @@ fn validate_format(
         coded.0,
         coded.1
     );
+    let limit = if sized_by_sequence(codec) {
+        MAX_DECODE_SURFACES
+    } else {
+        DECODE_SURFACES
+    };
     ensure!(
-        u32::from(format.min_num_decode_surfaces) <= DECODE_SURFACES,
+        u32::from(format.min_num_decode_surfaces) <= limit,
         "stream requires more decode surfaces"
     );
     Ok(())
@@ -177,8 +222,29 @@ unsafe extern "C" fn sequence(user: *mut c_void, format: *mut nv::CUVIDEOFORMAT)
             let format = format.as_ref().context("missing NVDEC sequence format")?;
             let pq = matches!(state.output, Output::Hdr(_));
             validate_format(format, state.coded, state.codec, pq)?;
+            if sized_by_sequence(state.codec) {
+                let allocated = (format.coded_width, format.coded_height);
+                match state.allocated {
+                    // A later sequence may repeat the format, never change it:
+                    // a new size needs a new declaration and a new decoder.
+                    Some(existing) => ensure!(
+                        existing == allocated,
+                        "coded dimensions changed to {}x{} inside one declared format",
+                        allocated.0,
+                        allocated.1
+                    ),
+                    None => {
+                        // The declared size passed this check at creation;
+                        // the padded size must fit the hardware as well.
+                        check_caps(state.nv, allocated, state.codec, pq)?;
+                        let surfaces =
+                            u32::from(format.min_num_decode_surfaces).max(DECODE_SURFACES);
+                        state.create_decoder(allocated, surfaces)?;
+                    }
+                }
+            }
             state.sequenced = true;
-            Ok(DECODE_SURFACES as i32)
+            Ok(state.surfaces as i32)
         })
     }
 }
@@ -187,7 +253,10 @@ unsafe extern "C" fn decode_picture(user: *mut c_void, params: *mut nv::CUVIDPIC
     unsafe {
         callback(user, |state| {
             ensure!(!params.is_null(), "missing NVDEC picture");
-            ensure!(state.sequenced, "NVDEC picture before a sequence header");
+            ensure!(
+                state.sequenced && !state.decoder.is_null(),
+                "NVDEC picture before a sequence header"
+            );
             check(
                 (state.nv.cuvidDecodePicture)(state.decoder, params),
                 "cuvidDecodePicture",
@@ -245,9 +314,58 @@ fn sample_marker_patch_nearest(
 }
 
 impl State {
+    /// Create the hardware decoder for surfaces of `allocated` pixels showing
+    /// the declared visible area. Requires the CUDA context to be current.
+    fn create_decoder(&mut self, allocated: (u32, u32), surfaces: u32) -> Result<()> {
+        ensure!(self.decoder.is_null(), "NVDEC decoder already exists");
+        let pq = matches!(self.output, Output::Hdr(_));
+        // Plain C data: pointers, integers and transparent integer wrappers.
+        // Zero the reserved fields before the driver reads them.
+        let mut config: nv::CUVIDDECODECREATEINFO = unsafe { std::mem::zeroed() };
+        config.CodecType = self.codec;
+        config.ChromaFormat = nv::cudaVideoChromaFormat::YUV420;
+        config.ulWidth = allocated.0;
+        config.ulHeight = allocated.1;
+        config.ulMaxWidth = allocated.0;
+        config.ulMaxHeight = allocated.1;
+        if allocated != self.coded {
+            // Only the declared picture is scaled to the output; the block
+            // padding below and to the right of it never reaches a surface.
+            config.display_area = nv::CUVIDRECT {
+                left: 0,
+                top: 0,
+                right: i16::try_from(self.coded.0)?,
+                bottom: i16::try_from(self.coded.1)?,
+            };
+        }
+        config.ulTargetWidth = self.target.0;
+        config.ulTargetHeight = self.target.1;
+        if let Some(canvas) = self.canvas {
+            config.target_rect = fitted_rect(self.coded, canvas);
+        }
+        if pq {
+            config.bitDepthMinus8 = 2;
+            config.OutputFormat = nv::cudaVideoSurfaceFormat::P016;
+        }
+        config.ulNumDecodeSurfaces = surfaces;
+        config.ulNumOutputSurfaces = 2;
+        config.ulCreationFlags = nv::cudaVideoCreate_PreferCUVID;
+        let mut decoder = ptr::null_mut();
+        check(
+            unsafe { (self.nv.cuvidCreateDecoder)(&mut decoder, &mut config) },
+            "cuvidCreateDecoder",
+        )?;
+        // Stored only after the call succeeded, so a failed create never
+        // leaves an undefined handle behind.
+        self.decoder = decoder;
+        self.allocated = Some(allocated);
+        self.surfaces = surfaces;
+        Ok(())
+    }
+
     fn observe(&mut self, info: &nv::CUVIDPARSERDISPINFO) -> Result<()> {
         ensure!(
-            self.pictures.len() < DECODE_SURFACES as usize,
+            self.pictures.len() < self.surfaces as usize,
             "too many pictures from one packet"
         );
         // All reserved fields and optional pointers are zero as required by NVDEC.
@@ -463,6 +581,50 @@ impl Device {
         )
     }
 
+    /// Decode 8-bit SDR video of any playback codec into an NV12 luma readback.
+    pub fn open_codec(
+        self,
+        codec: media::Codec,
+        coded: (u32, u32),
+        readback: LumaReadback,
+    ) -> Result<Decoder> {
+        Decoder::create(
+            nv_codec(codec)?,
+            coded,
+            Output::Luma(readback),
+            Some(self.0),
+            #[cfg(feature = "windows-capture")]
+            None,
+        )
+    }
+
+    /// Decode a publication of any playback codec onto one presentation tile.
+    /// The tile's colour mode selects the path: an SDR tile takes 8-bit video;
+    /// a PQ or tone-mapped tile takes 10-bit BT.2020 PQ, which only AV1 and
+    /// H.265 can signal.
+    #[cfg(feature = "windows-capture")]
+    pub fn open_playback(
+        self,
+        codec: media::Codec,
+        coded: (u32, u32),
+        tap: SurfaceTap,
+    ) -> Result<Decoder> {
+        let output = match tap.color {
+            PresentationColor::Sdr709 => Output::Presented {
+                luma_marker_readback: false,
+            },
+            PresentationColor::Pq2020 => Output::Hdr(HdrOutput::Pq),
+            PresentationColor::PqToSdr709 => Output::Hdr(HdrOutput::Sdr),
+        };
+        ensure!(
+            !matches!(output, Output::Hdr(_))
+                || matches!(codec, media::Codec::Av1 | media::Codec::H265),
+            "{} cannot carry HDR video",
+            codec.name()
+        );
+        Decoder::create(nv_codec(codec)?, coded, output, Some(self.0), Some(tap))
+    }
+
     #[cfg(feature = "windows-capture")]
     pub fn open_vp8_presented(self, coded: (u32, u32), tap: SurfaceTap) -> Result<Decoder> {
         Decoder::create(
@@ -584,8 +746,9 @@ fn fitted_rect((w, h): (u32, u32), (cw, ch): (u32, u32)) -> nv::CUVIDRECT {
     }
 }
 
-/// Confirm hardware support for the stream's codec, surface format, and size.
-fn check_caps(nv: &CuvidApi, coded: (u32, u32), codec: nv::cudaVideoCodec, pq: bool) -> Result<()> {
+/// Ask the driver what the current device decodes for one 4:2:0 codec and
+/// bit depth. Requires the CUDA context to be current.
+fn decoder_caps(nv: &CuvidApi, codec: nv::cudaVideoCodec, pq: bool) -> Result<nv::CUVIDDECODECAPS> {
     // Plain C data; the IN fields are set below and the rest must be zero.
     let mut caps: nv::CUVIDDECODECAPS = unsafe { std::mem::zeroed() };
     caps.eCodecType = codec;
@@ -595,27 +758,114 @@ fn check_caps(nv: &CuvidApi, coded: (u32, u32), codec: nv::cudaVideoCodec, pq: b
         unsafe { (nv.cuvidGetDecoderCaps)(&mut caps) },
         "cuvidGetDecoderCaps",
     )?;
-    let output = if pq {
+    Ok(caps)
+}
+
+/// The surface format this module maps for an 8-bit or a PQ stream.
+fn output_format(pq: bool) -> nv::cudaVideoSurfaceFormat {
+    if pq {
         nv::cudaVideoSurfaceFormat::P016
     } else {
         nv::cudaVideoSurfaceFormat::NV12
-    };
-    let mask = 1u16 << output.0;
+    }
+}
+
+fn caps_support_output(caps: &nv::CUVIDDECODECAPS, pq: bool) -> bool {
+    caps.bIsSupported != 0 && caps.nOutputFormatMask & 1u16 << output_format(pq).0 != 0
+}
+
+fn caps_fit(caps: &nv::CUVIDDECODECAPS, coded: (u32, u32)) -> bool {
+    coded.0 <= caps.nMaxWidth
+        && coded.1 <= caps.nMaxHeight
+        && coded.0 >= u32::from(caps.nMinWidth)
+        && coded.1 >= u32::from(caps.nMinHeight)
+        && coded.0.div_ceil(16) * coded.1.div_ceil(16) <= caps.nMaxMBCount
+}
+
+/// Confirm hardware support for the stream's codec, surface format, and size.
+fn check_caps(nv: &CuvidApi, coded: (u32, u32), codec: nv::cudaVideoCodec, pq: bool) -> Result<()> {
+    let caps = decoder_caps(nv, codec, pq)?;
     ensure!(
-        caps.bIsSupported != 0 && caps.nOutputFormatMask & mask != 0,
-        "GPU lacks {codec:?} decode to {output:?}"
+        caps_support_output(&caps, pq),
+        "GPU lacks {codec:?} decode to {:?}",
+        output_format(pq)
     );
     ensure!(
-        coded.0 <= caps.nMaxWidth
-            && coded.1 <= caps.nMaxHeight
-            && coded.0 >= u32::from(caps.nMinWidth)
-            && coded.1 >= u32::from(caps.nMinHeight)
-            && coded.0.div_ceil(16) * coded.1.div_ceil(16) <= caps.nMaxMBCount,
+        caps_fit(&caps, coded),
         "{}x{} is outside the GPU's {codec:?} decode limits",
         coded.0,
         coded.1
     );
     Ok(())
+}
+
+/// Every video codec this module can decode, most efficient first.
+const PLAYBACK_CODECS: [media::Codec; 5] = [
+    media::Codec::Av1,
+    media::Codec::H265,
+    media::Codec::H264,
+    media::Codec::Vp9,
+    media::Codec::Vp8,
+];
+
+/// A small whole-macroblock size inside the reported limits for a trial
+/// decoder, or `None` if the caps describe no usable 8-bit NV12 decoder.
+fn trial_size(caps: &nv::CUVIDDECODECAPS) -> Option<(u32, u32)> {
+    let size = (
+        u32::from(caps.nMinWidth).max(320).next_multiple_of(16),
+        u32::from(caps.nMinHeight).max(192).next_multiple_of(16),
+    );
+    (caps_support_output(caps, false) && caps_fit(caps, size)).then_some(size)
+}
+
+/// Create and destroy one idle 8-bit decoder: the driver has to allocate a
+/// real NVDEC session, which a caps answer alone does not prove.
+fn trial_decoder(nv: &CuvidApi, codec: nv::cudaVideoCodec) -> Result<()> {
+    let caps = decoder_caps(nv, codec, false)?;
+    let size = trial_size(&caps).with_context(|| format!("GPU lacks 8-bit {codec:?} decode"))?;
+    // Plain C data: zero is valid for every field the driver reads.
+    let mut config: nv::CUVIDDECODECREATEINFO = unsafe { std::mem::zeroed() };
+    config.CodecType = codec;
+    config.ChromaFormat = nv::cudaVideoChromaFormat::YUV420;
+    (config.ulWidth, config.ulHeight) = size;
+    (config.ulMaxWidth, config.ulMaxHeight) = size;
+    (config.ulTargetWidth, config.ulTargetHeight) = size;
+    config.ulNumDecodeSurfaces = DECODE_SURFACES;
+    config.ulNumOutputSurfaces = 1;
+    config.ulCreationFlags = nv::cudaVideoCreate_PreferCUVID;
+    let mut decoder = ptr::null_mut();
+    check(
+        unsafe { (nv.cuvidCreateDecoder)(&mut decoder, &mut config) },
+        "cuvidCreateDecoder",
+    )?;
+    ensure!(!decoder.is_null(), "cuvidCreateDecoder returned no decoder");
+    unsafe {
+        (nv.cuvidDestroyDecoder)(decoder);
+    }
+    Ok(())
+}
+
+/// The codecs this machine's NVDEC can play right now, most efficient first.
+///
+/// Nothing is assumed from the GPU model or driver version: each codec is
+/// listed only if the driver reports 8-bit 4:2:0 decode to NV12 and then
+/// creates a small decoder for it. A codec the device lacks, or cannot open at
+/// this moment, is left out. The probe is not cached; it briefly holds one
+/// NVDEC session per codec and no bitstream is decoded.
+///
+/// Fails only when no NVIDIA decode device can be used at all: the driver is
+/// missing, or its CUDA context cannot be created.
+pub fn playback_codecs() -> Result<Vec<media::Codec>> {
+    let primary = Primary::retain()?;
+    let nv = mini_nvcodec::require_cuvid()?;
+    let _current = primary.enter()?;
+    let mut working = Vec::new();
+    for codec in PLAYBACK_CODECS {
+        if trial_decoder(nv, nv_codec(codec)?).is_ok() {
+            working.push(codec);
+        }
+    }
+    Ok(working)
 }
 
 impl Decoder {
@@ -690,7 +940,7 @@ impl Decoder {
                 "decoder and presentation colour modes differ"
             );
         }
-        // Presentation keeps its first canvas size across sequence changes.
+        // Diagnostic presentation keeps its first canvas across sequence changes.
         // Diagnostics without a tap sample their requested readback or source size.
         let target = match output {
             Output::Luma(readback) => {
@@ -724,8 +974,10 @@ impl Decoder {
             decoder: ptr::null_mut(),
             stream: ptr::null_mut(),
             coded,
-            #[cfg(feature = "windows-capture")]
             target,
+            canvas: presentation_target,
+            allocated: None,
+            surfaces: DECODE_SURFACES,
             codec,
             output,
             gpu: None,
@@ -761,37 +1013,18 @@ impl Decoder {
                 "cuStreamCreate",
             )?;
             (*state).stream = stream;
+            // Fail before any bitstream arrives if the GPU cannot decode this
+            // codec at the declared size.
             check_caps(nv, coded, codec, matches!(output, Output::Hdr(_)))?;
             if let Output::Hdr(mode) = output
                 && readback
             {
                 (*state).gpu = Some(hdr::Gpu::create(result.primary.api, target, mode)?);
             }
-            let mut config: nv::CUVIDDECODECREATEINFO = std::mem::zeroed();
-            config.CodecType = codec;
-            config.ChromaFormat = nv::cudaVideoChromaFormat::YUV420;
-            config.ulWidth = coded.0;
-            config.ulHeight = coded.1;
-            config.ulMaxWidth = coded.0;
-            config.ulMaxHeight = coded.1;
-            config.ulTargetWidth = target.0;
-            config.ulTargetHeight = target.1;
-            if let Some(canvas) = presentation_target {
-                config.target_rect = fitted_rect(coded, canvas);
+            if !sized_by_sequence(codec) {
+                // No parser exists yet, so nothing else references State.
+                (*state).create_decoder(coded, DECODE_SURFACES)?;
             }
-            if matches!(output, Output::Hdr(_)) {
-                config.bitDepthMinus8 = 2;
-                config.OutputFormat = nv::cudaVideoSurfaceFormat::P016;
-            }
-            config.ulNumDecodeSurfaces = DECODE_SURFACES;
-            config.ulNumOutputSurfaces = 2;
-            config.ulCreationFlags = nv::cudaVideoCreate_PreferCUVID;
-            let mut decoder = ptr::null_mut();
-            check(
-                (nv.cuvidCreateDecoder)(&mut decoder, &mut config),
-                "cuvidCreateDecoder",
-            )?;
-            (*state).decoder = decoder;
             let mut params: nv::CUVIDPARSERPARAMS = std::mem::zeroed();
             params.CodecType = codec;
             params.ulMaxNumDecodeSurfaces = DECODE_SURFACES;
@@ -810,7 +1043,8 @@ impl Decoder {
     }
 
     /// Start a new independent sequence on this authenticated publication. Keep
-    /// its original output canvas and the slot's staging ownership across the switch.
+    /// staging ownership. Embedded tiles fit in D3D at the actual new resolution.
+    /// Fixed-size diagnostic canvases keep their existing readback geometry.
     #[cfg(feature = "windows-capture")]
     pub(crate) fn resize_presentation(mut self, coded: (u32, u32)) -> Result<Self> {
         let state = self.state_mut();
@@ -824,7 +1058,7 @@ impl Decoder {
         // decoder completed before decode() returned; its tap is still owned here.
         drop(self);
         let mut replacement =
-            Self::create_scaled(codec, coded, output, None, Some(target), Some(tap))?;
+            Self::create_scaled(codec, coded, output, None, (!tap.embedded).then_some(target), Some(tap))?;
         replacement.state_mut().quality_fps = quality_fps;
         Ok(replacement)
     }
@@ -1017,6 +1251,274 @@ mod tests {
     }
 
     #[test]
+    fn block_padded_codecs_accept_a_padded_picture_showing_the_declared_area() {
+        for codec in [
+            nv::cudaVideoCodec::H264,
+            nv::cudaVideoCodec::HEVC,
+            nv::cudaVideoCodec::VP9,
+        ] {
+            assert!(sized_by_sequence(codec));
+            let mut padded = format((1920, 1088));
+            padded.codec = codec;
+            padded.display_area.bottom = 1080;
+            validate_format(&padded, (1920, 1080), codec, false).unwrap();
+            // An exact picture needs no padding at all.
+            let mut exact = format((1280, 720));
+            exact.codec = codec;
+            validate_format(&exact, (1280, 720), codec, false).unwrap();
+            // The visible area still has to be the declared one, at the origin.
+            assert!(validate_format(&padded, (1920, 1088), codec, false).is_err());
+            assert!(validate_format(&padded, (1920, 1072), codec, false).is_err());
+            let mut offset = padded;
+            (offset.display_area.top, offset.display_area.bottom) = (8, 1088);
+            assert!(validate_format(&offset, (1920, 1080), codec, false).is_err());
+            // More than one coding block of padding is a different stream.
+            let mut distant = format((1920, 1144));
+            distant.codec = codec;
+            distant.display_area.bottom = 1080;
+            assert!(validate_format(&distant, (1920, 1080), codec, false).is_err());
+            let mut smaller = format((1904, 1080));
+            smaller.codec = codec;
+            smaller.display_area.right = 1920;
+            assert!(validate_format(&smaller, (1920, 1080), codec, false).is_err());
+            // Their surfaces are sized from the sequence, up to the driver limit.
+            padded.min_num_decode_surfaces = MAX_DECODE_SURFACES as u8;
+            validate_format(&padded, (1920, 1080), codec, false).unwrap();
+            padded.min_num_decode_surfaces += 1;
+            assert!(validate_format(&padded, (1920, 1080), codec, false).is_err());
+            // Interlaced, 4:2:2, deep or mislabelled sequences never decode.
+            let mut wrong = exact;
+            wrong.progressive_sequence = 0;
+            assert!(validate_format(&wrong, (1280, 720), codec, false).is_err());
+            wrong = exact;
+            wrong.chroma_format = nv::cudaVideoChromaFormat::YUV422;
+            assert!(validate_format(&wrong, (1280, 720), codec, false).is_err());
+            wrong = exact;
+            wrong.bit_depth_luma_minus8 = 2;
+            assert!(validate_format(&wrong, (1280, 720), codec, false).is_err());
+            assert!(validate_format(&exact, (1280, 720), nv::cudaVideoCodec::AV1, false).is_err());
+        }
+        // AV1 and VP8 keep their fixed surfaces: no arbitrary padding.
+        assert!(!sized_by_sequence(nv::cudaVideoCodec::AV1));
+        assert!(!sized_by_sequence(nv::cudaVideoCodec::VP8));
+        let mut padded = format((1920, 1088));
+        padded.display_area.bottom = 1080;
+        assert!(validate_format(&padded, (1920, 1080), nv::cudaVideoCodec::AV1, false).is_err());
+    }
+
+    #[test]
+    fn padded_h265_pq_is_accepted_only_on_the_hdr_path() {
+        let mut pq = format((3840, 2176));
+        pq.codec = nv::cudaVideoCodec::HEVC;
+        pq.display_area.bottom = 2160;
+        pq.bit_depth_luma_minus8 = 2;
+        pq.bit_depth_chroma_minus8 = 2;
+        let signal = &mut pq.video_signal_description;
+        signal.color_primaries = 9;
+        signal.transfer_characteristics = 16;
+        signal.matrix_coefficients = 9;
+        validate_format(&pq, (3840, 2160), nv::cudaVideoCodec::HEVC, true).unwrap();
+        assert!(validate_format(&pq, (3840, 2160), nv::cudaVideoCodec::HEVC, false).is_err());
+        pq.video_signal_description.transfer_characteristics = 18;
+        assert!(validate_format(&pq, (3840, 2160), nv::cudaVideoCodec::HEVC, true).is_err());
+    }
+
+    #[test]
+    fn every_playback_codec_maps_to_its_own_nvdec_codec() {
+        let mapped: Vec<_> = PLAYBACK_CODECS
+            .iter()
+            .map(|codec| nv_codec(*codec).unwrap())
+            .collect();
+        assert_eq!(
+            mapped,
+            [
+                nv::cudaVideoCodec::AV1,
+                nv::cudaVideoCodec::HEVC,
+                nv::cudaVideoCodec::H264,
+                nv::cudaVideoCodec::VP9,
+                nv::cudaVideoCodec::VP8,
+            ]
+        );
+        assert!(nv_codec(media::Codec::Opus).is_err());
+    }
+
+    fn caps(supported: bool, mask: u16, min: (u16, u16), max: (u32, u32)) -> nv::CUVIDDECODECAPS {
+        // Plain C data: zero is a valid value for every field.
+        let mut caps: nv::CUVIDDECODECAPS = unsafe { std::mem::zeroed() };
+        caps.bIsSupported = u8::from(supported);
+        caps.nOutputFormatMask = mask;
+        (caps.nMinWidth, caps.nMinHeight) = min;
+        (caps.nMaxWidth, caps.nMaxHeight) = max;
+        caps.nMaxMBCount = max.0.div_ceil(16) * max.1.div_ceil(16);
+        caps
+    }
+
+    #[test]
+    fn a_codec_is_only_tried_when_its_caps_describe_an_nv12_decoder() {
+        const NV12: u16 = 1;
+        const P016: u16 = 2;
+        // What the driver writes for an unsupported codec: all zero.
+        assert_eq!(trial_size(&caps(false, 0, (0, 0), (0, 0))), None);
+        assert_eq!(trial_size(&caps(false, NV12, (48, 16), (4096, 4096))), None);
+        assert_eq!(trial_size(&caps(true, P016, (48, 16), (4096, 4096))), None);
+        assert_eq!(
+            trial_size(&caps(true, NV12 | P016, (48, 16), (4096, 4096))),
+            Some((320, 192))
+        );
+        // The trial respects the reported minimum and stays whole macroblocks.
+        assert_eq!(
+            trial_size(&caps(true, NV12, (500, 300), (8192, 8192))),
+            Some((512, 304))
+        );
+        assert_eq!(trial_size(&caps(true, NV12, (48, 16), (256, 4096))), None);
+        let mut starved = caps(true, NV12, (48, 16), (4096, 4096));
+        starved.nMaxMBCount = 20 * 12 - 1;
+        assert_eq!(trial_size(&starved), None);
+    }
+
+    #[test]
+    fn stream_sizes_are_checked_against_every_reported_limit() {
+        let limits = caps(true, 1, (144, 144), (4096, 2304));
+        assert!(caps_support_output(&limits, false) && !caps_support_output(&limits, true));
+        assert!(caps_fit(&limits, (144, 144)) && caps_fit(&limits, (4096, 2304)));
+        for outside in [(142, 144), (144, 142), (4098, 2304), (4096, 2306)] {
+            assert!(!caps_fit(&limits, outside));
+        }
+    }
+
+    /// Split a fixture at its access unit delimiters.
+    fn access_units<'a>(data: &'a [u8], delimiter: &[u8]) -> Vec<&'a [u8]> {
+        let mut starts: Vec<_> = (0..data.len())
+            .filter(|&at| data[at..].starts_with(delimiter))
+            .collect();
+        starts.push(data.len());
+        starts.windows(2).map(|pair| &data[pair[0]..pair[1]]).collect()
+    }
+
+    fn ivf_frames(mut bytes: &[u8]) -> Vec<&[u8]> {
+        let mut frames = Vec::new();
+        bytes = &bytes[32..];
+        while !bytes.is_empty() {
+            let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            frames.push(&bytes[12..12 + len]);
+            bytes = &bytes[12 + len..];
+        }
+        frames
+    }
+
+    /// Every fixture is a dark left half and a light right half, as coded luma.
+    fn decode_fixture(
+        codec: media::Codec,
+        size: (u32, u32),
+        units: &[&[u8]],
+        luma: (u8, u8),
+    ) -> Result<()> {
+        let mut decoder = Device::prepare()?.open_codec(
+            codec,
+            size,
+            LumaReadback {
+                output: size,
+                region: size,
+            },
+        )?;
+        let mut pictures = Vec::new();
+        for (index, unit) in units.iter().enumerate() {
+            pictures.extend(decoder.decode(unit, index as i64 * 3000)?);
+        }
+        pictures.extend(decoder.finish()?);
+        ensure!(
+            pictures.len() == units.len(),
+            "{} pictures from {} units",
+            pictures.len(),
+            units.len()
+        );
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        for (index, frame) in pictures.iter().enumerate() {
+            ensure!(
+                frame.timestamp == index as i64 * 3000 && frame.luma.len() == w * h,
+                "picture identity or geometry changed"
+            );
+            // The last visible row proves the block padding was cropped away.
+            for y in [h / 2, h - 1] {
+                let row = &frame.luma[y * w..(y + 1) * w];
+                ensure!(
+                    row[w / 4].abs_diff(luma.0) <= 4 && row[3 * w / 4].abs_diff(luma.1) <= 4,
+                    "decoded luma mismatch at frame {index} row {y}: {} {}",
+                    row[w / 4],
+                    row[3 * w / 4]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires H.264-capable NVDEC"]
+    fn generated_h264_key_and_delta_decode_with_cropped_padding() -> Result<()> {
+        let stream = include_bytes!("decoder/codecs/h264-320x180.h264");
+        let units = access_units(stream, &[0, 0, 0, 1, 0x09]);
+        ensure!(units.len() == 2, "two access units required");
+        decode_fixture(media::Codec::H264, (320, 180), &units, (68, 179))?;
+        let exact = include_bytes!("decoder/codecs/h264-256x192.h264");
+        decode_fixture(media::Codec::H264, (256, 192), &[&exact[..]], (76, 179))
+    }
+
+    #[test]
+    #[ignore = "requires H.265-capable NVDEC"]
+    fn generated_h265_key_and_delta_decode_with_cropped_padding() -> Result<()> {
+        let stream = include_bytes!("decoder/codecs/h265-320x180.h265");
+        let units = access_units(stream, &[0, 0, 0, 1, 0x46]);
+        ensure!(units.len() == 2, "two access units required");
+        decode_fixture(media::Codec::H265, (320, 180), &units, (68, 179))
+    }
+
+    #[test]
+    #[ignore = "requires VP9-capable NVDEC"]
+    fn generated_vp9_key_and_delta_decode() -> Result<()> {
+        let frames = ivf_frames(include_bytes!("decoder/codecs/vp9-320x180.ivf"));
+        ensure!(frames.len() == 2, "two frames required");
+        decode_fixture(media::Codec::Vp9, (320, 180), &frames, (68, 179))
+    }
+
+    #[test]
+    #[ignore = "requires H.264-capable NVDEC"]
+    fn h264_sequence_that_contradicts_the_declaration_fails_safely() -> Result<()> {
+        let stream = include_bytes!("decoder/codecs/h264-320x180.h264");
+        let units = access_units(stream, &[0, 0, 0, 1, 0x09]);
+        let readback = LumaReadback {
+            output: (320, 180),
+            region: (320, 180),
+        };
+        // Declared 320x176: the sequence shows 320x180 and must be refused
+        // before any surface exists.
+        let mut decoder =
+            Device::prepare()?.open_codec(media::Codec::H264, (320, 176), readback)?;
+        assert!(decoder.decode(units[0], 0).is_err());
+        assert!(decoder.decode(units[1], 3000).is_err(), "decoder stays closed");
+        // A delta picture without a sequence produces nothing and no crash.
+        let mut decoder =
+            Device::prepare()?.open_codec(media::Codec::H264, (320, 180), readback)?;
+        let orphan = decoder.decode(units[1], 0);
+        assert!(orphan.is_err() || orphan.is_ok_and(|pictures| pictures.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA decode device"]
+    fn probed_playback_codecs_are_distinct_and_each_opens_a_decoder() -> Result<()> {
+        let codecs = playback_codecs()?;
+        for (index, codec) in codecs.iter().enumerate() {
+            ensure!(PLAYBACK_CODECS.contains(codec) && !codecs[..index].contains(codec));
+            let readback = LumaReadback {
+                output: (320, 192),
+                region: (320, 192),
+            };
+            Device::prepare()?.open_codec(*codec, (320, 192), readback)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires VP8-capable NVDEC"]
     fn generated_vp8_key_and_delta_reach_distinct_decoded_luma() -> Result<()> {
         let mut decoder = Device::prepare()?.open_vp8(
@@ -1150,17 +1652,19 @@ mod tests {
     #[test]
     fn invalid_hdr_geometry_fails_before_touching_the_driver() {
         for coded in [(641, 360), (4098, 2160), (3840, 2162), (0, 0)] {
-            assert!(
-                Decoder::create(
-                    nv::cudaVideoCodec::AV1,
-                    coded,
-                    Output::Hdr(HdrOutput::Sdr),
-                    None,
-                    #[cfg(feature = "windows-capture")]
-                    None,
-                )
-                .is_err()
-            );
+            for codec in [nv::cudaVideoCodec::AV1, nv::cudaVideoCodec::HEVC] {
+                assert!(
+                    Decoder::create(
+                        codec,
+                        coded,
+                        Output::Hdr(HdrOutput::Sdr),
+                        None,
+                        #[cfg(feature = "windows-capture")]
+                        None,
+                    )
+                    .is_err()
+                );
+            }
         }
     }
 

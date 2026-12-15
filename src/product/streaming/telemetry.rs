@@ -148,6 +148,9 @@ pub(crate) struct Entry {
     track: u8,
     generation: u64,
     codec: &'static str,
+    // Derived from the admitted watch, never supplied by a reporting client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    viewer_transport: Option<&'static str>,
     // Transport IDs are internal. Expose a short-lived ordinal only.
     #[serde(skip)]
     peer: u64,
@@ -291,7 +294,7 @@ impl State {
                 {
                     return Err(invalid());
                 }
-                let (peer, codec) = {
+                let (peer, codec, viewer_transport) = {
                     let live = prod.live.lock().unwrap();
                     let (&publisher_id, publisher) = live
                         .iter()
@@ -302,7 +305,7 @@ impl State {
                                 && p.connection.close_reason().is_none()
                         })
                         .ok_or_else(forbidden)?;
-                    let id = match sample.path {
+                    let (id, transport) = match sample.path {
                         Path::Viewer => {
                             let mut matching = live.values().filter(|p| {
                                 p.channel == channel
@@ -320,16 +323,17 @@ impl State {
                             if matching.next().is_some() {
                                 return Err(forbidden());
                             }
-                            watch.reporting_id
+                            let gateway = prod.health.is_gateway_leg(watch.connection.remote_address());
+                            (watch.reporting_id, Some(if gateway { "webrtc" } else { "native" }))
                         }
                         Path::Nvenc | Path::Browser
                             if publisher.session == session && !publisher.worker =>
                         {
-                            publisher.reporting_id
+                            (publisher.reporting_id, None)
                         }
                         _ => return Err(forbidden()),
                     };
-                    (id, publisher.codec.unwrap_or("unknown"))
+                    (id, publisher.codec.unwrap_or("unknown"), transport)
                 };
                 if sample.metrics.contains_key(&Metric::H264Qp) && codec != "h264" {
                     return Err(invalid());
@@ -339,6 +343,7 @@ impl State {
                     track,
                     generation,
                     codec,
+                    viewer_transport,
                     peer,
                     leg: 0,
                     sample,
@@ -361,6 +366,7 @@ mod tests {
             track: 12,
             generation: 1,
             codec: "h264",
+            viewer_transport: None,
             sample: serde_json::from_value(json!({
                 "path":"browser","browser_reason":"probe_failed","state":"cpu",
                 "metrics":{"fps":0,"min_fps":0,"capture_fps":60,"encode_us":24555}

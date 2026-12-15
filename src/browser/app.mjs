@@ -27,7 +27,7 @@ import {
   scopeFavorites,
   uploadSoundboardClip,
   formatDuration,
-  askConfirm, playChime,
+  askConfirm,
 } from './extras.mjs';
 import { parseMarkdown, excerpt, visibleLinks, visibleText, hasSpoiler, continuesGroup, slashMatches, parseSlash, mentionQuery, mentionMatches, emojiSearch, readState, newerReadState, READ_COUNTERS, withLocalRead, unreadView, badgeCount, railCounts, arrival } from './chat.mjs';
 import { MAX_PINS, isThreadReply, canHaveThread, canPinMessage, canPin, splitThreads, threadSummary, threadUnread, withThreadReads, firstNewReply, threadList, pinnedList, replyCount, ago, threadTitle, messageGist } from './threads.mjs';
@@ -38,6 +38,16 @@ const sessionKey = 'noise.web.session.v1';
 try { sessionStorage.removeItem('noise.sw.retryAttempt'); } catch {}
 // Browser tabs can clone sessionStorage. Each open document owns its own lease.
 let presenceClient, pageHidden = false, voiceStatusKnown = false;
+const resumeKey = 'noise.voice.update.v1';
+let preservingCall = false;
+function takeReloadIntent() {
+  try {
+    const raw = sessionStorage.getItem(resumeKey);
+    sessionStorage.removeItem(resumeKey);
+    if (raw && performance.getEntriesByType('navigation')[0]?.type === 'reload') return JSON.parse(raw);
+  } catch {}
+}
+const reloadIntent = takeReloadIntent();
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const dayLabel = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 const joinedDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
@@ -1720,6 +1730,7 @@ function noteArrivals(s, fromEvent = false) {
   notifiedThrough.set(id, notified);
   if (kind && readNotifyReady) notifyArrival(c, kind);
 }
+let lastMessageCue = -Infinity, lastWasMention = false;
 function notifyArrival(c, kind) {
   if (sessionLocked || !readStates.has(c.channel_id)) return;
   const mention = kind === 'mention';
@@ -1727,10 +1738,19 @@ function notifyArrival(c, kind) {
   const detail = { channel_id: c.channel_id, name: c.name, dm: !!c.isDm, kind: mention ? 'mention' : 'message' };
   // No OS notification while the window is in front.
   const focused = document.hasFocus() && !document.hidden;
-  if (!window.dispatchEvent(new CustomEvent('noise:notify', { cancelable: true, detail })) || focused) return;
+  if (!window.dispatchEvent(new CustomEvent('noise:notify', { cancelable: true, detail }))) return;
+  // One short cue for a batch. Let the OS handle background notification
+  // audio when enabled so a single message does not ring twice.
   let on = false;
   try { on = localStorage.getItem(NOTIFY_KEY) === 'on'; } catch {}
-  if (!on) return;
+  if (!remoteVoice && (focused || (media?.call?.connected && !on)) && !store?.offlineView) {
+    if (performance.now() - lastMessageCue > 800 || (mention && !lastWasMention)) {
+      lastMessageCue = performance.now();
+      lastWasMention = mention;
+      interactionCue(detail.kind);
+    }
+  }
+  if (focused || !on) return;
   // Noise for Windows shows its own, branded notification (rc.3 F-10).
   const desktop = window.__noiseDesktop;
   if (desktop?.notify) {
@@ -4305,7 +4325,10 @@ async function refreshExtras(current) {
   try {
     await emojiCache?.refresh();
     const { clips = [] } = await current.host('account', { op: 'list_soundboard' });
-    if (current === store) soundboardClips = Array.isArray(clips) ? clips : [];
+    if (current === store) {
+      soundboardClips = Array.isArray(clips) ? clips : [];
+      settings?.setEntranceClips(soundboardClips);
+    }
   } catch {}
 }
 
@@ -4707,10 +4730,8 @@ const myName = () => settings?.me?.display_name || '';
 const memberNames = () => [...new Set([...members.values(), myName()].filter(Boolean))];
 const roomName = (id, fallback) => settings?.channels?.find((c) => c.channel_id === id)?.name || fallback || 'a voice room';
 function interactionCue(kind) {
-  if (!settings?.prefs?.interactionSounds || media?.deafened || sessionLocked) return;
-  playChime(kind, true, media?.outputId || '');
+  if (!sessionLocked) media?.cue(kind);
 }
-$('preview-cue')?.addEventListener('click', () => playChime('share', true, media?.outputId || ''));
 
 // Copy to the clipboard and say so on the control that asked.
 async function copyText(text, control) {
@@ -9028,7 +9049,8 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   media.recentInRoom = (id) => recentInRoom(id);
   // rc.4: roles, permissions, moderation, voice invites, channel management.
   mgmt = createManagement({
-    onVoiceInvite: () => interactionCue('invite'),
+    onVoiceInvite: () => { if (!remoteVoice) interactionCue('invite'); },
+    onVoiceInviteSent: () => interactionCue('sent'),
     store: () => (store === current ? current : null),
     me: () => settings?.me,
     members: () => settings?.members || [],
@@ -9063,6 +9085,14 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   media.onMemberMenu = (id, anchor, e) => openMemberMenu(id, anchor, e);
   media.onStreamMenu = (view, e) => openContextMenu(view.figure, pointAt(e), view.name + '’s stream', media.streamMenu(view));
   media.clientId = () => presenceClient;
+  media.silenceCues = () => store !== current || sessionLocked || pageHidden;
+  media.onEntrance = call => {
+    const id = settings?.entranceId;
+    if (store !== current || sessionLocked || media.call !== call || !id || !soundboardClips.some(c => c.clip_id === id)) return;
+    current.host('soundboard', { op:'play', channel_id:call.channel, clip_id:id }).catch(() => {
+      if (store === current && media?.call === call) status('Could not play your entrance sound.');
+    });
+  };
   media.watchOrigin = () => channel && ({id: channel.channel_id, label: (channel.kind === 'text' && !channel.isDm ? '#' : '') + channel.name});
   media.restoreOrigin = origin => {
     const target = [...settings.channels, ...dmList].find(c => c.channel_id === origin.id && c.accessible !== false);
@@ -9111,13 +9141,14 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
     if (store === current && navigator.onLine && !pageHidden) refresh();
   };
   media.setVolumes(settings.prefs);
-  // The native sharer talks to the host with this session itself: it gets
-  // the session only through the store's gate.
-  share = new ScreenShare(current, settings.prefs, () => {
+  media.setNativePlayback(settings.prefs.nativePlayback);
+  // Both native media helpers authenticate through the store's session gate.
+  media.getNativeCredentials = () => {
     const locked = current.gateError();
     if (locked) throw locked;
     return { pin: current.pin, session: token };
-  });
+  };
+  share = new ScreenShare(current, settings.prefs, media.getNativeCredentials);
   let wasSharing = false;
   media.reportQuality = qualityReporter(current, () => store === current && !sessionLocked &&
     settings.prefs.streamReports === true, undefined,
@@ -10729,7 +10760,7 @@ window.addEventListener('online', () => refresh());
 window.addEventListener('pagehide', () => {
   pageHidden = true;
   const current = store;
-  if (!current || !presenceClient) return;
+  if (!current || !presenceClient || preservingCall) return;
   const leave = () => {
     if (pageHidden && current === store) current.leaveWorkspace(presenceClient).catch(() => {});
   };
@@ -10796,10 +10827,46 @@ function updateIdle() {
   return !pageHidden && !media?.call && !remoteVoice && !share?.active && !media?.watching?.size
     && (!store || (voiceStatusKnown && !sessionLocked));
 }
+function resumableCall() {
+  const call = media?.call;
+  if (!store || !call?.connected || !call.voiceId || !voiceStatusKnown || remoteVoice || pageHidden ||
+      sessionLocked || media.networkOffline || media.hostDown || call.net === 'retry' || call.net === 'failed' ||
+      share?.active || media.watching?.size || call.testing || media.externalTesting) return null;
+  return call;
+}
+
+// Only the explicit update button can leave a one-use intent. Keep the old
+// lease alive over navigation so the new page has to match its exact ID.
+// A later transfer, disconnect, expiry or change of user always wins.
+function preserveForUpdate(call) {
+  try {
+    sessionStorage.setItem(resumeKey, JSON.stringify({
+      member: media.memberId, pin: store.pin, channel: call.channel, voice: call.voiceId,
+      mode: voiceMode(call), deafened: !!media.deafened, ptt: media.isPtt(call), time: Date.now(),
+    }));
+    preservingCall = true;
+    return true;
+  } catch { return false; }
+}
+async function resumeAfterUpdate(intent) {
+  if (!intent || !store || !voiceStatusKnown || !navigator.onLine || sessionLocked || media?.call ||
+      !remoteVoice || intent.member !== media.memberId || intent.pin !== store.pin ||
+      intent.channel !== remoteVoice.channel_id || intent.voice !== remoteVoice.id ||
+      Date.now() - intent.time > 45000 || Date.now() < intent.time || !media.rooms.has(intent.channel)) return;
+  const current = store;
+  const mode = remoteVoice.mode === 'listen' || intent.mode === 'listen' ? 'listen' : 'mic';
+  const muted = intent.mode !== 'mic' || remoteVoice.mode !== 'mic' || intent.deafened ||
+    (intent.ptt && !media.isPtt({ mode: media.preferences?.transmit }));
+  const transfer = { ...remoteVoice, mode: mode === 'listen' ? mode : muted ? 'muted' : 'mic', reload: true };
+  if (intent.deafened) media.deafened = true;
+  const ok = await media.confirmJoin(intent.channel, mode, transfer);
+  if (!ok && current === store && !media?.call) status('Could not rejoin automatically. Check voice and try again.');
+}
+
 setUpdateGuard(updateIdle, async () => {
   const current = store;
   return !current || (await refreshOnline(current, null, true) === 'ok' && current === store && updateIdle());
-});
+}, resumableCall, preserveForUpdate);
 
 loginScreen();
 function readInviteFromLocation() {
@@ -10853,6 +10920,7 @@ if (!window.isSecureContext || !navigator.locks || !window.indexedDB) {
     const attempt = ++sessionAttempt;
     try {
       await connect(saved.token, saved.pin, attempt);
+      if (attempt === sessionAttempt && reloadIntent) void resumeAfterUpdate(reloadIntent);
     } catch (e) {
       if (attempt === sessionAttempt) {
         if (['unauthenticated', 'member_removed', 'session revoked'].includes(e.message)) dropSession(saved.token);

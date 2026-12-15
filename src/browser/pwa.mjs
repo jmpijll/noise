@@ -43,8 +43,11 @@ let desktopBusy = false, working = false, problem = '';
 let idle = () => true, confirmIdle = async () => true;
 
 // The app supplies local and account-wide call state, including listen-only.
-// Keep an offer pending through a call. Only a button press can apply it.
-export function setUpdateGuard(ready, verify) {
+// A UI-only reload may resume this exact call. Desktop Setup still needs
+// every open server to be idle, including voice elsewhere on this account.
+let resumeCall = () => null, prepareResume = () => false, reloadCall = null;
+export function setUpdateGuard(ready, verify, resumable, prepare) {
+  if (resumable && prepare) { resumeCall = resumable; prepareResume = prepare; }
   idle = ready;
   confirmIdle = verify;
   renderUpdate();
@@ -101,8 +104,9 @@ function makeBanner() {
 const offerId = () => (offeredBuild || workerOffer) + '/' + nativeVersion;
 export function renderUpdate() {
   const reload = !!(workerOffer || serverBuild);
-  const install = !!bridge && newerWindows(nativeVersion, currentVersion);
-  if ((!reload && !install) || dismissed === offerId() || !canUpdate()) {
+  const rejoin = reload && navigator.onLine !== false && !!resumeCall();
+  const install = !rejoin && !!bridge && newerWindows(nativeVersion, currentVersion);
+  if ((!reload && !install) || dismissed === offerId() || (!rejoin && !canUpdate())) {
     if (banner) banner.bar.hidden = true;
     return;
   }
@@ -112,6 +116,7 @@ export function renderUpdate() {
     install && 'Windows ' + nativeVersion + ' is available. You have ' + currentVersion + '.',
   ].filter(Boolean).join(' '));
   banner.reload.hidden = !reload;
+  banner.reload.textContent = rejoin ? 'Reload and rejoin' : 'Reload';
   banner.install.hidden = !install;
   banner.install.textContent = bridge?.prepareUpdate ? 'Update Windows app' : 'Get Windows update';
   banner.reload.disabled = banner.install.disabled = banner.later.disabled = working;
@@ -151,15 +156,28 @@ export async function updateWindows(version, status) {
   } finally { working = false; renderUpdate(); }
 }
 
+async function reloadReady() {
+  if (!reloadCall) return verifiedIdle();
+  return navigator.onLine !== false && resumeCall() === reloadCall;
+}
+function reloadNow() {
+  if (reloadCall && (resumeCall() !== reloadCall || !prepareResume(reloadCall))) {
+    problem = 'Could not save your call. Leave voice before reloading.';
+    return;
+  }
+  location.reload();
+}
+
 async function applyUpdate() {
   if (working || reloading) return;
   working = true;
   problem = '';
   renderUpdate();
   try {
-    if (!await verifiedIdle()) { problem = 'Check that voice is idle and try again.'; return; }
+    reloadCall = resumeCall();
+    if (!await reloadReady()) { problem = 'Your call changed. Please try again.'; return; }
     const waiting = registration?.waiting;
-    if (!waiting) { location.reload(); return; }
+    if (!waiting) { reloadNow(); return; }
     reloading = true;
     waiting.postMessage({ type: 'skip-waiting' });
     setTimeout(() => {
@@ -188,7 +206,12 @@ function watch(reg) {
     const ours = reloading;
     reloading = false;
     if (ours) {
-      try { if (await verifiedIdle()) { location.reload(); return; } } catch {}
+      try {
+        if (await reloadReady()) {
+          reloadNow();
+          if (!problem) return;
+        }
+      } catch {}
       working = false;
     }
     if (controlled) {

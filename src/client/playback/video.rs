@@ -1,4 +1,5 @@
 //! Receive-only native encoded video, including video forwarded from a browser.
+use super::bitstream;
 use crate::{
     av1::{
         self,
@@ -11,16 +12,25 @@ use crate::{
     control, frame, invite,
     rtc::media,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use serde_json::json;
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     task::JoinSet,
     time::{Instant, Interval, MissedTickBehavior},
 };
 
 pub struct NativeVideoReceiver {
+    /// Opaque host-issued identifier for quality reports on this exact connection.
+    pub watch_id: Option<u64>,
     pub codec: media::Codec,
     pub declared_format: Option<VideoFormat>,
     color: VideoColor,
@@ -28,7 +38,14 @@ pub struct NativeVideoReceiver {
     stream: Stream,
 }
 
+#[derive(Default)]
+struct VideoCounters {
+    bytes: AtomicU64,
+    keys: AtomicU64,
+}
+
 struct Stream {
+    counters: Arc<VideoCounters>,
     _endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     track: u8,
@@ -89,7 +106,7 @@ impl NativeVideoReceiver {
         }
         let codec: media::Codec = serde_json::from_value(info["codec"].clone())?;
         ensure!(
-            matches!(codec, media::Codec::Vp8 | media::Codec::Av1),
+            codec != media::Codec::Opus,
             "unsupported native video codec"
         );
         let declared_format: Option<VideoFormat> = serde_json::from_value(info["format"].clone())?;
@@ -102,6 +119,7 @@ impl NativeVideoReceiver {
         let mut timer = tokio::time::interval(Duration::from_millis(10));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut stream = Stream {
+            counters: Arc::default(),
             _endpoint: endpoint,
             connection,
             track,
@@ -116,8 +134,9 @@ impl NativeVideoReceiver {
             Some(format) => {
                 format.check()?;
                 ensure!(
-                    codec != media::Codec::Vp8 || format.color != VideoColor::Hdr,
-                    "VP8 cannot carry the declared HDR format"
+                    format.color != VideoColor::Hdr || hdr_codec(codec),
+                    "{} cannot carry the declared HDR format",
+                    codec.name()
                 );
                 (
                     (u32::from(format.width), u32::from(format.height)),
@@ -136,12 +155,25 @@ impl NativeVideoReceiver {
             }
         };
         Ok(Self {
+            watch_id: joined["watch_id"].as_u64(),
             codec,
             declared_format,
             size,
             color,
             stream,
         })
+    }
+
+    /// Snapshot complete encoded payload bytes and independent frames received,
+    /// without keeping the connection alive or transferring any video data.
+    pub fn receive_counters(&self) -> impl Fn() -> (u64, u64) + use<> {
+        let counters = self.stream.counters.clone();
+        move || {
+            (
+                counters.bytes.load(Ordering::Relaxed),
+                counters.keys.load(Ordering::Relaxed),
+            )
+        }
     }
 
     pub fn color(&self) -> VideoColor {
@@ -192,7 +224,11 @@ impl Stream {
                         let packet = media::decode(data)?;
                         ensure!(packet.track == self.track && packet.codec == codec,
                             "unexpected media on the selected track");
-                        let unit = if codec == media::Codec::Av1 { checked_av1_unit(packet)? } else { checked_vp8_unit(packet)? };
+                        let unit = checked_unit(packet)?;
+                        self.counters.bytes.fetch_add(unit.payload.len() as u64, Ordering::Relaxed);
+                        if unit.keyframe {
+                            self.counters.keys.fetch_add(1, Ordering::Relaxed);
+                        }
                         self.ready.extend(self.gate.push(unit, Instant::now()));
                     }
                     Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_))) => (),
@@ -302,9 +338,76 @@ fn checked_vp8_unit(packet: media::Media) -> Result<Unit> {
     })
 }
 
+/// Only these codecs signal a transfer function this client can confirm as PQ.
+fn hdr_codec(codec: media::Codec) -> bool {
+    matches!(codec, media::Codec::Av1 | media::Codec::H265)
+}
+
+/// Check a codec-framed native packet before giving it to the reorder gate.
+/// A unit is a key frame only if a decoder with no earlier state can start there.
+fn checked_unit(packet: media::Media) -> Result<Unit> {
+    match packet.codec {
+        // In WebRTC the RTP N bit marks a new coded sequence. It is not
+        // authoritative for every key picture. Only an independently
+        // decodable bitstream can reopen the native receiver's reorder gate.
+        media::Codec::Av1 => {
+            let info = av1::analyze_av1_temporal_unit(&packet.payload);
+            Ok(Unit {
+                sequence: packet.sequence,
+                keyframe: info.is_keyframe && info.has_sequence_header,
+                rtp_time: packet.rtp_time,
+                payload: packet.payload,
+            })
+        }
+        media::Codec::Vp8 => checked_vp8_unit(packet),
+        media::Codec::H264 | media::Codec::H265 => checked_h26x_unit(packet),
+        media::Codec::Vp9 => checked_vp9_unit(packet),
+        media::Codec::Opus => bail!("expected a video frame"),
+    }
+}
+
+fn checked_h26x_unit(packet: media::Media) -> Result<Unit> {
+    let unit = if packet.codec == media::Codec::H264 {
+        bitstream::h264_access_unit(&packet.payload)?
+    } else {
+        bitstream::h265_access_unit(&packet.payload)?
+    };
+    ensure!(
+        packet.keyframe == unit.random_access,
+        "native keyframe flag disagrees with {} bitstream",
+        packet.codec.name()
+    );
+    Ok(Unit {
+        sequence: packet.sequence,
+        // An IDR without its parameter sets cannot start a decoder.
+        keyframe: unit.random_access && unit.parameter_sets,
+        rtp_time: packet.rtp_time,
+        payload: packet.payload,
+    })
+}
+
+/// The bitstream decides: an RTP sender marks intra-only and layer-switching
+/// VP9 frames like key frames, so the transport flag is not compared.
+fn checked_vp9_unit(packet: media::Media) -> Result<Unit> {
+    let keyframe = bitstream::vp9_key_format(&packet.payload)?.is_some();
+    Ok(Unit {
+        sequence: packet.sequence,
+        keyframe,
+        rtp_time: packet.rtp_time,
+        payload: packet.payload,
+    })
+}
+
 fn bitstream_format(codec: media::Codec, payload: &[u8]) -> Result<((u32, u32), VideoColor)> {
-    if codec == media::Codec::Vp8 {
-        return Ok((vp8_dimensions(payload)?, VideoColor::Sdr));
+    match codec {
+        media::Codec::Av1 => {}
+        media::Codec::Vp8 => return Ok((vp8_dimensions(payload)?, VideoColor::Sdr)),
+        media::Codec::H264 => return bitstream::h264_format(payload),
+        media::Codec::H265 => return bitstream::h265_format(payload),
+        media::Codec::Vp9 => {
+            return bitstream::vp9_key_format(payload)?.context("expected a VP9 key frame");
+        }
+        media::Codec::Opus => bail!("expected a video frame"),
     }
     let header = av1::SequenceHeader::find(payload).context("missing AV1 sequence header")??;
     ensure!(
@@ -376,18 +479,37 @@ impl NativeVideoReceiver {
         tap: crate::native_video::decoder::SurfaceTap,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<u64> {
-        self.present_with_size(tap, stop, |_| {}).await
+        self.present_with_progress(tap, stop, |_| {}).await
     }
 
     /// Notify the embedding client when decoded frames first confirm a new coded size.
     pub async fn present_with_size(
+        self,
+        tap: crate::native_video::decoder::SurfaceTap,
+        stop: tokio::sync::watch::Receiver<bool>,
+        on_size: impl Fn((u32, u32)) + Send + 'static,
+    ) -> Result<u64> {
+        let mut reported = None;
+        self.present_with_progress(tap, stop, move |size| {
+            if reported != Some(size) {
+                on_size(size);
+                reported = Some(size);
+            }
+        })
+        .await
+    }
+
+    /// Call `on_picture` with the visible `(width, height)` of every decoded
+    /// picture, in presentation order, from the decode thread. The size is the
+    /// one the picture's own sequence declared and NVDEC confirmed.
+    pub async fn present_with_progress(
         mut self,
         tap: crate::native_video::decoder::SurfaceTap,
         mut stop: tokio::sync::watch::Receiver<bool>,
-        on_size: impl Fn((u32, u32)) + Send + 'static,
+        mut on_picture: impl FnMut((u32, u32)) + Send + 'static,
     ) -> Result<u64> {
         use crate::client::publish::VideoColor;
-        use crate::native_video::decoder::{Device, HdrOutput, PresentationColor};
+        use crate::native_video::decoder::{Device, PresentationColor};
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -408,35 +530,21 @@ impl NativeVideoReceiver {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = Cancel(cancelled.clone());
         let mut decode = tokio::task::spawn_blocking(move || -> Result<u64> {
-            let device = Device::prepare()?;
-            let mut decoder = match (src_color, tap.color()) {
-                (VideoColor::Hdr, PresentationColor::Pq2020) => {
-                    device.open_hdr_presented(coded, HdrOutput::Pq, tap)?
-                }
-                (VideoColor::Hdr, PresentationColor::PqToSdr709) => {
-                    device.open_hdr_presented(coded, HdrOutput::Sdr, tap)?
-                }
-                (VideoColor::Sdr | VideoColor::Unspecified, PresentationColor::Sdr709) => {
-                    if codec == media::Codec::Vp8 {
-                        device.open_vp8_presented(coded, tap)?
-                    } else {
-                        device.open_presented(coded, tap, false)?
-                    }
-                }
-                _ => anyhow::bail!(
-                    "selected source and presentation output require different colour modes"
-                ),
-            };
+            ensure!(
+                (src_color == VideoColor::Hdr) == (tap.color() != PresentationColor::Sdr709),
+                "selected source and presentation output require different colour modes"
+            );
+            // The tile's colour mode selects the 8-bit or the PQ decode path.
+            let mut decoder = Device::prepare()?.open_playback(codec, coded, tap)?;
             let mut pictures = 0;
             let mut input_size = coded;
-            let mut reported_size = None;
             while let Some(unit) = rx.blocking_recv() {
                 if cancelled.load(Ordering::Acquire) {
                     break;
                 }
                 if unit.keyframe {
-                    // Every independent AV1 sequence independently confirms its
-                    // signal class before the driver can change or allocate surfaces.
+                    // Every independent sequence independently confirms its signal
+                    // class before the driver can change or allocate surfaces.
                     let size = presentation_input_size(codec, &unit.payload, src_color)?;
                     if size != input_size {
                         decoder = decoder.resize_presentation(size)?;
@@ -444,9 +552,8 @@ impl NativeVideoReceiver {
                     }
                 }
                 let decoded = decoder.decode(&unit.payload, i64::from(unit.rtp_time))?;
-                if !decoded.is_empty() && reported_size != Some(input_size) {
-                    on_size(input_size);
-                    reported_size = Some(input_size);
+                for _ in &decoded {
+                    on_picture(input_size);
                 }
                 pictures += decoded.len() as u64;
             }
@@ -520,6 +627,175 @@ mod tests {
         assert!(presentation_input_size(media::Codec::Av1, sdr, VideoColor::Hdr).is_err());
         assert!(presentation_input_size(media::Codec::Av1, &pq[..5], VideoColor::Hdr).is_err());
         Ok(())
+    }
+
+    use crate::client::playback::bitstream::tests::{
+        H264, H264_EXACT, H265, H265_PQ, VP9, access_units, annex_b,
+    };
+
+    fn packet(codec: media::Codec, sequence: u8, flag: bool, bytes: &[u8]) -> Result<Unit> {
+        checked_unit(media::decode(media::encode_video_codec(
+            codec,
+            21,
+            sequence,
+            u32::from(sequence) * 3000,
+            flag,
+            bytes,
+        )?)?)
+    }
+
+    #[test]
+    fn undeclared_browser_formats_are_read_from_the_first_key_frame() -> Result<()> {
+        for (codec, payload, size, hdr) in [
+            (
+                media::Codec::H264,
+                access_units(H264, false)[0],
+                (320, 180),
+                false,
+            ),
+            (media::Codec::H264, H264_EXACT, (256, 192), false),
+            (
+                media::Codec::H265,
+                access_units(H265, true)[0],
+                (320, 180),
+                false,
+            ),
+            (media::Codec::H265, H265_PQ, (320, 180), true),
+            (media::Codec::Vp9, &VP9[44..202], (320, 180), false),
+        ] {
+            let (found, color) = bitstream_format(codec, payload)?;
+            assert_eq!(found, size, "{}", codec.name());
+            assert!((color == VideoColor::Hdr) == hdr, "{}", codec.name());
+        }
+        // A delta frame, another codec's frame and audio describe nothing.
+        assert!(bitstream_format(media::Codec::H264, access_units(H264, false)[1]).is_err());
+        assert!(bitstream_format(media::Codec::Vp9, &VP9[214..]).is_err());
+        assert!(bitstream_format(media::Codec::H265, access_units(H264, false)[0]).is_err());
+        assert!(bitstream_format(media::Codec::Opus, &[0xf8, 0xff, 0xfe]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn h26x_units_must_match_their_flag_and_start_only_with_parameter_sets() -> Result<()> {
+        for (codec, stream, hevc) in [
+            (media::Codec::H264, H264, false),
+            (media::Codec::H265, H265, true),
+        ] {
+            let units = access_units(stream, hevc);
+            let key = packet(codec, 4, true, units[0])?;
+            assert!(key.keyframe && key.sequence == 4 && key.rtp_time == 12_000);
+            assert_eq!(&key.payload[..], units[0]);
+            assert!(!packet(codec, 5, false, units[1])?.keyframe);
+            assert!(packet(codec, 4, false, units[0]).is_err());
+            assert!(packet(codec, 5, true, units[1]).is_err());
+            // Length-prefixed or headerless payloads never reach the decoder.
+            assert!(packet(codec, 5, false, &units[1][4..]).is_err());
+            assert!(packet(codec, 5, false, &[0, 0, 0, 2, 0x41, 0x9a]).is_err());
+        }
+        // An IDR picture whose parameter sets were lost is a real key frame
+        // on the wire but cannot open the gate.
+        let bare = annex_b(&[&[0x65, 0x88, 0x84]]);
+        assert!(!packet(media::Codec::H264, 9, true, &bare)?.keyframe);
+        let bare = annex_b(&[&[0x26, 0x01, 0xaf]]);
+        assert!(!packet(media::Codec::H265, 9, true, &bare)?.keyframe);
+        Ok(())
+    }
+
+    #[test]
+    fn av1_playback_recognizes_random_access_without_rtp_sequence_flag() -> Result<()> {
+        let key = &include_bytes!("../../rendition/probe.ivf")[44..];
+        assert!(packet(media::Codec::Av1, 1, false, key)?.keyframe);
+        // A temporal delimiter without a sequence and frame cannot open the gate.
+        assert!(!packet(media::Codec::Av1, 2, true, &[0x12, 0])?.keyframe);
+        Ok(())
+    }
+
+    #[test]
+    fn vp9_key_frames_come_from_the_bitstream_not_the_transport_flag() -> Result<()> {
+        let (key, delta) = (&VP9[44..202], &VP9[214..]);
+        assert!(packet(media::Codec::Vp9, 1, true, key)?.keyframe);
+        assert!(packet(media::Codec::Vp9, 1, false, key)?.keyframe);
+        assert!(!packet(media::Codec::Vp9, 2, false, delta)?.keyframe);
+        assert!(!packet(media::Codec::Vp9, 2, true, delta)?.keyframe);
+        assert!(packet(media::Codec::Vp9, 2, false, &[0x42, 0, 0]).is_err());
+        assert!(packet(media::Codec::Vp9, 1, true, &key[..8]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn new_codecs_wait_for_a_startable_key_frame_and_resync_after_loss() -> Result<()> {
+        let now = Instant::now();
+        for (codec, key, delta) in [
+            (
+                media::Codec::H264,
+                access_units(H264, false)[0],
+                access_units(H264, false)[1],
+            ),
+            (
+                media::Codec::H265,
+                access_units(H265, true)[0],
+                access_units(H265, true)[1],
+            ),
+            (media::Codec::Vp9, &VP9[44..202], &VP9[214..]),
+        ] {
+            let mut gate = Gate::default();
+            let mut sequences = |sequence: u8, flag: bool, bytes: &[u8]| -> Result<Vec<u8>> {
+                let unit = packet(codec, sequence, flag, bytes)?;
+                Ok(gate.push(unit, now).iter().map(|u| u.sequence).collect())
+            };
+            assert!(
+                sequences(1, false, delta)?.is_empty(),
+                "delta before a key frame"
+            );
+            assert_eq!(sequences(2, true, key)?, [2]);
+            assert_eq!(sequences(3, false, delta)?, [3]);
+            // Frame 4 is lost: 5..9 overflow the reorder window and are dropped.
+            for sequence in 5..=9 {
+                assert!(sequences(sequence, false, delta)?.is_empty());
+            }
+            assert!(sequences(10, false, delta)?.is_empty(), "delta after loss");
+            assert_eq!(sequences(11, true, key)?, [11]);
+            assert_eq!(sequences(12, false, delta)?, [12]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_key_frame_reports_its_size_and_must_keep_the_tile_signal() -> Result<()> {
+        let h264 = access_units(H264, false)[0];
+        assert_eq!(
+            presentation_input_size(media::Codec::H264, h264, VideoColor::Sdr)?,
+            (320, 180)
+        );
+        // The same publication switching to another coded size.
+        assert_eq!(
+            presentation_input_size(media::Codec::H264, H264_EXACT, VideoColor::Unspecified)?,
+            (256, 192)
+        );
+        assert!(presentation_input_size(media::Codec::H264, h264, VideoColor::Hdr).is_err());
+        assert_eq!(
+            presentation_input_size(media::Codec::H265, H265_PQ, VideoColor::Hdr)?,
+            (320, 180)
+        );
+        assert!(presentation_input_size(media::Codec::H265, H265_PQ, VideoColor::Sdr).is_err());
+        let h265 = access_units(H265, true)[0];
+        assert!(presentation_input_size(media::Codec::H265, h265, VideoColor::Hdr).is_err());
+        assert_eq!(
+            presentation_input_size(media::Codec::Vp9, &VP9[44..202], VideoColor::Sdr)?,
+            (320, 180)
+        );
+        assert!(
+            presentation_input_size(media::Codec::Vp9, &VP9[44..202], VideoColor::Hdr).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_codecs_that_signal_pq_may_declare_hdr() {
+        assert!(hdr_codec(media::Codec::Av1) && hdr_codec(media::Codec::H265));
+        for codec in [media::Codec::H264, media::Codec::Vp8, media::Codec::Vp9] {
+            assert!(!hdr_codec(codec));
+        }
     }
 
     #[test]

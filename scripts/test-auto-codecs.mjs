@@ -125,6 +125,22 @@ function decoderFixture(t) {
   return {media,member,stats,tick,refresh:()=>media.reportDecoders(call)};
 }
 
+test('a complete Windows playback bridge adds hardware HEVC even when browser playback is unavailable',async t=>{
+  const {media,stats,refresh,member}=decoderFixture(t);
+  const desktop = {platform:'windows',nativeWatchCodecs:async()=>['h265','vp9'],
+    startNativeWatch(){},stopNativeWatch(){},placeNativeWatch(){}};
+  replace(t,globalThis,'window',{__noiseDesktop:desktop});
+  media.getNativeCredentials=()=>({});
+  stats.hevc={supported:false};
+  await refresh();
+  assert.deepEqual(Object.fromEntries(stats.posts[0].reports.map(r=>[r.codec,r.state])),
+    {av1:'unsupported',h264:'software',vp9:'hardware',vp8:'software',h265:'hardware'});
+  delete desktop.placeNativeWatch;
+  member.occupancy++;
+  await refresh();
+  assert.equal(stats.posts[1].reports.find(r=>r.codec==='h265').state,'unsupported');
+});
+
 test('a transient HEVC unknown can recover without posting identical reports on refresh',async t=>{
   const {stats,refresh,tick}=decoderFixture(t);
   await Promise.all(Array.from({length:50},refresh));

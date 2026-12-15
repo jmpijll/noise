@@ -3,13 +3,13 @@ import { icon } from './icons.mjs';
 import { createMicTester, syncRangeFill, NoiseFloor } from './room-media.mjs';
 import { searchSettings } from './settings-search.mjs';
 import { DESKTOP_GLOBAL, label as shortcutLabel } from './shortcuts.mjs';
-import { uploadSoundboardClip, formatDuration, unconfirmedWrite } from './extras.mjs';
+import { cueGroups, playChime, uploadSoundboardClip, formatDuration, unconfirmedWrite } from './extras.mjs';
 import { mountKeybinds } from './keybinds.mjs';
 import { mountHealth, initReachability } from './health.mjs';
 import { safeHref } from './chat.mjs';
 import { hasStreamingBridge } from './streaming.mjs';
 const $ = (id) => document.getElementById(id);
-const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, interactionSounds: true, fps: 60, bitrate: 0, audio: true, streamReports: true, resolution: 2160, codec: 'auto', nativeGpu: true };
+const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, interactionSounds: true, fps: 60, bitrate: 0, audio: true, streamReports: true, resolution: 2160, codec: 'auto', nativeGpu: true, nativePlayback: true };
 const prefsKey = 'noise.web.media.v1';
 // An older tab can rewrite the whole media preferences object on any
 // volume change. Keep an explicit reporting choice independent of that blob.
@@ -50,7 +50,7 @@ export const DESKTOP_KEYS_STORE = 'noise.desktop.globalKeys.v1';
 // The Windows installer: this server's own copy when it serves one
 // (`/download/manifest.json`, NOISE_DOWNLOADS_DIR), else the matching GitHub
 // release. Looked up once per page.
-export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.12/Noise-Setup.exe';
+export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.13/Noise-Setup.exe';
 let windowsSetup = null;
 export function windowsDownload() {
   windowsSetup ??= fetch('/download/manifest.json', { cache: 'no-cache' })
@@ -86,12 +86,20 @@ function loadPrefs() {
     result.soundboardVolume = prefs.soundboardVolume;
   }
   if (typeof prefs?.chimes === 'boolean') result.chimes = prefs.chimes;
+  result.sounds = prefs?.sounds !== false;
+  result.cueVolume = Number.isInteger(prefs?.cueVolume) && prefs.cueVolume >= 0 && prefs.cueVolume <= 100 ? prefs.cueVolume : 100;
+  result.cueChoices = {};
+  for (const group of Object.values(cueGroups)) for (const kind of Object.keys(group)) {
+    const choice = prefs?.cueChoices?.[kind];
+    result.cueChoices[kind] = typeof choice === 'boolean' ? choice : !['press', 'release'].includes(kind);
+  }
   // Honour an existing choice to silence Noise when adding new cues.
   result.interactionSounds = typeof prefs?.interactionSounds === 'boolean' ? prefs.interactionSounds : result.chimes;
   if ([30, 60, 120].includes(prefs?.fps)) result.fps = prefs.fps;
   if ([0, 5, 10, 25, 50, 100].includes(prefs?.bitrate)) result.bitrate = prefs.bitrate;
   if ([720, 1080, 1440, 2160].includes(prefs?.resolution)) result.resolution = prefs.resolution;
   if (['auto', 'av1', 'h265', 'h264', 'vp9', 'vp8'].includes(prefs?.codec)) result.codec = prefs.codec;
+  if (typeof prefs?.nativePlayback === 'boolean') result.nativePlayback = prefs.nativePlayback;
   if (typeof prefs?.nativeGpu === 'boolean') result.nativeGpu = prefs.nativeGpu;
   try {
     const choice = localStorage.getItem(reportsKey);
@@ -1293,7 +1301,60 @@ export class Settings {
   }
 
   // ------------------------------------------------------------ other device settings: toasts and pages
+  setEntranceClips(clips) {
+    const menu = $('entrance-sound');
+    if (!menu) return;
+    menu.replaceChildren(new Option('Off', ''));
+    for (const clip of clips) menu.add(new Option(clip.name, String(clip.clip_id)));
+    if (this.entranceId && !clips.some(c => c.clip_id === this.entranceId))
+      menu.add(new Option('Clip unavailable', String(this.entranceId)));
+    menu.value = this.entranceId ? String(this.entranceId) : '';
+  }
+
+  bindSounds(on, media) {
+    const key = ['noise.entrance', this.store.pin || location.host, this.me.member_id].join('.');
+    try { this.entranceId = Number(localStorage.getItem(key)) || null; } catch {}
+    this.setEntranceClips([]);
+    on('entrance-sound', 'change', () => {
+      this.entranceId = Number($('entrance-sound').value) || null;
+      try {
+        if (this.entranceId) localStorage.setItem(key, String(this.entranceId));
+        else localStorage.removeItem(key);
+      } catch { this.toast('Entrance sound changed for this session only.', 'err'); }
+    });
+    for (const [group, entries] of Object.entries(cueGroups)) {
+      const list = $(group === 'chimes' ? 'voice-cues' : 'interaction-cues');
+      if (!list) continue;
+      list.replaceChildren();
+      for (const [kind, text] of Object.entries(entries)) {
+        const row = document.createElement('div');
+        const label = document.createElement('label');
+        const checkbox = document.createElement('input');
+        const preview = document.createElement('button');
+        label.textContent = text;
+        checkbox.type = 'checkbox';
+        checkbox.id = label.htmlFor = 'cue-' + kind;
+        checkbox.setAttribute('aria-describedby', 'scope-notif');
+        checkbox.setAttribute('role','switch');
+        checkbox.className = 'sw';
+        checkbox.checked = this.prefs.cueChoices[kind];
+        checkbox.onchange = () => {
+          this.prefs.cueChoices[kind] = checkbox.checked;
+          try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); } catch {}
+        };
+        preview.type = 'button';
+        preview.className = 'chrome-btn';
+        preview.textContent = 'Play';
+        preview.setAttribute('aria-label', 'Preview ' + text.toLowerCase());
+        preview.onclick = () => playChime(kind, true, media.outputId, this.prefs.cueVolume);
+        row.append(label, preview, checkbox);
+        list.append(row);
+      }
+    }
+  }
+
   bindPrefs(on, media) {
+    this.bindSounds(on, media);
     const signal = this.life.signal;
     const reflectReports = enabled => {
       this.prefs.streamReports = enabled;
@@ -1312,13 +1373,15 @@ export class Settings {
       }
     }, {signal});
     const volumeReadouts = {
+      'cue-volume': ['cue-volume-label', 'Sound volume'],
       'voice-volume': ['voice-volume-label', 'Voice volume'],
       'game-volume': ['game-volume-label', 'Game audio volume'],
       'soundboard-volume': ['soundboard-volume-label', 'Soundboard volume'],
     };
     const toasts = {
+      'cue-volume': 'Sound volume', 'prefs-sounds': 'Notification sounds',
       'voice-volume': 'Voice volume', 'game-volume': 'Game audio volume', 'soundboard-volume': 'Soundboard volume', 'prefs-chimes': 'Voice sounds', 'interaction-sounds': 'Interaction sounds',
-      'share-fps': 'Frame rate', 'share-bitrate': 'Maximum bitrate', 'share-resolution': 'Resolution', 'share-codec': 'Video codec', 'share-audio': 'Include source audio', 'stream-reports': 'Stream diagnostics', 'share-native-gpu': 'Native GPU capture',
+      'share-fps': 'Frame rate', 'share-bitrate': 'Maximum bitrate', 'share-resolution': 'Resolution', 'share-codec': 'Video codec', 'share-audio': 'Include source audio', 'stream-reports': 'Stream diagnostics', 'share-native-gpu': 'Native GPU capture', 'watch-native-gpu': 'Native GPU playback for new streams',
     };
     const describe = (el) => el.type === 'checkbox' ? (el.checked ? 'On' : 'Off') : el.tagName === 'SELECT' ? el.selectedOptions[0]?.textContent : el.value + '%';
     const updateVolumeReadout = (id, value) => {
@@ -1330,7 +1393,7 @@ export class Settings {
       if (out) out.textContent = value + '%';
       syncRangeFill($(id));
     };
-    for (const [id, key] of Object.entries({ 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'interaction-sounds': 'interactionSounds', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio', 'stream-reports': 'streamReports', 'share-native-gpu': 'nativeGpu' })) {
+    for (const [id, key] of Object.entries({ 'prefs-sounds':'sounds', 'cue-volume':'cueVolume', 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'interaction-sounds': 'interactionSounds', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio', 'stream-reports': 'streamReports', 'share-native-gpu': 'nativeGpu', 'watch-native-gpu': 'nativePlayback' })) {
       const el = $(id);
       if (!el) continue;
       if (el.getAttribute('role') === 'radiogroup') {
@@ -1347,6 +1410,7 @@ export class Settings {
       updateVolumeReadout(id, el.value);
       const applyPref = () => {
         this.prefs[key] = (el.type === 'checkbox') ? el.checked : key === 'codec' ? el.value : Number(el.value);
+        if (key === 'nativePlayback') media.setNativePlayback?.(el.checked);
         if (key === 'streamReports') {
           reflectReports(el.checked);
           try { localStorage.setItem(reportsKey, el.checked ? 'on' : 'off'); }
@@ -2078,6 +2142,7 @@ export class Settings {
       const d = this.desktop;
       localStorage.setItem(DESKTOP_KEYS_STORE, JSON.stringify({ globalHotkeys: d.globalHotkeys !== false, muteVk: d.muteVk, muteMods: d.muteMods, deafenVk: d.deafenVk, deafenMods: d.deafenMods }));
     } catch {}
+    $('watch-native-gpu').parentElement.hidden = typeof window.__noiseDesktop?.nativeWatchCodecs !== 'function';
     $('share-native-gpu').parentElement.hidden = this.desktop.nativeShareAvailable !== true;
     const nativeStatus = $('share-native-status');
     const encoders = this.desktop.streaming?.codecs;

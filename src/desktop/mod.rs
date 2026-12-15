@@ -18,6 +18,7 @@ pub mod hotkeys;
 pub mod icon;
 pub mod log;
 mod native_share;
+mod native_watch;
 mod notify;
 mod overlay;
 mod placement;
@@ -115,6 +116,10 @@ const BRIDGE_JS: &str = r#"(function () {
     gatewayRetry: true,
     invoke,
     getState: () => invoke('getState'),
+    nativeWatchCodecs: () => invoke('nativeWatchCodecs'),
+    startNativeWatch: (opts) => invoke('startNativeWatch', opts),
+    placeNativeWatch: (opts) => invoke('placeNativeWatch', opts),
+    stopNativeWatch: (opts) => invoke('stopNativeWatch', opts),
     startNativeShare: (opts) => invoke('startNativeShare', opts),
     stopNativeShare: (opts) => invoke('stopNativeShare', opts),
     openSharePicker: () => gesture('openSharePicker', {}),
@@ -202,6 +207,8 @@ const BRIDGE_JS: &str = r#"(function () {
 
 #[derive(Debug)]
 enum UserEvent {
+    WatchReleased(u64),
+    WatchUpdate { doc_gen: u64, token: u64, value: Value },
     /// A message from page `page` (`servers.rs`: an open server, or the
     /// launcher).
     Ipc { page: u64, origin_url: String, body: String },
@@ -950,6 +957,15 @@ pub fn run() {
                         resolve_ipc_doc(&view.webview, id, doc_token.as_deref(), ok, &value);
                     }
                 }
+                UserEvent::WatchReleased(token) => native_watch::released(token),
+                UserEvent::WatchUpdate { doc_gen, token, value } => {
+                    if let Some(view) = pages.views.values_mut().find(|v| v.doc_gen == doc_gen)
+                        && let Some(update) = view.watches.update(token, value)
+                        && let Some(origin) = config::url_origin(&view.url)
+                    {
+                        dispatch_window_event_for_origin(&view.webview, &origin, "noise-native-watch", &update);
+                    }
+                }
                 // Native sharing runs in the page it is bound to
                 // (`Pages::share_page`).
                 UserEvent::ShareHelper { token, line } => {
@@ -1106,6 +1122,7 @@ pub fn run() {
             settle(&mut pages, steps, &window, &mut chrome, &mut streaming, &ducking, tray_icon.as_ref(), &shared_cfg, &proxy);
         }
         if *control_flow == ControlFlow::Exit {
+            for view in pages.views.values_mut() { view.watches.clear(); }
             save_placement(&window, &shared_cfg);
             hotkeys::stop();
             caption_window::shutdown();
@@ -1128,6 +1145,7 @@ const LEAVE_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// One page's WebView: an open server's, or the launcher's.
 struct View {
+    watches: native_watch::Watches,
     webview: wry::WebView,
     /// The URL it was opened at, without an invite's fragment: the only
     /// origin trusted in it.
@@ -1218,6 +1236,7 @@ impl Pages {
     fn new_doc(&mut self, page: u64) {
         self.next_doc += 1;
         if let Some(view) = self.views.get_mut(&page) {
+            view.watches.clear();
             view.doc_gen = self.next_doc;
         }
     }
@@ -1338,6 +1357,7 @@ impl Pages {
         self.views.insert(
             id,
             View {
+                watches: native_watch::Watches::default(),
                 webview,
                 url: servers::without_fragment(url).to_owned(),
                 doc_gen: self.next_doc,
@@ -1403,6 +1423,7 @@ impl Pages {
                     // It sends its header and colours again.
                     dispatch_window_event(&view.webview, "noise-desktop-chrome", &json!({}));
                     for (other, view) in &self.views {
+                        view.watches.show(*other == id);
                         if *other != id {
                             let _ = view.webview.set_visible(false);
                         }
@@ -1674,6 +1695,23 @@ fn handle_ipc(
         }
     };
     let class = streaming::Streaming::classify(origin_url, &page_url);
+    if matches!(msg.cmd.as_str(), "nativeWatchCodecs" | "startNativeWatch" | "placeNativeWatch" | "stopNativeWatch") {
+        let origin = config::url_origin(&page_url);
+        if class != Some(crate::share_bridge::DocumentClass::Host) || origin.is_none()
+            || view.webview.url().ok().and_then(|u| config::url_origin(&u)) != origin
+        {
+            reply(pages, false, &json!("Inactive server"));
+        } else if msg.cmd == "nativeWatchCodecs" {
+            native_watch::capabilities(msg, doc_gen, proxy.clone());
+        } else {
+            let shown = pages.servers.shown() == page;
+            let ok = pages.views.get_mut(&page).is_some_and(|view| {
+                view.watches.command(msg, native_hwnd(window.hwnd()), shown, origin.unwrap_or_default(), doc_gen, proxy.clone()).is_ok()
+            });
+            reply(pages, ok, &if ok { json!(true) } else { json!("Native viewer unavailable") });
+        }
+        return Vec::new();
+    }
     // v1 streaming (WP8): picker, start/stop with a startId, updates; only
     // in the page sharing is bound to. The tray can always stop it.
     if streaming::COMMANDS.contains(&msg.cmd.as_str()) {
@@ -1813,6 +1851,9 @@ fn handle_ipc(
                 _ => {
                     session_store::clear(&origin);
                     resolve_ipc_for_origin(&view.webview, &origin, msg.id, doc, true, &json!(true));
+                    if let Some(view) = pages.views.get_mut(&page) {
+                        view.watches.clear();
+                    }
                 }
             }
         }
@@ -1939,8 +1980,12 @@ fn handle_ipc(
             let version = version.to_owned();
             let doc_token = msg.doc.clone();
             let proxy_bg = proxy.clone();
+            let Some(server_origin) = config::url_origin(&page_url) else {
+                reply(pages, false, &json!("Unknown update server."));
+                return Vec::new();
+            };
             let spawned = std::thread::Builder::new().name("noise-update-download".into()).spawn(move || {
-                let ok = updater::install::prepare(version, doc_gen, doc_token.clone().unwrap_or_default()).is_ok();
+                let ok = updater::install::prepare(version, &server_origin, doc_gen, doc_token.clone().unwrap_or_default()).is_ok();
                 let value = if ok { json!(true) } else { json!("Could not download and verify the official release. Check Settings for other downloads.") };
                 drop(guard);
                 let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
@@ -2479,7 +2524,7 @@ fn confirm_windows_update(hwnd: windows::Win32::Foundation::HWND, version: &str)
     use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
     use windows::core::{PCWSTR, w};
     let text: Vec<u16> = format!(
-        "Download and install Noise {version} from the official GitHub release?\n\nNoise will close after the download. Reopen it from Start when Setup finishes.\0"
+        "Download and install Noise {version}?\n\nNoise uses your server’s copy when available, otherwise GitHub. Both must match the official GitHub release.\n\nNoise will close after the download. Reopen it from Start when Setup finishes.\0"
     ).encode_utf16().collect();
     // SAFETY: the owner window and NUL-terminated prompt live through the modal call.
     unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Update Noise for Windows"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES }

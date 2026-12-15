@@ -194,7 +194,9 @@ export function relayQueuePeaks(samples, now) {
 export function clientQualityRows(samples, now) {
   return latestSamples(samples, now, s => s.metrics ? s.leg : null).map(s => {
     const m = s.metrics;
-    const path = {browser:'Browser sender', nvenc:'NVENC sender', viewer:'Viewer'}[s.path];
+    const viewer = s.viewer_transport === 'native' ? 'Native viewer'
+      : s.viewer_transport === 'webrtc' ? 'WebRTC viewer' : 'Viewer';
+    const path = {browser:'Browser sender', nvenc:'NVENC sender', viewer}[s.path];
     const text = [];
     const add = (value, label, unit = '') => {
       if (value != null) text.push(label + value + unit);

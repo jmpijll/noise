@@ -1,0 +1,36 @@
+{
+  "label": "RC13   /   PUBLIC PLAYTEST",
+  "headline": "Watch with your GPU.",
+  "cards": [
+    [
+      "WINDOWS",
+      "Native playback",
+      "Watch H.264, HEVC, AV1, VP8 and VP9 on compatible NVIDIA GPUs. See decode and presentation rates separately."
+    ],
+    [
+      "VOICE",
+      "Hear who joins",
+      "Get cues for arrivals, departures, invites, streams and new viewers. Pick an optional entrance sound."
+    ],
+    [
+      "ALERTS",
+      "Your mix",
+      "Preview each cue, adjust the volume or turn it off."
+    ],
+    [
+      "CALLS",
+      "Rejoin",
+      "Return to voice after a web reload with mute and listen-only preserved."
+    ],
+    [
+      "UPDATES",
+      "From your server",
+      "Future Windows updates use your server’s copy of Setup when available. Noise verifies it against the official GitHub release."
+    ],
+    [
+      "STREAMING",
+      "Playback options",
+      "Switch to browser playback for picture-in-picture. Noise also tries it if native playback fails."
+    ]
+  ]
+}

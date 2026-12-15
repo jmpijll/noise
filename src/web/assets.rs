@@ -22,6 +22,7 @@ pub(super) const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/client/vendor/mediabunny.min.mjs", "text/javascript", include_bytes!("../browser/vendor/mediabunny.min.mjs")),
     ("/client/attachments.mjs", "text/javascript", include_bytes!("../browser/attachments.mjs")),
     ("/client/emoji-data.mjs", "text/javascript", include_bytes!("../browser/emoji-data.mjs")),
+    ("/client/native-watch.mjs", "text/javascript", include_bytes!("../browser/native-watch.mjs")),
     ("/client/room-media.mjs", "text/javascript", include_bytes!("../browser/room-media.mjs")),
     ("/client/voice-ns.mjs", "text/javascript", include_bytes!("../browser/voice-ns.mjs")),
     ("/client/voice-ns-worklet.js", "text/javascript", include_bytes!("../browser/voice-ns-worklet.js")),

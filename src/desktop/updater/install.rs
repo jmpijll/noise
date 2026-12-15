@@ -1,5 +1,5 @@
-//! Windows updates are user initiated. A server may suggest a version only.
-//! Resolve both the bytes and their SHA-256 through the fixed official repo.
+//! Windows updates are user initiated. A saved server can mirror Setup.
+//! Only the fixed official repository supplies the trusted size and SHA-256.
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::sync::Mutex;
@@ -108,7 +108,41 @@ impl Asset {
     }
 }
 
-async fn download(version: &str) -> Result<(Asset, Vec<u8>)> {
+// Do not accept an installer URL from the page or follow a mirror redirect.
+// A stale mirror is common during a staged rollout. A conflicting digest for
+// the exact release, however, must fail before writing anything to disk.
+async fn mirror(origin: &str, version: &str, setup: &Asset) -> Result<Option<Vec<u8>>> {
+    ensure!(super::host_origin_allowed(origin), "invalid update origin");
+    let Ok(Some(offer)) = super::host_offer(origin, REQUEST_TIMEOUT, super::super::VERSION).await
+    else {
+        return Ok(None);
+    };
+    if offer.version != version {
+        return Ok(None);
+    }
+    ensure!(
+        offer.sha256 == setup.digest,
+        "server manifest differs from official release"
+    );
+    let ua = format!("Noise-Desktop/{}", super::super::VERSION);
+    let (status, data, _) = exchange_with_location(
+        &offer.url,
+        ExchangeOpts {
+            body: None,
+            accept: "application/octet-stream",
+            user_agent: &ua,
+            limit: setup.size,
+            timeout: Duration::from_secs(120),
+            pin: None,
+        },
+    )
+    .await?;
+    ensure!(status == 200, "server installer unavailable");
+    setup.verify(&data)?;
+    Ok(Some(data))
+}
+
+async fn download(version: &str, origin: Option<&str>) -> Result<(Asset, Vec<u8>)> {
     let ua = format!("Noise-Desktop/{}", super::super::VERSION);
     let opts = |accept, limit, timeout| ExchangeOpts {
         body: None,
@@ -130,6 +164,11 @@ async fn download(version: &str) -> Result<(Asset, Vec<u8>)> {
     .await?;
     ensure!(status == 200, "release unavailable");
     let setup = asset(&serde_json::from_slice(&data)?, version)?;
+    if let Some(origin) = origin
+        && let Some(data) = mirror(origin, version, &setup).await?
+    {
+        return Ok((setup, data));
+    }
     let get = || {
         opts(
             "application/octet-stream",
@@ -149,13 +188,13 @@ async fn download(version: &str) -> Result<(Asset, Vec<u8>)> {
 }
 
 // Called only after native approval. Bind it to this page and document.
-pub(crate) fn prepare(version: String, doc: u64, token: String) -> Result<()> {
+pub(crate) fn prepare(version: String, origin: &str, doc: u64, token: String) -> Result<()> {
     ensure!(allowed(&version, super::super::VERSION), "not an upgrade");
     READY.lock().unwrap().take();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let (asset, data) = rt.block_on(download(&version))?;
+    let (asset, data) = rt.block_on(download(&version, Some(origin)))?;
     let root = super::super::config::app_data_dir().join("updates");
     ensure!(root.is_absolute(), "invalid storage path");
     std::fs::create_dir_all(&root)?;
@@ -279,6 +318,66 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn server_copy_requires_official_bytes_and_never_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let setup = Asset {
+            url: String::new(),
+            size: 3,
+            digest: crate::hex_lower(ring::digest::digest(&ring::digest::SHA256, b"abc").as_ref()),
+        };
+        for scenario in ["ok", "stale", "manifest", "corrupt", "redirect"] {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", socket.local_addr().unwrap());
+            let version = if scenario == "stale" {
+                "2.0.0"
+            } else {
+                "3.0.0"
+            };
+            let sha = if scenario == "manifest" {
+                "0".repeat(64)
+            } else {
+                setup.digest.clone()
+            };
+            let manifest=serde_json::json!({"version":version,"files":[{"kind":"setup","name":SETUP,"sha256":sha}]}).to_string();
+            let server = tokio::spawn(async move {
+                for (file, body) in [
+                    ("manifest.json", manifest.as_str()),
+                    (SETUP, if scenario == "corrupt" { "bad" } else { "abc" }),
+                ] {
+                    let (mut stream, _) = socket.accept().await.unwrap();
+                    let mut request = vec![0; 2048];
+                    let n = stream.read(&mut request).await.unwrap();
+                    assert!(
+                        request[..n]
+                            .starts_with(format!("GET /download/{file} HTTP/1.1").as_bytes())
+                    );
+                    let status = if scenario == "redirect" && file == SETUP {
+                        "302 Found\r\nLocation: https://example.invalid/"
+                    } else {
+                        "200 OK"
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                    if matches!(scenario, "stale" | "manifest") {
+                        break;
+                    }
+                }
+            });
+            let result = mirror(&origin, "3.0.0", &setup).await;
+            server.await.unwrap();
+            match scenario {
+                "ok" => assert_eq!(result.unwrap().unwrap(), b"abc"),
+                "stale" => assert!(result.unwrap().is_none()),
+                _ => assert!(result.is_err()),
+            }
+        }
+        assert!(
+            mirror("https://example.org/path", "3.0.0", &setup)
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn approval_is_scoped_and_staged_bytes_are_rechecked() {
         let root = tempfile::tempdir().unwrap();
@@ -337,7 +436,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (_, data) = rt.block_on(download("2.0.0-rc.11")).unwrap();
+        let (_, data) = rt.block_on(download("2.0.0-rc.11", None)).unwrap();
         assert!(data.starts_with(b"MZ"));
     }
 }

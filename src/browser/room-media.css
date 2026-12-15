@@ -636,6 +636,10 @@ body[data-layout="phone"] .quiet-actions > button { height:var(--tap); }
 .stream-picture .stream-vol-btn { display:none; }
 .stream-picture .stream-stop { height:28px; padding:0 10px; font-size:12px; font-weight:500; }
 .stream-picture .stream-sound { position:absolute; left:50%; top:50%; z-index:3; transform:translate(-50%,-50%); height:34px; padding:0 14px; font-weight:600; }
+/* The embedded picture is its own Windows surface. Controls stay visible
+   and clickable even while the cursor is over that surface. */
+body .voice-stage .media-tile.native-playback .stream-picture .stream-actions { opacity:1; }
+.media-tile.native-playback .stream-picture [data-stream-action=pop] { display:none; }
 .stream-picture .stream-connecting { position:absolute; inset:0; display:grid; place-items:center; font-size:13px; pointer-events:none; }
 .stream-picture .stream-connecting:not(.shimmer) { color:var(--on-media2); }
 /* As tall as its rows, never past the bottom controls. */

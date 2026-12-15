@@ -1417,6 +1417,9 @@ async fn v13_features_end_to_end() -> Result<()> {
 mod attachments_http;
 #[path = "product/background.rs"]
 mod background;
+#[cfg(all(windows, feature = "native-nvidia", feature = "windows-capture"))]
+#[path = "product/native_watch.rs"]
+mod native_watch;
 #[path = "product/video.rs"]
 mod client_video;
 #[path = "product/offline.rs"]

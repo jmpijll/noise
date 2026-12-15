@@ -393,6 +393,92 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
       assert.deepEqual(await browser.evaluate(`calls.filter((c) => c[0] === 'retireShares').length`), 2);
     });
 
+    await t.test('Watch prefers each probed native codec, isolates two tiles, and falls back once on failure', async () => {
+      const result = await run(`
+        const {RoomMedia,Peer} = await import('/room-media.mjs');
+        const bridge = window.__noiseDesktop, starts = [], stops = [], layouts = [], browsers = [];
+        const all = ['av1','h264','h265','vp8','vp9'];
+        const old = Peer.prototype.start;
+        const css = document.createElement('link');
+        css.rel='stylesheet'; css.href='/room-media.css';
+        await new Promise(resolve=>{css.onload=resolve; document.head.append(css)});
+        const tiles = document.createElement('div');
+        tiles.style.cssText='position:fixed;inset:0;display:grid;grid-template-columns:1fr 1fr';
+        document.body.append(tiles);
+        const fire = (id,event='frame',frames=1,extra={}) => window.dispatchEvent(new CustomEvent('noise-native-watch',{
+          detail:{id,event,frames,width:640,height:360,watchId:129,
+            presented:frames-1,elapsedMs:(frames-1)*1000/60,bytes:frames*25000,keys:1,...extra}}));
+        Object.assign(bridge,{
+          nativeWatchCodecs:async()=>all,
+          startNativeWatch:async input=>{starts.push(input);queueMicrotask(()=>fire(input.id));},
+          stopNativeWatch:async ({id})=>{stops.push(id);},
+          placeNativeWatch:async data=>{layouts.push(data);},
+        });
+        Peer.prototype.start = async function(entries,connected) {browsers.push(entries.length);connected()};
+        const tracks=all.map((codec,i)=>({kind:'video',track:21+i,generation:33+i,codec,member_id:2}));
+        const media = Object.assign(Object.create(RoomMedia.prototype),{
+          life:new AbortController(),rooms:new Map([[2,{name:'Fixture',members:new Map(),tracks}]]),
+          memberId:1,watching:new Map(),nextLegSeq:0,tiles,notice:document.createElement('span'),
+          getNativeCredentials:()=>({pin:'test',session:'test'}),
+          store:{},clearEnded(){},redraw(){},bindFocusTile(){},fitStreams(){},
+          memberBadge:()=>document.createElement('span'),discard(){},paintSpeaker(){},
+          decodeState:async()=>null,report:e=>{throw e}
+        });
+        try {
+          const values = [];
+          for (const track of tracks) {
+            const ok = await media.watch(2,track);
+            const view = [...media.watching.values()].at(-1);
+            values.push([ok,view.stats?.codec,view.nativeWatchId,view.peer==null]);
+            await new Promise(resolve=>requestAnimationFrame(resolve));
+            if (track===tracks[0]) {
+              fire(starts[0].id,'frame',61);
+              if(view.stats.compositorFps!==60 || view.stats.mbps!==12 || view.stats.keyFrames!==1)
+                throw Error('native counter delta incorrect '+JSON.stringify(view.stats));
+              for (let n=2; n<=6; n++)
+                fire(starts[0].id,'frame',1+n*60,{occluded:true,presented:60});
+              if (view.stats.playbackState!=='hidden' || view.stats.compositorFps!==null || !view.native)
+                throw Error('occluded presentation counted as a visible stall');
+              fire(starts[0].id,'frame',421,{presented:120});
+              if (view.stats.compositorFps!==60 || view.stats.playbackState!=='active')
+                throw Error('presentation did not recover after occlusion');
+              continue;
+            }
+            const prev = starts.at(-1).id;
+            if (track===tracks.at(-1)) {
+              fire(prev,'failed'); fire(prev,'failed');
+              await new Promise(resolve=>setTimeout(resolve,10));
+              if (!view.connected || !view.peer || view.native) throw Error('failed to hand off to browser');
+            }
+            await media.stopWatch(view.key);
+            fire(prev);
+          }
+          const first = [...media.watching.values()][0];
+          if (first.stats.codec!=='AV1') throw Error('a stale event changed the remaining watch');
+          await media.stopWatch(first.key);
+          // A network failure in one publication must not poison future starts.
+          await media.watch(2,tracks.at(-1));
+          media.networkOffline = true;
+          fire(starts.at(-1).id,'failed');
+          if (media.watching.size) throw Error('offline failure stranded a tile');
+          media.networkOffline = false;
+          media.setNativePlayback(false);
+          await media.watch(2,tracks.at(-1));
+          await media.stopWatch([...media.watching.keys()][0]);
+          return {values,starts:starts.map(s=>[s.track,s.codec,s.generation]),stops:new Set(stops).size,
+            browsers,positioned:layouts.some(l=>l.layout?.holes.length>0),remaining:media.watching.size};
+        } finally {
+          for(const key of media.watching.keys()) await media.stopWatch(key);
+          for(const k of ['nativeWatchCodecs','startNativeWatch','stopNativeWatch','placeNativeWatch']) delete bridge[k];
+          Peer.prototype.start=old;
+          tiles.remove();css.remove();
+        }
+      `);
+      const codecs=['av1','h264','h265','vp8','vp9'];
+      assert.deepEqual(result, {values:codecs.map(c=>[true,c.toUpperCase(),129,true]),
+        starts:[...codecs.map((c,i)=>[21+i,c,33+i]),[25,'vp9',37]], stops:6,browsers:[1,1],positioned:true,remaining:0});
+    });
+
     await t.test('syncStillPublisher restarts when browser Change source swaps the video track', async () => {
       const changed = await run(`
         const { RoomMedia } = await import('/room-media.mjs');

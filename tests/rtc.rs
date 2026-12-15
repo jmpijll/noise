@@ -285,7 +285,7 @@ async fn run_browser(
                 let Some(writer) = peer.writer(mid) else { continue };
                 let Some(params) = writer
                     .payload_params()
-                    .find(|p| matches!(p.spec().codec, Codec::Opus | Codec::Vp8 | Codec::Av1))
+                    .find(|p| matches!(p.spec().codec, Codec::Opus | Codec::Vp8 | Codec::Av1 | Codec::H264 | Codec::H265 | Codec::Vp9))
                 else { continue };
                 let (pt, rate) = (params.pt(), params.spec().clock_rate);
                 // Media time advances with the wall clock, as a real capturer's would.
@@ -940,6 +940,88 @@ fn obus(mut data: &[u8]) -> Vec<(u8, Vec<u8>)> {
 fn av1_number(units: &[(u8, Vec<u8>)]) -> Option<u16> {
     let body = &units.last()?.1;
     Some(u16::from_be_bytes([*body.first()?, *body.get(1)?]))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_rtp_publishers_reach_generation_pinned_native_video_in_all_codecs() -> Result<()> {
+    use noise_relay::client::{
+        Login,
+        playback::{NativeVideoReceiver, PlaybackCatalog},
+    };
+    bounded(async {
+        let host = Host::start().await?;
+        let gateway = host.gateway(|_| ()).await?;
+        let login = Login {
+            pin: noise_relay::invite::format_pin(&identity::fingerprint(&host.dir.join("client"))?),
+            session: host.member("Viewer").await?,
+            address: host.addr.to_string(),
+            invite_hash: String::new(),
+            transport: transport::NativeTransport::Udp,
+        };
+        let mut errors = Vec::new();
+        for (i, codec) in [rtc::Codec::H264, rtc::Codec::H265, rtc::Codec::Vp9, rtc::Codec::Vp8, rtc::Codec::Av1].into_iter().enumerate() {
+            let session = host.member(&format!("Sender {i}")).await?;
+            let track = 21 + i as u8;
+            let mut cfg = str0m_config().clear_codecs();
+            let key: &[u8] = match codec {
+                rtc::Codec::H264 | rtc::Codec::H265 => {
+                    let (data, delimiter): (&[u8], u8) = if codec == rtc::Codec::H264 {
+                        cfg.codec_config().add_h264(114.into(),Some(115.into()),true,0x640034);
+                        (include_bytes!("../src/native_video/decoder/codecs/h264-320x180.h264"), 9)
+                    } else {
+                        cfg = cfg.enable_h265(true);
+                        (include_bytes!("../src/native_video/decoder/codecs/h265-320x180.h265"), 0x46)
+                    };
+                    let end = data.windows(5).skip(1).position(|w| w == [0,0,0,1,delimiter]).context("second picture")? + 1;
+                    &data[..end]
+                }
+                _ => {
+                    let ivf: &[u8] = match codec {
+                        rtc::Codec::Vp8 => {
+                            cfg = cfg.enable_vp8(true);
+                            include_bytes!("../src/native_video/decoder/vp8.ivf")
+                        }
+                        rtc::Codec::Vp9 => {
+                            cfg = cfg.enable_vp9(true);
+                            include_bytes!("../src/native_video/decoder/codecs/vp9-320x180.ivf")
+                        }
+                        _ => {
+                            cfg = cfg.enable_av1(true);
+                            include_bytes!("../src/rendition/probe.ivf")
+                        }
+                    };
+                    &ivf[44..44 + u32::from_le_bytes(ivf[32..36].try_into()?) as usize]
+                }
+            };
+            let (mut peer,_) = browser_with_config(&gateway,&session,
+                &[(Direction::Publish,Kind::Video,track)],Some(codec),&[],cfg).await?;
+            peer.wait_connected().await?;
+            let selected = PlaybackCatalog::fetch(&login,CHANNEL).await?.video_publication(track)?;
+            let watch = NativeVideoReceiver::watch_publication(&login,CHANNEL,selected);
+            let feed = async {
+                loop {
+                    let _ = peer.write.send((peer.mids[0],key.to_vec()));
+                    sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                result = timeout(WAIT,watch) => result?,
+                _ = feed => unreachable!(),
+            };
+            match result {
+                Ok(mut video) => {
+                    assert_eq!(video.codec,codec);
+                    assert_eq!(video.size(),(320,180));
+                    assert!(timeout(WAIT,video.next_unit()).await??.keyframe);
+                }
+                Err(error) => errors.push(format!("{codec:?}: {error:#}")),
+            }
+            peer.close.notify_one();
+        }
+        ensure!(errors.is_empty(), "{}",errors.join(", "));
+        Ok(())
+    }).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

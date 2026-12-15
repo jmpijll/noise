@@ -1223,7 +1223,12 @@ pub(super) fn create_presentation_hwnd(
     });
     let ex_style = WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY;
     let style =
-        (if parent.is_some() { WS_CHILD } else { WS_POPUP }) | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+        (if parent.is_some() {
+            // The desktop panel routes input to the underlying WebView.
+            WS_CHILD | windows::Win32::UI::WindowsAndMessaging::WS_DISABLED
+        } else {
+            WS_POPUP
+        }) | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
 
     // SAFETY: class is registered; WM_GETMINMAXINFO lifts the Win32 monitor clamp.
     let hwnd = unsafe {

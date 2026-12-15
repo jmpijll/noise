@@ -1071,6 +1071,7 @@ export function createManagement(ctx) {
       const res = await host('invite_to_voice', { channel_id: channelId, member_ids: ids });
       const names = ids.map(nameOf);
       const offlineCount = (res?.invites || []).filter((i) => i.offline).length;
+      if (res?.invites?.some(i => !i.offline)) ctx.onVoiceInviteSent?.();
       const suffix = offlineCount > 0 ? ' (offline members will see it when they come online)' : '';
       ctx.status('Invited ' + listFormat(names.length > 3 ? [...names.slice(0, 3), (names.length - 3) + ' more'] : names) + ' to ' + (room?.name || 'voice') + suffix + '.');
       return true;

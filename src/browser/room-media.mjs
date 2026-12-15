@@ -1,4 +1,5 @@
-import { playChime, removeSurface } from './extras.mjs';
+import { nativeCodecs, startNativeView } from './native-watch.mjs';
+import { playChime, removeSurface, roomCues, cueEnabled, cueGroups } from './extras.mjs';
 import { icon, setIcon } from './icons.mjs';
 import { textElIf as node, placePopup, followViewport } from './dom.mjs';
 import { composing, desktopDedupe, inAppKey, isDesktopPttKey, label as shortcutLabel, matches as shortcutMatches, paintHints } from './shortcuts.mjs';
@@ -1859,6 +1860,33 @@ export class RoomMedia {
     return null;
   }
 
+  cue(kind) {
+    if (this.deafened && kind !== 'deafen') return;
+    if (this.life?.signal.aborted || this.silenceCues?.() || !cueEnabled(this.preferences, kind)) return;
+    if (Object.hasOwn(cueGroups.chimes, kind) && this.chimesEnabled === false) return;
+    playChime(kind, true, this.outputId, this.preferences?.cueVolume);
+  }
+
+  observeSounds(channel, presence) {
+    const call = this.call;
+    if (call?.channel !== channel || !call.connected) return;
+    if (this.networkOffline || this.hostDown || call.net === 'retry' || call.net === 'failed') {
+      call.cueRoster = null;
+      return;
+    }
+    const events = roomCues(call, presence, this.memberId, this.screenShare?.active);
+    for (const kind of events) this.cue(kind);
+  }
+
+  connectedSound(call) {
+    if (call.joinedOnce) return;
+    call.joinedOnce = true;
+    if (call.transfer || call.followingMove) return;
+    if (call.fromInterruption) { this.cue('restored'); return; }
+    this.cue('join');
+    if (!this.deafened) this.onEntrance?.(call);
+  }
+
   renderRoom(group, room, presence, members) {
     if (this.life.signal.aborted) return;
     const controls = node('div', '', 'room-media-actions');
@@ -1866,6 +1894,7 @@ export class RoomMedia {
     const channel = room.channel_id;
     controls.hidden = this.selectedRoom === channel;
     this.screenShare?.observe(channel,presence);
+    this.observeSounds(channel, presence);
     const catalog = { streaming:presence.streaming_version === 1, qualityReports:presence.stream_quality_version === 1,
       playbackReports:presence.stream_quality_playback === true,
       pressureReports:presence.stream_quality_pressure === true,
@@ -1902,6 +1931,7 @@ export class RoomMedia {
     const catalog = this.rooms.get(channel);
     if (!catalog || this.life.signal.aborted) return;
     this.screenShare?.observe(channel,presence);
+    this.observeSounds(channel, presence);
     catalog.streaming = presence.streaming_version === 1;
     catalog.qualityReports = presence.stream_quality_version === 1;
     catalog.playbackReports = presence.stream_quality_playback === true;
@@ -2331,7 +2361,8 @@ export class RoomMedia {
     if (this.life.signal.aborted || this.stage.hidden || !this.stage.isConnected || !this.stage.classList.contains('stream-duo') ||
         document.body.dataset.layout === 'phone' || getComputedStyle(box).display !== 'grid') return clear();
     const shown = [...box.children].filter(t => t.classList.contains('media-tile') && !t.hidden && !t.classList.contains('stream-ended'));
-    const shapes = shown.map(t => t.querySelector('video')).filter(v => v?.videoWidth > 0 && v.videoHeight > 0).map(v => v.videoWidth / v.videoHeight);
+    const shapes = shown.map(t => t.querySelector('video')).map(v =>
+      Number(v?.dataset.nativeRatio) || (v?.videoHeight ? v.videoWidth / v.videoHeight : 0)).filter(r => r > 0);
     const ratio = shapes.length ? shapes.reduce((a, b) => a + b) / shapes.length : 16 / 9;
     const style = getComputedStyle(box), rect = box.getBoundingClientRect();
     const fit = fitTiles(shown.length, rect.width, rect.height, parseFloat(style.columnGap) || 0, ratio, 1);
@@ -3083,6 +3114,15 @@ export class RoomMedia {
     if (this.call !== call || call.net === net) return;
     const was = call.net;
     call.net = net;
+    if (call.joinedOnce && (net === 'retry' || net === 'failed') && !call.lostCue) {
+      call.lostCue = true;
+      call.cueRoster = null;
+      this.cue('lost');
+    } else if (call.lostCue && net === '' && call.connected) {
+      call.lostCue = false;
+      call.cueRoster = null;
+      this.cue('restored');
+    }
     if (net === 'connecting' || net === 'retry') {
       call.since ??= Date.now();
       if (!call.deadline) call.deadline = setTimeout(() => this.deadlineReached(call), 30000);
@@ -3263,16 +3303,21 @@ export class RoomMedia {
     this.interruptedCall = null;
     this.drawIssue();
     this.drawRejoinBar();
+    const reconnect = mode => {
+      const joined = this.confirmJoin(ic.channel, mode);
+      if (this.call) this.call.fromInterruption = true;
+      return joined;
+    };
     if (consent === 'listen') {
       this.premuted = !!ic.wasMuted;
-      return this.confirmJoin(ic.channel, 'listen');
+      return reconnect('listen');
     }
     if (consent === 'muted') {
       this.premuted = true;
-      return this.confirmJoin(ic.channel, 'mic');
+      return reconnect('mic');
     }
     this.premuted = false;
-    return this.confirmJoin(ic.channel, 'mic');
+    return reconnect('mic');
   }
 
   drawRejoinBar() {
@@ -3341,7 +3386,7 @@ export class RoomMedia {
 
   listen(call, micIssue = '') {
     if (this.onClaimVoice && !call.voiceId) {
-      if (call.transfer && micIssue) {
+      if (call.transfer && !call.transfer.reload && micIssue) {
         this.endCall({ moved: true });
         this.announce('Microphone unavailable. The call stayed on your other device.');
         return;
@@ -3353,6 +3398,7 @@ export class RoomMedia {
       return;
     }
     call.connected = call.listening = true;
+    this.connectedSound(call);
     call.micIssue = micIssue;
     call.publisherUp = false;
     call.settled.done(true);
@@ -3722,7 +3768,7 @@ export class RoomMedia {
         if (!call.connected) {
           call.connected = true;
           call.settled.done(true);
-          playChime('join', this.chimesEnabled, this.outputId);
+          this.connectedSound(call);
           this.onRoomChange?.();
         }
         this.attachSpeakingProbe('self', this.memberId, call.sendTrack);
@@ -3791,14 +3837,14 @@ export class RoomMedia {
     if (call?.listening) { if (!next) this.capture(call); return; }
     if (call) call.muted = next;
     this.premuted = next;
-    playChime(next ? 'mute' : 'unmute', this.chimesEnabled, this.outputId);
+    this.cue(next ? 'mute' : 'unmute');
     this.afterVoiceToggle();
   }
 
   setDeafened(next) {
     this.deafened = !!next;
     if (this.deafened) this.setRemoteSpeech(false);
-    playChime(this.deafened ? 'deafen' : 'undeafen', this.chimesEnabled, this.outputId);
+    this.cue(this.deafened ? 'deafen' : 'undeafen');
     for (const audio of this.outputs.querySelectorAll('audio')) {
       audio.muted = audio.dataset.sinkOnly === 'true' || this.deafened;
     }
@@ -4289,6 +4335,12 @@ export class RoomMedia {
     const held = !!call.pressed || (this.desktopPttEnabled && !!call.desktopPressed);
     const enabled = call.net !== 'failed' && !this.deafened && !call.muted && !call.testing && !this.externalTesting && (!ptt || held);
     if (call.sendTrack) {
+      const talking = !!(call.connected && !call.listening && ptt && enabled && held);
+      if (talking !== !!call.pttAudible) {
+        call.pttAudible = talking;
+        if (ptt && !call.muted && !call.testing && !this.externalTesting && call.connected)
+          this.cue(talking ? 'press' : 'release');
+      }
       call.sendTrack.enabled = enabled;
       const mic = call.stream?.getAudioTracks()[0];
       if (mic) mic.enabled = enabled;
@@ -4860,15 +4912,24 @@ export class RoomMedia {
   followMove(from, to) {
     if (this.call?.channel !== from) return;
     const mode = this.call.listening ? 'listen' : 'mic';
-    this.endCall();
+    const muted = this.call.muted;
+    this.cue('move');
+    this.endCall({ quiet: true });
     this.openRoom?.(to);
-    if (this.rooms.has(to)) this.confirmJoin(to, mode);
+    if (this.rooms.has(to)) {
+      if (muted) this.premuted = true;
+      this.confirmJoin(to, mode);
+      if (this.call) this.call.followingMove = true;
+    }
   }
   // Disconnected by a moderator: the call ends here too.
   followDisconnect(channel) {
-    if (this.call?.channel === channel) this.endCall();
+    if (this.call?.channel === channel) {
+      this.cue('lost');
+      this.endCall({ quiet: true });
+    }
   }
-  endCall({ preserveInterrupted = false, moved = false } = {}) {
+  endCall({ preserveInterrupted = false, moved = false, quiet = false } = {}) {
     const call = this.call;
     if (!call) return;
     if (this.screenShare?.active?.channel === call.channel) this.screenShare.stop();
@@ -4910,7 +4971,7 @@ export class RoomMedia {
     this.callDock.replaceChildren();
     call.settled.done(false);
     this.stopSpeakingMonitor();
-    if (wasConnected && !moved) playChime('leave', this.chimesEnabled, this.outputId);
+    if (wasConnected && !moved && !quiet && !preserveInterrupted) this.cue('leave');
     if (wasConnected || call.claiming) this.onRoomChange?.();
     call.life.abort();
     call.stopDeviceMonitor?.();
@@ -5123,7 +5184,8 @@ export class RoomMedia {
       statsBtn.setAttribute('aria-pressed', String(open));
       chip.setAttribute('aria-expanded', String(open));
       if (open) {
-        this.sampleView(view);
+        if (view.native) this.paintViewStats(view);
+        else this.sampleView(view);
         if (!wasOpen) {
           const from = document.activeElement;
           statsOpener = figure.contains(from) && from !== statsBox ? from : figure;
@@ -5247,7 +5309,7 @@ export class RoomMedia {
         this.autoSound(view);
       }).catch((error) => peer.fail(error));
     };
-    this.decodeState(track).then(problem => {
+    const browser = () => this.decodeState(track).then(problem => {
       if (this.watching.get(key) !== view || view.stopping) return;
       if (!problem) { receive(track); return; }
       state.remove();
@@ -5284,7 +5346,49 @@ export class RoomMedia {
       // connection settles the original Watch; leaving settles it false.
       if (problem === 'unsupported') view.settled.done(false);
     });
+    const native = nativeCodecs(this);
+    if (!native || !Number.isSafeInteger(track.generation)) browser();
+    else native.then(supported => {
+      if (this.watching.get(key) !== view || view.stopping) return;
+      if (this.networkOffline) { this.stopWatch(key); return; }
+      if (this.nativePlayback === false || !supported?.has(track.codec)) { browser(); return; }
+      view.vfcSupported = false;
+      view.native = startNativeView(this, view, {
+        ready: () => {
+          state.remove();
+          view.connected = true;
+          view.settled.done(true);
+          this.autoSound(view);
+        },
+        ended: () => this.streamEnded(view),
+        fallback: () => {
+          view.native = null;
+          view.nativeWatchId = null;
+          this.reportQuality?.stop?.(view);
+          view.stats = null;
+          view.connected = false;
+          view.vfcSupported = typeof video.requestVideoFrameCallback === 'function';
+          // A failed join or stale generation says nothing about the GPU.
+          // Keep this watch in the browser, but let a later Watch try again.
+          if (this.networkOffline || this.life.signal.aborted) { this.stopWatch(key); return; }
+          picture.append(state);
+          state.textContent = 'Trying browser playback…';
+          toast('watch', 'Native playback unavailable', 'Trying the browser decoder for this stream.', 'Dismiss', () => {});
+          browser();
+        },
+      });
+    });
     return view.settled.promise;
+  }
+
+  setNativePlayback(enabled) {
+    if (this.nativePlayback === enabled) return;
+    this.nativePlayback = enabled;
+    if (this.call) {
+      clearTimeout(this.call.decoderReporting?.timer);
+      this.call.decoderReporting = null;
+      this.reportDecoders(this.call);
+    }
   }
 
   async decodeState(track) {
@@ -5331,7 +5435,9 @@ export class RoomMedia {
     state.blocked = true;
     let complete = false;
     try {
+      const native = await nativeCodecs(this);
       const reports = await Promise.all(['av1','h264','vp9','vp8','h265'].map(async codec=>{
+        if (native?.has(codec)) return {codec,state:'hardware'};
         const info = await this.decoderInfo(codec,{width:2560,height:1440,fps:60});
         return {codec,state:!codecs('video',codec).length || info?.supported === false ? 'unsupported' :
           !info ? 'unknown' : info.powerEfficient ? 'hardware' : 'software'};
@@ -5343,7 +5449,7 @@ export class RoomMedia {
         await this.store.host('streaming',{op:'report_decoders',channel:call.channel,occupancy,client_id,reports});
         state.sent = signature;
       }
-      complete = reports.every(r => r.state !== 'unknown');
+      complete = !this.nativeRetryAfter && reports.every(r => r.state !== 'unknown');
     } catch {
       // The first post can race the host's lease registration.
     } finally {
@@ -5466,6 +5572,7 @@ export class RoomMedia {
       ['packet loss', lossDisplay != null ? lossDisplay.toFixed(2) + ' %' : null, lossDisplay === 0],
       ['path', s.path],
     ];
+    if (view.native && s.compositorFps != null) rows.push(['presented', s.compositorFps + ' fps']);
     if (s.playbackState && s.playbackState !== 'active') rows.push(['state', s.playbackState]);
     if (s.limitingReason) rows.push(['limiting', s.limitingReason]);
     const list = node('div', '', 'kv');
@@ -5689,6 +5796,7 @@ export class RoomMedia {
     this.watching.delete(key);
     if (this.gameSelection?.view === view) this.gameSelection = null;
     if (this.game?.view === view) this.stopGame();
+    view.native?.stop();
     view.peer?.close();
     this.discard(view.video);
     view.figure.remove();

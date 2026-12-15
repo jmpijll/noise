@@ -1,4 +1,5 @@
 //! Resolve a voice-channel presence snapshot into a receiving-only watch set.
+mod bitstream;
 mod video;
 pub use video::{Av1Receiver, NativeVideoReceiver, checked_av1_unit};
 

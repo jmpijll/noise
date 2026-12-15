@@ -63,7 +63,7 @@ impl NativeEndpoint {
 /// The native share's address: the host's advertised endpoint (rc.3 F-07),
 /// else the active server's host name on the default port. Only for the
 /// active server's own page.
-fn relay_address_at(active: &str, origin: &str, endpoint: &NativeEndpoint) -> Result<String> {
+pub(super) fn relay_address_at(active: &str, origin: &str, endpoint: &NativeEndpoint) -> Result<String> {
     let active_origin = url_origin(active).context("No active server")?;
     ensure!(
         url_origin(origin).as_ref() == Some(&active_origin)
@@ -146,7 +146,7 @@ fn spawn_writer<W: Write + Send + 'static>(
 }
 
 /// A hidden helper process. Dropping it asks it to stop, then kills it.
-struct Process {
+pub(super) struct Process {
     child: Child,
     input: Option<mpsc::SyncSender<Vec<u8>>>,
 }
@@ -155,7 +155,7 @@ impl Process {
     /// Spawn `noise-probe.exe <args>` and queue `lines` for its stdin.
     /// `failed` hears of a failed write (once). Its diagnostics go to the
     /// desktop log with `secrets` (the login it was given) redacted.
-    fn spawn(
+    pub(super) fn spawn(
         args: &[String],
         lines: &[Vec<u8>],
         failed: Option<WriteFailed>,
@@ -234,7 +234,7 @@ const DIAGNOSTIC_LINE: usize = 4096;
 /// that are not UTF-8 replaced, at most `DIAGNOSTIC_LINE` bytes kept per
 /// line). Reading never stops early on bad bytes: a helper blocked on a full
 /// stderr pipe would stall.
-fn drain_lines(input: impl std::io::Read, mut each: impl FnMut(&str)) {
+pub(super) fn drain_lines(input: impl std::io::Read, mut each: impl FnMut(&str)) {
     let mut reader = BufReader::new(input);
     let mut line = Vec::new();
     let mut done = false;
@@ -408,7 +408,7 @@ impl Helper {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CapsExit {
+pub(super) enum CapsExit {
     Exited(Option<i32>),
     KilledAfterTimeout,
 }
@@ -422,7 +422,7 @@ fn format_exit_code(code: i32) -> String {
     }
 }
 
-fn wait_or_kill(child: &mut Child, grace: Duration) -> CapsExit {
+pub(super) fn wait_or_kill(child: &mut Child, grace: Duration) -> CapsExit {
     if !grace.is_zero() {
         let deadline = Instant::now() + grace;
         loop {
@@ -541,7 +541,7 @@ pub(super) fn read_probe(
 /// back as `UserEvent::ShareWrite` for the bridge to check identity again.
 /// One pinned `/api/v1/request` exchange with the active server, on the
 /// calling (worker) thread. `None`: no server, unreachable or not JSON.
-fn host_request(url: Option<&str>, pin: &str, body: &Value) -> Option<Value> {
+pub(super) fn host_request(url: Option<&str>, pin: &str, body: &Value) -> Option<Value> {
     let body = serde_json::to_vec(body).ok()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -559,7 +559,7 @@ fn host_request(url: Option<&str>, pin: &str, body: &Value) -> Option<Value> {
     serde_json::from_slice(&data).ok()
 }
 
-fn api_url(active: &str) -> Option<String> {
+pub(super) fn api_url(active: &str) -> Option<String> {
     url_origin(active).map(|origin| format!("{origin}{}", crate::web::API_PATH))
 }
 
