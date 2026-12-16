@@ -2466,17 +2466,22 @@ section('targets', async () => {
   await waitFor(b, 'Mara’s stream offer', `!!${q(OFFER)}`, 40000);
   await mediaStep(b, 'Mara watched', watchNamed(b, 'Mara'), `${inRoom('Lounge')} && ${playing('Mara')}`);
   await sweep('watching on the call screen');
-  // The update banner, in the chat and on the call screen.
+  // A modal update waits until playback stops. Skip must release the call controls.
   await device(b, 390, 844, true);
   await waitFor(b, 'the worker in control', '!!navigator.serviceWorker.controller', 30000);
   h.bumpShell();
   await b.evaluate("navigator.serviceWorker.getRegistration('/client/').then((r) => r.update())");
-  await waitFor(b, 'update offered', `${q('#update-banner')}?.checkVisibility()`, 30000);
-  await sweep('the update banner on the call screen');
+  await waitFor(b, 'replacement worker ready', "navigator.serviceWorker.getRegistration('/client/').then(r => !!r.waiting)", 30000);
+  assert.equal(await visible(b, '#update-banner'), false, 'no update over a playing stream');
+  await press(b, { expr: `(${tileOf('Mara')})?.querySelector('.stream-stop')` }, 'Stop watching');
+  await waitFor(b, 'update offered', `${q('#update-banner')}?.matches(':modal')`, 30000);
+  await sweep('the update dialog on the call screen');
   await device(b, 390, 844, true);
+  await press(b, '#update-later', 'Skip the update');
   await press(b, '#call-back', 'Back to chat');
   await waitFor(b, 'back in the chat', ON_GENERAL);
-  await sweep('the update banner in the chat');
+  await sweep('the chat after skipping the update');
+  assert.equal(await visible(b, '#update-banner'), false, 'skip persists across navigation');
   assert.deepEqual(failures, [], 'controls under 44 × 44: ' + failures.join(' | '));
   await device(b, 390, 844, true);
   await press(b, '#call-pill-leave', 'the pill’s Leave');

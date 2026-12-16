@@ -21,6 +21,8 @@
 //   that worker answered (an older cached shell) is loaded again, once, from
 //   the host.
 // - The browser's theme colour follows the theme's header surface.
+import { icon } from './icons.mjs';
+
 const sw = navigator.serviceWorker;
 const desktopApp = !!window.__noiseDesktop;
 const SCOPE = '/client/';
@@ -38,7 +40,12 @@ syncThemeColor();
 const bridge = window.__noiseDesktop;
 const build = document.querySelector('meta[name="noise-build"]')?.content;
 let registration = null, reloading = false, checking = false, checked = 0;
-let banner, offeredBuild = '', serverBuild = '', workerOffer = '', dismissed = '', nativeVersion = '', currentVersion = '';
+let prompt, offeredBuild = '', serverBuild = '', workerOffer = '', skippedBuild = '', nativeVersion = '', currentVersion = '';
+// The Windows choice belongs to this server origin on this device. A shell
+// update can still be offered independently, including during a resumable call.
+const skipKey = 'noise.update.skippedWindows.v1';
+let skippedWindows = '';
+try { skippedWindows = localStorage.getItem(skipKey) || ''; } catch { /* Storage is optional. */ }
 let desktopBusy = false, working = false, problem = '';
 let idle = () => true, confirmIdle = async () => true;
 
@@ -75,52 +82,81 @@ export function newerWindows(next, current) {
   return i >= 0 && a[i] > b[i];
 }
 
-function makeBanner() {
-  const bar = document.createElement('div');
-  bar.id = 'update-banner';
-  bar.className = 'app-banner';
-  bar.setAttribute('role','status');
-  const message = document.createElement('span');
-  message.className = 'app-banner-text';
-  bar.append(message);
+function makeUpdatePrompt() {
+  const dialog = document.createElement('dialog');
+  dialog.id = 'update-banner';
+  dialog.setAttribute('aria-labelledby', 'update-title');
+  dialog.setAttribute('aria-describedby', 'update-message');
+  const title = document.createElement('h2');
+  title.id = 'update-title';
+  // Enter pressed while typing mustn't accept an arriving update.
+  title.tabIndex = -1;
+  title.autofocus = true;
+  const message = document.createElement('p');
+  message.id = 'update-message';
+  message.setAttribute('role', 'status');
+  const actions = document.createElement('div');
+  actions.className = 'update-actions';
+  dialog.append(icon('download'), title, message, actions);
   function button(id, label, action) {
     const control = document.createElement('button');
     control.type = 'button';
     control.id = id;
-    control.className = 'chrome-btn' + (id === 'update-later' ? '' : ' is-active');
+    control.className = 'chrome-btn';
     control.textContent = label;
     control.onclick = action;
-    bar.append(control);
+    actions.append(control);
     return control;
   }
+  function skip() {
+    if (working) return;
+    if (!reload.hidden) skippedBuild = offeredBuild || workerOffer;
+    if (!install.hidden) {
+      skippedWindows = nativeVersion;
+      try { localStorage.setItem(skipKey, skippedWindows); } catch { /* Keep the in-memory choice. */ }
+    }
+    renderUpdate();
+  }
+  const later = button('update-later', 'Skip', skip);
   const reload = button('update-reload', 'Reload', applyUpdate);
   const install = button('update-windows', '', () => updateWindows(nativeVersion));
-  const later = button('update-later', 'Later', () => { dismissed = offerId(); renderUpdate(); });
-  const workspace = document.querySelector('.workspace');
-  workspace?.insertBefore(bar, workspace.firstChild);
-  return { bar, message, reload, install, later };
+  install.classList.add('primary');
+  dialog.addEventListener('cancel', event => { event.preventDefault(); skip(); });
+  document.body.append(dialog);
+  return { dialog, title, message, reload, install, later };
 }
+
+// Let an existing dialog (e.g. voice setup) finish before asking to update.
+document.addEventListener('close', event => {
+  if (event.target instanceof HTMLDialogElement && event.target !== prompt?.dialog) renderUpdate();
+}, true);
 
 const offerId = () => (offeredBuild || workerOffer) + '/' + nativeVersion;
 export function renderUpdate() {
-  const reload = !!(workerOffer || serverBuild);
+  const reload = !!(workerOffer || serverBuild) && skippedBuild !== (offeredBuild || workerOffer);
   const rejoin = reload && navigator.onLine !== false && !!resumeCall();
-  const install = !rejoin && !!bridge && newerWindows(nativeVersion, currentVersion);
-  if ((!reload && !install) || dismissed === offerId() || (!rejoin && !canUpdate())) {
-    if (banner) banner.bar.hidden = true;
+  const install = !rejoin && !!bridge && skippedWindows !== nativeVersion && newerWindows(nativeVersion, currentVersion);
+  if ((!reload && !install) || (!rejoin && !canUpdate())) {
+    if (prompt?.dialog.open) prompt.dialog.close();
     return;
   }
-  banner ??= makeBanner();
-  banner.message.textContent = problem || (working ? 'Preparing update…' : [
-    reload && (workerOffer || 'A new version of Noise is ready.'),
-    install && 'Windows ' + nativeVersion + ' is available. You have ' + currentVersion + '.',
+  if (!prompt?.dialog.open && document.querySelector('dialog[open]')) return;
+  prompt ??= makeUpdatePrompt();
+  const title = install ? 'Windows update available' : 'Noise update available';
+  const message = problem || (working ? 'Preparing update…' : [
+    install && 'Update Noise for Windows from ' + currentVersion + ' to ' + nativeVersion + '.',
+    reload && (install ? 'You can also reload just the interface.' : workerOffer || 'A new version of Noise is ready.'),
+    rejoin && 'You’ll briefly disconnect and rejoin your call.',
   ].filter(Boolean).join(' '));
-  banner.reload.hidden = !reload;
-  banner.reload.textContent = rejoin ? 'Reload and rejoin' : 'Reload';
-  banner.install.hidden = !install;
-  banner.install.textContent = bridge?.prepareUpdate ? 'Update Windows app' : 'Get Windows update';
-  banner.reload.disabled = banner.install.disabled = banner.later.disabled = working;
-  banner.bar.hidden = false;
+  if (prompt.title.textContent !== title) prompt.title.textContent = title;
+  if (prompt.message.textContent !== message) prompt.message.textContent = message;
+  prompt.reload.hidden = !reload;
+  prompt.reload.textContent = rejoin ? 'Reload and rejoin' : install ? 'Reload only' : 'Reload';
+  prompt.reload.classList.toggle('primary', !install);
+  prompt.install.hidden = !install;
+  prompt.install.textContent = bridge?.prepareUpdate ? 'Update Windows app' : 'Get Windows update';
+  prompt.reload.disabled = prompt.install.disabled = prompt.later.disabled = working;
+  if (!prompt.dialog.open) prompt.dialog.showModal();
 }
 
 async function verifiedIdle() {

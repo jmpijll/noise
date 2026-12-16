@@ -140,6 +140,15 @@
   --tap: 44px;              /* minimum touch target (phone) */
   --call-pill-h: 60px;      /* phone: the call above the composer (mockup vpill) */
 
+  /* Shared roles. See docs/design-system/README.md before adding sizes. */
+  --action-gap: var(--sp-4);
+  --control-gap: var(--sp-3);
+  --control-pad-x: var(--sp-6);
+  --control-radius: var(--r-lg);
+  --panel-pad: var(--sp-8);
+  --chat-gutter: var(--panel-pad);
+  --ctl-h-lg: 36px;          /* share sheet footer */
+
   /* Rail */
   --rail-tile: 40px;        /* server tile */
   --rail-home-h: 22px;      /* direct-messages entry above the divider */

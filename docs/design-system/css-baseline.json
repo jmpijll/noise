@@ -1,0 +1,56 @@
+{
+  "client.css": {
+    "spacing": 0,
+    "radius": 0,
+    "type": 1,
+    "colour": 0
+  },
+  "health.css": {
+    "spacing": 5,
+    "radius": 0,
+    "type": 1,
+    "colour": 0
+  },
+  "live.css": {
+    "spacing": 5,
+    "radius": 2,
+    "type": 1,
+    "colour": 14
+  },
+  "management.css": {
+    "spacing": 3,
+    "radius": 2,
+    "type": 1,
+    "colour": 0
+  },
+  "mobile.css": {
+    "spacing": 6,
+    "radius": 1,
+    "type": 2,
+    "colour": 2
+  },
+  "room-media.css": {
+    "spacing": 6,
+    "radius": 1,
+    "type": 5,
+    "colour": 0
+  },
+  "search.css": {
+    "spacing": 0,
+    "radius": 0,
+    "type": 0,
+    "colour": 0
+  },
+  "settings.css": {
+    "spacing": 5,
+    "radius": 2,
+    "type": 1,
+    "colour": 0
+  },
+  "streaming.css": {
+    "spacing": 1,
+    "radius": 2,
+    "type": 1,
+    "colour": 0
+  }
+}

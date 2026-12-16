@@ -1,7 +1,7 @@
 name: noise
 services:
   server:
-    image: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.13}
+    image: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.14}
     build:
       context: .
       target: relay
@@ -47,7 +47,7 @@ services:
       # NOISE_DEPLOYMENT in your env file if you use another one.
       NOISE_DEPLOYMENT: ${NOISE_DEPLOYMENT:-compose:server:../host.env}
       # The image this container runs: the same expression as image: above.
-      NOISE_IMAGE_REF: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.13}
+      NOISE_IMAGE_REF: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.14}
       # The public host:port of the native transport (the address in your
       # invites), when it is not the HTTPS origin's host name on 47990. A
       # member's reachability test probes this endpoint.

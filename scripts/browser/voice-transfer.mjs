@@ -35,9 +35,17 @@ const setup = `
   const original = window.fetch;
   window.fetch = async (...args) => {
     if (args[0] === '/client/version.json' && window.offerUpdate) {
-      window.checkedVersion = true;
       window.versionRequest = [args[1].cache,args[1].credentials];
-      return Response.json({build:window.nextBuild || 'fedcba9876543210',windows:window.nextWindows || '2.0.0-rc.11'});
+      const data = {build:window.nextBuild || 'fedcba9876543210',windows:window.nextWindows || '2.0.0-rc.11'};
+      const response = Response.json(data);
+      // Wait until the body is consumed before triggering another version check.
+      const read = response.json.bind(response);
+      response.json = async () => {
+        const version = await read();
+        window.checkedVersion = true;
+        return version;
+      };
+      return response;
     }
     let command;
     try { command = JSON.parse(args[1]?.body).request.command; } catch {}
@@ -215,6 +223,7 @@ try {
     if (listen) await click(b, '.join-options [data-option="2"]');
     await click(b, '.join-actions button:last-child');
     await owner(b,a,mode);
+    if (listen) await a.evaluate("window.dispatchEvent(new Event('online')); void 0");
     if (!listen) {
       const count = await mics();
       await b.evaluate("micContext.suspend().then(() => { document.dispatchEvent(new Event('visibilitychange')); })");
@@ -290,6 +299,11 @@ try {
     await waitFor(a, 'idle server update visible', "!!document.querySelector('#update-reload')?.offsetWidth");
     assert.equal(await a.evaluate("!!document.querySelector('#update-windows')?.offsetWidth"), false);
     console.log('left, both idle, reload offered');
+    if (!listen) {
+      await click(a, '#update-later');
+      await waitFor(a, 'closed before next call', "!document.querySelector('#update-banner').open");
+      await a.evaluate("window.nextBuild='abcdef1234567890'; void 0");
+    }
   }
   assert.deepEqual(await a.evaluate('window.versionRequest'), ['no-store','omit']);
   const showing = id => '!!document.querySelector("#update-' + id + '")?.offsetWidth';
@@ -297,7 +311,10 @@ try {
   await a.evaluate("window.checkedVersion=false; window.dispatchEvent(new Event('online')); void 0");
   await waitFor(a, 'same build checked', 'window.checkedVersion');
   assert.equal(await a.evaluate(showing('reload')), false);
+  await click(a, '#open-settings');
+  await waitFor(a,'settings before Windows offer', "document.querySelector('#settings-editor').open");
   await a.evaluate(`
+    window.checkedVersion = false;
     window.nextBuild = document.querySelector('meta[name=noise-build]').content;
     window.nextWindows = '2.0.0-rc.12';
     window.installs = [];
@@ -308,8 +325,32 @@ try {
     };
     window.__noiseDesktop.installUpdate = async v => { window.installs.push(v); return true; };
     window.dispatchEvent(new Event('online')); void 0`);
+  await waitFor(a,'Windows release checked', 'window.checkedVersion');
+  assert.equal(await a.evaluate(showing('windows')), false, 'do not cover an existing dialog');
+  await a.evaluate("document.querySelector('#settings-editor').close()");
   await waitFor(a,'new Windows release', showing('windows'));
   assert.equal(await a.evaluate(showing('reload')), false);
+  for (const [w,h] of [[320,568],[844,390],[1240,800]]) {
+    await size(a,w,h);
+    await a.evaluate('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))');
+    const card = await a.evaluate(`(() => {
+      const dialog = document.querySelector('#update-banner');
+      const r = dialog.getBoundingClientRect();
+      return { modal: dialog.matches(':modal'), blur: getComputedStyle(dialog,'::backdrop').backdropFilter,
+        centered: Math.abs(r.left+r.right-innerWidth)<2 && Math.abs(r.top+r.bottom-innerHeight)<2,
+        fits: r.left>=0 && r.top>=0 && dialog.scrollWidth<=dialog.clientWidth && dialog.scrollHeight<=dialog.clientHeight,
+        skip: document.querySelector('#update-later').textContent };
+    })()`);
+    assert.ok(card.modal && card.centered && card.fits && card.blur.includes('blur(') && card.skip === 'Skip', JSON.stringify(card));
+  }
+  for (const type of ['keyDown','keyUp']) await a.send('Input.dispatchKeyEvent', {type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+  await waitFor(a,'Escape skips update', "!document.querySelector('#update-banner').open");
+  await a.evaluate("window.checkedVersion=false; window.dispatchEvent(new Event('online')); void 0");
+  await waitFor(a,'skipped version checked', 'window.checkedVersion');
+  assert.equal(await a.evaluate(showing('windows')),false);
+  assert.deepEqual(await a.evaluate('installs'), []);
+  await a.evaluate("window.nextWindows='2.0.0-rc.13'; window.dispatchEvent(new Event('online')); void 0");
+  await waitFor(a,'newer Windows version offered after Skip',showing('windows'));
   await click(a,'#update-windows');
   await waitFor(a,'native cancellation', "document.querySelector('#update-banner').textContent.includes('cancelled')");
   assert.deepEqual(await a.evaluate('installs'), []);
@@ -325,13 +366,13 @@ try {
   await activity(false);
   await click(a,'#update-windows');
   await waitFor(a,'one upgrade requested','installs.length===1');
-  assert.deepEqual(await a.evaluate('installs'), ['2.0.0-rc.12']);
+  assert.deepEqual(await a.evaluate('installs'), ['2.0.0-rc.13']);
   await a.evaluate("window.nextWindows='2.0.0-rc.9'; window.nextBuild='1234567890abcdef'; window.dispatchEvent(new Event('online')); void 0");
   await waitFor(a,'older server only offers reload',showing('reload'));
   assert.equal(await a.evaluate(showing('windows')),false);
   await click(a, '#update-reload');
   await waitFor(a,'signed back in after Windows reload','!window.offerUpdate && !!' + q(joinButton));
-  console.log('Windows bridge mock passed idle checks, cancellation, Later, version ordering and reload');
+  console.log('Windows bridge mock passed modal layout, blur, idle checks, cancellation, Skip, version ordering and reload');
   }
 } catch (error) {
   for (const b of pages) console.error(await b.evaluate(`({call:${call}, banner:${banner}, notice:${q('#notice')}?.textContent, mics:window.mics, trace:window.trace.slice(-15), description:${q('#channel-description')}?.textContent})`).catch(() => null));

@@ -86,9 +86,9 @@
 #forgot-form .seg2 {
   display: inline-flex;
   justify-self: start;
-  padding: 3px;
+  padding: var(--sp-1-5);
   border: 1px solid var(--line2);
-  border-radius: 9px;
+  border-radius: var(--r-mark);
   background: var(--bg1);
 }
 #forgot-form .seg2 label {
@@ -1378,7 +1378,7 @@ button.held-by-deafen:disabled {
   display: flex;
   align-items: center;
   gap: var(--sp-5);
-  padding: 0 var(--sp-4) 0 var(--sp-8-5);
+  padding: 0 var(--sp-4) 0 var(--chat-gutter);
   border-bottom: 1px solid var(--line);
   flex: none;
   min-width: 0;
@@ -2055,7 +2055,7 @@ body:is([data-layout="compact"], [data-layout="narrow"]) #sl-shortcuts {
 .settings-actions,
 .settings-pair {
   display: flex;
-  gap: var(--sp-4);
+  gap: var(--action-gap);
   align-items: center;
 }
 #settings-editor [data-settings],
@@ -2098,8 +2098,8 @@ body:is([data-layout="compact"], [data-layout="narrow"]) #sl-shortcuts {
 #settings-editor :is(input:not([type="checkbox"], [type="range"], [type="file"]), select),
 .voice-popover select {
   min-height: 34px;
-  border-radius: var(--r-lg);
-  padding: var(--sp-2-5) var(--sp-5);
+  border-radius: var(--control-radius);
+  padding: var(--sp-2-5) var(--control-pad-x);
   font-size: var(--fs-6);
   font-weight: 400;
 }
@@ -2114,9 +2114,9 @@ body:is([data-layout="compact"], [data-layout="narrow"]) #sl-shortcuts {
 }
 #settings-editor [data-settings] button {
   justify-self: start;
-  min-height: 32px;
+  min-height: var(--ctl-h);
   font-size: var(--fs-5);
-  padding: var(--sp-3) var(--sp-5-5);
+  padding: var(--sp-2) var(--control-pad-x);
   border: 1px solid var(--line2);
   background: var(--bg3);
   border-radius: var(--r-lg);
@@ -2892,8 +2892,8 @@ dialog[open]::backdrop {
   display: flex;
   align-items: center;
   flex: none;
-  gap: 10px;
-  padding: 6px 16px;
+  gap: var(--sp-5);
+  padding: var(--sp-3) var(--sp-8);
   container: voice-transfer / inline-size;
   background: color-mix(in srgb, var(--red) 12%, var(--bg2));
   border-inline-start: 4px solid var(--red);
@@ -2903,7 +2903,7 @@ dialog[open]::backdrop {
 }
 .voice-transfer[hidden] { display: none; }
 .voice-transfer > svg { flex: none; color: var(--red); }
-.voice-transfer > span { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.voice-transfer > span { display: flex; align-items: baseline; gap: var(--sp-4); min-width: 0; }
 .voice-transfer strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .voice-transfer span span { flex: none; }
 .voice-transfer button {
@@ -2916,10 +2916,10 @@ dialog[open]::backdrop {
 }
 .voice-transfer button:hover { background: color-mix(in srgb, var(--red) 45%, #430010); color: #fff; }
 @container voice-transfer (max-width: 520px) {
-  .voice-transfer > span { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; }
+  .voice-transfer > span { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-0-5); }
 }
-body[data-layout="phone"] .voice-transfer { padding: 4px 10px; gap: 8px; }
-body[data-layout="phone"] .voice-transfer > span { display: grid; gap: 1px; }
+body[data-layout="phone"] .voice-transfer { padding: var(--sp-2) var(--sp-5); gap: var(--sp-4); }
+body[data-layout="phone"] .voice-transfer > span { display: grid; gap: var(--sp-0-5); }
 body[data-layout="phone"] .voice-transfer button { min-height: 44px; }
 
 .superseded-banner {
@@ -3611,7 +3611,7 @@ body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) 
   flex-direction: column;
 }
 #feed {
-  --feed-x: var(--sp-8-5);
+  --feed-x: var(--chat-gutter);
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -3959,7 +3959,7 @@ body[data-layout="phone"] #feed {
 /* Hover toolbar: shown on hover and whenever focus is inside the message. */
 .hovbar {
   position: absolute;
-  right: max(var(--sp-2), calc(var(--sp-8-5) - var(--feed-sb, 0px)));
+  right: max(var(--sp-2), calc(var(--chat-gutter) - var(--feed-sb, 0px)));
   top: calc(-1 * var(--hovbar-lift));
   z-index: 2;
   display: none;
@@ -4062,21 +4062,6 @@ body[data-layout="phone"] #feed {
 .ev.past .ev-spec { display: none; }
 
 /* Buttons from the mockup (.btn, .btn.pri, .btn.ghost). */
-.btn {
-  height: var(--ctl-h);
-  padding: 0 var(--sp-5-5);
-  border-radius: var(--r-md);
-  background: var(--bg4);
-  border: 1px solid var(--line2);
-  font-size: var(--fs-5);
-  font-weight: 600;
-  color: var(--fg);
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-3);
-  white-space: nowrap;
-  flex: none;
-}
 .btn:hover { background: var(--bg5); }
 .btn.pri { background: var(--amber); border-color: transparent; color: var(--amber-ink); }
 .btn.pri:hover { background: var(--amber); filter: brightness(1.06); }
@@ -4175,7 +4160,7 @@ body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) 
   display: flex;
   align-items: center;
   gap: var(--sp-4);
-  padding: 0 var(--sp-8-5);
+  padding: 0 var(--chat-gutter);
   color: var(--fg3);
   font-size: var(--fs-5);
   overflow: hidden;
@@ -4197,7 +4182,7 @@ body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) 
 .comp {
   position: relative;
   flex: none;
-  margin: 0 var(--sp-8) var(--sp-7);
+  margin: 0 var(--chat-gutter) var(--sp-7);
   border-radius: var(--r-2xl);
   background: var(--bg3);
   border: 1px solid var(--line2);
@@ -4399,7 +4384,7 @@ body[data-layout="phone"] .codew pre.code { padding-right: var(--sp-6); border-r
 body[data-layout="phone"] .codew .fade { top: auto; height: calc(100% - var(--tap) - var(--sp-2)); }
 
 /* Recovered edits: the text of an edit whose message was deleted. */
-.edit-recovery { flex: none; display: grid; gap: var(--sp-2); margin: 0 var(--sp-8) var(--sp-2); }
+.edit-recovery { flex: none; display: grid; gap: var(--sp-2); margin: 0 var(--chat-gutter) var(--sp-2); }
 .edit-recovery[hidden] { display: none; }
 .edit-recovery-item { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) var(--sp-5); border: 1px solid var(--line2); border-radius: var(--r-lg); background: var(--bg1); color: var(--fg2); font-size: var(--fs-5); }
 .edit-recovery-label { flex: none; }
@@ -4413,7 +4398,7 @@ body[data-layout="phone"] .edit-recovery-item { flex-wrap: wrap; }
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  margin: 0 var(--sp-8) var(--sp-2);
+  margin: 0 var(--chat-gutter) var(--sp-2);
   padding: var(--sp-2) var(--sp-5);
   border-radius: var(--r-lg);
   border: 1px solid var(--red-line);
@@ -4773,7 +4758,7 @@ body[data-channel-kind="voice"] #voice-invite { order:1; }
 body[data-channel-kind="voice"] .stage-split.is-voice-chat > .chat-panel { background:var(--bg1); }
 body[data-layout="phone"][data-channel-kind="voice"] :is(#voice-chat-toggle,#voice-invite,#voice-layout,#voice-pop) { width:var(--tap); height:var(--tap); min-width:var(--tap); }
 .voice-chat-head { height:44px; background:var(--bg1); justify-content:flex-start; }
-.voice-chat-head small { font-size:12px; color:var(--fg3); }
+.voice-chat-head small { font-size:var(--fs-4); color:var(--fg3); }
 #voice-chat-close { margin-left:auto; }
 .media-notice.is-announcement { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
 #voice-dock:has(.on-stage) .media-call { margin:0; }
@@ -5108,7 +5093,7 @@ body[data-layout="phone"] .context-head .icon-button { width: var(--tap); height
 
 /* @mention list (W2): the slash list's card, with avatars. */
 .mention-pop .pr { gap: var(--sp-4); }
-.mention-pop .pr .avatar { flex: none; width: 22px; height: 22px; font-size: 10px; }
+.mention-pop .pr .avatar { flex: none; width: 22px; height: 22px; font-size: var(--fs-0); }
 .mention-pop .pr b.mention-name { min-width: 0; font: 600 var(--fs-6) var(--ui); overflow: hidden; text-overflow: ellipsis; }
 .mention-pop .slash-desc { margin-left: auto; color: var(--fg3); font-size: var(--fs-3); }
 body[data-layout="phone"] .mention-pop .pr { height: var(--tap); }
@@ -5125,7 +5110,7 @@ body[data-layout="phone"] .mention-pop .pr { height: var(--tap); }
 /* A channel's first load (W13): quiet rows, not a lock. */
 .feed-loading { gap: var(--sp-4); }
 .feed-loading .feed-skeleton { display: grid; gap: var(--sp-5); width: min(420px, 80%); }
-.feed-loading .sk-row { height: 12px; border-radius: 6px; background: var(--bg3); }
+.feed-loading .sk-row { height: 12px; border-radius: var(--r-sm); background: var(--bg3); }
 .feed-loading .sk-row:nth-child(2) { width: 82%; }
 .feed-loading .sk-row:nth-child(3) { width: 64%; }
 .feed-loading p { color: var(--fg3); }

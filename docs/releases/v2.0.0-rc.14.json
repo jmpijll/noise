@@ -1,0 +1,36 @@
+{
+  "label": "RC14   /   PUBLIC PLAYTEST",
+  "headline": "A more consistent Noise.",
+  "cards": [
+    [
+      "UPDATES",
+      "One clear prompt",
+      "See updates in the centre of the screen. Choose a quick interface reload or install the Windows update when idle."
+    ],
+    [
+      "CHAT",
+      "A shared edge",
+      "Channel titles, messages, typing indicators and the composer line up along the same gutter."
+    ],
+    [
+      "REMINDERS",
+      "Skip for now",
+      "Dismiss a version with Skip or Esc. Windows updates stay in Settings."
+    ],
+    [
+      "SOUNDS",
+      "Cue list",
+      "Expand your notification sounds to preview or adjust each cue."
+    ],
+    [
+      "CONTROLS",
+      "Aligned actions",
+      "Mic tests, voice controls and stream actions use consistent spacing. Role and server health panels are easier to scan."
+    ],
+    [
+      "MOBILE",
+      "Room to tap",
+      "More buttons keep their touch size when you turn your phone sideways."
+    ]
+  ]
+}

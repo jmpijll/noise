@@ -54,8 +54,7 @@ html[data-phone-app] #compose-form {
   margin-bottom: max(0px, var(--sp-5) - var(--safe-bottom));
 }
 
-/* Banners: an update is ready (pwa.mjs), a call ended in the background
-   (mobile.mjs). */
+/* A call ended in the background (mobile.mjs). */
 .app-banner {
   display: flex;
   align-items: center;
@@ -70,10 +69,70 @@ html[data-phone-app] #compose-form {
   font-weight: 500;
   flex: none;
 }
-body[data-chrome="custom"] #update-banner {
-  padding-right: calc(var(--caption-reserve, 140px) + var(--sp-8));
+/* Updates live in the modal top layer, independent of chat and window chrome.
+   Centre in the usable visual viewport when the keyboard or a notch is present. */
+#update-banner {
+  --room-w: calc(var(--app-w, 100vw) - var(--safe-left) - var(--safe-right));
+  --room-h: calc(var(--app-h, 100dvh) - var(--safe-top) - var(--safe-bottom));
+  position: fixed;
+  inset: calc(var(--app-top, 0px) + var(--safe-top))
+    calc(100% - var(--app-left, 0px) - var(--safe-left) - var(--room-w))
+    calc(100% - var(--app-top, 0px) - var(--safe-top) - var(--room-h))
+    calc(var(--app-left, 0px) + var(--safe-left));
+  margin: auto;
+  width: min(400px, var(--room-w) - 24px);
+  max-height: calc(var(--room-h) - 24px);
+  padding: clamp(var(--sp-8), 5vw, var(--sp-10-5));
+  overflow: auto;
+  overscroll-behavior: contain;
+  text-align: center;
+  overflow-wrap: anywhere;
   -webkit-app-region: no-drag;
 }
+#update-banner::backdrop {
+  background: var(--scrim);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+#update-banner > svg.i {
+  width: 48px;
+  height: 48px;
+  padding: var(--sp-6);
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  border-radius: var(--r-3xl);
+  margin: 0 auto var(--sp-7);
+  display: block;
+}
+#update-title { font-size: var(--fs-12); outline: none; }
+#update-message {
+  margin: var(--sp-4) 0 var(--sp-10);
+  line-height: 1.5;
+  text-wrap: balance;
+}
+#update-banner .update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--action-gap);
+}
+#update-banner button {
+  flex: 1 0 auto;
+  min-height: var(--tap);
+  height: auto;
+  max-width: 100%;
+  white-space: normal;
+  padding: var(--sp-4) var(--sp-6);
+  font-size: var(--fs-6);
+  border-radius: var(--control-radius);
+}
+#update-banner button.primary {
+  flex-grow: 2;
+  background: var(--amber);
+  color: var(--amber-ink);
+  border-color: transparent;
+}
+#update-banner button.primary:focus-visible { outline-offset: 2px; }
+#update-banner button.primary:hover:not(:disabled) { filter: brightness(1.08); }
 #update-banner [hidden],
 .app-banner[hidden] {
   display: none;
@@ -714,7 +773,7 @@ body[data-layout="phone"] .call-dock:not(.cross-call) .dockbar:has(> [data-actio
   display: grid;
   grid-template-columns: repeat(6, auto);
   column-gap: clamp(6px, calc((var(--app-w, 100vw) - 328px) / 5), 12px);
-  row-gap: 8px;
+  row-gap: var(--sp-4);
 }
 body[data-layout="phone"] .call-dock:not(.cross-call) .dockbar > [data-action="hold-to-talk"] {
   grid-row: 1;
@@ -722,7 +781,7 @@ body[data-layout="phone"] .call-dock:not(.cross-call) .dockbar > [data-action="h
   width: auto;
   min-width: 0;
   height: 44px;
-  border-radius: 12px;
+  border-radius: var(--r-2xl);
 }
 
 /* A stream filling the screen: its Fullscreen button on a phone, or a phone
@@ -782,5 +841,5 @@ body[data-layout="phone"] .jump-present {
 body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(.voice-stage.is-grid-mode:not(.room-preview)) .voice-stage-grid[data-fit=scroll] {
   -webkit-mask-image: linear-gradient(#000 calc(100% - 18px), transparent);
   mask-image: linear-gradient(#000 calc(100% - 18px), transparent);
-  padding-bottom: 18px;
+  padding-bottom: var(--sp-8-5);
 }

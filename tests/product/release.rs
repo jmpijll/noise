@@ -56,8 +56,20 @@ async fn an_operator_stop_reaches_a_restarting_host_not_the_last_port() -> Resul
         // waits for it with `host.lock` already held.
         let mut db = rusqlite::Connection::open(dir.join("noise.sqlite3"))?;
         let writer = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (endpoint, task) = spawn_serve(&dir, product::PresenceHooks::default())?;
-        until(WAIT, || product::host_running(&dir)).await?;
+        // host_running probes by taking the same nonblocking lock as startup.
+        // Wait for the host to take it first so our probe cannot win that race.
+        let locked = Arc::new(AtomicBool::new(false));
+        let hooks = product::PresenceHooks::default().with_startup({
+            let locked = locked.clone();
+            Arc::new(move |point: &'static str, _: &Path| {
+                if point == "locked" {
+                    locked.store(true, SeqCst);
+                }
+            })
+        });
+        let (endpoint, task) = spawn_serve(&dir, hooks)?;
+        until(WAIT, || Ok(locked.load(SeqCst))).await?;
+        ensure!(product::host_running(&dir)?, "the restarting host holds no lock");
         // The lock is taken just before the stale port is removed.
         until(WAIT, || {
             Ok(std::fs::read_to_string(dir.join("admin.port")).ok().as_deref()

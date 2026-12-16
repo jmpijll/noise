@@ -35,9 +35,16 @@ try {
     return Math.abs(gap - parseFloat(getComputedStyle(bar).paddingRight)) < 1;
   })()`);
   assert.ok(await sendAtEnd(), 'Send stays on the right without shortcut hints');
+  const gutters = await read(`(() => {
+    const pad = selector => parseFloat(getComputedStyle(document.querySelector(selector)).paddingLeft);
+    const composer = document.querySelector('#compose-form');
+    return [pad('.channel-head'), pad('.typing'), parseFloat(getComputedStyle(composer).marginLeft),
+      parseFloat(getComputedStyle(document.querySelector('#feed')).getPropertyValue('--feed-x'))];
+  })()`);
+  assert.deepEqual(gutters, [16,16,16,16], 'desktop header, typing, composer and feed share an inset');
   assert.equal(await read("document.querySelector('#send').title"),'Send');
   assert.equal(await read("document.body.dataset.shareDetails"), 'off');
-  const expected = new URL('https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.13/Noise-Setup.exe',host.client).href;
+  const expected = new URL('https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.14/Noise-Setup.exe',host.client).href;
   assert.deepEqual(await read("[document.querySelector('#windows-get-link').href,document.querySelector('#desktop-hint-get').href]"), [expected,expected]);
   assert.deepEqual(await read("[document.body.dataset.statusline,document.body.dataset.shortcutHints,document.querySelector('#statusline').checkVisibility()]"), ['off','off',false]);
   for (const id of ['emoji', 'gif']) {
@@ -55,6 +62,27 @@ try {
   assert.deepEqual(links, [null,null,'https://xn--bcher-kva.de/@test']);
   console.log('PASS malformed IDN link boundaries and valid international host');
   await click('#open-settings');
+  await click('[data-page=media]');
+  await visible('#settings-editor .mic-test-toggle');
+  for (const id of ['prefs-input','audio-output']) {
+    const positions = await read(`(() => {
+      const field = document.getElementById('${id}').closest('.sel');
+      const button = [...field.closest('.ctl').querySelectorAll('button')].find(el => el.offsetWidth);
+      const a = field.getBoundingClientRect(), b = button.getBoundingClientRect();
+      return {offset: Math.abs(a.top + a.height/2 - b.top - b.height/2), gap:b.left - a.right};
+    })()`);
+    assert.ok(positions.offset <= 0.5 && Math.abs(positions.gap - 8) <= 0.5, id + ' ' + JSON.stringify(positions));
+  }
+  console.log('PASS chat gutters and voice settings control alignment');
+  await click('[data-page=notif]');
+  for (const id of ['voice-cues', 'interaction-cues']) {
+    const summary = '.cue-list:has(#' + id + ') > summary';
+    await click(summary);
+    await visible('#' + id + ' button');
+    await click(summary);
+    assert.equal(await read(el('#' + id + ' button') + '.checkVisibility()'), false);
+  }
+  console.log('PASS notification sound lists open and close');
   await click('[data-page=profile]');
   // A two-frame 64px GIF, with a different palette index on each frame.
   await read(`(() => {

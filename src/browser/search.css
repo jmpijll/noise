@@ -124,7 +124,7 @@ body[data-search="open"] #people-scrim { display: none !important; }
   display: flex;
   align-items: center;
   gap: var(--sp-4);
-  padding: var(--sp-6) var(--sp-6) var(--sp-4) var(--sp-8);
+  padding: var(--sp-6) var(--sp-6) var(--sp-4) var(--panel-pad);
 }
 .res-count {
   flex: 1;
@@ -149,14 +149,14 @@ body[data-search="open"] #people-scrim { display: none !important; }
 }
 .res-order:hover { background: var(--bg3); color: var(--fg); }
 .res-close { width: var(--hb-w); height: var(--hb-w); border-radius: var(--r-md); flex: none; }
-.res-box { display: none; padding: 0 var(--sp-8) var(--sp-5); }
+.res-box { display: none; padding: 0 var(--panel-pad) var(--sp-5); }
 .searchpane.has-box .res-box { display: block; }
 .res-box .search-box { display: flex; width: 100%; }
 .fchips {
   display: flex;
   flex-wrap: wrap;
   gap: var(--sp-3);
-  padding: 0 var(--sp-8) var(--sp-5);
+  padding: 0 var(--panel-pad) var(--sp-5);
   border-bottom: 1px solid var(--line);
 }
 .fchip {
@@ -178,7 +178,7 @@ body[data-search="open"] #people-scrim { display: none !important; }
 .fchip:hover svg { color: var(--fg); }
 .fchip.add { background: none; border-style: dashed; color: var(--fg3); padding-right: var(--sp-4-5); }
 .fchip.add:hover { color: var(--fg2); }
-.res-note { margin: 0; padding: var(--sp-6) var(--sp-8) 0; color: var(--fg2); font-size: var(--fs-6); line-height: 1.45; }
+.res-note { margin: 0; padding: var(--sp-6) var(--panel-pad) 0; color: var(--fg2); font-size: var(--fs-6); line-height: 1.45; }
 .res-note[hidden] { display: none; }
 .res-list {
   flex: 1;
@@ -188,7 +188,7 @@ body[data-search="open"] #people-scrim { display: none !important; }
   outline-offset: -2px;
 }
 .res-list > .ub-btn {
-  margin: var(--sp-6) var(--sp-8) 0;
+  margin: var(--sp-6) var(--panel-pad) 0;
   height: var(--ctl-h);
   padding: 0 var(--sp-5);
   border-radius: var(--r-md);
@@ -206,7 +206,7 @@ body[data-search="open"] #people-scrim { display: none !important; }
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-6) var(--sp-8) var(--sp-2);
+  padding: var(--sp-6) var(--panel-pad) var(--sp-2);
   font-size: var(--fs-4);
   font-weight: 600;
   color: var(--fg3);
@@ -256,7 +256,7 @@ body[data-search="open"] #people-scrim { display: none !important; }
   display: flex;
   flex-wrap: wrap;
   gap: var(--sp-3) var(--sp-7);
-  padding: var(--sp-5) var(--sp-8);
+  padding: var(--sp-5) var(--panel-pad);
   border-top: 1px solid var(--line);
   color: var(--fg3);
   font-size: var(--fs-4);

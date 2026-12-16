@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noise · Component library</title>
+<link rel="stylesheet" href="../../src/browser/tokens.css">
+<link rel="stylesheet" href="../../src/browser/client.css">
+<link rel="stylesheet" href="../../src/browser/live.css">
+<link rel="stylesheet" href="../../src/browser/room-media.css">
+<link rel="stylesheet" href="../../src/browser/streaming.css">
+<link rel="stylesheet" href="../../src/browser/settings.css">
+<link rel="stylesheet" href="../../src/browser/health.css">
+<link rel="stylesheet" href="../../src/browser/management.css">
+<link rel="stylesheet" href="../../src/browser/search.css">
+<link rel="stylesheet" href="../../src/browser/mobile.css">
+<style>
+@font-face{font-family:Figtree;src:url(../../assets/fonts/figtree/Figtree-Variable.woff2);font-weight:300 900}
+@font-face{font-family:"JetBrains Mono";src:url(../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.woff2);font-weight:400}
+@font-face{font-family:"JetBrains Mono";src:url(../../assets/fonts/jetbrains-mono/JetBrainsMono-Medium.woff2);font-weight:500}
+@font-face{font-family:"JetBrains Mono";src:url(../../assets/fonts/jetbrains-mono/JetBrainsMono-SemiBold.woff2);font-weight:600}
+html:has(body#library),body#library {position:static;height:auto;min-height:100vh;overflow:auto;background:var(--bg1)}
+#library main {max-width:920px;margin:auto;padding:clamp(12px,4vw,36px);color:var(--fg)}
+#library header, .tools, .samples, .swatches {display:flex;align-items:center;gap:var(--action-gap);flex-wrap:wrap}
+#library header {justify-content:space-between;margin-bottom:var(--sp-10)}
+#library h1 {font-size:var(--fs-12);letter-spacing:-.03em}
+#library header b, .section-label {color:var(--amber);font-size:var(--fs-4);font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+.tools label {display:grid;gap:var(--sp-2);color:var(--fg2);font-size:var(--fs-4)}
+.tools select {background:var(--bg3);color:var(--fg);min-height:var(--ctl-h-lg)}
+.sample-area {border:1px solid var(--line2);border-radius:var(--r-3xl);background:var(--bg2);padding:var(--panel-pad);margin-bottom:var(--panel-pad)}
+.section-label {display:block;margin:0 0 var(--sp-6)}
+.sample-area > p,.footnote {font-size:var(--fs-6);color:var(--fg2);margin:var(--sp-4) 0}
+#demo {background:var(--bg0);padding:var(--sp-10) var(--sp-4);border-radius:var(--r-lg)}
+#demo .join-prompt {margin:auto;max-width:520px}
+#library [data-size="roomy"] {--ctl-h:var(--ctl-h-md);--action-gap:var(--sp-6);--control-pad-x:var(--sp-7)}
+#library [data-size="roomy"] .join-options button {padding-block:var(--sp-5)}
+#library [data-size="roomy"] .join-prompt {padding:var(--sp-9)}
+.swatches {gap:var(--sp-6);margin-block:var(--panel-pad)}
+.swatches span {display:flex;gap:var(--sp-3);align-items:center;font-size:var(--fs-5);color:var(--fg2)}
+.swatches i {display:block;width:24px;height:24px;border:1px solid var(--line3);border-radius:var(--r-sm)}
+#spacing i {background:var(--amber);border:none;border-radius:var(--r-tick);height:12px}
+#library output {display:block;color:var(--fg2);font-size:var(--fs-6);margin-block:var(--sp-6);min-height:1.5em}
+#library .samples {margin-bottom:var(--sp-6)}
+#library .samples button[disabled] {opacity:.55}
+#library #settings-editor [data-settings] {padding:0}
+#library[data-layout="phone"] :is(.tools select, .samples button){min-height:var(--tap)}
+#library dialog::backdrop {backdrop-filter:blur(8px)}
+@media(max-width:550px){#library #demo {padding:0} #library .sample-area{padding:var(--sp-4)}}
+</style>
+<body id="library" data-theme="dark">
+<main>
+<header>
+<div><b>Noise / Design system</b><h1>Component library</h1></div>
+<div class="tools">
+<label>Theme<select id="theme"></select></label>
+<label>Desktop spacing<select id="density"><option value="standard">Standard · 28 px</option><option value="roomy">Roomy · 32 px trial</option></select></label>
+</div>
+</header>
+<div id="examples" data-size="standard">
+<section class="sample-area">
+<h2 class="section-label">01 / Join voice</h2>
+<div id="demo">
+<div class="join-prompt">
+<h3><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4zM15 8q4 4 0 8M18 5q7 7 0 14"/></svg>Join Lounge</h3>
+<div class="join-options" role="radiogroup" aria-label="Audio mode">
+<button role="radio" aria-checked="true"><span class="ot">Join with microphone<small>Your mic opens with voice activity.</small></span><span class="tag">Default</span></button>
+<button role="radio" aria-checked="false" tabindex="-1"><span class="ot">Listen only<small>Your mic stays off until you turn it on.</small></span></button>
+<button role="radio" aria-checked="false" tabindex="-1"><span class="ot">Check my devices first<small>Mic and speaker test, then join.</small></span></button>
+</div>
+<div class="join-actions"><label class="remember"><input type="checkbox">Remember my choice</label><button class="ghost">Cancel</button><button class="btn-accent">Join with mic</button></div>
+</div></div>
+<output id="metrics"></output>
+<p>Try the arrow keys or change spacing. This example uses the app’s styles with sample content. No microphone or call is started.</p>
+</section>
+<section class="sample-area">
+<h2 class="section-label">02 / Settings</h2>
+<div id="settings-editor"><div data-settings="media"><div class="card">
+<div class="row"><div><b>Microphone</b><small>Sample devices only</small></div>
+<span class="ctl"><label class="sel"><select aria-label="Microphone"><option>System default</option><option>USB headset</option></select>
+<svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></label>
+<span id="settings-mic-test-btn"><button class="mic-test-toggle" aria-pressed="false">Test mic</button></span></span></div>
+</div></div></div>
+<output id="audio">The selector and button share a centre line on desktop.</output>
+</section>
+<section class="sample-area">
+<h2 class="section-label">03 / Actions and feedback</h2>
+<div class="samples"><button class="btn pri" id="open">Open dialog</button><button class="btn" id="save">Save changes</button><button class="btn ghost" id="reset">Reset</button><button class="btn" disabled>Unavailable</button><span class="badge">3</span><kbd class="kbd">Esc</kbd></div>
+<output id="status">Tab through the controls to inspect focus. Escape closes the dialog.</output>
+</section>
+</div>
+<section class="sample-area">
+<h2 class="section-label">04 / Colour and spacing</h2>
+<div id="palette" class="swatches"></div>
+<div id="spacing" class="swatches"></div>
+<p>Use 8 px between actions and 16 px inside panels. The roomy trial is local to this page.</p>
+</section>
+<p class="footnote">Sample content only. Theme and spacing choices reset on reload.</p>
+</main>
+<dialog id="sample-dialog" aria-labelledby="sample-title"><h2 id="sample-title">Discard draft?</h2><p>You’ll lose the unsent text in this draft.</p><form method="dialog" class="dialog-actions"><button value="keep" autofocus>Keep editing</button><button class="is-danger" value="discard">Discard</button></form></dialog>
+<script>
+const $ = id => document.getElementById(id);
+for (const name of ['Dark','Light','Paper','Nord','Midnight','Ember','Lagoon','Rose','Contrast']) $('theme').add(new Option(name,name.toLowerCase()));
+function swatch(root,label,style) {
+  const box=document.createElement('span'), chip=document.createElement('i');
+  Object.assign(chip.style,style);box.append(chip,label);$(root).append(box);
+}
+for (const [label,role] of Object.entries({Canvas:'bg0',Panel:'bg2',Raised:'bg3',Text:'fg',Accent:'amber',Live:'live',Success:'green',Error:'red'})) swatch('palette',label,{background:'var(--'+role+')'});
+for(const n of [4,8,12,16,20,24,32]) swatch('spacing',n+' px',{width:'var(--sp-'+({4:2,8:4,12:6,16:8,20:9,24:10,32:11})[n]+')'});
+const options=[...document.querySelectorAll('.join-options button')], submit=document.querySelector('.join-actions .btn-accent');
+function measure(){
+  const tokens=getComputedStyle(document.documentElement);
+  const layouts=[['wide','wide'],['regular','regular'],['compact','compact'],['phone','narrow']];
+  const sideways=matchMedia('(pointer:coarse)').matches && Math.min(screen.width,screen.height)<parseFloat(tokens.getPropertyValue('--bp-phone-short'));
+  document.body.dataset.layout=sideways?'phone':layouts.find(([bp])=>innerWidth>=parseFloat(tokens.getPropertyValue('--bp-'+bp)))?.[1]||'phone';
+  const gap=getComputedStyle(submit.parentNode).columnGap;
+  $('metrics').textContent=submit.offsetHeight+' px button · '+gap+' action gap · '+getComputedStyle(document.querySelector('.join-prompt')).paddingLeft+' panel inset';
+}
+$('theme').onchange=()=>{document.body.dataset.theme=$('theme').value;measure()};
+$('density').onchange=()=>{$('examples').dataset.size=$('density').value;measure()};
+function choose(i){
+  options.forEach((b,k)=>{b.setAttribute('aria-checked',String(i===k));b.tabIndex=i===k?0:-1});
+  submit.textContent=['Join with mic','Listen only','Check devices'][i];measure();
+}
+options.forEach((b,i)=>{
+  b.onclick=()=>choose(i);
+  b.onkeydown=e=>{
+    if(!/^Arrow(Left|Right|Up|Down)$/.test(e.key))return;
+    e.preventDefault();
+    const next=(i+options.length+(/Left|Up/.test(e.key)?-1:1))%options.length;
+    choose(next);options[next].focus();
+  };
+});
+const test=document.querySelector('.mic-test-toggle');
+test.onclick=()=>{
+  const running=test.getAttribute('aria-pressed')!=='true';
+  test.setAttribute('aria-pressed',String(running));
+  test.textContent=running?'Stop test':'Test mic';
+  $('audio').textContent=running?'Preview only · No audio is recorded.':'Test stopped.';
+};
+submit.onclick=()=>$('metrics').textContent='Preview · '+submit.textContent;
+document.querySelector('.join-actions .ghost').onclick=()=>{choose(0);document.querySelector('.remember input').checked=false; $('status').textContent='Voice choice reset.'};
+$('open').onclick=()=>{$('sample-dialog').returnValue='';$('sample-dialog').showModal()};
+$('sample-dialog').onclose=()=>$('status').textContent=$('sample-dialog').returnValue==='discard'?'Example draft discarded.':'Example draft kept.';
+$('save').onclick=()=>$('status').textContent='Example changes saved.';
+$('reset').onclick=()=>{$('density').selectedIndex=0;$('density').onchange();$('status').textContent='Standard spacing restored.'};
+addEventListener('resize',measure);measure();
+</script>
+</body></html>

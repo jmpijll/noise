@@ -66,20 +66,29 @@ svg.i.xs { width:14px; height:14px } svg.i.s { width:16px; height:16px } svg.i.m
 .brand-lockup { display:inline-flex; align-items:center; gap:var(--sp-3-5); flex:none }
 .wordmark { display:block; height:12px; width:auto; object-fit:contain; filter:var(--wordmark-filter) }
 
-.chrome-btn {
+/* Text actions share geometry. Keep icon tools, chips and segmented options separate. */
+.chrome-btn, .btn, .dialog-actions button, .join-actions button, .join-test button,
+.call-state .banner-actions button, .viewer-actions button {
   display:inline-flex;
   align-items:center;
   justify-content:center;
-  gap:var(--sp-3);
-  height:28px;
-  padding:0 var(--sp-5-5);
-  border-radius:var(--r-md);
+  gap:var(--control-gap);
+  height:var(--ctl-h);
+  padding:0 var(--control-pad-x);
+  border-radius:var(--control-radius);
   border:1px solid var(--line2);
   background:var(--bg4);
   font-size:var(--fs-5);
   font-weight:600;
-  color:var(--fg2);
+  color:var(--fg);
   white-space:nowrap;
+}
+.chrome-btn { color:var(--fg2) }
+.btn, .join-actions button, .join-test button { flex:none }
+.dialog-actions button { min-height:var(--ctl-h); height:auto; white-space:normal; padding-block:var(--sp-2) }
+body[data-layout="phone"] .dialog-actions button { min-height:var(--tap); min-width:var(--tap) }
+@media (pointer:coarse) {
+  .dialog-actions button { min-height:var(--tap); min-width:var(--tap) }
 }
 .chrome-btn:hover { background:var(--bg5); color:var(--fg); border-color:var(--line3) }
 .chrome-btn.is-active { background:var(--bg5); color:var(--fg); border-color:var(--line3) }
@@ -95,8 +104,7 @@ svg.i.xs { width:14px; height:14px } svg.i.s { width:16px; height:16px } svg.i.m
 .menu { position:absolute; right:0; top:calc(100% + 6px); width:208px; z-index:8; display:grid; gap:var(--sp-6); border-radius:var(--r-2xl); padding:var(--sp-7); background:var(--bg3); border:1px solid var(--line3); box-shadow:var(--shadow-2) }
 .menu label, dialog label { display:grid; gap:var(--sp-2); font-size:var(--fs-4); font-weight:550 }
 .menu p { color:var(--fg2); font-size:var(--fs-4); line-height:1.45 }
-select, .menu button, .dialog-actions button { padding:var(--sp-3) var(--sp-5); border-radius:var(--r-lg); border:1px solid var(--line2); background:var(--bg1) }
-.dialog-actions button { background:var(--bg4); font-weight:600 }
+select, .menu button { padding:var(--sp-3) var(--sp-5); border-radius:var(--r-lg); border:1px solid var(--line2); background:var(--bg1) }
 .dialog-actions button:hover { background:var(--bg5) }
 
 .panes { --left:var(--side-w); flex:1; min-height:0; display:grid }
@@ -179,7 +187,7 @@ dialog input { accent-color:var(--amber) }
 #save-theme { background:var(--amber); color:var(--amber-ink); border-color:transparent }
 #delete-theme { margin-right:auto }
 #theme-editor::backdrop { background:var(--scrim) }
-.dialog-actions { margin-top:var(--sp-8-5); display:flex; justify-content:flex-end; gap:var(--sp-4) }
+.dialog-actions { margin-top:var(--panel-pad); display:flex; flex-wrap:wrap; justify-content:flex-end; gap:var(--action-gap) }
 
 /* Phone layout (<700; body[data-layout=phone], set by shell.js). */
 body[data-layout="phone"] .conversation { flex:1 }

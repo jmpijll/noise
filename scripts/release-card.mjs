@@ -7,7 +7,9 @@ const tag = process.argv[2];
 assert.match(tag || '', /^v\d+\.\d+\.\d+(-rc\.\d+)?(\+ui\.\d+)?$/);
 const base = 'docs/releases/' + tag;
 const { headline, label, cards } = JSON.parse(await readFile(base + '.json', 'utf8'));
-assert.equal(cards.length, 6);
+assert.ok([3, 6].includes(cards.length));
+const compact = cards.length === 3;
+const height = compact ? 719 : 1040;
 const esc = s => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const font = (await readFile('assets/fonts/figtree/Figtree-Variable.woff2')).toString('base64');
 const logo = await readFile('assets/icon.svg','utf8');
@@ -20,6 +22,11 @@ const art = [
   '<rect x="6" y="9" width="51" height="46" rx="8"/><path d="M22 10V54 M31 22H47 M31 32H41 M31 42H47"/>',
   '<path d="M6 17H35 M45 17H58 M6 32H19 M29 32H58 M6 47H35 M45 47H58"/><circle cx="40" cy="17" r="5"/><circle cx="24" cy="32" r="5"/><circle cx="40" cy="47" r="5"/>'
 ];
+if (compact) {
+  art[0] = '<rect x="4" y="8" width="56" height="46" rx="8"/><rect x="17" y="19" width="30" height="24" rx="4"/><path d="M25 35H39"/>';
+  art[1] = '<path d="M32 6V40M18 27L32 41L46 27M8 40V50Q8 56 14 56H50Q56 56 56 50V40"/>';
+  art[2] = '<rect x="5" y="12" width="54" height="40" rx="8"/><path d="M43 32H20M29 22L19 32L29 42"/>';
+}
 const html = `<!doctype html><meta charset="utf-8"><style>
 @font-face{font-family:Figtree;src:url(data:font/woff2;base64,${font});font-weight:300 900}
 *{box-sizing:border-box}body{margin:0;background:#0d0f12;color:#f8f6f1;padding:58px 68px;font-family:Figtree}
@@ -44,10 +51,10 @@ footer strong{color:#f1eee8}
 <footer><strong>github.com/jmpijll/noise</strong>Windows &nbsp; / &nbsp; Web &nbsp; / &nbsp; Self-hosted &nbsp; · &nbsp; ${esc(tag)}</footer>`;
 const page = await launchBrowser({ label:'release-card', headless:true, disableGpu:true });
 try {
-  await page.send('Emulation.setDeviceMetricsOverride',{width:1800,height:1040,deviceScaleFactor:1,mobile:false});
+  await page.send('Emulation.setDeviceMetricsOverride',{width:1800,height,deviceScaleFactor:1,mobile:false});
   await page.evaluate('document.open();document.write(' + JSON.stringify(html) + ');document.close();');
   await page.evaluate('document.fonts.ready.then(()=>true)');
-  assert.ok(await page.evaluate('document.fonts.check("700 39px Figtree") && document.documentElement.scrollWidth <= 1800 && document.documentElement.scrollHeight <= 1040 && [...document.querySelectorAll("section")].every(e=>e.lastChild.getBoundingClientRect().bottom<=e.getBoundingClientRect().bottom-14)'), 'Shorten the copy to fit');
+  assert.ok(await page.evaluate(`document.fonts.check("700 39px Figtree") && document.documentElement.scrollWidth <= 1800 && document.documentElement.scrollHeight <= ${height} && [...document.querySelectorAll("section")].every(e=>e.lastChild.getBoundingClientRect().bottom<=e.getBoundingClientRect().bottom-14)`), 'Shorten the copy to fit');
   const {data} = await page.send('Page.captureScreenshot',{format:'png'});
   await writeFile(base + '.png',Buffer.from(data,'base64'));
 } finally { await page.close(); }

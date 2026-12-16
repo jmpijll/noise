@@ -1,3 +1,9 @@
+# Noise interface changes
+
+Read [the design spec](docs/design-system/README.md) before changing the interface. Reuse the shared roles in `src/browser/tokens.css` and the existing component styles. Update [the interactive examples](docs/design-system/index.html) with any new reusable pattern.
+
+Show the user a visual comparison with synthetic data when proposing or changing a visible design. Use matching frames for before and after, label trials clearly and give the trade-off for each choice. Keep unselected alternatives in the examples. Include phone and Windows caption states when affected. Run the relevant checks in the spec and report what was verified on real devices, in emulation or by inspection.
+
 # Noise releases
 
 Every release, including a patch, hotfix or prerelease, includes a new bento-grid PNG with all user-facing changes and improvements. Keep it free of private names, screenshots, invite links and host data.

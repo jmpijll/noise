@@ -25,6 +25,7 @@ try {
         Invoke-NoiseNodeCheck @('scripts/check-theme-contrast.mjs')
     }
     if ($Suite -ne 'Unit') {
+        Invoke-NoiseNodeCheck @('scripts/browser/design-system.mjs')
         Invoke-NoiseNodeCheck @('scripts/test-rc10-ui.mjs',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/chat-attachments.mjs',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/voice-transfer.mjs','--binary',$server)

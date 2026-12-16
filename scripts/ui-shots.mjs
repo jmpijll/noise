@@ -782,8 +782,30 @@ export async function inspectAppState(state, h, voiceAvailable, inspect, themeOv
     });
     await b.navigate(state.invite ? h.invite : state.signedOut ? h.origin + '/client/' : h.signIn.jamie);
     const app = driver(b, h, voiceAvailable);
-    await state.setup(app);
-    return await inspect(app, b);
+    try {
+      await state.setup(app);
+      return await inspect(app, b);
+    } finally {
+      // Separate profiles use the same demo account. Closing a tab alone leaves
+      // a live voice lease, making the next scene offer a device transfer.
+      if (h.seed === 'demo' && voiceAvailable && await b.evaluate(`(() => {
+        const leave = document.querySelector('[data-action=leave-voice]');
+        if (!leave) return false;
+        const original = window.fetch.bind(window);
+        window.fetch = async (...args) => {
+          const response = await original(...args);
+          let command;
+          try { command = JSON.parse(args[1]?.body).request.command; } catch {}
+          if (command?.op === 'online_members' && command.voice_channel === null &&
+              (await response.clone().json()).ok) window.shotLeaveConfirmed = true;
+          return response;
+        };
+        leave.click();
+        return true;
+      })()`)) {
+        await app.waitFor('demo host acknowledged Leave', 'window.shotLeaveConfirmed', 5000);
+      }
+    }
   } finally {
     await b.close().catch(() => {});
   }

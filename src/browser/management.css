@@ -7,8 +7,8 @@
 .mgmt-dialog h2 { margin: 0 0 var(--sp-3); overflow-wrap: anywhere; }
 .mgmt-dialog .mgmt-lead { margin: 0 0 var(--sp-6); color: var(--fg2); }
 .mgmt-form { display: grid; gap: var(--sp-5); }
-.mgmt-form .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-3); margin-top: var(--sp-3); }
-.mgmt-form .dialog-actions button { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.mgmt-form .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--action-gap); margin-top: var(--sp-3); }
+.mgmt-form .dialog-actions button { display: inline-flex; align-items: center; justify-content: center; gap: var(--control-gap); min-height: var(--ctl-h-md); padding: 0 var(--control-pad-x); border-radius: var(--control-radius); }
 .mgmt-form .dialog-actions .btn-accent { background: var(--amber); color: var(--amber-ink); border-color: transparent; }
 .mgmt-form .dialog-actions button:disabled { opacity: .5; cursor: not-allowed; }
 .mgmt-field { display: grid; gap: var(--sp-2); margin: 0; }
@@ -16,15 +16,15 @@
 .mgmt-hint, .mgmt-note { color: var(--fg3); font-size: var(--fs-4); margin: 0; }
 .mgmt-note.is-warn { color: var(--amber); }
 .mgmt-field textarea, .mgmt-field input:not([type=checkbox]):not([type=radio]), .mgmt-field select, .vinvite-dialog input[type=search] {
-  width: 100%; box-sizing: border-box; padding: var(--sp-3) var(--sp-4); border: 1px solid var(--line2); border-radius: var(--r-lg);
+  width: 100%; box-sizing: border-box; padding: var(--sp-3) var(--control-pad-x); border: 1px solid var(--line2); border-radius: var(--control-radius);
   background: var(--bg1); color: var(--fg); font: inherit; font-size: var(--fs-6); resize: vertical;
 }
 .mgmt-error { margin: 0; padding: var(--sp-3) var(--sp-4); border: 1px solid var(--red-line, var(--red)); border-radius: var(--r-md); background: var(--red-soft); color: var(--fg); font-size: var(--fs-5); }
 .mgmt-error[hidden] { display: none; }
-.mgmt-dialog .seg2 { display: inline-flex; padding: 3px; border: 1px solid var(--line2); border-radius: 9px; background: var(--bg1); }
+.mgmt-dialog .seg2 { display: inline-flex; padding: var(--sp-1-5); border: 1px solid var(--line2); border-radius: var(--r-mark); background: var(--bg1); }
 .mgmt-dialog .seg2 label { position: relative; margin: 0; }
 .mgmt-dialog .seg2 input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
-.mgmt-dialog .seg2 span { display: inline-flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-6); border-radius: var(--r-sm); color: var(--fg3); font-size: var(--fs-6); font-weight: 500; }
+.mgmt-dialog .seg2 span { display: inline-flex; align-items: center; gap: var(--control-gap); padding: var(--sp-2-5) var(--control-pad-x); border-radius: var(--r-sm); color: var(--fg3); font-size: var(--fs-6); font-weight: 500; }
 .mgmt-dialog .seg2 label:has(:checked) span { background: var(--bg5); color: var(--fg); }
 .mgmt-dialog .seg2 label:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: var(--r-sm); }
 .mgmt-icon-row { display: flex; align-items: center; gap: var(--sp-5); }
@@ -33,7 +33,7 @@
 /* Switches outside Settings take the same look as inside it. */
 :is(.mgmt-dialog, .roles-editor) input.sw {
   appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 36px; height: 20px; margin: 0; padding: 0;
-  border: 0; border-radius: 10px; background: var(--bg5); cursor: pointer;
+  border: 0; border-radius: var(--r-xl); background: var(--bg5); cursor: pointer;
 }
 :is(.mgmt-dialog, .roles-editor) input.sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--fg3); transition: left var(--motion-fast, 120ms) var(--ease-out, ease-out); }
 :is(.mgmt-dialog, .roles-editor) input.sw:checked { background: var(--amber); }
@@ -41,7 +41,7 @@
 :is(.mgmt-dialog, .roles-editor) input.sw:disabled { opacity: .45; cursor: not-allowed; }
 :is(.mgmt-dialog, .roles-editor) input.sw:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .mgmt-switch { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-6); margin: 0; padding: var(--sp-3) 0; cursor: pointer; }
-.mgmt-switch-copy { display: grid; gap: 2px; min-width: 0; }
+.mgmt-switch-copy { display: grid; gap: var(--sp-1); min-width: 0; }
 .mgmt-switch-copy b { font-weight: 600; font-size: var(--fs-6); color: var(--fg); }
 .mgmt-switch-copy small { color: var(--fg3); font-size: var(--fs-4); }
 .mgmt-checklist { display: grid; gap: var(--sp-1); }
@@ -57,8 +57,8 @@
 #settings-editor .roles-editor { display: grid; grid-template-columns: minmax(180px, 220px) minmax(0, 1fr); align-items: start; overflow: hidden; }
 .roles-editor > .roles-error { grid-column: 1 / -1; margin: var(--sp-5) var(--sp-5) 0; }
 .roles-side { display: grid; gap: var(--sp-5); padding: var(--sp-5); border-right: 1px solid var(--line); align-content: start; min-width: 0; }
-.role-rail { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
-.role-row { display: grid; grid-template-columns: 12px 10px minmax(0, 1fr) auto; align-items: center; gap: var(--sp-3); min-height: 32px; padding: 0 var(--sp-4); border-radius: var(--r-sm); color: var(--fg2); font-size: var(--fs-6); cursor: pointer; user-select: none; }
+.role-rail { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-1); }
+.role-row { display: grid; grid-template-columns: 12px 10px minmax(0, 1fr) auto; align-items: center; gap: var(--sp-3); min-height: var(--ctl-h-md); padding: 0 var(--sp-4); border-radius: var(--r-sm); color: var(--fg2); font-size: var(--fs-6); cursor: pointer; user-select: none; }
 .role-row:hover { background: var(--bg3); color: var(--fg); }
 .role-row[aria-selected="true"] { background: var(--bg4); color: var(--fg); }
 .role-row:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
@@ -69,21 +69,21 @@
 .role-row.is-dragging { opacity: .5; }
 .role-row.drop-before { box-shadow: inset 0 2px 0 var(--amber); }
 .role-row.drop-after { box-shadow: inset 0 -2px 0 var(--amber); }
-.role-create { display: flex; gap: var(--sp-3); margin: 0; }
+.role-create { display: flex; align-items: center; gap: var(--action-gap); margin: 0; }
 .role-create input { flex: 1; min-width: 0; }
-.role-detail { display: grid; gap: var(--sp-6); padding: var(--sp-7) var(--sp-8); min-width: 0; }
+.role-detail { display: grid; gap: var(--sp-6); padding: var(--sp-7) var(--panel-pad); min-width: 0; }
 .role-detail-head { display: grid; gap: var(--sp-4); }
 .role-title-row { display: flex; align-items: center; gap: var(--sp-4); }
 .role-title-row input:not([type=color]) { flex: 1; min-width: 0; font-weight: 600; }
-.role-title-row input[type=color] { flex: none; width: 34px; height: 30px; padding: 2px; border: 1px solid var(--line2); border-radius: var(--r-md); background: var(--bg1); cursor: pointer; }
+.role-title-row input[type=color] { flex: none; width: 34px; height: 34px; padding: var(--sp-1); border: 1px solid var(--line2); border-radius: var(--control-radius); background: var(--bg1); cursor: pointer; }
 .role-title-row .role-dot { width: 14px; height: 14px; }
 .role-swatches { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
 .role-swatch { width: 20px; height: 20px; min-height: 0; padding: 0; border: 1px solid var(--line2); border-radius: 50%; background: var(--swatch, transparent); cursor: pointer; }
 .role-swatch.is-none { background: linear-gradient(135deg, transparent 45%, var(--red) 45% 55%, transparent 55%); }
 .role-swatch[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--bg1), 0 0 0 4px var(--fg2); }
 .role-swatch:disabled { opacity: .45; cursor: not-allowed; }
-.role-tools { display: flex; flex-wrap: wrap; gap: var(--sp-3); }
-.role-tools .btn { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.role-tools { display: flex; flex-wrap: wrap; gap: var(--action-gap); }
+.role-tools .btn { display: inline-flex; align-items: center; gap: var(--control-gap); }
 #settings-editor [data-settings] .btn.is-danger, .member-tools .btn.is-danger { color: var(--red); }
 #settings-editor [data-settings] .btn:disabled { opacity: .45; cursor: not-allowed; }
 .perm-group { display: grid; margin: 0; padding: 0 0 0 0; border: 0; border-top: 1px solid var(--line); }
@@ -98,25 +98,25 @@
 .role-chip-x:hover:not(:disabled) { background: var(--bg4); color: var(--fg); }
 .role-chip-x:disabled { opacity: .4; cursor: not-allowed; }
 .role-chip-x svg { width: 12px; height: 12px; }
-.role-add { display: flex; gap: var(--sp-3); }
+.role-add { display: flex; align-items: center; gap: var(--action-gap); }
 .role-add select { flex: 1; min-width: 0; }
 
 /* Settings › Members: their tools. */
 .member-list li.has-tools { grid-template-columns: 32px minmax(0, 1fr) auto auto; }
-.member-tools { display: flex; gap: var(--sp-2); }
-.member-tools .btn { height: 28px; padding: 0 var(--sp-4); }
+.member-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--action-gap); }
+.member-tools .btn { height: var(--ctl-h); padding: 0 var(--control-pad-x); }
 
 /* Settings › Bans. */
 .ban-list { list-style: none; margin: 0; padding: 0; }
-.ban-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: var(--sp-6); padding: var(--sp-5) var(--sp-8); border-top: 1px solid var(--line); }
+.ban-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: var(--sp-6); padding: var(--sp-5) var(--panel-pad); border-top: 1px solid var(--line); }
 .ban-row:first-child, .ban-empty:first-child { border-top: 0; }
 .ban-row .avatar { width: 32px; height: 32px; }
-.ban-who { display: grid; gap: 2px; min-width: 0; }
+.ban-who { display: grid; gap: var(--sp-1); min-width: 0; }
 .ban-who b { font-weight: 600; font-size: var(--fs-8); }
 .ban-who small { color: var(--fg3); font-size: var(--fs-4); }
 .ban-reason { color: var(--fg2); font-size: var(--fs-5); overflow-wrap: anywhere; }
-.ban-empty { padding: var(--sp-7) var(--sp-8); color: var(--fg3); font-size: var(--fs-6); }
-#bans-editor > .sst { padding: 0 var(--sp-8) var(--sp-5); }
+.ban-empty { padding: var(--sp-7) var(--panel-pad); color: var(--fg3); font-size: var(--fs-6); }
+#bans-editor > .sst { padding: 0 var(--panel-pad) var(--sp-5); }
 
 /* ---------------------------------------------------------- overrides */
 .ovr-dialog { width: min(600px, calc(100% - var(--sp-8))); }
@@ -127,14 +127,14 @@
 .ovr-grid { display: grid; gap: 0; }
 .ovr-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-5); padding: var(--sp-4) 0; border-top: 1px solid var(--line); }
 .ovr-row:first-child { border-top: 0; }
-.ovr-copy { display: grid; gap: 1px; min-width: 0; }
+.ovr-copy { display: grid; gap: var(--sp-0-5); min-width: 0; }
 .ovr-copy b { font-weight: 600; font-size: var(--fs-6); }
 .ovr-copy small { color: var(--fg3); font-size: var(--fs-4); }
 .ovr-copy .ovr-inherited { font: 500 var(--fs-3) var(--mono); }
 .ovr-copy .ovr-inherited.is-allowed { color: var(--green); }
 .ovr-copy .ovr-inherited.is-denied { color: var(--red); }
-.ovr-seg { display: inline-flex; flex: none; padding: 3px; border: 1px solid var(--line2); border-radius: 9px; background: var(--bg1); }
-.ovr-opt { display: inline-flex; align-items: center; gap: var(--sp-2); min-height: 28px; padding: 0 var(--sp-4); border: 0; border-radius: var(--r-sm); background: none; color: var(--fg3); font-size: var(--fs-5); font-weight: 500; cursor: pointer; }
+.ovr-seg { display: inline-flex; flex: none; padding: var(--sp-1-5); border: 1px solid var(--line2); border-radius: var(--r-mark); background: var(--bg1); }
+.ovr-opt { display: inline-flex; align-items: center; gap: var(--control-gap); min-height: var(--ctl-h); padding: 0 var(--control-pad-x); border: 0; border-radius: var(--r-sm); background: none; color: var(--fg3); font-size: var(--fs-5); font-weight: 500; cursor: pointer; }
 .ovr-opt svg { width: 12px; height: 12px; }
 .ovr-opt:hover:not(:disabled) { color: var(--fg); }
 .ovr-opt[aria-checked="true"].is-inherit { background: var(--bg5); color: var(--fg); }
@@ -142,11 +142,12 @@
 .ovr-opt[aria-checked="true"].is-deny { background: var(--red-soft); color: var(--fg); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 45%, transparent); }
 .ovr-opt:disabled { opacity: .5; cursor: not-allowed; }
 .ovr-opt:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
-.ovr-grid > .btn { justify-self: start; margin-top: var(--sp-3); }
+.ovr-grid > .btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--control-gap); justify-self: start; margin-top: var(--sp-3); min-height: var(--ctl-h); padding: 0 var(--control-pad-x); border: 1px solid var(--line2); border-radius: var(--control-radius); background: none; color: var(--fg2); font-size: var(--fs-5); font-weight: 600; }
+.ovr-grid > .btn:hover:not(:disabled) { background: var(--bg4); color: var(--fg); }
 
 /* ---------------------------------------------------------- voice invites */
 .vinvite-dialog { width: min(420px, calc(100% - var(--sp-8))); }
-.vinvite-list { display: grid; gap: 2px; max-height: min(320px, 45dvh); overflow: auto; margin: 0 calc(-1 * var(--sp-3)); padding: 0 var(--sp-3); }
+.vinvite-list { display: grid; gap: var(--sp-1); max-height: min(320px, 45dvh); overflow: auto; margin: 0 calc(-1 * var(--sp-3)); padding: 0 var(--sp-3); }
 .vinvite-row { display: grid; grid-template-columns: auto 28px minmax(0, 1fr); align-items: center; gap: var(--sp-4); margin: 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--r-md); cursor: pointer; }
 .vinvite-row:hover, .vinvite-row:has(:checked) { background: var(--bg3); }
 .vinvite-row.is-offline .vinvite-copy b { color: var(--fg2); }
@@ -158,20 +159,20 @@
 .vinvite-copy b { font-weight: 600; font-size: var(--fs-6); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vinvite-copy small { color: var(--fg3); font-size: var(--fs-4); }
 .vinvite-link { display: flex; }
-.vinvite-link .btn { display: inline-flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-4); border: 1px solid var(--line2); border-radius: var(--r-lg); background: none; color: var(--fg2); font-size: var(--fs-5); }
+.vinvite-link .btn { display: inline-flex; align-items: center; gap: var(--control-gap); min-height: var(--ctl-h); padding: 0 var(--control-pad-x); border: 1px solid var(--line2); border-radius: var(--control-radius); background: none; color: var(--fg2); font-size: var(--fs-5); font-weight: 600; }
 .vinvite-link .btn:disabled { opacity: .5; cursor: not-allowed; }
 
 /* The invitee's card: in the toast stack, the newest on top. */
-.voice-invite-card { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: var(--sp-3) var(--sp-4); padding: var(--sp-5); border: 1px solid var(--amber-line, var(--line3)); border-radius: 12px; background: var(--bg4); color: var(--fg); box-shadow: var(--shadow-3, var(--shadow-2)); }
+.voice-invite-card { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: var(--sp-3) var(--sp-4); padding: var(--panel-pad); border: 1px solid var(--amber-line, var(--line3)); border-radius: var(--r-2xl); background: var(--bg4); color: var(--fg); box-shadow: var(--shadow-3, var(--shadow-2)); }
 .voice-invite-card .vi-avatar .avatar { width: 32px; height: 32px; }
-.voice-invite-card .vi-copy { display: grid; gap: 2px; min-width: 0; }
+.voice-invite-card .vi-copy { display: grid; gap: var(--sp-1); min-width: 0; }
 .voice-invite-card .vi-title { margin: 0; font-size: var(--fs-6); color: var(--fg); overflow-wrap: anywhere; }
 .voice-invite-card .vi-title b { font-weight: 600; }
 .voice-invite-card .vi-left { color: var(--fg3); font-size: var(--fs-4); }
-.voice-invite-card .vi-bar { display: block; height: 3px; margin-top: var(--sp-2); border-radius: 2px; background: var(--bg5); overflow: hidden; }
+.voice-invite-card .vi-bar { display: block; height: 3px; margin-top: var(--sp-2); border-radius: var(--r-bar); background: var(--bg5); overflow: hidden; }
 .voice-invite-card .vi-bar i { display: block; height: 100%; background: var(--amber); transition: width 1s linear; }
-.voice-invite-card .vi-actions { grid-column: 1 / -1; display: flex; gap: var(--sp-3); justify-content: flex-end; }
-.voice-invite-card .vi-actions button { display: inline-flex; align-items: center; gap: var(--sp-2); height: 30px; padding: 0 var(--sp-6); border: 1px solid var(--line2); border-radius: 8px; background: var(--bg5); color: var(--fg); font: 600 var(--fs-5) var(--ui); cursor: pointer; }
+.voice-invite-card .vi-actions { grid-column: 1 / -1; display: flex; gap: var(--action-gap); justify-content: flex-end; }
+.voice-invite-card .vi-actions button { display: inline-flex; align-items: center; justify-content: center; gap: var(--control-gap); height: var(--ctl-h); padding: 0 var(--control-pad-x); border: 1px solid var(--line2); border-radius: var(--control-radius); background: var(--bg5); color: var(--fg); font: 600 var(--fs-5) var(--ui); cursor: pointer; }
 .voice-invite-card .vi-actions .btn-accent { background: var(--amber); color: var(--amber-ink); border-color: transparent; }
 body[data-layout="phone"] .voice-invite-card .vi-actions button { height: var(--tap); flex: 1; justify-content: center; }
 @media (prefers-reduced-motion: reduce) { .voice-invite-card .vi-bar i { transition: none; } }
@@ -181,7 +182,7 @@ body[data-layout="phone"] .voice-invite-card .vi-actions button { height: var(--
 
 /* ---------------------------------------------------------- server mute */
 .server-muted-mark { position: relative; display: inline-grid; place-items: center; color: var(--red); }
-.server-muted-mark .sm-shield { position: absolute; right: -5px; bottom: -4px; width: 9px; height: 9px; padding: 1px; border-radius: 50%; background: var(--bg2); stroke-width: 2.6; color: var(--red); }
+.server-muted-mark .sm-shield { position: absolute; right: -5px; bottom: -4px; width: 9px; height: 9px; padding: var(--sp-0-5); border-radius: 50%; background: var(--bg2); stroke-width: 2.6; color: var(--red); }
 .room-member .server-muted-mark svg:first-child { width: var(--icon-xs, 14px); height: var(--icon-xs, 14px); }
 .voice-participant .nm .server-muted-mark { margin-right: var(--sp-2); }
 #me-mute.is-server-muted, .is-server-muted.dock-button { color: var(--red); }
@@ -230,7 +231,7 @@ body.is-moving-member:has(.occupant-ghost.is-refused) .live-room.drop-over * { c
 .occupant-ghost .avatar { width: var(--occupant-avatar); height: var(--occupant-avatar); font-size: var(--fs-0); flex: none; }
 .occupant-ghost.is-refused { border-color: var(--red); }
 .occupant-ghost.is-refused::after { content: "Can’t move"; margin-left: var(--sp-2); color: var(--red); font-weight: 500; font-size: var(--fs-4); }
-.channels-create-section { display: flex; align-items: center; gap: var(--sp-3); width: 100%; height: var(--row-h, 32px); padding: 0 var(--sp-4); border: 1px dashed var(--line2); border-radius: var(--r-sm); background: none; color: var(--fg3); font-size: var(--fs-6); cursor: pointer; }
+.channels-create-section { display: flex; align-items: center; gap: var(--control-gap); width: 100%; height: var(--row-h, 32px); padding: 0 var(--sp-4); border: 1px dashed var(--line2); border-radius: var(--r-sm); background: none; color: var(--fg3); font-size: var(--fs-6); cursor: pointer; }
 .channels-create-section:hover { color: var(--fg2); border-color: var(--line3); background: var(--bg3); }
 .channels-create-section svg { width: 14px; height: 14px; }
 
@@ -253,7 +254,7 @@ body.is-moving-member:has(.occupant-ghost.is-refused) .live-room.drop-over * { c
 .removed-reason { margin: 0; padding: var(--sp-3) var(--sp-5); border-left: 2px solid var(--line3); border-radius: var(--r-md); background: var(--bg1); color: var(--fg); text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; justify-self: stretch; }
 .removed-reason[hidden] { display: none; }
 .removed-by { color: var(--fg3) !important; font-size: var(--fs-4); }
-.removed-screen .btn-accent { min-width: 120px; height: 36px; border: 0; border-radius: 8px; background: var(--amber); color: var(--amber-ink); font-weight: 600; cursor: pointer; }
+.removed-screen .btn-accent { min-width: 120px; min-height: 36px; height: auto; padding: 0 var(--control-pad-x); border: 0; border-radius: var(--control-radius); background: var(--amber); color: var(--amber-ink); font-weight: 600; cursor: pointer; }
 
 @media (max-width: 720px) {
   #settings-editor .roles-editor { grid-template-columns: minmax(0, 1fr); }
@@ -264,23 +265,24 @@ body.is-moving-member:has(.occupant-ghost.is-refused) .live-room.drop-over * { c
   .member-list li.has-tools { grid-template-columns: 32px minmax(0, 1fr) auto; }
   .member-list li.has-tools .member-tools { grid-column: 2 / -1; }
 }
-body[data-layout="phone"] .ovr-opt, body[data-layout="phone"] .role-row, body[data-layout="phone"] .vinvite-row, body[data-layout="phone"] .mgmt-check { min-height: var(--tap); }
+body[data-layout="phone"] :is(.ovr-opt, .ovr-grid > .btn, .vinvite-link .btn, .mgmt-form .dialog-actions button, .removed-screen .btn-accent, .role-row, .vinvite-row, .mgmt-check) { min-height: var(--tap); }
 
 /* Settings applies grid labels, full-width inputs and padded buttons to everything
    inside #settings-editor; the role editor and member tools need their own layout. */
 #settings-editor .roles-editor .mgmt-switch { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-6); }
-#settings-editor .roles-editor .role-title-row input[type=color] { flex: none; width: 34px; min-height: 30px; height: 30px; padding: 2px; border-radius: var(--r-md); }
+#settings-editor .roles-editor .role-title-row input[type=color] { flex: none; width: 34px; min-height: 34px; height: 34px; padding: var(--sp-1); border-radius: var(--control-radius); }
 #settings-editor .roles-editor .role-title-row input:not([type=color]) { flex: 1; width: auto; }
-#settings-editor .roles-editor .role-create { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); }
-#settings-editor .roles-editor .role-create button { justify-self: stretch; display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-2); }
+#settings-editor .roles-editor .role-create { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--action-gap); }
+#settings-editor .roles-editor .role-create button { justify-self: stretch; display: inline-flex; align-items: center; justify-content: center; gap: var(--control-gap); }
 #settings-editor .roles-editor .role-create button[type=submit] { background: var(--amber); color: var(--amber-ink); border-color: transparent; font-weight: 600; }
 #settings-editor .roles-editor .role-create button:disabled { background: var(--bg3); color: var(--fg3); border-color: var(--line2); }
 #settings-editor .roles-editor .role-swatch { width: 20px; height: 20px; min-height: 0; padding: 0; border-radius: 50%; background: var(--swatch, transparent); }
 #settings-editor .roles-editor .role-swatch.is-none { background: var(--bg1) linear-gradient(135deg, transparent 45%, var(--red) 45% 55%, transparent 55%); }
 #settings-editor .roles-editor .role-chip-x { width: 18px; height: 18px; min-height: 0; padding: 0; border: 0; border-radius: 50%; background: none; }
 #settings-editor .roles-editor .role-add select { flex: 1; width: auto; }
-#settings-editor .member-tools button { min-height: 28px; padding: var(--sp-2) var(--sp-4); }
+#settings-editor .member-tools button { height: var(--ctl-h); min-height: var(--ctl-h); padding: 0 var(--control-pad-x); }
 /* A phone: 44 px hit areas, the colour still a 20 px dot in the middle. */
+body[data-layout="phone"] #settings-editor .member-tools button { height: var(--tap); min-height: var(--tap); }
 body[data-layout="phone"] #settings-editor .roles-editor .role-swatch { position: relative; width: var(--tap); height: var(--tap); border: 0; background: none; }
 body[data-layout="phone"] #settings-editor .roles-editor .role-swatch::before { content: ""; position: absolute; inset: 12px; border: 1px solid var(--line2); border-radius: 50%; background: var(--swatch, transparent); }
 body[data-layout="phone"] #settings-editor .roles-editor .role-swatch.is-none::before { background: var(--bg1) linear-gradient(135deg, transparent 45%, var(--red) 45% 55%, transparent 55%); }
@@ -289,7 +291,7 @@ body[data-layout="phone"] #settings-editor .roles-editor .role-swatch[aria-press
 body[data-layout="phone"] #settings-editor .roles-editor .role-swatches { gap: 0; }
 body[data-layout="phone"] #settings-editor .roles-editor .role-chip-x { width: var(--tap); height: var(--tap); min-height: var(--tap); }
 body[data-layout="phone"] #settings-editor .roles-editor .role-title-row input[type=color] { width: var(--tap); height: var(--tap); min-height: var(--tap); }
-.menu-popover .menu-note { padding: 6px 12px 8px; max-width: 26ch; border-bottom: 1px solid var(--line, currentColor); }
+.menu-popover .menu-note { padding: var(--sp-3) var(--control-pad-x) var(--sp-4); max-width: 26ch; border-bottom: 1px solid var(--line, currentColor); }
 /* Unread indicator on a voice channel with a pending voice invite. */
 #channels [data-id].has-voice-invite { position: relative; }
 #channels [data-id].has-voice-invite::after { content: ""; position: absolute; right: 8px; top: 50%; width: 7px; height: 7px; margin-top: -3.5px; border-radius: 50%; background: var(--amber); pointer-events: none; }
