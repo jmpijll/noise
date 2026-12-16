@@ -31,15 +31,19 @@ export function nativeCodecs(media) {
 // the actual controls and clip against scrolling ancestors in client pixels.
 export function panelLayout(video) {
   const visible = el => el.checkVisibility({opacityProperty:true,visibilityProperty:true});
+  const fullscreen = document.fullscreenElement;
   if (document.hidden || !video.isConnected || !visible(video) ||
-      (document.fullscreenElement && !document.fullscreenElement.contains(video))) return null;
+      (fullscreen && !fullscreen.contains(video))) return null;
   const picture = video.parentElement;
   const scale = window.devicePixelRatio || 1;
   const edges = ({left,top,right,bottom}) => [Math.floor(left*scale), Math.floor(top*scale),
     Math.ceil(right*scale), Math.ceil(bottom*scale)];
   const rect = edges(video.getBoundingClientRect());
   let [x,y,r,b] = rect;
-  for (let box = picture; box; box = box.parentElement) {
+  // Fullscreen moves the element into the top layer. Its DOM ancestors
+  // still report their old room bounds but no longer clip the picture.
+  const stop = fullscreen?.parentElement;
+  for (let box = picture; box && box !== stop; box = box.parentElement) {
     const css = getComputedStyle(box);
     if (css.visibility === 'hidden' || css.opacity === '0') return null;
     const [l,t,a,z] = edges(box.getBoundingClientRect());
@@ -49,9 +53,10 @@ export function panelLayout(video) {
   if (r <= x || b <= y) return null;
   const holes = [];
   const overlays = document.querySelectorAll('dialog[open], :popover-open, [role="menu"], [role="dialog"], .stream-toast, .tooltip, .context-menu, .sharing-menu, .stream-sheet, #settings-toast, .drawer, [role="alert"]');
-  for (const item of new Set([...picture.children,...overlays])) {
+  for (const item of new Set([...(fullscreen === video || !picture ? [] : picture.children),...overlays])) {
     if (item === video || item.contains(video) || !visible(item)) continue;
     if (item.matches('dialog:modal')) return null;
+    if (fullscreen && !fullscreen.contains(item) && !item.closest(':popover-open')) continue;
     const [l,t,a,z] = edges(item.getBoundingClientRect());
     if (l < r && t < b && a > x && z > y) holes.push([l,t,a,z]);
   }

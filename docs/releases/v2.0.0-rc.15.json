@@ -1,0 +1,12 @@
+{
+  "label": "RC15   /   PUBLIC PLAYTEST",
+  "headline": "See the whole stream.",
+  "cards": [
+    ["WINDOWS", "Fullscreen without the crop", "The video now uses the full player area. Going back to the channel restores the original tile bounds."],
+    ["SHARING", "Slow frames", "A frame that takes longer to encode gets a brief chance to reach viewers before Noise discards it."],
+    ["BITRATE", "Recovery", "Noise can return faster to a rate the connection recently sustained."],
+    ["NETWORK", "Missed frames", "At 30 fps, Noise reacts more reliably when frames repeatedly arrive late."],
+    ["SERVER HEALTH", "Fresh or repeated?", "See when a Windows stream repeats an old picture, how long encoding took and what triggered bitrate cuts."],
+    ["DIAGNOSTICS", "Capture status", "Reports can tell the server owner if the shared app is minimized. They omit window titles."]
+  ]
+}

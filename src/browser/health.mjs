@@ -224,6 +224,30 @@ export function clientQualityRows(samples, now) {
     for (const type of ['encode','decode']) {
       if (m[type + '_us'] != null) text.push(type + ' ' + nf(m[type + '_us'] / 1000, 1) + ' ms');
     }
+    if (s.path === 'nvenc' && s.pipeline) {
+      const p = s.pipeline, f = p.peak;
+      const ms = us => nf(us / 1000, 1) + ' ms';
+      text.push(p.fresh + ' fresh, ' + p.repeats + ' repeated');
+      if (p.fresh || p.repeats) text.push('last capture ' + ms(p.capture_age_ms * 1000) + ' before sample');
+      if (p.minimized) text.push('shared window minimized');
+      if (p.queue_cuts) text.push(p.queue_cuts + ' cuts for rising or sustained delay');
+      if (p.miss_cuts) text.push(p.miss_cuts + ' cuts for late or failed sends');
+      if (p.rollbacks) text.push(p.rollbacks + ' rate probe rollbacks');
+      if (p.drains) text.push(p.drains + ' temporary queue drains');
+      if (f) text.push('slowest frame ' + ms(f.total_us) + ' (rate setup ' + ms(f.rate_us) +
+        ', GPU input ' + ms(f.input_us) + ', NVENC submit ' + ms(f.submit_us) +
+        ', output wait ' + ms(f.output_us) + ')');
+      if (p.skipped) text.push(p.skipped + ' skipped slots');
+      if (p.expired) text.push(p.expired + ' expired before send');
+      if (p.short) text.push(p.short + ' missed with short budget');
+      if (p.failed) text.push(p.failed + ' failed sends');
+      if (p.late) text.push(p.late + ' late confirmations');
+      text.push(p.delivered + ' confirmed in ' + nf(p.span_ms / 1000, 1) + ' s');
+      text.push('peak send queue ' + ms(p.max_queue_us));
+      if (p.delivered) text.push('slowest ACK ' + ms(p.max_ack_us));
+      text.push('peak QUIC RTT ' + p.rtt_ms + ' ms');
+      text.push('QUIC packets sent ' + p.sent_packets + ', declared lost ' + p.lost_packets);
+    }
     add(m.rtt_ms, 'RTT ', ' ms');
     if (m.loss_bp != null) text.push((s.path === 'browser' ? 'uplink loss ' : 'loss ') + m.loss_bp / 100 + '%');
     if (m.max_loss_bp > 0) text.push('peak uplink loss ' + m.max_loss_bp / 100 + '%');

@@ -108,6 +108,30 @@ function addGameMetrics(m, before, now) {
   if (count > 0) add('game_buffer_ms', delta('delay') * 1000 / count);
 }
 
+// Sum disjoint helper intervals. Retain one actual slow frame, never
+// combine stage peaks from different pictures or forward raw helper data.
+const pipelineSums = ['span_ms','fresh','repeats','skipped','expired','short','failed','late','delivered',
+  'sent_packets','lost_packets','queue_cuts','miss_cuts','rollbacks','drains'];
+const pipelineMax = ['max_queue_us','max_ack_us','rtt_ms'];
+const stages = ['rate_us','input_us','submit_us','output_us'];
+function mergePipeline(prev, p) {
+  const valid = value => Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+  if (!p || ![...pipelineSums,...pipelineMax].every(k => valid(p[k])) ||
+      !p.span_ms || !valid(p.capture_age_ms) || p.late > p.delivered) return null;
+  const next = {capture_age_ms:p.capture_age_ms};
+  if (typeof p.minimized === 'boolean') next.minimized = p.minimized;
+  for (const k of pipelineSums) next[k] = Math.min(0xffffffff, (prev?.[k] ?? 0) + p[k]);
+  for (const k of pipelineMax) next[k] = Math.max(prev?.[k] ?? 0, p[k]);
+  const frame = p.peak;
+  if (frame && valid(frame.total_us) && stages.every(k => valid(frame[k])) &&
+      stages.reduce((sum,k) => sum + frame[k], 0) <= frame.total_us &&
+      frame.total_us > (prev?.peak?.total_us ?? -1)) {
+    next.peak = {total_us:frame.total_us};
+    for (const k of stages) next.peak[k] = frame[k];
+  } else if (prev?.peak) next.peak = prev.peak;
+  return next;
+}
+
 export function qualityReporter(store, enabled, clock = () => performance.now(), online = () => true,
     gamePeer = () => null) {
   let legs = new WeakMap();
@@ -151,12 +175,14 @@ export function qualityReporter(store, enabled, clock = () => performance.now(),
     } else history.gaps = null;
     // A replacement may be sending before the matching settings are
     // committed. Mark that reading seen, but never mix the two generations.
+    if (!room.pipelineReports || !sending || !leg.nativeReady || leg.switching) history.pipeline = null;
     if (!fresh || (sending && leg.switching)) return;
     // Keep the cadence, but never mix pressure across counter resets,
     // deliberate switches, long pauses or an expired reporting window.
     // Visible frame callbacks have an independent clock across RTP resets.
     const dt = measurement.intervalMs;
     if ((dt === 0 && history.last != null) || dt >= 4000 || now - history.last > 5000) {
+      history.pipeline = null;
       history.min = history.max = history.peakDelay = history.peakLoss = null;
     }
     if (dt != null && (dt < 500 || dt >= 4000) && !measurement.sustainedFreeze) return;
@@ -167,6 +193,8 @@ export function qualityReporter(store, enabled, clock = () => performance.now(),
         (leg.sampleWindow.at(-1)?.dtMs ?? 0) < 500) return;
     history.last = now;
     const sample = qualitySample(measurement, sending ? leg : null);
+    if (room.pipelineReports && sample.path === 'nvenc')
+      history.pipeline = mergePipeline(history.pipeline, measurement.pipeline);
     if (watch != null) sample.watch_id = watch;
     const m = sample.metrics;
     // A one-second send queue spike can disappear before the next report.
@@ -208,6 +236,8 @@ export function qualityReporter(store, enabled, clock = () => performance.now(),
       gaps.peak = 0;
     }
     history.min = history.max = history.peakDelay = history.peakLoss = null;
+    if (history.pipeline) sample.pipeline = history.pipeline;
+    history.pipeline = null;
     history.next = now + 5000;
     // Neither a timeout nor a refused report should interfere with playback.
     const abort = new AbortController();

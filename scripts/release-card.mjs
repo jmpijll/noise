@@ -22,6 +22,12 @@ const art = [
   '<rect x="6" y="9" width="51" height="46" rx="8"/><path d="M22 10V54 M31 22H47 M31 32H41 M31 42H47"/>',
   '<path d="M6 17H35 M45 17H58 M6 32H19 M29 32H58 M6 47H35 M45 47H58"/><circle cx="40" cy="17" r="5"/><circle cx="24" cy="32" r="5"/><circle cx="40" cy="47" r="5"/>'
 ];
+if (tag === 'v2.0.0-rc.15') {
+  art[0] = '<path d="M7 23V9H22 M44 9H59V23 M59 41V55H44 M22 55H7V41"/><path d="M27 21L44 32L27 43Z"/>';
+  art[1] = '<circle cx="32" cy="33" r="24"/><path d="M32 17V33L43 39"/>';
+  art[2] = '<path d="M7 49L22 34L32 44L57 16 M39 16H57V34"/>';
+  art[3] = '<path d="M8 32H20L28 10L38 53L46 32H58"/>';
+}
 if (compact) {
   art[0] = '<rect x="4" y="8" width="56" height="46" rx="8"/><rect x="17" y="19" width="30" height="24" rx="4"/><path d="M25 35H39"/>';
   art[1] = '<path d="M32 6V40M18 27L32 41L46 27M8 40V50Q8 56 14 56H50Q56 56 56 50V40"/>';

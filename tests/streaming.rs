@@ -753,6 +753,7 @@ async fn stream_quality_reports_are_bound_to_live_media_and_visible_only_in_owne
         assert_eq!(own["stream_quality_pressure"], true);
         assert_eq!(own["stream_quality_gaps"], true);
         assert_eq!(own["stream_quality_loss_peak"], true);
+        assert_eq!(own["stream_quality_pipeline"], true);
         assert_eq!(own["stream_quality_game"], true);
         let generation = root(&own, 21)["generation"].as_u64().unwrap();
         let report = |path, id| json!({"op":"report_quality","channel":VOICE,"track":21,"generation":id,
@@ -761,8 +762,22 @@ async fn stream_quality_reports_are_bound_to_live_media_and_visible_only_in_owne
         let watch = rig.watch(&viewer, VOICE, &[21]).await?;
         denied(&rig.streaming(&viewer, report("browser", generation)).await?, "forbidden");
         denied(&rig.streaming(&sender, report("nvenc", generation + 1)).await?, "forbidden");
+        let pipeline = json!({"span_ms":5012,"fresh":90,"repeats":11,"capture_age_ms":150,"minimized":false,
+            "skipped":42,"expired":2,"short":1,"failed":0,
+            "late":1,"delivered":98,"max_queue_us":5300,"max_ack_us":22000,"rtt_ms":12,
+            "sent_packets":901,"lost_packets":2,
+            "queue_cuts":0,"miss_cuts":1,"rollbacks":0,"drains":2,
+            "peak":{"total_us":211000,"rate_us":100,"input_us":200000,"submit_us":800,"output_us":10000}});
+        let mut native = report("nvenc", generation);
+        native["sample"]["pipeline"] = pipeline.clone();
+        let mut wrong = report("viewer", generation);
+        wrong["sample"]["pipeline"] = pipeline.clone();
+        denied(&rig.streaming(&viewer, wrong).await?, "invalid_request");
+        let mut impossible = native.clone();
+        impossible["sample"]["pipeline"]["peak"]["total_us"] = json!(1000);
+        denied(&rig.streaming(&sender, impossible).await?, "invalid_request");
         for _ in 0..2 {
-            ok(rig.streaming(&sender, report("nvenc", generation)).await?);
+            ok(rig.streaming(&sender, native.clone()).await?);
             ok(rig.streaming(&viewer, report("viewer", generation)).await?);
         }
         let mut bad = report("viewer", generation);
@@ -798,6 +813,7 @@ async fn stream_quality_reports_are_bound_to_live_media_and_visible_only_in_owne
         let samples = health["video"]["client_samples"].as_array().context("missing client samples")?;
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0]["path"], "nvenc");
+        assert_eq!(samples[0]["pipeline"], pipeline);
         assert_eq!(samples[1]["path"], "viewer");
         assert_eq!(samples[1]["metrics"]["fps"], 24);
         assert_ne!(samples[0]["leg"], samples[1]["leg"]);

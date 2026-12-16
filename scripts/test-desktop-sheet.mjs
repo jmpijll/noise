@@ -479,6 +479,135 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
         starts:[...codecs.map((c,i)=>[21+i,c,33+i]),[25,'vp9',37]], stops:6,browsers:[1,1],positioned:true,remaining:0});
     });
 
+    await t.test('panelLayout stops clipping above the fullscreen root and restores clipping on exit', async () => {
+      const setup = await run(`
+        const { panelLayout } = await import('/native-watch.mjs');
+        window.__fsPanelLayout = panelLayout;
+        const style = document.createElement('style');
+        style.id = 'fs-layout-style';
+        style.textContent = \`
+          #fs-stage { position:fixed; left:345px; top:66px; width:800px; height:700px; overflow:hidden; }
+          #fs-figure { position:relative; width:900px; height:760px; margin:0; overflow:hidden; }
+          #fs-figure:fullscreen { width:100%; height:100%; }
+          #fs-picture { position:relative; width:100%; height:100%; overflow:hidden; }
+          #fs-video { position:absolute; inset:0; width:100%; height:100%; display:block; }
+          #fs-video:fullscreen { position:fixed; inset:0; width:100%; height:100%; }
+          #fs-controls { position:absolute; right:12px; bottom:12px; width:120px; height:28px; }
+          #fs-popover { position:fixed; left:20px; top:20px; width:120px; height:80px; margin:0; padding:0; border:0; }
+          #fs-bg-toast { position:fixed; left:40px; top:820px; width:200px; height:40px; }
+          #fs-other { position:fixed; left:0; top:0; width:100px; height:100px; }
+        \`;
+        document.head.append(style);
+        const stage = document.createElement('div'); stage.id = 'fs-stage';
+        const figure = document.createElement('figure'); figure.id = 'fs-figure';
+        const picture = document.createElement('div'); picture.id = 'fs-picture';
+        const video = document.createElement('video'); video.id = 'fs-video';
+        const controls = document.createElement('div'); controls.id = 'fs-controls';
+        picture.append(video, controls);
+        figure.append(picture);
+        stage.append(figure);
+        const popover = document.createElement('div'); popover.id = 'fs-popover'; popover.popover = 'auto'; popover.setAttribute('role', 'menu');
+        const bgToast = document.createElement('div'); bgToast.id = 'fs-bg-toast'; bgToast.className = 'stream-toast';
+        const modal = document.createElement('dialog'); modal.id = 'fs-modal';
+        const other = document.createElement('div'); other.id = 'fs-other';
+        document.body.append(stage, popover, bgToast, modal, other);
+        return {
+          before: panelLayout(video),
+          stageRect: [stage.getBoundingClientRect().left, stage.getBoundingClientRect().top,
+            stage.getBoundingClientRect().right, stage.getBoundingClientRect().bottom],
+        };
+      `);
+      try {
+        assert.deepEqual(setup.stageRect, [345, 66, 1145, 766]);
+        assert.deepEqual(setup.before.rect, [345, 66, 1245, 826]);
+        assert.deepEqual(setup.before.clip, [345, 66, 1145, 766]);
+
+        const inFigureFs = await run(`
+          const figure = document.getElementById('fs-figure');
+          const picture = document.getElementById('fs-picture');
+          const video = document.getElementById('fs-video');
+          const popover = document.getElementById('fs-popover');
+          const modal = document.getElementById('fs-modal');
+          const panelLayout = window.__fsPanelLayout;
+          await figure.requestFullscreen();
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const active = document.fullscreenElement === figure;
+          const base = panelLayout(video);
+          popover.showPopover();
+          const withPopover = panelLayout(video);
+          popover.hidePopover();
+          modal.showModal();
+          const withModal = panelLayout(video);
+          modal.close();
+          // Child overflow inside the fullscreen root still clips the video.
+          picture.style.cssText = 'position:absolute; left:40px; top:30px; width:1000px; height:700px; overflow:hidden;';
+          video.style.cssText = 'position:absolute; left:0; top:0; width:1280px; height:900px; display:block;';
+          const childClipped = panelLayout(video);
+          // The fullscreen root itself still clips a video that overflows it.
+          picture.style.cssText = 'position:relative; width:100%; height:100%; overflow:visible;';
+          video.style.cssText = 'position:absolute; left:-50px; top:-20px; width:1380px; height:940px; display:block;';
+          const rootClipped = panelLayout(video);
+          picture.style.cssText = '';
+          video.style.cssText = '';
+          return { active, base, withPopover, withModal, childClipped, rootClipped };
+        `);
+        assert.equal(inFigureFs.active, true, 'real figure.requestFullscreen() should enter fullscreen');
+        assert.deepEqual(inFigureFs.base.rect, [0, 0, 1280, 900]);
+        assert.deepEqual(inFigureFs.base.clip, [0, 0, 1280, 900]);
+        assert.deepEqual(inFigureFs.base.holes, [[1148, 860, 1268, 888]]);
+        assert.deepEqual(inFigureFs.withPopover.holes, [[1148, 860, 1268, 888], [20, 20, 140, 100]]);
+        assert.equal(inFigureFs.withModal, null);
+        assert.deepEqual(inFigureFs.childClipped.clip, [40, 30, 1040, 730]);
+        assert.deepEqual(inFigureFs.rootClipped.rect, [-50, -20, 1330, 920]);
+        assert.deepEqual(inFigureFs.rootClipped.clip, [0, 0, 1280, 900]);
+
+        const afterExit = await run(`
+          const video = document.getElementById('fs-video');
+          await document.exitFullscreen();
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return { exited: document.fullscreenElement === null, layout: window.__fsPanelLayout(video) };
+        `);
+        assert.equal(afterExit.exited, true);
+        assert.deepEqual(afterExit.layout.rect, [345, 66, 1245, 826]);
+        assert.deepEqual(afterExit.layout.clip, [345, 66, 1145, 766]);
+
+        const videoFs = await run(`
+          const video = document.getElementById('fs-video');
+          await video.requestFullscreen();
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const active = document.fullscreenElement === video;
+          const layout = window.__fsPanelLayout(video);
+          await document.exitFullscreen();
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return { active, layout };
+        `);
+        assert.equal(videoFs.active, true, 'real video.requestFullscreen() should enter fullscreen');
+        assert.deepEqual(videoFs.layout, { rect: [0, 0, 1280, 900], clip: [0, 0, 1280, 900], holes: [] });
+
+        const unrelatedFs = await run(`
+          const other = document.getElementById('fs-other');
+          const video = document.getElementById('fs-video');
+          await other.requestFullscreen();
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const active = document.fullscreenElement === other;
+          const layout = window.__fsPanelLayout(video);
+          await document.exitFullscreen();
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          return { active, layout };
+        `);
+        assert.equal(unrelatedFs.active, true, 'real other.requestFullscreen() should enter fullscreen');
+        assert.equal(unrelatedFs.layout, null);
+      } finally {
+        await run(`
+          if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+          for (const id of ['fs-layout-style', 'fs-stage', 'fs-popover', 'fs-bg-toast', 'fs-modal', 'fs-other']) {
+            document.getElementById(id)?.remove();
+          }
+          delete window.__fsPanelLayout;
+        `);
+      }
+    });
+
     await t.test('syncStillPublisher restarts when browser Change source swaps the video track', async () => {
       const changed = await run(`
         const { RoomMedia } = await import('/room-media.mjs');

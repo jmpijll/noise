@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use quinn::Connection;
+use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -64,11 +65,19 @@ pub async fn send_video_confirmed(
 ) -> Result<bool> {
     let keyframe = video_keyframe(&data);
     let ack_grace = if keyframe.is_some() {
-        connection.rtt().min(std::time::Duration::from_millis(25))
+        video_ack_grace(connection.rtt(), deadline.saturating_duration_since(Instant::now()))
     } else {
         std::time::Duration::ZERO
     };
     send_inner(connection, data, deadline, keyframe, ack_grace).await
+}
+
+fn video_ack_grace(rtt: Duration, remaining: Duration) -> Duration {
+    // A locally delayed frame may have only a few ms left at submission.
+    // Allow serialization as well as a round trip before resetting a stream
+    // already written. Neither the write deadline nor the 25 ms cap moves.
+    let serialization = Duration::from_millis(10).saturating_sub(remaining);
+    rtt.saturating_add(serialization).min(Duration::from_millis(25))
 }
 
 pub(crate) async fn send_with_hint(
@@ -130,6 +139,15 @@ async fn send_inner(
 mod tests {
     use super::*;
     use crate::rtc::media;
+
+    #[test]
+    fn short_video_budget_allows_serialization_within_existing_ack_cap() {
+        let ms = Duration::from_millis;
+        assert_eq!(video_ack_grace(ms(10), ms(65)), ms(10));
+        assert_eq!(video_ack_grace(ms(10), ms(2)), ms(18));
+        assert_eq!(video_ack_grace(ms(22), ms(1)), ms(25));
+        assert_eq!(video_ack_grace(ms(80), ms(65)), ms(25));
+    }
 
     #[test]
     fn recognizes_only_complete_video_headers_and_valid_calibration_lengths() {

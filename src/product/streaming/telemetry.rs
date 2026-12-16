@@ -139,6 +139,8 @@ pub(crate) struct Sample {
     state: Option<StateCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hardware: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pipeline: Option<crate::share_bridge::NativePipeline>,
     metrics: BTreeMap<Metric, u32>,
 }
 
@@ -263,7 +265,17 @@ impl State {
                         if sample.path == Path::Viewer && total > 0 && dropped <= total => {}
                     _ => return Err(invalid()),
                 }
+                // Reserve the existing overview envelope. A native report
+                // uses 13 common counters plus a fixed, numeric breakdown.
                 if sample.metrics.is_empty()
+                    || sample.pipeline.is_some_and(|p| {
+                        sample.path != Path::Nvenc || sample.metrics.len() > 16
+                            || p.span_ms == 0 || p.late > p.delivered
+                            || p.peak.is_some_and(|peak| {
+                                [peak.rate_us, peak.input_us, peak.submit_us, peak.output_us]
+                                    .into_iter().map(u64::from).sum::<u64>() > u64::from(peak.total_us)
+                            })
+                    })
                     || (sample.path != Path::Viewer
                         && [
                             Metric::MaxCallbackGapMs,
@@ -512,12 +524,34 @@ mod tests {
             browser_reason: Some(BrowserReason::UnsupportedCodec),
             state: Some(StateCode::Bandwidth),
             hardware: Some(false),
+            pipeline: None,
             watch_id: None,
             metrics: metrics
                 .into_iter()
                 .map(|metric| (metric, metric.limit()))
                 .collect(),
         };
+        // Even the longest 16 metric names plus the native extension
+        // must fit within the all-metrics report used for this bound.
+        let mut native = sample.clone();
+        native.path = Path::Nvenc;
+        native.browser_reason = None;
+        let mut fields: Vec<_> = native.metrics.into_iter().collect();
+        fields.sort_by_cached_key(|pair| std::cmp::Reverse(serde_json::to_vec(pair).unwrap().len()));
+        native.metrics = fields.into_iter().take(16).collect();
+        let mut pipeline = serde_json::to_value(crate::share_bridge::NativePipeline {
+            peak: Some(Default::default()), ..Default::default()
+        }).unwrap();
+        for value in pipeline.as_object_mut().unwrap().values_mut() {
+            if let Some(peak) = value.as_object_mut() {
+                for stage in peak.values_mut() { *stage = json!(u32::MAX); }
+            } else {
+                *value = json!(u32::MAX);
+            }
+        }
+        pipeline["minimized"] = json!(false);
+        native.pipeline = Some(serde_json::from_value(pipeline).unwrap());
+        assert!(serde_json::to_vec(&native).unwrap().len() <= serde_json::to_vec(&sample).unwrap().len());
         for i in 0..MAX_SAMPLES + 6 {
             let mut item = entry(5000 * (i / 6) as i64, i % 6);
             item.generation = 4_000_000_000_000_001;

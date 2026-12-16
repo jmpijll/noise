@@ -180,9 +180,10 @@ pub enum Command<S> {
 /// Encoder measurements the worker reports about once a second.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Measured {
+    pub pipeline: Option<crate::share_bridge::NativePipeline>,
     /// Fresh WGC pictures retained, independent of repeated encoded frames.
     pub capture_fps: f64,
-    /// Mean wall time in encode_cached, absent for an idle encoder.
+    /// Mean wall time in rate setup and encode_cached, absent for an idle encoder.
     pub encode_ms: Option<f64>,
     /// Encoded pictures per second over the last window.
     pub fps: f64,
@@ -206,6 +207,9 @@ impl Measured {
             "width": self.width, "height": self.height});
         if let Some(ms) = self.encode_ms {
             line["encodeMs"] = json!((ms * 1000.0).round() / 1000.0);
+        }
+        if let Some(pipeline) = self.pipeline {
+            line["pipeline"] = json!(pipeline);
         }
         if let Some(jpeg) = &self.jpeg {
             line["jpeg"] = json!(jpeg);
@@ -555,6 +559,7 @@ impl FpsMeter {
         }
         let seconds = elapsed.as_secs_f64();
         let rates = Measured {
+            pipeline: None,
             capture_fps: f64::from(self.captures) / seconds,
             encode_ms: (self.frames > 0).then(|| self.encoding.as_secs_f64() * 1000.0 / f64::from(self.frames)),
             fps: f64::from(self.frames) / seconds,
@@ -1161,7 +1166,7 @@ mod tests {
 
     #[test]
     fn metrics_report_measured_output_only() {
-        let idle = Measured { capture_fps: 0.0, encode_ms: None, fps: 0.0, mbps: 0.0, width: 2560, height: 1440, jpeg: None };
+        let idle = Measured { pipeline: None, capture_fps: 0.0, encode_ms: None, fps: 0.0, mbps: 0.0, width: 2560, height: 1440, jpeg: None };
         let line = idle.line(crate::rtc::media::Codec::Av1);
         assert_eq!(line["mbps"], json!(0.0), "never the allocator target");
         assert_eq!(line["fps"], json!(0.0));

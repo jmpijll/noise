@@ -533,9 +533,51 @@ pub enum Effect<K> {
     PickerAction(Value),
 }
 
+/// All times belong to the same slowest picture, never independent maxima.
+/// These are wall times, including any scheduling or driver waits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncodePeak {
+    pub total_us: u32,
+    pub rate_us: u32,
+    pub input_us: u32,
+    pub submit_us: u32,
+    pub output_us: u32,
+}
+
+/// Numeric only. Shared by the helper, the desktop IPC filter and host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePipeline {
+    pub span_ms: u32,
+    pub fresh: u32,
+    pub repeats: u32,
+    pub capture_age_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimized: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peak: Option<EncodePeak>,
+    pub skipped: u32,
+    pub expired: u32,
+    pub short: u32,
+    pub failed: u32,
+    pub late: u32,
+    pub delivered: u32,
+    pub max_queue_us: u32,
+    pub max_ack_us: u32,
+    pub rtt_ms: u32,
+    pub sent_packets: u32,
+    pub lost_packets: u32,
+    pub queue_cuts: u32,
+    pub miss_cuts: u32,
+    pub rollbacks: u32,
+    pub drains: u32,
+}
+
 /// Encoder measurements from the helper; unknown values are omitted.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Metrics {
+    pub pipeline: Option<NativePipeline>,
     pub codec: Option<String>,
     pub capture_fps: Option<f64>,
     pub encode_ms: Option<f64>,
@@ -568,6 +610,7 @@ impl Metrics {
                 .filter(|v| v.is_finite() && (0.0..=max).contains(v))
         };
         Self {
+            pipeline: value.get("pipeline").and_then(|v| serde_json::from_value(v.clone()).ok()),
             codec: value
                 .get("codec")
                 .and_then(Value::as_str)
@@ -588,6 +631,9 @@ impl Metrics {
 
     fn to_json(&self) -> Value {
         let mut out = Map::new();
+        if let Some(pipeline) = self.pipeline {
+            out.insert("pipeline".into(), json!(pipeline));
+        }
         if let Some(v) = &self.codec {
             out.insert("codec".into(), json!(v));
         }
@@ -3370,6 +3416,18 @@ mod tests {
         assert_eq!(error["state"], "error");
         assert_eq!(error["retryWithBrowser"], true);
         assert!(error["message"].is_string());
+    }
+
+    #[test]
+    fn pipeline_is_numeric_and_rejects_unexpected_fields_at_the_bridge() {
+        let mut line = json!({"pipeline": NativePipeline {
+            span_ms: 1002, delivered: 11,
+            peak: Some(EncodePeak { total_us: 90000, input_us: 89000, ..Default::default() }),
+            ..Default::default()
+        }});
+        assert_eq!(Metrics::from_json(&line).to_json(), line);
+        line["pipeline"]["peak"]["source"] = json!("private");
+        assert_eq!(Metrics::from_json(&line).to_json(), json!({}));
     }
 
     #[test]

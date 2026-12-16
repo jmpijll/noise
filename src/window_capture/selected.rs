@@ -55,7 +55,7 @@ use super::{
 /// own Go live catalogue (`for_window` / `for_display`, which the app calls
 /// only with the item the user selected there).
 #[derive(Clone)]
-pub struct SelectedSource(GraphicsCaptureItem);
+pub struct SelectedSource(GraphicsCaptureItem, Option<(usize, u32)>);
 
 impl SelectedSource {
     /// Call from the WinRT-initialized UI thread owning `owner` on a Share
@@ -78,7 +78,7 @@ impl SelectedSource {
             let result = operation.await;
             drop(picker);
             match result {
-                Ok(item) => Ok(Some(Self(item))),
+                Ok(item) => Ok(Some(Self(item, None))),
                 // windows-core projects a successful null interface as Error::empty().
                 Err(e) if e.code().is_ok() || e.code() == windows::Win32::Foundation::E_ABORT => {
                     Ok(None)
@@ -104,7 +104,20 @@ impl SelectedSource {
             "Windows Graphics Capture unavailable"
         );
         let factory = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        Ok(Self(unsafe { factory.CreateForWindow(hwnd)? }))
+        Ok(Self(unsafe { factory.CreateForWindow(hwnd)? }, Some((hwnd.0 as usize, pid))))
+    }
+
+    /// Only the app picker has a known window. Never infer a window from
+    /// a title or from whichever app happens to be in the foreground.
+    #[cfg(feature = "native-nvidia")]
+    pub(super) fn minimized(&self) -> Option<bool> {
+        let (handle, pid) = self.1?;
+        let hwnd = HWND(handle as *mut _);
+        let mut owner = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            (owner == pid).then(|| windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool())
+        }
     }
 
     /// The display the user selected in the app's catalogue, by its device
@@ -145,7 +158,7 @@ impl SelectedSource {
             "Windows Graphics Capture unavailable"
         );
         let factory = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        Ok(Self(unsafe { factory.CreateForMonitor(monitor)? }))
+        Ok(Self(unsafe { factory.CreateForMonitor(monitor)? }, None))
     }
 
     pub fn display_name(&self) -> Result<String> {
@@ -166,7 +179,7 @@ impl SelectedSource {
     pub(super) fn from_fixture(window: &super::generated::GeneratedWindow) -> Result<Self> {
         use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
         let factory = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        Ok(Self(unsafe { factory.CreateForWindow(window.hwnd())? }))
+        Ok(Self(unsafe { factory.CreateForWindow(window.hwnd())? }, None))
     }
 
     /// Start the selected item on a capture worker. Requests borderless WGC

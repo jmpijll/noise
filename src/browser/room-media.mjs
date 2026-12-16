@@ -1900,6 +1900,7 @@ export class RoomMedia {
       pressureReports:presence.stream_quality_pressure === true,
       gapReports:presence.stream_quality_gaps === true,
       lossPeakReports:presence.stream_quality_loss_peak === true,
+      pipelineReports:presence.stream_quality_pipeline === true,
       gameReports:presence.stream_quality_game === true,
       preview: presence.voice_preview?.version === 1 ? presence.voice_preview : null, channel, name: room.name, tracks: presence.tracks || [], occupants: presence.voice_members ?? presence.members,
       soundboard: soundboardList(presence), members, controls, channelButton: group.querySelector('.voice-channel'),
@@ -1938,6 +1939,7 @@ export class RoomMedia {
     catalog.pressureReports = presence.stream_quality_pressure === true;
     catalog.gapReports = presence.stream_quality_gaps === true;
     catalog.lossPeakReports = presence.stream_quality_loss_peak === true;
+    catalog.pipelineReports = presence.stream_quality_pipeline === true;
     catalog.gameReports = presence.stream_quality_game === true;
     catalog.tracks = presence.tracks || [];
     catalog.occupants = presence.voice_members ?? presence.members;

@@ -385,14 +385,16 @@ async fn run_with(
                     let feedback = auto_upload.then(|| {
                         let mut control = target.lock().unwrap();
                         let rate = control.offered();
-                        if let Some(upload) = &mut control.upload {
-                            upload.submitting(rate, now, sends.len());
+                        if let Some(upload) = &mut control.upload && now < deadline {
+                            upload.submitting_frame(rate, now, sends.len(), packet.len());
                         }
                         (Arc::clone(&target), rate, control.rate)
                     });
                     sends.spawn(async move {
                         let size = packet.len();
+                        let started = Instant::now();
                         let confirmed = frame::send_video_confirmed(&publisher, packet, deadline).await;
+                        let completed = Instant::now();
                         if let Some((state, rate, host_grant)) = feedback {
                             let mut control = state.lock().unwrap();
                             // Like the desktop publisher, never charge an ACK from
@@ -400,7 +402,9 @@ async fn run_with(
                             if rate == control.offered() && host_grant == control.rate
                                 && let Some(upload) = &mut control.upload
                             {
-                                upload.confirmed(rate, now, Instant::now(), size, confirmed.as_ref().ok().copied());
+                                upload.confirmed_with_deadline(
+                                    rate, started, completed, deadline, size, confirmed.as_ref().ok().copied(),
+                                );
                             }
                         }
                         confirmed.map(|_| ())

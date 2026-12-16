@@ -1307,6 +1307,7 @@ pub(super) async fn dispatch(
                             reply["stream_quality_pressure"] = true.into();
                             reply["stream_quality_gaps"] = true.into();
                             reply["stream_quality_loss_peak"] = true.into();
+                            reply["stream_quality_pipeline"] = true.into();
                             reply["stream_quality_game"] = true.into();
                         }
                         // Where the Windows app sends a native share.

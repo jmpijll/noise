@@ -8,6 +8,8 @@ const WINDOW: Duration = Duration::from_millis(32);
 const DOWN_HOLD: Duration = Duration::from_millis(160);
 const UP_HOLD: Duration = Duration::from_millis(550);
 const EARLY_DRAIN: Duration = Duration::from_millis(65);
+const SUBMISSION_HISTORY: usize = 16;
+const CAPACITY_MEMORY: Duration = Duration::from_secs(30);
 
 #[derive(Serialize)]
 struct Adjustment {
@@ -21,7 +23,17 @@ struct Adjustment {
     drain_ms: u64,
 }
 
+/// Decisions made since the last native diagnostic sample.
+#[derive(Default)]
+pub struct UplinkDecisions {
+    pub queue_cuts: u32,
+    pub miss_cuts: u32,
+    pub rollbacks: u32,
+    pub drains: u32,
+}
+
 pub struct Uplink {
+    decisions: UplinkDecisions,
     first: Option<Instant>,
     window: Option<Instant>,
     previous_grant: u32,
@@ -42,7 +54,8 @@ pub struct Uplink {
     late_or_failed: usize,
     adjustments: std::collections::VecDeque<Adjustment>,
     previous_adjustments: u64,
-    submitted: std::collections::VecDeque<Instant>,
+    submitted: std::collections::VecDeque<(Instant, usize)>,
+    recent_capacity: Option<(Instant, u32)>,
     last_early_drain: Option<Instant>,
     early_drains: u32,
 }
@@ -50,6 +63,7 @@ pub struct Uplink {
 impl Default for Uplink {
     fn default() -> Self {
         Self {
+            decisions: UplinkDecisions::default(),
             first: None,
             window: None,
             previous_grant: 0,
@@ -70,7 +84,8 @@ impl Default for Uplink {
             late_or_failed: 0,
             adjustments: Default::default(),
             previous_adjustments: 0,
-            submitted: std::collections::VecDeque::with_capacity(16),
+            submitted: std::collections::VecDeque::with_capacity(SUBMISSION_HISTORY),
+            recent_capacity: None,
             last_early_drain: None,
             early_drains: 0,
         }
@@ -78,6 +93,10 @@ impl Default for Uplink {
 }
 
 impl Uplink {
+    pub fn take_decisions(&mut self) -> UplinkDecisions {
+        std::mem::take(&mut self.decisions)
+    }
+
     pub fn effective(&self, host: u32) -> u32 {
         self.effective_at(host, Instant::now())
     }
@@ -103,6 +122,10 @@ impl Uplink {
     }
 
     pub fn submitting(&mut self, grant: u32, now: Instant, outstanding: usize) {
+        self.submitting_frame(grant, now, outstanding, 0);
+    }
+
+    pub fn submitting_frame(&mut self, grant: u32, now: Instant, outstanding: usize, bytes: usize) {
         // Even with reordered ACKs, at least one outstanding frame was sent
         // no later than the Nth most recent submission. This can reveal a
         // growing queue before a slow frame returns its confirmation.
@@ -111,7 +134,7 @@ impl Uplink {
             .len()
             .checked_sub(outstanding)
             .and_then(|i| self.submitted.get(i));
-        let overdue = oldest.is_some_and(|t| {
+        let overdue = oldest.is_some_and(|(t, _)| {
             now.duration_since(*t).as_micros() > u128::from(self.floor_us.saturating_add(6_000))
         });
         if outstanding >= 3
@@ -132,11 +155,60 @@ impl Uplink {
             self.drain = Some((now + EARLY_DRAIN, rate));
             self.last_early_drain = Some(now);
             self.early_drains += 1;
+            self.decisions.drains = self.decisions.drains.saturating_add(1);
         }
-        if self.submitted.len() == 16 {
+        if self.submitted.len() == SUBMISSION_HISTORY {
             self.submitted.pop_front();
         }
-        self.submitted.push_back(now);
+        self.submitted.push_back((now, bytes));
+    }
+
+    // A grant is a maximum. During quiet or slow capture a steady delay
+    // above the tiny-frame minimum need not mean that bytes are backing up.
+    // Use a full history so a single thin frame cannot suppress a cut.
+    fn submitted_kbps(&self) -> Option<u32> {
+        let samples = &self.submitted;
+        if samples.len() < SUBMISSION_HISTORY || samples.iter().any(|(_, size)| *size == 0) {
+            return None;
+        }
+        let elapsed = samples.back()?.0.duration_since(samples.front()?.0);
+        if elapsed < Duration::from_millis(100) || elapsed > Duration::from_secs(1) {
+            return None;
+        }
+        let bytes: u64 = samples.iter().skip(1).map(|(_, size)| *size as u64).sum();
+        Some((bytes.saturating_mul(8_000) / elapsed.as_micros() as u64).min(u32::MAX as u64) as u32)
+    }
+
+    pub fn short_budget(&self, budget: Duration) -> bool {
+        budget < self.normal_ack()
+    }
+
+    fn normal_ack(&self) -> Duration {
+        let floor = if self.floor_us == u64::MAX { 0 } else { self.floor_us };
+        Duration::from_micros(floor.saturating_add(10_000)).min(Duration::from_millis(40))
+    }
+
+    /// The capture deadline also includes time spent *before* QUIC. A miss
+    /// with less time left than a normal ACK is not evidence of link loss.
+    /// Keep successful timings so a genuinely growing queue is still visible.
+    pub fn confirmed_with_deadline(
+        &mut self,
+        grant: u32,
+        start: Instant,
+        now: Instant,
+        deadline: Instant,
+        bytes: usize,
+        result: Option<bool>,
+    ) {
+        if start >= deadline {
+            return;
+        }
+        let short = self.short_budget(deadline.duration_since(start));
+        if short && result.is_none() {
+            return;
+        }
+        let result = result.map(|late| late && (!short || now.duration_since(start) > self.normal_ack()));
+        self.confirmed(grant, start, now, bytes, result);
     }
 
     pub fn confirmed(
@@ -165,6 +237,7 @@ impl Uplink {
             self.probe_from = None;
             return;
         }
+        let first_sample = self.delays.is_empty() && self.late_or_failed == 0;
         if result.is_some() {
             let delay = now.duration_since(start).as_micros() as u64;
             self.bytes += bytes as u64;
@@ -190,11 +263,23 @@ impl Uplink {
             self.previous_delay_us = delay;
             self.previous_send = Some(start);
             self.delays.push(delay);
+        } else {
+            // A timeout breaks the consecutive ACK trend. Otherwise a
+            // previous rise keeps closing every 16 ms timeout alone.
+            self.rising_acks = 0;
+            self.previous_send = None;
         }
         self.late_or_failed += usize::from(result != Some(false));
         let elapsed = now.duration_since(window);
         let growing_queue =
             self.rising_acks >= 3 && self.previous_delay_us > self.floor_us.saturating_add(10_000);
+        // At 30 fps every completion can be just past 32 ms. Closing
+        // on a single sample forever prevents both confirmed loss and
+        // sustained ACK delay from being detected. Wait one more sample
+        // at these cadences, without pairing isolated 5 fps stalls.
+        if first_sample && elapsed >= WINDOW && elapsed <= Duration::from_millis(50) {
+            return;
+        }
         if elapsed < WINDOW && !(growing_queue && elapsed >= Duration::from_millis(16)) {
             return;
         }
@@ -218,11 +303,16 @@ impl Uplink {
         });
         self.elevated_window = elevated.then_some(now);
         let confirmed_queue = elevated && (repeated || self.delays.len() >= 3 && excess >= 20_000);
-        let rollback = self.probe_from.filter(|(at, _)| {
+        self.probe_from = self.probe_from.filter(|(at, _)| {
             now.duration_since(*at) < Duration::from_millis(1_200)
-                && (confirmed_queue || growing_queue && elevated)
         });
-        let below_target = u64::from(acked) * 100 < u64::from(current) * 90;
+        let rollback = self.probe_from.filter(|_| confirmed_queue || growing_queue && elevated);
+        let submitted = self.submitted_kbps();
+        let offered = submitted.unwrap_or(current).min(current);
+        // Never discount a growing queue or actual failures. A stable,
+        // higher RTT on lightly offered traffic is the ambiguous case.
+        let target = if growing_queue || self.late_or_failed != 0 { current } else { offered };
+        let below_target = u64::from(acked) * 100 < u64::from(target) * 90;
         let queued = growing_queue && median > self.floor_us.saturating_add(6_000)
             || confirmed_queue && excess > 14_000;
         let congested = self.late_or_failed >= 2 || below_target && queued;
@@ -230,6 +320,19 @@ impl Uplink {
             .last_change
             .map_or(Duration::MAX, |t| now.duration_since(t));
         let mut next = current;
+        // Remember only throughput recently both offered and acknowledged
+        // without queueing. A failed probe invalidates the fast return path.
+        if self.recent_capacity.is_some_and(|(at, _)| now.duration_since(at) >= CAPACITY_MEMORY) {
+            self.recent_capacity = None;
+        }
+        if self.delays.len() >= 2 && excess <= 5_000 && self.late_or_failed == 0
+            && submitted.is_some() && self.probe_from.is_none()
+        {
+            let rate = offered.min(acked);
+            if self.recent_capacity.is_none_or(|(_, previous)| rate >= previous) {
+                self.recent_capacity = Some((now, rate));
+            }
+        }
         // Cold-start service times are unrelated to sustained link capacity.
         if now.duration_since(first) >= Duration::from_millis(500) {
             if let Some((_, previous)) = rollback {
@@ -263,10 +366,27 @@ impl Uplink {
                     .last_pressure
                     .is_none_or(|t| now.duration_since(t) >= UP_HOLD)
             {
-                next = current.saturating_add((current / 12).max(100)).min(grant);
+                let ordinary = current.saturating_add((current / 12).max(100));
+                let recovery = self.recent_capacity.map_or(0, |(_, rate)| {
+                    current.saturating_add(current / 4).min(rate)
+                });
+                next = ordinary.max(recovery).min(grant);
             }
         }
         if next != current {
+            if next < current {
+                let count = if rollback.is_some() {
+                    &mut self.decisions.rollbacks
+                } else if self.late_or_failed >= 2 {
+                    &mut self.decisions.miss_cuts
+                } else {
+                    &mut self.decisions.queue_cuts
+                };
+                *count = count.saturating_add(1);
+            }
+            if next < current && self.probe_from.is_some() {
+                self.recent_capacity = None;
+            }
             self.probe_from = (next > current).then_some((now, current));
             // A new steady bitrate alone can leave several queued frames on the
             // wire. Keep producing references while briefly making room for audio.
@@ -304,6 +424,131 @@ impl Uplink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_capacity_and_lower_host_grants_bound_the_next_probe() {
+        let start = Instant::now() + Duration::from_secs(60);
+        for (age, grant, expected) in [(31, 15_000, 2_166), (1, 15_000, 2_500), (1, 2_200, 2_200)] {
+            let mut path = Uplink {
+                first: Some(start - Duration::from_secs(60)),
+                window: Some(start),
+                previous_grant: grant,
+                ceiling: 2_000,
+                recent_capacity: Some((start - Duration::from_secs(age), 15_000)),
+                ..Uplink::default()
+            };
+            path.confirmed(grant, start + WINDOW / 2, start + WINDOW / 2, 4_000, Some(false));
+            path.confirmed(grant, start + WINDOW, start + WINDOW, 4_000, Some(false));
+            assert_eq!(path.effective_at(grant, start + WINDOW), expected);
+        }
+    }
+
+    #[test]
+    fn rising_acks_cannot_split_a_run_of_sixty_fps_timeouts() {
+        let start = Instant::now() + Duration::from_secs(2);
+        let mut path = Uplink {
+            first: Some(start - Duration::from_secs(1)),
+            previous_grant: 15_000,
+            window: Some(start),
+            rising_acks: 3,
+            previous_delay_us: 45_000,
+            floor_us: 10_000,
+            ..Uplink::default()
+        };
+        for n in 1..=4 {
+            let now = start + Duration::from_millis(n * 17);
+            path.confirmed(15_000, now - Duration::from_millis(75), now, 0, None);
+        }
+        assert_eq!(path.ceiling, 7_500);
+        assert_eq!(path.take_decisions().miss_cuts, 1);
+        assert_eq!(path.take_decisions().miss_cuts, 0);
+    }
+
+    #[test]
+    fn thirty_fps_recognizes_sustained_loss_across_window_boundaries() {
+        let start = Instant::now();
+        for (interval, budget, should_cut) in [(33, 65, true), (34, 65, true), (34, 2, false), (200, 65, false)] {
+            let mut path = Uplink::default();
+            for n in 0..60 {
+                let sent = start + Duration::from_millis(n * interval);
+                let deadline = sent + Duration::from_millis(budget);
+                path.confirmed_with_deadline(15_000, sent, deadline, deadline, 10_000, None);
+            }
+            assert_eq!(path.ceiling < 15_000, should_cut, "{interval} ms, budget {budget}");
+        }
+    }
+
+    #[test]
+    fn short_local_budget_uses_the_measured_ack_floor() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut path = Uplink::default();
+        for n in 0..180 {
+            let sent = start + ms(17 * n);
+            let (budget, ack) = match n {
+                0..60 => (60, Some(false)),
+                60..90 => (10, None),
+                90..120 => (15, Some(true)),
+                _ => (60, None),
+            };
+            path.confirmed_with_deadline(
+                15_000, sent, sent + ms(if budget == 60 && ack.is_none() { 80 } else { 20 }),
+                sent + ms(budget), 4_000, ack,
+            );
+            if n < 120 {
+                assert!(path.adjustments.is_empty());
+            }
+        }
+        assert!(path.ceiling < 15_000);
+    }
+
+    #[test]
+    fn lower_content_rate_with_steady_acks_does_not_imply_a_queue() {
+        let start = Instant::now();
+        let mut path = Uplink::default();
+        for n in 0..240 {
+            let sent = start + Duration::from_millis(17 * n);
+            let delay = Duration::from_millis(if n < 60 { 2 } else { 24 });
+            let size = if n < 60 { 500 } else { 8_000 };
+            path.submitting_frame(15_000, sent, 1, size);
+            path.confirmed(15_000, sent, sent + delay, size, Some(false));
+        }
+        assert!(path.adjustments.is_empty());
+    }
+
+    #[test]
+    fn faster_return_requires_recently_delivered_capacity_and_aborts_on_pressure() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        for sustained_cap in [false, true] {
+            let mut path = Uplink::default();
+            for n in 0..800 {
+                let sent = start + ms(17 * n);
+                let rate = path.effective_at(15_000, sent);
+                let size = (rate * 17 / 8) as usize;
+                let outage = (60..135).contains(&n);
+                let limited = sustained_cap && n >= 135 && rate > 6_000;
+                let ack = (!outage && !limited).then_some(false);
+                path.submitting_frame(15_000, sent, 0, size);
+                path.confirmed(15_000, sent, sent + ms(if ack.is_some() { 5 } else { 75 }), size, ack);
+                if n == 134 {
+                    assert_eq!(path.ceiling, 256);
+                }
+                if n == 725 && !sustained_cap {
+                    assert!(rate >= 12_000, "{rate}");
+                }
+                if limited {
+                    assert!(rate <= 7_500);
+                }
+            }
+            if sustained_cap {
+                assert!(path.ceiling <= 6_500);
+                assert!(path.recent_capacity.is_none_or(|(_, rate)| rate <= 6_000));
+            } else {
+                assert_eq!(path.effective_at(15_000, start + ms(13_600)), 15_000);
+            }
+        }
+    }
 
     #[test]
     fn alternating_delayed_and_prompt_acks_do_not_cut_a_quiet_share() {
@@ -371,6 +616,7 @@ mod tests {
         path.submitting(50_000, now, 4);
         path.submitting(50_000, now + Duration::from_millis(8), 5);
         assert_eq!(path.early_drains, 1);
+        assert_eq!(path.take_decisions().drains, 1);
         assert_eq!(path.effective_at(50_000, now), 12_500);
         assert_eq!(path.effective_at(50_000, now + EARLY_DRAIN), 50_000);
     }
@@ -402,6 +648,9 @@ mod tests {
                 path.confirmed(12_000, t - Duration::from_millis(15), t, 11_000, Some(false));
             }
             assert!(path.ceiling < 12_000);
+            let decisions = path.take_decisions();
+            assert_eq!(decisions.queue_cuts, u32::from(!probing));
+            assert_eq!(decisions.rollbacks, u32::from(probing));
         }
     }
 
@@ -430,6 +679,7 @@ mod tests {
             );
         }
         assert_eq!(path.ceiling, 27_021);
+        assert_eq!(path.take_decisions().rollbacks, 1);
         assert!(path.probe_from.is_none());
     }
 

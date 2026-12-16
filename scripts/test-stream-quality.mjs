@@ -130,6 +130,51 @@ test('native NVENC preserves zeroes and keeps host and peer limits separate',()=
       viewer_kbps:12000,uplink_kbps:30000,target_kbps:0}});
 });
 
+test('native pipeline retains one slow frame, accounts for each fresh interval once and respects host capability', async()=>{
+  const {report, calls, setTime, enable} = fixture();
+  const leg = {...newLeg(), nativeReady:true};
+  const capable = {...room, pipelineReports:true};
+  const peak = {total_us:211000,rate_us:500,input_us:205000,submit_us:1000,output_us:4500};
+  const good = {total_us:12000,rate_us:0,input_us:1500,submit_us:500,output_us:10000};
+  const tick = async (time, frame, to=capable) => {
+    setTime(time);
+    leg.metrics = {fps:frame === peak ? 5 : 60, pipeline:{
+      span_ms:1000, peak:{...frame,private:'never forward'}, title:'never forward',
+      fresh:0, repeats:10, capture_age_ms:time, minimized:true,
+      queue_cuts:0, miss_cuts:1, rollbacks:0, drains:1,
+      expired:1, short:2, failed:0, late:1, delivered:10, skipped:3,
+      max_queue_us:1000, max_ack_us:frame === peak ? 55000 : 10000,
+      rtt_ms:12,sent_packets:300,lost_packets:1,
+    }};
+    report(to,leg,track,true);
+    report(to,leg,track,true);
+    await flush();
+    return calls.at(-1)[1].sample;
+  };
+  assert.equal((await tick(0,good,room)).pipeline,undefined);
+  await tick(1000,peak);
+  const sample = await tick(5000,good);
+  assert.equal(calls.length,2);
+  assert.deepEqual(sample.pipeline,{span_ms:2000,peak,expired:2,short:4,failed:0,late:2,
+    fresh:0,repeats:20,capture_age_ms:5000,minimized:true,
+    queue_cuts:0,miss_cuts:2,rollbacks:0,drains:2,
+    delivered:20,skipped:6,max_queue_us:1000,max_ack_us:55000,rtt_ms:12,sent_packets:600,lost_packets:2});
+  const text = clientQualityRows([{...sample,leg:1,at_ms:5000,codec:'h265'}],5000)[0][1];
+  assert.match(text,/0 fresh, 20 repeated.*shared window minimized/);
+  assert.match(text,/2 cuts for late or failed sends.*2 temporary queue drains/);
+  assert.match(text,/slowest frame 211.*GPU input 205.*output wait 4[.,]5/);
+  assert.match(text,/expired before send.*slowest ACK 55.*QUIC RTT 12 ms.*declared lost 2/);
+  await tick(6000,peak);
+  leg.switching = {};
+  await tick(7000,peak);
+  leg.switching = null;
+  assert.deepEqual((await tick(10000,good)).pipeline.peak,good);
+  assert.equal((await tick(15000,good,room)).pipeline,undefined);
+  enable(false);
+  await tick(20000,peak);
+  assert.equal(calls.length,4);
+});
+
 test('a sample taken during a switch cannot describe the committed settings', async()=>{
   const {report,calls}=fixture();
   const leg={...newLeg(),switching:{id:1}};

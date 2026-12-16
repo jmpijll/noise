@@ -13,7 +13,7 @@ publish = false
 # 2.0.0 upgrades over it). Empty for a final release. The host's version is
 # `version` above.
 [package.metadata.noise]
-desktop_prerelease = "rc.14"
+desktop_prerelease = "rc.15"
 
 [[bin]]
 name = "Noise"

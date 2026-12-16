@@ -27,7 +27,8 @@ use crate::{
         uplink::Uplink,
     },
     control, frame,
-    native_video::encoder::{EncodedRate, EncoderConfig, NativeCodec},
+    native_video::encoder::{EncodeTiming, EncodedRate, EncoderConfig, NativeCodec},
+    share_bridge::{EncodePeak, NativePipeline},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -110,11 +111,73 @@ pub struct ShareReport {
 }
 
 struct Unit {
+    encoded_at: Instant,
     sequence: u8,
     timestamp: u32,
     keyframe: bool,
     bytes: Bytes,
     deadline: Instant,
+}
+
+fn picture_deadline(origin: Instant, encoding: Duration, startup: bool) -> Instant {
+    // At 75+ ms per encode every reference used to expire before submission,
+    // forcing another IDR on every slot. Reserve up to 25 ms for transport
+    // after a slow encode. Only measured encoder work earns extra time, never
+    // time in a queue. Reuse the startup bound without stacking allowances.
+    let extra = if startup {
+        frame::FIRST_KEYFRAME_GRACE
+    } else {
+        encoding.saturating_sub(Duration::from_millis(50)).min(frame::FIRST_KEYFRAME_GRACE)
+    };
+    origin + Duration::from_millis(75) + extra
+}
+
+struct Delivery {
+    encoded_at: Instant,
+    started: Instant,
+    completed: Instant,
+    deadline: Instant,
+    ack: Option<bool>,
+}
+
+impl Delivery {
+    fn record(&self, stats: &mut NativePipeline, path: &Uplink) {
+        stats.max_queue_us = stats.max_queue_us.max(micros(self.started.duration_since(self.encoded_at)));
+        if self.started >= self.deadline {
+            stats.expired += 1;
+        } else if let Some(late) = self.ack {
+            stats.delivered += 1;
+            stats.late += u32::from(late);
+            stats.max_ack_us = stats.max_ack_us.max(micros(self.completed.duration_since(self.started)));
+        } else if path.short_budget(self.deadline.duration_since(self.started)) {
+            stats.short += 1;
+        } else {
+            stats.failed += 1;
+        }
+    }
+
+    fn observe(&self, path: &mut Uplink, grant: u32, bytes: usize) {
+        path.confirmed_with_deadline(
+            grant, self.started, self.completed, self.deadline, bytes, self.ack,
+        );
+    }
+}
+
+fn micros(d: Duration) -> u32 {
+    d.as_micros().min(u32::MAX as u128) as u32
+}
+
+fn record_peak(peak: &mut Option<EncodePeak>, elapsed: Duration, rate: Duration, stages: EncodeTiming) {
+    let total_us = micros(elapsed);
+    if peak.is_none_or(|p| p.total_us < total_us) {
+        *peak = Some(EncodePeak {
+            total_us,
+            rate_us: micros(rate),
+            input_us: stages.upload_us.min(u32::MAX.into()) as u32,
+            submit_us: stages.submit_us.min(u32::MAX.into()) as u32,
+            output_us: stages.bitstream_wait_us.min(u32::MAX.into()) as u32,
+        });
+    }
 }
 
 enum Output {
@@ -296,8 +359,14 @@ impl SelectedSource {
             idr.clone(),
         ));
         let (tx, mut rx) = mpsc::channel(2);
+        // Never block capture on diagnostics or sample QUIC on every frame.
+        let (measurements, mut samples) = mpsc::channel::<live::Measured>(1);
+        let mut delivery_stats = NativePipeline::default();
+        let mut last_path = publisher.connection.stats().path;
+        let mut sample_start = Instant::now();
         let switch_events = live.link.as_ref().map(|l| l.events.clone());
         let worker = Worker {
+            measurements,
             codec: live.codec,
             source: self.clone(),
             color: settings.color,
@@ -374,12 +443,41 @@ impl SelectedSource {
                         status??;
                         bail!("media feedback ended");
                     }
-                    Some(done) = sends.join_next() => {
-                        let (keyframe, started, bytes, ack, submitted_grant) = done?;
-                        if submitted_grant == offered && host_grant == *grant_rx.borrow() {
-                            uplink.confirmed(submitted_grant, started, Instant::now(), bytes, ack);
+                    Some(mut sample) = samples.recv() => {
+                        let now = Instant::now();
+                        let path = publisher.connection.stats().path;
+                        let mut stats = std::mem::take(&mut delivery_stats);
+                        let decisions = uplink.take_decisions();
+                        stats.queue_cuts = decisions.queue_cuts;
+                        stats.miss_cuts = decisions.miss_cuts;
+                        stats.rollbacks = decisions.rollbacks;
+                        stats.drains = decisions.drains;
+                        stats.span_ms = now.duration_since(sample_start).as_millis().min(u32::MAX.into()) as u32;
+                        stats.rtt_ms = path.rtt.as_millis().min(u32::MAX.into()) as u32;
+                        stats.sent_packets = path.sent_packets.saturating_sub(last_path.sent_packets).min(u32::MAX.into()) as u32;
+                        stats.lost_packets = path.lost_packets.saturating_sub(last_path.lost_packets).min(u32::MAX.into()) as u32;
+                        last_path = path;
+                        sample_start = now;
+                        if let Some(local) = sample.pipeline {
+                            stats.peak = local.peak;
+                            stats.skipped = local.skipped;
+                            stats.fresh = local.fresh;
+                            stats.repeats = local.repeats;
+                            stats.capture_age_ms = local.capture_age_ms;
+                            stats.minimized = local.minimized;
                         }
-                        if ack.is_some() {
+                        sample.pipeline = Some(stats);
+                        if let Some(events) = &switch_events {
+                            let _ = events.send(live::Event::Measured(sample));
+                        }
+                    }
+                    Some(done) = sends.join_next() => {
+                        let (keyframe, delivery, bytes, submitted_grant): (bool, Delivery, _, _) = done?;
+                        delivery.record(&mut delivery_stats, &uplink);
+                        if submitted_grant == offered && host_grant == *grant_rx.borrow() {
+                            delivery.observe(&mut uplink, submitted_grant, bytes);
+                        }
+                        if delivery.ack.is_some() {
                             report.frames_sent += 1;
                             report.keyframes_sent += u64::from(keyframe);
                         } else {
@@ -400,17 +498,29 @@ impl SelectedSource {
                             }
                             None => break,
                         };
+                        let now = Instant::now();
+                        if now >= unit.deadline {
+                            delivery_stats.expired += 1;
+                            delivery_stats.max_queue_us = delivery_stats.max_queue_us.max(micros(now.duration_since(unit.encoded_at)));
+                            report.missed_delivery += 1;
+                            idr.store(true, Ordering::Release);
+                            continue;
+                        }
                         if unit.keyframe {
                             recovery.on_keyframe();
                         }
                         let publisher = publisher.clone();
-                        let started = Instant::now();
-                        uplink.submitting(offered, started, sends.len());
+                        let size = unit.bytes.len() + crate::rtc::media::VIDEO_HEADER;
+                        uplink.submitting_frame(offered, now, sends.len(), size);
                         sends.spawn(async move {
-                            let size = unit.bytes.len() + crate::rtc::media::VIDEO_HEADER;
+                            let started = Instant::now();
                             let ack = publisher.send_confirmed(unit.sequence, unit.timestamp,
                                 unit.keyframe, &unit.bytes, unit.deadline).await.ok();
-                            (unit.keyframe, started, size, ack, offered)
+                            let delivery = Delivery {
+                                encoded_at: unit.encoded_at,
+                                started, completed: Instant::now(), deadline: unit.deadline, ack,
+                            };
+                            (unit.keyframe, delivery, size, offered)
                         });
                     }
                 }
@@ -979,6 +1089,7 @@ fn ready_on(ready: &mut Option<tokio::sync::oneshot::Sender<()>>, usable: bool) 
 
 /// Everything the blocking capture worker owns.
 struct Worker {
+    measurements: mpsc::Sender<live::Measured>,
     codec: NativeCodec,
     source: SelectedSource,
     color: CaptureColor,
@@ -1090,6 +1201,8 @@ fn produce(mut w: Worker) -> Result<Rates> {
         let mut undersized = false;
         // A source/size handover must not label previous frames with the new size.
         let mut meter = live::FpsMeter::new(std::time::Instant::now());
+        let mut peak = None;
+        let mut previous_slots = (rates.skipped, rates.fresh, rates.repeats);
         let mut dirty = have_picture;
         let mut preview_dirty = have_picture;
         let mut capture_time_100ns = picture.map_or(0, |p| p.time_100ns);
@@ -1147,8 +1260,19 @@ fn produce(mut w: Worker) -> Result<Rates> {
                     }
                 }
                 // Measurements, about once a second.
-                if let Some(sample) = meter.sample(now, format.width.into(), format.height.into()) {
-                    let _ = link.events.send(live::Event::Measured(sample));
+                if let Some(mut sample) = meter.sample(now, format.width.into(), format.height.into()) {
+                    sample.pipeline = Some(NativePipeline {
+                        peak: peak.take(),
+                        skipped: (rates.skipped - previous_slots.0).min(u32::MAX.into()) as u32,
+                        fresh: (rates.fresh - previous_slots.1).min(u32::MAX.into()) as u32,
+                        repeats: (rates.repeats - previous_slots.2).min(u32::MAX.into()) as u32,
+                        capture_age_ms: now.saturating_duration_since(captured_at.into_std())
+                            .as_millis().min(u32::MAX.into()) as u32,
+                        minimized: preparer.current.minimized(),
+                        ..Default::default()
+                    });
+                    previous_slots = (rates.skipped, rates.fresh, rates.repeats);
+                    let _ = w.measurements.try_send(sample);
                 }
                 // Live changes: prepare beside the running pipeline, switch
                 // on commit.
@@ -1368,24 +1492,27 @@ fn produce(mut w: Worker) -> Result<Rates> {
                 crate::native_video::encoder::cold_reference_kbps(target, fps, clock.next - 1)
             };
             // The encoder budgets per picture at its configured rate.
-            encoder.set_bitrate(encode_kbps.saturating_mul(divisor))?;
             let encoding = std::time::Instant::now();
+            encoder.set_bitrate(encode_kbps.saturating_mul(divisor))?;
+            let rate_time = encoding.elapsed();
             let payload = encoder.encode_cached(force)?;
-            meter.frame(payload.len(), encoding.elapsed());
+            let encoded_at = Instant::now();
+            let elapsed = encoded_at.into_std().saturating_duration_since(encoding);
+            record_peak(&mut peak, elapsed, rate_time, encoder.backend().last_timing());
+            meter.frame(payload.len(), elapsed);
             if encode_kbps == target {
                 encoded_rate.observe(payload.len() + crate::rtc::media::VIDEO_HEADER, fps / divisor);
             }
             let key = encoder.last_keyframe();
             previous_timestamp = Some(timestamp);
-            let deadline = (if dirty && !force { captured_at } else { due })
-                + Duration::from_millis(75)
-                + if (first_after_pause || first_at_size) && key {
-                    frame::FIRST_KEYFRAME_GRACE
-                } else {
-                    Duration::ZERO
-                };
+            let deadline = picture_deadline(
+                if dirty && !force { captured_at } else { due },
+                elapsed,
+                (first_after_pause || first_at_size) && key,
+            );
             ready_on(&mut w.ready, usable_first_unit(key, &payload));
             permit.send(Output::Frame(Unit {
+                encoded_at,
                 sequence,
                 timestamp: timestamp as u32,
                 keyframe: key,
@@ -1422,6 +1549,70 @@ mod browser_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_pipeline_keeps_one_real_frame_and_separates_misses() {
+        let mut peak = None;
+        let ms = Duration::from_millis;
+        for (total, input, output) in [(12, 1000, 10000), (211, 208000, 1700), (80, 2000, 76000)] {
+            record_peak(&mut peak, ms(total), ms(1), EncodeTiming {
+                upload_us: input, bitstream_wait_us: output, submit_us: 200, total_us: 0,
+            });
+        }
+        let p = peak.unwrap();
+        assert_eq!((p.total_us, p.input_us, p.output_us), (211000, 208000, 1700));
+        let mut stats = NativePipeline::default();
+        let start = Instant::now();
+        for (budget, ack) in [(0, None), (2, None), (60, None), (10, Some(true)), (60, Some(false))] {
+            Delivery {
+                encoded_at: start,
+                started: start + ms(3),
+                completed: start + ms(15),
+                deadline: start + ms(3 + budget),
+                ack,
+            }.record(&mut stats, &Uplink::default());
+        }
+        assert_eq!((stats.expired, stats.short, stats.failed, stats.late, stats.delivered), (1, 1, 1, 1, 2));
+        assert_eq!((stats.max_queue_us, stats.max_ack_us), (3000, 12000));
+    }
+
+    #[test]
+    fn slow_local_encode_keeps_a_bounded_delivery_opportunity() {
+        let origin = Instant::now();
+        let ms = Duration::from_millis;
+        // A 5 fps encoder still needs to get a reference to the viewer.
+        // The extra time must never follow a frame through a queue.
+        let deadline = |encode_ms, startup| {
+            picture_deadline(origin, ms(encode_ms), startup)
+        };
+        assert_eq!(deadline(12, false), origin + ms(75));
+        assert_eq!(deadline(12, true), origin + ms(225));
+        assert_eq!(deadline(200, true), origin + ms(225));
+        assert_eq!(deadline(200, false), origin + ms(225));
+        assert!(deadline(211, false) > origin + ms(211));
+        assert!(deadline(300, false) < origin + ms(300));
+    }
+
+    #[test]
+    fn locally_spent_deadlines_do_not_collapse_the_uplink() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        for (budget, ack) in [(0, None), (2, None), (2, Some(true)), (65, None)] {
+            let mut path = Uplink::default();
+            for n in 0..180 {
+                let sent = start + ms(n * 17);
+                let delivery = Delivery {
+                    encoded_at: sent,
+                    started: sent,
+                    completed: sent + ms(if budget == 65 { 80 } else { 5 }),
+                    deadline: sent + ms(budget),
+                    ack,
+                };
+                delivery.observe(&mut path, 15_000, 2_000);
+            }
+            assert_eq!(path.effective(15_000) < 15_000, budget == 65, "{budget} {ack:?}");
+        }
+    }
 
     #[tokio::test]
     async fn manual_cancels_stalled_feedback_and_auto_reconfirms_from_scratch() {
