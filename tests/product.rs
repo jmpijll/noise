@@ -6350,3 +6350,473 @@ async fn typing_events_include_ttl_and_work_across_sessions() -> Result<()> {
     })
     .await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remembered_device_sign_in_expires_on_host_dispatch_and_read_pool() -> Result<()> {
+    bounded(async {
+        let (_temp, host, owner, owner_session) = owned_host(None).await?;
+        ok(owner
+            .call(
+                Some(&owner_session),
+                "account",
+                json!({"op": "upgrade", "username": "host", "password": PASSWORD}),
+            )
+            .await?);
+
+        let plain = ok(owner
+            .call(
+                None,
+                "account",
+                json!({"op": "sign_in", "username": "host", "password": PASSWORD}),
+            )
+            .await?);
+        assert!(plain.get("expires_at").is_none());
+        let plain_token = plain["token"].as_str().context("plain token")?.to_owned();
+
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        let remembered = ok(owner
+            .call(
+                None,
+                "account",
+                json!({
+                    "op": "sign_in",
+                    "username": "host",
+                    "password": PASSWORD,
+                    "remember_device": true,
+                }),
+            )
+            .await?);
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        let rem_token = remembered["token"]
+            .as_str()
+            .context("remembered token")?
+            .to_owned();
+        let expires_at = remembered["expires_at"].as_i64().context("expires_at")?;
+        ensure!(
+            (before + accounts::REMEMBERED_SESSION_TTL..=after + accounts::REMEMBERED_SESSION_TTL)
+                .contains(&expires_at),
+            "expires_at {expires_at} outside expected 7-day window"
+        );
+
+        // Before expiry, remembered token works across read-only pool and event pool.
+        assert_eq!(
+            ok(owner.call(Some(&rem_token), "account", json!({"op": "whoami"})).await?)["username"],
+            "host"
+        );
+        ok(owner
+            .call(
+                Some(&rem_token),
+                "history",
+                json!({"op": "sync", "channel_id": accounts::GENERAL_TEXT}),
+            )
+            .await?);
+        ok(owner
+            .call(
+                Some(&rem_token),
+                "events",
+                json!({"op": "wait", "since": 0, "timeout_ms": 50}),
+            )
+            .await?);
+
+        // Advance the remembered token past its cutoff directly in SQLite (simulating
+        // an offline browser never reopening before 7 days elapse).
+        let mut input = Vec::with_capacity(b"noise/session".len() + 1 + rem_token.len());
+        input.extend_from_slice(b"noise/session");
+        input.push(0);
+        input.extend_from_slice(rem_token.as_bytes());
+        let rem_hash = ring::digest::digest(&ring::digest::SHA256, &input)
+            .as_ref()
+            .to_vec();
+        {
+            let db = rusqlite::Connection::open(host.dir.join("noise.sqlite3"))?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            let updated = db.execute(
+                "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+                rusqlite::params![before - 1, &rem_hash],
+            )?;
+            assert_eq!(updated, 1);
+        }
+
+        // Expired token is refused immediately on read-only, history, and event paths,
+        // while non-remembered sign-in and original session remain valid.
+        denied(
+            &owner.call(Some(&rem_token), "account", json!({"op": "whoami"})).await?,
+            "unauthenticated",
+        );
+        denied(
+            &owner
+                .call(
+                    Some(&rem_token),
+                    "history",
+                    json!({"op": "sync", "channel_id": accounts::GENERAL_TEXT}),
+                )
+                .await?,
+            "unauthenticated",
+        );
+        denied(
+            &owner
+                .call(
+                    Some(&rem_token),
+                    "events",
+                    json!({"op": "wait", "since": 0, "timeout_ms": 50}),
+                )
+                .await?,
+            "unauthenticated",
+        );
+        assert_eq!(
+            ok(owner.call(Some(&plain_token), "account", json!({"op": "whoami"})).await?)["username"],
+            "host"
+        );
+        assert_eq!(
+            ok(owner
+                .call(Some(&owner_session), "account", json!({"op": "whoami"}))
+                .await?)["username"],
+            "host"
+        );
+
+        owner.close();
+        host.stop().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_maintenance_prunes_expired_remembered_sessions_and_presence() -> Result<()> {
+    bounded(async {
+        let (_temp, dir, invite) = bootstrap()?;
+        let hooks = product::PresenceHooks::default();
+        hooks.set_pause_maintenance(true);
+        let host = Host::start_with_hooks(&dir, None, hooks.clone()).await?;
+        let owner = Client::connect(&host).await?;
+        let owner_session = random_secret();
+        ok(owner
+            .call(None, "account", join_command(&invite, &owner_session, "Host"))
+            .await?);
+        ok(owner
+            .call(
+                Some(&owner_session),
+                "account",
+                json!({"op": "upgrade", "username": "host", "password": PASSWORD}),
+            )
+            .await?);
+
+        let plain_token = ok(owner
+            .call(
+                None,
+                "account",
+                json!({"op": "sign_in", "username": "host", "password": PASSWORD}),
+            )
+            .await?)["token"]
+            .as_str()
+            .context("plain token")?
+            .to_owned();
+        let rem_expired = ok(owner
+            .call(
+                None,
+                "account",
+                json!({
+                    "op": "sign_in",
+                    "username": "host",
+                    "password": PASSWORD,
+                    "remember_device": true,
+                }),
+            )
+            .await?)["token"]
+            .as_str()
+            .context("expired remembered token")?
+            .to_owned();
+        let rem_active = ok(owner
+            .call(
+                None,
+                "account",
+                json!({
+                    "op": "sign_in",
+                    "username": "host",
+                    "password": PASSWORD,
+                    "remember_device": true,
+                }),
+            )
+            .await?)["token"]
+            .as_str()
+            .context("active remembered token")?
+            .to_owned();
+
+        // Populate a live workspace_presence row for the soon-to-expire remembered session.
+        ok(owner
+            .call(
+                Some(&rem_expired),
+                "account",
+                json!({
+                    "op": "online_members",
+                    "client_id": "rem-expired-client",
+                    "voice_channel": null,
+                }),
+            )
+            .await?);
+
+        let mut input = Vec::with_capacity(b"noise/session".len() + 1 + rem_expired.len());
+        input.extend_from_slice(b"noise/session");
+        input.push(0);
+        input.extend_from_slice(rem_expired.as_bytes());
+        let rem_expired_hash = ring::digest::digest(&ring::digest::SHA256, &input)
+            .as_ref()
+            .to_vec();
+        let past = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64
+            - 5;
+        {
+            let db = rusqlite::Connection::open(host.dir.join("noise.sqlite3"))?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            let updated = db.execute(
+                "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+                rusqlite::params![past, &rem_expired_hash],
+            )?;
+            assert_eq!(updated, 1);
+        }
+
+        // Expired token is refused on read-only whoami and sign_out without writing on the hot path.
+        denied(
+            &owner
+                .call(Some(&rem_expired), "account", json!({"op": "whoami"}))
+                .await?,
+            "unauthenticated",
+        );
+        denied(
+            &owner
+                .call(Some(&rem_expired), "account", json!({"op": "sign_out"}))
+                .await?,
+            "unauthenticated",
+        );
+        {
+            let db = rusqlite::Connection::open(host.dir.join("noise.sqlite3"))?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            let still_in_sessions: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash = ?1)",
+                [&rem_expired_hash],
+                |r| r.get(0),
+            )?;
+            let still_in_presence: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_presence WHERE token_hash = ?1)",
+                [&rem_expired_hash],
+                |r| r.get(0),
+            )?;
+            assert!(still_in_sessions);
+            assert!(still_in_presence);
+        }
+
+        // Trigger one periodic maintenance pass and verify bounded cleanup removes
+        // the expired session and cascades session_expiries + workspace_presence.
+        let runs = hooks.maintenance_runs();
+        hooks.tick_maintenance();
+        let deadline = Instant::now() + WAIT;
+        while hooks.maintenance_runs() == runs {
+            ensure!(Instant::now() < deadline, "maintenance pass did not run");
+            sleep(Duration::from_millis(5)).await;
+        }
+        {
+            let db = rusqlite::Connection::open(host.dir.join("noise.sqlite3"))?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            for table in ["sessions", "session_expiries", "workspace_presence"] {
+                let present: bool = db.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE token_hash = ?1)"),
+                    [&rem_expired_hash],
+                    |r| r.get(0),
+                )?;
+                assert!(!present, "maintenance must clear expired row from {table}");
+            }
+        }
+
+        // Unexpired remembered session, plain sign-in, and initial session stay valid.
+        for live in [&rem_active, &plain_token, &owner_session] {
+            assert_eq!(
+                ok(owner.call(Some(live), "account", json!({"op": "whoami"})).await?)["username"],
+                "host"
+            );
+        }
+
+        owner.close();
+        host.stop().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_cuts_live_voice_and_video_when_remembered_session_expires() -> Result<()> {
+    bounded(async {
+        let (_temp, dir, invite) = bootstrap()?;
+        let hooks = product::PresenceHooks::default();
+        hooks.set_pause_maintenance(true);
+        let host = Host::start_with_hooks(&dir, None, hooks.clone()).await?;
+        let owner = Client::connect(&host).await?;
+        let owner_session = random_secret();
+        ok(owner
+            .call(None, "account", join_command(&invite, &owner_session, "Host"))
+            .await?);
+        ok(owner
+            .call(
+                Some(&owner_session),
+                "account",
+                json!({"op": "upgrade", "username": "host", "password": PASSWORD}),
+            )
+            .await?);
+
+        let plain_token = ok(owner
+            .call(
+                None,
+                "account",
+                json!({"op": "sign_in", "username": "host", "password": PASSWORD}),
+            )
+            .await?)["token"]
+            .as_str()
+            .context("plain token")?
+            .to_owned();
+        let rem_expiring = ok(owner
+            .call(
+                None,
+                "account",
+                json!({
+                    "op": "sign_in",
+                    "username": "host",
+                    "password": PASSWORD,
+                    "remember_device": true,
+                }),
+            )
+            .await?)["token"]
+            .as_str()
+            .context("expiring remembered token")?
+            .to_owned();
+        let rem_active = ok(owner
+            .call(
+                None,
+                "account",
+                json!({
+                    "op": "sign_in",
+                    "username": "host",
+                    "password": PASSWORD,
+                    "remember_device": true,
+                }),
+            )
+            .await?)["token"]
+            .as_str()
+            .context("active remembered token")?
+            .to_owned();
+
+        // Open live voice publish, video publish, and watch media on the expiring remembered
+        // session, plus live watch connections on a plain session and an unexpired remembered one.
+        let voice_ch = accounts::GENERAL_VOICE;
+        let exp_voice = media(&host, &rem_expiring, voice_ch, json!({"kind": "audio", "track": 1})).await?;
+        let exp_video = media(&host, &rem_expiring, voice_ch, json!({"kind": "video", "track": 2})).await?;
+        let exp_watch = media(&host, &rem_expiring, voice_ch, json!({"kind": "watch", "tracks": [1, 2]})).await?;
+        let plain_watch = media(&host, &plain_token, voice_ch, json!({"kind": "watch", "tracks": []})).await?;
+        let active_watch = media(&host, &rem_active, voice_ch, json!({"kind": "watch", "tracks": []})).await?;
+
+        let hash_token = |tok: &str| {
+            let mut input = Vec::with_capacity(b"noise/session".len() + 1 + tok.len());
+            input.extend_from_slice(b"noise/session");
+            input.push(0);
+            input.extend_from_slice(tok.as_bytes());
+            ring::digest::digest(&ring::digest::SHA256, &input)
+                .as_ref()
+                .to_vec()
+        };
+        let past = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64
+            - 5;
+        {
+            let db = rusqlite::Connection::open(host.dir.join("noise.sqlite3"))?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+                    rusqlite::params![past, hash_token(&rem_expiring)],
+                )?,
+                1
+            );
+        }
+
+        // No client timers, no sign_out, no unrelated Product::change — one periodic
+        // maintenance pass cuts all expired voice/video/watch connections with ACCESS_ENDED.
+        let run_maint = || async {
+            let runs = hooks.maintenance_runs();
+            hooks.tick_maintenance();
+            let deadline = Instant::now() + WAIT;
+            while hooks.maintenance_runs() == runs {
+                ensure!(Instant::now() < deadline, "maintenance pass did not run");
+                sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        run_maint().await?;
+
+        expect_closed(&exp_voice, ACCESS_ENDED).await;
+        expect_closed(&exp_video, ACCESS_ENDED).await;
+        expect_closed(&exp_watch, ACCESS_ENDED).await;
+        let (_, rejoin) = join_media(
+            &host,
+            Some(&rem_expiring),
+            voice_ch,
+            json!({"kind": "watch", "tracks": []}),
+        )
+        .await?;
+        denied(&rejoin, "unauthenticated");
+
+        // Unrelated live media on plain and unexpired remembered sessions stays open.
+        assert_live_viewer(&plain_watch, &[]).await;
+        assert_live_viewer(&active_watch, &[]).await;
+
+        // Even when a subsequent sign_in already pruned the expired DB row (so maintenance
+        // itself prunes 0 rows), maintenance still closes the stale live media connection.
+        let rem_prepruned = ok(owner
+            .call(
+                None,
+                "account",
+                json!({
+                    "op": "sign_in",
+                    "username": "host",
+                    "password": PASSWORD,
+                    "remember_device": true,
+                }),
+            )
+            .await?)["token"]
+            .as_str()
+            .context("prepruned remembered token")?
+            .to_owned();
+        let prepruned_voice =
+            media(&host, &rem_prepruned, voice_ch, json!({"kind": "audio", "track": 3})).await?;
+        {
+            let db = rusqlite::Connection::open(host.dir.join("noise.sqlite3"))?;
+            db.busy_timeout(Duration::from_secs(5))?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+                    rusqlite::params![past, hash_token(&rem_prepruned)],
+                )?,
+                1
+            );
+        }
+        // Another sign_in prunes the expired DB row without going through Product::change.
+        ok(owner
+            .call(
+                None,
+                "account",
+                json!({"op": "sign_in", "username": "host", "password": PASSWORD}),
+            )
+            .await?);
+        run_maint().await?;
+        expect_closed(&prepruned_voice, ACCESS_ENDED).await;
+        assert_live_viewer(&plain_watch, &[]).await;
+        assert_live_viewer(&active_watch, &[]).await;
+
+        plain_watch.close();
+        active_watch.close();
+        owner.close();
+        host.stop().await
+    })
+    .await
+}

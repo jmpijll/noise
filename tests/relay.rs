@@ -803,3 +803,524 @@ async fn burst_beyond_16_frames_uses_backpressure_without_dropping() -> Result<(
     client.close(0u8.into(), b"done");
     relay.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subsequent_large_keyframe_survives_slow_read_and_forward_while_deltas_stay_bounded()
+-> Result<()> {
+    use noise_relay::rtc::media;
+
+    let relay = TestRelay::start(None)?;
+    let normal_client = relay.client(None)?;
+    let mut paced_transport = TransportConfig::default();
+    paced_transport.stream_receive_window((64 * 1024u32).into());
+    paced_transport.receive_window((256 * 1024u32).into());
+    let paced_client = relay.client(Some(paced_transport))?;
+
+    timeout(Duration::from_secs(10), async {
+        let publisher = register(
+            &normal_client,
+            relay.addr,
+            &relay.key,
+            Role::PublishVideo(1),
+        )
+        .await?;
+        let healthy = register(
+            &normal_client,
+            relay.addr,
+            &relay.key,
+            Role::WatchFrames(vec![1]),
+        )
+        .await?;
+        let paced = register(
+            &paced_client,
+            relay.addr,
+            &relay.key,
+            Role::WatchFrames(vec![1]),
+        )
+        .await?;
+        control::video_target(&publisher, 30_000).await?;
+        control::next_keyframe(&publisher).await?;
+
+        // Transition both viewers out of startup (WAITING -> PLAYING).
+        let init_kf = media::encode_video(1, 0, 0, true, &vec![0x11; 4096])?;
+        frame::send_video(
+            &publisher,
+            init_kf.clone(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await?;
+        assert_eq!(recv_one_frame(&healthy).await?, init_kf);
+        assert_eq!(recv_one_frame(&paced).await?, init_kf);
+
+        // 1. A subsequent 500 KB keyframe taking > 75 ms on the publisher leg
+        //    AND > 75 ms of flow-control pacing on the viewer leg still
+        //    delivers intact within the bounded keyframe budget.
+        let large_kf = media::encode_video(1, 1, 3000, true, &vec![0x22; 500_000])?;
+        let healthy_rx = tokio::spawn({
+            let viewer = healthy.clone();
+            async move { recv_one_frame(&viewer).await }
+        });
+        let paced_rx = tokio::spawn({
+            let viewer = paced.clone();
+            async move {
+                let mut stream = viewer.accept_uni().await?;
+                sleep(Duration::from_millis(100)).await;
+                Ok::<_, anyhow::Error>(Bytes::from(stream.read_to_end(frame::MAX_FRAME).await?))
+            }
+        });
+
+        let mut slow_kf_stream = publisher.open_uni().await?;
+        slow_kf_stream.write_all(&large_kf[..64 * 1024]).await?;
+        sleep(Duration::from_millis(105)).await;
+        slow_kf_stream.write_all(&large_kf[64 * 1024..]).await?;
+        slow_kf_stream.finish()?;
+        ensure!(
+            slow_kf_stream.stopped().await?.is_none(),
+            "relay rejected subsequent large keyframe within bounded keyframe read budget"
+        );
+        assert_eq!(healthy_rx.await??, large_kf);
+        assert_eq!(paced_rx.await??, large_kf);
+
+        // 2. A delta stalling past 75 ms on the publisher leg is still dropped
+        //    promptly, and fresh deltas right after still flow cleanly.
+        let slow_delta = media::encode_video(1, 2, 6000, false, &vec![0x33; 500_000])?;
+        let mut slow_delta_stream = publisher.open_uni().await?;
+        slow_delta_stream
+            .write_all(&slow_delta[..64 * 1024])
+            .await?;
+        sleep(Duration::from_millis(115)).await;
+        let _ = slow_delta_stream
+            .write_all(&slow_delta[64 * 1024..])
+            .await;
+        let _ = slow_delta_stream.finish();
+        ensure!(
+            timeout(Duration::from_millis(80), healthy.accept_uni())
+                .await
+                .is_err(),
+            "expired slow delta should not have been forwarded"
+        );
+
+        let fresh_delta = media::encode_video(1, 3, 9000, false, &vec![0x44; 8192])?;
+        frame::send_video(
+            &publisher,
+            fresh_delta.clone(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await?;
+        assert_eq!(recv_one_frame(&healthy).await?, fresh_delta);
+        assert_eq!(recv_one_frame(&paced).await?, fresh_delta);
+
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    normal_client.close(0u8.into(), b"done");
+    paced_client.close(0u8.into(), b"done");
+    relay.shutdown().await
+}
+
+fn bind_large_udp_socket() -> Result<tokio::net::UdpSocket> {
+    let addr: SocketAddr = "127.0.0.1:0".parse()?;
+    let raw = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    raw.set_nonblocking(true)?;
+    let _ = raw.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = raw.set_send_buffer_size(4 * 1024 * 1024);
+    raw.bind(&addr.into())?;
+    Ok(tokio::net::UdpSocket::from_std(raw.into())?)
+}
+
+fn spawn_udp_delay_proxy(
+    target: SocketAddr,
+    one_way: Duration,
+) -> Result<(SocketAddr, JoinSet<()>)> {
+    let front = Arc::new(bind_large_udp_socket()?);
+    let back = Arc::new(bind_large_udp_socket()?);
+    let listen = front.local_addr()?;
+    let (c2s_tx, mut c2s_rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    let (s2c_tx, mut s2c_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(Instant, SocketAddr, Vec<u8>)>();
+    let peer = Arc::new(tokio::sync::Mutex::new(None::<SocketAddr>));
+    let mut tasks = JoinSet::new();
+    tasks.spawn({
+        let front = front.clone();
+        let peer = peer.clone();
+        async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok((n, src)) = front.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let due = Instant::now() + one_way;
+                *peer.lock().await = Some(src);
+                let _ = c2s_tx.send((due, buf[..n].to_vec()));
+                for _ in 0..63 {
+                    match front.try_recv_from(&mut buf) {
+                        Ok((n, src)) => {
+                            *peer.lock().await = Some(src);
+                            let _ = c2s_tx.send((due, buf[..n].to_vec()));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    });
+    tasks.spawn({
+        let back = back.clone();
+        async move {
+            while let Some((at, pkt)) = c2s_rx.recv().await {
+                if at > Instant::now() {
+                    tokio::time::sleep_until(at).await;
+                }
+                let _ = back.send_to(&pkt, target).await;
+            }
+        }
+    });
+    tasks.spawn({
+        let back = back.clone();
+        let peer = peer.clone();
+        async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok((n, _)) = back.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let due = Instant::now() + one_way;
+                if let Some(dst) = *peer.lock().await {
+                    let _ = s2c_tx.send((due, dst, buf[..n].to_vec()));
+                    for _ in 0..63 {
+                        match back.try_recv_from(&mut buf) {
+                            Ok((n, _)) => {
+                                let _ = s2c_tx.send((due, dst, buf[..n].to_vec()));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+    });
+    tasks.spawn({
+        let front = front.clone();
+        async move {
+            while let Some((at, dst, pkt)) = s2c_rx.recv().await {
+                if at > Instant::now() {
+                    tokio::time::sleep_until(at).await;
+                }
+                let _ = front.send_to(&pkt, dst).await;
+            }
+        }
+    });
+    Ok((listen, tasks))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wan_rtt_delay_delivers_frames_and_keyframes_without_false_ack_resets() -> Result<()> {
+    use noise_relay::rtc::media;
+
+    let temp = tempfile::tempdir()?;
+    let state = temp.path().join("state");
+    identity::initialize(&state)?;
+    let client_dir = state.join("client");
+    let key = identity::room_key(&client_dir)?;
+    let pin = identity::fingerprint(&client_dir)?;
+
+    let mut server_transport = TransportConfig::default();
+    server_transport.max_concurrent_bidi_streams(4u8.into());
+    server_transport.max_concurrent_uni_streams(8u8.into());
+    server_transport.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
+    let mut server_cubic = quinn::congestion::CubicConfig::default();
+    server_cubic.initial_window(512 * 1024);
+    server_transport.congestion_controller_factory(Arc::new(server_cubic));
+    let mut server_config = identity::server_config_for(&state, transport::NativeTransport::Udp)?;
+    server_config.transport_config(Arc::new(server_transport));
+
+    let local: SocketAddr = "127.0.0.1:0".parse()?;
+    let server = transport::NativeTransport::Udp.server(local, server_config)?;
+    let server_addr = server.local_addr()?;
+    let metrics: &'static noise_relay::health::StreamMetrics = Box::leak(Box::default());
+    let server_task = tokio::spawn(relay::serve_with_metrics(
+        server.clone(),
+        key,
+        None,
+        metrics,
+    ));
+
+    let make_wan_client = || -> Result<Endpoint> {
+        let mut client_transport = TransportConfig::default();
+        client_transport.keep_alive_interval(Some(Duration::from_secs(5)));
+        client_transport.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
+        client_transport.max_concurrent_uni_streams(64u8.into());
+        let mut client_cubic = quinn::congestion::CubicConfig::default();
+        client_cubic.initial_window(512 * 1024);
+        client_transport.congestion_controller_factory(Arc::new(client_cubic));
+        let mut config =
+            identity::pinned_client_config_for(pin, transport::NativeTransport::Udp)?;
+        config.transport_config(Arc::new(client_transport));
+        transport::NativeTransport::Udp.client_bound(local, config)
+    };
+
+    let pub_client = make_wan_client()?;
+    let watch_client = make_wan_client()?;
+    // 55 ms each way = ~110 ms RTT on both publisher->relay and relay->viewer
+    // legs, exceeding both the 75 ms relay budget and the old 75+25 ms ACK cap.
+    let one_way = Duration::from_millis(55);
+    let (pub_addr, _pub_proxy) = spawn_udp_delay_proxy(server_addr, one_way)?;
+    let (watch_addr, _watch_proxy) = spawn_udp_delay_proxy(server_addr, one_way)?;
+
+    timeout(Duration::from_secs(15), async {
+        let publisher = register(&pub_client, pub_addr, &key, Role::PublishVideo(1)).await?;
+        let viewer = register(&watch_client, watch_addr, &key, Role::WatchFrames(vec![1])).await?;
+        control::next_keyframe(&publisher).await?;
+
+        ensure!(
+            publisher.rtt() >= Duration::from_millis(80),
+            "expected simulated WAN publisher RTT >= 80 ms, got {:?}",
+            publisher.rtt()
+        );
+        ensure!(
+            viewer.rtt() >= Duration::from_millis(80),
+            "expected simulated WAN viewer RTT >= 80 ms, got {:?}",
+            viewer.rtt()
+        );
+
+        let frames = vec![
+            media::encode_video(1, 0, 0, true, &vec![0x10; 128 * 1024])?,
+            media::encode_video(1, 1, 3000, false, &vec![0x11; 16 * 1024])?,
+            media::encode_video(1, 2, 6000, false, &vec![0x12; 16 * 1024])?,
+            media::encode_video(1, 3, 9000, false, &vec![0x13; 16 * 1024])?,
+            media::encode_video(1, 4, 12_000, false, &vec![0x14; 16 * 1024])?,
+            media::encode_video(1, 5, 15_000, true, &vec![0x15; 256 * 1024])?,
+            media::encode_video(1, 6, 18_000, false, &vec![0x16; 16 * 1024])?,
+            media::encode_video(1, 7, 21_000, false, &vec![0x17; 16 * 1024])?,
+            media::encode_video(1, 8, 24_000, false, &vec![0x18; 16 * 1024])?,
+            media::encode_video(1, 9, 27_000, false, &vec![0x19; 16 * 1024])?,
+        ];
+        let expected: HashSet<Bytes> = frames.iter().cloned().collect();
+        let rx = tokio::spawn({
+            let viewer = viewer.clone();
+            let count = frames.len();
+            async move { recv_frames(&viewer, count).await }
+        });
+
+        for (idx, data) in frames.into_iter().enumerate() {
+            let started = Instant::now();
+            // Frame 0 uses the normal startup keyframe deadline (75 ms + FIRST_KEYFRAME_GRACE);
+            // deltas and the subsequent 256 KB keyframe use the 75 ms steady-state deadline.
+            let budget = if idx == 0 {
+                Duration::from_millis(75) + frame::FIRST_KEYFRAME_GRACE
+            } else {
+                Duration::from_millis(75)
+            };
+            let late = frame::send_video_confirmed(&publisher, data, started + budget)
+                .await
+                .map_err(|err| anyhow::anyhow!("WAN frame {idx} failed at ~110 ms RTT: {err:#}"))?;
+            let elapsed = started.elapsed();
+            let path = publisher.stats().path;
+            // Deltas (and the startup keyframe within its startup budget) should not be
+            // flagged late on an uncongested ~110 ms WAN link; the subsequent 256 KB
+            // keyframe against a 75 ms caller deadline may legitimately report late if
+            // pacing exceeds 75 ms + min_rtt shift while still delivering cleanly.
+            if idx != 5 {
+                ensure!(
+                    !late,
+                    "healthy ~110 ms RTT WAN frame {idx} should not be flagged late \
+                     (elapsed={elapsed:?} rtt={:?} min_rtt={:?} cwnd={})",
+                    path.rtt,
+                    path.min_rtt,
+                    path.cwnd
+                );
+            }
+        }
+
+        assert_eq!(rx.await??, expected);
+        ensure!(
+            timeout(Duration::from_millis(250), control::next_keyframe(&publisher))
+                .await
+                .is_err(),
+            "clean ~110 ms RTT WAN delivery should not trigger spurious relay keyframe repair"
+        );
+        let snap = metrics.snapshot();
+        ensure!(
+            snap.relay_read_drops == 0
+                && snap.relay_full_drops == 0
+                && snap.relay_delivery_drops == 0
+                && snap.relay_unconfirmed_deliveries == 0,
+            "expected zero relay drops and unconfirmed deliveries on clean ~110 ms WAN link: {snap:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    pub_client.close(0u8.into(), b"done");
+    watch_client.close(0u8.into(), b"done");
+    server.close(0u8.into(), b"done");
+    server_task.await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_limited_wan_multi_round_deltas_and_keyframes_deliver_cleanly() -> Result<()> {
+    use noise_relay::rtc::media;
+
+    let temp = tempfile::tempdir()?;
+    let state = temp.path().join("state");
+    identity::initialize(&state)?;
+    let client_dir = state.join("client");
+    let key = identity::room_key(&client_dir)?;
+    let pin = identity::fingerprint(&client_dir)?;
+
+    // Use stock QUIC CUBIC congestion control (no enlarged initial cwnd) so
+    // 118 KB deltas and 180 KB keyframes must traverse multiple RTT rounds.
+    let server_config = identity::server_config_for(&state, transport::NativeTransport::Udp)?;
+    let local: SocketAddr = "127.0.0.1:0".parse()?;
+    let server = transport::NativeTransport::Udp.server(local, server_config)?;
+    let server_addr = server.local_addr()?;
+    let metrics: &'static noise_relay::health::StreamMetrics = Box::leak(Box::default());
+    let server_task = tokio::spawn(relay::serve_with_metrics(
+        server.clone(),
+        key,
+        None,
+        metrics,
+    ));
+
+    let make_stock_udp_client = || -> Result<Endpoint> {
+        let config = identity::pinned_client_config_for(pin, transport::NativeTransport::Udp)?;
+        transport::NativeTransport::Udp.client_bound(local, config)
+    };
+
+    let pub_client = make_stock_udp_client()?;
+    let watch_client = make_stock_udp_client()?;
+    let blackhole_client = make_stock_udp_client()?;
+    let slow_watch_client = make_stock_udp_client()?;
+    let local_pub_client = make_stock_udp_client()?;
+    // 20 ms each way (~40-60 ms real RTT) on both legs, matching the browser
+    // controlled-RTT publisher leg and native multi-round cwnd ramp.
+    let one_way = Duration::from_millis(20);
+    let (pub_addr, _pub_proxy) = spawn_udp_delay_proxy(server_addr, one_way)?;
+    let (watch_addr, _watch_proxy) = spawn_udp_delay_proxy(server_addr, one_way)?;
+    // 160 ms each way (~320 ms RTT) exceeds the 75 ms + 175 ms ACK cap to prove
+    // publisher send_video_confirmed never treats unconfirmed delivery as Ok,
+    // and relay forwarding records relay_unconfirmed_deliveries separately from
+    // relay_delivery_drops.
+    let (slow_pub_addr, _slow_pub_proxy) =
+        spawn_udp_delay_proxy(server_addr, Duration::from_millis(160))?;
+    let (slow_watch_addr, _slow_watch_proxy) =
+        spawn_udp_delay_proxy(server_addr, Duration::from_millis(160))?;
+
+    timeout(Duration::from_secs(20), async {
+        let publisher = register(&pub_client, pub_addr, &key, Role::PublishVideo(1)).await?;
+        let viewer = register(&watch_client, watch_addr, &key, Role::WatchFrames(vec![1])).await?;
+        control::video_target(&publisher, 30_000).await?;
+        control::next_keyframe(&publisher).await?;
+
+        let plan: &[(bool, usize)] = &[
+            (true, 8 * 1024),
+            (false, 16 * 1024),
+            (false, 32 * 1024),
+            (false, 64 * 1024),
+            (false, 118 * 1024),
+            (false, 118 * 1024),
+            (false, 118 * 1024),
+            (true, 180 * 1024),
+            (false, 118 * 1024),
+            (false, 118 * 1024),
+        ];
+        let mut frames = Vec::with_capacity(plan.len());
+        for (idx, &(is_kf, size)) in plan.iter().enumerate() {
+            frames.push(media::encode_video(
+                1,
+                idx as u8,
+                (idx as u32) * 3000,
+                is_kf,
+                &vec![(idx as u8).wrapping_add(0x21); size],
+            )?);
+        }
+        let expected: HashSet<Bytes> = frames.iter().cloned().collect();
+        let rx = tokio::spawn({
+            let viewer = viewer.clone();
+            let count = frames.len();
+            async move { recv_frames(&viewer, count).await }
+        });
+
+        for (idx, data) in frames.into_iter().enumerate() {
+            frame::send_video(&publisher, data, Instant::now() + Duration::from_millis(600))
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("app-limited WAN frame {idx} failed: {err:#}")
+                })?;
+            sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(rx.await??, expected);
+        ensure!(
+            timeout(Duration::from_millis(250), control::next_keyframe(&publisher))
+                .await
+                .is_err(),
+            "app-limited WAN delivery should not trigger spurious relay keyframe repair"
+        );
+        let clean_snap = metrics.snapshot();
+        ensure!(
+            clean_snap.relay_read_drops == 0
+                && clean_snap.relay_full_drops == 0
+                && clean_snap.relay_delivery_drops == 0
+                && clean_snap.relay_unconfirmed_deliveries == 0,
+            "expected zero relay drops/unconfirmed on clean ~40-60 ms app-limited WAN link: {clean_snap:?}"
+        );
+
+        // Unconfirmed delivery past the bounded ACK cap must still fail on the sender.
+        let slow_pub = register(&blackhole_client, slow_pub_addr, &key, Role::PublishVideo(2)).await?;
+        let small = media::encode_video(2, 0, 0, false, &vec![0x55; 4 * 1024])?;
+        let slow_res = frame::send_video_confirmed(
+            &slow_pub,
+            small,
+            Instant::now() + Duration::from_millis(75),
+        )
+        .await;
+        ensure!(
+            slow_res.is_err(),
+            "unconfirmed ~320 ms RTT uplink delivery must not succeed: {slow_res:?}"
+        );
+        slow_pub.close(0u8.into(), b"done");
+
+        // On the relay -> viewer leg, an ACK-only timeout past the 75 ms + 175 ms
+        // delta cap increments `relay_unconfirmed_deliveries` rather than `relay_delivery_drops`.
+        let local_pub =
+            register(&local_pub_client, server_addr, &key, Role::PublishFrames(3)).await?;
+        let _slow_viewer =
+            register(&slow_watch_client, slow_watch_addr, &key, Role::WatchFrames(vec![3])).await?;
+        frame::send(
+            &local_pub,
+            make_frame(3, 0, 4 * 1024),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await?;
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_deadline
+            && metrics.snapshot().relay_unconfirmed_deliveries == 0
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let after_slow = metrics.snapshot();
+        ensure!(
+            after_slow.relay_unconfirmed_deliveries >= 1 && after_slow.relay_delivery_drops == 0,
+            "expected ~320 ms RTT relay ACK timeout to count as relay_unconfirmed_deliveries without delivery_drops: {after_slow:?}"
+        );
+        local_pub.close(0u8.into(), b"done");
+
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    pub_client.close(0u8.into(), b"done");
+    watch_client.close(0u8.into(), b"done");
+    blackhole_client.close(0u8.into(), b"done");
+    slow_watch_client.close(0u8.into(), b"done");
+    local_pub_client.close(0u8.into(), b"done");
+    server.close(0u8.into(), b"done");
+    server_task.await?;
+    Ok(())
+}

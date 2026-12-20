@@ -15,7 +15,18 @@ import { launchBrowser } from './browser/cdp.mjs';
 import { testStreamReplacement } from './browser/stream-replacement.mjs';
 
 const dir = new URL('../src/browser/', import.meta.url);
-const types = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.css': 'text/css' };
+const types = {
+  '.html': 'text/html',
+  '.mjs': 'text/javascript',
+  '.js': 'text/javascript',
+  '.css': 'text/css',
+  '.json': 'application/json',
+  '.webmanifest': 'application/manifest+json',
+  '.svg': 'image/svg+xml',
+};
+const requestedMotion = process.env.NOISE_TEST_MOTION || 'both';
+const motionSettings = requestedMotion === 'both' ? ['no-preference', 'reduce'] : [requestedMotion];
+assert.ok(motionSettings.every((m) => m === 'no-preference' || m === 'reduce'), `invalid NOISE_TEST_MOTION: ${requestedMotion}`);
 // The bundled frame URL points at a port nothing listens on: the frame
 // never loads, as with a blocked or missing bundle.
 const DEAD_FRAME = 'https://127.0.0.1:1/picker.html';
@@ -54,17 +65,29 @@ window.make = async () => {
 window.ready = true;
 </script></body></html>`;
 
-test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) => {
+for (const motion of motionSettings) test(`Go live sheet with the Windows app bridge (${motion === 'reduce' ? 'reduced motion' : 'normal motion'})`, { timeout: 60000 }, async (t) => {
   const server = http.createServer((req, res) => {
     const path = new URL(req.url, 'http://x').pathname;
     if (path === '/host.html') { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(HOST); }
-    const file = path.slice(1);
-    if (!/^[a-z-]+\.(mjs|js|css)$/.test(file) || !fs.existsSync(new URL(file, dir))) { res.writeHead(404); return res.end(); }
-    res.writeHead(200, { 'Content-Type': types[file.slice(file.lastIndexOf('.'))] });
-    res.end(fs.readFileSync(new URL(file, dir)));
+    if (path === '/client' || path === '/client/') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end(fs.readFileSync(new URL('index.html', dir)));
+    }
+    if (path === '/client/version.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end('{"build":"","windows":"2.0.0"}');
+    }
+    const rel = path.startsWith('/client/') ? path.slice('/client/'.length) : path.slice(1);
+    const ext = rel.includes('.') ? rel.slice(rel.lastIndexOf('.')) : '';
+    if (!/^(?:vendor\/)?[a-z0-9.-]+\.(mjs|js|css|json|webmanifest|svg)$/.test(rel) || !types[ext] || !fs.existsSync(new URL(rel, dir))) {
+      res.writeHead(404);
+      return res.end();
+    }
+    res.writeHead(200, { 'Content-Type': types[ext] });
+    res.end(fs.readFileSync(new URL(rel, dir)));
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const browser = await launchBrowser({ label: 'sheet' });
+  const browser = await launchBrowser({ label: `sheet-${motion}` });
   const run = (expression) => browser.evaluate(`(async () => { ${expression} })()`);
   const waitFor = async (what, expression) => {
     for (let i = 0; i < 100; i++) {
@@ -74,9 +97,11 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
     assert.fail(`${what}: ${expression} / ${browser.pageErrors.slice(-2).join(', ')}`);
   };
   try {
+    await browser.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: motion }] });
     await browser.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
     await browser.navigate(`http://127.0.0.1:${server.address().port}/host.html`);
     await waitFor('client modules', 'window.ready === true');
+    assert.equal(await browser.evaluate(`matchMedia('(prefers-reduced-motion: reduce)').matches`), motion === 'reduce');
     await run(`window.share = await make(); window.chosen = share.configure(5, document.getElementById('from'), 'start'); window.chosen.then((o) => { window.result = o; });`);
     await waitFor('sheet', `!!document.querySelector('.stream-sheet[open]')`);
     await waitFor('picker opened', `calls.some((c) => c[0] === 'openSharePicker')`);
@@ -852,6 +877,295 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
         return result;
       `);
       assert.equal(offered, true);
+    });
+
+    await t.test('OS reduced motion and data-motion=off share zero transition duration and immediate geometry', async () => {
+      const check = await run(`
+        const box = document.createElement('div');
+        box.style.cssText = 'position:fixed;left:0;top:0;width:280px;height:40px;transition:width 200ms linear';
+        const dlg = document.createElement('dialog');
+        document.body.append(box, dlg);
+        dlg.showModal();
+        const probe = () => {
+          box.style.transition = 'none';
+          box.style.width = '280px';
+          const before = box.offsetWidth;
+          box.style.transition = 'width 200ms linear';
+          void box.offsetWidth;
+          box.style.width = '340px';
+          const after = box.offsetWidth;
+          const bs = getComputedStyle(box), body = getComputedStyle(document.body), ds = getComputedStyle(dlg);
+          return {
+            before, after, anims: box.getAnimations().length,
+            dur: bs.transitionDuration, delay: bs.transitionDelay,
+            fast: body.getPropertyValue('--motion-fast').trim(),
+            surface: body.getPropertyValue('--motion-surface').trim(),
+            dlgDur: ds.transitionDuration,
+          };
+        };
+        const current = probe();
+        const prevMotion = document.documentElement.dataset.motion;
+        document.documentElement.dataset.motion = 'off';
+        const inAppOff = probe();
+        if (prevMotion === undefined) delete document.documentElement.dataset.motion;
+        else document.documentElement.dataset.motion = prevMotion;
+        dlg.close();
+        box.remove();
+        dlg.remove();
+        return { reduced: matchMedia('(prefers-reduced-motion: reduce)').matches, current, inAppOff };
+      `);
+      assert.equal(check.reduced, motion === 'reduce');
+      assert.equal(check.current.before, 280);
+      assert.equal(check.inAppOff.before, 280);
+      assert.equal(check.inAppOff.after, 340);
+      assert.equal(check.inAppOff.anims, 0);
+      assert.equal(check.inAppOff.dur, '0s');
+      assert.equal(check.inAppOff.delay, '0s');
+      assert.equal(check.inAppOff.dlgDur, '0s');
+      assert.equal(check.inAppOff.fast, '0ms');
+      assert.equal(check.inAppOff.surface, '0ms');
+      if (motion === 'reduce') {
+        assert.equal(check.current.after, 340);
+        assert.equal(check.current.anims, 0);
+        assert.equal(check.current.dur, '0s');
+        assert.equal(check.current.delay, '0s');
+        assert.equal(check.current.dlgDur, '0s');
+        assert.equal(check.current.fast, '0ms');
+        assert.equal(check.current.surface, '0ms');
+      } else {
+        assert.equal(check.current.dur, '0.2s');
+        assert.ok(check.current.anims > 0 && check.current.after < 340, JSON.stringify(check.current));
+      }
+    });
+
+    await t.test('lightbox zoom and overlay placement settle without relying on transition events', async () => {
+      await browser.navigate(`http://127.0.0.1:${server.address().port}/client/`);
+      await waitFor('app shell ready', `!!document.body?.dataset.layout && !!document.getElementById('image-lightbox')`);
+      const svg = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="#336699"/></svg>')}`;
+      const runScenario = async (inAppOff) => run(`
+        const { openImageLightbox } = await import('/client/app.mjs');
+        const prevMotion = document.documentElement.dataset.motion;
+        if (${inAppOff}) document.documentElement.dataset.motion = 'off';
+        const dlg = document.getElementById('image-lightbox');
+        const stage = document.getElementById('lightbox-stage');
+        const img = document.getElementById('lightbox-img');
+        const bar = document.getElementById('lightbox-overlay');
+        const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.dataset.motion === 'off';
+        let transitionEnds = 0;
+        const onEnd = (e) => { if (e.target === img || e.target === dlg) transitionEnds++; };
+        dlg.addEventListener('transitionend', onEnd);
+        const waitSettle = async () => {
+          if (reduced) {
+            await new Promise((r) => requestAnimationFrame(r));
+            return;
+          }
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const anims = [dlg, img].flatMap((el) => el.getAnimations()).filter((a) => a.playState !== 'finished');
+          if (anims.length) {
+            await Promise.allSettled(anims.map((a) => a.finished));
+            await new Promise((r) => requestAnimationFrame(r));
+          }
+        };
+        const measure = () => {
+          const r = bar.getBoundingClientRect(), i = img.getBoundingClientRect(), s = stage.getBoundingClientRect();
+          const left = Math.max(i.left, s.left), right = Math.min(i.right, s.right);
+          const top = Math.max(i.top, s.top), bottom = Math.min(i.bottom, s.bottom);
+          return {
+            zoomed: stage.classList.contains('is-zoomed'),
+            imgW: Math.round(i.width),
+            insideStage: r.left >= s.left - 1 && r.right <= s.right + 1 && r.top >= s.top - 1 && r.bottom <= s.bottom + 1,
+            insidePic: r.right <= right + 1 && r.top >= top - 1 && r.bottom <= bottom + 1,
+            rightGap: Math.round(right - r.right),
+            topGap: Math.round(r.top - top),
+          };
+        };
+        try {
+          const loaded = new Promise((resolve) => img.addEventListener('load', resolve, { once: true }));
+          openImageLightbox({ src: ${JSON.stringify(svg)}, title: 'Fixture' });
+          await loaded;
+          await waitSettle();
+          const opened = measure();
+          dlg.dispatchEvent(new KeyboardEvent('keydown', { key: '+', bubbles: true, cancelable: true }));
+          dlg.dispatchEvent(new KeyboardEvent('keydown', { key: '+', bubbles: true, cancelable: true }));
+          if (!reduced) await waitSettle();
+          const zoomedIn = measure();
+          dlg.dispatchEvent(new KeyboardEvent('keydown', { key: '0', bubbles: true, cancelable: true }));
+          if (!reduced) await waitSettle();
+          const reset = measure();
+          return {
+            reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
+            inAppOff: document.documentElement.dataset.motion === 'off',
+            transitionEnds,
+            opened,
+            zoomedIn,
+            reset,
+          };
+        } finally {
+          dlg.removeEventListener('transitionend', onEnd);
+          if (dlg.open) {
+            await new Promise((resolve) => {
+              dlg.addEventListener('close', resolve, { once: true });
+              dlg.close();
+            });
+          }
+          if (prevMotion === undefined) delete document.documentElement.dataset.motion;
+          else document.documentElement.dataset.motion = prevMotion;
+        }
+      `);
+      const scenarios = motion === 'reduce' ? [false] : [false, true];
+      for (const inAppOff of scenarios) {
+        const res = await runScenario(inAppOff);
+        for (const [label, m] of [['opened', res.opened], ['zoomedIn', res.zoomedIn], ['reset', res.reset]]) {
+          assert.ok(m.insideStage && m.insidePic, `${label} placement: ${JSON.stringify(res)}`);
+          assert.ok(m.rightGap >= 6 && m.rightGap <= 10, `${label} rightGap: ${JSON.stringify(res)}`);
+          assert.ok(m.topGap >= 6 && m.topGap <= 10, `${label} topGap: ${JSON.stringify(res)}`);
+        }
+        assert.equal(res.opened.zoomed, false);
+        assert.equal(res.zoomedIn.zoomed, true);
+        assert.ok(res.zoomedIn.imgW > res.opened.imgW, JSON.stringify(res));
+        assert.equal(res.reset.zoomed, false);
+        assert.equal(res.reset.imgW, res.opened.imgW);
+        if (motion === 'reduce' || inAppOff) {
+          assert.equal(res.transitionEnds, 0, `reduced motion must settle without transitionend: ${JSON.stringify(res)}`);
+        }
+      }
+    });
+
+    await t.test('live logs stay quiet during history patches and restore polite announcements for arrivals', async () => {
+      const domCheck = await run(`
+        const { patchFeed } = await import('/client/app.mjs');
+        const checkList = async (id) => {
+          const list = document.getElementById(id);
+          const events = [];
+          const obs = new MutationObserver((records) => {
+            for (const r of records) {
+              if (r.addedNodes.length) events.push({ live: list.getAttribute('aria-live'), count: r.addedNodes.length });
+            }
+          });
+          obs.observe(list, { childList: true });
+          const row = (key, text) => ({
+            key, sig: text, content: text,
+            build() { const el = document.createElement('div'); el.className = 'post'; el.textContent = text; return el; },
+          });
+          const history = [row('m:1', 'first'), row('m:2', 'second')];
+          patchFeed(list, history, { quiet: true });
+          const rightAfter = list.getAttribute('aria-live');
+          await new Promise((r) => requestAnimationFrame(r));
+          const afterFrame1 = list.getAttribute('aria-live');
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const afterRestore = list.getAttribute('aria-live');
+          const historyEvents = events.splice(0);
+          patchFeed(list, [...history, row('m:3', 'live arrival')], { quiet: false });
+          await Promise.resolve();
+          const liveEvents = events.splice(0);
+          obs.disconnect();
+          list.replaceChildren();
+          return { rightAfter, afterFrame1, afterRestore, historyEvents, liveEvents };
+        };
+        return { feed: await checkList('feed'), thread: await checkList('thread-list') };
+      `);
+      for (const [name, r] of Object.entries(domCheck)) {
+        assert.equal(r.rightAfter, 'off', `${name}: ${JSON.stringify(r)}`);
+        assert.equal(r.afterFrame1, 'off', `${name}: ${JSON.stringify(r)}`);
+        assert.equal(r.afterRestore, 'polite', `${name}: ${JSON.stringify(r)}`);
+        assert.ok(r.historyEvents.length > 0 && r.historyEvents.every((e) => e.live === 'off'), `${name}: ${JSON.stringify(r)}`);
+        assert.ok(r.liveEvents.length === 1 && r.liveEvents[0].live === 'polite', `${name}: ${JSON.stringify(r)}`);
+      }
+      if (motion !== 'no-preference' || !process.env.NOISE_TEST_SERVER_BINARY) return;
+      const { startDevUi } = await import('./dev-ui.mjs');
+      const dev = await startDevUi({ port: 0, seed: 'demo', voice: false, sessionFile: false, log: () => {} });
+      const liveBrowser = await launchBrowser({ label: 'live-log', disableGpu: true });
+      try {
+        await liveBrowser.send('Page.enable');
+        await liveBrowser.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+        await liveBrowser.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+        await liveBrowser.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `
+            window.__logObs = [];
+            const attach = () => {
+              const obs = new MutationObserver((records) => {
+                for (const r of records) {
+                  if (r.type === 'childList' && r.addedNodes.length && (r.target.id === 'feed' || r.target.id === 'thread-list')) {
+                    const keys = [...r.addedNodes].filter((n) => n.nodeType === 1).map((n) => n.dataset?.key || n.className);
+                    if (keys.length) window.__logObs.push({ id: r.target.id, live: r.target.getAttribute('aria-live'), keys });
+                  }
+                }
+              });
+              for (const id of ['feed', 'thread-list']) {
+                const el = document.getElementById(id);
+                if (el) obs.observe(el, { childList: true });
+              }
+            };
+            if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', attach, { once: true });
+            else attach();
+          `,
+        });
+        const waitLive = async (what, expr) => {
+          for (let i = 0; i < 200; i++) {
+            if (await liveBrowser.evaluate(expr).catch(() => false)) return;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          assert.fail(`${what}: ${expr}`);
+        };
+        const settleFrames = () => liveBrowser.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))');
+        // 1. Cold sign-in
+        await liveBrowser.navigate(dev.signInUrl('jamie'));
+        await waitLive('sign-in feed', "!document.getElementById('panes').hidden && document.querySelectorAll('#feed .post').length >= 2");
+        await settleFrames();
+        const signIn = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0), live: document.getElementById('feed').getAttribute('aria-live') })");
+        assert.ok(signIn.obs.length > 0 && signIn.obs.every((e) => e.live === 'off'), `sign-in: ${JSON.stringify(signIn)}`);
+        assert.equal(signIn.live, 'polite');
+
+        // 2. Channel switch (#general -> #clips)
+        const clipsId = typeof dev.channels.clips === 'number' ? dev.channels.clips : dev.channels.clips.channel_id;
+        await liveBrowser.evaluate(`document.querySelector('#channels button[data-id="${clipsId}"]').click()`);
+        await waitLive('clips history', "document.getElementById('feed').textContent.includes('boss phase at 2:14')");
+        await settleFrames();
+        const switched = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0), live: document.getElementById('feed').getAttribute('aria-live') })");
+        assert.ok(switched.obs.length > 0 && switched.obs.every((e) => e.live === 'off'), `channel switch: ${JSON.stringify(switched)}`);
+        assert.equal(switched.live, 'polite');
+
+        // 3. Returning reader reload with 2 missed messages caught up after sign-in (warm cache + server catch-up)
+        await liveBrowser.navigate('about:blank');
+        await dev.api(dev.members.mara.token, 'history', { op: 'send_message', channel_id: clipsId, client_message_id: 'catchup-1', body: 'missed while reloading 1', upload_ids: [] });
+        await dev.api(dev.members.mara.token, 'history', { op: 'send_message', channel_id: clipsId, client_message_id: 'catchup-2', body: 'missed while reloading 2', upload_ids: [] });
+        await liveBrowser.navigate(dev.signInUrl('jamie'));
+        await waitLive('reloaded panes', "!document.getElementById('panes').hidden && !!document.querySelector('#channels button[data-id=\"" + clipsId + "\"]')");
+        await liveBrowser.evaluate(`document.querySelector('#channels button[data-id="${clipsId}"]').click()`);
+        await waitLive('catch-up synced', "document.getElementById('feed').textContent.includes('missed while reloading 2')");
+        await settleFrames();
+        const catchup = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0), live: document.getElementById('feed').getAttribute('aria-live') })");
+        assert.ok(catchup.obs.length > 0 && catchup.obs.every((e) => e.live === 'off'), `post-reload catch-up must stay quiet: ${JSON.stringify(catchup)}`);
+        assert.equal(catchup.live, 'polite');
+
+        // 4. Genuine live arrival after catch-up
+        const liveMsg = (await dev.api(dev.members.mara.token, 'history', { op: 'send_message', channel_id: clipsId, client_message_id: 'live-1', body: 'real live arrival 771', upload_ids: [] })).message;
+        await waitLive('live arrival', "document.getElementById('feed').textContent.includes('real live arrival 771')");
+        await settleFrames();
+        const arrived = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0), live: document.getElementById('feed').getAttribute('aria-live') })");
+        assert.ok(arrived.obs.some((e) => e.id === 'feed' && e.live === 'polite'), `live arrival must be polite: ${JSON.stringify(arrived)}`);
+
+        // 5. Thread open (quiet) + live thread reply (polite)
+        await dev.api(dev.members.mara.token, 'history', { op: 'send_message', channel_id: clipsId, client_message_id: 'thr-1', thread_root_seq: liveMsg.seq, body: 'existing reply 1', upload_ids: [] });
+        await waitLive('thread chip', `!!document.querySelector('#feed .thr[data-root="${liveMsg.seq}"]')`);
+        await settleFrames();
+        await liveBrowser.evaluate('window.__logObs.splice(0)');
+        await liveBrowser.evaluate(`document.querySelector('#feed .thr[data-root="${liveMsg.seq}"]').click()`);
+        await waitLive('thread opened', "!document.getElementById('thread-pane').hidden && document.getElementById('thread-list').textContent.includes('existing reply 1')");
+        await settleFrames();
+        const threadOpen = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0).filter((e) => e.id === 'thread-list'), live: document.getElementById('thread-list').getAttribute('aria-live') })");
+        assert.ok(threadOpen.obs.length > 0 && threadOpen.obs.every((e) => e.live === 'off'), `thread open: ${JSON.stringify(threadOpen)}`);
+        assert.equal(threadOpen.live, 'polite');
+
+        await dev.api(dev.members.mara.token, 'history', { op: 'send_message', channel_id: clipsId, client_message_id: 'thr-2', thread_root_seq: liveMsg.seq, body: 'live reply 2', upload_ids: [] });
+        await waitLive('live thread reply', "document.getElementById('thread-list').textContent.includes('live reply 2')");
+        await settleFrames();
+        const threadLive = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0).filter((e) => e.id === 'thread-list'), live: document.getElementById('thread-list').getAttribute('aria-live') })");
+        assert.ok(threadLive.obs.some((e) => e.live === 'polite'), `live thread reply: ${JSON.stringify(threadLive)}`);
+      } finally {
+        await liveBrowser.close().catch(() => {});
+        await dev.close().catch(() => {});
+      }
     });
   } finally {
     await browser.close();

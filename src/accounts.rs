@@ -115,6 +115,8 @@ const USERNAME_MIN: usize = 3;
 const USERNAME_MAX: usize = 32;
 const OWNER_INVITE_TTL: i64 = 24 * 3600;
 const RESET_TTL: i64 = 24 * 3600;
+/// Fixed lifetime for explicit "remember this device" password sign-ins (7 days).
+pub const REMEMBERED_SESSION_TTL: i64 = 7 * 24 * 3600;
 
 // Hash domains keep one kind of secret from being accepted as another.
 const SESSION: &[u8] = b"noise/session";
@@ -252,6 +254,8 @@ pub enum Command {
     SignIn {
         username: String,
         password: Secret,
+        #[serde(default)]
+        remember_device: bool,
     },
     /// Set a new password with the personal recovery code. Revokes all sessions.
     Recover {
@@ -625,6 +629,7 @@ pub fn admin(db: &mut Connection, command: AdminCommand) -> Result<Value> {
             json!({"member_id": member_id, "reset_code": code, "expires_at": expires_at})
         }
         AdminCommand::RevokeSessions { member_id } => {
+            prune_expired_member_sessions(&tx, member_id, now())?;
             let revoked = tx.execute("DELETE FROM sessions WHERE member_id = ?1", [member_id])?;
             json!({"member_id": member_id, "sessions_revoked": revoked})
         }
@@ -656,7 +661,11 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             |_, _, _, _| Ok(()),
         )
         .map(|(value, _)| value),
-        Command::SignIn { username, password } => sign_in(db, &username, password.expose()),
+        Command::SignIn {
+            username,
+            password,
+            remember_device,
+        } => sign_in(db, &username, password.expose(), remember_device),
         Command::Recover {
             username,
             recovery_code,

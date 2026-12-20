@@ -107,6 +107,7 @@ pub struct StreamMetrics {
     relay_read_drops: AtomicU64,
     relay_full_drops: AtomicU64,
     relay_delivery_drops: AtomicU64,
+    relay_unconfirmed_deliveries: AtomicU64,
     watch_queue_drops: AtomicU64,
     watch_order_gaps: AtomicU64,
     publish_plis_sent: AtomicU64,
@@ -129,6 +130,7 @@ pub struct StreamMetricsSnapshot {
     pub relay_read_drops: u64,
     pub relay_full_drops: u64,
     pub relay_delivery_drops: u64,
+    pub relay_unconfirmed_deliveries: u64,
     pub watch_queue_drops: u64,
     pub watch_order_gaps: u64,
     pub publish_plis_sent: u64,
@@ -195,6 +197,12 @@ impl StreamMetrics {
     #[inline]
     pub fn inc_relay_delivery_drops(&self) {
         self.relay_delivery_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn inc_relay_unconfirmed_deliveries(&self) {
+        self.relay_unconfirmed_deliveries
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -277,6 +285,7 @@ impl StreamMetrics {
             relay_read_drops: self.relay_read_drops.load(Ordering::Relaxed),
             relay_full_drops: self.relay_full_drops.load(Ordering::Relaxed),
             relay_delivery_drops: self.relay_delivery_drops.load(Ordering::Relaxed),
+            relay_unconfirmed_deliveries: self.relay_unconfirmed_deliveries.load(Ordering::Relaxed),
             watch_queue_drops: self.watch_queue_drops.load(Ordering::Relaxed),
             watch_order_gaps: self.watch_order_gaps.load(Ordering::Relaxed),
             publish_plis_sent: self.publish_plis_sent.load(Ordering::Relaxed),

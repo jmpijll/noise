@@ -1,5 +1,7 @@
 # Optional Nginx Proxy Manager overlay. Set NOISE_PROXY_NETWORK to the
 # existing user-defined network also joined by the proxy in its own stack.
+# When running multiple Noise stacks on the same external proxy network, set
+# NOISE_PROXY_ALIAS (e.g. noise2-server) so container DNS aliases do not collide.
 services:
   server:
     environment:
@@ -8,7 +10,7 @@ services:
       default: {}
       proxy:
         aliases:
-          - noise-server
+          - ${NOISE_PROXY_ALIAS:-noise-server}
 networks:
   proxy:
     external: true

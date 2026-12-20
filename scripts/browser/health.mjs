@@ -27,6 +27,16 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.
 const MOCKUP_FILE = path.join(ROOT, 'docs', 'ux-hillclimb', 'mockup.html');
 const SHOTS_DIR = path.join(ROOT, 'docs', 'ux-hillclimb', 'impl-shots');
 const DO_SHOTS = process.argv.includes('--shots');
+// Reference 1440x900 card geometry from the WP12 design mockup, used when the
+// standalone mockup HTML is not included in this checkout.
+const BASELINE_MOCKUP_GEOMETRY = {
+  head: { x: 348, y: 24, bottom: 56, w: 752, h: 32 },
+  kpis: { x: 348, y: 90, bottom: 184, w: 752, h: 94 },
+  update: { x: 348, y: 198, bottom: 467, w: 752, h: 269 },
+  checks: { x: 348, y: 475, bottom: 730, w: 752, h: 255 },
+  chart: { x: 348, y: 738, bottom: 891, w: 424, h: 153 },
+  backup: { x: 786, y: 738, bottom: 891, w: 314, h: 153 },
+};
 
 const binaryArg = process.argv.indexOf('--binary');
 
@@ -262,27 +272,42 @@ try {
     && layout.blocks.find((b) => b.key === 'cmd-backup')?.text === steps.backup, JSON.stringify(clipped.length ? clipped : layout.blocks.map((b) => b.key)));
 
   // 6b. Full-pane geometry vs the mockup at 1440×900 and 820×560.
-  const mockB = await launchBrowser({ label: 'health-mockup', disableGpu: true });
-  browsers.push(mockB);
-  await mockB.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-  await mockB.navigate(pathToFileURL(MOCKUP_FILE).href + '?bare#health');
-  await mockB.evaluate("document.body.classList.add('bare'); show('health'); void 0;");
-  await mockB.evaluate('document.fonts.ready');
-  await new Promise((r) => setTimeout(r, 150));
-  const mockGeom = await mockB.evaluate(`(() => {
-    const d = document.querySelector('.device');
-    const dr = d.getBoundingClientRect();
-    const box = (sel) => { const r = d.querySelector(sel).getBoundingClientRect(); return { x: Math.round(r.x - dr.x), y: Math.round(r.y - dr.y), bottom: Math.round(r.bottom - dr.y), w: Math.round(r.width), h: Math.round(r.height) }; };
-    return { head: box('.set-main h2'), kpis: box('[data-n=kpis]'), update: box('[data-n=update]'), checks: box('[data-n=checks]'), chart: box('[data-n=chart]'), backup: box('[data-n=backup]') };
-  })()`);
-  await mockB.close().catch(() => {});
+  const hasMockup = await fsp.access(MOCKUP_FILE).then(() => true, () => false);
+  let mockGeom = BASELINE_MOCKUP_GEOMETRY;
+  if (hasMockup) {
+    const mockB = await launchBrowser({ label: 'health-mockup', disableGpu: true });
+    browsers.push(mockB);
+    await mockB.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await mockB.navigate(pathToFileURL(MOCKUP_FILE).href + '?bare#health');
+    await mockB.evaluate("document.body.classList.add('bare'); show('health'); void 0;");
+    await mockB.evaluate('document.fonts.ready');
+    await new Promise((r) => setTimeout(r, 150));
+    mockGeom = await mockB.evaluate(`(() => {
+      const d = document.querySelector('.device');
+      const dr = d.getBoundingClientRect();
+      const box = (sel) => { const r = d.querySelector(sel).getBoundingClientRect(); return { x: Math.round(r.x - dr.x), y: Math.round(r.y - dr.y), bottom: Math.round(r.bottom - dr.y), w: Math.round(r.width), h: Math.round(r.height) }; };
+      return { head: box('.set-main h2'), kpis: box('[data-n=kpis]'), update: box('[data-n=update]'), checks: box('[data-n=checks]'), chart: box('[data-n=chart]'), backup: box('[data-n=backup]') };
+    })()`);
+    await mockB.close().catch(() => {});
+  }
   const implGeom = async (w, ht) => {
     await J.send('Emulation.setDeviceMetricsOverride', { width: w, height: ht, deviceScaleFactor: 1, mobile: false });
     await J.evaluate(`document.querySelector('[data-settings=health]').scrollTop = 0; void 0`);
     await new Promise((r) => setTimeout(r, 150));
     return J.evaluate(`(() => {
       const box = (sel) => { const el = document.querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), bottom: Math.round(r.bottom), w: Math.round(r.width), h: Math.round(r.height) }; };
-      return { viewport: [innerWidth, innerHeight], pane: box('#settings-editor'), head: box('.hl-title'), kpis: box('.hl-kpis'), update: box('.hl-update'), checks: box('.hl-checks'), chart: box('.hl-chart'), backup: box('.hl-backup') };
+      const kpiSubs = [...document.querySelectorAll('.hl-kpi-sub')].map((el) => {
+        const lh = parseFloat(getComputedStyle(el).lineHeight) || 0;
+        const r = el.getBoundingClientRect();
+        return {
+          lines: lh > 0 ? Math.max(1, Math.round(r.height / lh)) : 1,
+          lineHeight: Math.round(lh),
+          h: Math.round(r.height),
+          clipped: el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1,
+        };
+      });
+      const kpiOverflow = [...document.querySelectorAll('.hl-kpi')].some((el) => el.scrollWidth > el.clientWidth + 1);
+      return { viewport: [innerWidth, innerHeight], pane: box('#settings-editor'), head: box('.hl-title'), kpis: box('.hl-kpis'), update: box('.hl-update'), checks: box('.hl-checks'), chart: box('.hl-chart'), backup: box('.hl-backup'), kpiSubs, kpiOverflow };
     })()`);
   };
   const g1440 = await implGeom(1440, 900);
@@ -296,13 +321,30 @@ try {
     && within8(g1440.chart?.y, mockGeom.chart.y) && within8(g1440.chart?.bottom, mockGeom.chart.bottom) && g1440.chart?.bottom <= 900
     && within8(g1440.backup?.y, mockGeom.backup.y) && within8(g1440.backup?.bottom, mockGeom.backup.bottom) && g1440.backup?.bottom <= 900,
     JSON.stringify({ mockGeom, g1440 }));
-  check('820 × 560: full pane, reachability card near y=475 (±8 px), and chart/backup align top and bottom',
+  // RC16 allows .hl-kpi-sub to wrap rather than truncate with ellipsis on
+  // narrow desktop columns (e.g. "no cgroup on this host" at 820×560).
+  // Account for at most one measured extra subtitle line and verify no
+  // unrelated KPI/update growth or card clipping occurs.
+  const maxSubLines820 = Math.max(1, ...g820.kpiSubs.map((s) => s.lines));
+  const extraSubLines820 = maxSubLines820 - 1;
+  const wrappedSub820 = g820.kpiSubs.find((s) => s.lines === maxSubLines820);
+  const extraSubWrapPx820 = extraSubLines820 === 1 && wrappedSub820
+    ? Math.max(0, wrappedSub820.h - wrappedSub820.lineHeight)
+    : 0;
+  check('820 × 560: KPI subtitles wrap by at most one line with no clipping or unrelated KPI/update growth (±8 px)',
+    extraSubLines820 <= 1 && !g820.kpiOverflow && g820.kpiSubs.every((s) => !s.clipped)
+    && within8(g820.head?.y, mockGeom.head.y) && within8(g820.kpis?.y, mockGeom.kpis.y)
+    && within8(g820.kpis?.h, mockGeom.kpis.h + extraSubWrapPx820)
+    && within8(g820.update?.y, mockGeom.update.y + extraSubWrapPx820)
+    && within8(g820.update?.h, mockGeom.update.h),
+    JSON.stringify({ mockGeom, g820, extraSubLines820, extraSubWrapPx820 }));
+  check('820 × 560: full pane, reachability card near y=475 + measured subtitle wrap (±8 px), and chart/backup align top and bottom',
     g820.pane?.x === 0 && g820.pane?.y === 0 && g820.pane?.w === 820 && g820.pane?.h === 560
-    && within8(g820.checks?.y, mockGeom.checks.y)
+    && within8(g820.checks?.y, mockGeom.checks.y + extraSubWrapPx820)
     && g820.chart && g820.backup && within8(g820.chart.y, g820.backup.y) && within8(g820.chart.bottom, g820.backup.bottom),
-    JSON.stringify({ mockGeom, g820 }));
+    JSON.stringify({ mockGeom, g820, extraSubLines820, extraSubWrapPx820 }));
   console.log(`  geometry 1440x900: mockup chart ${mockGeom.chart.y}..${mockGeom.chart.bottom} backup ${mockGeom.backup.y}..${mockGeom.backup.bottom} checks y=${mockGeom.checks.y}; impl chart ${g1440.chart?.y}..${g1440.chart?.bottom} backup ${g1440.backup?.y}..${g1440.backup?.bottom} checks y=${g1440.checks?.y}`);
-  console.log(`  geometry 820x560:  mockup checks y=${mockGeom.checks.y}; impl checks y=${g820.checks?.y} chart ${g820.chart?.y}..${g820.chart?.bottom} backup ${g820.backup?.y}..${g820.backup?.bottom}`);
+  console.log(`  geometry 820x560:  mockup checks y=${mockGeom.checks.y} (+${extraSubWrapPx820}px from ${extraSubLines820} extra KPI sub line); impl checks y=${g820.checks?.y} kpis h=${g820.kpis?.h} update h=${g820.update?.h} chart ${g820.chart?.y}..${g820.chart?.bottom} backup ${g820.backup?.y}..${g820.backup?.bottom}`);
 
   // 6c. 390 × 844 phone layout ruling + trusted pointer click nav scroll + worse+update above 844 fold.
   await J.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
@@ -606,15 +648,23 @@ try {
     await v.refresh();
     const active = panel().open && panel().textContent.includes('No client reports yet') && panel().textContent.includes('optional');
     data.video.client_samples = [{ leg: 7, track: 1, path: 'viewer', codec: 'h264', at_ms: data.now_ms, metrics: { fps: 30 }, browser_reason: 'x'.repeat(100) }];
+    data.video.metrics.relay_unconfirmed_deliveries = 3;
     await v.refresh();
+    const metricRows = () => new Map([...panel().querySelectorAll('[data-part="stream-metrics"] dl > div')]
+      .map((row) => [row.querySelector('dt')?.textContent, row.querySelector('dd')?.textContent]));
     const report = panel().textContent.includes('decoded 30 fps') && panel().scrollWidth <= panel().clientWidth;
+    const unconfirmed = metricRows().get('Deliveries without acknowledgement') === '3'
+      && metricRows().get('Drops (pub q / in-flight / relay read / full / deliv / watch q / gaps)')?.split(' / ').length === 7;
+    delete data.video.metrics.relay_unconfirmed_deliveries;
+    await v.refresh();
+    const unconfirmedLegacy = metricRows().get('Deliveries without acknowledgement') === '—';
     delete data.video.metrics;
     delete data.video.watch_samples;
     delete data.video.client_samples;
     await v.refresh();
     const unavailable = panel().textContent.includes('unavailable on this host') && !panel().textContent.includes('No recent streams');
     v.destroy(); root.remove();
-    return { initial, active, report, unavailable };
+    return { initial, active, report, unconfirmed, unconfirmedLegacy, unavailable };
   })(${JSON.stringify(overview)})`);
   check('owner diagnostics stay open through refresh and distinguish missing reports, inactivity and older hosts',
     Object.values(diagnostics).every(Boolean), JSON.stringify(diagnostics));

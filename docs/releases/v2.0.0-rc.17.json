@@ -1,0 +1,36 @@
+{
+  "label": "RC17   /   PUBLIC PLAYTEST",
+  "headline": "Fewer sign-ins. Smoother room moves.",
+  "cards": [
+    [
+      "STREAMING",
+      "Room for large frames",
+      "Large video frames get extra delivery time. Health now lists missing acknowledgements separately from dropped frames."
+    ],
+    [
+      "SESSIONS",
+      "Clearer lock notices",
+      "When a session ends during a call or share, Noise stops capture immediately and explains what ended."
+    ],
+    [
+      "SIGN-IN",
+      "Remember me",
+      "Opt in on browsers for 7 days. Off by default, and Windows stays separate."
+    ],
+    [
+      "VOICE",
+      "Room moves",
+      "Moving a caller into a newly created voice room waits for it to load."
+    ],
+    [
+      "ACCESSIBILITY",
+      "Immediate layouts",
+      "System reduced motion now matches the in-app switch so docks, overlays and clipping settle at once."
+    ],
+    [
+      "AUDIO",
+      "Audio cleanup",
+      "Changing share sources, stopping a broadcast or moving rooms cleans up separate stream audio."
+    ]
+  ]
+}

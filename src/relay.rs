@@ -33,7 +33,7 @@ const MAX_SUBSCRIPTIONS: usize = control::MAX_TRACKS;
 const PREFIX_LEN: usize = VERSION.len() + 32;
 pub const MAX_PACKET: usize = 1100;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
-use frame::FIRST_KEYFRAME_GRACE;
+use frame::{FIRST_KEYFRAME_GRACE, FRAME_BUDGET};
 const KEYFRAME_RETRY: Duration = Duration::from_millis(100);
 /// Minimum interval between keyframe notifications delivered to one publisher,
 /// coalescing bursts across viewers while never dropping pending requests.
@@ -45,6 +45,11 @@ const MIN_IN_FLIGHT_SLOTS: usize = 16;
 const DEFAULT_IN_FLIGHT_SLOTS: usize = 24;
 const MAX_IN_FLIGHT_SLOTS: usize = 64;
 const RELAY_WAIT_SLOTS: usize = 16;
+const MIN_FORWARD_FLOOR: Duration = Duration::from_millis(25);
+const MAX_DELTA_READ_BUDGET: Duration = Duration::from_millis(200);
+const MAX_KEYFRAME_READ_BUDGET: Duration = Duration::from_millis(325);
+const MAX_DELTA_FORWARD_AGE: Duration = Duration::from_millis(225);
+const MAX_KEYFRAME_FORWARD_AGE: Duration = Duration::from_millis(350);
 
 /// Rate-aware per-viewer in-flight frame slots for the relay -> viewer hop.
 /// Scales with the watched tracks' requested bitrate (capped at 64, never below
@@ -195,6 +200,102 @@ fn downstream_hint(has_direct_viewer: bool, estimate: impl FnOnce() -> Option<u3
     if has_direct_viewer { 0 } else { estimate().unwrap_or_default() }
 }
 
+#[derive(Clone, Copy)]
+struct FrameMeta {
+    accepted_at: Instant,
+    now: Instant,
+    keyframe: Option<bool>,
+    frame_id: u64,
+    kf_batch: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    Confirmed,
+    Unconfirmed,
+    Failed,
+}
+
+fn delta_read_budget(min_rtt: Duration) -> Duration {
+    // Loopback/LAN stays at 75 ms; WAN links earn up to ~3 extra RTT rounds
+    // for multi-round deltas on an app-limited cwnd, capped at 200 ms.
+    let wan = min_rtt
+        .saturating_mul(3)
+        .saturating_add(Duration::from_millis(25));
+    FRAME_BUDGET.max(wan).min(MAX_DELTA_READ_BUDGET)
+}
+
+fn keyframe_read_budget(min_rtt: Duration) -> Duration {
+    let base = FRAME_BUDGET + FIRST_KEYFRAME_GRACE;
+    let wan = min_rtt
+        .saturating_mul(4)
+        .saturating_add(Duration::from_millis(25));
+    base.max(wan).min(MAX_KEYFRAME_READ_BUDGET)
+}
+
+fn forward_deadline(
+    accepted_at: Instant,
+    now: Instant,
+    first: bool,
+    keyframe: Option<bool>,
+    bytes: usize,
+    min_rtt: Duration,
+    cwnd: u64,
+) -> Instant {
+    if first {
+        let anchored = accepted_at + FRAME_BUDGET + FIRST_KEYFRAME_GRACE;
+        let floor = now + FRAME_BUDGET;
+        return anchored
+            .max(floor)
+            .min(accepted_at + MAX_KEYFRAME_FORWARD_AGE);
+    }
+    if keyframe == Some(true) {
+        let extra = frame::keyframe_extra_budget(bytes, min_rtt, cwnd, FRAME_BUDGET);
+        let anchored = accepted_at + FRAME_BUDGET + extra;
+        let floor = now + MIN_FORWARD_FLOOR + extra;
+        let ceiling = if extra.is_zero() {
+            MAX_DELTA_FORWARD_AGE
+        } else {
+            MAX_KEYFRAME_FORWARD_AGE
+        };
+        return anchored.max(floor).min(accepted_at + ceiling);
+    }
+    let anchored = accepted_at + FRAME_BUDGET;
+    let floor = now + MIN_FORWARD_FLOOR;
+    anchored.max(floor).min(accepted_at + MAX_DELTA_FORWARD_AGE)
+}
+
+fn apply_write_startup(
+    startup: &Startup,
+    establishing: bool,
+    first: bool,
+    keyframe: Option<bool>,
+    frame_id: u64,
+    outcome: WriteOutcome,
+) -> bool {
+    if establishing {
+        if outcome == WriteOutcome::Confirmed {
+            startup.state.store(PLAYING, Ordering::Relaxed);
+        } else if first {
+            // Another keyframe can succeed before this write times out. Never
+            // unlock deltas on an unconfirmed or failed first keyframe.
+            let _ = startup.state.compare_exchange(
+                SENDING_FIRST,
+                WAITING,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+    match outcome {
+        WriteOutcome::Failed => keyframe.is_some() && startup.loss(frame_id),
+        WriteOutcome::Confirmed => establishing,
+        // An ACK-only timeout after finish() already reset the stream to bound
+        // memory; do not feed it into startup repair loops.
+        WriteOutcome::Unconfirmed => false,
+    }
+}
+
 impl Subscriber {
     fn grow_slots(&self, target: usize) {
         grow_slot_capacity(&self.slot_capacity, &self.in_flight, target);
@@ -203,21 +304,18 @@ impl Subscriber {
     fn forward(
         &self,
         data: &Bytes,
-        deadline: Instant,
-        keyframe: Option<bool>,
-        frame_id: u64,
-        writes: &mut JoinSet<(Result<()>, bool, Option<u64>)>,
-        kf_batch: Option<u64>,
+        meta: FrameMeta,
+        writes: &mut JoinSet<(WriteOutcome, bool, Option<u64>)>,
     ) -> Forward {
-        if keyframe.is_some() {
+        if meta.keyframe.is_some() {
             self.startup
                 .repair_until
                 .get_or_init(|| Instant::now() + STARTUP_REPAIR_WINDOW);
         }
-        if keyframe == Some(false) && self.startup.state.load(Ordering::Relaxed) == WAITING {
+        if meta.keyframe == Some(false) && self.startup.state.load(Ordering::Relaxed) == WAITING {
             return Forward::NeedsKeyframe;
         }
-        let first = keyframe == Some(true)
+        let first = meta.keyframe == Some(true)
             && self
                 .startup
                 .state
@@ -236,20 +334,25 @@ impl Subscriber {
             None
         };
         let startup = self.startup.clone();
-        if keyframe == Some(true) && startup.active() {
-            startup.anchor.fetch_max(frame_id, Ordering::Relaxed);
+        if meta.keyframe == Some(true) && startup.active() {
+            startup.anchor.fetch_max(meta.frame_id, Ordering::Relaxed);
         }
         let establishing =
-            keyframe == Some(true) && startup.state.load(Ordering::Relaxed) != PLAYING;
+            meta.keyframe == Some(true) && startup.state.load(Ordering::Relaxed) != PLAYING;
         let conn = self.connection.clone();
         let data = data.clone();
         let egress = self.egress;
         let slots = self.in_flight.clone();
-        let deadline = if first {
-            deadline + FIRST_KEYFRAME_GRACE
-        } else {
-            deadline
-        };
+        let path = self.connection.stats().path;
+        let deadline = forward_deadline(
+            meta.accepted_at,
+            meta.now,
+            first,
+            meta.keyframe,
+            data.len(),
+            path.min_rtt,
+            path.cwnd,
+        );
         writes.spawn(async move {
             let result = async {
                 let _slot = match slot {
@@ -261,34 +364,29 @@ impl Subscriber {
                     }
                 };
                 let len = data.len();
-                frame::send_with_hint(&conn, data, deadline, keyframe).await?;
-                if let Some(egress) = egress {
+                let delivered = frame::send_with_hint(&conn, data, deadline, meta.keyframe).await?;
+                if delivered == frame::ForwardOutcome::Confirmed
+                    && let Some(egress) = egress
+                {
                     egress.add(len);
                 }
-                Ok(())
+                Ok::<_, anyhow::Error>(delivered)
             }
             .await;
-            if establishing {
-                if result.is_ok() {
-                    startup.state.store(PLAYING, Ordering::Relaxed);
-                } else if first {
-                    // Another keyframe can succeed before this write times out.
-                    let _ = startup.state.compare_exchange(
-                        SENDING_FIRST,
-                        WAITING,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                }
-            }
-            let check_repair = if result.is_err() {
-                keyframe.is_some() && startup.loss(frame_id)
-            } else {
-                // Always wake the relay when the first send completes. A
-                // concurrent loss may still be pending behind SENDING_FIRST.
-                establishing
+            let outcome = match result {
+                Ok(frame::ForwardOutcome::Confirmed) => WriteOutcome::Confirmed,
+                Ok(frame::ForwardOutcome::Unconfirmed) => WriteOutcome::Unconfirmed,
+                Err(_) => WriteOutcome::Failed,
             };
-            (result, check_repair, kf_batch)
+            let check_repair = apply_write_startup(
+                &startup,
+                establishing,
+                first,
+                meta.keyframe,
+                meta.frame_id,
+                outcome,
+            );
+            (outcome, check_repair, meta.kf_batch)
         });
         Forward::Queued
     }
@@ -894,6 +992,66 @@ impl Membership {
     }
 }
 
+async fn read_relay_frame(
+    mut stream: quinn::RecvStream,
+    track: u8,
+    encoded: bool,
+    frame_id: u64,
+    base_deadline: Instant,
+    keyframe_deadline: Instant,
+) -> Result<Bytes> {
+    if !encoded || frame_id == 1 {
+        let read_deadline = if encoded {
+            keyframe_deadline
+        } else {
+            base_deadline
+        };
+        let data = timeout_at(read_deadline, stream.read_to_end(frame::MAX_FRAME)).await??;
+        ensure!(
+            data.len() >= 2 && data[0] == track,
+            "invalid frame track or length"
+        );
+        return Ok(Bytes::from(data));
+    }
+    // Inspect the 4-byte header prefix within the base deadline so subsequent
+    // large keyframes earn the bounded keyframe read budget while deltas and
+    // malformed streams stay strictly bounded to FRAME_BUDGET.
+    let mut header = [0u8; 4];
+    let mut filled = 0usize;
+    let mut eof = false;
+    timeout_at(base_deadline, async {
+        while filled < header.len() {
+            match stream.read(&mut header[filled..]).await? {
+                Some(0) | None => {
+                    eof = true;
+                    break;
+                }
+                Some(n) => filled += n,
+            }
+        }
+        Ok::<_, quinn::ReadError>(())
+    })
+    .await??;
+    ensure!(
+        filled >= 2 && header[0] == track,
+        "invalid frame track or length"
+    );
+    if eof {
+        return Ok(Bytes::copy_from_slice(&header[..filled]));
+    }
+    let read_deadline = if frame::video_keyframe_prefix(&header[..filled]) {
+        keyframe_deadline
+    } else {
+        base_deadline
+    };
+    let rest =
+        timeout_at(read_deadline, stream.read_to_end(frame::MAX_FRAME - filled)).await??;
+    let mut data = Vec::with_capacity(filled + rest.len());
+    data.extend_from_slice(&header[..filled]);
+    data.extend_from_slice(&rest);
+    Ok(Bytes::from(data))
+}
+
 async fn relay_frames(
     connection: &Connection,
     track: u8,
@@ -907,6 +1065,7 @@ async fn relay_frames(
     let mut read_drops = 0u64;
     let mut full_drops = 0u64;
     let mut delivery_drops = 0u64;
+    let mut unconfirmed_deliveries = 0u64;
     let mut received = 0u64;
     let mut accepting = true;
     let mut next_keyframe_request = Instant::now() + KEYFRAME_RETRY;
@@ -916,21 +1075,27 @@ async fn relay_frames(
     while accepting || !reads.is_empty() || !writes.is_empty() {
         tokio::select! {
             result = connection.accept_uni(), if accepting && reads.len() < 8 => {
-                let mut stream = match result { Ok(s) => s, Err(_) => { accepting = false; continue; } };
-                let deadline = Instant::now() + Duration::from_millis(75);
+                let stream = match result { Ok(s) => s, Err(_) => { accepting = false; continue; } };
+                let accepted_at = Instant::now();
+                let pub_min_rtt = connection.stats().path.min_rtt;
+                let base_deadline = accepted_at + delta_read_budget(pub_min_rtt);
+                let keyframe_deadline = accepted_at + keyframe_read_budget(pub_min_rtt);
                 let frame_id = stream.id().index() + 1;
-                let read_deadline = if encoded && frame_id == 1 { deadline + FIRST_KEYFRAME_GRACE } else { deadline };
                 reads.spawn(async move {
-                    let data = async {
-                        let data = timeout_at(read_deadline, stream.read_to_end(frame::MAX_FRAME)).await??;
-                        ensure!(data.len() >= 2 && data[0] == track, "invalid frame track or length");
-                        Ok::<_, anyhow::Error>(Bytes::from(data))
-                    }.await;
-                    (data, deadline, frame_id)
+                    let data = read_relay_frame(
+                        stream,
+                        track,
+                        encoded,
+                        frame_id,
+                        base_deadline,
+                        keyframe_deadline,
+                    )
+                    .await;
+                    (data, accepted_at, frame_id)
                 });
             }
             Some(result) = reads.join_next(), if !reads.is_empty() => {
-                let (data, deadline, frame_id) = result?;
+                let (data, accepted_at, frame_id) = result?;
                 let Ok(data) = data else {
                     read_drops += 1;
                     if let Some(m) = room.metrics {
@@ -965,11 +1130,18 @@ async fn relay_frames(
                 let mut needs_keyframe = false;
                 let mut kf_queued = 0usize;
                 let mut kf_failed = false;
+                let meta = FrameMeta {
+                    accepted_at,
+                    now,
+                    keyframe,
+                    frame_id,
+                    kf_batch,
+                };
                 for target in subscribers.iter().filter(|s| s.frames) {
                     if target.slot_capacity.load(Ordering::Relaxed) < track_slots_target {
                         target.grow_slots(track_slots_target);
                     }
-                    match target.forward(&data, deadline, keyframe, frame_id, &mut writes, kf_batch) {
+                    match target.forward(&data, meta, &mut writes) {
                         Forward::Queued => {
                             if kf_batch.is_some() {
                                 kf_queued += 1;
@@ -1008,18 +1180,27 @@ async fn relay_frames(
                 }
             }
             Some(result) = writes.join_next(), if !writes.is_empty() => {
-                let (sent, check_repair, kf_batch) = result?;
-                let ok = sent.is_ok();
-                if !ok {
-                    delivery_drops += 1;
-                    if let Some(m) = room.metrics {
-                        m.inc_relay_delivery_drops();
+                let (outcome, check_repair, kf_batch) = result?;
+                match outcome {
+                    WriteOutcome::Confirmed => {}
+                    WriteOutcome::Unconfirmed => {
+                        unconfirmed_deliveries += 1;
+                        if let Some(m) = room.metrics {
+                            m.inc_relay_unconfirmed_deliveries();
+                        }
+                    }
+                    WriteOutcome::Failed => {
+                        delivery_drops += 1;
+                        if let Some(m) = room.metrics {
+                            m.inc_relay_delivery_drops();
+                        }
                     }
                 }
                 if let Some(batch_id) = kf_batch
                     && let Some(batch) = kf_batches.get_mut(&batch_id)
                 {
-                    match batch.complete(ok) {
+                    // Only confirmed delivery satisfies a coalesced keyframe request.
+                    match batch.complete(outcome == WriteOutcome::Confirmed) {
                         BatchOutcome::Pending => {}
                         BatchOutcome::Succeeded(seq) => {
                             kf_batches.remove(&batch_id);
@@ -1052,7 +1233,7 @@ async fn relay_frames(
     }
     let dropped = read_drops + full_drops + delivery_drops;
     eprintln!(
-        "track={track} frames_received={received} frame_read_or_delivery_failures={dropped} (read={read_drops} full={full_drops} delivery={delivery_drops})"
+        "track={track} frames_received={received} frame_read_or_delivery_failures={dropped} (read={read_drops} full={full_drops} delivery={delivery_drops} unconfirmed={unconfirmed_deliveries})"
     );
     Ok(())
 }
@@ -1202,6 +1383,22 @@ pub async fn serve(endpoint: Endpoint, key: RoomKey) {
 
 pub async fn serve_with_budget(endpoint: Endpoint, key: RoomKey, budget: Option<u32>) {
     let room = Arc::new(Room::new(0, Arc::new(Mutex::new(Bandwidth::new(budget)))));
+    serve_room(endpoint, key, room).await
+}
+
+pub async fn serve_with_metrics(
+    endpoint: Endpoint,
+    key: RoomKey,
+    budget: Option<u32>,
+    metrics: &'static crate::health::StreamMetrics,
+) {
+    let room = Arc::new(
+        Room::new(0, Arc::new(Mutex::new(Bandwidth::new(budget)))).with_metrics(metrics),
+    );
+    serve_room(endpoint, key, room).await
+}
+
+async fn serve_room(endpoint: Endpoint, key: RoomKey, room: Arc<Room>) {
     let slots = Arc::new(Semaphore::new(16));
     let mut sessions = JoinSet::new();
     while let Some(incoming) = endpoint.accept().await {
@@ -1316,5 +1513,130 @@ mod tests {
         let mut early_fail = KeyframeForwardBatch::new(11, 2);
         assert_eq!(early_fail.complete(false), BatchOutcome::Pending);
         assert_eq!(early_fail.complete(true), BatchOutcome::Failed);
+    }
+
+    #[test]
+    fn read_budgets_keep_lan_tight_and_bound_wan_multi_round_transfers() {
+        let ms = Duration::from_millis;
+        assert_eq!(delta_read_budget(ms(1)), FRAME_BUDGET);
+        assert_eq!(delta_read_budget(ms(10)), FRAME_BUDGET);
+        assert_eq!(delta_read_budget(ms(40)), ms(145));
+        assert_eq!(delta_read_budget(ms(60)), MAX_DELTA_READ_BUDGET);
+        assert_eq!(delta_read_budget(ms(120)), MAX_DELTA_READ_BUDGET);
+
+        assert_eq!(keyframe_read_budget(ms(1)), FRAME_BUDGET + FIRST_KEYFRAME_GRACE);
+        assert_eq!(keyframe_read_budget(ms(40)), FRAME_BUDGET + FIRST_KEYFRAME_GRACE);
+        assert_eq!(keyframe_read_budget(ms(60)), ms(265));
+        assert_eq!(keyframe_read_budget(ms(120)), MAX_KEYFRAME_READ_BUDGET);
+    }
+
+    #[test]
+    fn forward_deadline_anchors_deltas_to_accept_time_and_caps_total_residence() {
+        let accepted = Instant::now();
+        let ms = Duration::from_millis;
+        // Fast loopback read (1 ms): deltas stay anchored to accepted + 75 ms.
+        assert_eq!(
+            forward_deadline(accepted, accepted + ms(1), false, Some(false), 118_000, ms(1), 64 * 1024),
+            accepted + FRAME_BUDGET
+        );
+        // After a slow WAN read (90 ms), deltas get only the tight 25 ms write floor,
+        // capped at MAX_DELTA_FORWARD_AGE (225 ms from accept).
+        assert_eq!(
+            forward_deadline(accepted, accepted + ms(90), false, Some(false), 118_000, ms(40), 64 * 1024),
+            accepted + ms(115)
+        );
+        assert_eq!(
+            forward_deadline(accepted, accepted + ms(210), false, Some(false), 118_000, ms(80), 64 * 1024),
+            accepted + MAX_DELTA_FORWARD_AGE
+        );
+        // First keyframe stays at accepted + 225 ms on fast read and caps at 350 ms.
+        assert_eq!(
+            forward_deadline(accepted, accepted + ms(1), true, Some(true), 64 * 1024, ms(1), 64 * 1024),
+            accepted + FRAME_BUDGET + FIRST_KEYFRAME_GRACE
+        );
+        assert_eq!(
+            forward_deadline(accepted, accepted + ms(310), true, Some(true), 500_000, ms(120), 24 * 1024),
+            accepted + MAX_KEYFRAME_FORWARD_AGE
+        );
+        // Subsequent small keyframe stays strictly anchored at 75 ms on loopback.
+        assert_eq!(
+            forward_deadline(accepted, accepted + ms(1), false, Some(true), 64 * 1024 + 8, ms(1), 64 * 1024),
+            accepted + FRAME_BUDGET
+        );
+        // Subsequent 180 KB keyframe scales with cwnd rounds and min_rtt, capped at 350 ms total.
+        assert_eq!(
+            forward_deadline(accepted, accepted + ms(1), false, Some(true), 180_000, ms(1), 64 * 1024),
+            accepted + ms(144)
+        );
+        assert_eq!(
+            forward_deadline(accepted, accepted + ms(1), false, Some(true), 180_000, ms(30), 24 * 1024),
+            accepted + FRAME_BUDGET + FIRST_KEYFRAME_GRACE
+        );
+        assert_eq!(
+            forward_deadline(accepted, accepted + ms(220), false, Some(true), 500_000, ms(120), 24 * 1024),
+            accepted + MAX_KEYFRAME_FORWARD_AGE
+        );
+    }
+
+    #[test]
+    fn unconfirmed_delivery_never_unlocks_startup_or_triggers_loss_loop() {
+        let startup = Startup::default();
+        startup
+            .repair_until
+            .set(Instant::now() + STARTUP_REPAIR_WINDOW)
+            .unwrap();
+        startup.state.store(SENDING_FIRST, Ordering::Relaxed);
+        startup.anchor.store(1, Ordering::Relaxed);
+
+        // Unconfirmed first keyframe reverts SENDING_FIRST -> WAITING (does NOT
+        // unlock PLAYING) and does NOT record startup.loss.
+        assert!(!apply_write_startup(
+            &startup,
+            true,
+            true,
+            Some(true),
+            1,
+            WriteOutcome::Unconfirmed
+        ));
+        assert_eq!(startup.state.load(Ordering::Relaxed), WAITING);
+        assert!(!startup.take_repair());
+
+        // Confirmed keyframe unlocks PLAYING and wakes repair check.
+        startup.state.store(SENDING_FIRST, Ordering::Relaxed);
+        assert!(apply_write_startup(
+            &startup,
+            true,
+            true,
+            Some(true),
+            2,
+            WriteOutcome::Confirmed
+        ));
+        assert_eq!(startup.state.load(Ordering::Relaxed), PLAYING);
+
+        // Unconfirmed delta does NOT trigger startup.loss, whereas Failed delta DOES.
+        assert!(!apply_write_startup(
+            &startup,
+            false,
+            false,
+            Some(false),
+            3,
+            WriteOutcome::Unconfirmed
+        ));
+        assert!(!startup.take_repair());
+        assert!(apply_write_startup(
+            &startup,
+            false,
+            false,
+            Some(false),
+            4,
+            WriteOutcome::Failed
+        ));
+        assert!(startup.take_repair());
+
+        let metrics = crate::health::StreamMetrics::default();
+        metrics.inc_relay_unconfirmed_deliveries();
+        let snap = metrics.snapshot();
+        assert_eq!(snap.relay_unconfirmed_deliveries, 1);
+        assert_eq!(snap.relay_delivery_drops, 0);
     }
 }

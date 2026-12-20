@@ -142,7 +142,7 @@ pub fn server_config_for(
         .context("loading server identity")?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    let mut transport = media_transport(mode)?;
+    let mut transport = media_transport(mode, true)?;
     transport.max_concurrent_bidi_streams(4u8.into());
     transport.max_concurrent_uni_streams(8u8.into());
     transport.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
@@ -194,11 +194,8 @@ pub(crate) fn pinned_config(
 ) -> Result<ClientConfig> {
     let tls = client_tls_config(fingerprint)?;
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    let mut transport = media_transport(mode)?;
+    let mut transport = media_transport(mode, ordered_video)?;
     if ordered_video && mode == crate::transport::NativeTransport::Tcp {
-        // Equal-priority dependent pictures should complete in write order.
-        // Keyframes and control messages retain their higher QUIC priorities.
-        transport.send_fairness(false);
         // A 60 Hz frame can fit in one 8 KiB carrier packet. Waiting for
         // the next packet to acknowledge it adds a whole frame to the
         // upload controller's queue estimate. Bound that wait on peers
@@ -214,8 +211,27 @@ pub(crate) fn pinned_config(
     Ok(config)
 }
 
-fn media_transport(mode: crate::transport::NativeTransport) -> Result<quinn::TransportConfig> {
+/// Starting UDP CUBIC window for live video connections (video publishers and
+/// the relay server). Quinn's 12 KiB default needs six slow-start RTTs
+/// (> 700 ms at 120 ms RTT) to reach high-bitrate BDP, queuing a burst of
+/// early deltas behind the startup ramp. 128 KiB (half TCP's 256 KiB initial
+/// window) is still smoothly paced across the RTT by Quinn's RFC 9002
+/// token-bucket pacer and backs off immediately on any loss.
+const UDP_VIDEO_INITIAL_WINDOW: u64 = 128 * 1024;
+
+fn media_transport(
+    mode: crate::transport::NativeTransport,
+    video_stream: bool,
+) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
+    if video_stream {
+        // Each video frame uses its own uni-stream. Equal-priority dependent
+        // pictures should complete in write order rather than round-robining
+        // across a burst and stretching every frame's completion to the tail of
+        // the queue; control streams (0) and keyframes (-1) still preempt
+        // deltas (-2). Non-video clients keep Quinn's default stream fairness.
+        transport.send_fairness(false);
+    }
     if mode == crate::transport::NativeTransport::Tcp {
         let size = crate::transport::TCP_PACKET;
         // Quinn's default CUBIC startup window assumes small UDP packets.
@@ -228,6 +244,10 @@ fn media_transport(mode: crate::transport::NativeTransport) -> Result<quinn::Tra
             .min_mtu(size)
             .mtu_discovery_config(None)
             .congestion_controller_factory(Arc::new(cubic));
+    } else if video_stream {
+        let mut cubic = quinn::congestion::CubicConfig::default();
+        cubic.initial_window(UDP_VIDEO_INITIAL_WINDOW);
+        transport.congestion_controller_factory(Arc::new(cubic));
     }
     match std::env::var("NOISE_CONGESTION").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("cubic") => (),

@@ -171,6 +171,7 @@
       <fieldset id="account-fields">
       <label>Username<input id="username" autocomplete="username" required></label>
       <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <label class="auth-remember" id="login-remember-field"><input id="login-remember" type="checkbox"><span>Remember this device for 7 days</span></label>
       </fieldset>
       <fieldset id="guest-fields" hidden disabled>
         <label>Invite link<input id="invite-link" type="password" autocomplete="off" required></label>
@@ -261,7 +262,7 @@
       <button type="button" id="offline-banner-retry" class="chrome-btn is-active">Retry</button>
     </div>
     <div id="session-banner" class="superseded-banner" hidden role="alert">
-      <span>Your session ended. Saved public messages are read only.</span>
+      <span id="session-banner-text">Your session ended. Saved public messages are read only.</span>
       <button type="button" id="session-signin" data-primary-action class="chrome-btn is-active">Sign in again</button>
     </div>
     <div class="panes" id="panes" hidden>
@@ -350,7 +351,7 @@
             </div>
             <aside id="desktop-hint" class="first-hint" aria-labelledby="desktop-hint-title" hidden>
               <svg class="i s" aria-hidden="true"><use href="#i-monitor"/></svg>
-              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
+              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
               <button type="button" class="icon-button" id="desktop-hint-close" aria-label="Dismiss the Windows app suggestion" title="Dismiss"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
             </aside>
             <form id="compose-form" class="comp">
@@ -435,7 +436,7 @@
   <div id="emoji-popover" class="picker-popover" popover="auto" role="dialog" aria-label="Emoji picker"></div>
   <div id="gif-popover" class="picker-popover" popover="auto" role="dialog" aria-label="GIF picker"></div>
   <div id="soundboard-popover" class="picker-popover" popover="auto" role="dialog" aria-label="Soundboard"></div>
-  <dialog id="reauth" aria-labelledby="reauth-title">
+  <dialog id="reauth" aria-labelledby="reauth-title" aria-describedby="reauth-note">
     <form id="reauth-form">
       <div class="auth-server">
         <span class="auth-mark" aria-hidden="true" id="reauth-mark"></span>
@@ -443,8 +444,10 @@
         <button type="button" id="reauth-close" class="ibtn" aria-label="Close"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
       </div>
       <h2 id="reauth-title"></h2>
+      <p id="reauth-note" class="auth-note" hidden></p>
       <input id="reauth-user" autocomplete="username" hidden readonly>
       <label id="reauth-field">Password<input id="reauth-password" type="password" autocomplete="current-password" required></label>
+      <label class="auth-remember" id="reauth-remember-field"><input id="reauth-remember" type="checkbox"><span>Remember this device for 7 days</span></label>
       <p role="status" id="reauth-status"></p>
       <button type="submit" class="btn-accent" id="reauth-submit">Sign in</button>
       <button type="button" id="reauth-switch">Use a different account</button>
@@ -805,7 +808,7 @@
       <p class="set-sub">Noise for Windows settings on this computer.</p>
       <button type="button" class="btn review-update" hidden>Review update</button>
       <p id="windows-explanation" hidden>The Windows app can run in the system tray, use global hotkeys and check for updates. Open Noise for Windows to change these settings.</p>
-      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
+      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
       <div id="windows-controls" class="card pad">
         <div class="desktop-toggles">
           <label class="inline-check" hidden><input id="share-native-gpu" type="checkbox" checked aria-describedby="share-native-status">Native GPU capture (NVIDIA NVENC)</label>

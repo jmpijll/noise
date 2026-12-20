@@ -5,6 +5,9 @@ on:
 permissions:
   contents: read
   packages: write
+concurrency:
+  group: server-image-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -18,18 +21,100 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          fail() { echo "::error::$1" >&2; exit 1; }
+
           version="${GITHUB_REF_NAME#v}"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || exit 0
           test -s "docs/releases/$GITHUB_REF_NAME.png"
           file "docs/releases/$GITHUB_REF_NAME.png" | grep -q 'PNG image data'
+
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker build --target test .
-          docker build --target relay --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.version=$version" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -t "$image:$version" .
+          expected_source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          # Returns the remote manifest digest on stdout if the tag exists,
+          # empty string ONLY on an explicit registry not-found/manifest-unknown
+          # response, and fails closed on auth/network/5xx/unexpected errors.
+          inspect_tag_digest() {
+            local ref="$1" out err status=0
+            out="$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>"$work/inspect.err")" || status=$?
+            err="$(cat "$work/inspect.err")"
+            if [[ "$status" -eq 0 ]]; then
+              [[ "$out" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Unexpected digest output for $ref: $out"
+              printf '%s\n' "$out"
+              return 0
+            fi
+            if grep -Eqi '(manifest[ _]unknown|name[ _]unknown|\b404\b|not found)' <<<"$err" \
+              && ! grep -Eqi '(unauthorized|denied|forbidden|\b401\b|\b403\b|timeout|timed out|connection refused|temporary failure|no such host|50[0-9]|too many requests|\b429\b)' <<<"$err"; then
+              return 0
+            fi
+            echo "$err" >&2
+            fail "Registry inspect failed for $ref (exit $status); failing closed."
+          }
+
+          # Safe idempotent check: an already-published tag is never overwritten.
+          # It is accepted on retry ONLY if its OCI version, source, and revision
+          # labels match this exact tag commit.
+          verify_existing_image() {
+            local existing="$1" labels_json
+            docker pull "$image@$existing" >/dev/null
+            labels_json="$(docker image inspect "$image@$existing" --format '{{json .Config.Labels}}')"
+            jq -e --arg ver "$version" --arg rev "$GITHUB_SHA" --arg src "$expected_source" '
+              .["org.opencontainers.image.version"] == $ver and
+              .["org.opencontainers.image.revision"] == $rev and
+              .["org.opencontainers.image.source"] == $src
+            ' <<<"$labels_json" >/dev/null \
+              || fail "Refusing to overwrite already-published $image:$version ($existing): OCI labels do not match version=$version, revision=$GITHUB_SHA, source=$expected_source."
+          }
+
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$image:$version"
-          # Candidate tags are explicit opt-ins. Never move latest for an RC.
-          [[ "$version" != *-rc.* ]] || exit 0
-          docker tag "$image:$version" "$image:latest"
-          docker push "$image:latest"
+
+          existing="$(inspect_tag_digest "$image:$version")"
+          reused=false
+          if [[ -n "$existing" ]]; then
+            verify_existing_image "$existing"
+            docker build --target test .
+            current="$(inspect_tag_digest "$image:$version")"
+            [[ "$current" == "$existing" ]] || fail "Tag $image:$version moved from $existing to ${current:-<missing>} during verification."
+            digest="$existing"
+            reused=true
+            echo "Verified existing $image:$version ($digest) for $GITHUB_SHA and revalidated tests without overwriting."
+          else
+            docker build --target test .
+            docker build --target relay \
+              --label "org.opencontainers.image.source=$expected_source" \
+              --label "org.opencontainers.image.version=$version" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              -t "$image:$version" .
+            existing="$(inspect_tag_digest "$image:$version")"
+            if [[ -n "$existing" ]]; then
+              verify_existing_image "$existing"
+              digest="$existing"
+              reused=true
+              echo "Verified concurrent $image:$version ($digest) for $GITHUB_SHA without overwriting."
+            else
+              docker push "$image:$version"
+              digest="$(inspect_tag_digest "$image:$version")"
+              [[ -n "$digest" ]] || fail "Could not read manifest digest after pushing $image:$version."
+              echo "Published $image:$version ($digest) from $GITHUB_SHA"
+            fi
+          fi
+
+          {
+            echo "## Published server image"
+            echo ""
+            echo "- Tag: \`$image:$version\`"
+            echo "- Digest: \`$digest\`"
+            echo "- Revision: \`$GITHUB_SHA\`"
+            if [[ "$reused" == "true" ]]; then
+              echo "- Action: verified existing immutable image for this commit and revalidated tests (no overwrite)."
+            fi
+            if [[ "$version" == *-rc.* ]]; then
+              echo "- Promotion: release candidates never advance \`latest\`."
+            else
+              echo "- Promotion: \`latest\` is not moved automatically. Publish \`$GITHUB_REF_NAME\` with \`--latest=false\`, wait for all tag-push tests on \`$GITHUB_SHA\`, then dispatch **Promote stable server image** on tag \`$GITHUB_REF_NAME\` with \`release_tag=$GITHUB_REF_NAME\` and \`image_digest=$digest\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Never move latest here. Stable promotion runs separately in
+          # .github/workflows/promote-latest.yml after tag checks and approval.

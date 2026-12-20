@@ -7753,9 +7753,495 @@ body.w92-guides :is(button,textarea,input[type=range],.media-tile[data-fill] .st
 <p><a href="quickfire/session-roles.html">W102–W104 · Sessions, roles and deletion</a></p>
 <p><a href="quickfire/health-install.html">W105–W107 · Health, Windows tray and phone installation</a></p>
 </section>
+<style id="session-remember-lock-styles">
+#session-remember-lock .tools { align-items: flex-end; margin-bottom: var(--sp-6); }
+#session-remember-lock .tools label { min-width: 0; max-width: 100%; }
+#session-remember-lock .tools select { max-width: 100%; }
+#session-remember-lock .srl-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--panel-pad);
+  align-items: start;
+}
+@media (max-width: 720px) {
+  #session-remember-lock .srl-grid { grid-template-columns: minmax(0, 1fr); }
+}
+#session-remember-lock .srl-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-6);
+  min-width: 0;
+  padding: var(--panel-pad);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-2xl);
+  background: var(--bg1);
+  overflow-wrap: anywhere;
+}
+#session-remember-lock .srl-card h3 {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--action-gap);
+  margin: 0;
+  font-size: var(--fs-8);
+  font-weight: 600;
+}
+#session-remember-lock .srl-card h3 em {
+  font-style: normal;
+  font-size: var(--fs-4);
+  font-weight: 600;
+  color: var(--green);
+}
+#session-remember-lock .srl-surface {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-5);
+  min-width: 0;
+  padding: var(--panel-pad);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-2xl);
+  background: var(--bg2);
+}
+#session-remember-lock .srl-heading { margin: 0; font-size: var(--fs-10); font-weight: 600; }
+#session-remember-lock .srl-note,
+#session-remember-lock .srl-tradeoff {
+  margin: 0;
+  font-size: var(--fs-5);
+  color: var(--fg2);
+  line-height: var(--lh-ui);
+}
+#session-remember-lock .srl-field {
+  display: grid;
+  gap: var(--sp-2);
+  font-size: var(--fs-5);
+  font-weight: 600;
+  color: var(--fg2);
+  min-width: 0;
+}
+#session-remember-lock .srl-field input:not([type="checkbox"]),
+#session-remember-lock .srl-field select {
+  width: 100%;
+  min-width: 0;
+  height: var(--sp-12);
+  padding: 0 var(--control-pad-x);
+  border: 1px solid var(--line3);
+  border-radius: var(--r-xl);
+  background: var(--bg1);
+  color: var(--fg);
+  font: inherit;
+  font-size: var(--fs-7);
+  font-weight: 400;
+}
+#session-remember-lock .srl-field :is(input, select):focus-visible,
+#session-remember-lock .srl-check input:focus-visible,
+#session-remember-lock button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+#session-remember-lock .srl-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--action-gap);
+  color: var(--fg2);
+  font-size: var(--fs-6);
+  line-height: var(--lh-ui);
+  cursor: pointer;
+}
+#session-remember-lock .srl-check input {
+  flex: none;
+  width: var(--sp-8);
+  height: var(--sp-8);
+  margin: var(--sp-1) 0 0;
+  accent-color: var(--amber);
+}
+#session-remember-lock .srl-check small {
+  display: block;
+  margin-top: var(--sp-1);
+  font-size: var(--fs-4);
+  color: var(--fg3);
+}
+#session-remember-lock .srl-pill-note {
+  margin: 0;
+  padding: var(--sp-4) var(--sp-6);
+  border: 1px solid var(--line2);
+  border-radius: var(--control-radius);
+  background: var(--bg3);
+  color: var(--fg2);
+  font-size: var(--fs-5);
+  line-height: var(--lh-ui);
+}
+#session-remember-lock .srl-primary {
+  width: 100%;
+  min-height: var(--tap);
+  padding: var(--sp-4) var(--sp-7);
+  border: 0;
+  border-radius: var(--r-xl);
+  background: var(--amber);
+  color: var(--amber-ink);
+  font: 600 var(--fs-8) var(--ui);
+  cursor: pointer;
+}
+#session-remember-lock .srl-secondary {
+  justify-self: center;
+  min-height: var(--ctl-h);
+  padding: var(--sp-2) var(--control-pad-x);
+  border: 0;
+  border-radius: var(--control-radius);
+  background: transparent;
+  color: var(--fg2);
+  font: 600 var(--fs-6) var(--ui);
+  cursor: pointer;
+}
+#session-remember-lock .srl-secondary:hover { color: var(--fg); }
+#session-remember-lock button {
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#session-remember-lock .srl-frame {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  border: 1px solid var(--line2);
+  border-radius: var(--r-2xl);
+  background: var(--bg2);
+  overflow: hidden;
+}
+#session-remember-lock .srl-banner-row {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  background: var(--red-soft);
+  border-bottom: 1px solid var(--red-line);
+}
+#session-remember-lock .srl-banner-row .superseded-banner {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--action-gap);
+  padding: var(--sp-4) var(--panel-pad);
+  background: transparent;
+  border-bottom: 0;
+}
+#session-remember-lock .srl-banner-row .superseded-banner > span {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+#session-remember-lock .srl-caption {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-5);
+  width: var(--caption-reserve);
+  padding-inline: var(--sp-6);
+  border-left: 1px dashed var(--line3);
+  color: var(--fg3);
+  font: 600 var(--fs-4) var(--mono);
+}
+@media (max-width: 520px) {
+  #session-remember-lock .srl-caption { display: none; }
+}
+#session-remember-lock .srl-channel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--action-gap);
+  padding: var(--sp-4) var(--panel-pad);
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-5);
+  color: var(--fg2);
+}
+#session-remember-lock .srl-body {
+  display: grid;
+  gap: var(--sp-4);
+  padding: var(--panel-pad);
+}
+#session-remember-lock .srl-draft {
+  padding: var(--sp-4) var(--sp-6);
+  border: 1px solid var(--line2);
+  border-radius: var(--control-radius);
+  background: var(--bg3);
+  color: var(--fg2);
+  font-size: var(--fs-5);
+}
+#session-remember-lock .srl-modal {
+  display: grid;
+  gap: var(--sp-4);
+  padding: var(--sp-6);
+  border: 1px solid var(--amber-line);
+  border-radius: var(--r-xl);
+  background: var(--bg3);
+}
+#session-remember-lock .srl-modal strong { font-size: var(--fs-7); }
+#session-remember-lock .srl-modal-acts {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--action-gap);
+  flex-wrap: wrap;
+}
+#session-remember-lock .srl-status {
+  margin: var(--sp-5) 0 0;
+  color: var(--fg2);
+  font-size: var(--fs-6);
+  min-height: 1.5em;
+}
+#session-remember-lock [hidden] { display: none !important; }
+body[data-layout="phone"] #session-remember-lock .srl-check {
+  min-height: var(--tap);
+  align-items: flex-start;
+  padding-block: var(--sp-2);
+}
+body[data-layout="phone"] #session-remember-lock :is(.srl-secondary, .chrome-btn, .btn) {
+  min-height: var(--tap);
+  align-items: center;
+}
+@media (forced-colors: active) {
+  #session-remember-lock :is(.srl-card, .srl-surface, .srl-frame, .srl-modal, .srl-pill-note) {
+    border: 1px solid CanvasText;
+  }
+}
+</style>
+<section class="sample-area" id="session-remember-lock">
+<h2 class="section-label">64 / Browser remember &amp; session lock</h2>
+<p>Compare <a href="README.md#desktop-workspace-decisions-under-review">W108</a> (optional 7-day browser remembering for registered sign-in and reauth) and <a href="README.md#desktop-workspace-decisions-under-review">W109</a> (context-specific lock notice when voice or screen sharing ends). Synthetic preview only; nothing stores credentials or opens devices.</p>
+<div class="tools">
+  <label>Remember (W108)<select id="srl-remember-trial">
+    <option value="A" selected>A · Opt-in checkbox, off by default (Selected)</option>
+    <option value="B">B · Always remember 7 days</option>
+    <option value="C">C · Duration selector</option>
+  </select></label>
+  <label>Sign-in route<select id="srl-route">
+    <option value="browser-login" selected>Browser · Sign in</option>
+    <option value="browser-reauth">Browser · Sign in again</option>
+    <option value="browser-guest">Browser · Guest invite</option>
+    <option value="windows-login">Windows app · Sign in</option>
+  </select></label>
+  <label>Lock notice (W109)<select id="srl-lock-trial">
+    <option value="A" selected>A · Name ended call or share (Selected)</option>
+    <option value="B">B · Generic read-only banner</option>
+    <option value="C">C · Separate call-ended modal</option>
+  </select></label>
+  <label>Active before lock<select id="srl-activity">
+    <option value="idle">Reading only</option>
+    <option value="expired">7-day browser sign-in ended</option>
+    <option value="voice" selected>Voice call</option>
+    <option value="share">Screen share</option>
+    <option value="both">Voice call + screen share</option>
+  </select></label>
+</div>
+<div class="srl-grid">
+  <div class="srl-card">
+    <h3>W108 · Browser remember <em id="srl-remember-badge">Selected</em></h3>
+    <form class="srl-surface" id="srl-auth-form">
+      <div class="auth-server">
+        <span class="auth-mark" aria-hidden="true">AH</span>
+        <div><strong>After Hours</strong><span dir="ltr">lounge.example</span></div>
+        <button type="button" class="btn" id="srl-switch-server">Switch server</button>
+      </div>
+      <h4 class="srl-heading" id="srl-auth-title">Sign in to Noise</h4>
+      <p class="srl-note" id="srl-auth-note">Use your account on this host.</p>
+      <label class="srl-field" id="srl-user-row">Username<input id="srl-user" value="Mara" autocomplete="off"></label>
+      <label class="srl-field" id="srl-pass-row">Password<input id="srl-pass" type="password" value="••••••••" autocomplete="off"></label>
+      <label class="srl-field" id="srl-invite-row" hidden>Invite link<input id="srl-invite" type="password" value="••••••••" autocomplete="off"></label>
+      <label class="srl-check" id="srl-opt-a">
+        <input type="checkbox" id="srl-remember-check">
+        <span>Remember this device for 7 days</span>
+      </label>
+      <p class="srl-pill-note" id="srl-opt-b" hidden>Registered browser sign-ins automatically stay remembered for 7 days on this device.</p>
+      <label class="srl-field" id="srl-opt-c" hidden>Keep signed in<select id="srl-duration">
+        <option value="tab" selected>This tab only</option>
+        <option value="7d">7 days</option>
+        <option value="30d">30 days</option>
+      </select></label>
+      <p class="srl-pill-note" id="srl-omitted-note" hidden></p>
+      <button type="submit" class="srl-primary" id="srl-submit">Sign in</button>
+      <button type="button" class="srl-secondary" id="srl-secondary">Join with an invite</button>
+    </form>
+    <p class="srl-tradeoff" id="srl-remember-tradeoff"></p>
+  </div>
+  <div class="srl-card">
+    <h3>W109 · Session lock notice <em id="srl-lock-badge">Selected</em></h3>
+    <div class="srl-frame">
+      <div class="srl-banner-row" id="srl-banner-row">
+        <div class="superseded-banner" role="alert">
+          <span id="srl-banner-text">Your session ended and disconnected your voice call. Saved public messages are read only.</span>
+          <button type="button" class="chrome-btn is-active" id="srl-banner-signin">Sign in again</button>
+        </div>
+        <div class="srl-caption" id="srl-caption" aria-hidden="true" hidden><span>−</span><span>□</span><span>×</span></div>
+      </div>
+      <div class="srl-channel"><span>#lounge</span><span>Read only</span></div>
+      <div class="srl-body">
+        <div class="srl-modal" id="srl-extra-modal" hidden>
+          <strong id="srl-modal-title">Voice call disconnected</strong>
+          <p class="srl-note" id="srl-modal-body">Your session ended, so Noise disconnected your voice call and stopped capture.</p>
+          <div class="srl-modal-acts">
+            <button type="button" class="btn" id="srl-modal-dismiss">Continue to sign-in</button>
+          </div>
+        </div>
+        <div class="srl-draft">Draft preserved · I’ll send the map…</div>
+        <p class="srl-note" id="srl-capture-note">Mic and screen capture stopped immediately. Signing back in as Mara restores drafts and reading position without restarting capture.</p>
+      </div>
+    </div>
+    <p class="srl-tradeoff" id="srl-lock-tradeoff"></p>
+  </div>
+</div>
+<output class="srl-status" id="srl-status" aria-live="polite">Preview ready · Unchecked by default on browser sign-in.</output>
+</section>
+<script id="session-remember-lock-script">
+(() => {
+  const byId = id => document.getElementById(id);
+  const rememberTrial = byId('srl-remember-trial');
+  const route = byId('srl-route');
+  const lockTrial = byId('srl-lock-trial');
+  const activity = byId('srl-activity');
+  const check = byId('srl-remember-check');
+  const duration = byId('srl-duration');
+  const status = byId('srl-status');
+  const rememberTradeoffs = {
+    A: 'Selected · Explicit opt-in keeps shared browsers tab-only by default while letting personal browsers stay signed in for 7 days. Omitted for guests and Windows.',
+    B: 'Unselected · Shorter form, but persists sessions on shared or temporary browsers without explicit consent.',
+    C: 'Unselected · Adds extra choice and height to both Sign in and Sign in again, and stretches beyond the 7-day limit.',
+  };
+  const lockTradeoffs = {
+    A: 'Selected · Names what ended in the single read-only banner while keeping immediate teardown and one-tap Sign in again.',
+    B: 'Unselected · Shortest banner, but leaves active callers or broadcasters guessing why audio or video dropped.',
+    C: 'Unselected · Adds an extra modal dismissal before Sign in again and competes with reauth focus.',
+  };
+  const lockCopy = {
+    idle: {
+      banner: 'Your session ended. Saved public messages are read only.',
+      reauthNote: '',
+      resumedStatus: '',
+    },
+    expired: {
+      banner: 'Your 7-day sign-in on this browser ended. Saved public messages are read only.',
+      reauthNote: 'Your 7-day sign-in on this browser ended. Sign in again to continue.',
+      resumedStatus: '',
+    },
+    voice: {
+      banner: 'Your session ended and disconnected your voice call. Saved public messages are read only.',
+      reauthNote: 'Your voice call was disconnected. Signing in won’t rejoin or turn your microphone back on.',
+      resumedStatus: 'Signed in. Voice stays off until you rejoin.',
+    },
+    share: {
+      banner: 'Your session ended and stopped your screen share. Saved public messages are read only.',
+      reauthNote: 'Your screen share was stopped. Signing in won’t restart capture.',
+      resumedStatus: 'Signed in. Screen sharing stays off until you share again.',
+    },
+    both: {
+      banner: 'Your session ended, disconnected your voice call, and stopped your screen share. Saved public messages are read only.',
+      reauthNote: 'Your voice call and screen share were stopped. Signing in won’t rejoin or restart capture.',
+      resumedStatus: 'Signed in. Voice and screen sharing stay off until you restart them.',
+    },
+  };
+  const modalCopy = {
+    voice: ['Voice call disconnected', 'Your voice call was disconnected. Signing in won’t rejoin or turn your microphone back on.'],
+    share: ['Screen share stopped', 'Your screen share was stopped. Signing in won’t restart capture.'],
+    both: ['Call and screen share ended', 'Your voice call and screen share were stopped. Signing in won’t rejoin or restart capture.'],
+  };
+  function sync() {
+    const rOpt = rememberTrial.value;
+    const rt = route.value;
+    const lOpt = lockTrial.value;
+    const act = activity.value;
+    const isReauth = rt === 'browser-reauth';
+    const isGuest = rt === 'browser-guest';
+    const isWin = rt === 'windows-login';
+    const showRemember = rt === 'browser-login' || isReauth;
+    const copy = lockCopy[act];
+
+    byId('srl-remember-badge').textContent = rOpt === 'A' ? 'Selected' : 'Alternative ' + rOpt;
+    byId('srl-lock-badge').textContent = lOpt === 'A' ? 'Selected' : 'Alternative ' + lOpt;
+    byId('srl-switch-server').textContent = isReauth ? 'Close' : 'Switch server';
+    byId('srl-auth-title').textContent = isReauth ? 'Sign in again as Mara' : isGuest ? 'Join with an invite' : 'Sign in to Noise';
+    const authNote = isReauth ? (lOpt === 'A' ? copy.reauthNote : '') : (isGuest ? 'Use an invite link for this host.' : 'Use your account on this host.');
+    byId('srl-auth-note').hidden = !authNote;
+    byId('srl-auth-note').textContent = authNote;
+    byId('srl-user-row').hidden = isReauth || isGuest;
+    byId('srl-pass-row').hidden = isGuest;
+    byId('srl-invite-row').hidden = !isGuest;
+    byId('srl-submit').textContent = isGuest ? 'Join' : 'Sign in';
+    byId('srl-secondary').textContent = isReauth ? 'Use a different account' : isGuest ? 'Sign in with an account' : 'Join with an invite';
+
+    byId('srl-opt-a').hidden = !showRemember || rOpt !== 'A';
+    byId('srl-opt-b').hidden = !showRemember || rOpt !== 'B';
+    byId('srl-opt-c').hidden = !showRemember || rOpt !== 'C';
+    const omitted = byId('srl-omitted-note');
+    omitted.hidden = showRemember;
+    omitted.textContent = isGuest
+      ? 'Guest invite sessions omit the 7-day browser remember checkbox.'
+      : 'Windows manages desktop sign-in separately. The browser remember checkbox is absent here.';
+    byId('srl-remember-tradeoff').textContent = rememberTradeoffs[rOpt];
+
+    byId('srl-caption').hidden = !isWin;
+    byId('srl-banner-text').textContent = lOpt === 'A' ? copy.banner : lockCopy.idle.banner;
+    const showModal = lOpt === 'C' && Boolean(modalCopy[act]);
+    byId('srl-extra-modal').hidden = !showModal;
+    if (showModal) {
+      byId('srl-modal-title').textContent = modalCopy[act][0];
+      byId('srl-modal-body').textContent = modalCopy[act][1];
+    }
+    byId('srl-capture-note').textContent = copy.reauthNote || 'Signing back in as Mara restores drafts and reading position in place.';
+    byId('srl-lock-tradeoff').textContent = lockTradeoffs[lOpt];
+  }
+  for (const el of [rememberTrial, route, lockTrial, activity]) {
+    el.addEventListener('change', () => {
+      if (el === route) check.checked = false;
+      sync();
+    });
+  }
+  byId('srl-auth-form').addEventListener('submit', e => {
+    e.preventDefault();
+    const rt = route.value, rOpt = rememberTrial.value, copy = lockCopy[activity.value];
+    if (rt === 'browser-guest') {
+      status.textContent = 'Preview · Guest invite sign-in omits browser remembering and does not carry locked drafts.';
+    } else if (rt === 'windows-login') {
+      status.textContent = 'Preview · Windows app manages desktop sign-in separately from browser remember storage.';
+    } else {
+      const remembered = rOpt === 'B' || (rOpt === 'A' && check.checked) || (rOpt === 'C' && duration.value !== 'tab');
+      const span = rOpt === 'C' && duration.value === '30d' ? '30 days' : '7 days (non-sliding)';
+      const resume = rt === 'browser-reauth' ? (copy.resumedStatus ? ' ' + copy.resumedStatus : ' Drafts and reading position restored.') : '';
+      status.textContent = remembered
+        ? 'Preview · Signed in as Mara and remembered on this browser for ' + span + '.' + resume
+        : 'Preview · Signed in as Mara for this browser tab only (no automatic expiry timer).' + resume;
+    }
+  });
+  byId('srl-secondary').addEventListener('click', () => {
+    if (route.value === 'browser-reauth') {
+      route.value = 'browser-login';
+      check.checked = false;
+      sync();
+      status.textContent = 'Preview · Switching accounts clears locked drafts and any remembered browser session.';
+    } else {
+      route.value = route.value === 'browser-guest' ? 'browser-login' : 'browser-guest';
+      check.checked = false;
+      sync();
+    }
+  });
+  byId('srl-banner-signin').addEventListener('click', () => {
+    route.value = 'browser-reauth';
+    check.checked = false;
+    sync();
+    status.textContent = 'Preview · Opened in-place Sign in again as Mara. Banner hides while the dialog owns sign-in.';
+  });
+  byId('srl-modal-dismiss').addEventListener('click', () => {
+    byId('srl-extra-modal').hidden = true;
+    route.value = 'browser-reauth';
+    check.checked = false;
+    sync();
+    status.textContent = 'Preview · Dismissed extra modal, then opened Sign in again as Mara.';
+  });
+  sync();
+})();
+</script>
 <section class="sample-area" id="shared-rules">
-<h2 class="section-label">64 / Shared interactions</h2>
+<h2 class="section-label">65 / Shared interactions</h2>
 <p>Try the same rule in different parts of Noise. The <a href="README.md#rules-across-the-client">scope and exceptions</a> explain where the behaviour changes.</p>
+<details><summary>Account recovery and session boundaries</summary>
+<p>Try <a href="#session-remember-lock">optional 7-day browser remembering and lock notices</a> alongside <a href="quickfire/session-roles.html">W102 in-place reauth</a>. Browser remembering stays off by default, omits guests and Windows, and signing back in after a lock never restarts voice or screen capture automatically.</p></details>
 <details><summary>Touch targets and fitting labels</summary>
 <p>Compare the <a href="#header-trial">header</a>, <a href="#profile-taps">profile actions</a> and <a href="#stream-action-touch">video buttons</a>. Compact faces leave more content visible. The 44 px hit areas use the space around each face. The <a href="#people-rows">dense sidebar list</a> has its own row heights.</p>
 <p>Try <a href="#settings-volume-touch">Settings</a>, <a href="#profile-thumb">profile volume</a> and <a href="#stream-level-touch">stream volume</a>. The same 20 px handle works with different scales. Only a narrow video temporarily puts the number in the speaker button.</p></details>
@@ -7766,6 +8252,229 @@ body.w92-guides :is(button,textarea,input[type=range],.media-tile[data-fill] .st
 <details><summary>One person, different kinds of presence</summary>
 <p>Compare <a href="#people-listener">your Listen only status</a> with <a href="#profile-mic-trial">the mic action</a>. Try <a href="#people-share-only">sharing outside a call</a> and <a href="#member-streams">Members grouping</a>. Joining a call while sharing requires the same channel. Watching someone else is independent.</p></details>
 </section>
+<style id="moderator-move-states-styles">
+#moderator-move-states .mm-controls {
+  display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-end; margin-bottom: var(--sp-4);
+}
+#moderator-move-states .mm-controls label {
+  display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-6); color: var(--fg2);
+}
+#moderator-move-states .mm-controls select {
+  background: var(--bg2); color: var(--fg1); border: 1px solid var(--line2); border-radius: var(--r-sm);
+  padding: var(--sp-2) var(--sp-3); font: inherit; min-height: 36px;
+}
+#moderator-move-states .mm-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: var(--sp-4);
+}
+#moderator-move-states .mm-card {
+  background: var(--bg1); border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--sp-4);
+  display: flex; flex-direction: column; gap: var(--sp-3);
+}
+#moderator-move-states .mm-card h3 {
+  margin: 0; font-size: var(--fs-7); color: var(--fg1); display: flex; justify-content: space-between; align-items: center; gap: var(--sp-2);
+}
+#moderator-move-states .mm-card h3 em {
+  font-style: normal; font-size: var(--fs-5); color: var(--fg3); font-weight: 500;
+}
+#moderator-move-states .mm-stage {
+  background: var(--bg0); border: 1px solid var(--line); border-radius: var(--r-sm); padding: var(--sp-3);
+  display: flex; flex-direction: column; gap: var(--sp-3);
+}
+#moderator-move-states .mm-stage[data-preview-layout="phone"] { max-width: 350px; }
+#moderator-move-states .mm-stage[data-preview-layout="phone"] .call-state .banner-actions button { min-height: var(--tap); }
+#moderator-move-states .mm-dock { max-width: 260px; }
+#moderator-move-states .mm-stage[data-preview-layout="phone"] .mm-dock { max-width: 100%; }
+#moderator-move-states .mm-tradeoff, #moderator-move-states .mm-status {
+  margin: 0; font-size: var(--fs-6); color: var(--fg2); line-height: var(--lh-tight);
+}
+#moderator-move-states .mm-status {
+  display: block; margin-top: var(--sp-3); padding: var(--sp-2) var(--sp-3);
+  background: var(--bg2); border-radius: var(--r-sm); border: 1px solid var(--line);
+}
+#moderator-move-states .mm-empty-note {
+  margin: 0; font-size: var(--fs-6); color: var(--fg3); padding: var(--sp-3);
+  border: 1px dashed var(--line2); border-radius: var(--r-sm);
+}
+</style>
+<section class="sample-area" id="moderator-move-states">
+<h2 class="section-label">66 / Moderator voice move states</h2>
+<p>When a moderator moves an active caller to a room the client has not loaded yet, the client keeps the moved voice slot instead of sending an intermediate leave heartbeat, preserves mute or Listen only, and offers explicit Cancel or failure recovery in both the stage banner and voice dock.</p>
+<div class="mm-controls">
+  <label>Trial
+    <select id="mm-trial">
+      <option value="A" selected>A · Selected (Tracked move + explicit Cancel / Recovery)</option>
+      <option value="B">B · Unselected (RC16 drop before room loads)</option>
+    </select>
+  </label>
+  <label>Move state
+    <select id="mm-state">
+      <option value="pending" selected>Pending (destination loading)</option>
+      <option value="slow">Slow load (15 s nudge, slot kept)</option>
+      <option value="failed-retry">Failed (retryable claim / share block)</option>
+      <option value="failed-gone">Failed (channel unavailable)</option>
+    </select>
+  </label>
+  <label>Preserved mode
+    <select id="mm-mode">
+      <option value="mic">Mic active</option>
+      <option value="muted" selected>Mic muted</option>
+      <option value="listen">Listen only</option>
+    </select>
+  </label>
+  <label>Layout
+    <select id="mm-layout">
+      <option value="desktop" selected>Desktop</option>
+      <option value="phone">Phone (390 px)</option>
+    </select>
+  </label>
+</div>
+<div class="mm-grid">
+  <div class="mm-card">
+    <h3>Stage banner (<code>.call-state</code>) <em id="mm-stage-badge">Selected</em></h3>
+    <div class="mm-stage" id="mm-stage-frame" data-preview-layout="desktop">
+      <div class="call-state" id="mm-stage-banner"></div>
+      <p class="mm-empty-note" id="mm-stage-dropped" hidden>Left Lounge. No banner shown — caller is stranded out of voice after an immediate move.</p>
+    </div>
+    <p class="mm-tradeoff" id="mm-stage-tradeoff"></p>
+  </div>
+  <div class="mm-card">
+    <h3>Voice dock card (<code>.vc.rejoin-card</code>) <em id="mm-dock-badge">Selected</em></h3>
+    <div class="mm-stage" id="mm-dock-frame" data-preview-layout="desktop">
+      <div class="mm-dock" id="mm-dock-slot"></div>
+      <p class="mm-empty-note" id="mm-dock-dropped" hidden>Voice dock cleared immediately and an empty heartbeat released the moved voice slot.</p>
+    </div>
+    <p class="mm-tradeoff" id="mm-dock-tradeoff"></p>
+  </div>
+</div>
+<output class="mm-status" id="mm-status" aria-live="polite">Preview ready · Pending move preserves muted mic without an intermediate leave heartbeat.</output>
+</section>
+<script id="moderator-move-states-script">
+(() => {
+  const byId = (id) => document.getElementById(id);
+  const trialEl = byId('mm-trial');
+  const stateEl = byId('mm-state');
+  const modeEl = byId('mm-mode');
+  const layoutEl = byId('mm-layout');
+  const statusEl = byId('mm-status');
+
+  function makeBtn(label, cls, action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'media-button' + (cls ? ' ' + cls : '');
+    b.textContent = label;
+    b.dataset.action = action;
+    b.onclick = () => {
+      if (action === 'cancel-move') statusEl.textContent = 'Preview · Explicit Cancel cleared the pending move and released the server voice slot.';
+      else if (action === 'retry-move') statusEl.textContent = 'Preview · Try again refreshed the room list and retried joining with the preserved voice mode.';
+      else if (action === 'dismiss-move') statusEl.textContent = 'Preview · Dismissed recovery card without resurrecting the failed move.';
+    };
+    return b;
+  }
+
+  function specOf(st, mode) {
+    if (st === 'pending') {
+      return {
+        kind: 'warn', icon: 'vol', title: 'Moving to another room…',
+        detail: mode === 'listen' ? 'Waiting for the room to load. Listening only will stay active.'
+          : mode === 'muted' ? 'Waiting for the room to load. Your microphone will stay muted.'
+          : 'Waiting for the room to load.',
+        short: mode === 'listen' ? 'Listening only' : mode === 'muted' ? 'Mic stays muted' : 'Preserving mic state',
+        actions: [{ label: 'Cancel', cls: 'ghost', action: 'cancel-move' }],
+      };
+    }
+    if (st === 'slow') {
+      return {
+        kind: 'warn', icon: 'vol', title: 'Still moving to another room…',
+        detail: 'Taking longer than expected. Try again or cancel.',
+        short: 'Taking longer than expected',
+        actions: [{ label: 'Try again', cls: 'btn-accent', action: 'retry-move' }, { label: 'Cancel', cls: 'ghost', action: 'cancel-move' }],
+      };
+    }
+    if (st === 'failed-retry') {
+      return {
+        kind: 'err', icon: 'x', title: 'Couldn’t move to Studio',
+        detail: 'Your voice connection could not be claimed. Try again.',
+        short: 'Your voice connection could not be claimed. Try again.',
+        actions: [{ label: 'Try again', cls: 'btn-accent', action: 'retry-move' }, { label: 'Dismiss', cls: 'ghost', action: 'dismiss-move' }],
+      };
+    }
+    return {
+      kind: 'err', icon: 'x', title: 'Couldn’t move to that room',
+      detail: 'That voice channel is no longer available.',
+      short: 'That voice channel is no longer available.',
+      actions: [{ label: 'Dismiss', cls: 'ghost', action: 'dismiss-move' }],
+    };
+  }
+
+  function render() {
+    const trial = trialEl.value;
+    const st = stateEl.value;
+    const mode = modeEl.value;
+    const layout = layoutEl.value;
+    const selected = trial === 'A';
+    byId('mm-stage-badge').textContent = selected ? 'Selected' : 'Alternative B';
+    byId('mm-dock-badge').textContent = selected ? 'Selected' : 'Alternative B';
+    byId('mm-stage-frame').dataset.previewLayout = layout;
+    byId('mm-dock-frame').dataset.previewLayout = layout;
+    byId('mm-stage-dropped').hidden = selected;
+    byId('mm-dock-dropped').hidden = selected;
+    const banner = byId('mm-stage-banner');
+    const dockSlot = byId('mm-dock-slot');
+    banner.hidden = !selected;
+    dockSlot.hidden = !selected;
+    byId('mm-stage-tradeoff').textContent = selected
+      ? 'Selected · Reuses .call-state banner roles so both desktop and phone views show progress, preserved mic/Listen state, and a one-tap Cancel or Try again action.'
+      : 'Unselected · RC16 behaviour tears down the call before checking if the destination room loaded, stranding the caller with no recovery action.';
+    byId('mm-dock-tradeoff').textContent = selected
+      ? 'Selected · Reuses .vc.rejoin-card so the pending move or recovery action remains reachable even while viewing a text channel.'
+      : 'Unselected · Clearing the dock triggers an empty online_members heartbeat that wipes out the moved voice slot on the host.';
+    if (!selected) return;
+
+    const spec = specOf(st, mode);
+    banner.className = 'call-state banner ' + spec.kind;
+    banner.dataset.issue = st.startsWith('failed') ? 'move-failed' : 'move-pending';
+    banner.replaceChildren();
+    const iconSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    iconSvg.setAttribute('class', 'i s');
+    iconSvg.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#i-' + spec.icon);
+    iconSvg.append(use);
+    const body = document.createElement('div');
+    body.className = 't';
+    const b = document.createElement('b');
+    b.textContent = spec.title;
+    body.append(b, document.createTextNode(spec.detail));
+    const row = document.createElement('div');
+    row.className = 'banner-actions';
+    for (const a of spec.actions) row.append(makeBtn(a.label, a.cls, a.action));
+    body.append(row);
+    banner.append(iconSvg, body);
+
+    const card = document.createElement('div');
+    card.className = 'vc rejoin-card';
+    card.dataset.moveState = st.startsWith('failed') ? 'failed' : 'pending';
+    const top = document.createElement('div');
+    top.className = 'vc-top';
+    const copy = document.createElement('div');
+    copy.className = 'st';
+    const cb = document.createElement('b');
+    cb.textContent = spec.title;
+    const cs = document.createElement('small');
+    cs.textContent = spec.short;
+    copy.append(cb, cs);
+    top.append(copy);
+    const btns = document.createElement('div');
+    btns.className = 'vc-btns';
+    for (const a of spec.actions) btns.append(makeBtn(a.label, '', a.action));
+    card.append(top, btns);
+    dockSlot.replaceChildren(card);
+  }
+
+  for (const el of [trialEl, stateEl, modeEl, layoutEl]) el.addEventListener('change', render);
+  render();
+})();
+</script>
 <p class="footnote">Sample content only. Theme and spacing choices reset on reload.</p>
 </main>
 <dialog id="sample-dialog" aria-labelledby="sample-title"><h2 id="sample-title">Discard draft?</h2><p>You’ll lose the unsent text in this draft.</p><form method="dialog" class="dialog-actions"><button value="keep" autofocus>Keep editing</button><button class="is-danger" value="discard">Discard</button></form></dialog>

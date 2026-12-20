@@ -223,9 +223,15 @@ pub(crate) fn join_with_hook_and_username<T>(
         .optional()?;
     if let Some((member, same_invite)) = prior {
         let live: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN members m ON m.id = s.member_id
-             WHERE s.token_hash = ?1 AND m.removed_at IS NULL)",
-            [&secret_hash],
+            "SELECT EXISTS(
+                 SELECT 1 FROM sessions s
+                 JOIN members m ON m.id = s.member_id
+                 LEFT JOIN session_expiries se ON se.token_hash = s.token_hash
+                 WHERE s.token_hash = ?1
+                   AND m.removed_at IS NULL
+                   AND (se.expires_at IS NULL OR se.expires_at > ?2)
+             )",
+            params![&secret_hash, now],
             |r| r.get(0),
         )?;
         if !same_invite || !live {

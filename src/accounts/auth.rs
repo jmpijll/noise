@@ -2,16 +2,25 @@ use super::*;
 
 /// Resolve a bearer session to an active member.
 pub fn authenticate(db: &Connection, session: &str) -> Result<i64> {
+    authenticate_at(db, session, now())
+}
+
+pub(crate) fn authenticate_at(db: &Connection, session: &str, now_secs: i64) -> Result<i64> {
     if !well_formed(session) {
         return deny(Denied::Unauthenticated);
     }
     let digest = hash(SESSION, session);
     let member = db
         .prepare_cached(
-            "SELECT s.member_id FROM sessions s JOIN members m ON m.id = s.member_id
-         WHERE s.token_hash = ?1 AND m.removed_at IS NULL",
+            "SELECT s.member_id
+             FROM sessions s
+             JOIN members m ON m.id = s.member_id
+             LEFT JOIN session_expiries se ON se.token_hash = s.token_hash
+             WHERE s.token_hash = ?1
+               AND m.removed_at IS NULL
+               AND (se.expires_at IS NULL OR se.expires_at > ?2)",
         )?
-        .query_row([&digest], |r| r.get(0))
+        .query_row(params![&digest, now_secs], |r| r.get(0))
         .optional()?;
     if let Some(id) = member {
         AUTH_OBSERVED.with(|cell| {
@@ -283,6 +292,7 @@ pub(crate) fn finish_sign_in(
     db: &mut Connection,
     member: i64,
     expected_hash: &str,
+    remember_device: bool,
 ) -> Result<Value> {
     let token = random_token()?;
     let tx = begin(db)?;
@@ -298,17 +308,28 @@ pub(crate) fn finish_sign_in(
     if current.as_deref() != Some(expected_hash) {
         return deny(Denied::InvalidCredentials);
     }
-    insert_session(&tx, &token, member)?;
+    let issued_at = now();
+    prune_expired_member_sessions(&tx, member, issued_at)?;
+    let expires_at = remember_device.then(|| issued_at.saturating_add(REMEMBERED_SESSION_TTL));
+    insert_session_at(&tx, &token, member, issued_at, expires_at)?;
     let mut value = member_json(&tx, member)?;
     value["token"] = json!(token);
+    if let Some(expires_at) = expires_at {
+        value["expires_at"] = json!(expires_at);
+    }
     tx.commit()?;
     Ok(value)
 }
 
-pub(super) fn sign_in(db: &mut Connection, username: &str, password: &str) -> Result<Value> {
+pub(super) fn sign_in(
+    db: &mut Connection,
+    username: &str,
+    password: &str,
+    remember_device: bool,
+) -> Result<Value> {
     let lookup = lookup_sign_in(db, username, password)?;
     let (member, stored) = verify_sign_in_lookup(lookup, password)?;
-    finish_sign_in(db, member, &stored)
+    finish_sign_in(db, member, &stored, remember_device)
 }
 
 pub(crate) struct UpgradeLookup {
@@ -617,7 +638,8 @@ pub(crate) fn finish_change_password(
     prepared: PreparedChangePassword,
 ) -> Result<Value> {
     let tx = begin(db)?;
-    if authenticate(&tx, session)? != prepared.actor {
+    let ts = now();
+    if authenticate_at(&tx, session, ts)? != prepared.actor {
         return deny(Denied::Unauthenticated);
     }
     let Some((_, current_hash)) = account(&tx, prepared.actor)? else {
@@ -631,7 +653,8 @@ pub(crate) fn finish_change_password(
         "UPDATE accounts SET password_hash = ?1 WHERE member_id = ?2",
         params![prepared.new_hash, prepared.actor],
     )?;
-    // Revoke all OTHER sessions while keeping the caller's current session.
+    // Revoke all OTHER active sessions while keeping the caller's current session.
+    prune_expired_member_sessions(&tx, prepared.actor, ts)?;
     let current_session_hash = hash(SESSION, session);
     let revoked = tx.execute(
         "DELETE FROM sessions WHERE member_id = ?1 AND token_hash != ?2",
@@ -716,10 +739,400 @@ pub(super) fn dummy_hash() -> &'static str {
     DUMMY.get_or_init(|| hash_password("noise-dummy-password").unwrap_or_default())
 }
 
-pub(super) fn insert_session(tx: &Transaction, token: &str, member: i64) -> Result<()> {
+/// Maximum number of expired remembered sessions deleted per periodic
+/// maintenance pass so cleanup stays bounded under heavy churn.
+pub const EXPIRED_SESSION_PRUNE_BATCH: usize = 256;
+
+/// Delete up to [`EXPIRED_SESSION_PRUNE_BATCH`] expired remembered sessions
+/// (cascading to `session_expiries`, `workspace_presence`, and
+/// `active_member_clients`).
+///
+/// Uses a read-only indexed check before taking a write transaction so normal
+/// maintenance ticks with nothing expired take no write lock, and returns `0`
+/// without error if `session_expiries` is absent (e.g., on an unmigrated or
+/// rolled-back RC16 database).
+pub fn prune_expired_sessions(db: &mut Connection) -> Result<usize> {
+    prune_expired_sessions_at(db, now(), EXPIRED_SESSION_PRUNE_BATCH)
+}
+
+/// Like [`prune_expired_sessions`], with explicit clock (`now_secs`) and batch
+/// `limit` for deterministic tests.
+pub fn prune_expired_sessions_at(
+    db: &mut Connection,
+    now_secs: i64,
+    limit: usize,
+) -> Result<usize> {
+    if limit == 0 || !table_exists(db, "session_expiries")? {
+        return Ok(0);
+    }
+    let has_expired: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM session_expiries WHERE expires_at <= ?1)")?
+        .query_row([now_secs], |r| r.get(0))?;
+    if !has_expired {
+        return Ok(0);
+    }
+    let tx = begin(db)?;
+    let deleted = tx.execute(
+        "DELETE FROM sessions
+         WHERE token_hash IN (
+             SELECT token_hash
+             FROM session_expiries
+             WHERE expires_at <= ?1
+             ORDER BY expires_at ASC
+             LIMIT ?2
+         )",
+        params![now_secs, i64::try_from(limit).unwrap_or(i64::MAX)],
+    )?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
+pub(super) fn prune_expired_member_sessions(
+    tx: &Transaction,
+    member: i64,
+    now_secs: i64,
+) -> Result<()> {
     tx.execute(
-        "INSERT INTO sessions(token_hash, member_id, created_at) VALUES (?1, ?2, ?3)",
-        params![hash(SESSION, token), member, now()],
+        "DELETE FROM sessions
+         WHERE member_id = ?1
+           AND token_hash IN (SELECT token_hash FROM session_expiries WHERE expires_at <= ?2)",
+        params![member, now_secs],
     )?;
     Ok(())
+}
+
+pub(super) fn insert_session(tx: &Transaction, token: &str, member: i64) -> Result<()> {
+    insert_session_at(tx, token, member, now(), None)
+}
+
+fn insert_session_at(
+    tx: &Transaction,
+    token: &str,
+    member: i64,
+    created_at: i64,
+    expires_at: Option<i64>,
+) -> Result<()> {
+    let digest = hash(SESSION, token);
+    tx.execute(
+        "INSERT INTO sessions(token_hash, member_id, created_at) VALUES (?1, ?2, ?3)",
+        params![&digest, member, created_at],
+    )?;
+    if let Some(expires_at) = expires_at {
+        tx.execute(
+            "INSERT INTO session_expiries(token_hash, expires_at) VALUES (?1, ?2)",
+            params![&digest, expires_at],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn test_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        schema(&db).unwrap();
+        db
+    }
+
+    fn run_cmd(db: &mut Connection, session: Option<&str>, cmd: Value) -> Result<Value> {
+        let command: Command = serde_json::from_value(cmd)?;
+        execute(db, session, command)
+    }
+
+    fn test_secret(tag: &str) -> String {
+        format!("{tag:-<12}{}", "s".repeat(40))
+    }
+
+    #[test]
+    fn remembered_session_cutoff_is_exact_and_non_sliding() {
+        let mut db = test_db();
+        let boot = bootstrap(&mut db).unwrap();
+        let owner_sess = test_secret("owner");
+        let joined = run_cmd(
+            &mut db,
+            None,
+            json!({
+                "op": "join",
+                "invite": boot["invite"],
+                "join_secret": owner_sess,
+                "display_name": "Host",
+            }),
+        )
+        .unwrap();
+        let owner_id = joined["member_id"].as_i64().unwrap();
+        run_cmd(
+            &mut db,
+            Some(&owner_sess),
+            json!({"op": "upgrade", "username": "host", "password": "correct horse"}),
+        )
+        .unwrap();
+
+        let signed = run_cmd(
+            &mut db,
+            None,
+            json!({
+                "op": "sign_in",
+                "username": "host",
+                "password": "correct horse",
+                "remember_device": true,
+            }),
+        )
+        .unwrap();
+        let token = signed["token"].as_str().unwrap().to_owned();
+        let expires_at = signed["expires_at"].as_i64().unwrap();
+        let digest = hash(SESSION, &token);
+        let (created_at, stored_expires): (i64, i64) = db
+            .query_row(
+                "SELECT s.created_at, se.expires_at
+                 FROM sessions s
+                 JOIN session_expiries se ON se.token_hash = s.token_hash
+                 WHERE s.token_hash = ?1",
+                [&digest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_expires, expires_at);
+        assert_eq!(expires_at - created_at, REMEMBERED_SESSION_TTL);
+
+        // One second before the cutoff succeeds and marks auth observed.
+        let observed = Arc::new(AtomicBool::new(false));
+        let authed = with_auth_observer(Some(observed.clone()), || {
+            authenticate_at(&db, &token, expires_at - 1)
+        })
+        .unwrap();
+        assert_eq!(authed, owner_id);
+        assert!(observed.load(Ordering::Acquire));
+
+        // Repeated authentication never slides/extends expires_at.
+        let after_use: i64 = db
+            .query_row(
+                "SELECT expires_at FROM session_expiries WHERE token_hash = ?1",
+                [&digest],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_use, expires_at);
+
+        // Exact cutoff (now == expires_at) and past cutoff are refused without observing auth.
+        for cutoff in [expires_at, expires_at + 1] {
+            let expired_obs = Arc::new(AtomicBool::new(false));
+            let err = with_auth_observer(Some(expired_obs.clone()), || {
+                authenticate_at(&db, &token, cutoff)
+            })
+            .expect_err("remembered session must expire at cutoff");
+            assert_eq!(err.downcast_ref::<Denied>(), Some(&Denied::Unauthenticated));
+            assert!(!expired_obs.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn non_remembered_sessions_have_no_expiry_at_far_future_clock() {
+        let mut db = test_db();
+        let boot = bootstrap(&mut db).unwrap();
+        let owner_sess = test_secret("owner");
+        let joined = run_cmd(
+            &mut db,
+            None,
+            json!({
+                "op": "join",
+                "invite": boot["invite"],
+                "join_secret": owner_sess,
+                "display_name": "Host",
+            }),
+        )
+        .unwrap();
+        let owner_id = joined["member_id"].as_i64().unwrap();
+        let upgraded = run_cmd(
+            &mut db,
+            Some(&owner_sess),
+            json!({"op": "upgrade", "username": "host", "password": "correct horse"}),
+        )
+        .unwrap();
+        let recovery_code = upgraded["recovery_code"].as_str().unwrap().to_owned();
+
+        let default_sign_in = run_cmd(
+            &mut db,
+            None,
+            json!({"op": "sign_in", "username": "host", "password": "correct horse"}),
+        )
+        .unwrap();
+        assert!(default_sign_in.get("expires_at").is_none());
+        let default_token = default_sign_in["token"].as_str().unwrap().to_owned();
+
+        let explicit_false = run_cmd(
+            &mut db,
+            None,
+            json!({
+                "op": "sign_in",
+                "username": "host",
+                "password": "correct horse",
+                "remember_device": false,
+            }),
+        )
+        .unwrap();
+        assert!(explicit_false.get("expires_at").is_none());
+        let false_token = explicit_false["token"].as_str().unwrap().to_owned();
+
+        let far_future = now() + 365 * 24 * 3600;
+        for token in [&owner_sess, &default_token, &false_token] {
+            assert_eq!(authenticate_at(&db, token, far_future).unwrap(), owner_id);
+        }
+        let expiry_rows: i64 = db
+            .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(expiry_rows, 0);
+
+        let recovered = run_cmd(
+            &mut db,
+            None,
+            json!({
+                "op": "recover",
+                "username": "host",
+                "recovery_code": recovery_code,
+                "new_password": "new password 2",
+            }),
+        )
+        .unwrap();
+        assert!(recovered.get("expires_at").is_none());
+        let recovered_token = recovered["token"].as_str().unwrap();
+        assert_eq!(authenticate_at(&db, recovered_token, far_future).unwrap(), owner_id);
+        let expiry_rows_after: i64 = db
+            .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(expiry_rows_after, 0);
+    }
+
+    #[test]
+    fn prune_expired_sessions_is_bounded_cascades_presence_and_survives_rollback() {
+        let mut db = test_db();
+        let boot = bootstrap(&mut db).unwrap();
+        let owner_sess = test_secret("owner");
+        let joined = run_cmd(
+            &mut db,
+            None,
+            json!({
+                "op": "join",
+                "invite": boot["invite"],
+                "join_secret": owner_sess,
+                "display_name": "Host",
+            }),
+        )
+        .unwrap();
+        let owner_id = joined["member_id"].as_i64().unwrap();
+        run_cmd(
+            &mut db,
+            Some(&owner_sess),
+            json!({"op": "upgrade", "username": "host", "password": "correct horse"}),
+        )
+        .unwrap();
+
+        let plain_tok = run_cmd(
+            &mut db,
+            None,
+            json!({"op": "sign_in", "username": "host", "password": "correct horse"}),
+        )
+        .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut remembered_tokens = Vec::new();
+        for _ in 0..5 {
+            let tok = run_cmd(
+                &mut db,
+                None,
+                json!({
+                    "op": "sign_in",
+                    "username": "host",
+                    "password": "correct horse",
+                    "remember_device": true,
+                }),
+            )
+            .unwrap()["token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            remembered_tokens.push(tok);
+        }
+
+        let cutoff = now();
+        // Expire the first 4 with staggered timestamps (oldest first); leave the 5th active.
+        for (idx, tok) in remembered_tokens[..4].iter().enumerate() {
+            let digest = hash(SESSION, tok);
+            let exp = cutoff - (40 - (idx as i64) * 10);
+            db.execute(
+                "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+                params![exp, &digest],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO workspace_presence(token_hash, client_id, seen_at, voice_channel, voice_join_seq)
+                 VALUES (?1, ?2, ?3, 2, ?4)",
+                params![&digest, format!("client-{idx}"), cutoff * 1000, idx as i64 + 1],
+            )
+            .unwrap();
+        }
+        // Attach active_member_clients to the newest of the 4 expired sessions.
+        let fourth_digest = hash(SESSION, &remembered_tokens[3]);
+        db.execute(
+            "INSERT INTO active_member_clients(member_id, token_hash, client_id, updated_at)
+             VALUES (?1, ?2, 'client-3', ?3)",
+            params![owner_id, &fourth_digest, cutoff * 1000],
+        )
+        .unwrap();
+
+        // First bounded pass deletes only the 2 oldest expired sessions and cascades their presence.
+        assert_eq!(prune_expired_sessions_at(&mut db, cutoff, 2).unwrap(), 2);
+        let remaining_expiries: i64 = db
+            .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_expiries, 3);
+        let remaining_presence: i64 = db
+            .query_row("SELECT COUNT(*) FROM workspace_presence", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_presence, 2);
+        for deleted_tok in &remembered_tokens[..2] {
+            let still_present: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash = ?1)",
+                    [hash(SESSION, deleted_tok)],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!still_present);
+        }
+
+        // Second bounded pass deletes the remaining 2 expired sessions and cascades presence + active_member_clients.
+        assert_eq!(prune_expired_sessions_at(&mut db, cutoff, 2).unwrap(), 2);
+        let final_expiries: i64 = db
+            .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(final_expiries, 1);
+        let final_presence: i64 = db
+            .query_row("SELECT COUNT(*) FROM workspace_presence", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(final_presence, 0);
+        let final_active_clients: i64 = db
+            .query_row("SELECT COUNT(*) FROM active_member_clients", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(final_active_clients, 0);
+
+        // Third pass is a no-op.
+        assert_eq!(prune_expired_sessions_at(&mut db, cutoff, 2).unwrap(), 0);
+
+        // Unexpired remembered session, plain sign-in, and initial session are untouched.
+        for live_tok in [&owner_sess, &plain_tok, &remembered_tokens[4]] {
+            assert_eq!(authenticate_at(&db, live_tok, cutoff).unwrap(), owner_id);
+        }
+
+        // Rollback safety: if `session_expiries` is absent, pruning returns 0 cleanly without crashing.
+        db.execute_batch("DROP TABLE session_expiries;").unwrap();
+        assert_eq!(prune_expired_sessions(&mut db).unwrap(), 0);
+    }
 }

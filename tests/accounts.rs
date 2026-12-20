@@ -2819,3 +2819,418 @@ fn rc7_store_opens_unchanged_and_adds_voice_invites_table() {
     assert!(has_table);
     assert!(accounts::authenticate(&db, &host).is_ok());
 }
+
+fn session_hash_for_test(token: &str) -> Vec<u8> {
+    let mut input = Vec::with_capacity(b"noise/session".len() + 1 + token.len());
+    input.extend_from_slice(b"noise/session");
+    input.push(0);
+    input.extend_from_slice(token.as_bytes());
+    ring::digest::digest(&ring::digest::SHA256, &input)
+        .as_ref()
+        .to_vec()
+}
+
+fn now_secs_for_test() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+#[test]
+fn remembered_device_sign_in_enforces_fixed_server_expiry_and_preserves_other_sessions() {
+    let mut db = open();
+    let host = owner(&mut db);
+    let (ava_id, ava_guest) = guest(&mut db, &host, "Ava");
+    run(
+        &mut db,
+        Some(&ava_guest),
+        json!({"op": "upgrade", "username": "ava", "password": "correct horse"}),
+    )
+    .unwrap();
+
+    // Omitting `remember_device` or passing `false` keeps existing non-expiring behavior.
+    let default_signed = run(
+        &mut db,
+        None,
+        json!({"op": "sign_in", "username": "ava", "password": "correct horse"}),
+    )
+    .unwrap();
+    assert!(default_signed.get("expires_at").is_none());
+    let default_tok = default_signed["token"].as_str().unwrap().to_owned();
+
+    let false_signed = run(
+        &mut db,
+        None,
+        json!({
+            "op": "sign_in",
+            "username": "ava",
+            "password": "correct horse",
+            "remember_device": false,
+        }),
+    )
+    .unwrap();
+    assert!(false_signed.get("expires_at").is_none());
+    let false_tok = false_signed["token"].as_str().unwrap().to_owned();
+
+    let before = now_secs_for_test();
+    let remembered = run(
+        &mut db,
+        None,
+        json!({
+            "op": "sign_in",
+            "username": "ava",
+            "password": "correct horse",
+            "remember_device": true,
+        }),
+    )
+    .unwrap();
+    let after = now_secs_for_test();
+    let rem_tok = remembered["token"].as_str().unwrap().to_owned();
+    let expires_at = remembered["expires_at"].as_i64().unwrap();
+    assert!(
+        (before + accounts::REMEMBERED_SESSION_TTL..=after + accounts::REMEMBERED_SESSION_TTL)
+            .contains(&expires_at),
+        "expires_at {expires_at} outside expected 7-day window [{}, {}]",
+        before + accounts::REMEMBERED_SESSION_TTL,
+        after + accounts::REMEMBERED_SESSION_TTL
+    );
+
+    let rem_hash = session_hash_for_test(&rem_tok);
+    let expiry_count: i64 = db
+        .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(expiry_count, 1, "only remember_device:true gets an expiry row");
+    let stored_exp: i64 = db
+        .query_row(
+            "SELECT expires_at FROM session_expiries WHERE token_hash = ?1",
+            [&rem_hash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_exp, expires_at);
+
+    // Active remembered session authenticates and does NOT slide its expiry forward.
+    assert_eq!(
+        run(&mut db, Some(&rem_tok), json!({"op": "whoami"})).unwrap()["member_id"],
+        ava_id
+    );
+    let soon = now_secs_for_test() + 60;
+    db.execute(
+        "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+        rusqlite::params![soon, &rem_hash],
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut db, Some(&rem_tok), json!({"op": "whoami"})).unwrap()["member_id"],
+        ava_id
+    );
+    let unchanged_soon: i64 = db
+        .query_row(
+            "SELECT expires_at FROM session_expiries WHERE token_hash = ?1",
+            [&rem_hash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unchanged_soon, soon, "use must not renew or slide expires_at");
+
+    // Once past the cutoff, the remembered session is refused everywhere,
+    // while guest and non-remembered sign-in sessions keep working.
+    db.execute(
+        "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+        rusqlite::params![now_secs_for_test() - 1, &rem_hash],
+    )
+    .unwrap();
+    assert_eq!(
+        denied(accounts::authenticate(&db, &rem_tok).map(Value::from)),
+        Denied::Unauthenticated
+    );
+    assert_eq!(
+        denied(run(&mut db, Some(&rem_tok), json!({"op": "whoami"}))),
+        Denied::Unauthenticated
+    );
+    assert_eq!(
+        denied(run(&mut db, Some(&rem_tok), json!({"op": "sign_out"}))),
+        Denied::Unauthenticated
+    );
+    for still_valid in [&ava_guest, &default_tok, &false_tok] {
+        assert_eq!(
+            run(&mut db, Some(still_valid), json!({"op": "whoami"})).unwrap()["member_id"],
+            ava_id
+        );
+    }
+
+    // Re-signing in prunes the expired remembered row for that member; change_password
+    // revokes other active sessions (cascading session_expiries) without sliding or overcounting.
+    let rem2 = run(
+        &mut db,
+        None,
+        json!({
+            "op": "sign_in",
+            "username": "ava",
+            "password": "correct horse",
+            "remember_device": true,
+        }),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_rem_present: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash = ?1)",
+            [&rem_hash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!old_rem_present, "expired session pruned on subsequent sign_in");
+
+    let changed = run(
+        &mut db,
+        Some(&default_tok),
+        json!({
+            "op": "change_password",
+            "current_password": "correct horse",
+            "new_password": "new password 1",
+        }),
+    )
+    .unwrap();
+    assert_eq!(changed["sessions_revoked"], 3);
+    assert_eq!(
+        denied(accounts::authenticate(&db, &rem2).map(Value::from)),
+        Denied::Unauthenticated
+    );
+    let exp_after_pw: i64 = db
+        .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(exp_after_pw, 0);
+
+    // Explicit sign_out deletes both sessions and session_expiries via FK cascade.
+    let rem3 = run(
+        &mut db,
+        None,
+        json!({
+            "op": "sign_in",
+            "username": "ava",
+            "password": "new password 1",
+            "remember_device": true,
+        }),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run(&mut db, Some(&rem3), json!({"op": "sign_out"})).unwrap();
+    let exp_after_signout: i64 = db
+        .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(exp_after_signout, 0);
+    assert_eq!(
+        denied(accounts::authenticate(&db, &rem3).map(Value::from)),
+        Denied::Unauthenticated
+    );
+
+    // Admin revoke_sessions prunes expired rows first and cascades unexpired expiries.
+    let rem4 = run(
+        &mut db,
+        None,
+        json!({
+            "op": "sign_in",
+            "username": "ava",
+            "password": "new password 1",
+            "remember_device": true,
+        }),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rem_exp = run(
+        &mut db,
+        None,
+        json!({
+            "op": "sign_in",
+            "username": "ava",
+            "password": "new password 1",
+            "remember_device": true,
+        }),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    db.execute(
+        "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+        rusqlite::params![now_secs_for_test() - 10, session_hash_for_test(&rem_exp)],
+    )
+    .unwrap();
+    let revoked = admin(&mut db, json!({"op": "revoke_sessions", "member_id": ava_id})).unwrap();
+    assert_eq!(revoked["sessions_revoked"], 2, "counts default_tok + active rem4 only");
+    assert_eq!(
+        denied(accounts::authenticate(&db, &rem4).map(Value::from)),
+        Denied::Unauthenticated
+    );
+    let exp_after_admin: i64 = db
+        .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(exp_after_admin, 0);
+
+    // Kick/ban records active remembered sessions in removed_sessions (-> Denied::Removed),
+    // while already-expired remembered sessions stay Denied::Unauthenticated.
+    let rem_live_before_kick = run(
+        &mut db,
+        None,
+        json!({
+            "op": "sign_in",
+            "username": "ava",
+            "password": "new password 1",
+            "remember_device": true,
+        }),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rem_expired_before_kick = run(
+        &mut db,
+        None,
+        json!({
+            "op": "sign_in",
+            "username": "ava",
+            "password": "new password 1",
+            "remember_device": true,
+        }),
+    )
+    .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    db.execute(
+        "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+        rusqlite::params![
+            now_secs_for_test() - 10,
+            session_hash_for_test(&rem_expired_before_kick),
+        ],
+    )
+    .unwrap();
+    run(
+        &mut db,
+        Some(&host),
+        json!({"op": "kick_member", "member_id": ava_id, "reason": "bye"}),
+    )
+    .unwrap();
+    assert_eq!(
+        denied(accounts::authenticate(&db, &rem_live_before_kick).map(Value::from)),
+        Denied::Removed
+    );
+    assert_eq!(
+        denied(accounts::authenticate(&db, &rem_expired_before_kick).map(Value::from)),
+        Denied::Unauthenticated
+    );
+    let exp_after_kick: i64 = db
+        .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(exp_after_kick, 0);
+}
+
+#[test]
+fn rc16_store_upgrade_and_rollback_compatibility_with_session_expiries() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("state");
+    noise_relay::identity::initialize(&dir).unwrap();
+    let mut db = noise_relay::product::open_store(&dir, true).unwrap();
+    let old_owner_session = owner(&mut db);
+    run(
+        &mut db,
+        Some(&old_owner_session),
+        json!({"op": "upgrade", "username": "host", "password": "correct horse"}),
+    )
+    .unwrap();
+
+    // Simulate an RC16 store (schema v2 without `session_expiries`).
+    db.execute_batch("DROP TABLE session_expiries;").unwrap();
+    db.pragma_update(None, "user_version", noise_relay::product::DATA_SCHEMA_VERSION)
+        .unwrap();
+    drop(db);
+
+    // Preflight and store open upgrade additively from RC16 without bumping user_version.
+    let scratch_rc16 = temp.path().join("scratch-rc16");
+    noise_relay::product::preflight(&dir, &scratch_rc16).unwrap();
+
+    let mut db = noise_relay::product::open_store(&dir, false).unwrap();
+    assert_eq!(
+        noise_relay::product::schema_version(&db).unwrap(),
+        noise_relay::product::DATA_SCHEMA_VERSION
+    );
+    let has_table: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_expiries')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(has_table);
+    // Pre-existing RC16 session remains valid with no expiry row.
+    let owner_id = accounts::authenticate(&db, &old_owner_session).unwrap();
+    let old_exp_rows: i64 = db
+        .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(old_exp_rows, 0);
+
+    // Issue a remembered session on the upgraded store.
+    let remembered = run(
+        &mut db,
+        None,
+        json!({
+            "op": "sign_in",
+            "username": "host",
+            "password": "correct horse",
+            "remember_device": true,
+        }),
+    )
+    .unwrap();
+    let rem_tok = remembered["token"].as_str().unwrap().to_owned();
+    let rem_hash = session_hash_for_test(&rem_tok);
+
+    // Verify RC16 rollback invariants: `sessions` columns are unchanged, positional inserts
+    // work, and RC16-style deletes from `sessions` cascade cleanly into `session_expiries`.
+    let session_cols: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('sessions') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(session_cols, vec!["token_hash", "member_id", "created_at"]);
+
+    let legacy_tok = secret("rc16rollback");
+    db.execute(
+        "INSERT INTO sessions VALUES (?1, ?2, ?3)",
+        rusqlite::params![session_hash_for_test(&legacy_tok), owner_id, now_secs_for_test()],
+    )
+    .unwrap();
+    assert_eq!(accounts::authenticate(&db, &legacy_tok).unwrap(), owner_id);
+
+    db.execute("DELETE FROM sessions WHERE token_hash = ?1", [&rem_hash])
+        .unwrap();
+    let cascaded_rows: i64 = db
+        .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cascaded_rows, 0, "RC16 delete from sessions must cascade to session_expiries");
+
+    let integrity: String = db
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    let fk_violations = db
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |_| Ok(()))
+        .unwrap()
+        .count();
+    assert_eq!(fk_violations, 0);
+    drop(db);
+
+    let scratch_rc17 = temp.path().join("scratch-rc17");
+    noise_relay::product::preflight(&dir, &scratch_rc17).unwrap();
+}

@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot)
 $previous = $env:NOISE_TEST_BROWSER_SOFTWARE
 $previousBinary = $env:NOISE_TEST_SERVER_BINARY
+$previousMotion = $env:NOISE_TEST_MOTION
 function Invoke-NoiseNodeCheck([string[]]$Arguments) {
     Write-Output ("node " + ($Arguments -join ' '))
     & node @Arguments
@@ -20,6 +21,15 @@ try {
     if ($Suite -ne 'Browser') {
         foreach ($script in Get-ChildItem -LiteralPath scripts -Filter 'test-*.mjs' -File | Sort-Object Name) {
             if ($script.Name -in $integration) { continue }
+            if ($script.Name -eq 'test-desktop-sheet.mjs') {
+                foreach ($motion in @('no-preference','reduce')) {
+                    $env:NOISE_TEST_MOTION = $motion
+                    Write-Output ("NOISE_TEST_MOTION=" + $motion)
+                    Invoke-NoiseNodeCheck @('--test',$script.FullName)
+                }
+                $env:NOISE_TEST_MOTION = $previousMotion
+                continue
+            }
             Invoke-NoiseNodeCheck @('--test',$script.FullName)
         }
         Invoke-NoiseNodeCheck @('scripts/check-theme-contrast.mjs')
@@ -35,6 +45,7 @@ try {
         Invoke-NoiseNodeCheck @('scripts/browser/password-and-offline-invites.mjs')
         Invoke-NoiseNodeCheck @('scripts/test-browser-offline.mjs',$server)
         Invoke-NoiseNodeCheck @('scripts/test-web-rooms.mjs','--binary',$server)
+        Invoke-NoiseNodeCheck @('scripts/test-web-rooms.mjs','--binary',$server,'--moderator-move')
         Invoke-NoiseNodeCheck @('scripts/test-soundboard-burst.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/test-browser-media.mjs','--server-bin',$server,'--browser','auto')
         Invoke-NoiseNodeCheck @('scripts/browser/stream-quality.mjs')
@@ -44,6 +55,7 @@ try {
         Invoke-NoiseNodeCheck @('scripts/browser/web-stream-throughput.mjs','--motion-recovery')
     }
 } finally {
+    $env:NOISE_TEST_MOTION = $previousMotion
     $env:NOISE_TEST_SERVER_BINARY = $previousBinary
     $env:NOISE_TEST_BROWSER_SOFTWARE = $previous
     Pop-Location

@@ -4,7 +4,19 @@ Noise for Windows shows a host's web client in Microsoft Edge WebView2 and adds 
 
 ## Install
 
-Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Setup.exe) from the RC16 playtest; it is the recommended installer. It installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing (Windows 11 includes WebView2), then Noise for the current Windows user with a Start menu shortcut, and offers to launch Noise. Only the Visual C++ step asks for administrator rights. Builds are unsigned: compare the SHA-256 of your download with `SHA256SUMS.txt` on the release page, and when SmartScreen stops setup choose **More info**, then **Run anyway**. For silent or managed installs use the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Windows-x64.msi) (`msiexec /i Noise-Windows-x64.msi /qn`); it installs per user without administrator rights but needs both runtimes already present, and reports a missing Visual C++ runtime. The release also has a portable ZIP.
+Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Setup.exe) from the RC17 playtest; it is the recommended installer. It installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing (Windows 11 includes WebView2), then Noise for the current Windows user with a Start menu shortcut, and offers to launch Noise. Only the Visual C++ step asks for administrator rights. Builds are unsigned: compare the SHA-256 of your download with `SHA256SUMS.txt` on the release page, and when SmartScreen stops setup choose **More info**, then **Run anyway**. For silent or managed installs use the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Windows-x64.msi) (`msiexec /i Noise-Windows-x64.msi /qn`); it installs per user without administrator rights but needs both runtimes already present, and reports a missing Visual C++ runtime. The release also has a portable ZIP.
+
+> [!IMPORTANT]
+> **Using a Noise 1.x server?** Noise 2.0 clients cannot connect to 1.x servers, and 1.x clients cannot connect to 2.0 servers. Do not install Noise 2.0 (even if the 1.4.4 update check offers a newer GitHub release) until your server has moved to 2.0.
+
+### Returning from 2.0 to 1.x
+
+The 1.x and 2.0 Windows MSIs share an upgrade code, so Windows Installer blocks installing an older 1.x build over 2.0. To return to 1.x on Windows:
+
+1. Close Noise completely (including from the system tray).
+2. Back up `%LOCALAPPDATA%\Noise\desktop.json` if you want to keep a copy of your saved servers and desktop preferences.
+3. Uninstall Noise 2.0 in **Windows Settings › Apps › Installed apps** (or run `msiexec /x` for the installed 2.0 MSI).
+4. Reinstall your saved 1.x Windows installer (for example `v1.4.4`) and verify its SHA-256 against that release's `SHA256SUMS.txt`.
 
 ## Connect to a host
 

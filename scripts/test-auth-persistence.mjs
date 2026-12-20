@@ -1,0 +1,1294 @@
+// Focused tests for RC17 browser sign-in persistence ("Remember this device
+// for 7 days") and session-lock caller UX (voice/share teardown notice without
+// restarting capture).
+//
+// Run: node --test scripts/test-auth-persistence.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  REMEMBER_SESSION_MS,
+  EXPIRED_SESSION_MESSAGE,
+  isRememberedWindowValid,
+  normalizeTabSession,
+  sealRememberedSession,
+  openRememberedSessionRecord,
+  sessionLockCopy,
+} from '../src/browser/device-session.mjs';
+import { launchBrowser } from './browser/cdp.mjs';
+import { recoveryHost } from './browser/recovery-host.mjs';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const serverBinary = process.env.NOISE_TEST_SERVER_BINARY || '';
+const PIN = 'a'.repeat(64);
+const OTHER_PIN = 'b'.repeat(64);
+const ORIGIN = 'https://atelier.example';
+
+// ---------------------------------------------------------------------------
+// 1. Unit tests (pure crypto, fixed 7-day window, tamper detection, lock copy)
+// ---------------------------------------------------------------------------
+
+test('remembered session window enforces a fixed 7-day timeout and rejects skew/inflation', () => {
+  assert.equal(REMEMBER_SESSION_MS, 7 * 24 * 60 * 60 * 1000);
+  const t0 = Date.UTC(2026, 11, 20, 12, 0, 0);
+  const exp = t0 + REMEMBER_SESSION_MS;
+  assert.equal(isRememberedWindowValid(t0, exp, t0), true);
+  assert.equal(isRememberedWindowValid(t0, exp, exp - 1), true);
+  assert.equal(isRememberedWindowValid(t0, exp, exp), false);
+  assert.equal(isRememberedWindowValid(t0, exp, exp + 60_000), false);
+  // Inflated duration beyond 7 days is rejected.
+  assert.equal(isRememberedWindowValid(t0, exp + 1, t0), false);
+  // Small NTP drift (< 5 min) is tolerated; larger backward jump is rejected.
+  assert.equal(isRememberedWindowValid(t0, exp, t0 - 60_000), true);
+  assert.equal(isRememberedWindowValid(t0, exp, t0 - 10 * 60_000), false);
+});
+
+test('sealRememberedSession uses a non-extractable AES-GCM key bound to origin and fixed expiry', async () => {
+  const t0 = Date.UTC(2026, 11, 20, 12, 0, 0);
+  const token = 'BearerSecretToken_' + 'x'.repeat(30);
+  const record = await sealRememberedSession({
+    token,
+    pin: PIN.toUpperCase(),
+    createdAt: t0,
+    expiresAt: t0 + REMEMBER_SESSION_MS,
+    origin: ORIGIN,
+  });
+  assert.equal(record.v, 1);
+  assert.equal(record.key.extractable, false, 'Web Crypto key must be non-extractable');
+  assert.equal(record.iv.byteLength, 12);
+  // Plaintext token must never appear in metadata or ciphertext.
+  const cipherAscii = Buffer.from(record.ciphertext).toString('utf8');
+  assert.equal(cipherAscii.includes(token), false);
+  assert.equal(JSON.stringify({ ...record, ciphertext: undefined }).includes(token), false);
+
+  const opened = await openRememberedSessionRecord(record, { nowMs: t0 + 3600_000, origin: ORIGIN });
+  assert.equal(opened.status, 'valid');
+  assert.deepEqual(opened.session, {
+    token,
+    pin: PIN,
+    createdAt: t0,
+    expiresAt: t0 + REMEMBER_SESSION_MS,
+    remembered: true,
+  });
+
+  // Expired after fixed 7-day timeout.
+  const expired = await openRememberedSessionRecord(record, {
+    nowMs: t0 + REMEMBER_SESSION_MS,
+    origin: ORIGIN,
+  });
+  assert.equal(expired.status, 'expired');
+  assert.equal(expired.token, token);
+
+  // Tampering with expiresAt or origin breaks AES-GCM AAD authentication.
+  const tamperedExpiry = await openRememberedSessionRecord(
+    { ...record, expiresAt: record.expiresAt + 1000 },
+    { nowMs: t0 + 1000, origin: ORIGIN },
+  );
+  assert.equal(tamperedExpiry.status, 'invalid');
+  const wrongOrigin = await openRememberedSessionRecord(record, {
+    nowMs: t0 + 1000,
+    origin: 'https://other.example',
+  });
+  assert.equal(wrongOrigin.status, 'invalid');
+});
+
+test('normalizeTabSession keeps private tab sessions and expires timed tab sessions', () => {
+  const t0 = Date.UTC(2026, 11, 20, 12, 0, 0);
+  const plain = normalizeTabSession({ token: 'tok1', pin: PIN }, t0);
+  assert.equal(plain.status, 'valid');
+  assert.equal(plain.session.remembered, false);
+  assert.equal(plain.session.expiresAt, null);
+
+  const timed = normalizeTabSession(
+    { token: 'tok2', pin: PIN, createdAt: t0, expiresAt: t0 + REMEMBER_SESSION_MS },
+    t0 + REMEMBER_SESSION_MS - 10,
+  );
+  assert.equal(timed.status, 'valid');
+  assert.equal(timed.session.remembered, true);
+
+  const expired = normalizeTabSession(
+    { token: 'tok2', pin: PIN, createdAt: t0, expiresAt: t0 + REMEMBER_SESSION_MS },
+    t0 + REMEMBER_SESSION_MS,
+  );
+  assert.equal(expired.status, 'expired');
+  assert.equal(expired.token, 'tok2');
+});
+
+test('sessionLockCopy describes mic call, listen-only call, screen share, both, 7-day expiry, and chat-only locks', () => {
+  const none = sessionLockCopy({ call: false, share: false });
+  assert.equal(none.banner, 'Your session ended. Saved public messages are read only.');
+  assert.equal(none.reauthNote, '');
+  assert.equal(none.resumedStatus, '');
+
+  const micCall = sessionLockCopy({ call: true, share: false, listenOnly: false });
+  assert.match(micCall.banner, /disconnected your voice call/i);
+  assert.match(micCall.reauthNote, /turn your microphone back on/i);
+  assert.match(micCall.resumedStatus, /voice stays off/i);
+
+  const listenCall = sessionLockCopy({ call: true, share: false, listenOnly: true });
+  assert.match(listenCall.banner, /disconnected your voice call/i);
+  assert.match(listenCall.reauthNote, /won’t rejoin the call/i);
+  assert.equal(/microphone/i.test(listenCall.reauthNote), false, 'listen-only note does not mention microphone');
+
+  const share = sessionLockCopy({ call: false, share: true });
+  assert.match(share.banner, /stopped your screen share/i);
+  assert.match(share.reauthNote, /screen share was stopped/i);
+  assert.match(share.resumedStatus, /screen sharing stays off/i);
+
+  const both = sessionLockCopy({ call: true, share: true });
+  assert.match(both.banner, /voice call.*screen share/i);
+  assert.match(both.reauthNote, /voice call and screen share were stopped/i);
+  assert.match(both.resumedStatus, /voice and screen sharing stay off/i);
+
+  const expired = sessionLockCopy({ expired: true });
+  assert.match(expired.banner, /7-day sign-in on this browser ended/i);
+  assert.match(expired.reauthNote, /7-day sign-in on this browser ended/i);
+
+  const expiredMicCall = sessionLockCopy({ call: true, share: false, listenOnly: false, expired: true });
+  assert.match(expiredMicCall.banner, /7-day sign-in on this browser ended.*disconnected your voice call/i);
+  assert.match(expiredMicCall.reauthNote, /7-day sign-in on this browser ended.*turn your microphone back on/i);
+
+  const expiredListenCall = sessionLockCopy({ call: true, share: false, listenOnly: true, expired: true });
+  assert.match(expiredListenCall.banner, /7-day sign-in on this browser ended.*disconnected your voice call/i);
+  assert.match(expiredListenCall.reauthNote, /7-day sign-in on this browser ended.*won’t rejoin the call/i);
+  assert.equal(/microphone/i.test(expiredListenCall.reauthNote), false);
+
+  const expiredShare = sessionLockCopy({ call: false, share: true, expired: true });
+  assert.match(expiredShare.banner, /7-day sign-in on this browser ended.*stopped your screen share/i);
+  assert.match(expiredShare.reauthNote, /7-day sign-in on this browser ended.*screen share was stopped/i);
+
+  const expiredBoth = sessionLockCopy({ call: true, share: true, expired: true });
+  assert.match(expiredBoth.banner, /7-day sign-in on this browser ended.*voice call.*screen share/i);
+  assert.match(expiredBoth.reauthNote, /7-day sign-in on this browser ended.*voice call and screen share were stopped/i);
+});
+
+// ---------------------------------------------------------------------------
+// 2. Headless Chromium end-to-end tests against real src/browser/ files
+// ---------------------------------------------------------------------------
+
+function createMockHost() {
+  let tokenSeq = 0;
+  // token -> WHO record
+  const activeTokens = new Map();
+  const retiredTokens = [];
+  const signInRequests = [];
+  let offlineMode = false;
+  let nextExpirySec = null;
+  let sharedVideoTrack = null;
+
+  const SERVER_INFO = { name: 'Atelier', icon_hash: null };
+  const USERS = {
+    ari: {
+      member_id: 1,
+      display_name: 'Ari',
+      username: 'ari',
+      rank: 'member',
+      server_pin: PIN,
+      server_version: '2.0.0-rc.17',
+      server: SERVER_INFO,
+    },
+    mina: {
+      member_id: 2,
+      display_name: 'Mina',
+      username: 'mina',
+      rank: 'owner',
+      server_pin: PIN,
+      server_version: '2.0.0-rc.17',
+      server: SERVER_INFO,
+    },
+  };
+  const WHO_GUEST = {
+    member_id: 3,
+    display_name: 'GuestFox',
+    username: null,
+    rank: 'member',
+    server_pin: PIN,
+    server_version: '2.0.0-rc.17',
+    server: SERVER_INFO,
+  };
+
+  const CHANNELS = {
+    channels: [
+      { channel_id: 1, name: 'general', kind: 'text', private: false, accessible: true, topic: 'Notes', position: 0 },
+      { channel_id: 2, name: 'lounge', kind: 'voice', private: false, accessible: true, topic: '', position: 1 },
+    ],
+    dms: [],
+    sections: [],
+    server: SERVER_INFO,
+  };
+
+  const MEMBERS = {
+    members: [
+      { member_id: 1, display_name: 'Ari', username: 'ari', rank: 'member', joined_at: 1700000000, portrait: 0 },
+      { member_id: 2, display_name: 'Mina', username: 'mina', rank: 'owner', joined_at: 1700000000, portrait: 1 },
+      { member_id: 3, display_name: 'GuestFox', username: null, rank: 'member', joined_at: 1700000000, portrait: 2 },
+    ],
+  };
+
+  // Enough messages to make #feed genuinely scrollable for reading-position assertions.
+  const baseTime = Date.now() - 40 * 60_000;
+  const FEED_MESSAGES = Array.from({ length: 30 }, (_, i) => ({
+    seq: i + 1,
+    message_id: `m${i + 1}`,
+    channel_id: 1,
+    author_id: (i % 2) + 1,
+    created_at_ms: baseTime + i * 60_000,
+    body: `Public release note line ${i + 1}: verifying scroll restoration and read-only lock behavior.`,
+    attachments: [],
+    reactions: [],
+  }));
+
+  const historyFor = (channelId) => ({
+    channel_id: channelId,
+    server_time_ms: Date.now(),
+    messages: channelId === 1 ? FEED_MESSAGES : [],
+    updates: [],
+    deletions: [],
+    policy: { retention_secs: null, max_file_bytes: 8388608, max_attachments_per_message: 4 },
+    next_after_seq: channelId === 1 ? FEED_MESSAGES.length : 0,
+    next_change_seq: channelId === 1 ? FEED_MESSAGES.length : 0,
+    current_change_seq: channelId === 1 ? FEED_MESSAGES.length : 0,
+    has_more: false,
+    has_more_deletions: false,
+  });
+
+  const assetMap = new Map([
+    ['/client/', { file: path.join(repoRoot, 'src/browser/index.html'), mime: 'text/html; charset=utf-8' }],
+    ['/offline.mjs', { file: path.join(repoRoot, 'src/browser/offline.mjs'), mime: 'text/javascript; charset=utf-8' }],
+    ['/client/icon.svg', { file: path.join(repoRoot, 'assets/icon.svg'), mime: 'image/svg+xml' }],
+    ['/client/portraits.svg', { file: path.join(repoRoot, 'assets/portraits.svg'), mime: 'image/svg+xml' }],
+    ['/client/wordmark.svg', { file: path.join(repoRoot, 'assets/wordmark.svg'), mime: 'image/svg+xml' }],
+  ]);
+  const extMime = {
+    '.mjs': 'text/javascript; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.webmanifest': 'application/manifest+json',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.woff2': 'font/woff2',
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/api/v1/request' && req.method === 'POST') {
+      if (offlineMode) {
+        req.socket.destroy();
+        return;
+      }
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const area = body.request?.area;
+      const cmd = body.request?.command || {};
+      const reqPin = req.headers['x-noise-server-pin'];
+      const ok = (result) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result }));
+      };
+      const fail = (error, status = 200) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error }));
+      };
+      if (reqPin && String(reqPin).toLowerCase() !== PIN) {
+        return fail('server_identity_changed', 409);
+      }
+      if (area === 'account' && cmd.op === 'sign_in') {
+        signInRequests.push({ ...cmd });
+        const who = USERS[cmd.username];
+        if (!who || cmd.password !== 'correct-pass-99') {
+          return fail('invalid_credentials');
+        }
+        const tok = `tok_${++tokenSeq}_${who.username}_${'z'.repeat(30)}`;
+        activeTokens.set(tok, who);
+        const extra = {};
+        if (cmd.remember_device === true) {
+          // Match the real Rust host contract: Unix seconds in `expires_at`.
+          extra.expires_at = nextExpirySec != null
+            ? nextExpirySec
+            : Math.floor(Date.now() / 1000) + Math.floor(REMEMBER_SESSION_MS / 1000);
+          nextExpirySec = null;
+        }
+        return ok({ ...who, token: tok, ...extra });
+      }
+      if (area === 'account' && cmd.op === 'sign_out') {
+        if (body.session) {
+          activeTokens.delete(body.session);
+          retiredTokens.push(body.session);
+        }
+        return ok({ signed_out: true });
+      }
+      if (area === 'account' && cmd.op === 'preview_invite') {
+        return ok({ status: 'valid', server: SERVER_INFO, remaining_uses: 3 });
+      }
+      const who = body.session ? activeTokens.get(body.session) : null;
+      if (!who) {
+        return fail('unauthenticated');
+      }
+      if (area === 'account' && cmd.op === 'whoami') return ok(who);
+      if (area === 'account' && cmd.op === 'list_channels') return ok(CHANNELS);
+      if (area === 'account' && cmd.op === 'check_channel') {
+        return ok({ member_id: who.member_id, channel_id: cmd.channel_id, private: false });
+      }
+      if (area === 'account' && cmd.op === 'list_members') return ok(MEMBERS);
+      if (area === 'account' && cmd.op === 'my_permissions') {
+        const perms = ['view_channels', 'send_messages', 'connect_voice', 'speak', 'stream'];
+        return ok({ is_owner: who.rank === 'owner', highest_role_position: 1, server: perms, channels: { '1': perms, '2': perms } });
+      }
+      if (area === 'account' && cmd.op === 'list_roles') return ok({ roles: [] });
+      if (area === 'account' && cmd.op === 'list_emojis') return ok({ emojis: [] });
+      if (area === 'account' && cmd.op === 'list_soundboard') return ok({ clips: [] });
+      if (area === 'account' && (cmd.op === 'pending_voice_invites' || cmd.op === 'list_voice_invites')) {
+        return ok({ invites: [] });
+      }
+      if (area === 'account' && cmd.op === 'online_members') {
+        return ok({
+          members: [
+            { member_id: 1, display_name: 'Ari', rank: 'member', voice_channel: cmd.voice_channel ?? null, voice_mode: cmd.voice?.mode ?? null },
+            { member_id: 2, display_name: 'Mina', rank: 'owner', voice_channel: 2, voice_mode: 'mic' },
+          ],
+          ...(cmd.voice_channel ? { voice_id: 'v-1' } : {}),
+        });
+      }
+      if (area === 'history' && cmd.op === 'read_state') {
+        return ok({ read: [{ channel_id: 1, last_read_seq: FEED_MESSAGES.length, latest_seq: FEED_MESSAGES.length, unread: 0, mentions: 0 }] });
+      }
+      if (area === 'history' && cmd.op === 'sync') return ok(historyFor(cmd.channel_id ?? 1));
+      if (area === 'history' && cmd.op === 'get_policy') return ok({ max_bytes: 8388608, allowed_types: [] });
+      if (area === 'presence') {
+        const tracks = sharedVideoTrack ? [sharedVideoTrack] : [];
+        return ok({ tracks, members: [2], voice_members: [2], streaming_version: 1 });
+      }
+      if (area === 'streaming' && (cmd.op === 'preview' || cmd.op === 'preview_share')) {
+        return ok({
+          codec: 'vp8',
+          order: ['vp8'],
+          decoders: [],
+          current_streams: [],
+          assumed_viewers: [],
+          grant_kbps: 6000,
+          forwarded_kbps: 0,
+          current_kbps: 0,
+          projected_kbps: 2000,
+          budget_kbps: null,
+        });
+      }
+      if (body.request?.rtc || area === 'rtc' || body.request?.sdp) {
+        const maps = body.request?.command?.tracks || body.request?.tracks || [];
+        const vid = Array.isArray(maps) ? maps.find((m) => m.kind === 'video' && m.direction === 'publish') : null;
+        if (vid) {
+          sharedVideoTrack = {
+            kind: 'video',
+            member_id: who.member_id,
+            track: vid.track ?? 1,
+            generation: 1,
+            codec: vid.codec || 'vp8',
+            rendition_of: null,
+          };
+        }
+        return ok({ sdp: 'v=0\r\n', type: 'answer', voice_id: 'v-1' });
+      }
+      if (area === 'events' && cmd.op === 'wait') {
+        await new Promise((r) => setTimeout(r, 120));
+        return ok({ seq: FEED_MESSAGES.length, events: [] });
+      }
+      return ok({});
+    }
+    if (url.pathname === '/client/version.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      return res.end(JSON.stringify({ build: 'test', windows: '2.0.0-rc.17' }));
+    }
+    const mapped = assetMap.get(url.pathname);
+    if (mapped && fs.existsSync(mapped.file)) {
+      res.writeHead(200, { 'Content-Type': mapped.mime });
+      return res.end(fs.readFileSync(mapped.file));
+    }
+    if (url.pathname.startsWith('/client/')) {
+      const rel = url.pathname.slice('/client/'.length);
+      if (!rel.includes('..')) {
+        const target = path.join(repoRoot, 'src/browser', rel);
+        if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+          res.writeHead(200, { 'Content-Type': extMime[path.extname(target)] || 'application/octet-stream' });
+          return res.end(fs.readFileSync(target));
+        }
+      }
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  return {
+    server,
+    activeTokens,
+    retiredTokens,
+    signInRequests,
+    setOffline(v) { offlineMode = v; },
+    setNextExpirySec(sec) { nextExpirySec = sec; },
+    revokeAll() { activeTokens.clear(); sharedVideoTrack = null; },
+    mintUser(name) {
+      const who = USERS[name];
+      const tok = `mint_${++tokenSeq}_${name}_${'m'.repeat(30)}`;
+      activeTokens.set(tok, who);
+      return tok;
+    },
+    mintGuest() {
+      const tok = `guest_${++tokenSeq}_${'g'.repeat(34)}`;
+      activeTokens.set(tok, WHO_GUEST);
+      return tok;
+    },
+  };
+}
+
+const mediaStubScript = `(() => {
+  window.__mediaCounts = { peers: 0, closedPeers: 0, mic: 0, display: 0, stoppedTracks: 0 };
+  class FakePeer {
+    constructor() {
+      window.__mediaCounts.peers++;
+      this.iceConnectionState = 'connected';
+      this.iceGatheringState = 'complete';
+      this.connectionState = 'connected';
+      this.localDescription = { type: 'offer', sdp: 'v=0\\r\\n' };
+      this.signalingState = 'stable';
+      this._tracks = [];
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    addTrack(t) { this._tracks.push(t); return { track: t, getParameters: () => ({ encodings: [{}] }), setParameters: async () => {}, replaceTrack: async () => {} }; }
+    addTransceiver() { return { setCodecPreferences() {}, sender: { replaceTrack: async () => {}, getParameters: () => ({ encodings: [{}] }), setParameters: async () => {} }, receiver: { track: null } }; }
+    createOffer() { return Promise.resolve({ type: 'offer', sdp: 'v=0\\r\\n' }); }
+    setLocalDescription(d) { this.localDescription = d; return Promise.resolve(); }
+    setRemoteDescription() { queueMicrotask(() => { this.oniceconnectionstatechange?.(); this.onconnectionstatechange?.(); }); return Promise.resolve(); }
+    getStats() { return Promise.resolve(new Map()); }
+    getSenders() { return []; }
+    getReceivers() { return []; }
+    close() { if (this.connectionState !== 'closed') { window.__mediaCounts.closedPeers++; this.connectionState = 'closed'; this.iceConnectionState = 'closed'; } }
+  }
+  window.RTCPeerConnection = FakePeer;
+  const fakeTrack = (kind) => ({
+    kind, id: 'fake-' + kind + '-' + Math.random().toString(36).slice(2),
+    label: 'Synthetic ' + kind, enabled: true, readyState: 'live',
+    stop() { if (this.readyState !== 'ended') { this.readyState = 'ended'; window.__mediaCounts.stoppedTracks++; } },
+    getSettings() { return kind === 'video' ? { width: 1280, height: 720, frameRate: 30 } : {}; },
+    applyConstraints: async () => {},
+    addEventListener() {}, removeEventListener() {},
+  });
+  const fakeStream = (kinds) => {
+    const tracks = kinds.map(fakeTrack);
+    return {
+      getTracks: () => tracks,
+      getAudioTracks: () => tracks.filter(t => t.kind === 'audio'),
+      getVideoTracks: () => tracks.filter(t => t.kind === 'video'),
+      removeTrack(t) { const i = tracks.indexOf(t); if (i >= 0) tracks.splice(i, 1); },
+    };
+  };
+  const makeRealAudioStream = () => {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const dest = ctx.createMediaStreamDestination();
+    osc.connect(dest);
+    osc.start();
+    const stream = dest.stream;
+    for (const tr of stream.getAudioTracks()) {
+      const origStop = tr.stop.bind(tr);
+      let counted = false;
+      tr.stop = () => {
+        if (!counted) { counted = true; window.__mediaCounts.stoppedTracks++; }
+        try { osc.stop(); } catch {}
+        ctx.close().catch(() => {});
+        return origStop();
+      };
+    }
+    return stream;
+  };
+  if (navigator.mediaDevices) {
+    navigator.mediaDevices.getUserMedia = async () => { window.__mediaCounts.mic++; return makeRealAudioStream(); };
+    navigator.mediaDevices.getDisplayMedia = async () => { window.__mediaCounts.display++; return fakeStream(['video']); };
+    navigator.mediaDevices.enumerateDevices = async () => [{ kind: 'audioinput', deviceId: 'd1', label: 'Studio Mic' }];
+  }
+})();`;
+
+const waitFor = async (b, desc, expr, timeout = 15000) => {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (await b.evaluate(expr).catch(() => false)) return;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  throw new Error('Timeout waiting for ' + desc + ' | ' + b.pageErrors.slice(-3).join(' | '));
+};
+
+const waitUntil = async (desc, fn, timeout = 10000) => {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  throw new Error('Timeout waiting for ' + desc);
+};
+
+const readIdbRecord = (b) => b.evaluate(`new Promise((resolve) => {
+  const req = indexedDB.open('noise-device-session-v1', 1);
+  req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('session')) req.result.createObjectStore('session'); };
+  req.onsuccess = () => {
+    const db = req.result;
+    const tx = db.transaction('session', 'readonly');
+    const g = tx.objectStore('session').get('current');
+    g.onsuccess = () => {
+      const r = g.result;
+      db.close();
+      if (!r) return resolve(null);
+      resolve({
+        v: r.v,
+        extractable: r.key?.extractable,
+        createdAt: r.createdAt,
+        expiresAt: r.expiresAt,
+        tokenHash: r.tokenHash,
+        hasCiphertext: r.ciphertext instanceof Uint8Array && r.ciphertext.byteLength > 0,
+        cipherTextUtf8: new TextDecoder('utf-8', { fatal: false }).decode(r.ciphertext),
+        keys: Object.keys(r),
+      });
+    };
+    g.onerror = () => { db.close(); resolve(null); };
+  };
+  req.onerror = () => resolve(null);
+})`);
+
+test('browser sign-in persistence, offline/pin/guest/desktop preservation, and caller lock UX', { timeout: 120000 }, async (t) => {
+  const host = createMockHost();
+  await new Promise((r) => host.server.listen(0, '127.0.0.1', r));
+  const origin = `http://127.0.0.1:${host.server.address().port}`;
+  const browsers = [];
+
+  try {
+    // --- A. Default private/tab login, Remember 7 days, fixed timeout, pin, offline, failed save, expiry, token-scoped logout ---
+    const b = await launchBrowser({ label: 'auth-persist', disableGpu: true });
+    browsers.push(b);
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await b.navigate(origin + '/client/');
+    await waitFor(b, 'login screen', "!document.getElementById('entry').hidden && !document.getElementById('login').hidden");
+
+    await t.test('default browser login is unchecked, omits remember_device, and writes no localStorage token or password', async () => {
+      const initial = await b.evaluate(`({
+        visible: !document.getElementById('login-remember-field').hidden,
+        checked: document.getElementById('login-remember').checked,
+        disabled: document.getElementById('login-remember').disabled,
+      })`);
+      assert.deepEqual(initial, { visible: true, checked: false, disabled: false });
+
+      const reqBefore = host.signInRequests.length;
+      await b.evaluate(`(() => {
+        document.getElementById('username').value = 'ari';
+        document.getElementById('password').value = 'correct-pass-99';
+        document.getElementById('login').requestSubmit();
+      })()`);
+      await waitFor(b, 'signed in', "!document.getElementById('panes').hidden && document.querySelectorAll('#feed [data-seq]').length >= 2");
+
+      const cmd = host.signInRequests[reqBefore];
+      assert.equal(cmd.username, 'ari');
+      assert.equal('remember_device' in cmd, false, 'remember_device must be omitted when not opted in');
+
+      const storage = await b.evaluate(`({
+        tab: JSON.parse(sessionStorage.getItem('noise.web.session.v1') || 'null'),
+        local: Object.entries(localStorage),
+      })`);
+      assert.ok(storage.tab?.token && storage.tab?.pin === PIN);
+      assert.equal(storage.tab.expiresAt, undefined, 'private tab session has no remembered expiry');
+      const localDump = JSON.stringify(storage.local);
+      assert.equal(localDump.includes(storage.tab.token), false, 'no bearer token in localStorage');
+      assert.equal(localDump.includes('correct-pass-99'), false, 'no password in localStorage');
+      assert.equal(await readIdbRecord(b), null, 'private tab login writes no remembered device record');
+
+      // Simulate browser restart / new tab (clear sessionStorage, reload) -> must require sign-in again.
+      await b.evaluate(`sessionStorage.clear()`);
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await waitFor(b, 'returned to sign-in after tab close', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+    });
+
+    await t.test('explicit Remember for 7 days sends remember_device: true, encrypts in IndexedDB, survives restart with fixed timeout, and works offline', async () => {
+      const reqBefore = host.signInRequests.length;
+      await b.evaluate(`(() => {
+        document.getElementById('username').value = 'ari';
+        document.getElementById('password').value = 'correct-pass-99';
+        document.getElementById('login-remember').checked = true;
+        document.getElementById('login').requestSubmit();
+      })()`);
+      await waitFor(b, 'signed in remembered', "!document.getElementById('panes').hidden && document.querySelectorAll('#feed [data-seq]').length >= 2");
+
+      const cmd = host.signInRequests[reqBefore];
+      assert.equal(cmd.remember_device, true, 'remember_device: true must be sent when opted in');
+
+      const tab1 = await b.evaluate(`JSON.parse(sessionStorage.getItem('noise.web.session.v1'))`);
+      const rec1 = await readIdbRecord(b);
+      assert.ok(rec1 && rec1.hasCiphertext);
+      assert.equal(rec1.extractable, false, 'non-extractable Web Crypto key stored in IndexedDB');
+      assert.ok(
+        rec1.expiresAt - rec1.createdAt <= REMEMBER_SESSION_MS &&
+        rec1.expiresAt - rec1.createdAt >= REMEMBER_SESSION_MS - 5000,
+        `fixed 7-day window from Unix seconds expires_at: ${rec1.expiresAt - rec1.createdAt}`,
+      );
+      assert.equal(rec1.expiresAt % 1000, 0, 'expiresAt reflects server Unix-second expires_at');
+      assert.equal(tab1.expiresAt, rec1.expiresAt, 'sessionStorage carries matching expiresAt');
+      assert.equal(rec1.cipherTextUtf8.includes(tab1.token), false, 'ciphertext does not contain plaintext token');
+      assert.equal(rec1.keys.includes('token'), false, 'record has no plaintext token property');
+      const localDump = await b.evaluate(`JSON.stringify(Object.entries(localStorage))`);
+      assert.equal(localDump.includes(tab1.token), false, 'no plaintext bearer token in localStorage');
+      assert.equal(localDump.includes('correct-pass-99'), false, 'no password in localStorage');
+
+      // Simulate browser restart (empty sessionStorage) -> auto-restores without sliding expiresAt!
+      await b.evaluate(`sessionStorage.clear()`);
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await waitFor(b, 'restored after restart', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
+
+      const rec2 = await readIdbRecord(b);
+      assert.equal(rec2.createdAt, rec1.createdAt, 'createdAt stays fixed across restarts');
+      assert.equal(rec2.expiresAt, rec1.expiresAt, 'expiresAt stays fixed across restarts (not sliding)');
+
+      // Mismatched invite pin in URL hash (fresh tab load) does NOT auto-open with the remembered session!
+      await b.evaluate(`sessionStorage.clear()`);
+      await b.navigate('about:blank');
+      await b.navigate(`${origin}/client/#${OTHER_PIN}.${'A'.repeat(43)}`);
+      await waitFor(b, 'invite mismatch screen', "!document.getElementById('invite').hidden && document.getElementById('panes').hidden");
+
+      // Offline restart with valid remembered session reopens cached workspace + offline banner!
+      host.setOffline(true);
+      try {
+        await b.navigate('about:blank');
+        await b.navigate(origin + '/client/');
+        await waitFor(
+          b,
+          'offline reopen from remembered session',
+          "!document.getElementById('panes').hidden && !document.getElementById('offline-banner').hidden && document.querySelectorAll('#feed [data-seq]').length >= 2",
+          25000,
+        );
+      } finally {
+        host.setOffline(false);
+      }
+    });
+
+    await t.test('failed remember save clears previous account X, keeps tab expiry timer, and never restores X', async () => {
+      // Account X (Ari) is currently remembered in IndexedDB.
+      assert.ok(await readIdbRecord(b), 'account X remembered before switch');
+      await b.evaluate(`sessionStorage.clear()`);
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await waitFor(b, 'restored X', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
+
+      // Clear sessionStorage, open sign-in screen via a different path, keeping X in IndexedDB,
+      // then fail the NEXT indexedDB.open('noise-device-session-v1') call (the save) while allowing cleanup.
+      const prevRec = await readIdbRecord(b);
+      assert.ok(prevRec);
+      const shortExpirySec = Math.ceil(Date.now() / 1000) + 1;
+      host.setNextExpirySec(shortExpirySec);
+      await b.evaluate(`(() => {
+        // Put UI back on sign-in without wiping X's IndexedDB record: simulate signing in as Y while X was stored.
+        document.getElementById('entry').hidden = false;
+        document.getElementById('panes').hidden = true;
+        document.getElementById('login').hidden = false;
+        document.getElementById('submit-login').disabled = false;
+        const origOpen = indexedDB.open.bind(indexedDB);
+        let failedOnce = false;
+        indexedDB.open = function(name, version) {
+          if (name === 'noise-device-session-v1' && !failedOnce) {
+            failedOnce = true;
+            throw new DOMException('Simulated quota error', 'QuotaExceededError');
+          }
+          return origOpen(name, version);
+        };
+        document.getElementById('username').value = 'mina';
+        document.getElementById('password').value = 'correct-pass-99';
+        document.getElementById('login-remember').checked = true;
+        document.getElementById('login').requestSubmit();
+      })()`);
+      await waitFor(b, 'signed in as Y', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Mina'");
+      await waitFor(b, 'failed save notice shown', "document.getElementById('channel-description').textContent.includes('Couldn’t remember this browser')");
+      assert.equal(await readIdbRecord(b), null, 'previous account X record was cleared after failed save');
+      const tabAfterFail = await b.evaluate(`JSON.parse(sessionStorage.getItem('noise.web.session.v1'))`);
+      assert.equal(tabAfterFail?.expiresAt, shortExpirySec * 1000, 'tab session retains host expires_at even when IDB save failed');
+      await waitFor(b, 'tab expiry timer still fires after failed save', "!document.getElementById('session-banner').hidden");
+      assert.match(await b.evaluate(`document.getElementById('session-banner-text').textContent`), /7-day sign-in on this browser ended/i);
+
+      // Clearing sessionStorage and reloading must land on sign-in screen, NEVER restoring X!
+      await b.evaluate(`sessionStorage.clear()`);
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await waitFor(b, 'lands on sign-in not X', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+    });
+
+    await t.test('expired local record deletes immediately even offline, sends best-effort sign_out online, and startup refusal shows clear copy', async () => {
+      // Seed an expired remembered session and go OFFLINE first: must delete immediately even when offline!
+      const tokOffline = host.mintUser('ari');
+      await b.evaluate(`(async () => {
+        const { saveRememberedSession, REMEMBER_SESSION_MS } = await import('/client/device-session.mjs');
+        await saveRememberedSession({
+          token: ${JSON.stringify(tokOffline)},
+          pin: ${JSON.stringify(PIN)},
+          nowMs: Date.now() - REMEMBER_SESSION_MS - 5000,
+        });
+        sessionStorage.clear();
+      })()`);
+      host.setOffline(true);
+      try {
+        await b.navigate('about:blank');
+        await b.navigate(origin + '/client/');
+        await waitUntil('expired record deleted while offline', async () => (await readIdbRecord(b)) === null);
+        await waitFor(b, 'offline expired notice', `document.getElementById('login-status').textContent === ${JSON.stringify(EXPIRED_SESSION_MESSAGE)}`);
+        assert.equal(await b.evaluate(`document.getElementById('panes').hidden`), true);
+      } finally {
+        host.setOffline(false);
+      }
+
+      // Now seed an expired remembered session ONLINE: deletes local record, shows notice, and sends a
+      // best-effort sign_out request (helpful for pre-RC17 hosts; RC17 hosts enforce expiry directly).
+      const tokOnline = host.mintUser('ari');
+      await b.evaluate(`(async () => {
+        const { saveRememberedSession, REMEMBER_SESSION_MS } = await import('/client/device-session.mjs');
+        await saveRememberedSession({
+          token: ${JSON.stringify(tokOnline)},
+          pin: ${JSON.stringify(PIN)},
+          nowMs: Date.now() - REMEMBER_SESSION_MS - 5000,
+        });
+        sessionStorage.clear();
+      })()`);
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await waitUntil('expired record deleted online', async () => (await readIdbRecord(b)) === null);
+      await waitUntil('best-effort sign_out sent online', () => host.retiredTokens.includes(tokOnline));
+      await waitFor(b, 'online expired notice', `document.getElementById('login-status').textContent === ${JSON.stringify(EXPIRED_SESSION_MESSAGE)}`);
+
+      // Startup refusal of a remembered token that still looks locally valid (host clock ahead or revoked):
+      // never leaks raw "unauthenticated", clears local record, and shows clear sign-in guidance.
+      const tokRefused = 'revoked_before_start_' + 'r'.repeat(24);
+      await b.evaluate(`(async () => {
+        const { saveRememberedSession } = await import('/client/device-session.mjs');
+        await saveRememberedSession({ token: ${JSON.stringify(tokRefused)}, pin: ${JSON.stringify(PIN)} });
+        sessionStorage.clear();
+      })()`);
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await waitFor(
+        b,
+        'startup refusal message shown',
+        "!document.getElementById('entry').hidden && document.getElementById('login-status').textContent === 'Your saved sign-in on this browser ended. Sign in again.'",
+      );
+      assert.equal(await readIdbRecord(b), null, 'refused remembered record deleted on startup');
+    });
+
+    await t.test('sign-out is token-scoped: signing out a private tab as Y preserves X remembered record', async () => {
+      // Remember X (Ari) in IndexedDB.
+      const tokX = host.mintUser('ari');
+      const tokY = host.mintUser('mina');
+      await b.evaluate(`(async () => {
+        const { saveRememberedSession } = await import('/client/device-session.mjs');
+        await saveRememberedSession({ token: ${JSON.stringify(tokX)}, pin: ${JSON.stringify(PIN)} });
+        sessionStorage.setItem('noise.web.session.v1', JSON.stringify({ token: ${JSON.stringify(tokY)}, pin: ${JSON.stringify(PIN)} }));
+      })()`);
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await waitFor(b, 'Y tab signed in', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Mina'");
+
+      // Sign out of Y -> must NOT delete X's remembered record!
+      await b.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(b, 'Y signed out', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+      const stillX = await readIdbRecord(b);
+      assert.ok(stillX, 'X remembered record preserved when private tab Y signs out');
+
+      // Reopening with empty sessionStorage restores X, and signing out as X clears X!
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await waitFor(b, 'X restored', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
+      await b.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(b, 'X signed out', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+      assert.equal(await readIdbRecord(b), null, 'signing out as X deletes X remembered record');
+    });
+
+    await t.test('lock broadcast during delayed IndexedDB save is never missed', async () => {
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await waitFor(b, 'login ready for race test', "!document.getElementById('entry').hidden");
+      await b.evaluate(`(() => {
+        const origPut = IDBObjectStore.prototype.put;
+        let hooked = false;
+        IDBObjectStore.prototype.put = function(value, key) {
+          if (!hooked && key === 'current' && value && value.v === 1 && value.tokenHash) {
+            hooked = true;
+            // Send a sibling-tab lock broadcast right as the device-session save runs!
+            const bc = new BroadcastChannel('noise-offline-v1');
+            bc.postMessage({ p: ${JSON.stringify(PIN + ':1')}, locked: true, session: value.tokenHash });
+            bc.close();
+          }
+          return origPut.call(this, value, key);
+        };
+        document.getElementById('username').value = 'ari';
+        document.getElementById('password').value = 'correct-pass-99';
+        document.getElementById('login-remember').checked = true;
+        document.getElementById('login').requestSubmit();
+      })()`);
+      await waitFor(b, 'banner shown from lock during save', "!document.getElementById('panes').hidden && !document.getElementById('session-banner').hidden");
+      assert.equal(await readIdbRecord(b), null, 'remembered record rolled back when locked during save');
+    });
+
+    await b.close();
+
+    // --- B. Session lock while in voice + active share, reading position, picker-only share, listen-only, reauth remember_device & focus ---
+    const c = await launchBrowser({ label: 'auth-lock-media', disableGpu: true });
+    browsers.push(c);
+    await c.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await c.send('Page.addScriptToEvaluateOnNewDocument', { source: mediaStubScript });
+    await c.navigate(origin + '/client/');
+    await waitFor(c, 'caller login', "!document.getElementById('entry').hidden");
+
+    await t.test('locking in voice+share ends devices, reports cause, restores draft+caret+scroll without capture restart, and keeps reauth opt-in off by default', async () => {
+      await c.evaluate(`(() => {
+        document.getElementById('username').value = 'ari';
+        document.getElementById('password').value = 'correct-pass-99';
+        document.getElementById('login-remember').checked = true;
+        document.getElementById('login').requestSubmit();
+      })()`);
+      await waitFor(c, 'caller signed in', "!document.getElementById('panes').hidden && document.querySelectorAll('#feed [data-seq]').length >= 20 && !!document.querySelector('#voice-room-2 .voice-channel:not(:disabled)')");
+      assert.ok(await readIdbRecord(c), 'remembered session exists before lock');
+
+      // Join voice call (with mic) AND start browser screen share in Lounge until genuinely live.
+      await c.evaluate(`document.querySelector('#voice-room-2 .voice-channel').click()`);
+      await waitFor(c, 'join prompt', "!!document.querySelector('.join-prompt .join-actions button:last-child')");
+      await c.evaluate(`document.querySelector('.join-actions button:last-child').click()`);
+      await waitFor(c, 'voice connected', "!!document.querySelector('.dock-leave') && window.__mediaCounts.mic >= 1");
+
+      await waitFor(c, 'share button', "!!document.querySelector('[data-action=\"share-voice-screen\"]:not(:disabled)')");
+      await c.evaluate(`document.querySelector('[data-action=\"share-voice-screen\"]:not(:disabled)').click()`);
+      await waitFor(c, 'share sheet open', "!!document.querySelector('.stream-sheet[open]')");
+      await c.evaluate(`document.querySelector('.stream-sheet[open] footer button.btn-accent, .stream-sheet[open] footer button:last-child')?.click()`);
+      await waitFor(c, 'screen share live', "!document.querySelector('.stream-sheet[open]') && !![...document.querySelectorAll('[data-action=\"share-voice-screen\"]')].find(e => e.getAttribute('aria-label') === 'Sharing' || e.title?.startsWith('Sharing'))");
+
+      // Switch to #general, scroll to a mid-feed reading position, write draft & caret.
+      await c.evaluate(`document.querySelector('#channels button[data-id="1"]').click()`);
+      await waitFor(c, 'general feed scrollable', "(() => { const f = document.getElementById('feed'); return f && f.scrollHeight > f.clientHeight + 100; })()");
+      const savedScroll = await c.evaluate(`new Promise((resolve) => {
+        const f = document.getElementById('feed');
+        const target = Math.round((f.scrollHeight - f.clientHeight) / 3);
+        f.scrollTop = target;
+        f.dispatchEvent(new Event('scroll'));
+        const m = document.getElementById('message');
+        m.value = 'Draft preserved across lock';
+        m.setSelectionRange(5, 5);
+        requestAnimationFrame(() => resolve(f.scrollTop));
+      })`);
+      assert.ok(savedScroll > 20, 'feed scrolled away from top/bottom: ' + savedScroll);
+
+      const countsBeforeLock = await c.evaluate(`({ ...window.__mediaCounts })`);
+
+      // Server revokes the session -> lock!
+      host.revokeAll();
+      await c.evaluate(`document.getElementById('menu-refresh').click()`);
+      await waitFor(c, 'session banner after lock', "!document.getElementById('session-banner').hidden");
+
+      const lockedState = await c.evaluate(`({
+        banner: document.getElementById('session-banner-text').textContent,
+        draft: document.getElementById('message').value,
+        disabled: document.getElementById('message').disabled,
+        roster: document.getElementById('online-members').textContent,
+        counts: { ...window.__mediaCounts },
+      })`);
+      assert.match(lockedState.banner, /disconnected your voice call/i);
+      assert.match(lockedState.banner, /stopped your screen share/i);
+      assert.equal(lockedState.draft, 'Draft preserved across lock');
+      assert.equal(lockedState.disabled, true);
+      assert.equal(lockedState.roster.includes('In voice'), false, 'stale voice presence is hidden while locked');
+      assert.ok(lockedState.counts.closedPeers > countsBeforeLock.closedPeers, 'peers closed immediately on lock');
+      assert.ok(lockedState.counts.stoppedTracks > countsBeforeLock.stoppedTracks, 'capture tracks stopped immediately on lock');
+      assert.equal(await readIdbRecord(c), null, 'server refusal/revoke clears remembered device session');
+
+      // Open in-place reauth -> verify aria-describedby, caller note, intentionally unticked checkbox, and focus outline offset!
+      await c.evaluate(`document.getElementById('session-signin').click()`);
+      await waitFor(c, 'reauth open', "document.getElementById('reauth').open");
+      const reauthState = await c.evaluate(`(() => {
+        const cb = document.getElementById('reauth-remember');
+        cb.focus({ focusVisible: true });
+        return {
+          describedBy: document.getElementById('reauth').getAttribute('aria-describedby'),
+          noteHidden: document.getElementById('reauth-note').hidden,
+          noteText: document.getElementById('reauth-note').textContent,
+          rememberVisible: !document.getElementById('reauth-remember-field').hidden,
+          rememberChecked: cb.checked,
+          outlineOffset: getComputedStyle(cb).outlineOffset,
+        };
+      })()`);
+      assert.equal(reauthState.describedBy, 'reauth-note');
+      assert.equal(reauthState.noteHidden, false);
+      assert.match(reauthState.noteText, /voice call and screen share were stopped/i);
+      assert.equal(reauthState.rememberVisible, true);
+      assert.equal(reauthState.rememberChecked, false, 'reauth remember stays intentionally off by default');
+      // CSS rule sets outline-offset: 2px on :focus-visible; verify rule exists in stylesheet if emulated focus isn't focus-visible.
+      const hasFocusOffsetRule = await c.evaluate(`[...document.styleSheets].flatMap(s => { try { return [...s.cssRules]; } catch { return []; } }).some(r => r.selectorText?.includes('auth-remember') && r.selectorText?.includes('focus-visible') && r.style?.outlineOffset === '2px')`);
+      assert.equal(hasFocusOffsetRule, true, 'checkbox focus-visible rule sets outline-offset: 2px');
+
+      const countsBeforeReauth = await c.evaluate(`({ ...window.__mediaCounts })`);
+      const reqBeforeReauth = host.signInRequests.length;
+      // Sign back in WITH Remember checked -> verify remember_device: true, draft + caret + scroll restored, NO capture restart!
+      await c.evaluate(`(() => {
+        document.getElementById('reauth-password').value = 'correct-pass-99';
+        document.getElementById('reauth-remember').checked = true;
+        document.getElementById('reauth-form').requestSubmit();
+      })()`);
+      await waitFor(c, 'unlocked after reauth', "!document.getElementById('reauth').open && document.getElementById('session-banner').hidden && !document.getElementById('message').disabled");
+      await new Promise((r) => setTimeout(r, 250));
+
+      assert.equal(host.signInRequests[reqBeforeReauth].remember_device, true, 'reauth sends remember_device: true when checked');
+      const afterReauth = await c.evaluate(`({
+        draft: document.getElementById('message').value,
+        caret: [document.getElementById('message').selectionStart, document.getElementById('message').selectionEnd],
+        scrollTop: document.getElementById('feed').scrollTop,
+        notice: document.getElementById('channel-description').textContent,
+        inCall: document.body.dataset.inCall,
+        counts: { ...window.__mediaCounts },
+      })`);
+      assert.equal(afterReauth.draft, 'Draft preserved across lock');
+      assert.deepEqual(afterReauth.caret, [5, 5]);
+      assert.ok(Math.abs(afterReauth.scrollTop - savedScroll) <= 60, `reading position restored (~${savedScroll}, got ${afterReauth.scrollTop})`);
+      assert.match(afterReauth.notice, /stay off until you restart them/i);
+      assert.equal(afterReauth.inCall, 'false');
+      assert.equal(afterReauth.counts.mic, countsBeforeReauth.mic, 'mic capture did NOT restart on reauth');
+      assert.equal(afterReauth.counts.display, countsBeforeReauth.display, 'screen share did NOT restart on reauth');
+      assert.equal(afterReauth.counts.peers, countsBeforeReauth.peers, 'no RTC peer restarted on reauth');
+      assert.ok(await readIdbRecord(c), 'reauth with Remember checked saved new 7-day remembered session');
+
+      // Listen-only call + share picker open (NOT sharing yet) -> lock must mention call ONLY (listen-only note) and NOT share!
+      await c.evaluate(`document.querySelector('#voice-room-2 .voice-channel').click()`);
+      await waitFor(c, 'join prompt listen', "!!document.querySelector('.join-prompt .join-actions button:last-child')");
+      await c.evaluate(`(() => {
+        document.querySelector('.join-options > :nth-child(2)')?.click();
+        document.querySelector('.join-actions button:last-child')?.click();
+      })()`);
+      await waitFor(c, 'listen-only connected', "document.querySelector('#voice-dock')?.textContent.includes('Listening only') || !!document.querySelector('.dock-leave')");
+      // Open Go live picker sheet without confirming Go live (picker open, not sharing!).
+      await waitFor(c, 'share button listen', "!!document.querySelector('[data-action=\"share-voice-screen\"]:not(:disabled)')");
+      await c.evaluate(`document.querySelector('[data-action=\"share-voice-screen\"]:not(:disabled)').click()`);
+      await waitFor(c, 'picker sheet open', "!!document.querySelector('.stream-sheet[open]')");
+
+      host.revokeAll();
+      await c.evaluate(`document.getElementById('menu-refresh').click()`);
+      await waitFor(c, 'listen-only lock banner', "!document.getElementById('session-banner').hidden");
+      const listenBanner = await c.evaluate(`document.getElementById('session-banner-text').textContent`);
+      assert.match(listenBanner, /disconnected your voice call/i);
+      assert.equal(/screen share/i.test(listenBanner), false, 'open share picker must not claim a screen share stopped');
+
+      await c.evaluate(`document.getElementById('session-signin').click()`);
+      await waitFor(c, 'listen-only reauth open', "document.getElementById('reauth').open");
+      const listenNote = await c.evaluate(`document.getElementById('reauth-note').textContent`);
+      assert.match(listenNote, /won’t rejoin the call/i);
+      assert.equal(/microphone/i.test(listenNote), false, 'listen-only reauth note does not claim microphone was on');
+
+      // Reauth with Remember UNCHECKED -> omits remember_device and leaves no remembered record!
+      const reqUnchecked = host.signInRequests.length;
+      await c.evaluate(`(() => {
+        document.getElementById('reauth-password').value = 'correct-pass-99';
+        document.getElementById('reauth-form').requestSubmit();
+      })()`);
+      await waitFor(c, 'unlocked private after listen-only reauth', "!document.getElementById('reauth').open && document.getElementById('session-banner').hidden && !document.getElementById('message').disabled");
+      assert.equal('remember_device' in host.signInRequests[reqUnchecked], false, 'unchecked reauth omits remember_device');
+      assert.equal(await readIdbRecord(c), null, 'unchecked reauth leaves no remembered device record');
+    });
+
+    await t.test('open-tab expiry locks on time even offline mid-call without bypass, and cannot disable a switched valid account', async () => {
+      // Sign out cleanly, then sign in as Ari with Remember checked and a short Unix-second expiry.
+      await c.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(c, 'back at login for expiry test', "!document.getElementById('entry').hidden");
+
+      host.setNextExpirySec(Math.ceil(Date.now() / 1000) + 4);
+      await c.evaluate(`(() => {
+        document.getElementById('username').value = 'ari';
+        document.getElementById('password').value = 'correct-pass-99';
+        document.getElementById('login-remember').checked = true;
+        document.getElementById('login').requestSubmit();
+      })()`);
+      await waitFor(c, 'signed in for short expiry', "!document.getElementById('panes').hidden && !!document.querySelector('#voice-room-2 .voice-channel:not(:disabled)')");
+
+      // Join a mic voice call AND cut the host offline before expiry fires:
+      // fixed expiry must STILL lock on time (no live-media bypass!) and tear down the call with accurate copy.
+      const beforeJoin = await c.evaluate(`({ ...window.__mediaCounts })`);
+      await c.evaluate(`document.querySelector('#voice-room-2 .voice-channel').click()`);
+      await waitFor(c, 'join prompt expiry', "!!document.querySelector('.join-prompt .join-actions button:last-child')");
+      await c.evaluate(`(() => {
+        document.querySelector('.join-options > :nth-child(1)')?.click();
+        document.querySelector('.join-actions button:last-child')?.click();
+      })()`);
+      await waitFor(
+        c,
+        'in mic call with active peer before expiry',
+        `!!document.querySelector('.dock-leave') && window.__mediaCounts.mic > ${beforeJoin.mic} && window.__mediaCounts.peers > ${beforeJoin.peers}`,
+      );
+      const countsBeforeExpiry = await c.evaluate(`({ ...window.__mediaCounts })`);
+
+      host.setOffline(true);
+      try {
+        await waitFor(c, 'locked on time mid-call while offline', "!document.getElementById('session-banner').hidden", 10000);
+        const expiredLock = await c.evaluate(`({
+          banner: document.getElementById('session-banner-text').textContent,
+          counts: { ...window.__mediaCounts },
+        })`);
+        assert.match(expiredLock.banner, /7-day sign-in on this browser ended/i);
+        assert.match(expiredLock.banner, /disconnected your voice call/i);
+        assert.ok(expiredLock.counts.closedPeers > countsBeforeExpiry.closedPeers, 'peers closed when expiry locked mid-call');
+        assert.ok(expiredLock.counts.stoppedTracks > countsBeforeExpiry.stoppedTracks, 'mic track stopped when expiry locked mid-call');
+        assert.equal(await readIdbRecord(c), null, 'remembered record cleared on mid-call expiry');
+
+        await c.evaluate(`document.getElementById('session-signin').click()`);
+        await waitFor(c, 'reauth open after mid-call expiry', "document.getElementById('reauth').open");
+        const expiredNote = await c.evaluate(`document.getElementById('reauth-note').textContent`);
+        assert.match(expiredNote, /7-day sign-in on this browser ended/i);
+        assert.match(expiredNote, /turn your microphone back on/i);
+      } finally {
+        host.setOffline(false);
+      }
+
+      // Switch to a different valid account (Mina) after short-lived X -> X's expiry must NOT disable Mina!
+      await c.evaluate(`document.getElementById('reauth-switch').click()`);
+      await waitFor(c, 'login for switch test', "!document.getElementById('entry').hidden");
+
+      host.setNextExpirySec(Math.ceil(Date.now() / 1000) + 1);
+      await c.evaluate(`(() => {
+        document.getElementById('username').value = 'ari';
+        document.getElementById('password').value = 'correct-pass-99';
+        document.getElementById('login-remember').checked = true;
+        document.getElementById('login').requestSubmit();
+      })()`);
+      await waitFor(c, 'ari signed in briefly', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
+      await c.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(c, 'login for mina', "!document.getElementById('entry').hidden");
+      await c.evaluate(`(() => {
+        document.getElementById('username').value = 'mina';
+        document.getElementById('password').value = 'correct-pass-99';
+        document.getElementById('login').requestSubmit();
+      })()`);
+      await waitFor(c, 'mina signed in', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Mina'");
+      await new Promise((r) => setTimeout(r, 1400));
+      const minaStillActive = await c.evaluate(`({
+        user: document.getElementById('user-name').textContent,
+        bannerHidden: document.getElementById('session-banner').hidden,
+        composerEnabled: !document.getElementById('message').disabled,
+      })`);
+      assert.deepEqual(minaStillActive, { user: 'Mina', bannerHidden: true, composerEnabled: true });
+    });
+
+    await c.close();
+
+    // --- C. Windows protected storage bridge preservation ---
+    const w = await launchBrowser({ label: 'auth-windows', disableGpu: true });
+    browsers.push(w);
+    await w.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    const preDesktopToken = host.mintUser('ari');
+    await w.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__desktopCalls = [];
+        window.__desktopStored = ${JSON.stringify({ token: preDesktopToken, pin: PIN })};
+        window.__noiseDesktop = {
+          platform: 'windows',
+          saveSession: async (s) => { window.__desktopCalls.push(['save', s]); window.__desktopStored = s; return true; },
+          loadSession: async () => { window.__desktopCalls.push(['load']); return window.__desktopStored; },
+          clearSession: async () => { window.__desktopCalls.push(['clear']); window.__desktopStored = null; return true; },
+        };
+      })()`,
+    });
+    await w.navigate(origin + '/client/');
+    await t.test('Windows protected storage restores session, hides browser 7-day checkbox, and clears on logout', async () => {
+      await waitFor(w, 'windows session restored', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
+      assert.equal(await readIdbRecord(w), null, 'Windows app does not duplicate session into browser IndexedDB store');
+      const calls = await w.evaluate(`window.__desktopCalls`);
+      assert.ok(calls.some((c) => c[0] === 'load'));
+      assert.ok(calls.some((c) => c[0] === 'save' && c[1]?.token === preDesktopToken));
+
+      await w.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(w, 'windows logged out', "!document.getElementById('entry').hidden");
+      const hiddenOnWin = await w.evaluate(`({
+        loginHidden: document.getElementById('login-remember-field').hidden,
+        loginDisabled: document.getElementById('login-remember').disabled,
+        cleared: window.__desktopCalls.some((c) => c[0] === 'clear'),
+      })`);
+      assert.deepEqual(hiddenOnWin, { loginHidden: true, loginDisabled: true, cleared: true });
+    });
+    await w.close();
+
+    // --- D. Guest persistence & Phone 44px touch targets ---
+    const p = await launchBrowser({ label: 'auth-phone-guest', disableGpu: true });
+    browsers.push(p);
+    await p.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await p.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    await p.navigate(origin + '/client/');
+    await waitFor(p, 'phone login', "!document.getElementById('entry').hidden && document.body.dataset.layout === 'phone'");
+
+    await t.test('phone remember control has >= 44px touch target and guest persistence stays preserved', async () => {
+      const box = await p.evaluate(`(() => {
+        const r = document.getElementById('login-remember-field').getBoundingClientRect();
+        const cb = document.getElementById('login-remember').getBoundingClientRect();
+        return { labelH: Math.round(r.height), cbW: Math.round(cb.width), cbH: Math.round(cb.height) };
+      })()`);
+      assert.ok(box.labelH >= 44, 'phone remember row meets 44px tap target: ' + JSON.stringify(box));
+      assert.equal(box.cbW, 16, 'checkbox face stays compact 16px');
+      assert.equal(box.cbH, 16, 'checkbox face stays compact 16px');
+
+      // Guest persisted in noise.web.guest.v1 still auto-restores across restarts.
+      const gTok = host.mintGuest();
+      await p.evaluate(`localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(JSON.stringify({ token: gTok, pin: PIN, digest: 'g1' }))})`);
+      await p.navigate('about:blank');
+      await p.navigate(origin + '/client/');
+      await waitFor(p, 'guest restored', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'GuestFox'");
+
+      // Signing out as guest forgets noise.web.guest.v1.
+      await p.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(p, 'guest signed out', "!document.getElementById('entry').hidden");
+      assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null);
+    });
+    await p.close();
+  } finally {
+    for (const br of browsers) await br.close().catch(() => {});
+    host.server.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Real browser-to-Rust-host integration test (gated on NOISE_TEST_SERVER_BINARY)
+// ---------------------------------------------------------------------------
+
+test(
+  'real Rust host: remember_device, expires_at, fixed-deadline restore, server revocation, and default opt-out',
+  { skip: !serverBinary ? 'NOISE_TEST_SERVER_BINARY not set' : false, timeout: 90000 },
+  async (t) => {
+    const host = await recoveryHost(serverBinary);
+    const b = await launchBrowser({ label: 'auth-real-host', disableGpu: true });
+    try {
+      await b.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+      // Non-invasively observe real /api/v1/request sign_in payloads and responses.
+      await b.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          window.__signInWire = [];
+          const origFetch = window.fetch.bind(window);
+          window.fetch = async (input, init) => {
+            const url = typeof input === 'string' ? input : input?.url || '';
+            let signInCmd = null;
+            if (url.endsWith('/api/v1/request') && typeof init?.body === 'string') {
+              try {
+                const parsed = JSON.parse(init.body);
+                if (parsed?.request?.area === 'account' && parsed?.request?.command?.op === 'sign_in') {
+                  signInCmd = parsed.request.command;
+                }
+              } catch {}
+            }
+            const res = await origFetch(input, init);
+            if (signInCmd) {
+              try {
+                const json = await res.clone().json();
+                window.__signInWire.push({ command: signInCmd, response: json });
+              } catch {}
+            }
+            return res;
+          };
+        })()`,
+      });
+
+      await b.navigate(host.client);
+      await waitFor(b, 'real host login screen', "!document.getElementById('entry').hidden && !document.getElementById('login').hidden");
+
+      await t.test('default opt-out omits remember_device, receives no expires_at, and does not restore in a new tab', async () => {
+        assert.equal(await b.evaluate(`document.getElementById('login-remember').checked`), false);
+        await b.evaluate(`(() => {
+          document.getElementById('username').value = 'testguest';
+          document.getElementById('password').value = 'test-password-918';
+          document.getElementById('login').requestSubmit();
+        })()`);
+        await waitFor(b, 'signed in opt-out', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'fixture-guest'");
+
+        const wire = await b.evaluate(`window.__signInWire.at(-1)`);
+        assert.equal(wire.command.username, 'testguest');
+        assert.equal('remember_device' in wire.command, false, 'default sign-in omits remember_device');
+        assert.equal(wire.response?.ok, true);
+        assert.equal('expires_at' in wire.response.result, false, 'default sign-in response omits expires_at');
+        assert.equal(await readIdbRecord(b), null, 'default opt-out writes no IndexedDB record');
+        const tab = await b.evaluate(`JSON.parse(sessionStorage.getItem('noise.web.session.v1'))`);
+        assert.equal(tab.expiresAt, undefined, 'default opt-out tab session has no expiresAt');
+
+        // Simulate new tab / browser restart -> returns to sign-in screen.
+        await b.evaluate(`sessionStorage.clear()`);
+        await b.navigate('about:blank');
+        await b.navigate(host.client);
+        await waitFor(b, 'opt-out returns to login after restart', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+      });
+
+      let rememberedRecord = null;
+      await t.test('Remember option sends remember_device: true, receives Unix-second expires_at, and seals fixed deadline', async () => {
+        const beforeSec = Math.floor(Date.now() / 1000);
+        await b.evaluate(`(() => {
+          document.getElementById('username').value = 'testguest';
+          document.getElementById('password').value = 'test-password-918';
+          document.getElementById('login-remember').checked = true;
+          document.getElementById('login').requestSubmit();
+        })()`);
+        await waitFor(b, 'signed in remembered on real host', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'fixture-guest'");
+
+        const wire = await b.evaluate(`window.__signInWire.at(-1)`);
+        assert.equal(wire.command.remember_device, true, 'remembered sign-in sends remember_device: true');
+        assert.equal(wire.response?.ok, true);
+        const serverExpiresAt = wire.response.result?.expires_at;
+        assert.equal(typeof serverExpiresAt, 'number', 'real Rust host returns numeric Unix-second expires_at');
+        const sevenDaysSec = Math.floor(REMEMBER_SESSION_MS / 1000);
+        assert.ok(
+          serverExpiresAt >= beforeSec + sevenDaysSec - 60 && serverExpiresAt <= beforeSec + sevenDaysSec + 60,
+          `expires_at should be ~7 days ahead in Unix seconds, got ${serverExpiresAt} (now ${beforeSec})`,
+        );
+
+        const rec = await readIdbRecord(b);
+        assert.ok(rec && rec.hasCiphertext);
+        assert.equal(rec.extractable, false, 'non-extractable Web Crypto key stored in IndexedDB');
+        assert.ok(
+          Math.abs(rec.expiresAt - serverExpiresAt * 1000) <= 2000,
+          `sealed expiresAt (${rec.expiresAt}) matches server expires_at*1000 (${serverExpiresAt * 1000})`,
+        );
+        const tab = await b.evaluate(`JSON.parse(sessionStorage.getItem('noise.web.session.v1'))`);
+        assert.equal(tab.expiresAt, rec.expiresAt);
+        rememberedRecord = rec;
+      });
+
+      await t.test('new tab restores remembered session without extending its fixed deadline', async () => {
+        await new Promise((r) => setTimeout(r, 1100));
+        await b.evaluate(`sessionStorage.clear()`);
+        await b.navigate('about:blank');
+        await b.navigate(host.client);
+        await waitFor(b, 'restored remembered session on real host', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'fixture-guest'");
+
+        const recAfter = await readIdbRecord(b);
+        assert.ok(recAfter);
+        assert.equal(recAfter.createdAt, rememberedRecord.createdAt, 'createdAt stays fixed across restart');
+        assert.equal(recAfter.expiresAt, rememberedRecord.expiresAt, 'expiresAt is never extended across restart');
+        const tabAfter = await b.evaluate(`JSON.parse(sessionStorage.getItem('noise.web.session.v1'))`);
+        assert.equal(tabAfter.expiresAt, rememberedRecord.expiresAt);
+      });
+
+      await t.test('server revocation locks active tab cleanly without speculative expiry claim and clears remembered record', async () => {
+        const changed = await host.api(host.guest, 'account', {
+          op: 'change_password',
+          current_password: 'test-password-918',
+          new_password: 'test-password-919',
+        });
+        assert.ok(changed.sessions_revoked >= 1, 'real Rust host revoked the remembered browser session');
+
+        await b.evaluate(`document.getElementById('menu-refresh').click()`);
+        await waitFor(b, 'real host lock banner after revocation', "!document.getElementById('session-banner').hidden");
+        const banner = await b.evaluate(`document.getElementById('session-banner-text').textContent`);
+        assert.match(banner, /Your session ended/i);
+        assert.equal(/7-day/i.test(banner), false, 'revocation before expiry must not speculatively claim 7-day expiry');
+        assert.equal(await readIdbRecord(b), null, 'revocation clears remembered IndexedDB record');
+
+        // Clearing sessionStorage and reloading lands back on sign-in screen.
+        await b.evaluate(`sessionStorage.clear()`);
+        await b.navigate('about:blank');
+        await b.navigate(host.client);
+        await waitFor(b, 'lands on sign-in after server revocation', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+      });
+    } finally {
+      await b.close().catch(() => {});
+      await host.dispose().catch(() => {});
+    }
+  },
+);

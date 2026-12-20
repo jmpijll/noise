@@ -1006,6 +1006,10 @@ export class RoomMedia {
     this.offlineGraceTimer = null;
     this.offlineGraceMs = DISCONNECT_GRACE_MS;
     this.interruptedCall = null;
+    this.pendingMove = null;
+    this.failedMove = null;
+    this.pendingMoveTimer = null;
+    this.pendingMoveTimeoutMs = 15000;
     window.addEventListener('noise:host-reachability', (e) => this.hostReachability(e.detail?.reachable !== false), { signal: this.life.signal });
     window.addEventListener('noise-desktop-ptt', (e) => this.desktopPtt(!!e.detail?.pressed), { signal: this.life.signal });
     window.addEventListener('noise-desktop-action', (e) => {
@@ -2223,7 +2227,7 @@ export class RoomMedia {
       card.append(illustration, node('h3', room.name + ' is quiet'), node('p', description, 'quiet-lead'), recent, actions);
       this.joinArea.replaceChildren(card);
     }
-    if (preview && !quiet && !this.prompt && this.joinDismissed !== room.channel) this.showJoin(room.channel);
+    if (preview && !quiet && !this.prompt && !this.pendingMove && this.joinDismissed !== room.channel) this.showJoin(room.channel);
     if (preview && !quiet && !this.prompt && !this.joinArea.childElementCount) {
       const again = labelButton('Join ' + room.name + '…', 'vol', () => this.showJoin(room.channel, true));
       again.dataset.action = 'show-join';
@@ -2821,20 +2825,71 @@ export class RoomMedia {
     return call.listening ? 'listen' : '';
   }
 
+  // Shared copy and actions for pending and failed moderator-move banners
+  // (stage stateBar and sidebar voiceBar).
+  moveBannerSpec(kind, move) {
+    if (kind === 'pending') {
+      const targetName = this.rooms.get(move.to)?.name || 'another room';
+      const slow = !!move.slow;
+      return {
+        title: (slow ? 'Still moving to ' : 'Moving to ') + targetName + '…',
+        detail: slow
+          ? 'Taking longer than expected. Try again or cancel.'
+          : move.mode === 'listen'
+            ? 'Waiting for the room to load. Listening only will stay active.'
+            : move.muted
+              ? 'Waiting for the room to load. Your microphone will stay muted.'
+              : 'Waiting for the room to load.',
+        shortDetail: slow
+          ? 'Taking longer than expected'
+          : move.mode === 'listen'
+            ? 'Listening only'
+            : move.muted
+              ? 'Mic stays muted'
+              : 'Preserving mic state',
+        actions: [
+          ...(slow ? [{ label: 'Try again', action: 'retry-move', accent: true, run: () => this.onRequestRefresh?.() }] : []),
+          { label: 'Cancel', action: 'cancel-move', ghost: true, run: () => this.cancelPendingMove() },
+        ],
+      };
+    }
+    return {
+      title: 'Couldn’t move to ' + move.name,
+      detail: move.reason,
+      shortDetail: move.reason,
+      actions: [
+        ...(move.canRetry ? [{ label: 'Try again', action: 'retry-move', accent: true, run: () => this.retryFailedMove() }] : []),
+        { label: 'Dismiss', action: 'dismiss-move', ghost: true, run: () => this.dismissFailedMove() },
+      ],
+    };
+  }
+
   drawIssue() {
     const call = this.call;
-    const interrupted = !call && this.interruptedCall?.channel === this.selectedRoom ? this.interruptedCall : null;
+    const pendingMove = !call && this.pendingMove && (this.selectedRoom === this.pendingMove.from || this.selectedRoom === this.pendingMove.to)
+      ? this.pendingMove : null;
+    const failedMove = !call && !pendingMove && this.failedMove && (this.selectedRoom === this.failedMove.from || this.selectedRoom === this.failedMove.to)
+      ? this.failedMove : null;
+    const interrupted = !call && !pendingMove && !failedMove && this.interruptedCall?.channel === this.selectedRoom ? this.interruptedCall : null;
     const issue = call?.channel === this.selectedRoom
       ? this.issueOf(call)
-      : interrupted
-        ? (interrupted.validated ? 'rejoin-ready' : 'offline-paused')
-        : '';
+      : pendingMove
+        ? 'move-pending'
+        : failedMove
+          ? 'move-failed'
+          : interrupted
+            ? (interrupted.validated ? 'rejoin-ready' : 'offline-paused')
+            : '';
     if (call) this.paintStatus(call);
     if (
       this.stateBar.dataset.issue === issue &&
       (issue !== 'listen' || this.stateBar.layout === document.body.dataset.layout) &&
       this.stateBar.call === call &&
       this.stateBar.attempt === call?.attempt &&
+      this.stateBar.pendingMove === pendingMove &&
+      this.stateBar.pendingMoveMuted === !!pendingMove?.muted &&
+      this.stateBar.pendingMoveSlow === !!pendingMove?.slow &&
+      this.stateBar.failedMove === failedMove &&
       this.stateBar.interrupted === interrupted &&
       this.stateBar.interruptedValidated === !!interrupted?.validated
     ) {
@@ -2848,6 +2903,10 @@ export class RoomMedia {
     this.stateBar.layout = document.body.dataset.layout;
     this.stateBar.call = call;
     this.stateBar.attempt = call?.attempt;
+    this.stateBar.pendingMove = pendingMove;
+    this.stateBar.pendingMoveMuted = !!pendingMove?.muted;
+    this.stateBar.pendingMoveSlow = !!pendingMove?.slow;
+    this.stateBar.failedMove = failedMove;
     this.stateBar.interrupted = interrupted;
     this.stateBar.interruptedValidated = !!interrupted?.validated;
     if (!call || call.micIssue !== 'denied') this.micToast?.remove();
@@ -2864,6 +2923,21 @@ export class RoomMedia {
       this.stateBar.append(svgIcon(symbol, 's'), body);
       return body;
     };
+    if (issue === 'move-pending' || issue === 'move-failed') {
+      const pending = issue === 'move-pending';
+      const spec = this.moveBannerSpec(pending ? 'pending' : 'failed', pending ? pendingMove : failedMove);
+      const body = banner(pending ? 'vol' : 'x', pending ? 'warn' : 'err', spec.title, spec.detail);
+      const row = node('div', '', 'banner-actions');
+      for (const item of spec.actions) {
+        const btn = button(item.label, item.run);
+        if (item.accent) btn.classList.add('btn-accent');
+        if (item.ghost) btn.classList.add('ghost');
+        btn.dataset.action = item.action;
+        row.append(btn);
+      }
+      body.append(row);
+      return;
+    }
     if (issue === 'offline-paused') {
       banner(
         'micoff',
@@ -3048,7 +3122,7 @@ export class RoomMedia {
   // Starts the call the way the join prompt's main button does (W3: /join,
   // the palette): an open prompt closes first, and a prompt for this room
   // settles with the call's outcome.
-  confirmJoin(channel, mode, transfer = null) {
+  confirmJoin(channel, mode, transfer = null, options = undefined) {
     const prompt = this.prompt;
     if (prompt) {
       this.prompt = null;
@@ -3056,7 +3130,7 @@ export class RoomMedia {
       this.joinArea.replaceChildren();
     }
     this.joinDismissed = channel;
-    const started = this.beginCall(channel, mode, transfer);
+    const started = this.beginCall(channel, mode, transfer, options);
     if (prompt?.channel === channel) started.then(prompt.result.done);
     else prompt?.result.done(false);
     return started;
@@ -3297,14 +3371,18 @@ export class RoomMedia {
     else this.stage.scrollTop = top;
   }
 
-  beginCall(channel, mode, transfer = null) {
+  beginCall(channel, mode, transfer = null, { followingMove = false, moveFrom = null } = {}) {
     if (this.networkOffline) return Promise.resolve(false);
     const room = this.rooms.get(channel);
     if (!room || room.unavailable) return Promise.resolve(false);
-    const blocked = this.joinBlocked?.(channel);
+    const blocked = this.joinBlocked?.(channel, followingMove && moveFrom != null ? { ignoreChannel: moveFrom } : undefined);
     if (blocked) { this.announce?.(blocked); return Promise.resolve(false); }
     clearTimeout(this.offlineGraceTimer);
     this.offlineGraceTimer = null;
+    clearTimeout(this.pendingMoveTimer);
+    this.pendingMoveTimer = null;
+    this.pendingMove = null;
+    this.failedMove = null;
     this.interruptedCall = null;
     if (this.call) this.endCall();
     else this.drawRejoinBar();
@@ -3313,7 +3391,7 @@ export class RoomMedia {
       channel, name: room.name, listeners: new Map(), connected: false, mode: this.preferences?.transmit ?? 'vad', gain: (this.preferences?.micGain ?? 100)/100,
       transfer, muted: !!this.premuted || transfer?.mode === 'muted', pressed: false, life: new AbortController(), settled: settleable(),
       mic: { value: this.preferences?.inputId || '' }, echo: { checked: !!this.preferences?.echo },
-      net: '', micIssue: '', attempt: 0, since: null,
+      net: '', micIssue: '', attempt: 0, since: null, followingMove: !!followingMove, moveFrom,
     };
     if (mode === 'listen') this.listen(call);
     else this.capture(call);
@@ -3418,7 +3496,7 @@ export class RoomMedia {
       this.drawIssue();
       this.drawRejoinBar();
     }
-    if (!this.call && !this.watching.size && !this.screenShare?.active) return;
+    if (!this.call && !this.pendingMove && !this.watching.size && !this.screenShare?.active) return;
     clearTimeout(this.offlineGraceTimer);
     const timer = setTimeout(() => {
       if (this.offlineGraceTimer === timer) this.expireOfflineGrace();
@@ -3431,6 +3509,12 @@ export class RoomMedia {
     if (!this.networkOffline) return;
     const call = this.call;
     const share = this.screenShare?.active;
+    if (this.pendingMove) {
+      this.setMoveFailure(this.pendingMove, 'You went offline before the move finished.', {
+        canRetry: true,
+        release: false,
+      });
+    }
     if (call) {
       this.interruptedCall = {
         channel: call.channel,
@@ -3455,7 +3539,7 @@ export class RoomMedia {
   // Called only after the host has validated the session and accessible rooms
   // after coming back online. Cancels any pending offline grace teardown, or
   // promotes a preserved room intent to an explicit consent rejoin prompt.
-  handleOnlineValidated(accessibleVoiceIds) {
+  handleOnlineValidated(accessibleVoiceIds, { authoritative = false, pass = null } = {}) {
     clearTimeout(this.offlineGraceTimer);
     this.offlineGraceTimer = null;
     const wasOffline = this.networkOffline;
@@ -3467,6 +3551,24 @@ export class RoomMedia {
     }
     if (this.call && (!isAllowed(this.call.channel) || this.rooms.get(this.call.channel)?.unavailable)) {
       this.endCall();
+    }
+    if (this.pendingMove) {
+      const dest = this.rooms.get(this.pendingMove.to);
+      if (dest && !dest.unavailable && isAllowed(this.pendingMove.to)) {
+        this.completePendingMove();
+      } else if (authoritative && (pass == null || pass > (this.pendingMove.refreshBaseline ?? -1))) {
+        if (!isAllowed(this.pendingMove.to)) {
+          this.setMoveFailure(this.pendingMove, 'That voice channel is no longer available.', {
+            canRetry: false,
+            release: true,
+          });
+        } else if (dest?.unavailable) {
+          this.setMoveFailure(this.pendingMove, 'Room presence is unavailable. Try again.', {
+            canRetry: true,
+            release: true,
+          });
+        }
+      }
     }
     const reconnected = this.hostReachability(true);
     if (wasOffline && this.call?.connected && this.call.net !== 'failed') {
@@ -3542,6 +3644,25 @@ export class RoomMedia {
 
   drawRejoinBar() {
     if (this.call) return;
+    const moveKind = this.pendingMove ? 'pending' : this.failedMove ? 'failed' : null;
+    if (moveKind) {
+      const spec = this.moveBannerSpec(moveKind, moveKind === 'pending' ? this.pendingMove : this.failedMove);
+      const card = node('div', '', 'vc rejoin-card');
+      card.dataset.moveState = moveKind;
+      const top = node('div', '', 'vc-top');
+      const st = node('div', '', 'st');
+      st.append(node('b', spec.title), node('small', spec.shortDetail));
+      top.append(st);
+      const btns = node('div', '', 'vc-btns');
+      for (const item of spec.actions) {
+        const btn = button(item.label, item.run);
+        btn.dataset.action = item.action;
+        btns.append(btn);
+      }
+      card.append(top, btns);
+      this.replaceVoiceBar(card);
+      return;
+    }
     const ic = this.interruptedCall;
     if (!ic?.validated) {
       if (this.voiceBar.querySelector?.('.rejoin-card')) this.replaceVoiceBar();
@@ -3598,8 +3719,13 @@ export class RoomMedia {
     const accepted = await call.claiming;
     if (this.call !== call) return false;
     if (!accepted) {
-      this.endCall({ moved: true });
-      this.announce('Could not join voice. Check the current call and try again.');
+      const moveCall = call.followingMove ? call : null;
+      this.endCall({ moved: true, suppressRoomChange: !!moveCall });
+      if (moveCall) {
+        this.recordMoveFailure(moveCall, 'Your voice connection could not be claimed. Try again.', { canRetry: true });
+      } else {
+        this.announce('Could not join voice. Check the current call and try again.');
+      }
     }
     return accepted;
   }
@@ -4203,6 +4329,11 @@ export class RoomMedia {
     if (call?.listening) return !next && this.activateMic(call);
     if (call) call.muted = next;
     this.premuted = next;
+    if (this.pendingMove && this.pendingMove.mode === 'mic') {
+      this.pendingMove.muted = !!next;
+      this.drawRejoinBar();
+      this.drawIssue();
+    }
     this.cue(next ? 'mute' : 'unmute');
     this.afterVoiceToggle();
   }
@@ -5281,28 +5412,204 @@ export class RoomMedia {
   }
 
   // The host moved this member to another room (rc.4 move_voice_member):
-  // the call follows, the same way it joined.
-  followMove(from, to) {
-    if (this.call?.channel !== from) return;
-    const mode = this.call.listening ? 'listen' : 'mic';
-    const muted = this.call.muted;
-    this.cue('move');
-    this.endCall({ quiet: true });
-    this.openRoom?.(to);
-    if (this.rooms.has(to)) {
-      if (muted) this.premuted = true;
-      this.confirmJoin(to, mode);
-      if (this.call) this.call.followingMove = true;
+  // track the pending move until the destination loads or the user explicitly
+  // cancels, without sending an intermediate leave heartbeat.
+  followMove(from, to, { refreshBaseline = null } = {}) {
+    if (!Number.isSafeInteger(to) || from === to) return false;
+    let mode, muted;
+    if (this.call?.channel === from) {
+      mode = this.call.listening ? 'listen' : 'mic';
+      muted = !!this.call.muted;
+      this.cue('move');
+      // Tear down the old room quietly without sending a leave heartbeat;
+      // the server already moved this member's lease to `to`.
+      this.endCall({ quiet: true, moved: true, suppressRoomChange: true });
+    } else if (this.pendingMove?.to === from) {
+      mode = this.pendingMove.mode;
+      muted = !!this.pendingMove.muted;
+      clearTimeout(this.pendingMoveTimer);
+      this.pendingMoveTimer = null;
+      this.cue('move');
+    } else {
+      return false;
+    }
+    this.failedMove = null;
+    this.interruptedCall = null;
+    this.dismissJoin();
+    const move = { from, to, mode, muted, refreshBaseline, slow: false };
+    const dest = this.rooms.get(to);
+    if (dest && !dest.unavailable && !this.networkOffline) {
+      this.pendingMove = move;
+      this.completePendingMove();
+      return true;
+    }
+    this.armMove(move);
+    this.announce('Moving to ' + (dest?.name || 'another room') + '…');
+    return true;
+  }
+
+  armMove(move) {
+    clearTimeout(this.pendingMoveTimer);
+    this.premuted = !!move.muted;
+    this.pendingMove = move;
+    const timer = setTimeout(() => {
+      if (this.pendingMoveTimer !== timer || this.pendingMove !== move) return;
+      this.pendingMoveTimer = null;
+      // Surface a non-destructive Try again / Cancel nudge without releasing
+      // the server voice slot: a queued refresh can still complete the move.
+      move.slow = true;
+      this.drawRejoinBar();
+      this.drawIssue();
+      this.announce('Still moving to ' + (this.rooms.get(move.to)?.name || 'another room') + '. Taking longer than expected.');
+    }, this.pendingMoveTimeoutMs);
+    this.pendingMoveTimer = timer;
+    this.drawRejoinBar();
+    this.drawIssue();
+    this.onStateChange?.();
+    this.onRequestRefresh?.();
+  }
+
+  markMoveLeft(channel) {
+    this.left = { channel, n: (this.left?.n ?? 0) + 1 };
+    const room = this.rooms.get(channel);
+    if (room?.occupants?.includes(this.memberId)) {
+      room.occupants = room.occupants.filter((id) => id !== this.memberId);
     }
   }
-  // Disconnected by a moderator: the call ends here too.
+
+  setMoveFailure(move, reason, { canRetry = false, release = true } = {}) {
+    if (!move) return false;
+    clearTimeout(this.pendingMoveTimer);
+    this.pendingMoveTimer = null;
+    this.pendingMove = null;
+    const name = move.name || this.rooms.get(move.to)?.name || 'that room';
+    this.failedMove = {
+      from: move.from ?? null,
+      to: move.to,
+      name,
+      mode: move.mode,
+      muted: !!move.muted,
+      reason,
+      canRetry: !!canRetry,
+    };
+    if (release) this.markMoveLeft(move.to);
+    this.drawRejoinBar();
+    this.drawIssue();
+    this.redraw();
+    const text = 'Couldn’t move to ' + name + '. ' + reason;
+    this.notice.classList.add('is-announcement');
+    this.notice.textContent = text;
+    this.announce(text);
+    if (release) this.onRoomChange?.();
+    return true;
+  }
+
+  completePendingMove() {
+    const move = this.pendingMove;
+    if (!move || this.networkOffline) return false;
+    const room = this.rooms.get(move.to);
+    if (!room || room.unavailable) return false;
+    const blocked = this.joinBlocked?.(move.to, { ignoreChannel: move.from });
+    if (blocked) {
+      const accessBlocked = !!this.joinBlocked?.(move.to, { accessOnly: true });
+      this.setMoveFailure(move, blocked, { canRetry: !accessBlocked, release: true });
+      return false;
+    }
+    clearTimeout(this.pendingMoveTimer);
+    this.pendingMoveTimer = null;
+    this.pendingMove = null;
+    this.failedMove = null;
+    this.premuted = !!move.muted;
+    this.openRoom?.(move.to);
+    this.confirmJoin(move.to, move.mode, null, { followingMove: true, moveFrom: move.from });
+    if (this.call?.channel !== move.to) {
+      this.setMoveFailure({ ...move, name: room.name || 'that room' }, 'Your voice connection could not be started. Try again.', {
+        canRetry: true,
+        release: true,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  cancelPendingMove({ releaseServer = true, announce = true } = {}) {
+    const move = this.pendingMove;
+    if (!move) return false;
+    clearTimeout(this.pendingMoveTimer);
+    this.pendingMoveTimer = null;
+    this.pendingMove = null;
+    this.failedMove = null;
+    const targetName = this.rooms.get(move.to)?.name || 'another room';
+    if (releaseServer) this.markMoveLeft(move.to);
+    this.drawRejoinBar();
+    this.drawIssue();
+    this.redraw();
+    if (announce) {
+      this.notice.classList.add('is-announcement');
+      this.notice.textContent = 'Cancelled moving to ' + targetName + '.';
+      this.announce('Cancelled moving to ' + targetName);
+    }
+    if (releaseServer) this.onRoomChange?.();
+    return true;
+  }
+
+  recordMoveFailure(call, reason, { canRetry = true } = {}) {
+    if (!call) return;
+    this.setMoveFailure({
+      from: call.moveFrom ?? null,
+      to: call.channel,
+      name: call.name || this.rooms.get(call.channel)?.name || 'that room',
+      mode: call.listening ? 'listen' : 'mic',
+      muted: !!call.muted,
+    }, reason, { canRetry, release: false });
+  }
+
+  retryFailedMove() {
+    const fm = this.failedMove;
+    if (!fm || this.networkOffline) return Promise.resolve(false);
+    this.failedMove = null;
+    this.drawRejoinBar();
+    this.drawIssue();
+    const room = this.rooms.get(fm.to);
+    if (room && !room.unavailable) {
+      const blocked = this.joinBlocked?.(fm.to, { ignoreChannel: fm.from });
+      if (blocked) {
+        const accessBlocked = !!this.joinBlocked?.(fm.to, { accessOnly: true });
+        this.setMoveFailure(fm, blocked, { canRetry: !accessBlocked, release: false });
+        return Promise.resolve(false);
+      }
+      this.premuted = !!fm.muted;
+      this.openRoom?.(fm.to);
+      return this.confirmJoin(fm.to, fm.mode, null, { followingMove: true, moveFrom: fm.from });
+    }
+    this.armMove({ from: fm.from, to: fm.to, mode: fm.mode, muted: !!fm.muted, refreshBaseline: null, slow: false });
+    return Promise.resolve(false);
+  }
+
+  dismissFailedMove() {
+    if (!this.failedMove) return;
+    this.failedMove = null;
+    this.drawRejoinBar();
+    this.drawIssue();
+    this.onStateChange?.();
+  }
+
+  // Disconnected by a moderator: the call or any pending move ends here too.
   followDisconnect(channel) {
+    if (this.failedMove && (channel == null || this.failedMove.to === channel || this.failedMove.from === channel)) {
+      this.dismissFailedMove();
+    }
+    if (this.pendingMove && (channel == null || this.pendingMove.to === channel || this.pendingMove.from === channel)) {
+      this.cue('lost');
+      this.cancelPendingMove({ releaseServer: false, announce: false });
+      return;
+    }
     if (this.call?.channel === channel) {
       this.cue('lost');
       this.endCall({ quiet: true });
     }
   }
-  endCall({ preserveInterrupted = false, moved = false, quiet = false } = {}) {
+  endCall({ preserveInterrupted = false, moved = false, quiet = false, suppressRoomChange = false } = {}) {
     const call = this.call;
     if (!call) return;
     if (this.screenShare?.active?.channel === call.channel) this.screenShare.stop();
@@ -5341,13 +5648,15 @@ export class RoomMedia {
       const room = this.rooms.get(call.channel);
       if (room?.occupants?.includes(this.memberId)) room.occupants = room.occupants.filter((id) => id !== this.memberId);
     }
-    this.notice.classList.add('is-announcement');
-    this.notice.textContent = preserveInterrupted ? 'Offline · Voice paused in ' + call.name + '.' : 'Left ' + call.name + '.';
+    if (!(moved && quiet)) {
+      this.notice.classList.add('is-announcement');
+      this.notice.textContent = preserveInterrupted ? 'Offline · Voice paused in ' + call.name + '.' : 'Left ' + call.name + '.';
+    }
     this.callDock.replaceChildren();
     call.settled.done(false);
     this.stopSpeakingMonitor();
     if (wasConnected && !moved && !quiet && !preserveInterrupted) this.cue('leave');
-    if (wasConnected || call.claiming) this.onRoomChange?.();
+    if ((wasConnected || call.claiming || call.followingMove) && !suppressRoomChange) this.onRoomChange?.();
     call.life.abort();
     call.stopDeviceMonitor?.();
     this.stopPreview(call);
@@ -5377,7 +5686,7 @@ export class RoomMedia {
     }
     this.replaceVoiceBar();
     this.redraw();
-    this.announce(preserveInterrupted ? 'Offline. Voice paused in ' + call.name : 'Left ' + call.name);
+    if (!(moved && quiet)) this.announce(preserveInterrupted ? 'Offline. Voice paused in ' + call.name : 'Left ' + call.name);
     // Focus was on a control that is gone: the room's Join, else the
     // picture still playing or the viewer bar, else the room's sidebar
     // entry or the stage; never the page.
@@ -6275,6 +6584,10 @@ export class RoomMedia {
     clearInterval(this.stateClock);
     clearTimeout(this.offlineGraceTimer);
     this.offlineGraceTimer = null;
+    clearTimeout(this.pendingMoveTimer);
+    this.pendingMoveTimer = null;
+    this.pendingMove = null;
+    this.failedMove = null;
     this.networkOffline = false;
     this.hostDown = false;
     this.screenShare?.setNetworkOffline?.(false);

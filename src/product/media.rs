@@ -347,6 +347,43 @@ impl Product {
         room
     }
 
+    /// Check every open live media connection (native QUIC and browser WebRTC
+    /// upstream loopback legs) against current DB access and close any whose
+    /// session expired, was revoked, or lost channel permission.
+    ///
+    /// Must be called after committing any SQLite transaction (never while
+    /// holding a SQLite write lock), following lock order `changes -> live`.
+    pub(super) fn close_unauthorized_live_peers(&self, db: &Db) -> usize {
+        let _guard = self.lock_changes();
+        let peers: Vec<_> = self.live.lock().unwrap().values().cloned().collect();
+        let mut closed = 0;
+        for peer in peers {
+            if peer.connection.close_reason().is_some() {
+                continue;
+            }
+            let required = media_required_perms(peer.track, peer.audio_source);
+            let (decision, logged) = check_post_commit_access(
+                || self.commit_gate.is_cancelled(),
+                || access_with_perms(db, &peer.session, peer.channel, required),
+            );
+            match decision {
+                AccessClose::Keep => {}
+                AccessClose::LostAccess => {
+                    peer.connection.close(4u8.into(), b"channel access ended");
+                    closed += 1;
+                }
+                AccessClose::Stopping { log } => {
+                    if log && let Some(err) = logged.as_ref() {
+                        log_failure("post-commit access check", err);
+                    }
+                    peer.connection.close(5u8.into(), b"server stopping");
+                    closed += 1;
+                }
+            }
+        }
+        closed
+    }
+
     pub(super) async fn change(
         self: &Arc<Self>,
         action: impl FnOnce(&mut Db) -> Result<Value> + Send + 'static,
@@ -363,27 +400,7 @@ impl Product {
             if let Some(hook) = prod.presence_hooks.before_changes_lock.as_ref() {
                 hook();
             }
-            let _guard = prod.lock_changes();
-            let peers: Vec<_> = prod.live.lock().unwrap().values().cloned().collect();
-            for peer in peers {
-                let required = media_required_perms(peer.track, peer.audio_source);
-                let (decision, logged) = check_post_commit_access(
-                    || prod.commit_gate.is_cancelled(),
-                    || access_with_perms(db, &peer.session, peer.channel, required),
-                );
-                match decision {
-                    AccessClose::Keep => {}
-                    AccessClose::LostAccess => {
-                        peer.connection.close(4u8.into(), b"channel access ended");
-                    }
-                    AccessClose::Stopping { log } => {
-                        if log && let Some(err) = logged.as_ref() {
-                            log_failure("post-commit access check", err);
-                        }
-                        peer.connection.close(5u8.into(), b"server stopping");
-                    }
-                }
-            }
+            prod.close_unauthorized_live_peers(db);
             Ok(response)
         })
         .await
@@ -562,26 +579,31 @@ impl Product {
                 } else {
                     None
                 };
-                let video = matches!(track, Some((_, "video"))) && worker_is_none;
+                let share = (matches!(track, Some((_, "video"))) && worker_is_none)
+                    || matches!(audio_source, Some(crate::rtc::AudioSource::Game { .. }));
                 let voice = member_server_muted.is_some();
-                let presence_gate = (voice || video).then(|| prod.lock_presence_gate());
-                if video {
+                let presence_gate = (voice || share).then(|| prod.lock_presence_gate());
+                if share {
                     accounts::workspace_presence::check_share_channel(db, member, channel, prod.now_ms())?;
                 }
-                if voice || video {
+                if voice || share {
                     ensure!(!prod.live.lock().unwrap().values().any(|p| {
                         p.member == member && p.channel != channel
-                            && (p.is_open_share() || (video && voice_preview::is_open_mic(p)))
+                            && (p.is_open_share() || (share && voice_preview::is_open_mic(p)))
                     }), accounts::Denied::Conflict("voice_share_channel"));
                 }
-                let existing_lease_ticket = if is_mic {
+                let existing_lease_ticket = if voice {
                     let now_ms = prod.now_ms();
                     accounts::workspace_presence::check_mic_owner(
                         db, member, &session, channel, voice_id.as_deref(), now_ms,
                     )?;
-                    accounts::workspace_presence::member_voice_ticket_at(
-                        db, member, channel, now_ms,
-                    )?
+                    if is_mic {
+                        accounts::workspace_presence::member_voice_ticket_at(
+                            db, member, channel, now_ms,
+                        )?
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -697,6 +719,19 @@ impl Product {
                             .ok_or(accounts::Denied::InvalidInput("source_unavailable"))?;
                         source_registration = Some(original.connection.stable_id());
                         joined["bound_game_video"] = json!(video);
+                    } else if let Some(crate::rtc::AudioSource::Game { video_track }) = audio_source
+                        && let Some(original) = peers.values().find(|p| {
+                            p.channel == channel
+                                && p.session == session
+                                && p.track == Some((video_track, "video"))
+                                && p.rendition_of.is_none()
+                        })
+                    {
+                        ensure!(
+                            original.connection.close_reason().is_none(),
+                            accounts::Denied::InvalidInput("source_unavailable")
+                        );
+                        source_registration = Some(original.connection.stable_id());
                     }
                     let bound = audio_watch
                         .map(|watch| resolve_audio(&peers, channel, watch))
@@ -781,8 +816,24 @@ impl Product {
                     } else {
                         accounts::workspace_presence::join_clock()
                     };
+                    let root_id = conn_cloned.stable_id();
+                    if let Some((video_track, "video")) = track
+                        && worker_info.is_none()
+                    {
+                        for peer in peers.values_mut() {
+                            if peer.channel == channel
+                                && peer.session == session
+                                && peer.connection.close_reason().is_none()
+                                && peer.source_registration.is_none()
+                                && peer.audio_source
+                                    == Some(crate::rtc::AudioSource::Game { video_track })
+                            {
+                                peer.source_registration = Some(root_id);
+                            }
+                        }
+                    }
                     peers.insert(
-                        conn_cloned.stable_id(),
+                        root_id,
                         Live {
                             connection: conn_cloned.clone(),
                             reporting_id,

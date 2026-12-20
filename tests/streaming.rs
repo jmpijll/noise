@@ -631,6 +631,33 @@ fn silent_offer(track: u8, publish: bool) -> Result<Value> {
     Ok(json!({"channel": VOICE, "sdp": offer.to_sdp_string(), "tracks": [map]}))
 }
 
+/// A separate browser Opus offer for game audio linked to `video_track` in
+/// `channel` (matching the browser source-change path that negotiates audio
+/// on its own peer without `video_generation`).
+fn silent_game_audio_offer(channel: i64, track: u8, video_track: u8) -> Result<Value> {
+    use str0m::{
+        Candidate,
+        media::{Direction as Flow, MediaKind},
+    };
+    let mut peer = str0m::RtcConfig::new()
+        .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
+        .build(std::time::Instant::now());
+    peer.add_local_candidate(Candidate::host("127.0.0.1:9".parse()?, "udp")?);
+    let mut api = peer.sdp_api();
+    let mid = api.add_media(MediaKind::Audio, Flow::SendOnly, None, None, None);
+    let (offer, _pending) = api.apply().context("offer")?;
+    let map = noise_relay::rtc::TrackMap {
+        mid: mid.to_string(),
+        track,
+        generation: None,
+        direction: noise_relay::rtc::Direction::Publish,
+        kind: noise_relay::rtc::Kind::Audio,
+        codec: Some(noise_relay::rtc::Codec::Opus),
+        audio_source: Some(noise_relay::rtc::AudioSource::Game { video_track }),
+    };
+    Ok(json!({"channel": channel, "sdp": offer.to_sdp_string(), "tracks": [map]}))
+}
+
 /// Open the private, pinned local worker endpoint as the rendition service
 /// does and publish rendition track 245 of the 1280x720 `source`.
 async fn rendition_worker(rig: &Rig, source: u8, generation: &Value) -> Result<Client> {
@@ -2708,6 +2735,298 @@ async fn end_publication_needs_the_owner() -> Result<()> {
         // The owner of the root ends it.
         assert_eq!(ok(rig.streaming(&theo, end(json!(21), generation.clone())).await?), json!({}));
         timeout(WAIT, live.conn.closed()).await.context("the owner ended it")?;
+        rig.stop().await
+    })
+    .await
+}
+
+/// Legacy audio (`audio_source` omitted) and game audio obey the same-channel
+/// and single-call ownership rules consistently while preserving supported
+/// standalone legacy audio when no modern call owns the slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_channel_rule_and_voice_ownership_apply_to_legacy_and_game_audio() -> Result<()> {
+    bounded(async {
+        let rig = Rig::new().await?;
+        let other = rig.voice_room("Studio").await?;
+        let (sender, _) = rig.member("Sender").await?;
+        let second = rig.second_session(&sender, "sender").await?;
+        let conflict = "conflict:voice_share_channel";
+        let legacy = |track: u8| json!({"kind":"audio","track":track,"codec":"opus"});
+        let game = |track: u8, video_track: u8| {
+            json!({"kind":"audio","track":track,"codec":"opus",
+                "audio_source":{"kind":"game","video_track":video_track}})
+        };
+
+        // Standalone legacy audio (no modern call) stays supported, and blocks
+        // sharing (video or game audio) in a different channel.
+        let live_legacy = rig.media(&sender, VOICE, legacy(11)).await?;
+        denied(&rig.join(&sender, other, video(21)).await?, conflict);
+        denied(&rig.join(&sender, other, game(22, 21)).await?, conflict);
+        // Same-channel video and game audio are allowed alongside it.
+        let same_video = rig.publish(&sender, VOICE, 21, 12_000).await?;
+        let same_game = rig.media(&sender, VOICE, game(22, 21)).await?;
+        drop((same_game, same_video, live_legacy));
+        until(
+            "VOICE tracks cleared",
+            || rig.presence(&sender, VOICE),
+            |p| p["tracks"].as_array().is_some_and(Vec::is_empty),
+        )
+        .await?;
+
+        // An open share in VOICE blocks legacy audio and game audio in `other`.
+        let broadcast = rig.publish(&sender, VOICE, 21, 12_000).await?;
+        denied(&rig.join(&sender, other, legacy(11)).await?, conflict);
+        denied(&rig.join(&sender, other, game(22, 21)).await?, conflict);
+        drop(broadcast);
+        until(
+            "broadcast cleared",
+            || rig.presence(&sender, VOICE),
+            |p| p["tracks"].as_array().is_some_and(Vec::is_empty),
+        )
+        .await?;
+
+        // With an active modern call (`voice: { mode }`), legacy audio cannot
+        // bypass single-call ownership or open in another channel; game audio
+        // in another channel hits the same-channel rule.
+        let call = ok(rig
+            .call(
+                &sender,
+                "account",
+                json!({"op":"online_members","client_id":"desk","voice_channel":VOICE,
+                    "takeover":true,"voice":{"mode":"mic"}}),
+            )
+            .await?);
+        let voice_id = call["voice_id"].as_str().context("voice_id")?.to_owned();
+        denied(&rig.join(&sender, other, legacy(11)).await?, "forbidden");
+        denied(&rig.join(&sender, VOICE, legacy(11)).await?, "forbidden");
+        let mut with_id = legacy(11);
+        with_id["voice_id"] = json!(voice_id);
+        denied(&rig.join(&sender, other, with_id.clone()).await?, "forbidden");
+        denied(&rig.join(&second, VOICE, with_id.clone()).await?, "forbidden");
+        denied(&rig.join(&sender, other, game(22, 21)).await?, conflict);
+        let owned = rig.media(&sender, VOICE, with_id).await?;
+        drop(owned);
+        rig.stop().await
+    })
+    .await
+}
+
+/// Game audio linked by session without `video_generation` (the browser
+/// source-change path and legacy/simultaneous publishers) closes with its root
+/// video on `end_publication`, video disconnect, moderator move and voice
+/// disconnect, while audio-only game audio without a matching root stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_linked_game_audio_ends_with_video_on_stop_disconnect_and_move() -> Result<()> {
+    bounded(async {
+        let rig = Rig::new().await?;
+        let other = rig.voice_room("Studio").await?;
+        let (mara, mara_id) = rig.member("Mara").await?;
+        let (theo, _) = rig.member("Theo").await?;
+        let game = |track: u8, video_track: u8| {
+            json!({"kind":"audio","track":track,"codec":"opus",
+                "audio_source":{"kind":"game","video_track":video_track}})
+        };
+        let mic = |track: u8| {
+            json!({"kind":"audio","track":track,"codec":"opus",
+                "audio_source":{"kind":"microphone"}})
+        };
+        let has_track = |p: &Value, track: u8| {
+            p["tracks"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|t| t["track"] == track))
+        };
+
+        // 1. Video starts first, separate game audio joins without generation
+        //    (browser source change), then host-initiated `end_publication`.
+        let live = rig.publish(&mara, VOICE, 21, 25_000).await?;
+        let generation = root(&rig.presence(&mara, VOICE).await?, 21)["generation"].clone();
+        let audio = rig.media(&mara, VOICE, game(22, 21)).await?;
+        until(
+            "session-linked game audio listed",
+            || rig.presence(&theo, VOICE),
+            |p| root(p, 21)["game_audio_track"] == 22,
+        )
+        .await?;
+        assert_eq!(
+            ok(rig
+                .streaming(
+                    &mara,
+                    json!({"op":"end_publication","channel":VOICE,"track":21,"generation":generation}),
+                )
+                .await?),
+            json!({})
+        );
+        timeout(WAIT, live.conn.closed()).await.context("video closed on end_publication")?;
+        timeout(WAIT, audio.conn.closed()).await.context("linked game audio closed on end_publication")?;
+        // Track 22 is free as soon as `end_publication` answers.
+        let claimed = rig.media(&theo, VOICE, mic(22)).await?;
+        drop(claimed);
+        until("track 22 freed", || rig.presence(&theo, VOICE), |p| !has_track(p, 22)).await?;
+
+        // 2. Video starts first, separate game audio joins without generation,
+        //    then the video leg closes directly.
+        let live = rig.publish(&mara, VOICE, 21, 25_000).await?;
+        let audio = rig.media(&mara, VOICE, game(22, 21)).await?;
+        live.close();
+        timeout(WAIT, audio.conn.closed()).await.context("linked game audio closed on video disconnect")?;
+        until("tracks cleared after video disconnect", || rig.presence(&theo, VOICE), |p| {
+            !has_track(p, 21) && !has_track(p, 22)
+        })
+        .await?;
+
+        // 3. Simultaneous / reverse track order: game audio arrives before
+        //    video, then video joins and `end_publication` closes both.
+        let audio = rig.media(&mara, VOICE, game(22, 21)).await?;
+        let live = rig.publish(&mara, VOICE, 21, 25_000).await?;
+        let generation = root(&rig.presence(&mara, VOICE).await?, 21)["generation"].clone();
+        assert_eq!(
+            ok(rig
+                .streaming(
+                    &mara,
+                    json!({"op":"end_publication","channel":VOICE,"track":21,"generation":generation}),
+                )
+                .await?),
+            json!({})
+        );
+        timeout(WAIT, live.conn.closed()).await.context("video closed (reverse order)")?;
+        timeout(WAIT, audio.conn.closed()).await.context("pre-joined game audio closed")?;
+        let claimed = rig.media(&theo, VOICE, mic(22)).await?;
+        drop(claimed);
+        until("track 22 freed after reverse order", || rig.presence(&theo, VOICE), |p| !has_track(p, 22))
+            .await?;
+
+        // 4. Separate game audio linked to video closes on moderator move and
+        //    on moderator voice disconnect.
+        rig.heartbeat(&mara, "web", Some(VOICE)).await?;
+        let live = rig.publish(&mara, VOICE, 21, 25_000).await?;
+        let audio = rig.media(&mara, VOICE, game(22, 21)).await?;
+        let moved = rig
+            .owner(
+                "account",
+                json!({"op":"move_voice_member","member_id":mara_id,"channel_id":other}),
+            )
+            .await?;
+        assert_eq!(moved["moved"], true);
+        timeout(WAIT, live.conn.closed()).await.context("video closed on move")?;
+        timeout(WAIT, audio.conn.closed()).await.context("linked game audio closed on move")?;
+        until("VOICE tracks cleared after move", || rig.presence(&theo, VOICE), |p| {
+            !has_track(p, 21) && !has_track(p, 22)
+        })
+        .await?;
+
+        let live = rig.publish(&mara, other, 21, 25_000).await?;
+        let audio = rig.media(&mara, other, game(22, 21)).await?;
+        rig.owner("account", json!({"op":"disconnect_voice","member_id":mara_id}))
+            .await?;
+        timeout(WAIT, live.conn.closed()).await.context("video closed on disconnect")?;
+        timeout(WAIT, audio.conn.closed()).await.context("linked game audio closed on disconnect")?;
+
+        // 5. Audio-only game audio without a matching root in the same session
+        //    is preserved when another session's video or another track ends.
+        let standalone = rig.media(&mara, VOICE, game(22, 21)).await?;
+        let other_session_video = rig.publish(&theo, VOICE, 21, 25_000).await?;
+        let other_track_video = rig.publish(&mara, VOICE, 23, 25_000).await?;
+        other_session_video.close();
+        other_track_video.close();
+        until("unrelated videos gone", || rig.presence(&theo, VOICE), |p| {
+            !has_track(p, 21) && !has_track(p, 23)
+        })
+        .await?;
+        assert!(standalone.conn.close_reason().is_none(), "audio-only game audio stayed open");
+        drop(standalone);
+        rig.stop().await
+    })
+    .await
+}
+
+/// A browser share that adds a separate game-audio WebRTC peer on source
+/// change cleans up both peers on host-initiated `end_publication` and on
+/// moderator `move_voice_member`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_source_change_game_audio_cleans_up_on_host_stop_and_move() -> Result<()> {
+    bounded(async {
+        let rtc = free_udp_port()?;
+        let rig = Rig::with(Some(BUDGET), move |hooks| web_hooks(hooks).with_rtc_addr(rtc)).await?;
+        let other = rig.voice_room("Studio").await?;
+        let (mara, mara_id) = rig.member("Mara").await?;
+        let (theo, _) = rig.member("Theo").await?;
+        let addr = rig.http_addr().await?;
+        let has_track = |p: &Value, track: u8| {
+            p["tracks"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|t| t["track"] == track))
+        };
+
+        // Video-only browser peer, then a separate game-audio browser peer
+        // (same /rtc signaling shape as `screen-share.mjs` source change).
+        let (status, _, answer) = http(addr, &mara, "rtc", silent_offer(21, true)?, None).await?;
+        assert_eq!((status, answer["ok"].clone()), (200, json!(true)), "{answer}");
+        let (status, _, answer) =
+            http(addr, &mara, "rtc", silent_game_audio_offer(VOICE, 22, 21)?, None).await?;
+        assert_eq!((status, answer["ok"].clone()), (200, json!(true)), "{answer}");
+        let presence = until(
+            "browser video and separate game audio listed",
+            || rig.presence(&theo, VOICE),
+            |p| root(p, 21)["game_audio_track"] == 22,
+        )
+        .await?;
+        let generation = root(&presence, 21)["generation"].clone();
+
+        // Host-initiated stop closes both upstream legs and frees track 22 immediately.
+        assert_eq!(
+            ok(rig
+                .streaming(
+                    &mara,
+                    json!({"op":"end_publication","channel":VOICE,"track":21,"generation":generation}),
+                )
+                .await?),
+            json!({})
+        );
+        let after = rig.presence(&theo, VOICE).await?;
+        assert!(!has_track(&after, 21) && !has_track(&after, 22), "{after}");
+        let claimed = rig
+            .media(
+                &theo,
+                VOICE,
+                json!({"kind":"audio","track":22,"codec":"opus","audio_source":{"kind":"microphone"}}),
+            )
+            .await?;
+        drop(claimed);
+        until("track 22 freed", || rig.presence(&theo, VOICE), |p| !has_track(p, 22)).await?;
+
+        // Moderator move also tears down both separate browser peers in VOICE.
+        rig.heartbeat(&mara, "web", Some(VOICE)).await?;
+        let (status, _, answer) = http(addr, &mara, "rtc", silent_offer(21, true)?, None).await?;
+        assert_eq!((status, answer["ok"].clone()), (200, json!(true)), "{answer}");
+        let (status, _, answer) =
+            http(addr, &mara, "rtc", silent_game_audio_offer(VOICE, 22, 21)?, None).await?;
+        assert_eq!((status, answer["ok"].clone()), (200, json!(true)), "{answer}");
+        until(
+            "browser video and game audio live before move",
+            || rig.presence(&theo, VOICE),
+            |p| root(p, 21)["game_audio_track"] == 22,
+        )
+        .await?;
+        let moved = rig
+            .owner(
+                "account",
+                json!({"op":"move_voice_member","member_id":mara_id,"channel_id":other}),
+            )
+            .await?;
+        assert_eq!(moved["moved"], true);
+        // Must clear promptly on move (well before the 4 s initial STUN timeout).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let p = rig.presence(&theo, VOICE).await?;
+            if !has_track(&p, 21) && !has_track(&p, 22) {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "browser share or separate game audio lingered after move: {p}"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
         rig.stop().await
     })
     .await

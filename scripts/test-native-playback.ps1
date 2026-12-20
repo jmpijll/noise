@@ -8,6 +8,8 @@ param(
     [ValidateRange(2,60)][int]$Seconds = 6,
     [switch]$NoBuild,
     [switch]$ShapeLink,
+    # Emulated netem round-trip delay split evenly across ingress and egress container legs.
+    [ValidateRange(0,1000)][int]$ShapeRttMs = 20,
     [switch]$PerMemberLink,
     [switch]$MixedHdr,
     [ValidateSet("None","Sdr","Both")][string]$MixedPresentation = "None",
@@ -78,6 +80,8 @@ if ($allocationTrial) {
     throw '-AllocationPayloadKbps requires an allocation trial.'
 }
 if ($PerMemberLink -and $ShapeLink) { throw 'Select a shared link or independent per-member links.' }
+if ($PSBoundParameters.ContainsKey('ShapeRttMs') -and !$ShapeLink) { throw '-ShapeRttMs requires -ShapeLink.' }
+if ($ShapeRttMs % 2 -ne 0) { throw '-ShapeRttMs must be an even integer so ingress and egress legs get equal whole-millisecond delay.' }
 if ($PerMemberLink) {
     $linkScript = Join-Path $PSScriptRoot 'native-link.ps1'
     $linkScriptHash = (Get-FileHash -LiteralPath $linkScript -Algorithm SHA256).Hash
@@ -116,6 +120,47 @@ if ($CaptureTrace -and (Test-Path -LiteralPath $CaptureTrace)) { throw "Capture 
 $viewerCount = if ($MixedHdr) { 2 } else { 1 }
 $linkViewers = if ($allocationTrial) { 2 } else { $viewerCount }
 $budget = if ($allocationTrial) { $AllocationPayloadKbps } else { $Mbps * 1000 * $sourceCount * $viewerCount }
+function New-SharedLinkConfig {
+    param(
+        [ValidateRange(1,100)][int]$Mbps,
+        [ValidateRange(1,2)][int]$SourceCount,
+        [ValidateRange(1,2)][int]$ViewerCount,
+        [ValidateRange(0,1000)][int]$ShapeRttMs = 20,
+        [switch]$MixedHdr
+    )
+    if ($ShapeRttMs % 2 -ne 0) {
+        throw '-ShapeRttMs must be an even integer so ingress and egress legs get equal whole-millisecond delay.'
+    }
+    $delayMsPerLeg = [int]($ShapeRttMs / 2)
+    $ingressKbps = $Mbps * 1250 * $SourceCount
+    $egressKbps = $ingressKbps * $ViewerCount
+    $rules = @(
+        'ip link add noise-ifb type ifb',
+        'ip link set noise-ifb up',
+        'tc qdisc add dev eth0 handle ffff: ingress',
+        'tc filter add dev eth0 parent ffff: protocol ip prio 1 u32 match u32 0 0 action mirred egress redirect dev noise-ifb',
+        "tc qdisc replace dev eth0 root netem delay ${delayMsPerLeg}ms limit 4096 rate ${egressKbps}kbit",
+        "tc qdisc replace dev noise-ifb root netem delay ${delayMsPerLeg}ms limit 4096 rate ${ingressKbps}kbit"
+    )
+    $report = [ordered]@{
+        ingress_kbps = $ingressKbps
+        egress_kbps = $egressKbps
+        delay_ms_per_leg = $delayMsPerLeg
+        emulated_round_trip_delay_ms = $ShapeRttMs
+    }
+    if (!$MixedHdr) { $report.per_direction_kbps = $ingressKbps }
+    [pscustomobject]@{
+        ingress_kbps = $ingressKbps
+        egress_kbps = $egressKbps
+        delay_ms_per_leg = $delayMsPerLeg
+        emulated_round_trip_delay_ms = $ShapeRttMs
+        rules = $rules
+        report = $report
+    }
+}
+$sharedLink = if ($ShapeLink) {
+    New-SharedLinkConfig -Mbps $Mbps -SourceCount $sourceCount -ViewerCount $viewerCount -ShapeRttMs $ShapeRttMs -MixedHdr:$MixedHdr
+}
 $linkPlan = if ($PerMemberLink) {
     if ($allocationTrial) { New-NativeLinkPlan -Sources $sourceCount -Viewers 2 -SourceUpKbps 125000 -SourceDownKbps 62500 -ViewerDownKbps 75000 -ServerUploadKbps 75000 }
     else { New-NativeLinkPlan -Sources $sourceCount -Viewers $linkViewers -SourceUpKbps ($Mbps * 1250) }
@@ -314,18 +359,8 @@ try {
         $shaperImageId = ((DockerCall image inspect --format '{{.Id}}' $linkPlan.shaper_image) -join '').Trim()
     }
     if ($ShapeLink) {
-        $cap = $Mbps * 1250 * $sourceCount
-        $egressCap = $cap * $viewerCount
         $tc = @('run','--rm','--network',"container:$name",'--cap-add','NET_ADMIN','noise-shaper:calibration')
-        $rules = @(
-            'ip link add noise-ifb type ifb',
-            'ip link set noise-ifb up',
-            'tc qdisc add dev eth0 handle ffff: ingress',
-            'tc filter add dev eth0 parent ffff: protocol ip prio 1 u32 match u32 0 0 action mirred egress redirect dev noise-ifb',
-            "tc qdisc replace dev eth0 root netem delay 10ms limit 4096 rate ${egressCap}kbit",
-            "tc qdisc replace dev noise-ifb root netem delay 10ms limit 4096 rate ${cap}kbit"
-        )
-        DockerCall @tc ($rules -join ' && ') | Out-Null
+        DockerCall @tc ($sharedLink.rules -join ' && ') | Out-Null
         try {
             $shaperImageId = ((DockerCall image inspect --format '{{.Id}}' 'noise-shaper:calibration') -join '').Trim()
         } catch {
@@ -682,6 +717,10 @@ try {
         if ($ShapeLink -or $PerMemberLink) {
             $conditions.shaper_image_id = $shaperImageId
         }
+        if ($ShapeLink) {
+            $conditions.shared_link_delay_ms_per_leg = $sharedLink.delay_ms_per_leg
+            $conditions.shared_link_emulated_round_trip_delay_ms = $sharedLink.emulated_round_trip_delay_ms
+        }
         if ($PerMemberLink) {
             $conditions.per_member_harness_sha256 = $linkScriptHash
             $offered = @{ source_a = $Mbps * 1000 }
@@ -707,12 +746,8 @@ try {
         }
         $report | Add-Member -Force -NotePropertyName conditions -NotePropertyValue $conditions
         if ($ShapeLink) {
-            $link = [ordered]@{
-                ingress_kbps = $cap
-                egress_kbps = $egressCap
-                delay_ms_per_leg = 10
-            }
-            if (!$MixedHdr) { $link.per_direction_kbps = $cap }
+            $link = [ordered]@{}
+            foreach ($k in $sharedLink.report.Keys) { $link[$k] = $sharedLink.report[$k] }
             try {
                 $link.ingress = (((DockerCall @tc 'tc -j -s qdisc show dev noise-ifb') -join [Environment]::NewLine) | ConvertFrom-Json)
             } catch {

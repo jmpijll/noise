@@ -4175,13 +4175,17 @@ body[data-layout="compact"] .stage-split.is-voice-chat > .chat-panel {
   *,
   *::before,
   *::after {
-    animation-duration: 0.01ms !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    animation-duration: 0.001ms !important;
+    animation-delay: 0s !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
   dialog[open],
   .voice-popover:popover-open,
+  .menu-popover:popover-open,
+  #member-card:popover-open,
   #server-menu:popover-open,
   .icon-button:active:not(:disabled),
   #voice-dock .dock-button:active:not(:disabled),
@@ -6083,6 +6087,10 @@ html[data-input="pointer"] :is(.voice-stage, .media-tile, .voice-participant):fo
 body:not([data-shortcut-hints="on"]) :is(kbd, .kbd, .esc-label, [data-shortcut], .pal-kbd, .pal-keys, .pal-move, .pal-only, .comp .hint, .delete-tip, .ptt-hint, .edit-hint, .cx-k, .cx-k + .dv, .rfoot, .shortcut-hint):not(:is(#keybinds-page, #shortcut-sheet, .shortcut-sheet) *) {
   display: none !important;
 }
+html[data-motion="off"] body {
+  --motion-fast: 0ms;
+  --motion-surface: 0ms;
+}
 html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="off"] *::after {
   transition-duration: 0s !important;
   transition-delay: 0s !important;
@@ -6090,6 +6098,18 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   animation-delay: 0s !important;
   animation-iteration-count: 1 !important;
   scroll-behavior: auto !important;
+}
+html[data-motion="off"] :is(
+  dialog[open],
+  .voice-popover:popover-open,
+  .menu-popover:popover-open,
+  #member-card:popover-open,
+  #server-menu:popover-open,
+  .icon-button:active:not(:disabled),
+  #voice-dock .dock-button:active:not(:disabled),
+  .server-mark:active
+) {
+  transform: none !important;
 }
 .ev-voice-invite { --ev-mark: 16px; }
 .ev-voice-invite .ev-icon { color: var(--amber); }

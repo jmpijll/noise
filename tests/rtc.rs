@@ -1899,7 +1899,11 @@ async fn high_bitrate_large_keyframes_deliver_deltas_without_keyframe_loop() -> 
         };
 
         let host = Host::start().await?;
-        let gateway = host.gateway(|_| ()).await?;
+        let gateway_metrics: &'static noise_relay::health::StreamMetrics =
+            Box::leak(Box::default());
+        let gateway = host
+            .gateway(|c| c.metrics = Some(gateway_metrics))
+            .await?;
         let alice = host.member("Alice").await?;
         let bob = host.member("Bob").await?;
         let target_kbps = 30_000u32;
@@ -1943,7 +1947,14 @@ async fn high_bitrate_large_keyframes_deliver_deltas_without_keyframe_loop() -> 
         let (connected_tx, mut connected) = watch::channel(false);
         let frames_kf = Arc::new(AtomicU64::new(0));
         let frames_delta = Arc::new(AtomicU64::new(0));
-        let (fk, fd) = (frames_kf.clone(), frames_delta.clone());
+        let udp_rx_packets = Arc::new(AtomicU64::new(0));
+        let udp_tx_errors = Arc::new(AtomicU64::new(0));
+        let (fk, fd, urx, utx) = (
+            frames_kf.clone(),
+            frames_delta.clone(),
+            udp_rx_packets.clone(),
+            udp_tx_errors.clone(),
+        );
         let viewer_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             loop {
@@ -1951,7 +1962,9 @@ async fn high_bitrate_large_keyframes_deliver_deltas_without_keyframe_loop() -> 
                     match peer.poll_output() {
                         Ok(Output::Timeout(at)) => break at,
                         Ok(Output::Transmit(t)) => {
-                            let _ = socket.try_send_to(&t.contents, t.destination);
+                            if socket.try_send_to(&t.contents, t.destination).is_err() {
+                                utx.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         Ok(Output::Event(Event::Connected)) => {
                             connected_tx.send_replace(true);
@@ -1970,6 +1983,7 @@ async fn high_bitrate_large_keyframes_deliver_deltas_without_keyframe_loop() -> 
                 tokio::select! {
                     res = socket.recv_from(&mut buf) => {
                         let Ok((n, src)) = res else { continue };
+                        urx.fetch_add(1, Ordering::Relaxed);
                         let mut now = Instant::now();
                         if let Ok(contents) = buf[..n].try_into() {
                             let _ = peer.handle_input(Input::Receive(
@@ -1983,6 +1997,7 @@ async fn high_bitrate_large_keyframes_deliver_deltas_without_keyframe_loop() -> 
                         for _ in 0..63 {
                             match socket.try_recv_from(&mut buf) {
                                 Ok((n, src)) => {
+                                    urx.fetch_add(1, Ordering::Relaxed);
                                     now = Instant::now();
                                     if let Ok(contents) = buf[..n].try_into() {
                                         let _ = peer.handle_input(Input::Receive(
@@ -2032,6 +2047,11 @@ async fn high_bitrate_large_keyframes_deliver_deltas_without_keyframe_loop() -> 
         let mut frame_pace = tokio::time::interval(Duration::from_millis(frame_ms));
         frame_pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut seq = 0u8;
+        let mut sent_kf = 0u64;
+        let mut sent_delta = 0u64;
+        let mut send_kf_failures = 0u64;
+        let mut send_delta_failures = 0u64;
+        let mut first_send_error: Option<String> = None;
         for frame_idx in 0..60u16 {
             frame_pace.tick().await;
             let is_kf = send_kf_flag.swap(false, Ordering::Relaxed);
@@ -2045,12 +2065,31 @@ async fn high_bitrate_large_keyframes_deliver_deltas_without_keyframe_loop() -> 
                 &payload,
             )?;
             seq = seq.wrapping_add(1);
-            let _ = frame::send_video(
+            match frame::send_video(
                 &native_pub,
                 unit,
                 tokio::time::Instant::now() + send_budget,
             )
-            .await;
+            .await
+            {
+                Ok(()) => {
+                    if is_kf {
+                        sent_kf += 1;
+                    } else {
+                        sent_delta += 1;
+                    }
+                }
+                Err(err) => {
+                    if is_kf {
+                        send_kf_failures += 1;
+                    } else {
+                        send_delta_failures += 1;
+                    }
+                    if first_send_error.is_none() {
+                        first_send_error = Some(format!("frame={frame_idx} kf={is_kf}: {err:#}"));
+                    }
+                }
+            }
         }
         // Wait for in-flight frames to finish draining under CPU load.
         let drain_deadline = Instant::now() + drain;
@@ -2059,19 +2098,347 @@ async fn high_bitrate_large_keyframes_deliver_deltas_without_keyframe_loop() -> 
         {
             sleep(Duration::from_millis(20)).await;
         }
+        let overview = call(
+            &host.owner,
+            Some(&host.owner_session),
+            "health",
+            json!({"op": "overview"}),
+        )
+        .await?;
+        let relay_metrics = &overview["video"]["metrics"];
+        let relay_read_drops = relay_metrics["relay_read_drops"].as_u64().unwrap_or(0);
+        let relay_full_drops = relay_metrics["relay_full_drops"].as_u64().unwrap_or(0);
+        let relay_delivery_drops = relay_metrics["relay_delivery_drops"].as_u64().unwrap_or(0);
+        let relay_unconfirmed_deliveries = relay_metrics["relay_unconfirmed_deliveries"]
+            .as_u64()
+            .unwrap_or(0);
+        let gw = gateway_metrics.snapshot();
         let kfs = frames_kf.load(Ordering::Relaxed);
         let deltas = frames_delta.load(Ordering::Relaxed);
         let reqs = kf_reqs.load(Ordering::Relaxed);
+        let rx_pkts = udp_rx_packets.load(Ordering::Relaxed);
+        let tx_errs = udp_tx_errors.load(Ordering::Relaxed);
+        let send_err = first_send_error.as_deref().unwrap_or("none");
+        let diag = format!(
+            "sent=(kf={sent_kf} delta={sent_delta}) send_fail=(kf={send_kf_failures} delta={send_delta_failures} first={send_err}) \
+             relay_drops=(read={relay_read_drops} full={relay_full_drops} delivery={relay_delivery_drops} unconfirmed={relay_unconfirmed_deliveries}) \
+             gw=(watch_q_drops={} order_gaps={} shed_events={} shed_frames={} watch_kf_reqs={} max_q_ms={}) \
+             viewer=(kfs={kfs} deltas={deltas} kf_reqs={reqs} rx_pkts={rx_pkts} tx_errs={tx_errs})",
+            gw.watch_queue_drops,
+            gw.watch_order_gaps,
+            gw.shed_events,
+            gw.shed_frames,
+            gw.watch_keyframe_requests,
+            gw.max_queue_delay_ms,
+        );
         ensure!(
             deltas >= 45,
-            "expected high-bitrate 2160p deltas to pass without shedding loop: kfs={kfs} deltas={deltas} kf_reqs={reqs}"
+            "expected high-bitrate 2160p deltas to pass without shedding loop: {diag}"
         );
         ensure!(
             reqs <= 3,
-            "expected no keyframe-request storm on clean 30 Mbps link: kfs={kfs} deltas={deltas} kf_reqs={reqs}"
+            "expected no keyframe-request storm on clean 30 Mbps link: {diag}"
         );
         kf_task.abort();
         viewer_task.abort();
+        native_pub.close(0u8.into(), b"done");
+        host.endpoint.close(0u8.into(), b"done");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn high_bitrate_periodic_large_keyframes_and_voice_deliver_cleanly() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    bounded(async {
+        let make_vp8 = |n: u16, key: bool, size: usize| -> Vec<u8> {
+            let mut f = if key {
+                vec![0x50, 0x2a, 0x00, 0x9d, 0x01, 0x2a, 0x00, 0x0f, 0x70, 0x08]
+            } else {
+                vec![0x51, 0x2a, 0x00]
+            };
+            f.extend_from_slice(&n.to_be_bytes());
+            f.resize(size, (n as u8) ^ 0x5a);
+            f
+        };
+
+        let bind_large_udp = || -> Result<UdpSocket> {
+            let addr: SocketAddr = "127.0.0.1:0".parse()?;
+            let raw = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            )?;
+            raw.set_nonblocking(true)?;
+            let _ = raw.set_recv_buffer_size(4 * 1024 * 1024);
+            let _ = raw.set_send_buffer_size(4 * 1024 * 1024);
+            raw.bind(&addr.into())?;
+            Ok(UdpSocket::from_std(raw.into())?)
+        };
+
+        let host = Host::start().await?;
+        let gateway_metrics: &'static noise_relay::health::StreamMetrics =
+            Box::leak(Box::default());
+        let gateway = host
+            .gateway(|c| c.metrics = Some(gateway_metrics))
+            .await?;
+        let alice = host.member("Alice").await?;
+        let bob = host.member("Bob").await?;
+        let target_kbps = 30_000u32;
+        let native_pub = host
+            .native(&alice, json!({"kind":"video","track":21,"codec":"vp8"}))
+            .await?;
+        let native_audio = host
+            .native(&alice, json!({"kind":"audio","track":22,"codec":"opus"}))
+            .await?;
+        let _ = noise_relay::control::video_target(&native_pub, target_kbps).await?;
+
+        let mut peer = str0m_config()
+            .set_reordering_size_video(1024)
+            .set_send_buffer_video(2048)
+            .build(Instant::now());
+        let socket = bind_large_udp()?;
+        let local = socket.local_addr()?;
+        peer.add_local_candidate(Candidate::host(local, "udp")?);
+        let mut api = peer.sdp_api();
+        let video_mid = api.add_media(MediaKind::Video, Flow::RecvOnly, None, None, None);
+        let audio_mid = api.add_media(MediaKind::Audio, Flow::RecvOnly, None, None, None);
+        let (offer, pending) = api.apply().context("offer")?;
+        let answer = gateway
+            .answer(rtc::Offer {
+                session: bob,
+                member_id: None,
+                video_target_kbps: None,
+                watch_video_kbps: Some(target_kbps),
+                channel: CHANNEL,
+                sdp: offer.to_sdp_string(),
+                tracks: vec![
+                    TrackMap {
+                        mid: video_mid.to_string(),
+                        track: 21,
+                        generation: None,
+                        direction: Direction::Watch,
+                        kind: Kind::Video,
+                        codec: Some(rtc::Codec::Vp8),
+                        audio_source: None,
+                    },
+                    TrackMap {
+                        mid: audio_mid.to_string(),
+                        track: 22,
+                        generation: None,
+                        direction: Direction::Watch,
+                        kind: Kind::Audio,
+                        codec: Some(rtc::Codec::Opus),
+                        audio_source: None,
+                    },
+                ],
+            })
+            .await?;
+        peer.sdp_api()
+            .accept_answer(pending, SdpAnswer::from_sdp_string(&answer.sdp)?)?;
+
+        let (connected_tx, mut connected) = watch::channel(false);
+        let frames_kf = Arc::new(AtomicU64::new(0));
+        let frames_delta = Arc::new(AtomicU64::new(0));
+        let audio_rx = Arc::new(AtomicU64::new(0));
+        let (fk, fd, fa) = (frames_kf.clone(), frames_delta.clone(), audio_rx.clone());
+        let viewer_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let wake = loop {
+                    match peer.poll_output() {
+                        Ok(Output::Timeout(at)) => break at,
+                        Ok(Output::Transmit(t)) => {
+                            let _ = socket.try_send_to(&t.contents, t.destination);
+                        }
+                        Ok(Output::Event(Event::Connected)) => {
+                            connected_tx.send_replace(true);
+                        }
+                        Ok(Output::Event(Event::MediaData(data))) => {
+                            if data.mid == audio_mid {
+                                fa.fetch_add(1, Ordering::Relaxed);
+                            } else if media::vp8_is_keyframe(&data.data) {
+                                fk.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                fd.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Ok(Output::Event(_)) => {}
+                        Err(_) => return,
+                    }
+                };
+                tokio::select! {
+                    res = socket.recv_from(&mut buf) => {
+                        let Ok((n, src)) = res else { continue };
+                        let mut now = Instant::now();
+                        if let Ok(contents) = buf[..n].try_into() {
+                            let _ = peer.handle_input(Input::Receive(
+                                now,
+                                Receive { proto: Protocol::Udp, source: src, destination: local, contents },
+                            ));
+                        }
+                        for _ in 0..63 {
+                            match socket.try_recv_from(&mut buf) {
+                                Ok((n, src)) => {
+                                    now = Instant::now();
+                                    if let Ok(contents) = buf[..n].try_into() {
+                                        let _ = peer.handle_input(Input::Receive(
+                                            now,
+                                            Receive { proto: Protocol::Udp, source: src, destination: local, contents },
+                                        ));
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(wake.into()) => {
+                        let _ = peer.handle_input(Input::Timeout(Instant::now()));
+                    }
+                }
+            }
+        });
+        timeout(WAIT, connected.wait_for(|c| *c)).await??;
+
+        let kf_reqs = Arc::new(AtomicU64::new(0));
+        let send_kf_flag = Arc::new(AtomicBool::new(true));
+        let kf_task = {
+            let conn = native_pub.clone();
+            let kf_reqs = kf_reqs.clone();
+            let send_kf_flag = send_kf_flag.clone();
+            tokio::spawn(async move {
+                while noise_relay::control::next_keyframe(&conn).await.is_ok() {
+                    kf_reqs.fetch_add(1, Ordering::Relaxed);
+                    send_kf_flag.store(true, Ordering::Relaxed);
+                }
+            })
+        };
+
+        let (frame_ms, send_budget, drain) = if cfg!(debug_assertions) {
+            (100, Duration::from_millis(1000), Duration::from_millis(2500))
+        } else {
+            (33, Duration::from_millis(250), Duration::from_secs(1))
+        };
+        let mut frame_pace = tokio::time::interval(Duration::from_millis(frame_ms));
+        frame_pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut seq = 0u8;
+        let mut sent_kf = 0u64;
+        let mut sent_delta = 0u64;
+        let mut send_kf_failures = 0u64;
+        let mut send_delta_failures = 0u64;
+        let mut audio_send_errors = 0u64;
+        let mut first_send_error: Option<String> = None;
+        for frame_idx in 0..36u16 {
+            frame_pace.tick().await;
+            let voice = media::encode_audio(22, u32::from(frame_idx) * 960, &opus(0x22, frame_idx))?;
+            if native_audio.send_datagram(voice).is_err() {
+                audio_send_errors += 1;
+            }
+            let is_kf = send_kf_flag.swap(false, Ordering::Relaxed) || frame_idx % 12 == 0;
+            let payload = make_vp8(frame_idx, is_kf, if is_kf { 500_000 } else { 118_000 });
+            let unit = media::encode_video_codec(
+                rtc::Codec::Vp8,
+                21,
+                seq,
+                u32::from(frame_idx) * 3000,
+                is_kf,
+                &payload,
+            )?;
+            seq = seq.wrapping_add(1);
+            match frame::send_video(
+                &native_pub,
+                unit,
+                tokio::time::Instant::now() + send_budget,
+            )
+            .await
+            {
+                Ok(()) => {
+                    if is_kf {
+                        sent_kf += 1;
+                    } else {
+                        sent_delta += 1;
+                    }
+                }
+                Err(err) => {
+                    if is_kf {
+                        send_kf_failures += 1;
+                    } else {
+                        send_delta_failures += 1;
+                    }
+                    if first_send_error.is_none() {
+                        first_send_error = Some(format!("frame={frame_idx} kf={is_kf}: {err:#}"));
+                    }
+                }
+            }
+        }
+        let drain_deadline = Instant::now() + drain;
+        while Instant::now() < drain_deadline
+            && frames_kf.load(Ordering::Relaxed) + frames_delta.load(Ordering::Relaxed) < 34
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let overview = call(
+            &host.owner,
+            Some(&host.owner_session),
+            "health",
+            json!({"op": "overview"}),
+        )
+        .await?;
+        let relay_metrics = &overview["video"]["metrics"];
+        let relay_read_drops = relay_metrics["relay_read_drops"].as_u64().unwrap_or(0);
+        let relay_full_drops = relay_metrics["relay_full_drops"].as_u64().unwrap_or(0);
+        let relay_delivery_drops = relay_metrics["relay_delivery_drops"].as_u64().unwrap_or(0);
+        let relay_unconfirmed_deliveries = relay_metrics["relay_unconfirmed_deliveries"]
+            .as_u64()
+            .unwrap_or(0);
+        let gw = gateway_metrics.snapshot();
+        let kfs = frames_kf.load(Ordering::Relaxed);
+        let deltas = frames_delta.load(Ordering::Relaxed);
+        let voice_rx = audio_rx.load(Ordering::Relaxed);
+        let reqs = kf_reqs.load(Ordering::Relaxed);
+        let send_err = first_send_error.as_deref().unwrap_or("none");
+        let diag = format!(
+            "sent=(kf={sent_kf} delta={sent_delta} audio_err={audio_send_errors}) \
+             send_fail=(kf={send_kf_failures} delta={send_delta_failures} first={send_err}) \
+             relay_drops=(read={relay_read_drops} full={relay_full_drops} delivery={relay_delivery_drops} unconfirmed={relay_unconfirmed_deliveries}) \
+             gw=(watch_q_drops={} order_gaps={} shed_events={} shed_frames={} watch_kf_reqs={} max_q_ms={}) \
+             viewer=(kfs={kfs} deltas={deltas} voice={voice_rx} kf_reqs={reqs})",
+            gw.watch_queue_drops,
+            gw.watch_order_gaps,
+            gw.shed_events,
+            gw.shed_frames,
+            gw.watch_keyframe_requests,
+            gw.max_queue_delay_ms,
+        );
+        ensure!(
+            send_kf_failures == 0 && send_delta_failures == 0 && audio_send_errors == 0,
+            "unexpected sender failure on clean link: {diag}"
+        );
+        ensure!(
+            relay_unconfirmed_deliveries == 0,
+            "expected no unconfirmed relay deliveries on clean link: {diag}"
+        );
+        ensure!(
+            kfs >= 3,
+            "expected periodic subsequent 500 KB keyframes to deliver: {diag}"
+        );
+        ensure!(
+            deltas >= 25,
+            "expected deltas between periodic 500 KB keyframes to deliver cleanly: {diag}"
+        );
+        ensure!(
+            reqs <= 3,
+            "expected no keyframe storm across periodic 500 KB keyframes: {diag}"
+        );
+        ensure!(
+            voice_rx >= 20,
+            "expected simultaneous voice to flow alongside periodic 500 KB keyframes: {diag}"
+        );
+        kf_task.abort();
+        viewer_task.abort();
+        native_audio.close(0u8.into(), b"done");
         native_pub.close(0u8.into(), b"done");
         host.endpoint.close(0u8.into(), b"done");
         Ok(())

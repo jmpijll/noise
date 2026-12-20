@@ -148,7 +148,6 @@ pub(super) fn moderation_command(
             channel_id,
             workspace_presence::clock_ms(),
             workspace_presence::join_clock(),
-            None,
         )?,
         Command::SetServerMute { member_id, muted } => {
             set_server_mute_in_tx(tx, actor, ctx.actor_perms, member_id, muted)?
@@ -201,13 +200,17 @@ pub(super) fn remove_member_record(
     )?;
     tx.execute(
         "INSERT INTO removed_sessions(token_hash, member_id, action, reason, actor_id)
-         SELECT token_hash, ?1, ?2, ?3, ?4 FROM sessions WHERE member_id = ?1
+         SELECT s.token_hash, ?1, ?2, ?3, ?4
+         FROM sessions s
+         LEFT JOIN session_expiries se ON se.token_hash = s.token_hash
+         WHERE s.member_id = ?1
+           AND (se.expires_at IS NULL OR se.expires_at > ?5)
          ON CONFLICT(token_hash) DO UPDATE SET
            member_id = excluded.member_id,
            action = excluded.action,
            reason = excluded.reason,
            actor_id = excluded.actor_id",
-        params![member_id, action, reason, actor_id],
+        params![member_id, action, reason, actor_id, ts],
     )?;
     for table in [
         "sessions",
@@ -306,7 +309,6 @@ pub(super) fn move_voice_member_in_tx(
     channel_id: i64,
     now_ms: i64,
     join_us: i64,
-    live_channel: Option<i64>,
 ) -> Result<Value> {
     require_mod_target(tx, actor, actor_perms, PERM_MOVE_MEMBERS, member_id)?;
     // Destination must exist, be a non-DM voice channel, be viewable by actor,
@@ -339,7 +341,10 @@ pub(super) fn move_voice_member_in_tx(
             |r| r.get(0),
         )
         .optional()?;
-    let Some(prev_channel) = db_channel.or(live_channel) else {
+    // Moving requires an unlapsed voice presence lease: never resurrect a
+    // lapsed row and never report success after a 0-row update when only a
+    // live microphone outlived its lease.
+    let Some(prev_channel) = db_channel else {
         return deny(Denied::Conflict("not_in_voice"));
     };
     if prev_channel == channel_id {
@@ -359,13 +364,17 @@ pub(super) fn move_voice_member_in_tx(
         [join_us],
         |r| r.get(0),
     )?;
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE workspace_presence
          SET voice_channel = ?1, voice_join_seq = ?2
          WHERE voice_channel IS NOT NULL AND seen_at > ?3
            AND token_hash IN (SELECT token_hash FROM sessions WHERE member_id = ?4)",
         params![channel_id, ticket, cutoff, member_id],
     )?;
+    // Defensive guard: db_channel matched under the same transaction & cutoff.
+    if updated == 0 {
+        return deny(Denied::Conflict("not_in_voice"));
+    }
     Ok(json!({
         "member_id": member_id,
         "previous_channel_id": prev_channel,
@@ -439,12 +448,12 @@ pub(crate) fn execute_move_voice_member<G>(
     session: Option<&str>,
     member_id: i64,
     channel_id: i64,
-    on_locked: impl FnOnce() -> (G, i64, i64, Option<i64>),
+    on_locked: impl FnOnce() -> (G, i64, i64),
 ) -> Result<(i64, (Value, G))> {
     in_actor_tx(db, session, |tx, actor, perms| {
-        let (gate, now_ms, join_us, live_channel) = on_locked();
+        let (gate, now_ms, join_us) = on_locked();
         let reply = move_voice_member_in_tx(
-            tx, actor, perms, member_id, channel_id, now_ms, join_us, live_channel,
+            tx, actor, perms, member_id, channel_id, now_ms, join_us,
         )?;
         Ok((reply, gate))
     })
@@ -869,4 +878,119 @@ pub(crate) fn list_voice_invite_candidates(
         "channel_id": channel_id,
         "candidates": list,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_move_db() -> Result<(Connection, String, String, i64, i64)> {
+        let db = Connection::open_in_memory()?;
+        schema(&db)?;
+        db.execute_batch(
+            "INSERT INTO members(id,display_name,rank,joined_at) VALUES (10,'Owner','owner',0),(11,'Viewer','member',0);
+             INSERT INTO channels(id,name,kind,private) VALUES (20,'Studio','voice',0);",
+        )?;
+        let owner = "o".repeat(48);
+        let viewer = "v".repeat(48);
+        db.execute(
+            "INSERT INTO sessions VALUES (?1,10,0)",
+            [hash(SESSION, &owner)],
+        )?;
+        db.execute(
+            "INSERT INTO sessions VALUES (?1,11,0)",
+            [hash(SESSION, &viewer)],
+        )?;
+        Ok((db, owner, viewer, GENERAL_VOICE, 20))
+    }
+
+    #[test]
+    fn move_rejects_lapsed_presence_even_with_live_mic_and_never_resurrects_stale_rows() -> Result<()> {
+        let (mut db, owner, viewer, voice1, voice2) = setup_move_db()?;
+        let now_ms = workspace_presence::clock_ms();
+        let lapsed_seen = workspace_presence::cutoff_at(now_ms);
+        let viewer_hash = hash(SESSION, &viewer);
+        db.execute(
+            "INSERT INTO workspace_presence(token_hash, client_id, seen_at, voice_channel, voice_join_seq)
+             VALUES (?1, 'stale-tab', ?2, ?3, 1)",
+            params![viewer_hash, lapsed_seen, voice1],
+        )?;
+
+        // Cross-room move with lapsed presence must fail instead of succeeding
+        // with a 0-row update or resurrecting the stale presence row.
+        let err = execute_move_voice_member(&mut db, Some(&owner), 11, voice2, || {
+            ((), now_ms, workspace_presence::join_clock())
+        })
+        .unwrap_err();
+        assert_eq!(err.downcast_ref::<Denied>(), Some(&Denied::Conflict("not_in_voice")));
+
+        // Same-room move with lapsed presence must also reject.
+        let err_same = execute_move_voice_member(&mut db, Some(&owner), 11, voice1, || {
+            ((), now_ms, workspace_presence::join_clock())
+        })
+        .unwrap_err();
+        assert_eq!(
+            err_same.downcast_ref::<Denied>(),
+            Some(&Denied::Conflict("not_in_voice"))
+        );
+
+        // Stale row remains untouched (neither moved nor refreshed).
+        let (seen_at, ch): (i64, Option<i64>) = db.query_row(
+            "SELECT seen_at, voice_channel FROM workspace_presence WHERE client_id = 'stale-tab'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(seen_at, lapsed_seen);
+        assert_eq!(ch, Some(voice1));
+
+        // Swept/absent presence row also returns Conflict("not_in_voice").
+        db.execute("DELETE FROM workspace_presence", [])?;
+        let err_absent = execute_move_voice_member(&mut db, Some(&owner), 11, voice2, || {
+            ((), now_ms, workspace_presence::join_clock())
+        })
+        .unwrap_err();
+        assert_eq!(
+            err_absent.downcast_ref::<Denied>(),
+            Some(&Denied::Conflict("not_in_voice"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn move_updates_only_unlapsed_presence_rows_and_leaves_stale_rows_untouched() -> Result<()> {
+        let (mut db, owner, viewer, voice1, voice2) = setup_move_db()?;
+        let now_ms = workspace_presence::clock_ms();
+        let lapsed_seen = workspace_presence::cutoff_at(now_ms) - 1;
+        let fresh_seen = now_ms - 1_000;
+        let viewer_hash = hash(SESSION, &viewer);
+        db.execute(
+            "INSERT INTO workspace_presence(token_hash, client_id, seen_at, voice_channel, voice_join_seq)
+             VALUES (?1, 'stale-tab', ?2, ?3, 1), (?1, 'live-tab', ?4, ?3, 2)",
+            params![viewer_hash, lapsed_seen, voice1, fresh_seen],
+        )?;
+
+        let (_, (reply, _)) = execute_move_voice_member(&mut db, Some(&owner), 11, voice2, || {
+            ((), now_ms, workspace_presence::join_clock())
+        })?;
+        assert_eq!(reply["moved"], true);
+        assert_eq!(reply["previous_channel_id"], voice1);
+        assert_eq!(reply["channel_id"], voice2);
+
+        let (stale_seen, stale_ch): (i64, Option<i64>) = db.query_row(
+            "SELECT seen_at, voice_channel FROM workspace_presence WHERE client_id = 'stale-tab'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(stale_seen, lapsed_seen);
+        assert_eq!(stale_ch, Some(voice1));
+
+        let (live_seen, live_ch): (i64, Option<i64>) = db.query_row(
+            "SELECT seen_at, voice_channel FROM workspace_presence WHERE client_id = 'live-tab'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(live_seen, fresh_seen);
+        assert_eq!(live_ch, Some(voice2));
+        Ok(())
+    }
 }

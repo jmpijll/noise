@@ -47,6 +47,7 @@ pub(super) const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/client/streaming.mjs", "text/javascript", include_bytes!("../browser/streaming.mjs")),
     ("/client/stream-quality.mjs", "text/javascript", include_bytes!("../browser/stream-quality.mjs")),
     ("/client/invites.mjs", "text/javascript", include_bytes!("../browser/invites.mjs")),
+    ("/client/device-session.mjs", "text/javascript", include_bytes!("../browser/device-session.mjs")),
     ("/client/invite-page.mjs", "text/javascript", include_bytes!("../browser/invite-page.mjs")),
     ("/client/settings.mjs", "text/javascript", include_bytes!("../browser/settings.mjs")),
     ("/client/settings-search.mjs", "text/javascript", include_bytes!("../browser/settings-search.mjs")),

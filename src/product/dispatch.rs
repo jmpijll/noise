@@ -471,11 +471,7 @@ pub(super) async fn dispatch(
                 .with_write_db(move |db| {
                     let (actor, (reply, gate)) = accounts::execute_move_voice_member(
                         db, session.as_deref(), member_id, channel_id, || {
-                            let gate = prod.lock_presence_gate();
-                            let live_channel = prod.live.lock().unwrap().values()
-                                .find(|p| p.member == member_id && voice_preview::is_open_mic(p))
-                                .map(|p| p.channel);
-                            (gate, prod.now_ms(), accounts::workspace_presence::join_clock(), live_channel)
+                            (prod.lock_presence_gate(), prod.now_ms(), accounts::workspace_presence::join_clock())
                         },
                     )?;
                     let prev_ch = reply["previous_channel_id"].as_i64();
@@ -727,7 +723,11 @@ pub(super) async fn dispatch(
             // password hashing/verification outside the SQLite write slot so
             // concurrent chat writes never wait on CPU-heavy work.
             let prepared_account = match command {
-                SignIn { username, password } => {
+                SignIn {
+                    username,
+                    password,
+                    remember_device,
+                } => {
                     let _permit = password_slot;
                     let lookup_user = username.clone();
                     let lookup_pwd = password.clone();
@@ -743,6 +743,7 @@ pub(super) async fn dispatch(
                     PreparedAccount::SignIn {
                         member,
                         expected_hash,
+                        remember_device,
                     }
                 }
                 Upgrade { username, password } => {
@@ -875,7 +876,8 @@ pub(super) async fn dispatch(
                     PreparedAccount::SignIn {
                         member,
                         expected_hash,
-                    } => accounts::finish_sign_in(db, member, &expected_hash)?,
+                        remember_device,
+                    } => accounts::finish_sign_in(db, member, &expected_hash, remember_device)?,
                     PreparedAccount::Upgrade(prepared) => {
                         let token = session
                             .as_deref()
@@ -1883,6 +1885,7 @@ enum PreparedAccount {
     SignIn {
         member: i64,
         expected_hash: String,
+        remember_device: bool,
     },
     Upgrade(accounts::PreparedUpgrade),
     Recover {

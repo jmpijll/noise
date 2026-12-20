@@ -194,5 +194,48 @@ body[data-layout="phone"] .conversation { flex:1 }
 body[data-layout="phone"] .navpane { display:none; position:absolute; top:0; bottom:0; z-index:20; border-right:1px solid var(--line); box-shadow:var(--shadow-2) }
 body[data-layout="phone"][data-nav-open="true"] .navpane { display:flex }
 
+/* Auth remember-device option & session-lock caller note (tokens.css only). */
+#entry #login label.auth-remember,
+#reauth #reauth-form label.auth-remember {
+  display:flex;
+  align-items:center;
+  gap:var(--action-gap);
+  margin:0;
+  color:var(--fg2);
+  font-size:var(--fs-6);
+  font-weight:500;
+  cursor:pointer;
+}
+#entry #login label.auth-remember[hidden],
+#reauth #reauth-form label.auth-remember[hidden] { display:none }
+#entry #login label.auth-remember input[type="checkbox"],
+#reauth #reauth-form label.auth-remember input[type="checkbox"] {
+  flex:none;
+  width:var(--sp-8);
+  height:var(--sp-8);
+  min-width:0;
+  min-height:0;
+  margin:0;
+  padding:0;
+  border:0;
+  border-radius:var(--r-xs);
+  background:transparent;
+  accent-color:var(--amber);
+}
+#entry #login label.auth-remember input[type="checkbox"]:focus-visible,
+#reauth #reauth-form label.auth-remember input[type="checkbox"]:focus-visible {
+  outline-offset:2px;
+}
+#reauth #reauth-form .auth-note {
+  margin:0;
+  color:var(--fg2);
+  font-size:var(--fs-6);
+  line-height:var(--lh-ui);
+}
+body[data-layout="phone"] :is(#entry #login, #reauth #reauth-form) label.auth-remember { min-height:var(--tap) }
+@media (any-pointer:coarse) {
+  :is(#entry #login, #reauth #reauth-form) label.auth-remember { min-height:var(--tap) }
+}
+
 /* The main region takes focus only as the last stand-in (app.mjs, focusTail): no ring around the page. */
 main[tabindex="-1"]:focus { outline:none }

@@ -16,6 +16,15 @@ import { canCompress, compressClip } from './chat-video.mjs';
 import { MessageSearch, termSpans } from './search.mjs';
 import { ContextWindow, FeedWindow } from './context-window.mjs';
 import { rememberedGuest, rememberJoinedGuest, forgetGuest, inviteParts, redeemInvite, makeInvite, serverInitials } from './invites.mjs';
+import {
+  REMEMBER_SESSION_MS,
+  EXPIRED_SESSION_MESSAGE,
+  normalizeTabSession,
+  saveRememberedSession,
+  loadRememberedSession,
+  forgetRememberedSession,
+  sessionLockCopy,
+} from './device-session.mjs';
 import { createInvitePage } from './invite-page.mjs';
 import { createManagement } from './management.mjs';
 import {
@@ -384,11 +393,20 @@ const entryBlocked = !window.isSecureContext || !navigator.locks || !window.inde
 let sessionAttempt = 0;
 function loginScreen(message = '', resume = false) {
   sessionAttempt++;
+  clearSessionExpiry();
   $('reauth').close();
   $('reauth-form').reset();
   $('reauth-user').value = $('reauth-title').textContent = $('reauth-status').textContent = '';
+  $('reauth-note').textContent = '';
+  $('reauth-note').hidden = true;
   $('reauth-name').textContent = $('reauth-mark').textContent = '';
+  $('reauth-remember').checked = false;
+  $('login-remember').checked = false;
   $('password').value = '';
+  lockedMedia = { call: false, share: false, listenOnly: false, expired: false };
+  lockedPlace = null;
+  lockedByExpiry = false;
+  syncSessionBanner();
   teardownSession();
   invitePage.hide();
   resetForgotForm();
@@ -591,9 +609,83 @@ function teardownSession() {
 // overlay opens. A refusal gates the page at once, before the store has
 // classified it (a lock or a removal); the banner waits for that.
 let sessionLocked = false;
+let lockedMedia = { call: false, share: false, listenOnly: false, expired: false };
+let lockedPlace = null;
+let lockedByExpiry = false;
+let sessionExpiryTimer = 0;
+let sessionExpiryTarget = null;
+function clearSessionExpiry() {
+  clearTimeout(sessionExpiryTimer);
+  sessionExpiryTimer = 0;
+  sessionExpiryTarget = null;
+}
+function hasActiveShare() {
+  return !!(share?.active && (share.active.live || share.active.peer || share.active.nativePending));
+}
+function checkSessionExpiry(expectedStore = store) {
+  const target = sessionExpiryTarget;
+  if (!target || !store || store !== target.store || (expectedStore && store !== expectedStore) || sessionLocked) return false;
+  if (Date.now() < target.expiresAt) return false;
+  const { token, pin } = store;
+  clearSessionExpiry();
+  lockedByExpiry = true;
+  lockSession(true);
+  try { sessionStorage.removeItem(sessionKey); } catch {}
+  forgetRememberedSession(token).catch(() => {});
+  if (navigator.onLine) retireUnusedSession(token, pin);
+  return true;
+}
+function scheduleSessionExpiry(current, expiresAt) {
+  clearSessionExpiry();
+  if (!current || !Number.isFinite(expiresAt) || current.view) return;
+  sessionExpiryTarget = { store: current, expiresAt };
+  const arm = () => {
+    const target = sessionExpiryTarget;
+    if (!target || store !== target.store || sessionLocked) return;
+    const remaining = target.expiresAt - Date.now();
+    if (remaining <= 0) {
+      checkSessionExpiry(target.store);
+      return;
+    }
+    sessionExpiryTimer = setTimeout(arm, Math.min(remaining, 2_147_483_647));
+  };
+  arm();
+}
+function serverExpiryMs(signedIn) {
+  if (Number.isFinite(signedIn?.expires_at_ms)) return signedIn.expires_at_ms;
+  if (Number.isFinite(signedIn?.expires_at)) return signedIn.expires_at * 1000;
+  return null;
+}
+const canRememberBrowserDevice = () => !window.__noiseDesktop && !entryBlocked;
+function syncRememberFields() {
+  const showLogin = !joining && canRememberBrowserDevice();
+  $('login-remember-field').hidden = !showLogin;
+  $('login-remember').disabled = !showLogin;
+  if (!showLogin) $('login-remember').checked = false;
+  const showReauth = !!settings?.me?.username && canRememberBrowserDevice();
+  $('reauth-remember-field').hidden = !showReauth;
+  $('reauth-remember').disabled = !showReauth;
+  if (!showReauth) $('reauth-remember').checked = false;
+}
+function syncSessionBanner() {
+  $('session-banner-text').textContent = sessionLockCopy(lockedMedia).banner;
+}
 function enterLock() {
   if (sessionLocked) return false;
   sessionLocked = true;
+  const expiredNow = lockedByExpiry || (
+    !!sessionExpiryTarget &&
+    store === sessionExpiryTarget.store &&
+    Date.now() >= sessionExpiryTarget.expiresAt
+  );
+  clearSessionExpiry();
+  lockedPlace = feedPlace();
+  const endedCall = !!(media?.call || media?.pendingMove);
+  const endedListenOnly = !!(media?.call ? media.call.listening : media?.pendingMove?.mode === 'listen');
+  const endedShare = hasActiveShare();
+  lockedMedia = { call: endedCall, share: endedShare, listenOnly: endedListenOnly, expired: expiredNow };
+  syncSessionBanner();
+  if (store?.token) forgetRememberedSession(store.token).catch(() => {});
   $('me-controls').hidden = true;
   $('user-status').textContent = 'Signed out';
   $('me-strip').dataset.presence = 'offline';
@@ -607,9 +699,19 @@ function enterLock() {
   // Stop local devices and peers immediately, including a separate share.
   // A fresh sign-in constructs new controllers. Keep the offline store open.
   rosterRequest = null;
+  lastOnlineMembers = [];
+  drawOnlineMembers([], 'Sign in to see who is online.');
+  channelsView = { store: null, signature: '', groups: [] };
+  for (const group of $('channels').querySelectorAll('.live-room')) {
+    group.querySelector('.room-members')?.remove();
+    const join = group.querySelector('.voice-channel');
+    join?.querySelector('.channel-meta')?.remove();
+    if (join) join.setAttribute('aria-pressed', 'false');
+  }
   settings?.close();
   share?.close();
   media?.close();
+  syncWorkspaceChrome();
   // Nothing can be sent from here, also while the refusal is classified;
   // the draft stays in the composer.
   $('message').disabled = true;
@@ -635,25 +737,34 @@ function authServer(prefix, name) {
   $(prefix + '-name').textContent = name || '';
   $(prefix + '-host').textContent = location.host;
 }
-function passwordSignIn(username, password, pin) {
+function passwordSignIn(username, password, pin, { remember = false } = {}) {
   // The host spends an attempt even when busy. Retry at most twice,
   // always with the same credentials and the verified key when available.
-  return retryBusy(() => NoiseOffline.request('account', { op: 'sign_in', username, password }, { pin }), 3);
+  // Send `remember_device: true` only when opted in; omit otherwise.
+  const command = { op: 'sign_in', username, password };
+  if (remember) command.remember_device = true;
+  return retryBusy(() => NoiseOffline.request('account', command, { pin }), 3);
 }
 function signInAgain() {
   if (!sessionLocked || !store || $('reauth').open) return;
   const username = settings?.me?.username;
   authServer('reauth', serverProfile.name);
   $('reauth-title').textContent = username ? 'Sign in again as ' + username : 'Join again with an invite';
+  const note = sessionLockCopy(lockedMedia).reauthNote;
+  $('reauth-note').textContent = note;
+  $('reauth-note').hidden = !note;
   $('reauth-user').value = username || '';
   $('reauth-field').hidden = $('reauth-password').disabled = !username;
+  // Intentionally off by default on reauth for safety on shared devices.
+  $('reauth-remember').checked = false;
+  syncRememberFields();
   $('reauth-submit').textContent = username ? 'Sign in' : 'Use another invite link';
   $('reauth-status').textContent = username ? '' : 'Guest sessions have no password. A new membership starts without your drafts.';
   $('reauth').showModal();
   $(username ? 'reauth-password' : 'reauth-submit').focus();
 }
 function leaveLockedAccount(guest) {
-  dropSession();
+  dropSession(store?.token, { clearRemembered: true });
   loginScreen();
   entryMode(guest);
   $('username').value = '';
@@ -661,7 +772,7 @@ function leaveLockedAccount(guest) {
 }
 $('reauth-switch').onclick = () => leaveLockedAccount(false);
 $('reauth-close').onclick = () => $('reauth').close();
-$('reauth').onclose = () => { $('reauth-password').value = ''; };
+$('reauth').onclose = () => { $('reauth-password').value = ''; $('reauth-remember').checked = false; };
 $('reauth').oncancel = event => { if ($('reauth-submit').disabled) event.preventDefault(); };
 $('reauth-form').onsubmit = async event => {
   event.preventDefault();
@@ -670,16 +781,20 @@ $('reauth-form').onsubmit = async event => {
   if (!username) return leaveLockedAccount(true);
   const locked = store, attempt = ++sessionAttempt;
   const active = () => store === locked && sessionLocked && $('reauth').open;
-  $('reauth-submit').disabled = $('reauth-switch').disabled = $('reauth-close').disabled = true;
+  const remember = !!(canRememberBrowserDevice() && $('reauth-remember').checked);
+  $('reauth-submit').disabled = $('reauth-switch').disabled = $('reauth-close').disabled = $('reauth-remember').disabled = true;
   $('reauth-password').readOnly = true;
   $('reauth-status').textContent = 'Signing in…';
   try {
-    const signedIn = await passwordSignIn(username, $('reauth-password').value, locked.pin);
+    const signedIn = await passwordSignIn(username, $('reauth-password').value, locked.pin, { remember });
     if (!active() || attempt !== sessionAttempt) {
       retireUnusedSession(signedIn.token, locked.pin);
       return;
     }
-    await connect(signedIn.token, locked.pin, attempt, active, null, locked);
+    await connect(signedIn.token, locked.pin, attempt, active, null, locked, {
+      remember: remember ? 'save' : 'clear',
+      expiresAt: remember ? serverExpiryMs(signedIn) : null,
+    });
   } catch (error) {
     if (!active() || attempt !== sessionAttempt) return;
     $('reauth-status').textContent = error.message === 'invalid_credentials' ? 'Check your password and try again.' : errorMessage(error);
@@ -688,6 +803,7 @@ $('reauth-form').onsubmit = async event => {
   } finally {
     $('reauth-password').readOnly = false;
     $('reauth-submit').disabled = $('reauth-switch').disabled = $('reauth-close').disabled = false;
+    syncRememberFields();
   }
 };
 $('session-signin').addEventListener('click', signInAgain);
@@ -695,11 +811,13 @@ $('session-signin').addEventListener('click', signInAgain);
 // the sign-in.
 function lockSession(banner = true) {
   const entered = enterLock();
-  if (banner) { $('session-banner').hidden = false; offerPrimary(); }
+  if (banner) { syncSessionBanner(); $('session-banner').hidden = false; offerPrimary(); }
   if (entered) renderFeed().catch(() => {});
 }
-function dropSession(token = store?.token) {
+function dropSession(token = store?.token, { clearRemembered = false } = {}) {
   if (token) forgetGuest(token);
+  if (clearRemembered) forgetRememberedSession(null).catch(() => {});
+  else if (token) forgetRememberedSession(token).catch(() => {});
   try {
     sessionStorage.removeItem(sessionKey);
   } catch {}
@@ -730,6 +848,7 @@ function errorMessage(error) {
     'sign in again': 'Sign in again to read your channels on this device.',
     'session refused': 'Sign in again to read your channels on this device.',
     'session revoked': 'Sign in again to read your channels on this device.',
+    unauthenticated: 'Sign in again to read your channels on this device.',
     'Failed to fetch': 'Can’t reach the host. Check your connection and try again.',
   };
   return messages[error.message] || error.message;
@@ -2251,13 +2370,14 @@ function gateThreadComposer() {
   for (const id of ['thread-emoji', 'thread-gif', 'thread-slash', 'thread-more']) $(id).disabled = sessionLocked || !!blocked;
 }
 // Why this member may not join a voice channel (null: they may).
-function joinBlock(id, { accessOnly = false } = {}) {
+function joinBlock(id, { accessOnly = false, ignoreChannel = null } = {}) {
   // A share on another device is visible in the room catalog even when
   // this client has no picker or local capture. Check before opening a mic.
   if (!accessOnly) {
-    if (share?.active && share.active.channel !== id) return 'Stop sharing before joining a different call.';
+    const leaving = ignoreChannel ?? media?.pendingMove?.from ?? null;
+    if (share?.active && share.active.channel !== id && share.active.channel !== leaving) return 'Stop sharing before joining a different call.';
     for (const room of media?.rooms.values() ?? []) {
-      if (!room.unavailable && room.channel !== id && liveTrack(room.channel, media.memberId))
+      if (!room.unavailable && room.channel !== id && room.channel !== leaving && liveTrack(room.channel, media.memberId))
         return 'Stop sharing before joining a different call.';
     }
   }
@@ -3012,7 +3132,7 @@ function drawVoiceTransfer() {
   const bar = $('voice-transfer');
   if (!bar) return;
   const room = remoteVoice && media?.rooms.get(remoteVoice.channel_id);
-  bar.hidden = !room || room.unavailable || !!media.call || sessionLocked || !navigator.onLine;
+  bar.hidden = !room || room.unavailable || !!media.call || !!media.pendingMove || sessionLocked || !navigator.onLine;
   if (bar.hidden) return;
   const name = $('voice-transfer-room');
   if (name.textContent !== room.name) name.textContent = room.name;
@@ -3079,6 +3199,9 @@ function refreshOnline(current, claim = null, force = false) {
       if (claim && media.call !== claim.call) return;
       // Read the current lease *after* waiting. A refresh queued during a
       // switch must renew the new call, never send a pre-switch leave.
+      // Never send an empty leave heartbeat while following a moderator move
+      // (waiting for the destination room or reclaiming its voice slot).
+      if (!claim && (media?.pendingMove || (media?.call?.followingMove && !media.call.voiceId))) return 'ok';
       const call = claim?.call ?? (media?.call?.voiceId ? media.call : null);
       const voice = call?.channel ?? null;
       const mode = call && (claim?.listening ? 'listen' : voiceMode(call));
@@ -3101,8 +3224,18 @@ function refreshOnline(current, claim = null, force = false) {
       }
       if (call && media.call === call) {
         if (res.superseded || !res.voice_id) {
-          media.endCall({ moved: true });
-          status(remoteVoice ? 'Voice is on another device.' : 'This call has ended.');
+          if (!claim && Number.isSafeInteger(res.voice_moved_to) && res.voice_moved_to !== call.channel) {
+            permsStale = true;
+            media.followMove(call.channel, res.voice_moved_to, { refreshBaseline: refreshPass });
+          } else {
+            const movedCall = call.followingMove ? call : null;
+            media.endCall({ moved: true, suppressRoomChange: !!movedCall });
+            if (claim && movedCall && !remoteVoice) {
+              media.recordMoveFailure?.(movedCall, 'Your voice connection could not be claimed. Try again.', { canRetry: true });
+            } else {
+              status(remoteVoice ? 'Voice is on another device.' : 'This call has ended.');
+            }
+          }
         } else {
           call.voiceId = res.voice_id;
           call.voiceMode = mode;
@@ -4839,6 +4972,7 @@ $('gif-btn')?.addEventListener('click', (e) => openGifPicker(composerAnchor(e.cu
 // double-click zoom; + - 0 too. Esc, a click beside the picture and Close
 // close it.
 const lightboxState = { scale: 1, x: 0, y: 0, dragging: false, moved: false, startX: 0, startY: 0, originX: 0, originY: 0 };
+let lightboxPlaceFrame = 0;
 function applyLightboxTransform() {
   const img = $('lightbox-img');
   const stage = $('lightbox-stage');
@@ -4846,7 +4980,8 @@ function applyLightboxTransform() {
   if (lightboxState.scale <= 1.01) { lightboxState.x = 0; lightboxState.y = 0; }
   img.style.transform = `translate3d(${lightboxState.x}px, ${lightboxState.y}px, 0) scale(${lightboxState.scale})`;
   stage.classList.toggle('is-zoomed', lightboxState.scale > 1.01);
-  placeLightboxOverlay();
+  if (lightboxState.dragging) placeLightboxOverlay();
+  else settleLightboxOverlay();
 }
 function setLightboxZoom(nextScale) {
   lightboxState.scale = Math.max(0.5, Math.min(5, Math.round(nextScale * 20) / 20));
@@ -4862,8 +4997,7 @@ function lightboxPicture() {
   return right > left && bottom > top ? { left, right, top, bottom, stage: s } : null;
 }
 // The controls sit inside the picture's top right corner (beside a picture
-// narrower than they are, at its top right, kept inside the stage). The
-// transform's transition ends after this runs: placed again then.
+// narrower than they are, at its top right, kept inside the stage).
 function placeLightboxOverlay() {
   const bar = $('lightbox-overlay'), pic = lightboxPicture();
   if (!bar || !pic) return;
@@ -4876,6 +5010,19 @@ function placeLightboxOverlay() {
   // Kept wholly inside the stage, whatever the picture's pan or zoom.
   bar.style.right = Math.round(Math.min(right, Math.max(0, s.width - w - inset))) + 'px';
   bar.style.top = Math.round(Math.min(top, Math.max(0, s.height - h - inset))) + 'px';
+}
+// Place immediately and again on the next frame so reduced motion (0s
+// transitions, no transitionend) settles on the final picture geometry;
+// normal motion's transitionend/transitioncancel listeners cover the rest.
+function settleLightboxOverlay() {
+  const dlg = $('image-lightbox');
+  if (!dlg?.open) return;
+  placeLightboxOverlay();
+  cancelAnimationFrame(lightboxPlaceFrame);
+  lightboxPlaceFrame = requestAnimationFrame(() => {
+    lightboxPlaceFrame = 0;
+    if (dlg.open) placeLightboxOverlay();
+  });
 }
 function lightboxHover(on) { $('image-lightbox')?.classList.toggle('is-hover', !!on); }
 // A point over the picture or its controls.
@@ -4957,6 +5104,8 @@ let lightboxShare = null;
 // What a closed lightbox keeps: nothing (also called directly by teardown,
 // before the dialog's close event).
 function clearLightbox() {
+  cancelAnimationFrame(lightboxPlaceFrame);
+  lightboxPlaceFrame = 0;
   lightboxWatch?.();
   lightboxWatch = null;
   lightboxFrom = null;
@@ -4982,7 +5131,7 @@ let lightboxOutbox = null;
 function closeGoneOutboxPreview(outbox) {
   if (lightboxOutbox != null && !outbox.some((o) => o.id === lightboxOutbox)) closeLightbox();
 }
-function openImageLightbox({ src, title = 'Image', downloadUrl = null, downloadName = '', external = false, from = null, outbox = null } = {}) {
+export function openImageLightbox({ src, title = 'Image', downloadUrl = null, downloadName = '', external = false, from = null, outbox = null } = {}) {
   const dlg = $('image-lightbox');
   const img = $('lightbox-img');
   const dl = $('lightbox-download');
@@ -5019,7 +5168,7 @@ function openImageLightbox({ src, title = 'Image', downloadUrl = null, downloadN
   // Focus goes back to what opened it when it closes (surfaceClosed).
   if (!dlg.open) { surfaceOpened(dlg, document.activeElement); dlg.showModal(); }
   $('lightbox-close')?.focus();
-  requestAnimationFrame(placeLightboxOverlay);
+  settleLightboxOverlay();
 }
 // Copy: the picture itself, as the context menu's Copy image.
 async function copyLightboxImage() {
@@ -5075,9 +5224,11 @@ async function shareLightbox() {
   // The controls show while a mouse or pen is over the picture.
   dlg.addEventListener('pointermove', (e) => { if (e.pointerType !== 'touch') lightboxHover(overLightboxPicture(e.clientX, e.clientY)); });
   dlg.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') lightboxHover(false); });
-  img.addEventListener('load', placeLightboxOverlay);
+  img.addEventListener('load', settleLightboxOverlay);
   // Once the picture's zoom or the dialog's opening (it scales in) settles.
-  dlg.addEventListener('transitionend', (e) => { if (e.target === img || e.target === dlg) placeLightboxOverlay(); });
+  for (const type of ['transitionend', 'transitioncancel']) {
+    dlg.addEventListener(type, (e) => { if (e.target === img || e.target === dlg) placeLightboxOverlay(); });
+  }
   // The stage and the picture (it settles as it decodes).
   if (typeof ResizeObserver === 'function') {
     const ro = new ResizeObserver(() => { if (dlg.open) placeLightboxOverlay(); });
@@ -5172,7 +5323,9 @@ async function copyText(text, control) {
 // when the channel was opened (the session's NEW divider sits after it);
 // awaitRead: opened before the host's state arrived, which then sets it.
 // pending counts messages that arrived while the reader was scrolled up.
-const feedView = { channel: null, newAfter: null, latest: 0, pending: 0, awaitRead: false };
+const feedView = { channel: null, newAfter: null, latest: 0, pending: 0, awaitRead: false, hydrated: false, locked: false };
+const feedSyncedStores = new WeakSet();
+const MAX_LIVE_ANNOUNCE = 3;
 // The rows the feed draws (rc.3 PERF-01, context-window.mjs FeedWindow).
 const feedWin = new FeedWindow();
 
@@ -5899,6 +6052,7 @@ async function openMessageContext(seq, opener) {
   if (!rows.some((m) => m.seq === seq)) { status('Couldn’t load that message. The server returned an incomplete response.'); return; }
   status('');
   const dialog = $('context-dialog'), list = $('context-list');
+  list.setAttribute('aria-live', 'off');
   $('context-heading').textContent = 'Message in ' + channelLabel(channelById(c));
   dialog.channelId = c;
   dialog.opener = opener;
@@ -7476,7 +7630,34 @@ const FOCUSABLE = 'button, a[href], textarea, input, select, [tabindex]';
 // control in its replacement. `onFocusLost` (the thread pane): when the
 // row holding focus goes (deleted elsewhere), focus moves to the next
 // surviving row, else the previous one, else where onFocusLost says.
-function patchFeed(feed, items, { onFocusLost = null } = {}) {
+// Suppress live-region announcements when populating or redrawing history
+// (sign-in, channel switch, initial sync, scroll/jump, thread open, edits)
+// so screen readers only announce genuinely new incoming messages. Wait two
+// frames so the browser commits the accessibility tree with aria-live="off"
+// before re-enabling polite announcements.
+const quietLogs = new WeakMap();
+function suppressLiveLog(list) {
+  if (!list) return;
+  const prev = quietLogs.get(list);
+  if (prev) {
+    cancelAnimationFrame(prev.f1);
+    cancelAnimationFrame(prev.f2);
+  }
+  const state = { f1: 0, f2: 0 };
+  quietLogs.set(list, state);
+  list.setAttribute('aria-live', 'off');
+  state.f1 = requestAnimationFrame(() => {
+    state.f1 = 0;
+    if (quietLogs.get(list) !== state) return;
+    state.f2 = requestAnimationFrame(() => {
+      state.f2 = 0;
+      if (quietLogs.get(list) !== state) return;
+      quietLogs.delete(list);
+      list.setAttribute('aria-live', 'polite');
+    });
+  });
+}
+export function patchFeed(feed, items, { onFocusLost = null, quiet = false } = {}) {
   // A reaction, sync or edit may rebuild a message while the clip is
   // loading or playing. Retain the same controls and position only for
   // the identical attachment ID and content hash in this same feed.
@@ -7523,6 +7704,7 @@ function patchFeed(feed, items, { onFocusLost = null } = {}) {
     const form = prior?.querySelector('.inline-edit-form');
     if (form) {
       if (prior.feedContent !== it.content) {
+        if (quiet) suppressLiveLog(feed);
         const fresh = redraw(it, prior);
         const target = prior === activeRow && !form.contains(active) ? counterpart(prior, fresh, active) : null;
         patchAround(prior, fresh, form);
@@ -7549,6 +7731,7 @@ function patchFeed(feed, items, { onFocusLost = null } = {}) {
     return fresh;
   });
   const keep = new Set(next);
+  if (quiet && next.some((n) => n.parentNode !== feed)) suppressLiveLog(feed);
   for (const node of [...feed.children]) if (!keep.has(node)) node.remove();
   // Into order without moving a row being edited.
   placeChildren(feed, next, editing);
@@ -7890,10 +8073,12 @@ function drawThreadPane() {
   const me = settings.me.member_id;
   const replies = threadRepliesOf(root.seq);
   const latest = replies.at(-1)?.seq ?? 0;
+  let threadArrived = false;
   if (latest > threadView.latest) {
     // Replies that arrive while the pane is not being read are new.
-    const arrived = replies.some((r) => r.seq > threadView.latest && r.author_id !== me);
-    if (arrived && !threadReadable() && threadView.newAfter == null) threadView.newAfter = threadView.latest;
+    const arrivedCount = replies.filter((r) => r.seq > threadView.latest && r.author_id !== me).length;
+    threadArrived = arrivedCount > 0 && arrivedCount <= MAX_LIVE_ANNOUNCE;
+    if (arrivedCount && !threadReadable() && threadView.newAfter == null) threadView.newAfter = threadView.latest;
     threadView.latest = latest;
   }
   const firstNew = firstNewReply(replies, threadView.newAfter, me);
@@ -7935,7 +8120,8 @@ function drawThreadPane() {
   }
   // A reply deleted elsewhere while focused: the next reply, the one
   // before, else the reply box.
-  patchFeed(list, items, { onFocusLost: () => ($('thread-message').disabled ? $('thread-close') : $('thread-message')).focus({ preventScroll: true }) });
+  const quiet = !threadView.placed || !threadArrived || list.childElementCount === 0;
+  patchFeed(list, items, { quiet, onFocusLost: () => ($('thread-message').disabled ? $('thread-close') : $('thread-message')).focus({ preventScroll: true }) });
   // Place the reader after fitting a restored draft and its toolbar. The
   // narrow touch layout can change the visible list height by a full row.
   gateThreadComposer();
@@ -8650,6 +8836,18 @@ async function renderFeed({ reuse = false } = {}) {
     closeThread({ focus: false });
     return;
   }
+  if (!feedSyncedStores.has(current)) {
+    feedSyncedStores.add(current);
+    current.addEventListener('synced', (e) => {
+      if (store !== current) return;
+      const { channel: c, changed } = e.detail;
+      // An initial catch-up sync with no new rows means the cached rows on
+      // screen are current, so the next live arrival can announce.
+      if (!changed?.size && feedView.channel === c && !sessionLocked && !feedView.locked) {
+        feedView.hydrated = true;
+      }
+    });
+  }
   // Taken before the read: rows drawn from it may index their GIFs. A
   // channel with an event not synced yet (one opened after activity off
   // screen) syncs once; its rows wait in heldGifs until then.
@@ -8724,27 +8922,36 @@ async function renderFeed({ reuse = false } = {}) {
   const unreadAfter = (m, seq) => m.seq > seq && m.author_id !== me && m.kind !== 'join' && !quietRow(m);
   const latest = messages.length ? messages[messages.length - 1].seq : 0;
   const fresh = feedView.channel !== selected.channel_id;
+  // Require a completed server sync for this channel on the current store so
+  // returning readers' post-sign-in catch-up stays quiet.
+  const ready = !history.locked && !history.unsynced && !sessionLocked && !!current.syncedAt?.has(selected.channel_id);
+  const wasHydrated = !fresh && feedView.hydrated && feed.childElementCount > 0;
   const reading = feedReadable();
-  let arrivedHere = false;
+  let arrivedCount = 0;
   if (fresh) {
     // The NEW divider goes after the host's marker (members start with
     // what was posted before they joined read); without its state yet, it
     // goes in when the state arrives (applyReadStates).
     const marker = readMarker(selected.channel_id);
-    Object.assign(feedView, { channel: selected.channel_id, newAfter: marker, latest, pending: 0, awaitRead: marker == null });
+    Object.assign(feedView, { channel: selected.channel_id, newAfter: marker, latest, pending: 0, awaitRead: marker == null, hydrated: ready, locked: !!history.locked });
     fetchTrimmedThreads(selected.channel_id);
-  } else if (latest > feedView.latest) {
-    const arrived = messages.filter((m) => unreadAfter(m, feedView.latest));
-    // A delivered message ends its author's typing line.
-    const typing = typingByChannel.get(selected.channel_id);
-    if (typing && arrived.filter((m) => typing.delete(m.author_id)).length) renderTypingBar();
-    if (arrived.length && (!atEnd || !reading)) {
-      if (!atEnd) feedView.pending += arrived.length;
-      if (feedView.newAfter == null) feedView.newAfter = feedView.latest;
+  } else {
+    if (latest > feedView.latest) {
+      const arrived = messages.filter((m) => unreadAfter(m, feedView.latest));
+      // A delivered message ends its author's typing line.
+      const typing = typingByChannel.get(selected.channel_id);
+      if (typing && arrived.filter((m) => typing.delete(m.author_id)).length) renderTypingBar();
+      if (arrived.length && (!atEnd || !reading)) {
+        if (!atEnd) feedView.pending += arrived.length;
+        if (feedView.newAfter == null) feedView.newAfter = feedView.latest;
+      }
+      arrivedCount = arrived.length;
+      feedView.latest = latest;
     }
-    arrivedHere = arrived.length > 0;
-    feedView.latest = latest;
+    feedView.hydrated = ready;
+    feedView.locked = !!history.locked;
   }
+  const arrivedHere = arrivedCount > 0;
   const firstNew = feedView.newAfter == null ? null : messages.find((m) => unreadAfter(m, feedView.newAfter));
 
   // Rows, each with a key and the signature of what it shows.
@@ -8905,7 +9112,8 @@ async function renderFeed({ reuse = false } = {}) {
     const row = editor.form?.closest('#feed > [data-key]');
     if (row && !feedWin.drawn(row.dataset.key) && !(row.feedMessage != null && drawnIds.has(row.feedMessage))) editor.park();
   }
-  patchFeed(feed, drawn);
+  const liveArrival = wasHydrated && ready && !reuse && !aimed && feedWin.atTail() && arrivedCount > 0 && arrivedCount <= MAX_LIVE_ANNOUNCE;
+  patchFeed(feed, drawn, { quiet: !liveArrival });
   if (!history.locked) reopenEdits(selected.channel_id, history.messages, shownWindow);
   pruneGifs(selected.channel_id, history.locked ? new Set() : new Set(items.map((i) => i.key)));
   syncScrollbar(feed);
@@ -9278,11 +9486,11 @@ async function refreshRoomPreview(current, room) {
 // What a moderator did to this member, in words (rc.4).
 function moderated(ev) {
   const by = members.get(ev.actor_id) || 'A moderator';
-  const room = (id) => settings?.channels?.find((c) => c.channel_id === id)?.name || 'voice';
+  const room = (id, fallback = 'voice') => settings?.channels?.find((c) => c.channel_id === id)?.name || fallback;
   if (ev.action === 'server_muted') status(by + ' muted you in voice. You can’t unmute until a moderator unmutes you.');
   else if (ev.action === 'server_unmuted') status(by + ' unmuted you. You can talk again.');
   else if (ev.action === 'voice_disconnected') status(by + ' disconnected you from ' + room(ev.channel_id) + '.');
-  else if (ev.action === 'voice_moved') status(by + ' moved you to ' + room(ev.target_channel_id) + '.');
+  else if (ev.action === 'voice_moved') status(by + ' moved you to ' + room(ev.target_channel_id, 'another room') + '.');
   if (settings?.me && (ev.action === 'server_muted' || ev.action === 'server_unmuted')) {
     settings.me.server_muted = ev.action === 'server_muted';
     media?.paintControls?.();
@@ -9290,8 +9498,10 @@ function moderated(ev) {
     syncWorkspaceChrome();
   }
   // Moved or disconnected by the host: the call follows (room-media
-  // notices its presence went); a move opens the new room.
-  if (ev.action === 'voice_moved' && Number.isSafeInteger(ev.target_channel_id)) media?.followMove?.(ev.channel_id, ev.target_channel_id);
+  // tracks pending moves until the destination room loads); a move opens the new room.
+  if (ev.action === 'voice_moved' && Number.isSafeInteger(ev.target_channel_id)) {
+    media?.followMove?.(ev.channel_id, ev.target_channel_id, { refreshBaseline: refreshPass });
+  }
   if (ev.action === 'voice_disconnected') media?.followDisconnect?.(ev.channel_id);
 }
 async function startEventLoop(current) {
@@ -9397,9 +9607,9 @@ async function runEventLoop(current, ctrl) {
             current.removed().catch(() => {});
             return;
           }
-          moderated(ev);
           permsStale = true;
           needFullRefresh = true;
+          moderated(ev);
         } else if (ev.kind === 'voice_invite' && ev.target_id === settings?.me?.member_id) {
           checkInvites = true;
         } else if (ev.kind === 'voice_invite_declined') {
@@ -9548,7 +9758,9 @@ function checkAccess(current) {
 }
 const lastPresence = new Map();
 let lastPresenceStore = null;
+let refreshPass = 0;
 async function refreshOnce(current, scope = 'all') {
+  const pass = ++refreshPass;
   const notices = statusStamp;
   const epoch = offlineEpoch;
   const offlineStale = () => {
@@ -9600,7 +9812,8 @@ async function refreshOnce(current, scope = 'all') {
       // for Delete and Pin, and the rest) is read before the new rank is
       // drawn, when this pass didn't read it already.
       const rankNow = directory.members.find((m) => m.member_id === settings.me.member_id)?.rank;
-      if (rankNow && rankNow !== rankWas && !readPerms && mgmt && !current.offlineView) {
+      const needMovePerms = !!media?.pendingMove && channels.some((c) => c.channel_id === media.pendingMove.to && c.accessible) && !mgmt?.state?.channels?.has(media.pendingMove.to);
+      if ((((rankNow && rankNow !== rankWas) && !readPerms) || needMovePerms) && mgmt && !current.offlineView) {
         await retryBusy(() => mgmt.loadPermissions()).catch(() => { permsStale = true; });
         if (current !== store) return;
       }
@@ -9878,7 +10091,9 @@ async function refreshOnce(current, scope = 'all') {
       if (current !== store || !(navigator.onLine || current.offlineView) || outdated() || offlineStale()) return;
       const retainedRooms = [...visibleRooms];
       media.retainRooms(retainedRooms); share.retainRooms(retainedRooms);
-      if (!current.offlineView && navigator.onLine) media.handleOnlineValidated(retainedRooms);
+      if (!current.offlineView && navigator.onLine) {
+        media.handleOnlineValidated(retainedRooms, { authoritative: scope === 'all' && !partial && !refreshAgain, pass });
+      }
       if (lastOnlineMembers.length) drawOnlineMembers(lastOnlineMembers);
       refreshMemberCard();
       if (!reuse) {
@@ -9946,7 +10161,15 @@ function retireUnusedSession(token, pin) {
   // Revoke only the fresh token. Store.signOut would also purge local drafts.
   NoiseOffline.request('account', { op: 'sign_out' }, { token, pin }).catch(() => {});
 }
-async function connect(token, pin, attempt, isCurrent = () => true, guest = null, locked = null) {
+async function connect(
+  token,
+  pin,
+  attempt,
+  isCurrent = () => true,
+  guest = null,
+  locked = null,
+  { remember = 'keep', createdAt = null, expiresAt = null } = {},
+) {
   // Opening the store asks the host who this is first: a busy host is asked
   // again, as the join or sign-in before it was (a guest just admitted
   // otherwise saw "The host is busy" with the join already done).
@@ -9966,6 +10189,7 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
     return;
   }
   let place;
+  let endedMedia = null;
   if (locked) {
     // p is the server pin and member id from whoami. A reused username,
     // cached offline view or superseded session cannot inherit drafts.
@@ -9974,7 +10198,11 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
       retireUnusedSession(token, locked.pin);
       throw Error('This session could not be verified. Try again or use a different account.');
     }
+    endedMedia = { ...lockedMedia };
     place = feedPlace();
+    if (lockedPlace && lockedPlace.channel === place.channel && !lockedPlace.pinned && place.pinned) {
+      place = { ...lockedPlace };
+    }
     place.caret = [$('message').selectionStart, $('message').selectionEnd];
     keepChannelDraft();
     resumePlace.set(current, place);
@@ -10105,6 +10333,12 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
     await refreshing;
     if (store === current && navigator.onLine && !pageHidden) refresh();
   };
+  media.onRequestRefresh = () => {
+    if (store === current && !sessionLocked && navigator.onLine && !pageHidden) {
+      permsStale = true;
+      requestRefresh();
+    }
+  };
   media.setVolumes(settings.prefs);
   media.setNativePlayback(settings.prefs.nativePlayback);
   // Both native media helpers authenticate through the store's session gate.
@@ -10143,7 +10377,7 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   share.ownerName = () => settings?.me?.display_name || '';
   share.announce = message => media.announce(message);
   share.blocked = (id, { quiet = false } = {}) => {
-    const channel = media.call?.channel ?? remoteVoice?.channel_id;
+    const channel = media.call?.channel ?? media.pendingMove?.to ?? remoteVoice?.channel_id;
     if (channel == null || channel === id) return false;
     if (!quiet) status('Share in your call’s channel or leave the call first.');
     return true;
@@ -10151,10 +10385,9 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   share.openRoom = id => media.openRoom?.(id);
   share.bannerParent = () => media.stage;
   media.screenShare = share;
-  try {
-    sessionStorage.setItem(sessionKey, JSON.stringify({ token, pin: current.pin }));
-  } catch {}
-  window.__noiseDesktop?.saveSession?.({ token, pin: current.pin }).catch(() => {});
+  clearSessionExpiry();
+  // Attach all store event listeners synchronously before any async storage
+  // work so a lock, sign-out, or removal from another tab is never missed.
   current.addEventListener('change', () => {
     if (store === current) renderFeed().catch((e) => handleError(e, current));
   });
@@ -10167,7 +10400,7 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   // host's answer comes later) or in another tab.
   current.addEventListener('signedout', (e) => {
     if (store !== current) return;
-    dropSession();
+    dropSession(current.token);
     loginScreen(e.detail?.local ? SIGNING_OUT : 'Signed out in another tab. Sign in again.');
   });
   // A refusal here, not classified yet: gated, without the banner.
@@ -10195,7 +10428,7 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   current.addEventListener('removed', () => {
     if (store !== current) return;
     const last = { token: current.token, pin: current.pin, since: current.eventSeq ?? 0, me: { id: settings?.me?.member_id, server: serverName() } };
-    dropSession();
+    dropSession(current.token);
     loginScreen(REMOVED);
     // No reason yet (another request saw the removal before the event
     // wait): the host still hands this session its kick or ban event.
@@ -10242,6 +10475,71 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
   $('invite-link').value = '';
   setDrawer();
   syncWorkspaceChrome();
+  // Catch a lock or removal broadcast that arrived before listeners attached.
+  if (current.removedNow) {
+    dropSession(current.token);
+    loginScreen(REMOVED);
+    return;
+  }
+  if (current.lockedNow && !current.view) lockSession();
+  let sessionMeta = null;
+  let rememberSaveFailed = false;
+  if (current.view || sessionLocked) {
+    forgetRememberedSession(token).catch(() => {});
+  } else if (!window.__noiseDesktop && !guest) {
+    if (remember === 'save') {
+      try {
+        sessionMeta = await saveRememberedSession({ token, pin: current.pin, expiresAt });
+      } catch {
+        rememberSaveFailed = true;
+        await forgetRememberedSession().catch(() => {});
+        const fallbackNow = Date.now();
+        if (Number.isFinite(expiresAt) && expiresAt > fallbackNow) {
+          sessionMeta = {
+            createdAt: fallbackNow,
+            expiresAt: Math.min(expiresAt, fallbackNow + REMEMBER_SESSION_MS),
+          };
+        }
+      }
+      if (store !== current) {
+        if (!rememberSaveFailed && sessionMeta) forgetRememberedSession(token).catch(() => {});
+        current.close();
+        return;
+      }
+      if (sessionLocked) {
+        if (!rememberSaveFailed && sessionMeta) forgetRememberedSession(token).catch(() => {});
+        sessionMeta = null;
+      }
+    } else if (remember === 'clear') {
+      await forgetRememberedSession().catch(() => {});
+      if (store !== current) {
+        current.close();
+        return;
+      }
+    } else if (expiresAt != null) {
+      sessionMeta = { createdAt, expiresAt };
+    }
+  } else if (remember === 'clear') {
+    await forgetRememberedSession().catch(() => {});
+    if (store !== current) {
+      current.close();
+      return;
+    }
+  }
+  try {
+    const tabPayload = sessionMeta?.expiresAt != null
+      ? { token, pin: current.pin, createdAt: sessionMeta.createdAt, expiresAt: sessionMeta.expiresAt }
+      : { token, pin: current.pin };
+    sessionStorage.setItem(sessionKey, JSON.stringify(tabPayload));
+  } catch {}
+  window.__noiseDesktop?.saveSession?.({ token, pin: current.pin }).catch(() => {});
+  if (sessionMeta?.expiresAt != null && !sessionLocked) {
+    scheduleSessionExpiry(current, sessionMeta.expiresAt);
+  }
+  if (sessionLocked) {
+    renderFeed().catch(() => {});
+    return;
+  }
   // The channels this page opens are remembered (sync order, backfill).
   current.trackOpened();
   // Reopened offline (the host unreachable at start, rc.3 FUNC-01): what
@@ -10259,6 +10557,14 @@ async function connect(token, pin, attempt, isCurrent = () => true, guest = null
       $('message').setSelectionRange(...place.caret);
       if (document.body.dataset.layout !== 'phone') $('message').focus({ preventScroll: true });
     }
+    const resumedNotice = endedMedia ? sessionLockCopy(endedMedia).resumedStatus : '';
+    if (rememberSaveFailed) {
+      status('Couldn’t remember this browser. You’ll need to sign in next time.', { kept: true });
+    } else if (resumedNotice && store === current && !sessionLocked) {
+      status(resumedNotice, { kept: true });
+    }
+  } else if (rememberSaveFailed && store === current && !sessionLocked) {
+    status('Couldn’t remember this browser. You’ll need to sign in next time.', { kept: true });
   }
 }
 // What whoami says of this member and the host: at start, and again when a
@@ -10365,6 +10671,7 @@ function entryMode(guest) {
   $('submit-login').textContent = guest ? 'Continue' : 'Sign in';
   $('entry-mode').textContent = guest ? 'Sign in with an account' : invitePage.link ? 'Back to the invite' : 'Join with an invite';
   $('login-status').textContent = entryBlocked;
+  syncRememberFields();
 }
 $('forgot-password').onclick = () => {
   resetForgotForm();
@@ -10409,7 +10716,7 @@ $('forgot-continue').onclick = async () => {
   $('forgot-continue').disabled = true;
   $('forgot-status').textContent = 'Signing in…';
   try {
-    await connect(pending.token, pending.pin, pending.attempt);
+    await connect(pending.token, pending.pin, pending.attempt, () => true, null, null, { remember: 'clear' });
     resetForgotForm();
   } catch (err) {
     $('forgot-status').textContent = errorMessage(err);
@@ -10563,7 +10870,7 @@ async function joinFromInvite({ link, name, avatar, isCurrent }) {
   pendingRoom = room;
   const forget = () => { if (room != null && pendingRoom === room) pendingRoom = null; };
   try {
-    await connect(joined.token, joined.pin, attempt, isCurrent, joined);
+    await connect(joined.token, joined.pin, attempt, isCurrent, joined, null, { remember: 'clear' });
   } catch (e) {
     if (attempt !== sessionAttempt || !isCurrent()) { forget(); return; }
     rememberJoinedGuest(joined);
@@ -10612,13 +10919,21 @@ $('login').onsubmit = async (e) => {
     invitePage.show(link);
     return;
   }
-  $('entry-server').disabled = $('forgot-password').disabled = $('entry-mode').disabled = $('submit-login').disabled = true;
+  const remember = !!(canRememberBrowserDevice() && $('login-remember').checked);
+  $('entry-server').disabled = $('forgot-password').disabled = $('entry-mode').disabled = $('submit-login').disabled = $('login-remember').disabled = true;
   const attempt = ++sessionAttempt;
   $('login-status').textContent = 'Signing in…';
   try {
     const pin = invitePage.identity?.pin;
-    const signedIn = await passwordSignIn($('username').value.trim(), $('password').value, pin);
-    if (attempt === sessionAttempt) await connect(signedIn.token, pin || signedIn.server_pin, attempt);
+    const signedIn = await passwordSignIn($('username').value.trim(), $('password').value, pin, { remember });
+    if (attempt !== sessionAttempt) {
+      retireUnusedSession(signedIn.token, pin || signedIn.server_pin);
+      return;
+    }
+    await connect(signedIn.token, pin || signedIn.server_pin, attempt, () => true, null, null, {
+      remember: remember ? 'save' : 'clear',
+      expiresAt: remember ? serverExpiryMs(signedIn) : null,
+    });
   } catch (err) {
     if (attempt !== sessionAttempt || inviteKeyChanged(err)) return;
     $('login-status').textContent = errorMessage(err);
@@ -10626,6 +10941,7 @@ $('login').onsubmit = async (e) => {
     $('password').select();
   } finally {
     $('entry-server').disabled = $('forgot-password').disabled = $('entry-mode').disabled = $('submit-login').disabled = false;
+    syncRememberFields();
   }
 };
 // Invite a friend to the server, or to one voice room (header and filmstrip
@@ -11790,7 +12106,9 @@ $('logout').onclick = async () => {
     $('logout').disabled = false;
   }
 };
-window.addEventListener('online', () => refresh());
+window.addEventListener('online', () => {
+  if (!checkSessionExpiry()) refresh();
+});
 window.addEventListener('pagehide', () => {
   pageHidden = true;
   const current = store;
@@ -11802,6 +12120,7 @@ window.addEventListener('pagehide', () => {
   else leave();
 });
 window.addEventListener('pageshow', () => {
+  if (checkSessionExpiry()) return;
   if (pageHidden) { pageHidden = false; refresh(); }
   // Back from the back/forward cache or a sleep: the loop ended while hidden.
   if (store && !eventLoopCancel && navigator.onLine && !sessionLocked && !store.offlineView) startEventLoop(store);
@@ -11852,13 +12171,13 @@ setInterval(() => {
   else refresh();
 }, 20000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && store && navigator.onLine && !sessionLocked && !store.offlineView) {
+  if (!document.hidden && !checkSessionExpiry() && store && navigator.onLine && !sessionLocked && !store.offlineView) {
     refresh();
     if (!eventLoopCancel) startEventLoop(store);
   }
 });
 function updateIdle() {
-  return !pageHidden && !media?.call && !remoteVoice && !share?.active && !media?.watching?.size
+  return !pageHidden && !media?.call && !media?.pendingMove && !remoteVoice && !share?.active && !media?.watching?.size
     && (!store || (voiceStatusKnown && !sessionLocked));
 }
 function resumableCall() {
@@ -11943,23 +12262,59 @@ window.addEventListener('hashchange', readInviteFromLocation);
 if (entryBlocked) {
   $('submit-login').disabled = true;
 } else {
-  let saved;
+  let saved = null;
+  let expiredSession = null;
   try {
-    saved = JSON.parse(sessionStorage.getItem(sessionKey));
-    // Noise for Windows: the sign-in it kept for this server (rc.3 F-11).
-    saved ??= await window.__noiseDesktop?.loadSession?.().catch(() => null);
-    saved ??= rememberedGuest();
+    const rawTab = JSON.parse(sessionStorage.getItem(sessionKey));
+    const tab = normalizeTabSession(rawTab);
+    if (tab.status === 'valid') saved = tab.session;
+    else if (tab.status === 'expired') {
+      expiredSession = tab;
+      sessionStorage.removeItem(sessionKey);
+      await forgetRememberedSession(tab.token).catch(() => {});
+    }
   } catch {}
+  if (!saved) {
+    // Noise for Windows: the sign-in it kept for this server (rc.3 F-11).
+    saved = await window.__noiseDesktop?.loadSession?.().catch(() => null);
+  }
+  if (!saved && !window.__noiseDesktop) {
+    const remembered = await loadRememberedSession().catch(() => ({ status: 'none' }));
+    if (remembered.status === 'valid') saved = remembered.session;
+    else if (remembered.status === 'expired' && !expiredSession) expiredSession = remembered;
+  }
+  if (expiredSession && navigator.onLine) {
+    retireUnusedSession(expiredSession.token, expiredSession.pin);
+  }
+  if (!saved) {
+    try { saved = rememberedGuest(); } catch {}
+  }
+  if (!saved && expiredSession) {
+    $('login-status').textContent = EXPIRED_SESSION_MESSAGE;
+  }
   if (saved?.token && saved?.pin && (invitePin === undefined || invitePin === saved.pin)) {
     $('submit-login').disabled = true;
     const attempt = ++sessionAttempt;
     try {
-      await connect(saved.token, saved.pin, attempt);
+      await connect(saved.token, saved.pin, attempt, () => true, null, null, {
+        remember: 'keep',
+        createdAt: saved.createdAt ?? null,
+        expiresAt: saved.expiresAt ?? null,
+      });
       if (attempt === sessionAttempt && reloadIntent) void resumeAfterUpdate(reloadIntent);
     } catch (e) {
       if (attempt === sessionAttempt) {
-        if (['unauthenticated', 'member_removed', 'session revoked'].includes(e.message)) dropSession(saved.token);
-        loginScreen(e.message === 'member_removed' ? REMOVED : errorMessage(e));
+        if (['unauthenticated', 'member_removed', 'session revoked'].includes(e.message)) {
+          dropSession(saved.token);
+        }
+        const startupMsg = e.message === 'member_removed'
+          ? REMOVED
+          : saved.remembered && e.message === 'unauthenticated'
+            ? (Number.isFinite(saved.expiresAt) && Date.now() >= saved.expiresAt
+              ? EXPIRED_SESSION_MESSAGE
+              : 'Your saved sign-in on this browser ended. Sign in again.')
+            : errorMessage(e);
+        loginScreen(startupMsg);
         if (invitePage.link) invitePage.resume();
       }
     } finally {

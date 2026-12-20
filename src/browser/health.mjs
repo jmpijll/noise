@@ -414,6 +414,7 @@ function diagnostics(video, now, admission, live) {
     ['Watch frames shed (events)', `${m.shed_frames} (${m.shed_events})`],
     ['Drops (pub q / in-flight / relay read / full / deliv / watch q / gaps)',
       `${m.publish_queue_drops} / ${m.publish_in_flight_drops} / ${m.relay_read_drops} / ${m.relay_full_drops} / ${m.relay_delivery_drops} / ${m.watch_queue_drops} / ${m.watch_order_gaps}`],
+    ['Deliveries without acknowledgement', `${m.relay_unconfirmed_deliveries ?? '—'}`],
     ['PLIs (sent / coalesced / watch req)', `${m.publish_plis_sent} / ${m.publish_plis_coalesced} / ${m.watch_keyframe_requests}`],
   ] : [];
   const peaks = relayQueuePeaks(video.watch_samples, now);

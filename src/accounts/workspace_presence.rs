@@ -254,6 +254,16 @@ pub(crate) fn heartbeat_at(
     let elsewhere = other.filter(|o| !evicted_other && o.mode.as_deref() != Some("connecting")).map(|o| json!({
         "channel_id": o.channel, "id": o.id, "mode": o.mode.as_deref().unwrap_or("listen"),
     }));
+    // When a moderator moved this same client's voice lease to another room
+    // before the move event arrived, tell the renewing client the new room so
+    // it follows immediately without sending an intermediate empty heartbeat.
+    let moved_to = (superseded && mine)
+        .then(|| {
+            let renew_id = voice.and_then(|v| v.renew.as_deref())?;
+            let o = owner.as_ref()?;
+            (o.id == renew_id && Some(o.channel) != channel).then_some(o.channel)
+        })
+        .flatten();
 
     if !superseded {
         // A member keeps one room-session start while any unexpired lease or
@@ -338,6 +348,7 @@ pub(crate) fn heartbeat_at(
         "evicted_other": evicted_other,
         "voice_id": voice_id,
         "voice_elsewhere": elsewhere,
+        "voice_moved_to": moved_to,
         "voice_changed": changed,
     }))
 }
@@ -2256,6 +2267,109 @@ mod tests {
         eprintln!(
             "10,000 occupied rooms: single_room_seek={single_elapsed:?}, all_rooms_db={db_elapsed:?}, steady_tick(db+reconcile)={tick_elapsed:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn renewal_after_moderator_move_reports_voice_moved_to_without_clearing_lease() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        accounts::schema(&db)?;
+        db.execute_batch(
+            "INSERT INTO members(id,display_name,rank,joined_at) VALUES (10,'Owner','owner',0),(11,'Viewer','member',0);
+             INSERT INTO channels(id,name,kind,private) VALUES (20,'Studio','voice',0);",
+        )?;
+        let owner = "o".repeat(48);
+        let viewer = "v".repeat(48);
+        db.execute("INSERT INTO sessions VALUES (?1,10,0)", [hash(SESSION, &owner)])?;
+        db.execute("INSERT INTO sessions VALUES (?1,11,0)", [hash(SESSION, &viewer)])?;
+
+        // Viewer claims GENERAL_VOICE (2) with a voice_id.
+        let claim = accounts::execute(
+            &mut db,
+            Some(&viewer),
+            accounts::Command::OnlineMembers {
+                client_id: "tab-1".into(),
+                voice_channel: Some(accounts::GENERAL_VOICE),
+                takeover: Some(false),
+                voice: Some(accounts::VoiceUpdate {
+                    mode: "mic".into(),
+                    connecting: false,
+                    transfer_from: None,
+                    renew: None,
+                }),
+            },
+        )?;
+        let vid = claim["voice_id"].as_str().expect("voice_id").to_string();
+
+        // Owner moves Viewer from GENERAL_VOICE (2) to Studio (20).
+        let moved = accounts::execute(
+            &mut db,
+            Some(&owner),
+            accounts::Command::MoveVoiceMember {
+                member_id: 11,
+                channel_id: 20,
+            },
+        )?;
+        assert_eq!(moved["moved"], true);
+
+        // Stale renewal for GENERAL_VOICE (2) returns superseded + voice_moved_to: 20
+        // and leaves the moved lease in room 20 intact.
+        let stale_renew = accounts::execute(
+            &mut db,
+            Some(&viewer),
+            accounts::Command::OnlineMembers {
+                client_id: "tab-1".into(),
+                voice_channel: Some(accounts::GENERAL_VOICE),
+                takeover: Some(false),
+                voice: Some(accounts::VoiceUpdate {
+                    mode: "mic".into(),
+                    connecting: false,
+                    transfer_from: None,
+                    renew: Some(vid.clone()),
+                }),
+            },
+        )?;
+        assert_eq!(stale_renew["superseded"], true);
+        assert_eq!(stale_renew["voice_moved_to"], 20);
+        assert_eq!(order(&db, 20)?, vec![11]);
+
+        // After another client takes over, the old client's renewal reports
+        // voice_moved_to: null (it is voice_elsewhere instead).
+        let takeover = accounts::execute(
+            &mut db,
+            Some(&viewer),
+            accounts::Command::OnlineMembers {
+                client_id: "tab-2".into(),
+                voice_channel: Some(20),
+                takeover: Some(false),
+                voice: Some(accounts::VoiceUpdate {
+                    mode: "mic".into(),
+                    connecting: false,
+                    transfer_from: Some(vid.clone()),
+                    renew: None,
+                }),
+            },
+        )?;
+        assert_eq!(takeover["superseded"], false);
+
+        let evicted_renew = accounts::execute(
+            &mut db,
+            Some(&viewer),
+            accounts::Command::OnlineMembers {
+                client_id: "tab-1".into(),
+                voice_channel: Some(accounts::GENERAL_VOICE),
+                takeover: Some(false),
+                voice: Some(accounts::VoiceUpdate {
+                    mode: "mic".into(),
+                    connecting: false,
+                    transfer_from: None,
+                    renew: Some(vid),
+                }),
+            },
+        )?;
+        assert_eq!(evicted_renew["superseded"], true);
+        assert!(evicted_renew["voice_moved_to"].is_null());
+        assert_eq!(evicted_renew["voice_elsewhere"]["channel_id"], 20);
         Ok(())
     }
 }

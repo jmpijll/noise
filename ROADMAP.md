@@ -48,14 +48,24 @@ Status is per work package (WP). A ticked item is built and has passed review.
 - [x] Room previews and streaming v1 on by default on every host; set `NOISE_VOICE_PREVIEW=0` or `NOISE_STREAMING_V1=0` to turn one off
 - [x] Lower other apps while people talk, in the Windows app
 
+### Pre-stable release gate (RC17 → v2.0.0)
+
+Checks brought forward from post-2.0 and required before promoting stable `v2.0.0`:
+
+- [ ] **Windows real-hardware pass**: install and upgrade RC16 to RC17 on Windows, verify tray-close and microphone state during an active call, switch game capture and audio sources mid-stream, exercise two remote streams plus self-share, and verify HDR and multi-monitor fullscreen where advertised
+- [ ] **Phone real-device pass**: test the real on-screen keyboard, rotation, blocked microphone state and recovery on iPhone and Android
+- [ ] **Screen-reader verification**: have NVDA and VoiceOver users check channel chat logs (`role="log"` / `aria-live="polite"`) so changing channels or signing in does not repeat history
+- [ ] **Shaped-network media and Linux image pass**: exercise a Windows sender to native and browser viewers over shaped RTT links (20, 50, 80 and 120 ms) with periodic large keyframes and simultaneous voice, and run the full browser rooms suite against the rebuilt candidate Linux image
+- [ ] **Operator upgrade, restore and rollback rehearsal**: run an isolated 2.0 Compose stack alongside a pinned 1.x server, rehearse a populated RC16 → candidate backup, restore and rollback using `-p noise-rehearsal` and `noise-rehearsal:rollback` verifying owner login, role visibility, chat, attachments and voice after restart, and verify both the Windows 2.0 → 1.x uninstall/reinstall return path and the 1.x server checkout/restart return path
+- [ ] **GitHub `production` environment & gated promotion verification**: configure the `production` GitHub Environment with required reviewers, Prevent self-review enabled, deployment tags restricted to `v*`, and `NOISE_PRODUCTION_GATE=enabled`; verify `.github/workflows/server-image.yml` tag immutability and `.github/workflows/promote-latest.yml` fail-closed behavior in GitHub Actions
+- [ ] **Stable v2.0.0 artifacts and gated cutover**: generate and inspect `docs/releases/v2.0.0.json` and `docs/releases/v2.0.0.png`, align tag, image, setup links, MSI version, update manifest and package versions, confirm tag-push CI jobs pass on the exact tagged revision, publish the GitHub release with `--latest=false`, and obtain explicit operator approval via **Promote stable server image** before moving `ghcr.io/jmpijll/noise:latest` and GitHub `/releases/latest`
+
 ## Next
 
 After v2.0.0, in no fixed order:
 
-- Hand checks of the Windows app on real hardware: the Go live picker, audio across source changes, HDR, and fullscreen across monitors.
-- A rebuilt Linux image with the full browser rooms test.
 - Settings and sharing polish: segmented choices for the streaming options, clearer recovery when an audio device disappears, and turning on audio after a video-only browser share.
-- Phone edge cases: tablets resized to a short window, on-screen keyboard timing, and zoomed soundboard buttons.
+- Phone edge cases: tablets resized to a short window and zoomed soundboard buttons.
 - Steadier tests: event-driven waits in the suites that still time out under load.
 
 ## v1.4.4 — Released

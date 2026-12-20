@@ -1,7 +1,14 @@
+# Existing 2.x deployments keep the default project ("noise"), named volume
+# ("noise_state") and host ports (47990/47991/47992).
+# Operators running a pinned 1.x server on the same host (or an isolated
+# upgrade/rollback rehearsal) must keep 1.x untouched and set
+# COMPOSE_PROJECT_NAME (e.g. noise2, which creates a separate noise2_state
+# volume) or a fresh bind path in NOISE_STATE_STORE, plus distinct host ports
+# via NOISE_NATIVE_PORT, NOISE_RTC_PORT and NOISE_WEB_PORT.
 name: noise
 services:
   server:
-    image: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.16}
+    image: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.17}
     build:
       context: .
       target: relay
@@ -15,9 +22,9 @@ services:
       - ${NOISE_STATE_STORE:-state}:/data
       - ${NOISE_DOWNLOADS:-./downloads}:/downloads:ro
     ports:
-      - "47990:47990/udp"
-      - "47991:47991/udp"
-      - "${NOISE_WEB_BIND_IP:-127.0.0.1}:47992:8080/tcp"
+      - "${NOISE_NATIVE_PORT:-47990}:47990/udp"
+      - "${NOISE_RTC_PORT:-47991}:47991/udp"
+      - "${NOISE_WEB_BIND_IP:-127.0.0.1}:${NOISE_WEB_PORT:-47992}:8080/tcp"
     environment:
       NOISE_NATIVE_TRANSPORT: udp
       NOISE_WEB_HTTP_ADDR: 0.0.0.0:8080
@@ -47,7 +54,7 @@ services:
       # NOISE_DEPLOYMENT in your env file if you use another one.
       NOISE_DEPLOYMENT: ${NOISE_DEPLOYMENT:-compose:server:../host.env}
       # The image this container runs: the same expression as image: above.
-      NOISE_IMAGE_REF: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.16}
+      NOISE_IMAGE_REF: ${NOISE_IMAGE:-ghcr.io/jmpijll/noise:2.0.0-rc.17}
       # The public host:port of the native transport (the address in your
       # invites), when it is not the HTTPS origin's host name on 47990. A
       # member's reachability test probes this endpoint.

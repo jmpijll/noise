@@ -1,0 +1,232 @@
+name: Promote stable server image
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Stable release tag to promote (vX.Y.Z; must match the dispatched tag ref; never an RC)
+        required: true
+        type: string
+      image_digest:
+        description: Published manifest digest (sha256:...) of the versioned server image
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-latest
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    # Restrict dispatch strictly to the matching stable tag ref (no branch dispatches).
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/tags/{0}', inputs.release_tag)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    outputs:
+      image: ${{ steps.check.outputs.image }}
+      version: ${{ steps.check.outputs.version }}
+      digest: ${{ steps.check.outputs.digest }}
+      commit_sha: ${{ steps.check.outputs.commit_sha }}
+      release_id: ${{ steps.check.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.release_tag }}
+          persist-credentials: false
+
+      - name: Validate stable tag, release artifacts, tag-push CI, and image digest
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          set -euo pipefail
+          # Report errors to stderr so command substitutions never swallow ::error:: annotations.
+          fail() { echo "::error::$1" >&2; exit 1; }
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          # 1. Strict stable tag and immutable digest.
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Only stable vX.Y.Z tags can be promoted. Refusing '$RELEASE_TAG'."
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "image_digest must match sha256:<64 hex chars>."
+          version="${RELEASE_TAG#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          # 2. Resolve tag commit SHA and confirm checkout matches.
+          ref_json="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")"
+          obj_type="$(jq -r '.object.type' <<<"$ref_json")"
+          obj_sha="$(jq -r '.object.sha' <<<"$ref_json")"
+          if [[ "$obj_type" == "tag" ]]; then
+            commit_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$obj_sha" --jq '.object.sha')"
+          elif [[ "$obj_type" == "commit" ]]; then
+            commit_sha="$obj_sha"
+          else
+            fail "Unsupported tag object type '$obj_type'."
+          fi
+          [[ "$commit_sha" =~ ^[0-9a-f]{40}$ ]] || fail "Resolved invalid commit SHA '$commit_sha' for $RELEASE_TAG."
+          [[ "$(git rev-parse HEAD)" == "$commit_sha" ]] || fail "Checkout HEAD does not match $RELEASE_TAG ($commit_sha)."
+
+          # 3. Verify tagged tree version and link alignment.
+          setup_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/Noise-Setup.exe"
+          grep -Eq "^version = \"$version\"$" Cargo.toml || fail "Cargo.toml version does not match $version."
+          grep -Eq '^desktop_prerelease = ""$' Cargo.toml || fail "Cargo.toml desktop_prerelease must be empty for a stable release."
+          [[ "$(grep -Fc "$image:$version" compose.yaml)" -eq 2 ]] || fail "compose.yaml default image / NOISE_IMAGE_REF must match $image:$version."
+          grep -Fq "WINDOWS_SETUP_RELEASE = '$setup_url';" src/browser/settings.mjs || fail "WINDOWS_SETUP_RELEASE does not match $setup_url."
+          [[ "$(grep -Fc "$setup_url" src/browser/index.html)" -eq 2 ]] || fail "src/browser/index.html fallback links must match $setup_url."
+          grep -Fq "$setup_url" scripts/test-rc10-ui.mjs || fail "scripts/test-rc10-ui.mjs does not assert $setup_url."
+          test -s "docs/releases/$RELEASE_TAG.png" || fail "Tagged docs/releases/$RELEASE_TAG.png is missing or empty."
+
+          # 4. Require a published, non-draft, non-prerelease GitHub release created with --latest=false.
+          rel_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")"
+          release_id="$(jq -r --arg tag "$RELEASE_TAG" '
+            if .tag_name == $tag and .draft == false and .prerelease == false then .id else empty end
+          ' <<<"$rel_json")"
+          [[ -n "$release_id" ]] || fail "GitHub release $RELEASE_TAG must be published, non-draft, and non-prerelease."
+
+          latest_status=0
+          latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>"$work/latest.err")" || latest_status=$?
+          if [[ "$latest_status" -ne 0 ]]; then
+            if grep -Eqi '(HTTP 404|Not Found)' "$work/latest.err"; then
+              latest_tag=""
+            else
+              cat "$work/latest.err" >&2
+              fail "Failed to query GitHub /releases/latest (exit $latest_status); failing closed."
+            fi
+          fi
+          [[ "$latest_tag" != "$RELEASE_TAG" ]] || fail "Release $RELEASE_TAG is already marked Latest; publish with --latest=false so 1.x updaters do not see 2.0 before approval."
+
+          # 5. Verify required release assets, SHA256SUMS.txt (LF or CRLF), artwork match, and MSI ProductVersion.
+          jq -e --arg png "$RELEASE_TAG.png" '
+            ["Noise-Setup.exe", "Noise-Windows-x64.msi", "Noise-Windows-x64.zip", "THIRD-PARTY-NOTICES.txt", "SHA256SUMS.txt", $png] - [.assets[].name] | length == 0
+          ' <<<"$rel_json" >/dev/null || fail "Release $RELEASE_TAG is missing required assets (Noise-Setup.exe, Noise-Windows-x64.msi, Noise-Windows-x64.zip, THIRD-PARTY-NOTICES.txt, SHA256SUMS.txt, $RELEASE_TAG.png)."
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$work" \
+            -p "Noise-Setup.exe" -p "Noise-Windows-x64.msi" -p "Noise-Windows-x64.zip" \
+            -p "THIRD-PARTY-NOTICES.txt" -p "SHA256SUMS.txt" -p "$RELEASE_TAG.png"
+          cmp -s "docs/releases/$RELEASE_TAG.png" "$work/$RELEASE_TAG.png" || fail "Release $RELEASE_TAG.png differs from tagged docs/releases/$RELEASE_TAG.png."
+          tr -d '\r' < "$work/SHA256SUMS.txt" > "$work/SHA256SUMS.norm"
+          for asset in "Noise-Setup.exe" "Noise-Windows-x64.msi" "Noise-Windows-x64.zip" "THIRD-PARTY-NOTICES.txt" "SHA256SUMS.txt" "$RELEASE_TAG.png"; do
+            sum="$(sha256sum "$work/$asset" | awk '{print $1}')"
+            api_digest="$(jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .digest // empty' <<<"$rel_json")"
+            [[ -z "$api_digest" || "$api_digest" == "sha256:$sum" ]] || fail "Asset digest mismatch for $asset."
+            if [[ "$asset" != "SHA256SUMS.txt" && "$asset" != "$RELEASE_TAG.png" ]]; then
+              [[ "$(grep -Ec "  ${asset//./\\.}$" "$work/SHA256SUMS.norm")" -eq 1 ]] || fail "SHA256SUMS.txt must contain exactly one entry for $asset."
+              grep -Fxq "$sum  $asset" "$work/SHA256SUMS.norm" || fail "SHA256SUMS.txt does not match $asset ($sum)."
+            fi
+          done
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y msitools >/dev/null
+          msi_ver="$(msiinfo export "$work/Noise-Windows-x64.msi" Property | tr -d '\r' | awk -F'\t' '$1=="ProductVersion"{print $2}')"
+          [[ "$msi_ver" == "$version.1000" ]] || fail "MSI ProductVersion is '$msi_ver', expected '$version.1000'."
+
+          # 6. Require tag-push Tests (linux, windows, concurrency) and Publish server image (publish) on commit_sha.
+          check_workflow() {
+            local wf="$1" req_jobs="$2"
+            local runs run_id jobs
+            runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?head_sha=$commit_sha&event=push&per_page=100")"
+            if jq -e --arg sha "$commit_sha" --arg tag "$RELEASE_TAG" '
+              [.workflow_runs[] | select(.head_sha == $sha and .event == "push" and .head_branch == $tag and (.status != "completed"))] | length > 0
+            ' <<<"$runs" >/dev/null; then
+              fail "$wf still has an incomplete tag-push run for $RELEASE_TAG ($commit_sha)."
+            fi
+            run_id="$(jq -r --arg sha "$commit_sha" --arg tag "$RELEASE_TAG" '
+              [.workflow_runs[] | select(.head_sha == $sha and .event == "push" and .head_branch == $tag)] | sort_by(.run_number) | last |
+              if . != null and .status == "completed" and .conclusion == "success" then .id else empty end
+            ' <<<"$runs")"
+            [[ -n "$run_id" ]] || fail "Latest tag-push run of $wf for $RELEASE_TAG ($commit_sha) is missing or did not succeed."
+            jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100")"
+            jq -e --argjson req "$req_jobs" '
+              (.jobs | length > 0) and
+              ($req - [.jobs[].name] | length == 0) and
+              all(.jobs[]; .status == "completed" and .conclusion == "success")
+            ' <<<"$jobs" >/dev/null || fail "$wf run $run_id did not pass all required jobs ($req_jobs)."
+            echo "$run_id"
+          }
+          test_run_id="$(check_workflow "test.yml" '["linux","windows","concurrency"]')"
+          img_run_id="$(check_workflow "server-image.yml" '["publish"]')"
+
+          # 7. Verify GHCR manifest digest and OCI labels on the exact digest.
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          actual_digest="$(docker buildx imagetools inspect "$image:$version" --format '{{.Manifest.Digest}}')"
+          [[ "$actual_digest" == "$IMAGE_DIGEST" ]] || fail "Digest mismatch for $image:$version: expected $IMAGE_DIGEST, got $actual_digest."
+          docker pull "$image@$IMAGE_DIGEST"
+          labels_json="$(docker image inspect "$image@$IMAGE_DIGEST" --format '{{json .Config.Labels}}')"
+          jq -e --arg ver "$version" --arg rev "$commit_sha" --arg src "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" '
+            .["org.opencontainers.image.version"] == $ver and
+            .["org.opencontainers.image.revision"] == $rev and
+            .["org.opencontainers.image.source"] == $src
+          ' <<<"$labels_json" >/dev/null || fail "OCI labels on $image@$IMAGE_DIGEST do not match $version / $commit_sha."
+
+          {
+            echo "image=$image"
+            echo "version=$version"
+            echo "digest=$IMAGE_DIGEST"
+            echo "commit_sha=$commit_sha"
+            echo "release_id=$release_id"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Promotion preflight passed"
+            echo ""
+            echo "- Release tag: \`$RELEASE_TAG\` (release id \`$release_id\`, not yet Latest)"
+            echo "- Revision: \`$commit_sha\`"
+            echo "- Tag-push CI: Tests \`$test_run_id\`, Publish server image \`$img_run_id\`"
+            echo "- Verified MSI: \`$version.1000\` · Image: \`$image:$version\` (\`$IMAGE_DIGEST\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promote:
+    needs: verify
+    # Prerequisite: configure the `production` GitHub Environment with required
+    # reviewers, prevent self-review, tag deployment policy `v*`, and the
+    # environment variable NOISE_PRODUCTION_GATE=enabled (fails closed if absent).
+    environment: production
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Enforce production gate, promote latest image, and mark GitHub release Latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCTION_GATE: ${{ vars.NOISE_PRODUCTION_GATE }}
+          IMAGE: ${{ needs.verify.outputs.image }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+          COMMIT_SHA: ${{ needs.verify.outputs.commit_sha }}
+          RELEASE_ID: ${{ needs.verify.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1" >&2; exit 1; }
+
+          [[ "$PRODUCTION_GATE" == "enabled" ]] || fail "Refusing unattended promotion: set environment variable NOISE_PRODUCTION_GATE=enabled on the protected 'production' environment (with required reviewers, self-review blocked, and v* tag deployment policy)."
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid version '$VERSION'."
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Invalid digest '$DIGEST'."
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || fail "Invalid release id '$RELEASE_ID'."
+
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          current_digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+          [[ "$current_digest" == "$DIGEST" ]] || fail "$IMAGE:$VERSION moved from $DIGEST to $current_digest."
+
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          promoted_digest="$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}')"
+          [[ "$promoted_digest" == "$DIGEST" ]] || fail "Promoted $IMAGE:latest digest ($promoted_digest) != $DIGEST."
+
+          # Cut over GitHub /releases/latest only after approval and image promotion succeed.
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -f make_latest=true >/dev/null
+
+          {
+            echo "## Promoted stable release"
+            echo ""
+            echo "- Container: \`$IMAGE:latest\` -> \`$IMAGE@$DIGEST\` (\`$VERSION\`, \`$COMMIT_SHA\`)"
+            echo "- GitHub Release: \`v$VERSION\` (id \`$RELEASE_ID\`) marked Latest"
+          } >> "$GITHUB_STEP_SUMMARY"

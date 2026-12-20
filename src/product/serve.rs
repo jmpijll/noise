@@ -635,32 +635,48 @@ pub(super) async fn serve_until_with_hooks(
                 let mut publish = maint_product.commit_publisher();
                 let hook = maint_product.presence_hooks.history_hook.clone();
                 let patient = manual || busy_skips >= MAINT_SKIPS;
+                let maint_prod = maint_product.clone();
                 let work = move |db: &mut Db| {
-                    history::maintain_hooked(db, hook.as_deref(), &mut publish)
+                    let report = history::maintain_hooked(db, hook.as_deref(), &mut publish)?;
+                    let pruned = accounts::prune_expired_sessions(db)?;
+                    let closed = maint_prod.close_unauthorized_live_peers(db);
+                    Ok((report, pruned, closed))
                 };
                 let result = if patient {
                     maint_product.with_write_db_patient(DB_BUSY_WAIT, work).await
                 } else {
                     maint_product.with_write_db_try(DB_BUSY_WAIT, work).await
                 };
-                maint_product
-                    .presence_hooks
-                    .maintenance_runs
-                    .fetch_add(1, Ordering::AcqRel);
                 match result {
-                    Ok(report) => {
+                    Ok((report, pruned, closed)) => {
                         busy_skips = 0;
+                        if pruned > 0 || closed > 0 {
+                            if let Some(state) = &maint_product.preview {
+                                state.access_changed();
+                            }
+                            maint_product.sync_presence_all().await;
+                        }
                         if report.storage_warning && !was_low {
                             eprintln!("Host storage is approaching its payload quota");
                         }
                         was_low = report.storage_warning;
                     }
-                    Err(error) if error.to_string() == "server stopping" => break,
+                    Err(error) if error.to_string() == "server stopping" => {
+                        maint_product
+                            .presence_hooks
+                            .maintenance_runs
+                            .fetch_add(1, Ordering::AcqRel);
+                        break;
+                    }
                     Err(_) => {
                         busy_skips = busy_skips.saturating_add(1);
                         eprintln!("Host storage maintenance deferred");
                     }
                 }
+                maint_product
+                    .presence_hooks
+                    .maintenance_runs
+                    .fetch_add(1, Ordering::AcqRel);
             }
         });
     }

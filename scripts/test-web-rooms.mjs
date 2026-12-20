@@ -469,8 +469,9 @@ async function exerciseMedia(a, b, c) {
     return await c.evaluate("document.querySelectorAll('.media-tile video').length===1");
   });
 }
-async function startContainer(settingsOnly) {
-  host = new ContainerHost(process.argv[settingsOnly ? 3 : 2] || 'noise-relay:client-rc');
+async function startContainer() {
+  const image = process.argv.slice(2).find((arg, i, arr) => !arg.startsWith('--') && arr[i - 1] !== '--binary');
+  host = new ContainerHost(image || 'noise-relay:client-rc');
   const rtcIp = pickLocalRtcIp(),
     webPort = await pickFreeTcpPort(),
     rtcPort = await pickFreeUdpPort(rtcIp);
@@ -496,8 +497,111 @@ async function startContainer(settingsOnly) {
   return { base, pin, bootstrap };
 }
 
+async function exerciseModeratorMove(a, c) {
+  await stubDevices(a, '#c84b31', false);
+  await stubDevices(c, '#2563eb', false);
+  await c.evaluate(`(() => {
+    window.__moveHeartbeats = [];
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (url, opts) => {
+      if (url === '/api/v1/request' && typeof opts?.body === 'string') {
+        try {
+          const parsed = JSON.parse(opts.body);
+          if (parsed?.request?.area === 'account' && parsed?.request?.command?.op === 'online_members') {
+            window.__moveHeartbeats.push({
+              voice_channel: parsed.request.command.voice_channel ?? null,
+              voice: parsed.request.command.voice ? { ...parsed.request.command.voice } : null,
+            });
+          }
+        } catch {}
+      }
+      return origFetch(url, opts);
+    };
+  })()`);
+  const ownerApi = async (area, command) => a.evaluate(`(async () => {
+    const sess = JSON.parse(sessionStorage.getItem('noise.web.session.v1') || '{}');
+    const r = await fetch('/api/v1/request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(sess.pin ? { 'X-Noise-Server-Pin': sess.pin } : {}) },
+      body: JSON.stringify({ session: sess.token, request: { area: ${JSON.stringify(area)}, command: ${JSON.stringify(command)} } }),
+    });
+    const d = await r.json();
+    if (!d.ok) throw Error(d.error || 'request_failed');
+    return d.result;
+  })()`);
+  const readHeartbeats = () => c.evaluate('window.__moveHeartbeats.slice()');
+  const clearHeartbeats = () => c.evaluate('window.__moveHeartbeats.length = 0');
+
+  await joinVoice(a);
+  await joinVoice(c);
+  const { members } = await ownerApi('account', { op: 'list_members' });
+  const viewer = members.find((m) => m.display_name === 'Viewer');
+  assert.ok(viewer, 'Viewer member found');
+
+  // 1. Immediate move to a brand-new public voice room before destination reaches Viewer.
+  await clearHeartbeats();
+  const { channel_id: instantId } = await ownerApi('account', { op: 'create_channel', name: 'Instant Move', kind: 'voice', private: false });
+  const moved1 = await ownerApi('account', { op: 'move_voice_member', member_id: viewer.member_id, channel_id: instantId });
+  assert.equal(moved1.moved, true);
+  await waitFor(c, 'Viewer connected in Instant Move', "document.querySelector('#voice-dock')?.textContent.includes('Voice connected') && document.querySelector('#voice-dock')?.textContent.includes('Instant Move')");
+  const hbs1 = await readHeartbeats();
+  assert.equal(hbs1.some((h) => h.voice_channel === null), false, `immediate move sent empty leave heartbeat: ${JSON.stringify(hbs1)}`);
+  assert.ok(hbs1.some((h) => h.voice_channel === instantId && h.voice?.mode === 'mic'), `immediate move did not claim mic: ${JSON.stringify(hbs1)}`);
+  await until('server lists Viewer with live mic in Instant Move', async () => {
+    const p = await ownerApi('presence', { channel: instantId });
+    return (p.voice_members || p.members || []).includes(viewer.member_id) &&
+      (p.tracks || []).some((t) => t.member_id === viewer.member_id && t.kind === 'audio' && t.audio_kind === 'microphone');
+  }, 15000);
+
+  // 2. Immediate move preserving muted microphone.
+  await click(c, '[data-action=dock-mute]');
+  await waitFor(c, 'Viewer muted', "document.querySelector('[data-action=dock-mute]')?.getAttribute('aria-pressed') === 'true'");
+  await clearHeartbeats();
+  const { channel_id: mutedId } = await ownerApi('account', { op: 'create_channel', name: 'Muted Move', kind: 'voice', private: false });
+  const moved2 = await ownerApi('account', { op: 'move_voice_member', member_id: viewer.member_id, channel_id: mutedId });
+  assert.equal(moved2.moved, true);
+  await waitFor(c, 'Viewer connected muted in Muted Move', "document.querySelector('#voice-dock')?.textContent.includes('Voice connected') && document.querySelector('#voice-dock')?.textContent.includes('Muted Move')");
+  assert.equal(await c.evaluate("document.querySelector('[data-action=dock-mute]')?.getAttribute('aria-pressed')"), 'true');
+  const hbs2 = await readHeartbeats();
+  assert.equal(hbs2.some((h) => h.voice_channel === null), false, `muted immediate move sent empty leave heartbeat: ${JSON.stringify(hbs2)}`);
+  assert.ok(hbs2.some((h) => h.voice_channel === mutedId && h.voice?.mode === 'muted'), `muted move did not claim muted: ${JSON.stringify(hbs2)}`);
+
+  // 3. Delayed move (destination visible on Viewer + 1.5 s control case).
+  const { channel_id: delayedId } = await ownerApi('account', { op: 'create_channel', name: 'Delayed Move', kind: 'voice', private: false });
+  await waitFor(c, 'Delayed Move visible on Viewer', `!!document.querySelector('#voice-room-${delayedId}')`);
+  await delay(1500);
+  await clearHeartbeats();
+  const moved3 = await ownerApi('account', { op: 'move_voice_member', member_id: viewer.member_id, channel_id: delayedId });
+  assert.equal(moved3.moved, true);
+  await waitFor(c, 'Viewer connected in Delayed Move', "document.querySelector('#voice-dock')?.textContent.includes('Voice connected') && document.querySelector('#voice-dock')?.textContent.includes('Delayed Move')");
+  assert.equal(await c.evaluate("document.querySelector('[data-action=dock-mute]')?.getAttribute('aria-pressed')"), 'true');
+  const hbs3 = await readHeartbeats();
+  assert.equal(hbs3.some((h) => h.voice_channel === null), false, `delayed move sent empty leave heartbeat: ${JSON.stringify(hbs3)}`);
+
+  // 4. Immediate move preserving Listen-only without opening microphone.
+  await click(c, '[data-action=dock-leave]');
+  await waitFor(c, 'Viewer left voice', "!document.querySelector('#voice-dock')?.textContent.includes('Voice connected')");
+  await roomClick(c, '[data-action=join-voice]');
+  await waitFor(c, 'listen join prompt', "document.querySelector('.join-prompt')?.checkVisibility()");
+  await click(c, '.join-options [data-option="2"]');
+  await click(c, '.join-actions button:last-child');
+  await waitFor(c, 'Viewer listening', "document.querySelector('#voice-dock')?.textContent.includes('Listening only')");
+  const micBefore = await c.evaluate('testMedia.micRequests');
+  await clearHeartbeats();
+  const { channel_id: listenId } = await ownerApi('account', { op: 'create_channel', name: 'Listen Move', kind: 'voice', private: false });
+  const moved4 = await ownerApi('account', { op: 'move_voice_member', member_id: viewer.member_id, channel_id: listenId });
+  assert.equal(moved4.moved, true);
+  await waitFor(c, 'Viewer listening in Listen Move', "document.querySelector('#voice-dock')?.textContent.includes('Listening only') && document.querySelector('#voice-dock')?.textContent.includes('Listen Move')");
+  assert.equal(await c.evaluate('testMedia.micRequests'), micBefore, 'Listen-only move must not open microphone');
+  const hbs4 = await readHeartbeats();
+  assert.equal(hbs4.some((h) => h.voice_channel === null), false, `Listen-only move sent empty leave heartbeat: ${JSON.stringify(hbs4)}`);
+  assert.ok(hbs4.some((h) => h.voice_channel === listenId && h.voice?.mode === 'listen'), `Listen-only move did not claim listen: ${JSON.stringify(hbs4)}`);
+  console.log('Passed real-server immediate & delayed moderator move checks (unmuted, muted, delayed, listen-only, zero empty leave heartbeats).');
+}
+
 async function runLocal() {
   const settingsOnly = process.argv.includes('--settings-only');
+  const moderatorMoveOnly = process.argv.includes('--moderator-move');
   const index = process.argv.indexOf('--binary');
   let endpoint;
   if (index >= 0) {
@@ -505,10 +609,15 @@ async function runLocal() {
       testHooks: true, sessionFile: false, log: () => {} });
     endpoint = { base: host.hostBase, pin: host.bootstrap.pin, bootstrap: host.bootstrap };
   } else {
-    endpoint = await startContainer(settingsOnly);
+    endpoint = await startContainer();
   }
   const { base, pin, bootstrap } = endpoint;
   const a = await openGuest('Amber', base + '/client/#' + pin + '.' + bootstrap.invite, true);
+  if (moderatorMoveOnly) {
+    const c = await openGuest('Viewer', await invite(a));
+    await exerciseModeratorMove(a, c);
+    return;
+  }
   const b = await openGuest('Blue', await invite(a));
   await checkWorkspaceSettings(a, b, base, { click, waitFor, until });
   if (settingsOnly) return;
