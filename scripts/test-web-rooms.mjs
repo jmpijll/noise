@@ -451,7 +451,11 @@ async function exerciseMedia(a, b, c) {
   await click(c,{ expr: "[...document.querySelectorAll('#head-menu button')].find(b=>b.textContent==='Members')", label: 'More: Members' });
   await waitFor(c,'online members in mobile drawer',query('#online-members') + '.checkVisibility()');
   await click(c,'#people-close');
-  await waitFor(c,'mobile call pill over chat',query('#call-pill') + '.checkVisibility() && ' + query('#call-pill-open') + ".textContent.includes('Listening')");
+  // This listener denied microphone access. Keep the specific recovery state
+  // visible over chat as well as a way to enable the mic.
+  await waitFor(c, 'mobile call pill shows the denied mic over chat',
+    query('#call-pill') + '.checkVisibility() && ' + query('#call-pill-open') + ".textContent.includes('Mic blocked') && " +
+    query('#call-pill-mute') + ".getAttribute('aria-label') === 'Turn on microphone'");
   await click(c,'#call-pill-leave');
   await waitFor(c,'call pill gone after leaving',"document.body.dataset.call==='none' && !" + query('#call-pill') + '.checkVisibility()');
   await until('leaving voice removes the listener while keeping them online', async () => {
