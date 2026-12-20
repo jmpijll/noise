@@ -4877,9 +4877,19 @@ async fn preview_invite_counts_live_presence_and_public_original_video_streams()
         );
 
         // 4. An original video publication in a private voice room is EXCLUDED.
+        // Use a separate publisher. The owner is already sharing in public
+        // and a single account cannot broadcast across rooms.
+        let (private_session, private_id) = new_member(&host, &owner, &owner_session, "Ari").await?;
+        ok(owner
+            .call(
+                Some(&owner_session),
+                "account",
+                json!({"op": "assign_role", "role_id": role_id, "member_id": private_id}),
+            )
+            .await?);
         let priv_video = media(
             &host,
-            &owner_session,
+            &private_session,
             private_room,
             json!({"kind": "video", "track": 25, "codec": "av1", "format": format}),
         )
