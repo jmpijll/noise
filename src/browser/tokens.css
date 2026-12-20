@@ -131,17 +131,19 @@
   --search-w-min: 120px;
   --search-w-open: 360px;   /* header search field while searching */
   --search-pane-w: 420px;   /* search results pane */
-  --search-pane-min: 300px; /* the pane at compact width, at least */
+  --search-pane-min: 340px; /* narrowest docked results pane */
   --search-inview-w: 64px;  /* a result's head leaves room for In view */
   --winctl-w: 46px;         /* Windows caption button */
   --titlebar-h: 36px;       /* caption strip on pages without a header */
   --caption-reserve: calc(var(--winctl-w) * 3); /* native caption buttons (custom chrome) */
   --me-h: 56px;             /* me strip */
-  --tap: 44px;              /* minimum touch target (phone) */
+  --tap: 44px;              /* phone and coarse-pointer desktop actions */
   --call-pill-h: 60px;      /* phone: the call above the composer (mockup vpill) */
 
   /* Shared roles. See docs/design-system/README.md before adding sizes. */
   --action-gap: var(--sp-4);
+  --volume-touch-thumb: var(--sp-9); /* desktop touch, Settings, profiles and video */
+  --volume-touch-offset: calc((var(--sp-2) - var(--volume-touch-thumb)) / 2);
   --control-gap: var(--sp-3);
   --control-pad-x: var(--sp-6);
   --control-radius: var(--r-lg);

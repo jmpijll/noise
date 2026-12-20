@@ -29,10 +29,11 @@ async function portraitRgba(index) {
 }
 const portraitPosition = (index) => (index * 100) / 3 + '% center';
 
-export function createInvitePage({ join, signIn, shown = () => {} }) {
+export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
   let link = null;          // the invite URL being shown
   let parts = null;         // { pin, invite } or null when malformed
   let result = null;        // last classification
+  let replacementPin = null;
   let generation = 0;       // a newer open() or retry drops older answers
   let busy = false;
   let avatar = null;        // { kind: 'portrait', index } | { kind: 'upload', rgba }
@@ -154,6 +155,8 @@ export function createInvitePage({ join, signIn, shown = () => {} }) {
     $('inv-go').textContent = view.button;
     $('inv-saved').textContent = view.saved;
     $('inv-signin').textContent = view.signIn;
+    $('inv-recover').hidden = !view.notice || view.trust.mark !== 'ok';
+    $('inv-account').textContent = view.signIn;
     const box = $('inv-state');
     box.hidden = !view.notice;
     if (view.notice) {
@@ -197,6 +200,7 @@ export function createInvitePage({ join, signIn, shown = () => {} }) {
       $('inv-live').textContent = 'Invite not recognised.';
       return;
     }
+    const previous = result?.preview;
     result = { state: 'loading' };
     draw();
     focusState();
@@ -205,6 +209,11 @@ export function createInvitePage({ join, signIn, shown = () => {} }) {
     if (['expired', 'exhausted', 'revoked'].includes(answer.state) && await hasPendingJoin(checking).catch(() => false))
       answer = { state: 'valid', resumed: true };
     if (mine !== generation) return;
+    // A link may expire during join. Retain only details already displayed
+    // for this exact link. First visits can have a host address alone.
+    if (previous && ['expired', 'exhausted', 'revoked'].includes(answer.state)) {
+      answer.preview = { ...answer.preview, serverName: previous.serverName, inviter: previous.inviter };
+    }
     result = answer;
     draw();
     const view = inviteView(result, { host: host(), pin: parts.pin });
@@ -213,10 +222,15 @@ export function createInvitePage({ join, signIn, shown = () => {} }) {
   }
 
   $('inv-retry').addEventListener('click', () => check());
-  $('inv-signin').addEventListener('click', (event) => {
+  $('inv-replace').addEventListener('click', replace);
+  for (const id of ['inv-signin', 'inv-account']) $(id).addEventListener('click', (event) => {
     event.preventDefault();
-    signIn();
+    if (identity()) signIn();
   });
+  function identity() {
+    if (!parts || !['valid', 'expired', 'exhausted', 'revoked', 'unknown'].includes(result?.state)) return null;
+    return { pin: parts.pin, name: result.preview?.serverName };
+  }
   $('inv-form').addEventListener('submit', async (event) => {
     event.preventDefault();
     if (busy || result?.state !== 'valid') return;
@@ -267,19 +281,33 @@ export function createInvitePage({ join, signIn, shown = () => {} }) {
 
   return {
     get link() { return link; },
+    get identity() { return identity(); },
     get open() { return !$('invite').hidden; },
+    keyChanged() {
+      result = { state: 'mismatch' };
+      this.resume();
+    },
+    replaceLink() {
+      replacementPin = parts?.pin;
+      this.hide();
+      link = parts = result = null;
+    },
     // Show the page for one invite link and check it with the host.
     show(value) {
+      try { parts = inviteParts(value); } catch { parts = null; }
       if (value !== link) {
         link = value;
-        setAvatar(null);
-        uploadVersion++;
-        $('inv-upload').replaceChildren(icon('upload', 0, 's'));
-        $('inv-name').value = '';
+        result = null;
+        if (!replacementPin || parts?.pin !== replacementPin) {
+          setAvatar(null);
+          uploadVersion++;
+          $('inv-upload').replaceChildren(icon('upload', 0, 's'));
+          $('inv-name').value = '';
+        }
+        replacementPin = null;
         say('');
         pressed();
       }
-      try { parts = inviteParts(value); } catch { parts = null; }
       $('invite').hidden = false;
       shown();
       return check();
@@ -300,6 +328,8 @@ export function createInvitePage({ join, signIn, shown = () => {} }) {
     },
     forget() {
       this.hide();
+      replacementPin = null;
+      uploadVersion++;
       setAvatar(null);
       link = parts = result = null;
     },

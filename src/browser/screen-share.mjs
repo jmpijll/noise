@@ -1,7 +1,10 @@
 import { Peer, allocateTracks, settleable, streamTitle } from './room-media.mjs';
-import { picker, sharingMenu, grantText, senderConstraintText, toast, jpegUrl, selectVideoRtp, videoCandidatePair, hasStreamingBridge, INACTIVE_SHARE_MESSAGE } from './streaming.mjs';
+import { picker, sharingMenu, senderHealth, senderConstraintText, toast, jpegUrl, selectVideoRtp, videoCandidatePair, hasStreamingBridge, INACTIVE_SHARE_MESSAGE } from './streaming.mjs';
 import { removeSurface } from './extras.mjs';
 import { icon, setIcon } from './icons.mjs';
+
+const VOICE_SHARE_CONFLICT = 'conflict:voice_share_channel';
+const shareConflict = message => typeof message === 'string' && message.includes(VOICE_SHARE_CONFLICT);
 
 const ALL_VIDEO_CODECS = ['av1', 'h265', 'h264', 'vp9', 'vp8'];
 
@@ -497,6 +500,8 @@ export class ScreenShare {
   }
 
   draw() {
+    const health = this.menu?.querySelector?.('.sender-health');
+    if (health && this.active) health.textContent = senderHealth(this.active).details;
     const summary = this.menu?.querySelector?.('.share-diagnostics div');
     if (summary && this.active?.diagnostics) summary.textContent = this.active.diagnostics;
     if (this.dock) this.updateControl(this.dock.channel,this.dock.control);
@@ -571,6 +576,7 @@ export class ScreenShare {
   }
 
   begin(channel, from = document.activeElement) {
+    if (this.blocked?.(channel)) return Promise.resolve(false);
     if (this.active) return this.active.channel === channel ? this.active.settled.promise : Promise.resolve(false);
     if (this.networkOffline) return Promise.resolve(false);
     const preferred = this.preferences.codec;
@@ -599,8 +605,15 @@ export class ScreenShare {
     return this.active?.settled.promise ?? Promise.resolve(false);
   }
 
+  // A local or remote call can change while the chooser, codec probe or
+  // signaling is pending. Recheck before the next external action.
+  checkChannel(channel) {
+    if (this.blocked?.(channel, {quiet:true})) throw Error(VOICE_SHARE_CONFLICT);
+  }
+
   async start(channel, options, from, captureNotice, browserReason) {
-    if (this.active || this.networkOffline) return;
+    // The viewer may have joined a call while the picker was open.
+    if (this.active || this.networkOffline || this.blocked?.(channel)) return;
     this.error = null;
     const active = (this.active = { channel, options, from, captureNotice, browserReason, source:options?.source, title:options?.source?.title, status: 'Choose what to share…', settled: settleable() });
     this.draw();
@@ -615,6 +628,7 @@ export class ScreenShare {
         const presence = await this.store.host('presence', { channel });
         if (this.active !== active) return;
         if (this.networkOffline) { this.stop(); return; }
+        this.checkChannel(channel);
         const [track, audioTrack] = allocateTracks(presence.tracks, 2);
         active.audioTrack = audioTrack;
         active.track = track;
@@ -630,6 +644,7 @@ export class ScreenShare {
           const codec = order[0];
           if (this.active !== active) return;
           if (this.networkOffline) { this.stop(); return; }
+          this.checkChannel(channel);
           if (!codec) throw Error('No compatible automatic native codec was confirmed.');
           // Auto can be a one-share choice, including when the saved
           // encoder is unavailable. A later settings edit takes precedence.
@@ -680,6 +695,11 @@ export class ScreenShare {
   }
 
   offerBrowserRetry(active, message) {
+    // Switching encoder or picker cannot resolve a channel conflict.
+    if (shareConflict(message)) {
+      this.failed(active, Error(VOICE_SHARE_CONFLICT));
+      return;
+    }
     if (active.retryPreference && !active.nativeReady &&
         active.retryPreference === (this.preferences.codec || 'auto')) {
       const failed = active.codec === 'av1' ? 'AV1' : 'HEVC';
@@ -784,7 +804,10 @@ export class ScreenShare {
         this.stop();
         return;
       }
+      // Take ownership before validating so failed() releases every track.
       active.stream = stream;
+      this.checkChannel(channel);
+      globalThis.window?.__noiseDesktop?.reportBrowserShare?.(true);
       const [video] = stream.getVideoTracks();
       const [pickedAudio] = stream.getAudioTracks();
       if (!video || video.readyState === 'ended')
@@ -793,6 +816,7 @@ export class ScreenShare {
       const capturedHeight = video.getSettings?.().height;
       active.hw4k60 = await probeHardware4k60(this.preferences.codec);
       if (this.active !== active) return;
+      this.checkChannel(channel);
       const customPref = this.preferences.bitrate > 0 || (this.preferences.resolution && this.preferences.resolution < 1440) || fps !== 60;
       active.options = customPref
         ? {preset:'Custom',resolution:this.preferences.resolution,fps,
@@ -805,6 +829,7 @@ export class ScreenShare {
       const chosen = await this.configure(channel,active.from,'start');
       if (this.active !== active) return;
       if (!chosen || this.networkOffline) { this.stop(); return; }
+      this.checkChannel(channel);
       // The chooser runs before the sheet. Discard sound declined there
       // instead of negotiating a silent Opus sender for the whole share.
       const audio = chosen.audioMode === 'source' ? pickedAudio : null;
@@ -817,6 +842,7 @@ export class ScreenShare {
       const tryList = automatic ? (await this.previewShare(channel, chosen)).order : [chosen.codec];
       if (this.active !== active) return;
       if (this.networkOffline) { this.stop(); return; }
+      this.checkChannel(channel);
       if (!tryList.length) throw Error('unsupported_codec');
       active.options = { ...chosen };
       let startOpts, preferBaseline;
@@ -842,6 +868,7 @@ export class ScreenShare {
       await configureCodec(tryList[0]);
       if (this.active !== active) return;
       if (this.networkOffline) { this.stop(); return; }
+      this.checkChannel(channel);
       active.status = 'Connecting share…';
       this.draw();
       const presence = await this.store.host('presence', { channel });
@@ -886,10 +913,11 @@ export class ScreenShare {
         this.watchQuality(active);
       };
       const connect = async (codec) => {
+        this.checkChannel(channel);
         const peer = (active.peer = new Peer(this.store, channel, (err) => this.failed(active, err)));
         active.codec = codec;
         try {
-          await peer.start(buildEntries(codec), onConnected);
+          await peer.start(buildEntries(codec), onConnected, () => this.checkChannel(channel));
         } catch (err) {
           // Dispose only this peer: the capture stream stays live for a retry.
           peer.close();
@@ -1680,8 +1708,8 @@ export class ScreenShare {
   setAllocation(active, allocation) {
     const {channel} = active;
     active.allocation = allocation;
-    const grant = this.menu?.querySelector('[data-grant] small');
-    if (grant) grant.textContent = grantText(allocation);
+    const health = this.menu?.querySelector('.sender-health');
+    if (health) health.textContent = senderHealth(active).details;
     const limited = allocation?.limiting_reason === 'server_upload' &&
       Number.isInteger(allocation.effective_kbps) && allocation.effective_kbps < allocation.requested_kbps;
     const title = limited && 'Server cap ' + allocation.effective_kbps / 1000 + ' Mbps';
@@ -2046,8 +2074,9 @@ export class ScreenShare {
 
   failed(active, error) {
     if (this.active !== active) return;
-    const text =
-      error.name === 'NotAllowedError'
+    const text = shareConflict(error.message)
+      ? 'Share in your call’s channel or leave the call first.'
+      : error.name === 'NotAllowedError'
         ? 'Screen sharing was cancelled or denied.'
         : {
             browser_media_disabled: 'Browser media is disabled on this host.',
@@ -2062,6 +2091,7 @@ export class ScreenShare {
   stop() {
     const active = this.active;
     this.active = null;
+    if (active?.stream) globalThis.window?.__noiseDesktop?.reportBrowserShare?.(false);
     if (active) {
       this.onStopReporting?.(active);
       active.fps4kGen = (active.fps4kGen || 0) + 1;

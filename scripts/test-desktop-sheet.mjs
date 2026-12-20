@@ -12,13 +12,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import { launchBrowser } from './browser/cdp.mjs';
+import { testStreamReplacement } from './browser/stream-replacement.mjs';
 
 const dir = new URL('../src/browser/', import.meta.url);
 const types = { '.mjs': 'text/javascript', '.js': 'text/javascript', '.css': 'text/css' };
 // The bundled frame URL points at a port nothing listens on: the frame
 // never loads, as with a blocked or missing bundle.
 const DEAD_FRAME = 'https://127.0.0.1:1/picker.html';
-const HOST = `<!doctype html><html><head><link rel="stylesheet" href="/streaming.css"></head><body>
+const HOST = `<!doctype html><html><head>
+${['tokens','client','live','room-media','streaming','mobile'].map(name=>'<link rel="stylesheet" href="/'+name+'.css">').join('')}
+</head><body>
 <button id="from">Share</button>
 <script>
 window.calls = [];
@@ -100,6 +103,133 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
       assert.equal(await browser.evaluate('result.audioMode'), 'app');
     });
 
+    await t.test('W91 fits the picker, touch settings and pinned footer at the minimum Windows size', async t => {
+      t.after(async () => {
+        await browser.send('Emulation.setTouchEmulationEnabled', {enabled:false});
+        await browser.send('Emulation.setDeviceMetricsOverride', {width:1280,height:900,deviceScaleFactor:1,mobile:false});
+        await run('delete document.body.dataset.layout; delete document.body.dataset.chrome');
+      });
+      await browser.send('Emulation.setTouchEmulationEnabled', {enabled:true});
+      await browser.send('Emulation.setDeviceMetricsOverride', {width:820,height:560,deviceScaleFactor:1.5,mobile:false});
+      for (const framed of [true,false]) {
+        await run(`
+          Object.assign(document.body.dataset,{layout:'compact',chrome:'custom'});
+          const s = await make();
+          s.caps = {...s.caps, hdr:true, pickerFrame:${framed} ? '${DEAD_FRAME}' : null};
+          window.__noiseDesktop.listShareSources = async () => ({sources:[{id:1,title:'Example',kind:'window',width:1920,height:1080}]});
+          s.configure(5, document.getElementById('from'), 'start');
+          dispatchEvent(new CustomEvent('noise-desktop-picker',{detail:{pickerId:'picker-1',action:'ready'}}));
+        `);
+        await waitFor('picker ready',framed ? "document.querySelector('.stream-sheet[open] .frame-status')?.hidden" : "!!document.querySelector('.stream-sheet[open] .capture-source')");
+        const sizes = await run(`
+          const sheet=document.querySelector('.stream-sheet[open]'), q=sel=>sheet.querySelector(sel);
+          await Promise.all(sheet.getAnimations().map(a=>a.finished));
+          const body=q('.share-body'), rect=e=>e.getBoundingClientRect();
+          const state={
+            coarse:matchMedia('(pointer:coarse)').matches,
+            height:rect(sheet).height, clearance:innerWidth-138-rect(q('.dismiss')).right,
+            scroll:body.scrollHeight-body.clientHeight, quality:rect(q('.share-presets')).height,
+            frame:rect(q('.source-frame')).height, actions:[...sheet.querySelectorAll('button,select,label')].filter(e=>e.checkVisibility() && (rect(e).width<44 || rect(e).height<44)).map(e=>e.outerHTML),
+            labels:[...sheet.querySelectorAll('.share-presets b')].map(e=>e.textContent),
+          };
+          q('[data-preset=Custom]').click(); body.scrollTop=body.scrollHeight;
+          state.pinned=rect(q('footer')).bottom<=innerHeight && rect(q('header')).top>=0;
+          state.footer=rect(q('footer')).top;
+          body.scrollTop=0; state.stable=state.footer===rect(q('footer')).top;
+          sheet.close();
+          return state;
+        `);
+        assert.ok(sizes.coarse && sizes.height<=520 && sizes.clearance>=8 && !sizes.scroll && sizes.pinned && sizes.stable, JSON.stringify(sizes));
+        assert.deepEqual(sizes.labels,['720p30','1080p60','1440p60','Custom']);
+        assert.deepEqual(sizes.actions,[]);
+        assert.equal(sizes.quality,46);
+        assert.equal(sizes.frame,framed ? 268 : 0);
+      }
+    });
+
+    await t.test('W86–90 keeps the lead, watch order and sender through layout changes', async t => {
+      t.after(async () => {
+        await browser.send('Emulation.setTouchEmulationEnabled', {enabled:false});
+        await run('delete document.body.dataset.channelKind; delete document.body.dataset.layout; delete document.body.dataset.chrome');
+      });
+      await browser.send('Emulation.setTouchEmulationEnabled', {enabled:true});
+      const header = fs.readFileSync(new URL('index.html',dir),'utf8').match(/<header class="channel-head[^]*?<\/header>/)[0];
+      const state = await run(`
+        const {RoomMedia} = await import('/room-media.mjs');
+        const host = document.createElement('div');
+        document.body.append(host);
+        host.innerHTML = ${JSON.stringify(header)} + '<div class="stage-split is-voice-chat" style="height:490px"><div id="room-media"></div><div class="chat-panel"></div></div>';
+        const q=sel=>host.querySelector(sel);
+        Object.assign(document.body.dataset,{channelKind:'voice',layout:'compact',chrome:'custom'});
+        host.style.width='756px';
+        for (const el of host.querySelectorAll('#stage-header-actions > *:not(#return-to-voice-btn)')) el.hidden=false;
+        const result={};
+        const media = new RoomMedia({cancel:new AbortController()},1,q('#room-media'));
+        const share = media.screenShare = await make();
+        try {
+          result.sizes=[...host.querySelectorAll('#stage-header-actions button')].filter(e=>e.checkVisibility()).map(e=>[e.id,e.offsetWidth,e.offsetHeight]);
+          result.clearance=q('#channel-head').getBoundingClientRect().right-q('#stage-header-actions').getBoundingClientRect().right-138;
+          result.dock=q('.chat-panel').offsetWidth;
+          document.body.dataset.layout='regular';
+          host.style.width='1176px';
+          result.regular=[q('#stage-view-grid').offsetWidth,q('.chat-panel').offsetWidth];
+          media.rooms.set(5,{channel:5,name:'Room',members:new Map(),occupants:[1,2,3],tracks:[]});
+          media.selectedRoom=5; media.stage.hidden=false;
+          media.call={channel:5,connected:true};
+          media.drawIssue=media.syncStills=media.syncStillPublisher=media.reportDecoders=()=>{};
+          media.memberBadge=()=>document.createElement('span');
+          const watch=id=>{
+            const figure=document.createElement('figure');
+            figure.className='media-tile';figure.id=id;
+            figure.innerHTML='<div class="stream-picture"></div>';
+            media.tiles.append(figure); media.bindFocusTile(figure);
+            media.watching.set(id,{channel:5,figure,track:{member_id:id}});
+            return figure;
+          };
+          const a=watch('a'),b=watch('b');
+          media.setStageView('grid');
+          b.click();
+          result.focus=media.tiles.firstElementChild.id;
+          share.active={channel:5,live:true,nativePending:true,previewUrl:'data:,',title:'Long window name '.repeat(15),viewers:12,
+            options:{resolution:1440,fps:60,bitrate:15},metrics:{codec:'h264',height:1440,fps:0,mbps:4.2,host_grant_kbps:15000}};
+          media.drawStage();
+          result.strip=[media.tiles.children.length,media.tiles.firstElementChild.id,media.senderTile.parentElement===media.participants,media.senderTile.offsetHeight];
+          media.senderTile.click();
+          result.menu=share.menu.matches(':popover-open') && [...share.menu.querySelectorAll('button')].every(e=>e.offsetHeight>=44);
+          const escape=()=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+          escape();
+          result.stripReturn=document.activeElement===media.senderTile;
+          media.setStageView('grid'); result.equal=media.tiles.firstElementChild.id;
+          media.setStageView('stream'); result.returned=media.tiles.firstElementChild.id;
+          a.remove(); media.watching.delete('a'); media.drawStage();
+          result.staged=media.senderTile.parentElement===media.tiles;
+          const chip=q('.sender-chip');
+          result.chip=[chip.offsetWidth>=44,chip.offsetHeight>=44,chip.ariaLabel.includes('0 fps'),chip.ariaLabel.includes('Grant 15 Mbps')];
+          const picture=media.senderTile.querySelector('.stream-picture');
+          picture.style.cssText='width:126px;height:71px';
+          media.fitSender();
+          result.tiny=[chip.offsetWidth,chip.offsetHeight,q('.sender-top .ov.tl').checkVisibility(),q('.sender-chip svg').checkVisibility()];
+          picture.style.cssText='width:283px;height:159px';
+          media.fitSender();
+          result.fitted=q('.sender-count').getBoundingClientRect().right<=chip.getBoundingClientRect().left && q('.sender-quality').textContent.includes('0 fps');
+          chip.click();
+          escape();
+          result.chipReturn=document.activeElement===chip;
+          media.setStageView('grid'); share.active=null; media.drawStage();
+          result.survivor=media.stage.classList.contains('is-stream-focus') && !media.stage.classList.contains('stream-duo');
+          return result;
+        } finally { media.life.abort(); host.remove(); }
+      `);
+      assert.deepEqual(state.sizes.map(([id])=>id).sort(),['stage-view-grid','stage-view-stream','voice-chat-toggle','voice-invite','voice-pop']);
+      assert.ok(state.sizes.every(([,w,h])=>w>=44 && h>=44) && state.clearance>=8,JSON.stringify(state));
+      assert.deepEqual([state.dock,...state.regular],[280,78,340]);
+      assert.deepEqual([state.focus,state.equal,state.returned],['b','a','b']);
+      assert.deepEqual(state.strip,[2,'b',true,104]);
+      assert.deepEqual(state.tiny,[44,44,false,true]);
+      assert.ok(state.fitted && state.stripReturn && state.chipReturn,JSON.stringify(state));
+      assert.ok(state.staged && state.menu && state.survivor && state.chip.every(Boolean),JSON.stringify(state));
+    });
+
     await t.test('a full display never silently turns app audio into PC audio', async () => {
       await run("window.fakeKind='screen'");
       for (const [preference, choice, expected] of [[true,null,'off'],[true,'system','system'],[false,null,'off']]) {
@@ -126,7 +256,7 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
         const record = o=>events.push([o.mode,o.kbps,o.resolution]);
         bridge.updateNativeShare=async o=>{record(o);return {state:'ready'};};
         try {
-          for (const [bitrate,choice] of [[0,''],[25,''],[25,'rate'],[25,'sharp']]) {
+          for (const [bitrate,choice] of [[0,''],[25,''],[25,'rate'],[25,'720p30'],[25,'1080p60'],[25,'Auto']]) {
             const s=await make();
             s.preferences={...s.preferences,resolution:1080,fps:60,bitrate,codec:'av1'};
             s.bannerParent=()=>document.body;
@@ -135,7 +265,7 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
             if(choice==='rate') {
               const field=s.sheet.querySelectorAll('.share-custom select')[3];
               field.value='20';field.dispatchEvent(new Event('change'));
-            } else if(choice==='sharp') s.sheet.querySelectorAll('.share-presets button')[2].click();
+            } else if(choice) s.sheet.querySelector('[data-preset="'+choice+'"]').click();
             dispatchEvent(new CustomEvent('noise-desktop-picker',{detail:{pickerId:'picker-1',action:'confirm'}}));
             const opts=await pick;
             await s.start(5,opts,from);
@@ -149,7 +279,7 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
         } finally { bridge.updateNativeShare=update; }
       `);
       assert.deepEqual(modes,[['auto',12000,1080],['auto',25000,1080],['manual',20000,1080],
-        ['manual',30000,2160]].flatMap(row=>[row,row,row]));
+        ['manual',8000,720],['manual',12000,1080],['auto',15000,1440]].flatMap(row=>[row,row,row]));
     });
 
     await t.test('game follow keeps audio through Custom quality and allows app audio after mute', async () => {
@@ -244,7 +374,7 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
       await run("share.sheet.close()");
       await waitFor('audio sheet removed',"!document.querySelector('.stream-sheet')");
       await run("share.configure(5,document.getElementById('from'),'source')");
-      assert.match(await browser.evaluate("share.sheet.querySelector('h3').innerText"),/Browser capture · H264.*Keeps your codec/);
+      assert.match(await browser.evaluate("share.sheet.querySelector('.share-notices').innerText"),/Browser capture · H264.*Keeps your codec/);
       assert.equal(await browser.evaluate("share.sheet.querySelector('.share-audio select').options[1].disabled"),false);
       await run("share.sheet.close()");
       await waitFor('source sheet removed',"!document.querySelector('.stream-sheet')");
@@ -477,6 +607,17 @@ test('Go live sheet with the Windows app bridge', { timeout: 60000 }, async (t) 
       const codecs=['av1','h264','h265','vp8','vp9'];
       assert.deepEqual(result, {values:codecs.map(c=>[true,c.toUpperCase(),129,true]),
         starts:[...codecs.map((c,i)=>[21+i,c,33+i]),[25,'vp9',37]], stops:6,browsers:[1,1],positioned:true,remaining:0});
+    });
+
+    await t.test('W31–38 stream switches preserve the other peer, chosen version and keyboard focus', async t => {
+      t.after(async () => {
+        await browser.send('Emulation.setTouchEmulationEnabled', {enabled:false});
+        await browser.send('Emulation.setDeviceMetricsOverride', {width:1280,height:900,deviceScaleFactor:1,mobile:false});
+      });
+      await browser.send('Emulation.setTouchEmulationEnabled', {enabled:true});
+      await browser.send('Emulation.setDeviceMetricsOverride', {width:820,height:560,deviceScaleFactor:1.5,mobile:false});
+      const result = await browser.evaluate('(' + testStreamReplacement.toString() + ')()');
+      assert.deepEqual(result, { peak:2, other:true, originalStarts:1 });
     });
 
     await t.test('panelLayout stops clipping above the fullscreen root and restores clipping on exit', async () => {

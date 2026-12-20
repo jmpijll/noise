@@ -8,7 +8,7 @@ import { STATES, inspectAppState } from '../ui-shots.mjs';
 const cases = [
   // shot, mockup note, actual surface, required text, matched mockup detail
   ['state-empty', 'empty', '.quiet-room', ['Squad up is quiet', 'go live and #general will see it', 'Join voice', 'Invite'], ['.ill', '.quiet-icon', 'width', 'height', 'backgroundColor', 'borderRadius']],
-  ['state-outbox', 'outbox', '#feed', ['Offline · sends when you’re back', 'Not sent after you signed in again', 'Retry without file', 'Discard'], ['.sst', '.post .sst', 'fontSize']],
+  ['state-outbox', 'outbox', '#feed', ['Offline · sends when you’re back', 'Not sent after you signed in again', 'Send text only', 'Discard'], ['.sst', '.post .sst', 'fontSize']],
   ['srvsave', 'ssave', '#server-name-group', ['Copy text', 'Ask an owner', 'Not saved'], ['.sst', '.sst.err', 'fontSize']],
   ['voice-denied', 'denied', '.call-state', ['The browser blocked your microphone', 'Open microphone help', 'Try again'], ['.banner', '.banner', 'borderRadius', 'fontSize']],
   ['voice-listen', 'listen', '#voice-dock .listening-only', ['Listening only', 'Turn on microphone', 'Leave']],
@@ -101,19 +101,27 @@ try {
             rows.onsuccess=()=>{
               const lost=rows.result.find(row=>row.state==='failed_access'); profile=lost.p;
               store.put({...lost,id:crypto.randomUUID(),c:${h.channels.general},body:'recover my draft'});
+              // A missing destination may be noticed before the next
+              // delivery attempt updates the stored failure reason.
+              store.put({...lost,id:crypto.randomUUID(),c:Number.MAX_SAFE_INTEGER,state:'failed',reason:'invalid_input',body:'deleted destination'});
             };
             await new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error)});
             db.close(); const bc=new BroadcastChannel('noise-offline-v1'); bc.postMessage(profile); bc.close();
           })()`);
           await app.waitFor('accessible channel has failed-access status', "document.querySelector('#feed').textContent.includes('recover my draft')");
           const accessCopy=await app.eval("[...document.querySelectorAll('#feed .post-state')].find(el=>el.textContent.includes('lost access'))?.textContent");
-          assert.deepEqual({fileActions,accessCopy},{fileActions:['Retry without file','Discard'],accessCopy:'You lost access to #general · moved to Unsent in the server menu at the top of your channel list'});
+          assert.deepEqual({fileActions,accessCopy},{fileActions:['Send text only','Discard'],accessCopy:'You lost access to #general · moved to Unsent in the server menu at the top of your channel list'});
           await app.click('#nav-toggle');
           await app.waitFor('channel drawer', "document.querySelector('#server-actions')?.checkVisibility()");
           await app.click('#server-actions');
           await app.waitFor('Unsent in server menu', "document.querySelector('#server-menu:popover-open #unsent-open')?.checkVisibility()");
           await app.click('#unsent-open');
           await app.waitFor('inaccessible channel recovery', "[...document.querySelectorAll('.unsent-item')].some(e=>e.textContent.includes('mods, check this') && e.textContent.includes('You lost access') && e.textContent.includes('Copy text') && e.textContent.includes('Discard'))");
+          const gone = await app.eval(`(() => {
+            const row = [...document.querySelectorAll('.unsent-item')].find(e => e.textContent.includes('deleted destination'));
+            return Array.from(row.querySelectorAll('.sst-act'), b => b.textContent);
+          })()`);
+          assert.deepEqual(gone, ['Copy text','Discard']);
         }
         if (state.streaming) await app.eval("document.querySelector('[data-action=share-screen][aria-pressed=true]')?.click()");
         assert.deepEqual(b.pageErrors,[]);

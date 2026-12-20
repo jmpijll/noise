@@ -23,6 +23,18 @@ const WM_USER_TRAYICON: u32 = 6002;
 const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 const SUBCLASS_ID: usize = 0x4e6f_6973;
 
+pub fn create_icon(icon: tray_icon::Icon, menu: tray_icon::menu::Menu) -> tray_icon::Result<tray_icon::TrayIcon> {
+    // In tray-icon 0.27 the builder allocates a generated string ID from
+    // the same counter as the Win32 uID. Supply our own string ID so the
+    // first and only native icon really gets TRAY_UID.
+    tray_icon::TrayIcon::with_id("noise", tray_icon::TrayIconAttributes {
+        menu: Some(Box::new(menu)),
+        tooltip: Some("Noise".into()),
+        icon: Some(icon),
+        ..Default::default()
+    })
+}
+
 static ON_CLICK: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 
 /// Watch the tray icon's window for balloon clicks.
@@ -90,6 +102,16 @@ pub fn show(tray_hwnd: isize, title: &str, body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an interactive Windows shell and a fresh process for the first tray icon"]
+    fn windows_shell_finds_the_notification_target() {
+        let rgba = super::super::icon::render_noise_icon_rgba(32);
+        let icon = tray_icon::Icon::from_rgba(rgba, 32, 32).unwrap();
+        let tray = create_icon(icon, tray_icon::menu::Menu::new()).unwrap();
+        // Empty info verifies the target without posting a visible balloon.
+        assert!(show(tray.window_handle() as isize, "", ""));
+    }
 
     #[test]
     fn notification_text_is_cut_to_fit() {

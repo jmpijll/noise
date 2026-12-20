@@ -4,7 +4,8 @@
 #entry {
   flex: 1;
   display: grid;
-  place-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: safe center;
   overflow: auto;
   padding: var(--sp-9);
   /* The invite page's backdrop and card width (mockup .inv, .invc). */
@@ -16,6 +17,9 @@
 #login,
 #forgot-form {
   width: min(100%, 460px);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: var(--sp-7);
   padding: var(--sp-10-5);
@@ -47,6 +51,7 @@
   letter-spacing: -0.02em;
 }
 #login label,
+#reauth-field,
 #forgot-form label {
   display: grid;
   gap: var(--sp-3);
@@ -175,7 +180,9 @@
   font-size: var(--fs-5);
 }
 #login input,
+#reauth-password,
 #forgot-form input {
+  min-width: 0;
   height: 40px;
   padding: 0 var(--sp-6);
   background: var(--bg1);
@@ -186,11 +193,13 @@
   font-weight: 400;
 }
 #login input:focus-visible,
+#reauth-password:focus-visible,
 #forgot-form input:focus-visible {
   border-color: var(--amber-line);
   box-shadow: 0 0 0 3px var(--amber-soft);
 }
 #submit-login,
+#reauth-submit,
 #forgot-submit,
 #forgot-continue {
   height: 44px;
@@ -202,10 +211,57 @@
   font-weight: 600;
 }
 #submit-login:hover,
+#reauth-submit:hover,
 #forgot-submit:hover,
 #forgot-continue:hover {
   filter: brightness(1.06);
   background: var(--amber);
+}
+
+.auth-server {
+  display: flex;
+  align-items: center;
+  gap: var(--action-gap);
+  overflow-wrap: anywhere;
+}
+.auth-server > div { flex: 1; min-width: 0; }
+.auth-server strong { display: block; font-size: var(--fs-9); }
+.auth-server [dir] { color: var(--fg2); font-size: var(--fs-6); }
+.auth-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--sp-12);
+  height: var(--sp-12);
+  border-radius: var(--r-xl);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-weight: 700;
+}
+#reauth-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-6);
+  overflow-wrap: anywhere;
+}
+#reauth-field, #reauth-status { margin: 0; }
+/* Keep the reading position stable while the dialog owns the sign-in action. */
+body:has(#reauth[open]) #session-banner { visibility: hidden; }
+#reauth-status:empty { display: none; }
+#reauth-switch { color: var(--fg2); font-weight: 600; min-height: var(--ctl-h); }
+#entry-saved { max-height: 25dvh; overflow: auto; margin-bottom: var(--action-gap); }
+#entry-saved a { display: flex; align-items: center; min-height: var(--tap); overflow-wrap: anywhere; }
+body[data-layout="phone"] :is(#login, #forgot-form, #reauth) { padding: var(--panel-pad); gap: var(--action-gap); }
+body[data-layout="phone"] :is(#server-picker, #reauth) {
+  max-height: calc(var(--app-h, 100dvh) - var(--safe-top) - var(--safe-bottom) - var(--panel-pad));
+  top: calc(var(--app-top, 0px) + (var(--app-h, 100dvh) + var(--safe-top) - var(--safe-bottom)) / 2);
+  bottom: auto;
+  margin-block: 0;
+  translate: 0 -50%;
+}
+@media (max-height: 600px) {
+  #login, #forgot-form { padding: var(--panel-pad); gap: var(--action-gap); }
+  #login .brand-lockup, #forgot-form .brand-lockup { margin-bottom: 0; }
 }
 
 /* ============================================================
@@ -408,6 +464,29 @@ body[data-layout="phone"] .invc .pk { width: var(--tap); height: var(--tap); }
 body[data-layout="phone"] .invc input { height: var(--tap); }
 body[data-layout="phone"] .invc .alt a { display: inline-flex; align-items: center; min-height: var(--tap); }
 body[data-layout="phone"] .invc .ist .btn { height: var(--tap); padding: 0 var(--sp-8); }
+#inv-recover { margin-top: var(--sp-6); }
+#inv-recover .alt { margin-top: var(--action-gap); }
+.invc .alt a { overflow-wrap: anywhere; }
+:is(#session-banner, #offline-banner) .chrome-btn { flex: none; }
+body[data-chrome="custom"] :is(#session-banner, #offline-banner) {
+  padding-right: calc(var(--caption-reserve) + var(--sp-4));
+}
+body[data-layout="phone"] :is(#entry, #invite) { padding: var(--sp-6); }
+@media (any-pointer: coarse) {
+  .invc .pk { width: var(--tap); height: var(--tap); }
+  .invc .alt a { display: inline-flex; align-items: center; min-height: var(--tap); }
+}
+body[data-layout="phone"] :is(#entry, #reauth, #server-picker, #session-banner, #offline-banner) :is(input:not([type="radio"]), button),
+body[data-layout="phone"] #forgot-mode label { min-height: var(--tap); min-width: var(--tap); }
+@media (any-pointer: coarse) {
+  :is(#entry, #reauth, #server-picker, #session-banner, #offline-banner) :is(input:not([type="radio"]), button),
+  #forgot-mode label, .invc input, .invc .ist .btn { min-height: var(--tap); min-width: var(--tap); }
+}
+@media (forced-colors: active) {
+  .invc .pk.on, #forgot-mode label:has(input:checked) { outline: 2px solid Highlight; outline-offset: 2px; }
+  :is(#entry, #invite, #reauth) :is(button, input, a):focus-visible { outline: 2px solid CanvasText; outline-offset: 2px; }
+  .invc .pk.on:focus-visible { border: 2px solid Highlight; }
+}
 
 /* First arrival: the Windows app, suggested once after joining. */
 .first-hint {
@@ -438,38 +517,64 @@ body[data-layout="phone"] .first-hint .icon-button { width: var(--tap); height: 
   color: var(--fg2);
 }
 #draft-files:not(:empty) {
-  max-height: 130px;
-  overflow: auto;
   margin: var(--sp-3) var(--sp-6) 0;
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-3);
+  min-width: 0;
 }
+.draft-count { color: var(--fg3); display: block; padding-bottom: var(--sp-2); }
+.draft-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  max-height: 88px;
+}
+body[data-layout="phone"] .draft-rows { max-height: 96px; }
+body[data-layout="phone"] .draft-rows[data-short] { max-height: 46px; }
+#draft-files .draft-rows:has(.clip-tools) { max-height: 104px; }
 #draft-files .attachment {
-  margin-top: 0;
-}
-/* A staged picture is a chip (rc.3, W22): a square thumbnail, cropped to
-   fill it, beside its name, size and Remove. */
-#draft-files .attachment-image-card {
-  display: flex;
+  display: grid;
+  grid-template-columns: var(--sp-12) minmax(0, 1fr);
   align-items: center;
-  max-width: 280px;
+  flex: none;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
 }
+#draft-files .attachment > svg { justify-self: center; }
+#draft-files .clip-tools { grid-column: 1 / -1; flex-wrap: wrap; }
+#draft-files .attachment button {
+  min-height: var(--ctl-h-md);
+  border-radius: var(--control-radius);
+  font-size: var(--fs-4);
+}
+body[data-layout="phone"] #draft-files .attachment button { min-height: var(--tap); min-width: var(--tap); }
+#draft-files .attachment button:focus-visible { outline-offset: -2px; }
+#draft-files .attachment-meta, .unsent-file {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  gap: 0 var(--sp-3);
+  padding: 0 var(--sp-2) 0 var(--sp-3);
+  min-height: var(--sp-12);
+}
+#draft-files .attachment-size, .unsent-file small { grid-column: 1; align-self: start; color: var(--fg3); }
+#draft-files .attachment-meta button, .unsent-file button { grid-area: 1 / 2 / 3 / 3; }
 #draft-files .post-image {
   flex: none;
-  width: 48px;
-  height: 48px;
+  width: var(--ctl-h-md);
+  height: var(--ctl-h-md);
   max-height: none;
   margin: var(--sp-2);
   object-fit: cover;
   border: 0;
   border-radius: var(--r-sm);
 }
-#draft-files .attachment-image-card .attachment-meta {
-  min-width: 0;
-  padding-left: var(--sp-2);
-}
 #draft-files .attachment-name {
+  align-self: end;
+  color: var(--fg);
+  font-size: var(--fs-5);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -970,7 +1075,7 @@ body[data-statusline="off"] .panes {
 }
 .channels .live-room > small {
   display: block;
-  padding: var(--sp-1) var(--sp-4) var(--sp-1) 30px;
+  padding: var(--sp-1) var(--sp-4) var(--sp-1) var(--row-h);
   font-size: var(--fs-2);
   color: var(--fg3);
   overflow-wrap: anywhere;
@@ -1091,6 +1196,138 @@ button.occupant-live-tag { display: inline-grid; justify-items: center; cursor: 
    the occupant row is the visible entry point. */
 .channels .room-media-actions {
   display: none;
+}
+
+/* Docked sidebar. The drawer keeps its own spacing and tap targets. */
+#navigation[data-docked] {
+  --occupant-indent: var(--sp-11);
+  container: sidebar / inline-size;
+}
+[data-docked] .side-h { padding-left:var(--sp-4); }
+[data-docked] .server-title-btn { margin-left:0; padding-inline:var(--sp-4); }
+[data-docked] .server-icon-mini { margin-left:calc(-1 * var(--sp-1)); }
+#menu-server-name { white-space:normal; overflow-wrap:anywhere; }
+[data-docked] .jump {
+  margin-inline:var(--sp-4);
+  padding-left:calc(var(--panel-pad) - var(--sp-4) - var(--sp-0-5));
+}
+[data-docked] .jump .no-room { position:absolute; visibility:hidden; }
+[data-docked] .sec-toggle { padding-left:var(--sp-4); }
+[data-docked] .channel-section { flex:none; }
+[data-docked] .channels .live-room > small { padding-left:var(--occupant-indent); }
+#channels .current-mark { display:none; }
+#channels button[data-id][aria-current="page"] > .current-mark {
+  display:block;
+  pointer-events:none;
+  position:absolute;
+  left:calc(-1 * var(--sp-4));
+  top:50%;
+  transform:translateY(-50%);
+  height:var(--rail-pill-on);
+  border-left:var(--rail-pill-w) solid var(--amber);
+  border-radius:0 var(--r-tick) var(--r-tick) 0;
+}
+#channels button[data-id][aria-current="page"].has-unread > .current-mark {
+  left:0;
+  height:var(--sp-9-5);
+  border-width:var(--sp-1-5);
+}
+/* Keep the LIVE hit area clear of both classic and overlay scrollbars.
+   Allow 18 px at the row end including the list's existing gutter. */
+[data-docked] #channels .room-members {
+  --list-end:max(var(--sp-4), var(--side-sb, var(--sp-4)));
+  margin-right:max(0%, calc(var(--sp-8-5) - var(--list-end)));
+}
+[data-docked] #channels .room-member { position:relative; }
+[data-docked] #channels .icons:not(:has(.occupant-live-tag)) { display:contents; }
+[data-docked] #channels .occupant-state {
+  position:absolute;
+  left:var(--panel-pad);
+  top:50%;
+  transform:translate(-50%, -50%);
+}
+[data-docked] #channels .room-member .sm-shield { background:var(--bg1); }
+[data-docked] #channels .room-member:hover .sm-shield { background:var(--bg3); }
+[data-docked] #channels .room-member:is(:active,.is-held),
+[data-docked] #channels .room-member:is(:active,.is-held) .sm-shield { background:var(--bg4); }
+.occupant-live-tag .i { display:none; }
+@media (pointer:coarse) {
+  [data-docked] .side-h { gap:0; padding-right:var(--sp-2); }
+  [data-tight] .server-icon-mini { display:none; }
+  [data-docked] .side-h :is(#server-actions,#side-invite) {
+    position:relative;
+    isolation:isolate;
+    height:var(--tap);
+    background:transparent;
+  }
+  [data-docked] #side-invite { width:var(--tap); padding-left:var(--sp-1); }
+  [data-docked] .side-h :is(#server-actions,#side-invite)::before {
+    content:"";
+    position:absolute;
+    inset:var(--sp-3) 0;
+    border-radius:var(--r-md);
+    z-index:-1;
+  }
+  [data-docked] .side-h #side-invite::before { inset:var(--sp-3-5) var(--sp-3) var(--sp-3-5) var(--sp-4); }
+  [data-docked] .side-h :is(#server-actions,#side-invite):is(:hover,:active,[aria-expanded=true])::before { background:var(--bg3); }
+  [data-docked] #jump {
+    position:relative;
+    isolation:isolate;
+    margin-block:var(--sp-1) 0;
+    height:var(--tap);
+    padding-block:var(--sp-4) var(--sp-2);
+    padding-inline:var(--sp-4) var(--sp-3-5);
+    border:0;
+    background:transparent;
+  }
+  [data-docked] #jump::before {
+    content:"";
+    position:absolute;
+    inset:var(--sp-4) 0 var(--sp-2);
+    background:var(--bg2);
+    border:1px solid var(--line);
+    border-radius:var(--r-lg);
+    z-index:-1;
+  }
+  [data-docked] #jump:hover::before { border-color:var(--line2); }
+  [data-docked] #jump:active::before { background:var(--bg3); }
+  [data-docked] #jump:focus-visible { outline:0; }
+  [data-docked] #jump:focus-visible::before { outline:2px solid var(--focus); outline-offset:-2px; }
+  [data-docked] #channels { --occupant-h:var(--row-h); }
+  [data-docked] #channels .live-room [data-action="share-screen"] { opacity:1; pointer-events:auto; }
+  [data-docked] #channels .voice-channel:has(.channel-meta) { padding-right:var(--row-action-room); }
+  [data-docked] #channels .occupant-live-tag { position:relative; width:calc(var(--sp-10) * 2); }
+  [data-docked] #channels .occupant-live-tag::after {
+    content:"";
+    position:absolute;
+    inset-block:calc((var(--live-tag-h) - var(--occupant-h)) / 2);
+    left:0;
+    right:calc(-1 * var(--sp-4));
+  }
+  [data-docked] #channels .live-word { display:inline-flex; align-items:center; gap:var(--sp-1); visibility:visible; }
+  [data-docked] #channels .watch-word { visibility:hidden; }
+  [data-docked] #channels .occupant-live-tag:not([data-limit],[aria-pressed=true]):is(:hover,:focus-visible):has(.watch-word) .live-word { visibility:hidden; }
+  [data-docked] #channels .occupant-live-tag:not([data-limit],[aria-pressed=true]):is(:hover,:focus-visible) .watch-word { visibility:visible; }
+  [data-docked] #channels .occupant-live-tag[aria-pressed=true] .watch-eye,
+  [data-docked] #channels .occupant-live-tag[data-limit] .watch-limit {
+    display:block;
+    width:var(--icon-2xs);
+    height:var(--icon-2xs);
+  }
+  [data-docked] #channels .watch-limit { border:1px solid currentColor; border-radius:50%; }
+  [data-docked] #channels .occupant-live-tag[data-limit] {
+    border:1px solid var(--red);
+    color:var(--fg);
+    background:transparent;
+    filter:none;
+  }
+}
+@media (forced-colors:active) {
+  #channels button.has-unread::before { background:CanvasText; forced-color-adjust:none; }
+  #channels button[data-id][aria-current="page"] > .current-mark { border-color:Highlight; }
+  [data-docked] #channels .occupant-live-tag { outline:1px solid ButtonText; }
+  [data-docked] #channels .occupant-live-tag:focus-visible { outline:2px solid Highlight; }
+  [data-docked] #channels .room-member .sm-shield { background:Canvas; }
 }
 
 /* Voice panel (mockup .vc): the way back to the call from anywhere. */
@@ -1365,6 +1602,152 @@ button.held-by-deafen:disabled {
   opacity: 1;
 }
 
+/* V38 keeps the profile centred on the two composer tool rows. */
+[data-docked] #me-strip {
+  height:66px;
+  padding-left:var(--panel-pad);
+  padding-bottom:var(--sp-4-5);
+}
+[data-docked] .me-controls { gap:var(--action-gap); margin-left:auto; }
+[data-docked] #me-strip[data-presence=offline] .presence-dot {
+  border:2px solid var(--fg3);
+  background:var(--bg0);
+}
+#profile-reveal {
+  position:absolute;
+  inset:calc((var(--avatar-md) - var(--tap)) / 2);
+  width:var(--tap);
+  height:var(--tap);
+  padding:0;
+  background:transparent;
+}
+#profile-reveal[aria-expanded=true] { outline:2px solid var(--focus); outline-offset:-2px; }
+#profile-readout {
+  position:fixed;
+  margin:0;
+  width:max-content;
+  max-width:min(280px, calc(100vw - var(--sp-10)));
+  padding:var(--sp-5) var(--sp-6);
+  overflow-wrap:anywhere;
+  border:1px solid var(--line3);
+  border-radius:var(--r-lg);
+  background:var(--bg3);
+  color:var(--fg);
+  font-size:var(--fs-7);
+}
+#profile-readout small { display:block; font-size:var(--fs-4); color:var(--fg2); }
+[data-docked] #voice-dock .media-call:not(:empty) { margin-inline:0; }
+[data-docked] #voice-dock .vc:not(.rejoin-card) {
+  padding-inline:var(--panel-pad);
+  background:transparent;
+  border-inline:0;
+  border-bottom-color:transparent;
+  border-radius:0;
+}
+[data-docked] #voice-dock .vc-top { gap:var(--control-gap); }
+[data-docked] #voice-dock .vc-status b { overflow:hidden; text-overflow:ellipsis; }
+[data-docked] #voice-dock .ping {
+  height:var(--ctl-h-xs);
+  justify-content:center;
+  white-space:nowrap;
+}
+[data-docked] #voice-dock .ping.signal-detail {
+  order:-1;
+  width:var(--ctl-h-xs);
+  padding:0;
+  margin-inline:calc(-1 * var(--sp-1-5));
+}
+@media (pointer:coarse) {
+  [data-docked] #me-strip { gap:var(--control-gap); padding-right:var(--sp-2); }
+  [data-docked] .me-controls { gap:0; }
+  [data-docked] .me-controls .icon-button {
+    position:relative;
+    isolation:isolate;
+    width:var(--tap);
+    height:var(--tap);
+    background:transparent;
+  }
+  [data-docked] .me-controls .icon-button::before {
+    content:"";
+    position:absolute;
+    inset:calc((var(--tap) - var(--avatar-md)) / 2);
+    border-radius:var(--r-md);
+    z-index:-1;
+  }
+  [data-docked] .me-controls .icon-button:is(:hover,:active)::before { background:var(--bg4); }
+  [data-docked] .me-controls .icon-button.bad::before { background:var(--red-soft); }
+  [data-docked] #voice-dock .vc-status {
+    min-height:var(--tap);
+    padding-block:var(--control-gap) var(--sp-1);
+    margin-block:calc(-1 * var(--control-gap)) calc(-1 * var(--sp-1));
+  }
+  [data-docked] #voice-dock .ping {
+    min-width:var(--tap);
+    height:var(--tap);
+    margin-block:calc(-1 * var(--sp-5)) calc(-1 * var(--control-gap));
+    margin-right:calc(-1 * var(--sp-6));
+    padding-top:var(--sp-2);
+    padding-right:var(--panel-pad);
+  }
+  [data-docked] #voice-dock .ping.signal-detail {
+    margin-inline:calc(-1 * var(--panel-pad)) calc(-1 * var(--control-gap));
+    padding-inline:var(--panel-pad) 0;
+    justify-content:flex-start;
+  }
+  [data-docked] #voice-dock .vc:not(.rejoin-card) .vc-btns {
+    gap:var(--action-gap);
+    margin-block:calc(var(--sp-4-5) - var(--sp-3)) calc(-1 * var(--sp-4));
+  }
+  /* Four targets share the available content width, then borrow up to
+     4.5 px per side at the narrowest split. Their faces stay inset. */
+  [data-docked] #voice-dock .vc:not(.rejoin-card) .vc-btns:has([data-action=panel-invite]) {
+    --free:calc(100cqw - 2 * var(--panel-pad) - 4 * var(--tap));
+    --reach:max(0px, var(--free) / -2);
+    --space:clamp(0px, var(--free) / 3, var(--action-gap));
+    --inside:calc((var(--action-gap) - var(--space)) / 2);
+    gap:var(--space);
+    margin-inline:calc(-1 * var(--reach));
+  }
+  [data-docked] #voice-dock .vc:not(.rejoin-card) .vc-btns .media-button {
+    --start:var(--inside, 0px);
+    --end:var(--inside, 0px);
+    position:relative;
+    isolation:isolate;
+    background:transparent;
+    border:0;
+    height:var(--tap);
+    padding-block:var(--sp-3) var(--sp-4);
+    padding-inline:var(--start) var(--end);
+  }
+  [data-docked] #voice-dock .vc:not(.rejoin-card) .vc-btns .media-button:first-child { --start:var(--reach, 0px); }
+  [data-docked] #voice-dock .vc:not(.rejoin-card) .vc-btns .media-button:last-child { --end:var(--reach, 0px); }
+  [data-docked] #voice-dock .vc:not(.rejoin-card) .vc-btns .media-button::before {
+    content:"";
+    position:absolute;
+    inset:var(--sp-3) var(--end) var(--sp-4) var(--start);
+    border:1px solid var(--line);
+    border-radius:var(--r-md);
+    background:var(--bg3);
+    z-index:-1;
+  }
+  [data-docked] #voice-dock .vc:not(.rejoin-card) .vc-btns .media-button:is(:hover,:active)::before { background:var(--bg4); }
+  [data-docked] #voice-dock .vc:not(.rejoin-card) .vc-btns .media-button.vc-turn-on::before { background:var(--amber); border-color:transparent; }
+  [data-docked] #voice-dock .vc:not(.rejoin-card) .vc-btns .media-button[aria-pressed=true]::before { background:var(--amber-soft); border-color:var(--amber-line); }
+}
+@media (forced-colors:active) {
+  [data-docked] #me-strip .presence-dot {
+    forced-color-adjust:none;
+    background:CanvasText;
+    box-shadow:0 0 0 var(--dot-ring) Canvas;
+  }
+  [data-docked] #me-strip[data-presence=offline] .presence-dot { background:Canvas; border-color:CanvasText; }
+  [data-docked] #voice-dock .bars i { forced-color-adjust:none; background:CanvasText; }
+  [data-docked] #voice-dock .bars[data-quality=good] i:nth-child(4),
+  [data-docked] #voice-dock .bars[data-quality=ok] i:nth-child(n+3),
+  [data-docked] #voice-dock .bars[data-quality=bad] i:nth-child(n+2) { background:GrayText; }
+  [data-docked] .me-controls .icon-button.bad::before { outline:1px solid ButtonText; }
+}
+
 /* 3. Conversation header (mockup .mh) */
 .conversation {
   grid-column: 4;
@@ -1383,6 +1766,7 @@ button.held-by-deafen:disabled {
   flex: none;
   min-width: 0;
 }
+.channel-identity { display: contents; }
 .stage-header-left {
   display: flex;
   align-items: center;
@@ -1444,6 +1828,7 @@ button.held-by-deafen:disabled {
   display: none;
 }
 .channel-head .search {
+  container: search-trigger / inline-size;
   height: var(--search-h);
   width: var(--search-w);
   flex: 0 1 var(--search-w);
@@ -1464,6 +1849,100 @@ button.held-by-deafen:disabled {
   border-color: var(--line2);
   color: var(--fg2);
 }
+@container search-trigger (width < 116px) {
+  #head-search .kbd { display: none; }
+}
+/* W08: Search keeps one opener as its label appears and disappears. */
+#channel-head[data-fold] :is(#head-threads, #head-pins, #head-notifications),
+#channel-head[data-icon] #head-search span { display: none; }
+#channel-head[data-fold] #head-more { display: inline-grid; }
+#channel-head[data-fold]:not([data-touch]) .stage-header-left { flex: 1; max-width: none; }
+#channel-head[data-fold]:not([data-touch]) .topic { display: none; }
+#channel-head[data-icon] #head-search {
+  min-width: var(--hb-w);
+  flex: 0 0 var(--hb-w);
+  justify-content: center;
+  margin-left: 0;
+  padding: 0;
+}
+#channel-head[data-icon] #head-search svg { width: var(--sp-8); height: var(--sp-8); }
+#channel-head[data-fold]:not([data-icon]) #head-search {
+  flex: 0 0 clamp(var(--search-w-min), var(--usable) - 370px, var(--search-w));
+}
+/* W39–43. Adjacent touch targets with compact faces. Only the identity
+   itself is tappable, leaving a draggable gap before the tools. */
+#channel-head[data-touch], #channel-head[data-touch] .acts { gap: 0; }
+#channel-head[data-touch] .channel-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  position: relative;
+  min-width: var(--tap);
+  height: var(--tap);
+  margin-right: auto;
+}
+#channel-head[data-touch] .stage-header-left { flex: none; max-width: 100%; }
+#channel-head[data-touch] .topic { display: block; flex: 0 1 auto; }
+#channel-head[data-touch]:not([data-preview]) .topic { visibility: hidden; }
+#topic-toggle {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  min-width: var(--tap);
+  padding: 0;
+  background: transparent;
+}
+#topic-details {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: var(--panel-pad);
+  width: min(var(--search-w-open), 100vw - 2 * var(--panel-pad));
+  overflow: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+  color: var(--fg);
+  background: var(--bg3);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-xl);
+  box-shadow: var(--shadow-2);
+}
+#topic-details p { margin: var(--sp-4) 0 0; color: var(--fg2); }
+#channel-head[data-touch] #head-actions { margin-left: var(--sp-4); }
+body[data-chrome="custom"] #channel-head[data-touch] #head-actions { margin-left: var(--tap); }
+#channel-head[data-touch] :is(.icon-button, #head-search) {
+  position: relative;
+  isolation: isolate;
+  width: var(--tap);
+  min-width: var(--tap);
+  height: var(--tap);
+  flex: none;
+  margin-left: 0;
+  border: 0;
+  background: transparent;
+}
+#channel-head[data-touch]:not([data-icon]) #head-search {
+  width: clamp(var(--search-w-min), var(--usable) - 442px, var(--search-w));
+  flex: none;
+  padding-inline: var(--sp-3);
+  gap: var(--control-gap);
+}
+#channel-head[data-touch] :is(.icon-button, #head-search)::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: var(--hb-w);
+  height: var(--hb-w);
+  border-radius: var(--r-md);
+}
+#channel-head[data-touch] #head-search::before {
+  inset-inline: 0;
+  width: 100%;
+  border: 1px solid var(--line);
+  background: var(--bg1);
+}
+#channel-head[data-touch][data-icon] #head-search::before { width: var(--hb-w); margin: auto; }
+#channel-head[data-touch] :is(.icon-button, #head-search):is(:hover, .is-active)::before { background: var(--bg4); }
 .drawer-toggle {
   display: none;
 }
@@ -1472,8 +1951,28 @@ button.held-by-deafen:disabled {
    native, drawn by the app over the top right of the header (and the top
    edge resizes natively). The page only keeps that corner clear; see
    shell.js. */
-body[data-chrome="custom"] .channel-head {
-  padding-right: calc(var(--caption-reserve) + var(--sp-5) + var(--sp-4));
+/* W01. Only the rightmost docked heading shares the native caption. */
+body:is([data-layout="wide"], [data-layout="regular"]) .peoplepane { padding-top: 0; }
+body:is([data-layout="wide"], [data-layout="regular"]) :is(.ctx-h, .thr-h),
+body:is([data-layout="wide"], [data-layout="regular"], [data-layout="compact"]) .res-h {
+  height: var(--subbar-h);
+  flex: none;
+  padding-block: 0;
+  padding-inline-start: var(--panel-pad);
+  border-bottom: 1px solid var(--line);
+}
+body[data-chrome="custom"] .channel-head,
+body[data-chrome="custom"]:is([data-layout="wide"], [data-layout="regular"]) :is(.ctx-h, .thr-h),
+body[data-chrome="custom"]:is([data-layout="wide"], [data-layout="regular"], [data-layout="compact"]) .res-h {
+  padding-right: calc(var(--caption-reserve) + var(--sp-4));
+  app-region: drag;
+}
+body[data-chrome="custom"] :is(.ctx-h, .thr-h, .res-h) button { app-region: no-drag; }
+body[data-chrome="custom"]:is([data-layout="regular"], [data-layout="wide"]):is(
+  [data-thread-open="true"], [data-roster-collapsed="false"]:not([data-channel-kind="voice"])
+) .channel-head,
+body[data-chrome="custom"][data-search="open"]:not(:is([data-layout="phone"], [data-layout="narrow"])) .channel-head {
+  padding-right: var(--sp-4);
 }
 /* Native window moves: WebView2 treats app-region: drag as the caption
    (drag, Aero Snap, double-click maximise). Controls inside those regions
@@ -1498,6 +1997,7 @@ body[data-chrome="custom"] .workspace:has(#panes[hidden]) .win-titlebar {
   flex: 1;
   min-height: 0;
   display: flex;
+  min-width: 0;
 }
 .conversation-main {
   display: flex;
@@ -1542,6 +2042,27 @@ body[data-roster-collapsed="true"] .peoplepane {
   font: 500 var(--fs-3) var(--mono);
   color: var(--fg3);
 }
+#people-heading svg { display: none; }
+body:is([data-layout="wide"], [data-layout="regular"]) #people .ctx-h {
+  container: people-title / inline-size;
+  gap: var(--control-gap);
+}
+body:is([data-layout="wide"], [data-layout="regular"]) #people-heading {
+  display: flex;
+  flex: none;
+  color: var(--fg);
+  font-size: var(--fs-9);
+}
+/* The container excludes native caption controls. Keep the full label and
+   count on the heading for assistive technology even at the 200px limit. */
+@container people-title (width < 85px) {
+  #people-heading span, #roster-count { display: none; }
+  #people-heading svg { display: block; }
+}
+@container people-title (width < 114px) {
+  #people-heading:has(+ [data-long]) span, #roster-count[data-long] { display: none; }
+  #people-heading:has(+ [data-long]) svg { display: block; }
+}
 #people-close {
   display: none;
 }
@@ -1572,6 +2093,19 @@ body[data-roster-collapsed="true"] .peoplepane {
 .member-group h3[data-count]::after {
   content: " — " attr(data-count);
   font-variant-numeric: tabular-nums;
+}
+body:is([data-layout="wide"], [data-layout="regular"]) #online-members {
+  padding-top: var(--sp-4);
+}
+body:is([data-layout="wide"], [data-layout="regular"]) #online-members .member-group {
+  flex: none;
+}
+body:is([data-layout="wide"], [data-layout="regular"]) #online-members h3 {
+  padding: 0 var(--panel-pad);
+  line-height: var(--ctl-h-lg);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .member-group .member {
   display: grid;
@@ -1647,6 +2181,11 @@ body[data-roster-collapsed="true"] .peoplepane {
 }
 .member-activity.is-live {
   color: var(--green);
+}
+#online-members .member-activity svg {
+  width: var(--sp-6);
+  height: var(--sp-6);
+  margin-right: var(--control-gap);
 }
 .member.is-offline .member-name {
   color: var(--fg2);
@@ -2433,9 +2972,12 @@ body:is([data-layout="compact"], [data-layout="narrow"]) #sl-shortcuts {
   }
 }
 
-/* regular: everything open; the topic gives way first, then search narrows. */
+/* W14. Keep the saved --left intact while search borrows room. */
+body:is([data-layout="wide"], [data-layout="regular"])[data-search="open"] .panes {
+  grid-template-columns: var(--rail-w) min(var(--left), 100% - var(--bp-regular) + 1px + var(--side-w-compact)) 0 minmax(0, 1fr);
+}
 
-/* compact: sidebar 232, members and room chat become drawers, the header's
+/* compact: sidebar 232, members become a drawer, the header's
    secondary actions fold into More. */
 body[data-layout="compact"] .panes {
   grid-template-columns: var(--rail-w) var(--side-w-compact) 0 minmax(0, 1fr);
@@ -2443,7 +2985,8 @@ body[data-layout="compact"] .panes {
 body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) .splitter,
 body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) .channel-head .topic,
 body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) #stage-view-switcher,
-body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) :is(#head-threads, #head-pins, #head-notifications, #head-search) {
+body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) :is(#head-threads, #head-pins, #head-notifications),
+body[data-layout="phone"] #head-search {
   display: none;
 }
 body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) #head-more,
@@ -2457,7 +3000,7 @@ body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) 
 body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) .peoplepane {
   display: none;
   position: absolute;
-  top: 0;
+  top: var(--subbar-h);
   right: 0;
   bottom: 0;
   z-index: 25;
@@ -2471,11 +3014,11 @@ body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"])[
 body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"])[data-people-open="true"] #people-scrim {
   display: block;
   position: absolute;
-  inset: 0;
+  inset: var(--subbar-h) 0 0;
   z-index: 24;
   background: var(--scrim);
 }
-body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) .stage-split.is-voice-chat > .chat-panel {
+body:is([data-layout="narrow"], [data-layout="phone"]) .stage-split.is-voice-chat > .chat-panel {
   position: absolute;
   top: 0;
   right: 0;
@@ -2499,16 +3042,15 @@ body[data-layout="compact"] #voice-dock .vc-btns svg {
 }
 
 /* narrow (browser only): the channel sidebar is a drawer; the rail stays.
-   Also at compact while search is open (search.css): its results take the
-   members' place, and the feed keeps room for the result in context. */
-body:is([data-layout="narrow"], [data-layout="compact"][data-search="open"]) .panes {
+   Also below 997px during compact search (W10, shell.js). */
+body:is([data-layout="narrow"], [data-search-drawer][data-search="open"]) .panes {
   grid-template-columns: var(--rail-w) 0 0 minmax(0, 1fr);
 }
-body:is([data-layout="narrow"], [data-layout="phone"], [data-layout="compact"][data-search="open"]) .drawer-toggle,
-body:is([data-layout="narrow"], [data-layout="phone"], [data-layout="compact"][data-search="open"]) .drawer-only {
+body:is([data-layout="narrow"], [data-layout="phone"], [data-search-drawer][data-search="open"]) .drawer-toggle,
+body:is([data-layout="narrow"], [data-layout="phone"], [data-search-drawer][data-search="open"]) .drawer-only {
   display: inline-grid;
 }
-body:is([data-layout="narrow"], [data-layout="compact"][data-search="open"]) .navpane {
+body:is([data-layout="narrow"], [data-search-drawer][data-search="open"]) .navpane {
   display: none;
   position: absolute;
   top: 0;
@@ -2518,13 +3060,13 @@ body:is([data-layout="narrow"], [data-layout="compact"][data-search="open"]) .na
   width: min(var(--drawer-w), calc(100% - var(--rail-w) - var(--drawer-gutter)));
   box-shadow: var(--shadow-2);
 }
-body:is([data-layout="narrow"], [data-layout="compact"][data-search="open"])[data-statusline="off"] .navpane {
+body:is([data-layout="narrow"], [data-search-drawer][data-search="open"])[data-statusline="off"] .navpane {
   bottom: 0;
 }
-body:is([data-layout="narrow"], [data-layout="compact"][data-search="open"])[data-nav-open="true"] .navpane {
+body:is([data-layout="narrow"], [data-search-drawer][data-search="open"])[data-nav-open="true"] .navpane {
   display: flex;
 }
-body:is([data-layout="narrow"], [data-layout="compact"][data-search="open"])[data-nav-open="true"] #drawer-scrim {
+body:is([data-layout="narrow"], [data-search-drawer][data-search="open"])[data-nav-open="true"] #drawer-scrim {
   display: block;
   position: absolute;
   top: 0;
@@ -2534,7 +3076,7 @@ body:is([data-layout="narrow"], [data-layout="compact"][data-search="open"])[dat
   z-index: 29;
   background: var(--scrim);
 }
-body:is([data-layout="narrow"], [data-layout="compact"][data-search="open"]) .channel-head {
+body:is([data-layout="narrow"], [data-search-drawer][data-search="open"]) .channel-head {
   padding-left: var(--sp-4);
 }
 
@@ -2883,6 +3425,96 @@ dialog[open]::backdrop {
   justify-content: flex-end;
   padding-top: var(--sp-4);
   border-top: 1px solid var(--line);
+}
+.member-card-details { display: contents; }
+#member-card { overflow: auto; overscroll-behavior: contain; }
+#member-card > *, #member-card .member-card-details > * { flex: none; }
+#member-card .member-card-chip { max-width: 100%; overflow-wrap: anywhere; height: auto; min-height: var(--sp-9); }
+#member-card .member-card-status, .member-card-state {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: visible;
+  font-size: var(--fs-3);
+}
+.member-card-state { color: var(--fg2); }
+#member-card .member-card-actions:has(.member-card-row) {
+  flex-direction: column;
+  gap: var(--action-gap);
+  container: profile-actions / inline-size;
+}
+.member-card-row {
+  display: flex;
+  gap: var(--action-gap);
+  align-items: center;
+}
+.member-card-row > :nth-child(2),
+.member-card-row > :first-child:has(+ [hidden]) { margin-right: auto; }
+.member-card-target {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  padding: 0;
+  border: 0;
+}
+.member-card-target:hover { background: transparent; }
+.member-card-target .chrome-btn { pointer-events: none; }
+.member-card-target:is(:hover, :active, [aria-expanded="true"]) .chrome-btn {
+  background: var(--bg5);
+  color: var(--fg);
+  border-color: var(--line3);
+}
+.member-card-target:focus-visible { outline: none; }
+.member-card-target:focus-visible .chrome-btn { outline: 2px solid var(--focus); outline-offset: 2px; }
+.member-card-destination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--ctl-h);
+  width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding-block: var(--sp-2);
+  text-align: center;
+  line-height: 1.35;
+  font-size: var(--fs-5);
+}
+@container profile-actions (width < 252px) {
+  .member-card-row .chrome-btn:not(.chrome-icon-btn) { padding-inline: var(--sp-3); }
+}
+@media (pointer: coarse) {
+  body:not([data-layout="phone"]) #member-card :is(.member-card-target, .member-card-reset, .member-vol-slider) {
+    min-width: var(--tap);
+    height: var(--tap);
+  }
+  body:not([data-layout="phone"]) #member-card :is(.member-card-vol-actions, .member-card-volume) { gap: var(--action-gap); }
+  body:not([data-layout="phone"]) #member-card .member-card-actions:has(.member-card-row) {
+    margin-bottom: calc((var(--ctl-h) - var(--tap)) / 2);
+  }
+  body:not([data-layout="phone"]) #member-card .member-card-actions:has(.member-card-destination[hidden] + [hidden]) { padding-top: 0; }
+  body:not([data-layout="phone"]) #member-card .member-card-destination { min-height: var(--tap); }
+}
+@media (pointer: coarse) and (forced-colors: none) {
+  body:not([data-layout="phone"]) #member-card .member-vol-slider::-webkit-slider-thumb {
+    box-sizing: border-box;
+    width: var(--volume-touch-thumb);
+    height: var(--volume-touch-thumb);
+    margin-top: var(--volume-touch-offset);
+    transform: none;
+  }
+  body:not([data-layout="phone"]) #member-card .member-vol-slider::-moz-range-thumb {
+    box-sizing: border-box;
+    width: var(--volume-touch-thumb);
+    height: var(--volume-touch-thumb);
+  }
+}
+@media (forced-colors: active) {
+  .member-card-target:focus-visible .chrome-btn { outline-color: Highlight; }
+  #member-card .member-vol-slider { appearance: auto; }
+  #member-card .member-vol-slider::-webkit-slider-thumb { all: revert; }
+  #member-card .member-vol-slider::-webkit-slider-runnable-track { all: revert; }
+  #member-card .member-vol-slider::-moz-range-thumb { all: revert; }
+  #member-card .member-vol-slider::-moz-range-track { all: revert; }
 }
 
 /* ============================================================
@@ -3470,6 +4102,17 @@ dialog.image-lightbox::backdrop {
 .chat-panel > .pane-split { display: none; }
 .stage-split.is-voice-chat > .chat-panel > .pane-split { display: block; }
 body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) :is(.stage-split.is-voice-chat > .chat-panel, .threadpane, .peoplepane) > .pane-split { display: none; }
+body[data-layout="compact"] .stage-split.is-voice-chat > .chat-panel {
+  flex-basis:280px;
+  width:280px;
+  max-width:none;
+}
+#voice-chat-scrim:not([hidden]) {
+  position:fixed;
+  inset:0;
+  z-index:5;
+  background:var(--scrim);
+}
 .voice-chat-head {
   display: flex;
   align-items: center;
@@ -3680,7 +4323,21 @@ body[data-layout="phone"] #feed {
   outline-offset: -2px;
 }
 .post.is-first { margin-top: var(--msg-gap-y); }
-/* A group keeps its top margin under NEW (mockup), not under a day divider. */
+/* R01, R02 and R08. Count padding on both messages in the gap.
+   The date divider and the first unread row each own their spacing. */
+.stage-split:not(.is-voice-chat) #feed > .post:has(+ .is-cont) { padding-bottom: var(--sp-1); }
+.stage-split:not(.is-voice-chat) #feed > .post.is-cont { padding-top: var(--sp-1); }
+.stage-split:not(.is-voice-chat) #feed > .post + .post.is-first { margin-top: calc(var(--msg-gap-y) + var(--sp-2)); }
+.stage-split:not(.is-voice-chat) #feed .newline {
+  margin-block: max(var(--sp-6), calc(var(--msg-gap-y) + var(--sp-2))) var(--action-gap);
+}
+.stage-split:not(.is-voice-chat) #feed .date-divider + .newline { margin-top: var(--sp-3); }
+.stage-split:not(.is-voice-chat) #feed .newline + .post.is-first { margin-top: 0; }
+.stage-split:not(.is-voice-chat) #feed .newline + .post > .hovbar {
+  top: auto;
+  bottom: 100%;
+  right: calc(var(--feed-x) + var(--new-width, 35px) + var(--action-gap));
+}
 .date-divider + .post { margin-top: 0; }
 .post:hover, .post:focus-within { background: color-mix(in srgb, var(--fg) 2.2%, transparent); }
 .post.is-mention { background: var(--mention-row); box-shadow: inset 2px 0 0 var(--amber); }
@@ -3848,6 +4505,30 @@ body[data-layout="phone"] #feed {
 .rp b { color: var(--fg2); font-weight: 600; flex: none; }
 .rp-text { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .rp:hover, .rp:hover b { color: var(--fg); }
+#feed .rp {
+  width: fit-content;
+  max-width: 100%;
+  min-height: var(--ctl-h-xs);
+}
+#feed .rp b { max-width: 40%; overflow: hidden; text-overflow: ellipsis; }
+#feed .rp .avatar { flex: none; }
+#feed .rp::before { top: 50%; height: 50%; }
+#feed .rp:is(:hover, :focus-visible, :active) { background: var(--bg4); color: var(--fg); }
+#feed .rp:focus-visible { outline: 2px solid var(--focus); outline-offset: 0; }
+/* R10. A quote reserves room before hover. NEW owns a separate toolbar
+   position above its message, so that quote can always use the full line. */
+body:not([data-layout="phone"]) .stage-split:not(.is-voice-chat) #feed > .has-rp:not(.newline + *) > .rp {
+  max-width: calc(100% - max(0px, var(--reply-tools) + var(--sp-3) + var(--action-gap) - var(--msg-pad-end)));
+}
+#feed { --reply-tools: calc(6 * var(--hb-w) + var(--sp-3)); }
+#feed[data-short-reply] { --reply-tools: calc(var(--hb-w) + var(--sp-3)); }
+body:not([data-layout="phone"]) .stage-split:not(.is-voice-chat) #feed[data-short-reply] > .has-rp:not(.newline + *) > .hovbar {
+  top: calc(var(--sp-1-5) + (var(--ctl-h-xs) - var(--ctl-h)) / 2);
+  right: var(--sp-3);
+  padding-block: 0;
+  border-block-width: 0;
+}
+body:not([data-layout="phone"]) .stage-split:not(.is-voice-chat) #feed[data-short-reply] > .has-rp:not(.newline + *) > .hovbar .hb:not(:last-child) { display: none; }
 
 /* Attachments and reactions. */
 .post-main .attachment { margin-top: var(--sp-3); border-radius: var(--r-xl); background: var(--bg1); }
@@ -3988,16 +4669,22 @@ body[data-layout="phone"] #feed {
 #feed > .post:nth-child(-n + 2) > .hovbar { top: var(--sp-1); }
 
 /* Inline edit. */
-.inline-edit-form { margin-top: var(--sp-2); }
+.inline-edit-form {
+  margin-top: var(--sp-2);
+  padding: var(--sp-4);
+  border: 1px solid var(--line3);
+  border-radius: var(--r-lg);
+  background: var(--bg3);
+}
+.inline-edit-form:has(textarea:focus) { outline: 2px solid var(--focus); }
 .inline-edit-form textarea {
   display: block;
   width: 100%;
   field-sizing: content;
-  max-height: 40vh;
-  padding: var(--sp-4) var(--sp-6);
-  border: 1px solid var(--amber-line);
-  border-radius: var(--r-lg);
-  background: var(--bg3);
+  max-height: min(40vh, calc(var(--app-h, 100dvh) * .32));
+  padding: var(--sp-1);
+  border: 0;
+  background: transparent;
   color: var(--fg);
   font-size: var(--msg-fs);
   line-height: var(--msg-lh);
@@ -4012,16 +4699,7 @@ body[data-layout="phone"] #feed {
 /* Outbox status under a queued message (mockup states: outbox). */
 .sst.is-err { color: var(--red); }
 .sst.is-warn { color: var(--amber); }
-.sst .sst-act {
-  padding: 0;
-  height: auto;
-  color: var(--fg);
-  font-weight: 600;
-  text-decoration: underline;
-  text-decoration-color: var(--line3);
-  text-underline-offset: 2px;
-}
-.sst .sst-act:hover { background: none; text-decoration-color: currentColor; }
+
 
 /* System rows (go-live, stream ended, first arrival, pin): quiet lines in
    the message column, no box (owner feedback rc.8). The text wraps under
@@ -4167,6 +4845,12 @@ body:is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) 
   white-space: nowrap;
 }
 .typing b { color: var(--fg2); font-weight: 600; }
+body:not([data-layout="phone"]) .stage-split:not(.is-voice-chat) #typing-bar { gap: var(--msg-gap-x); }
+body:not([data-layout="phone"]) .stage-split:not(.is-voice-chat) #typing-bar .dots3 {
+  flex: 0 0 var(--msg-avatar);
+  justify-content: center;
+}
+#typing-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .typing:not(.is-active) .dots3 { visibility: hidden; }
 .dots3 { display: inline-flex; gap: var(--sp-1-5); }
 .dots3 i { width: var(--typing-dot); height: var(--typing-dot); border-radius: 50%; background: var(--fg3); opacity: .25; }
@@ -4292,7 +4976,11 @@ body[data-layout="phone"] .typing { padding: 0 var(--sp-7); }
 }
 #reply-bar-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #reply-bar-text b { color: var(--fg2); font-weight: 600; }
-.reply-bar .ib { width: var(--ctl-h-xs); height: var(--ctl-h-xs); }
+.reply-bar { min-height: 46px; }
+#reply-bar-text > span { display: block; overflow: hidden; text-overflow: ellipsis; }
+.reply-bar .ib { flex: none; width: var(--ctl-h-xs); height: var(--ctl-h-xs); }
+body[data-layout="phone"] .reply-bar { min-height: 50px; }
+body[data-layout="phone"] #reply-cancel { width: var(--tap); height: var(--tap); }
 
 /* Slash command list, above the card. */
 .slash-pop {
@@ -4334,8 +5022,10 @@ body[data-layout="phone"] .typing { padding: 0 var(--sp-7); }
 body[data-layout="phone"] .slash-pop .pr { height: var(--tap); }
 
 /* Inline edit actions: the keys, then Cancel and Save. */
-.inline-edit-form .edit-actions { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-2); }
+.inline-edit-form .edit-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--action-gap); margin-top: var(--sp-2); }
 .inline-edit-form .edit-actions .edit-hint { margin: 0 auto 0 0; }
+.inline-edit-form .edit-actions .btn { flex: none; min-height: var(--ctl-h); }
+body[data-layout="phone"] .inline-edit-form .edit-actions .btn { min-height: var(--tap); }
 
 /* Profile triggers on a message: the name and the avatar. */
 .post-who.is-clickable, .post > .avatar.is-clickable { cursor: pointer; border-radius: var(--r-xs); }
@@ -4393,37 +5083,64 @@ body[data-layout="phone"] .edit-recovery { margin: 0 var(--sp-5) var(--sp-2); }
 body[data-layout="phone"] .edit-recovery-item { flex-wrap: wrap; }
 
 /* Unsent messages: a notice above the composer and the list behind it. */
+.typing[data-unsent] { height: calc(var(--ctl-h) + var(--sp-3)); }
 .unsent-notice {
   flex: none;
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
-  margin: 0 var(--chat-gutter) var(--sp-2);
-  padding: var(--sp-2) var(--sp-5);
-  border-radius: var(--r-lg);
-  border: 1px solid var(--red-line);
-  background: var(--red-soft);
-  color: var(--red);
+  gap: var(--control-gap);
+  margin-left: auto;
+  padding: 0 var(--sp-5);
+  min-height: var(--ctl-h);
+  color: var(--fg);
+  background: var(--bg3);
+  border: 1px solid var(--line2);
+  border-radius: var(--control-radius);
   font-size: var(--fs-5);
   font-weight: 600;
-  text-align: left;
 }
-.unsent-notice .unsent-review { margin-left: auto; color: var(--fg); text-decoration: underline; text-underline-offset: 2px; }
-.unsent-notice:hover .unsent-review { text-decoration-thickness: 2px; }
-body[data-layout="phone"] .unsent-notice { min-height: var(--tap); margin: 0 var(--sp-5) var(--sp-2); }
+.unsent-notice svg { color: var(--amber); }
+.unsent-notice:hover { background: var(--bg4); }
+body[data-layout="phone"] #typing-bar[data-unsent] {
+  display: flex;
+  padding-inline-end: var(--sp-5);
+  height: calc(var(--tap) + var(--sp-2));
+}
+body[data-layout="phone"] .unsent-notice { min-height: var(--tap); padding: 0 var(--sp-4); }
 .unsent-dialog { width: min(var(--unsent-w), calc(100% - var(--sp-8))); }
-.unsent-list { list-style: none; margin: 0 0 var(--sp-6); padding: 0; max-height: 50vh; overflow-y: auto; display: grid; gap: var(--sp-3); }
-.unsent-item { padding: var(--sp-4) var(--sp-5); border: 1px solid var(--line2); border-radius: var(--r-lg); background: var(--bg1); }
-.unsent-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-4); }
+.unsent-dialog[open] { display: flex; flex-direction: column; max-height: min(90vh, calc(var(--app-h, 100dvh) - var(--sp-10))); }
+.unsent-list, .unsent-details {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.unsent-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-3); }
+.unsent-item { min-width: 0; padding: var(--sp-4) var(--sp-5); border: 1px solid var(--line2); border-radius: var(--r-lg); background: var(--bg1); }
+.unsent-item:focus-visible { outline-offset: -2px; }
+.unsent-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--sp-4); }
 .unsent-head b { color: var(--fg); font-weight: 600; }
 .unsent-head .mono { color: var(--fg3); font-size: var(--fs-3); }
 .unsent-why { display: block; color: var(--red); font-size: var(--fs-4); margin-top: var(--sp-1); }
-.unsent-dialog p.unsent-body { margin: var(--sp-2) 0 0; color: var(--txt); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8lh; overflow: hidden; }
-.unsent-files { display: block; color: var(--fg3); font: 500 var(--fs-3) var(--mono); margin-top: var(--sp-1); }
-.unsent-acts { display: flex; gap: var(--sp-5); margin-top: var(--sp-3); }
-.unsent-acts .sst-act { padding: 0; height: auto; color: var(--fg); font-weight: 600; text-decoration: underline; text-decoration-color: var(--line3); text-underline-offset: 2px; }
-.unsent-empty { color: var(--fg3); }
-body[data-layout="phone"] .unsent-acts .sst-act { min-height: var(--tap); }
+.unsent-dialog p.unsent-body { margin: var(--sp-2) 0 0; color: var(--txt); white-space: pre-wrap; overflow-wrap: anywhere; }
+.unsent-files { margin-block: var(--sp-3); }
+.unsent-file { padding-inline: 0; align-items: center; border-top: 1px solid var(--line); }
+.unsent-filename { align-self: end; display: flex; min-width: 0; color: var(--fg); }
+.unsent-filename > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.unsent-file button:focus-visible { outline-offset: -2px; }
+.unsent-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--action-gap); margin-top: var(--sp-3); }
+.sst .unsent-acts { flex-basis: 100%; margin-top: 0; }
+.sst .unsent-acts button { margin-left: 0; }
+.sst .post-state { min-width: 0; flex: 1; }
+.unsent-acts .btn { min-height: var(--ctl-h); height: auto; white-space: normal; }
+.unsent-acts [data-recover="discard"] { color: var(--red); }
+.recovery-status { color: var(--fg2); font-size: var(--fs-4); }
+.recovery-status:empty { display: none; }
+body[data-layout="phone"] :is(.unsent-acts, .unsent-dialog) button { min-height: var(--tap); min-width: var(--tap); }
+@media (max-height: 420px) {
+  .unsent-dialog .unsent-lead { display: none; }
+  .unsent-dialog .dialog-actions { margin-top: var(--sp-3); }
+}
 
 /* ============================================================
    COMMAND PALETTE, SHORTCUT SHEET, KEYBINDS (work package 9)
@@ -4629,6 +5346,24 @@ body[data-layout="phone"] .pal-g .pr .pal-acts { display: grid; }
 .pal-f .pal-only { margin-left: auto; }
 .pal-f .pal-does { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg2); }
 .pal-f .pal-more .pal-does { color: inherit; }
+/* Phone rows already offer Actions. Keep the equivalent button for screen
+   readers and reveal it when focused, even with keyboard hints off. */
+body[data-layout="phone"]:not([data-shortcut-hints="on"]) .palette .pal-f > :is(.pal-enter:not(.is-disabled), .pal-more:not(:focus)) {
+  position: absolute;
+  width: 1px;
+  min-width: 0;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+body[data-layout="phone"]:not([data-shortcut-hints="on"]) .palette .pal-f:not(:has(.is-disabled, :focus)) {
+  padding: 0;
+  min-height: 0;
+  border: 0;
+}
+@media (forced-colors: active) {
+  .pal-g .pr.on { outline: 2px solid Highlight; outline-offset: -2px; }
+}
 /* A phone gets the same rounded card (mockup), a gutter each side, 44 px
    rows and all four footer hints. The Esc chip is its close control: a
    44 px hit area around the drawn chip; a tap outside the card closes too. */
@@ -4967,12 +5702,179 @@ body[data-layout="phone"] .thread-tb :is(.ib, .chip) { min-width: var(--tap); he
 }
 .thread-send[hidden] { display: none; }
 .thread-send:disabled { opacity: 0.6; }
+.thread-tb button[hidden] { display: none; }
+
+/* Docked threads share chat's bottom line. Drawers retain the title and
+   the original tools. The full title still names the docked landmark. */
+body:is([data-layout="wide"], [data-layout="regular"]) .thr-h {
+  container: thread-heading / inline-size;
+  gap: var(--control-gap);
+}
+body:is([data-layout="wide"], [data-layout="regular"]) .thr-h :is(.thr-h-sep, #thread-title) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+@container thread-heading (width < 108px) {
+  /* At 240px the Windows caption leaves 77px inside the header.
+     Give that space to the title and Close before the decorative icon. */
+  .thr-h > svg { display: none; }
+}
+@container thread-heading (width < 76px) {
+  .thr-h h2 { position: absolute; clip-path: inset(50%); }
+  .thr-h .icon-button { margin-left: auto; }
+}
+.thread-opening, .thread-count {
+  margin: var(--sp-4) var(--panel-pad);
+  overflow-wrap: anywhere;
+}
+.thread-count {
+  display: flex;
+  align-items: center;
+  gap: var(--action-gap);
+  color: var(--fg3);
+  font-size: var(--fs-4);
+}
+.thread-count::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.thread-list .thread-opening .post-head { display: block; }
+.thread-list .thread-opening .post-head + .post-text { display: block; margin-left: 0; color: var(--txt); }
+/* Like the phone layout, give the language and Copy a row outside the
+   scroller when the text column is narrow. This covers replies as well. */
+body:is([data-layout="wide"], [data-layout="regular"]) .thread-list .codew {
+  container: thread-code / inline-size;
+  display: flex;
+  flex-direction: column;
+  --copy-height: var(--ctl-h-xs);
+}
+@media (pointer: coarse) {
+  body:is([data-layout="wide"], [data-layout="regular"]) .thread-list .codew { --copy-height: var(--tap); }
+}
+@container thread-code (width < 480px) {
+  .codew .code-bar {
+    position: static;
+    order: -1;
+    justify-content: flex-end;
+    padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-5);
+    border: 1px solid var(--line);
+    border-bottom: 0;
+    border-radius: var(--r-lg) var(--r-lg) 0 0;
+  }
+  .codew .code-lang { margin-right: auto; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .codew .cpy { flex: none; height: var(--copy-height); }
+  .codew pre.code { padding-right: var(--sp-6); border-radius: 0 0 var(--r-lg) var(--r-lg); }
+  .codew .fade { top: auto; height: calc(100% - var(--copy-height) - var(--sp-2)); }
+}
+body:is([data-layout="wide"], [data-layout="regular"]) .thread-list .post { padding-left: var(--panel-pad); }
+body:is([data-layout="wide"], [data-layout="regular"]) .thread-comp {
+  margin: 0 var(--sp-4) var(--sp-7);
+  padding-block: var(--sp-3);
+}
+body:is([data-layout="wide"], [data-layout="regular"]) .thread-comp :is(textarea, .thread-tb) { min-height: var(--ctl-h-md); }
+body:is([data-layout="wide"], [data-layout="regular"]) .thread-comp textarea {
+  line-height: var(--sp-9);
+  padding-left: calc(var(--sp-4) - 1px);
+}
+body:is([data-layout="wide"], [data-layout="regular"]) .thread-tb .chip {
+  min-width: var(--ctl-h-xs);
+  justify-content: center;
+}
+
+/* The inner face of a button stays compact even on a touch desktop. */
+@media (pointer: coarse) {
+  body:is([data-layout="wide"], [data-layout="regular"]) .thread-comp {
+    gap: var(--action-gap);
+  }
+  body:is([data-layout="wide"], [data-layout="regular"]) .thread-comp textarea { padding-right: 0; }
+  .thread-comp[data-stacked] { flex-wrap: wrap; justify-content: flex-end; }
+  .thread-comp[data-stacked] textarea { flex: 0 0 100%; }
+  body:is([data-layout="wide"], [data-layout="regular"]) :is(.thread-tb, .thread-send) {
+    margin-block: calc((var(--ctl-h-md) - var(--tap)) / 2);
+    gap: var(--action-gap);
+  }
+  body:is([data-layout="wide"], [data-layout="regular"]) .thread-tb button:is(.ib, .chip),
+  body:not([data-layout="phone"], [data-channel-kind="voice"]) .comp .tb :is(.ib, .chip) {
+    min-width: var(--tap);
+    height: var(--tap);
+    justify-content: center;
+  }
+  #context-menu:has([data-key="slash"]) button { min-height: var(--tap); }
+  body:not([data-layout="phone"], [data-channel-kind="voice"]) .comp #message {
+    min-height: calc(var(--composer-min-h) - var(--sp-1));
+    padding-bottom: var(--sp-2);
+  }
+  body:not([data-layout="phone"], [data-channel-kind="voice"]) .comp .tb {
+    padding: 0 0 0 var(--sp-0-5);
+    gap: var(--action-gap);
+    container: chat-touch / inline-size;
+  }
+  body:not([data-layout="phone"], [data-channel-kind="voice"]) .comp .tb .chip {
+    display: inline-flex;
+    margin: 0;
+    padding-inline: var(--sp-5);
+  }
+  body:not([data-layout="phone"], [data-channel-kind="voice"]) .comp .tb #gif-btn { margin: 0; }
+  @container chat-touch (width < 560px) {
+    .comp .tb .hint { display: none; }
+  }
+  @container chat-touch (width < 314px) {
+    .comp .tb .cmdchip { font-size: 0; gap: 0; }
+    .comp .tb .cmdchip .mono { font-size: var(--fs-5); }
+  }
+  :is(body:is([data-layout="wide"], [data-layout="regular"]) .thread-tb,
+      body:not([data-layout="phone"], [data-channel-kind="voice"]) .comp .tb) button.chip {
+    position: relative;
+    isolation: isolate;
+    border: 0;
+    background: transparent;
+  }
+  :is(body:is([data-layout="wide"], [data-layout="regular"]) .thread-tb,
+      body:not([data-layout="phone"], [data-channel-kind="voice"]) .comp .tb) button.chip::before {
+    content: "";
+    position: absolute;
+    inset: calc((var(--tap) - var(--ctl-h-sm)) / 2) 0;
+    border-radius: var(--r-md);
+    border: 1px solid var(--line2);
+    pointer-events: none;
+    z-index: -1;
+  }
+  :is(.thread-tb, .comp .tb) .chip:is(:hover, :active, [aria-expanded="true"]):not(:disabled)::before {
+    background: var(--bg4);
+    border-color: var(--fg3);
+  }
+  body:is([data-layout="wide"], [data-layout="regular"]) .thread-send:disabled {
+    background: var(--bg5);
+    color: var(--fg3);
+    opacity: 1;
+  }
+  :is(body:is([data-layout="wide"], [data-layout="regular"]) #thread-send,
+      body:not([data-layout="phone"], [data-channel-kind="voice"]) #send) {
+    --rim: calc((var(--tap) - var(--ctl-h-md)) / 2);
+    width: var(--tap);
+    height: var(--tap);
+    border: var(--rim) solid transparent;
+    background-clip: padding-box;
+    border-radius: calc(var(--r-lg) + var(--rim));
+  }
+  body:not([data-layout="phone"]) :is(.thread-tb, .comp .tb, .thread-comp) button:focus-visible { outline-offset: -3px; }
+  @media (forced-colors: active) {
+    :is(body:is([data-layout="wide"], [data-layout="regular"]) #thread-send,
+        body:not([data-layout="phone"], [data-channel-kind="voice"]) #send) {
+      border-color: Canvas;
+      outline: 1px solid ButtonText;
+      outline-offset: calc(-1 * var(--rim));
+    }
+    body:not([data-layout="phone"]) :is(#thread-send, #send):disabled { outline-color: GrayText; }
+    body:not([data-layout="phone"]) :is(#thread-send, #send):focus-visible { outline: 2px solid Highlight; outline-offset: -3px; }
+  }
+}
 
 /* Below "regular" the pane is a drawer over the conversation, like Members
    (room chat's width); on phones a full-screen sheet. */
 body:is([data-layout="compact"], [data-layout="narrow"]) .threadpane {
   position: absolute;
-  top: 0;
+  top: var(--subbar-h);
   right: 0;
   bottom: 0;
   z-index: 25;
@@ -4985,7 +5887,7 @@ body:is([data-layout="compact"], [data-layout="narrow"]) .threadpane {
 body:is([data-layout="compact"], [data-layout="narrow"])[data-thread-open="true"] #thread-scrim {
   display: block;
   position: absolute;
-  inset: 0;
+  inset: var(--subbar-h) 0 0;
   z-index: 24;
   background: var(--scrim);
 }
@@ -5032,6 +5934,46 @@ body[data-layout="phone"] .ev-pin .ev-jump { height: var(--tap); }
 .list-popover > strong.list-head { display: flex; align-items: baseline; gap: var(--sp-4); }
 .list-popover > strong.list-head > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .list-rows { display: grid; gap: var(--sp-1); }
+.list-popover button.list-close { display: none; }
+.list-popover .pin-undo {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--action-gap);
+  padding-left: var(--sp-5);
+  background: var(--bg3);
+  border-top: 1px solid var(--line);
+  font-size: var(--fs-6);
+}
+.list-popover .pin-undo button { width: auto; color: var(--amber); }
+body[data-layout="phone"] .list-popover {
+  left: var(--app-left, 0px);
+  top: calc(var(--app-top, 0px) + var(--app-h, 100dvh));
+  translate: 0 -100%;
+  width: var(--app-w, 100vw);
+  max-height: calc(var(--app-h, 100dvh) - var(--safe-top) - var(--panel-pad));
+  border-radius: var(--r-2xl) var(--r-2xl) 0 0;
+  padding: var(--sp-3) calc(var(--safe-right) + var(--sp-3)) calc(var(--safe-bottom) + var(--sp-3)) calc(var(--safe-left) + var(--sp-3));
+  overscroll-behavior: contain;
+}
+body[data-layout="phone"] .list-popover::backdrop { background: var(--scrim); }
+body[data-layout="phone"] .list-popover > strong {
+  margin: 0 var(--tap) 0 var(--sp-5);
+  line-height: var(--tap);
+  font-size: var(--fs-7);
+  color: var(--fg);
+}
+body[data-layout="phone"] .list-popover button.list-close {
+  display: grid;
+  place-items: center;
+  width: var(--tap);
+  height: var(--tap);
+  position: absolute;
+  right: calc(var(--safe-right) + var(--sp-3));
+  top: var(--sp-3);
+}
 .list-row { display: flex; align-items: center; gap: var(--sp-1); border-radius: var(--r-md); }
 .list-popover .list-row button.list-main {
   flex: 1;

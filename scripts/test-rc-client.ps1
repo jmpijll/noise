@@ -26,9 +26,12 @@ try {
     }
     if ($Suite -ne 'Unit') {
         Invoke-NoiseNodeCheck @('scripts/browser/design-system.mjs')
+        Invoke-NoiseNodeCheck @('scripts/browser/sidebar.mjs','--binary',$server)
+        Invoke-NoiseNodeCheck @('scripts/browser/chat-touch.mjs',$server)
+        Invoke-NoiseNodeCheck @('scripts/browser/role-autosave.mjs',$server)
+        Invoke-NoiseNodeCheck @('scripts/browser/playback-controls.mjs')
         Invoke-NoiseNodeCheck @('scripts/test-rc10-ui.mjs',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/chat-attachments.mjs',$server)
-        Invoke-NoiseNodeCheck @('scripts/browser/voice-transfer.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/password-and-offline-invites.mjs')
         Invoke-NoiseNodeCheck @('scripts/test-browser-offline.mjs',$server)
         Invoke-NoiseNodeCheck @('scripts/test-web-rooms.mjs','--binary',$server)

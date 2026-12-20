@@ -137,6 +137,67 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
     const centre = (selector) => frameEval(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
     const quiet = async (ms) => { await new Promise((r) => setTimeout(r, ms)); queue.push(...await posted()); return queue.splice(0); };
 
+    await t.test('both paging directions work without confirming a source on Enter', async () => {
+      await frameEval("document.querySelector('.source-tabs button').click()");
+      assert.equal(await frameEval("document.querySelector('.capture-source[aria-pressed=true]').getBoundingClientRect().right <= innerWidth"), true);
+      await frameEval("document.querySelector('.capture-source').click()");
+      const page = async (selector) => {
+        // Selecting the first card scrolls back from the previously selected
+        // screen. The scroll event reveals Next on the following frame.
+        const ready = Date.now() + 4000;
+        while (Date.now() < ready && await frameEval(`document.querySelector('${selector}').hidden`)) {
+          await new Promise(resolve => setTimeout(resolve, 40));
+        }
+        assert.equal(await frameEval(`document.querySelector('${selector}').focus(); document.activeElement.matches('${selector}')`), true, selector + ' ready for Enter');
+        for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', { type, key:'Enter', code:'Enter', text:type === 'keyDown' ? '\r' : '', windowsVirtualKeyCode:13 });
+        // The source strip scrolls smoothly. Wait for the end stop even on
+        // a slow compositor, then check every message from the key press.
+        const end = Date.now() + 4000;
+        while (Date.now() < end && !await frameEval(`document.querySelector('${selector}').hidden`)) {
+          await new Promise(resolve => setTimeout(resolve, 40));
+        }
+        assert.deepEqual((await quiet(100)).filter(m => m.op === 'confirm'), []);
+      };
+      await page('.sources-next');
+      assert.equal(await frameEval("document.querySelector('.sources-next').hidden"), true);
+      await page('.sources-prev');
+      assert.equal(await frameEval("document.querySelector('.source-list').scrollLeft"), 0);
+      assert.equal(await frameEval("document.querySelector('.sources-prev').hidden"), true);
+      await frameEval("document.querySelector('.source-tabs button:nth-child(4)').click()");
+    });
+
+    await t.test('Enter on a different card selects that card before confirming', async () => {
+      await frameEval("document.querySelector('.source-tabs button').click(); document.querySelectorAll('.capture-source')[1].focus()");
+      for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', {
+        type, key:'Enter', code:'Enter', text:type === 'keyDown' ? '\r' : '', windowsVirtualKeyCode:13,
+      });
+      assert.deepEqual((await quiet(100)).filter(m => m.op === 'confirm'), []);
+      assert.equal(await frameEval("document.querySelector('.capture-source[aria-pressed=true]').dataset.id"), '2');
+    });
+
+    await t.test('touch actions fit the frame and forced colours distinguish selection', async () => {
+      await browser.send('Emulation.setTouchEmulationEnabled', { enabled:true });
+      await browser.send('Emulation.setEmulatedMedia', { features:[{ name:'forced-colors', value:'active' }] });
+      await frameEval("document.querySelector('.source-tabs button').click()");
+      for (const width of [736, 620, 480, 320]) {
+        await browser.evaluate(`document.querySelector('#f').style.width='${width}px'`);
+        await quiet(100);
+        const issues = await frameEval(`[...document.querySelectorAll('button:not([hidden])')].filter(b => {
+          const r = b.getBoundingClientRect();
+          return r.width < 44 || r.height < 44 || r.bottom > innerHeight || r.top < 0 ||
+            (!b.matches('.capture-source') && (r.left < 0 || r.right > innerWidth));
+        }).map(b=>b.textContent)`);
+        assert.deepEqual(issues, [], 'at ' + width);
+        for (const group of ['.source-tabs', '.source-list']) {
+          assert.equal(await frameEval(`['true','false'].map(v => getComputedStyle(document.querySelector('${group} [aria-pressed='+v+']')).borderBottomColor).every((c,i,a)=>!i||c!==a[0])`), true);
+        }
+      }
+      await browser.evaluate("document.querySelector('#f').style.width='736px'");
+      await browser.send('Emulation.setTouchEmulationEnabled', { enabled:false });
+      await browser.send('Emulation.setEmulatedMedia', { features:[] });
+      await frameEval("document.querySelector('.source-tabs button:nth-child(4)').click()");
+    });
+
     await t.test('only the user’s own click, double click or Enter in the frame confirms', async () => {
       assert.equal(await frameEval(`document.querySelector('.confirm').textContent`), 'Go live');
       // A script cannot confirm for the user, even with the frame's activation.

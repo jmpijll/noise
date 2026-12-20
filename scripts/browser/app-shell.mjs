@@ -224,7 +224,6 @@ try {
   // Threads, pins (WP6) and search (WP5) all answer now: the search hook's
   // event goes unanswered once (not dispatched), so the page says so in a notice.
   await owner.evaluate("(() => { const send = window.dispatchEvent; window.dispatchEvent = () => { window.dispatchEvent = send; return true; }; })(); void 0");
-  // (Its own click: at wide widths the search box sits over the button.)
   await owner.evaluate(`${q('#head-search')}.click(); void 0`);
   await waitFor(owner, 'notice shown', q('#notice') + ".checkVisibility({ visibilityProperty: true }) && " + q('#notice') + ".textContent.includes('Message search')");
   assert.equal(await owner.evaluate(q('#notice') + ".getAttribute('role')"), 'status');
@@ -297,7 +296,7 @@ try {
   assert.equal(await layoutAt(1000), 'compact');
   assert.equal(await visible(owner, '#people'), false, 'members are a drawer at compact');
   assert.equal(await visible(owner, '#head-more'), true);
-  assert.equal(await visible(owner, '#head-search'), false);
+  assert.equal(await visible(owner, '#head-search'), true);
   assert.equal(await owner.evaluate(q('#navigation') + '.getBoundingClientRect().width'), 232);
   await owner.evaluate(q('#people-toggle') + '.focus()');
   await click(owner, '#people-toggle');
@@ -314,7 +313,7 @@ try {
   await click(owner, '#people-scrim');
   await waitFor(owner, 'drawer closed by the scrim', '!' + q('#people') + '.checkVisibility()');
   await click(owner, '#head-more');
-  await waitFor(owner, 'More menu', q('#head-menu') + ".matches(':popover-open') && document.querySelectorAll('#head-menu button').length === 4");
+  await waitFor(owner, 'More menu', q('#head-menu') + ".matches(':popover-open') && document.querySelectorAll('#head-menu button').length === 3 && !document.querySelector('#head-menu [data-ctl=\"head-menu:head-search\"]')");
   await owner.evaluate(q('#head-menu') + '.hidePopover()');
   assert.equal(await layoutAt(760), 'narrow');
   assert.equal(await visible(owner, '#navigation'), false);
@@ -413,10 +412,15 @@ try {
   assert.equal(style.colors.focus, '#ffb562', 'focus ring colour for a focused caption button');
   // The header keeps the native buttons' corner clear.
   const reserve = await win.evaluate(`(() => {
-    const head = ${q('#channel-head')}.getBoundingClientRect();
-    const right = Math.max(...[...${q('#channel-head')}.querySelectorAll('button, .search')].filter(e => e.checkVisibility()).map(e => e.getBoundingClientRect().right));
-    return { free: head.right - right, padding: parseFloat(getComputedStyle(${q('#channel-head')}).paddingRight) };
+    const members = ${q('#people .ctx-h')}, chat = ${q('#channel-head')};
+    const head = members.checkVisibility() ? members : chat;
+    const controls = [...head.querySelectorAll('button, .search, #people-heading, #roster-count')].filter(e => e.checkVisibility());
+    const right = Math.max(...controls.map(e => e.getBoundingClientRect().right));
+    return { free: innerWidth - right, padding: parseFloat(getComputedStyle(head).paddingRight),
+      aligned: head.offsetHeight === 52 && head.offsetTop === chat.offsetTop &&
+        (head === chat || chat.getBoundingClientRect().right === ${q('#people')}.getBoundingClientRect().left) };
   })()`);
+  assert.ok(reserve.aligned, 'the rightmost header aligns with chat');
   assert.ok(reserve.free >= 3 * 46 + 8, 'header controls stop ' + reserve.free + 'px from the right edge');
   assert.ok(reserve.padding >= 3 * 46, 'header padding reserves ' + reserve.padding + 'px');
   assert.equal(await win.evaluate(`getComputedStyle(${q('#channel-head')}).appRegion`), 'drag');

@@ -588,6 +588,36 @@ try {
   // snapshot goes on the first signal, a refresh already in flight cannot
   // bring it back, and going offline afterwards does not either.
   const overview = await hostApi('jamie', 'health', { op: 'overview' });
+  const diagnostics = await J.evaluate(`(async (data) => {
+    const { mountHealth } = await import('/client/health.mjs');
+    const root = document.createElement('div');
+    root.style.width = '320px';
+    document.body.append(root);
+    data.presence.live_streams = 0;
+    data.video.watch_samples = data.video.client_samples = [];
+    const store = Object.assign(new EventTarget(), { host: async () => data });
+    const v = mountHealth(root, { store, me: { rank: 'owner' } });
+    await v.refresh();
+    const panel = () => root.querySelector('.hl-diagnostics details');
+    const initial = !panel().open && panel().textContent.includes('No recent streams') && !root.querySelector('.hl-table .hl-readings');
+    panel().querySelector('summary').click();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    data.presence.live_streams = 1;
+    await v.refresh();
+    const active = panel().open && panel().textContent.includes('No client reports yet') && panel().textContent.includes('optional');
+    data.video.client_samples = [{ leg: 7, track: 1, path: 'viewer', codec: 'h264', at_ms: data.now_ms, metrics: { fps: 30 }, browser_reason: 'x'.repeat(100) }];
+    await v.refresh();
+    const report = panel().textContent.includes('decoded 30 fps') && panel().scrollWidth <= panel().clientWidth;
+    delete data.video.metrics;
+    delete data.video.watch_samples;
+    delete data.video.client_samples;
+    await v.refresh();
+    const unavailable = panel().textContent.includes('unavailable on this host') && !panel().textContent.includes('No recent streams');
+    v.destroy(); root.remove();
+    return { initial, active, report, unavailable };
+  })(${JSON.stringify(overview)})`);
+  check('owner diagnostics stay open through refresh and distinguish missing reports, inactivity and older hosts',
+    Object.values(diagnostics).every(Boolean), JSON.stringify(diagnostics));
   const worseBanner = await J.evaluate(`(async (data) => {
     const { mountHealth } = await import('/client/health.mjs');
     const root = document.createElement('div');

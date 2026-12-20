@@ -219,6 +219,7 @@ fn benchmark_presence_tracker_10k_rooms_one_tick() -> Result<()> {
                         joined_us: member,
                         receiving: true,
                         watching: Vec::new(),
+                        voice_receiver: false,
                         worker: false,
                         title: None,
                         audio_lane: None,

@@ -102,6 +102,7 @@
 <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></symbol>
 <symbol id="i-bell" viewBox="0 0 24 24"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></symbol>
 <symbol id="i-grid" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></symbol>
+<symbol id="i-equal" viewBox="0 0 24 24"><rect width="8" height="16" x="2" y="4" rx="2"/><rect width="8" height="16" x="14" y="4" rx="2"/></symbol>
 <symbol id="i-focus" viewBox="0 0 24 24"><rect width="18" height="12" x="3" y="4" rx="2"/><path d="M7 20h2M11 20h2M15 20h2"/></symbol>
 <symbol id="i-chat" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></symbol>
 <symbol id="i-zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></symbol>
@@ -161,6 +162,11 @@
     </section><form id="login">
       <div class="brand-lockup" aria-hidden="true"><img src="/client/icon.svg" width="36" height="36" alt=""><img class="wordmark" src="/client/wordmark.svg" width="102" alt=""></div>
       <h1 id="entry-title">Sign in to Noise</h1>
+      <div class="auth-server" id="entry-identity">
+        <span class="auth-mark" aria-hidden="true" id="entry-mark"></span>
+        <div><strong id="entry-name"></strong><span id="entry-host" dir="ltr"></span></div>
+        <button type="button" class="btn" id="entry-server">Switch server</button>
+      </div>
       <p id="entry-note">Use your account on this host.</p>
       <fieldset id="account-fields">
       <label>Username<input id="username" autocomplete="username" required></label>
@@ -169,11 +175,12 @@
       <fieldset id="guest-fields" hidden disabled>
         <label>Invite link<input id="invite-link" type="password" autocomplete="off" required></label>
       </fieldset>
-      <button id="submit-login">Sign in</button><button type="button" id="entry-mode">Join with an invite</button><button type="button" id="forgot-password">Forgot password?</button>
       <p id="login-status" role="status"></p>
+      <button id="submit-login">Sign in</button><button type="button" id="entry-mode">Join with an invite</button><button type="button" id="forgot-password">Forgot password?</button>
     </form><form id="forgot-form" hidden>
       <div class="brand-lockup" aria-hidden="true"><img src="/client/icon.svg" width="36" height="36" alt=""><img class="wordmark" src="/client/wordmark.svg" width="102" alt=""></div>
       <h1 id="forgot-title">Reset your password</h1>
+      <strong id="forgot-host" dir="ltr"></strong>
       <p id="forgot-note">Use your personal recovery code, or a one-time reset code from the server owner.</p>
       <div class="seg2" role="radiogroup" aria-label="Reset method" id="forgot-mode">
         <label><input type="radio" name="forgot-mode" value="recover" checked><span>Recovery code</span></label>
@@ -237,6 +244,10 @@
           <b id="inv-state-title" tabindex="-1"></b><span id="inv-state-body"></span>
           <button type="button" class="btn" id="inv-retry" hidden>Try again</button>
         </div>
+        <div id="inv-recover" hidden>
+          <button type="button" class="go btn-accent" id="inv-replace">Use another invite link</button>
+          <p class="alt"><a href="#" id="inv-account"></a></p>
+        </div>
         <div class="trust" id="inv-trust">
           <span class="vf" id="inv-vf"></span>
           <span class="dt" id="inv-host"></span>
@@ -250,7 +261,7 @@
       <button type="button" id="offline-banner-retry" class="chrome-btn is-active">Retry</button>
     </div>
     <div id="session-banner" class="superseded-banner" hidden role="alert">
-      <span>Your session ended. Messages saved here stay readable; private channels and unsent messages unlock when you sign in again.</span>
+      <span>Your session ended. Saved public messages are read only.</span>
       <button type="button" id="session-signin" data-primary-action class="chrome-btn is-active">Sign in again</button>
     </div>
     <div class="panes" id="panes" hidden>
@@ -267,10 +278,10 @@
           <button type="button" class="icon-button" id="side-invite" data-ctl="side:invite" hidden aria-label="Invite people" aria-haspopup="dialog" aria-expanded="false" title="Invite people"><svg class="i s" aria-hidden="true"><use href="#i-adduser"/></svg></button>
           <button type="button" class="icon-button drawer-only" id="nav-close" aria-label="Close channels"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
         </div>
-        <button type="button" class="jump" id="jump" aria-keyshortcuts="Control+K" title="Search or jump to a channel, person or action (Ctrl K)" data-shortcut-for="palette" data-title="Search or jump to a channel, person or action" aria-haspopup="dialog"><svg class="i s" aria-hidden="true"><use href="#i-search"/></svg><span class="jl">Search or jump to…</span><span class="kbd" data-shortcut="palette">Ctrl K</span></button>
+        <button type="button" class="jump" id="jump" aria-keyshortcuts="Control+K" title="Search or jump to a channel, person or action (Ctrl K)" data-shortcut-for="palette" data-title="Search or jump to a channel, person or action" aria-haspopup="dialog"><svg class="i s" aria-hidden="true"><use href="#i-search"/></svg><span class="jl">Search or jump to…</span><span class="kbd" aria-hidden="true" data-shortcut="palette">Ctrl K</span></button>
         <nav class="channels" id="channels" aria-label="Channel list"></nav>
         <div id="voice-dock"></div>
-        <div class="identity" id="me-strip"><span class="self-avatar-wrap"><span id="my-avatar"></span><span class="presence-dot" aria-hidden="true"></span></span><div class="self-meta"><strong id="user-name"></strong><small id="user-status">Online</small></div>
+        <div class="identity" id="me-strip"><span class="self-avatar-wrap"><span id="my-avatar"></span><span class="presence-dot" aria-hidden="true"></span><button id="profile-reveal" type="button" aria-controls="profile-readout" aria-expanded="false" aria-labelledby="user-name user-status" hidden></button></span><div class="self-meta"><strong id="user-name"></strong><small id="user-status">Online</small></div>
           <span class="me-controls" id="me-controls" role="group" aria-label="Your audio">
             <button type="button" class="icon-button" id="me-mute" aria-pressed="false" aria-keyshortcuts="Control+Shift+M" title="Mute (Ctrl Shift M)" data-shortcut-for="mute" aria-label="Mute"><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg></button>
             <button type="button" class="icon-button" id="me-deafen" aria-pressed="false" aria-keyshortcuts="Control+Shift+D" title="Deafen (Ctrl Shift D)" data-shortcut-for="deafen" aria-label="Deafen"><svg class="i" aria-hidden="true"><use href="#i-head"/></svg></button>
@@ -279,17 +290,23 @@
       </aside>
       <div class="splitter" id="split-left" role="separator" aria-orientation="vertical" aria-label="Channel pane width" aria-controls="navigation" tabindex="0"></div>
       <main class="conversation">
+        <div class="conv-body" id="conv-body">
+        <div class="conversation-main" id="conversation-main">
         <header class="channel-head mh" id="channel-head">
           <button type="button" class="icon-button drawer-toggle" id="nav-toggle" aria-label="Show channels" title="Show channels" aria-controls="navigation" aria-expanded="false"><svg class="i s" aria-hidden="true"><use href="#i-panelL"/></svg></button>
-          <div class="stage-header-left">
-            <svg class="i stage-header-icon" id="channel-symbol-wrap" aria-hidden="true"><use id="channel-symbol" href="#i-hash"/></svg>
-            <h1 id="channel-name">Channels</h1>
+          <div class="channel-identity">
+            <div class="stage-header-left">
+              <svg class="i stage-header-icon" id="channel-symbol-wrap" aria-hidden="true"><use id="channel-symbol" href="#i-hash"/></svg>
+              <h1 id="channel-name">Channels</h1>
+            </div>
+            <p id="channel-topic" class="topic"></p>
+            <button type="button" id="topic-toggle" aria-labelledby="channel-name" aria-describedby="channel-topic" aria-expanded="false" aria-controls="topic-details" hidden></button>
           </div>
-          <p id="channel-topic" class="topic"></p>
+          <div id="topic-details" popover="auto" data-keep-trigger-focus aria-hidden="true"><strong></strong><p></p></div>
           <div class="stage-header-actions" id="stage-header-actions">
             <div class="view-segmented vh-seg" id="stage-view-switcher" role="group" aria-label="Voice stage layout" hidden>
-              <button type="button" class="seg-btn is-active" id="stage-view-grid" aria-pressed="true"><svg class="i xs" aria-hidden="true"><use href="#i-grid"/></svg>Grid</button>
-              <button type="button" class="seg-btn" id="stage-view-stream" aria-pressed="false"><svg class="i xs" aria-hidden="true"><use href="#i-focus"/></svg><span>Focus</span></button>
+              <button type="button" class="seg-btn is-active" id="stage-view-grid" aria-label="Participant grid" aria-pressed="true"><svg class="i xs" aria-hidden="true"><use href="#i-grid"/></svg><span>Grid</span></button>
+              <button type="button" class="seg-btn" id="stage-view-stream" aria-label="Focus" aria-pressed="false"><svg class="i xs" aria-hidden="true"><use href="#i-focus"/></svg><span>Focus</span></button>
             </div>
             <button type="button" class="icon-button vmore" id="voice-layout" aria-label="Layout: Grid or Focus" title="Layout: Grid or Focus" aria-haspopup="menu" aria-controls="head-menu" aria-expanded="false" hidden><svg class="i s" aria-hidden="true"><use href="#i-more"/></svg></button>
             <button type="button" class="icon-button" id="voice-pop" aria-label="Pop out" title="Pop out" hidden><svg class="i s"><use href="#i-pip"/></svg></button>
@@ -305,10 +322,8 @@
             <button type="button" class="icon-button" id="head-invite" hidden aria-label="Invite" title="Invite"><svg class="i s" aria-hidden="true"><use href="#i-adduser"/></svg></button>
           </span>
           <button type="button" class="icon-button" id="head-more" data-ctl="head:more" aria-label="More channel actions" title="More" aria-haspopup="menu" aria-controls="head-menu" aria-expanded="false"><svg class="i s" aria-hidden="true"><use href="#i-more"/></svg></button>
-          <button type="button" class="search" id="head-search" data-hook="search" aria-keyshortcuts="Control+F" title="Search messages" data-hint-key="Ctrl F"><svg class="i xs" aria-hidden="true"><use href="#i-search"/></svg><span class="jl">Search</span><span class="kbd">Ctrl F</span></button>
+          <button type="button" class="search" id="head-search" data-hook="search" aria-label="Search messages" aria-keyshortcuts="Control+F" title="Search messages" data-hint-key="Ctrl F"><svg class="i xs" aria-hidden="true"><use href="#i-search"/></svg><span class="jl">Search</span><span class="kbd">Ctrl F</span></button>
         </header>
-        <div class="conv-body" id="conv-body">
-        <div class="conversation-main" id="conversation-main">
         <div class="voice-transfer" id="voice-transfer" hidden>
           <svg class="i" aria-hidden="true"><use href="#i-vol"/></svg>
           <span role="status"><strong id="voice-transfer-room"></strong><span>In voice on another device</span></span>
@@ -316,6 +331,7 @@
         </div>
         <div class="stage-split" id="stage-split">
           <div id="room-media"></div>
+          <div id="voice-chat-scrim" aria-hidden="true" hidden></div>
           <div class="chat-panel" id="chat-panel">
             <div class="splitter pane-split" id="split-chat" role="separator" aria-orientation="vertical" aria-label="Room chat width" aria-controls="chat-panel" tabindex="0" title="Drag to resize (double-click resets)"></div>
             <div class="voice-chat-head" id="voice-chat-head" hidden>
@@ -328,11 +344,13 @@
               <button type="button" id="jump-present" class="jump-present" hidden><span id="jump-present-text"></span><span class="jp-act">Jump to present<svg class="i xs" aria-hidden="true"><use href="#i-down"/></svg></span></button>
             </div>
             <div id="edit-recovery" class="edit-recovery" role="status" hidden></div>
-            <button type="button" id="unsent-notice" data-ctl="composer:unsent" class="unsent-notice" aria-haspopup="dialog" hidden><svg class="i xs" aria-hidden="true"><use href="#i-alert"/></svg><span id="unsent-notice-text"></span><span class="unsent-review">Review</span></button>
-            <div id="typing-bar" class="typing" aria-live="polite"><span class="dots3" aria-hidden="true"><i></i><i></i><i></i></span><span id="typing-text"></span></div>
+            <div id="typing-bar" class="typing">
+              <span class="dots3" aria-hidden="true"><i></i><i></i><i></i></span><span id="typing-text" aria-live="polite"></span>
+              <button type="button" id="unsent-notice" data-ctl="composer:unsent" class="unsent-notice" aria-haspopup="dialog" hidden><svg class="i xs" aria-hidden="true"><use href="#i-alert"/></svg><span id="unsent-notice-text"></span></button>
+            </div>
             <aside id="desktop-hint" class="first-hint" aria-labelledby="desktop-hint-title" hidden>
               <svg class="i s" aria-hidden="true"><use href="#i-monitor"/></svg>
-              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.15/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
+              <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
               <button type="button" class="icon-button" id="desktop-hint-close" aria-label="Dismiss the Windows app suggestion" title="Dismiss"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
             </aside>
             <form id="compose-form" class="comp">
@@ -343,9 +361,11 @@
               <label class="sr-only" for="message">Message</label>
               <textarea rows="1" id="message" placeholder="Write a message" maxlength="32768" aria-label="Message" aria-autocomplete="list" aria-controls="slash-pop" aria-describedby="compose-hint"></textarea>
               <div class="tb">
+                <span id="compose-tools" role="group" aria-label="Message tools">
                 <button type="button" id="attach" class="ib" disabled aria-label="Add attachment" title="Add attachment"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg></button><input id="attach-files" type="file" multiple hidden>
                 <button type="button" id="emoji-btn" data-ctl="composer:emoji" class="ib" aria-label="Emoji" aria-haspopup="dialog" aria-expanded="false" title="Emoji"><svg class="i s" aria-hidden="true"><use href="#i-smile"/></svg></button>
                 <button type="button" id="gif-btn" data-ctl="composer:gif" class="chip" aria-label="GIFs" aria-haspopup="dialog" aria-expanded="false" title="GIFs">GIF</button>
+                </span>
                 <button type="button" id="slash-btn" class="chip cmdchip" title="Slash commands" aria-label="Slash commands"><span class="mono" aria-hidden="true">/</span> Commands</button>
                 <span class="hint" id="compose-hint"><span><span class="kbd">Enter</span> send</span><span><span class="kbd">Shift Enter</span> new line</span></span>
                 <button type="submit" id="send" class="send btn-accent" disabled aria-label="Send message" title="Send" data-hint-key="Enter"><svg class="i s" aria-hidden="true"><use href="#i-up"/></svg></button>
@@ -372,6 +392,7 @@
               <button type="button" id="thread-emoji" data-ctl="thread:emoji" class="ib" aria-label="Emoji" aria-haspopup="dialog" aria-expanded="false" title="Emoji"><svg class="i s" aria-hidden="true"><use href="#i-smile"/></svg></button>
               <button type="button" id="thread-gif" data-ctl="thread:gif" class="chip" aria-label="GIFs" aria-haspopup="dialog" aria-expanded="false" title="GIFs">GIF</button>
               <button type="button" id="thread-slash" class="chip cmdchip" aria-label="Slash commands" title="Slash commands"><span class="mono" aria-hidden="true">/</span></button>
+              <button type="button" id="thread-more" class="ib" aria-label="More reply tools" title="More reply tools" aria-haspopup="menu" aria-controls="context-menu" aria-expanded="false" hidden><svg class="i s" aria-hidden="true"><use href="#i-more"/></svg></button>
             </span>
             <button type="submit" id="thread-send" class="thread-send btn-accent" aria-label="Send reply" title="Send" data-hint-key="Enter" hidden><svg class="i s" aria-hidden="true"><use href="#i-up"/></svg></button>
           </form>
@@ -397,6 +418,7 @@
   <div id="context-menu" class="menu-popover" popover="auto" role="menu" aria-label="Actions"></div>
   <div id="threads-menu" class="menu-popover list-popover" popover="auto" role="dialog" aria-label="Threads"></div>
   <div id="pins-menu" class="menu-popover list-popover" popover="auto" role="dialog" aria-label="Pinned messages"></div>
+  <div id="profile-readout" popover="auto" data-keep-trigger-focus aria-hidden="true"><strong></strong><small></small></div>
   <div id="server-menu" class="menu-popover" popover="auto" role="menu" aria-label="Server menu">
     <strong id="menu-server-name"></strong>
     <button id="invite-friend" data-ctl="server-menu:invite" aria-haspopup="dialog" type="button" role="menuitem" hidden><svg class="i s" aria-hidden="true"><use href="#i-adduser"/></svg>Invite people</button>
@@ -413,7 +435,23 @@
   <div id="emoji-popover" class="picker-popover" popover="auto" role="dialog" aria-label="Emoji picker"></div>
   <div id="gif-popover" class="picker-popover" popover="auto" role="dialog" aria-label="GIF picker"></div>
   <div id="soundboard-popover" class="picker-popover" popover="auto" role="dialog" aria-label="Soundboard"></div>
+  <dialog id="reauth" aria-labelledby="reauth-title">
+    <form id="reauth-form">
+      <div class="auth-server">
+        <span class="auth-mark" aria-hidden="true" id="reauth-mark"></span>
+        <div><strong id="reauth-name"></strong><span id="reauth-host" dir="ltr"></span></div>
+        <button type="button" id="reauth-close" class="ibtn" aria-label="Close"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
+      </div>
+      <h2 id="reauth-title"></h2>
+      <input id="reauth-user" autocomplete="username" hidden readonly>
+      <label id="reauth-field">Password<input id="reauth-password" type="password" autocomplete="current-password" required></label>
+      <p role="status" id="reauth-status"></p>
+      <button type="submit" class="btn-accent" id="reauth-submit">Sign in</button>
+      <button type="button" id="reauth-switch">Use a different account</button>
+    </form>
+  </dialog>
   <dialog id="server-picker" aria-labelledby="add-server-title"><header class="settings-head"><h2 id="add-server-title">Add a server</h2><button id="close-picker" aria-label="Close">×</button></header>
+    <div id="entry-saved" hidden></div>
     <form id="open-server-form"><label>Server address or web invite<input id="server-address" required placeholder="https://noise.example.org/client/" autocomplete="off"></label><button type="submit">Open server</button><p id="picker-error" role="status"></p></form>
     <a class="host-link" href="https://github.com/jmpijll/noise#host-a-server" target="_blank" rel="noopener noreferrer">Host a server ↗</a>
   </dialog>
@@ -443,7 +481,8 @@
             <button type="button" data-page="appearance"><svg class="i s" aria-hidden="true"><use href="#i-paint"/></svg><span class="jl">Appearance</span></button>
             <button type="button" data-page="accessibility"><svg class="i s" aria-hidden="true"><use href="#i-eye"/></svg><span class="jl">Accessibility</span></button>
             <button type="button" data-page="developer"><svg class="i s" aria-hidden="true"><use href="#i-chart"/></svg><span class="jl">Developer</span></button>
-            <button type="button" data-page="desktop"><svg class="i s" aria-hidden="true"><use href="#i-monitor"/></svg><span class="jl">Windows app</span></button>
+            <button type="button" data-page="desktop"><svg class="i s" aria-hidden="true"><use href="#i-monitor"/></svg><span class="jl">Windows app</span><span class="gd update-dot" role="img" aria-label="Update available" hidden></span></button>
+            <button type="button" data-page="install" hidden><svg class="i s" aria-hidden="true"><use href="#i-download"/></svg><span class="jl">Install Noise</span><span class="gd update-dot" role="img" aria-label="Update available" hidden></span></button>
             <button type="button" data-page="diag"><svg class="i s" aria-hidden="true"><use href="#i-pulse"/></svg><span class="jl">Diagnostics</span></button>
           </div>
           <div role="group" aria-labelledby="settings-server-label" data-group="server">
@@ -520,8 +559,8 @@
           <div class="seg2" role="radiogroup" aria-labelledby="sr-sens" aria-describedby="scope-media" id="prefs-sens">
             <label><input type="radio" name="prefs-sens" value="auto"><span>Auto</span></label><label><input type="radio" name="prefs-sens" value="manual"><span>Manual</span></label>
           </div>
-          <div class="meter" id="prefs-meter" role="slider" tabindex="0" aria-orientation="horizontal" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="-40" aria-valuetext="Threshold −40 dB" aria-labelledby="sr-sens" aria-describedby="sd-sens scope-media"><div class="meter-track"><div class="lv"></div><div class="below"></div><div class="tk"></div></div><div class="gate"></div></div>
-          <div class="meter-l" aria-hidden="true"><span class="ml-min">−60 dB</span><span class="ml-thr">threshold −40 dB</span><span class="ml-you" hidden>you −23 dB</span><span class="ml-max">0 dB</span></div>
+          <div class="meter" id="prefs-meter" role="slider" tabindex="0" aria-orientation="horizontal" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="-40" aria-valuetext="Threshold −40 dB" aria-labelledby="sr-sens" aria-describedby="sd-sens scope-media"><div class="meter-track"><div class="lv"></div><div class="below"></div><div class="tk"></div></div><div class="gate"></div><span class="ml-thr" aria-hidden="true">−40 dB</span></div>
+          <div class="meter-l" aria-hidden="true"><span class="ml-min">−60 dB</span><span class="ml-you">Input —</span><span class="ml-max">0 dB</span></div>
           <p id="meter-live" class="sr-only" role="status"></p>
         </div>
         <div class="row" data-row="ns">
@@ -538,7 +577,11 @@
       <div class="card" id="prefs-playback">
         <div class="row" data-row="out" id="output-field">
           <div><b id="sr-out">Output</b><small id="sd-out">System default</small></div>
-          <span class="ctl"><label class="sel"><select id="audio-output" aria-labelledby="sr-out" aria-describedby="sd-out scope-media"><option value="">System default</option></select><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></label><button type="button" class="btn" id="choose-output" hidden>Choose another output</button><button type="button" class="btn" id="play-test-sound">Play test sound</button></span>
+          <span class="ctl"><label class="sel"><select id="audio-output" aria-labelledby="sr-out" aria-describedby="sd-out scope-media"><option value="">System default</option></select><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></label><button type="button" class="btn" id="play-test-sound">Play test sound</button><button type="button" class="btn" id="choose-output" hidden>Choose another output</button></span>
+        </div>
+        <div class="row" data-row="voicevol">
+          <div><b id="sr-vv">Voice volume</b><small id="sd-vv">How loud other people are to you.</small></div>
+          <label class="range-field"><span id="voice-volume-label" class="sr-only">Voice volume · 100%</span><input id="voice-volume" type="range" min="0" max="100" value="100" aria-labelledby="sr-vv" aria-describedby="sd-vv scope-media"><output id="voice-volume-value" class="tabular">100%</output></label>
         </div>
         <div class="row" data-row="quality">
           <div><b id="sr-q">Voice quality</b><small id="sd-q">High: Opus 64 kbps. Game and stream audio are set under Streaming.</small></div>
@@ -547,8 +590,19 @@
           </div>
         </div>
       </div>
+      <div class="card" id="prefs-joining">
+        <div class="row" data-row="joinmode">
+          <div><b id="sr-jm">When joining voice</b><small id="sd-jm">For /join and member invites. A room saved as Listen only always joins with your mic off.</small></div>
+          <div role="radiogroup" id="join-mode" aria-labelledby="sr-jm" aria-describedby="sd-jm scope-media">
+            <label><input type="radio" name="join-mode" value="mic"><span>Use microphone</span><small>Join immediately where you saved microphone use. Ask first in other rooms.</small></label>
+            <label><input type="radio" name="join-mode" value="listen"><span>Listen only</span><small>Keep your mic off. Ask first where you saved microphone use.</small></label>
+            <label><input type="radio" name="join-mode" value="setup"><span>Ask before using mic</span><small>Confirm before opening your mic, even where you saved microphone use.</small></label>
+          </div>
+        </div>
+      </div>
       <div class="card" id="prefs-advanced">
-        <div class="card-h"><button type="button" id="more-voice" aria-controls="prefs-more" aria-expanded="false" title="Show levels and joining">Advanced</button><small id="advanced-count">2 settings</small></div>
+        <button type="button" class="card-h" id="more-voice" aria-controls="prefs-more" aria-expanded="false">Advanced<small id="advanced-count">6 settings</small><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></button>
+        <div id="prefs-more" hidden>
         <div class="row" data-row="agc">
           <div><b id="sr-agc">Automatic gain control</b><small id="sd-agc">Keeps your level steady if you lean back from the mic.</small></div>
           <input id="prefs-agc" type="checkbox" role="switch" class="sw" aria-labelledby="sr-agc" aria-describedby="sd-agc scope-media">
@@ -559,16 +613,9 @@
             <label><input type="radio" name="prefs-duck" value="0"><span>Off</span></label><label><input type="radio" name="prefs-duck" value="20"><span>20 %</span></label><label><input type="radio" name="prefs-duck" value="50"><span>50 %</span></label>
           </div>
         </div>
-      </div>
-      <div class="card" id="prefs-more" hidden>
-        <div class="card-h">Levels and joining<small id="more-count"></small></div>
         <div class="row" data-row="gain">
           <div><b id="sr-gain">Microphone volume</b><small id="sd-gain">How loud you are before the gate and noise suppression.</small></div>
           <label class="range-field"><span id="prefs-gain-label" class="sr-only">Microphone gain · 100%</span><input id="prefs-gain" type="range" min="0" max="200" step="5" value="100" aria-labelledby="sr-gain" aria-describedby="sd-gain scope-media"><output id="prefs-gain-value" class="tabular">100%</output></label>
-        </div>
-        <div class="row" data-row="voicevol">
-          <div><b id="sr-vv">Voice volume</b><small id="sd-vv">How loud other people are to you.</small></div>
-          <label class="range-field"><span id="voice-volume-label" class="sr-only">Voice volume · 100%</span><input id="voice-volume" type="range" min="0" max="100" value="100" aria-labelledby="sr-vv" aria-describedby="sd-vv scope-media"><output id="voice-volume-value" class="tabular">100%</output></label>
         </div>
         <div class="row" data-row="sbvol">
           <div><b id="sr-sv">Soundboard volume</b><small id="sd-sv">Clips played by you and everyone else.</small></div>
@@ -584,17 +631,10 @@
           <div><b id="sr-fb">Use the default microphone if mine disconnects</b><small id="sd-fb">Off by default, so a lost mic never switches to an input that might pick up the room.</small></div>
           <input id="auto-fallback" type="checkbox" role="switch" class="sw" aria-labelledby="sr-fb" aria-describedby="sd-fb scope-media">
         </div>
-        <div class="row" data-row="joinmode">
-          <div><b id="sr-jm">When joining voice</b><small id="sd-jm">What happens to your microphone when you join a room.</small></div>
-          <div class="seg2 wrap-segments" role="radiogroup" id="join-mode" aria-labelledby="sr-jm" aria-describedby="sd-jm scope-media">
-            <label><input type="radio" name="join-mode" value="mic"><span>Use microphone</span></label>
-            <label><input type="radio" name="join-mode" value="listen"><span>Listen only</span></label>
-            <label><input type="radio" name="join-mode" value="setup"><span>Check devices</span></label>
-          </div>
-        </div>
         <div class="row" data-row="previews" id="preview-pref" hidden>
           <div><b id="sr-pv">Still previews of my streams</b><small id="sd-pv">Let people who are not in the call see a still picture of your stream in this room. <span class="scope sm" data-scope="server"><svg class="i" aria-hidden="true"><use href="#i-server"/></svg>Server</span></small></div>
           <input id="allow-previews" type="checkbox" role="switch" class="sw" aria-labelledby="sr-pv" aria-describedby="sd-pv">
+        </div>
         </div>
       </div>
     </section>
@@ -717,7 +757,7 @@
         </div>
         <div class="row">
           <div><b id="motion-name">Animations</b><small id="motion-hint">Subtle theme movement, transitions and animated avatars. Your device’s reduced motion setting takes priority.</small></div>
-          <input id="motion-on" type="checkbox" class="sw" role="switch" aria-labelledby="motion-name" aria-describedby="motion-hint">
+          <input id="motion-on" type="checkbox" class="sw" role="switch" aria-labelledby="motion-name" aria-describedby="motion-hint scope-appearance">
         </div>
       </div>
     </section>
@@ -750,11 +790,22 @@
       </div>
     </section>
 
+    <section data-settings="install" hidden aria-labelledby="set-t-install">
+      <h2 class="set-title" id="set-t-install">Install Noise</h2>
+      <div class="card pad">
+        <h3 class="card-t" id="install-title" tabindex="-1">Add Noise to your Home Screen</h3>
+        <p id="install-guidance" class="media-hint" role="status"></p>
+        <button type="button" id="install-phone" class="btn primary" hidden>Install on this phone</button>
+      </div>
+      <button type="button" class="btn review-update" hidden>Review update</button>
+    </section>
+
     <section data-settings="desktop" hidden aria-labelledby="set-t-desktop">
       <h2 class="set-title" id="set-t-desktop">Windows app <span class="scope" data-scope="device" id="scope-desktop"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>This device</span></h2>
       <p class="set-sub">Noise for Windows settings on this computer.</p>
+      <button type="button" class="btn review-update" hidden>Review update</button>
       <p id="windows-explanation" hidden>The Windows app can run in the system tray, use global hotkeys and check for updates. Open Noise for Windows to change these settings.</p>
-      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.15/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
+      <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
       <div id="windows-controls" class="card pad">
         <div class="desktop-toggles">
           <label class="inline-check" hidden><input id="share-native-gpu" type="checkbox" checked aria-describedby="share-native-status">Native GPU capture (NVIDIA NVENC)</label>
@@ -853,7 +904,8 @@
     <section data-settings="access" hidden aria-labelledby="set-t-access">
       <h2 class="set-title" id="set-t-access">Roles &amp; permissions <span class="scope" data-scope="server" id="scope-access"><svg class="i" aria-hidden="true"><use href="#i-server"/></svg>Server</span></h2>
       <p class="set-sub">Roles give members permissions. A higher role outranks the ones below it: drag to reorder, or use Alt ↑ and Alt ↓. Channel and section overrides are under Permissions in the channel list’s menus.</p>
-      <div class="card roles-editor" id="roles-editor" aria-live="polite"><p class="mgmt-note">Loading roles…</p></div>
+      <p class="sr-only" id="role-save-error" role="alert"></p>
+      <div class="card roles-editor" id="roles-editor"><p class="mgmt-note">Loading roles…</p></div>
     </section>
 
     <section data-settings="bans" hidden aria-labelledby="set-t-bans">
@@ -899,7 +951,7 @@
     </section>
 
     <p id="settings-status" class="sr-only" role="status"></p>
-    <div id="settings-toast" class="set-toast" role="status" aria-live="polite" hidden><span class="ok" aria-hidden="true"><svg class="i" aria-hidden="true"><use href="#i-check"/></svg></span><span id="settings-toast-text"></span></div>
+    <div id="settings-toast" class="set-toast" role="status" aria-live="polite" hidden><span class="ok" aria-hidden="true"><svg class="i" aria-hidden="true"><use href="#i-check"/></svg></span><span id="settings-toast-text"></span><button type="button" id="settings-undo" class="chrome-btn" hidden>Undo</button></div>
   </dialog>
   <dialog id="account-editor" aria-labelledby="account-heading"><h2 id="account-heading">Keep your membership</h2>
     <p>Use this guest membership on your other devices.</p>
@@ -922,9 +974,20 @@
     <div class="dialog-actions"><button type="button" id="delete-cancel">Cancel</button><button type="button" id="delete-confirm" class="is-danger">Delete</button></div>
   </dialog>
   <dialog id="unsent-dialog" class="unsent-dialog" aria-labelledby="unsent-heading"><h2 id="unsent-heading">Unsent messages</h2>
-    <p class="unsent-lead">Messages this device could not deliver, from every channel. Copy what you want to keep, then discard it.</p>
+    <p class="unsent-lead">Review messages saved on this device. You can save the attachments or copy the text before discarding a message.</p>
     <ul id="unsent-list" class="unsent-list"></ul>
     <div class="dialog-actions"><button type="button" id="unsent-close">Close</button></div>
+  </dialog>
+  <dialog id="unsent-confirm" class="unsent-dialog" aria-labelledby="unsent-question" aria-describedby="unsent-consequence">
+    <h2 id="unsent-question"></h2>
+    <div class="unsent-details">
+      <p id="unsent-consequence"></p>
+      <div id="unsent-summary"></div>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" id="unsent-cancel" autofocus>Cancel</button>
+      <button type="button" id="unsent-apply" class="btn pri"></button>
+    </div>
   </dialog>
   <dialog id="invite-editor" aria-labelledby="invite-heading"><h2 id="invite-heading">Invite a friend</h2>
     <form id="invite-form">

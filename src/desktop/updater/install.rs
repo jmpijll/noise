@@ -34,6 +34,14 @@ struct Prepared {
 
 static READY: Mutex<Option<Prepared>> = Mutex::new(None);
 
+// A foreground or call check may block launch after approval. Reuse that
+// approval only for the same document, without extending its lifetime.
+pub(crate) fn ready(version: &str, doc: u64, token: &str) -> bool {
+    READY.lock().unwrap().as_ref().is_some_and(|p| {
+        p.doc == doc && p.token == token && p.version == version && p.at.elapsed() < TTL
+    })
+}
+
 pub(crate) fn allowed(version: &str, current: &str) -> bool {
     fn number(s: &str) -> bool {
         s.parse::<u16>().is_ok_and(|v| v.to_string() == s)
@@ -188,13 +196,13 @@ async fn download(version: &str, origin: Option<&str>) -> Result<(Asset, Vec<u8>
 }
 
 // Called only after native approval. Bind it to this page and document.
-pub(crate) fn prepare(version: String, origin: &str, doc: u64, token: String) -> Result<()> {
+pub(crate) fn prepare(version: String, origin: Option<&str>, doc: u64, token: String) -> Result<()> {
     ensure!(allowed(&version, super::super::VERSION), "not an upgrade");
     READY.lock().unwrap().take();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let (asset, data) = rt.block_on(download(&version, Some(origin)))?;
+    let (asset, data) = rt.block_on(download(&version, origin))?;
     let root = super::super::config::app_data_dir().join("updates");
     ensure!(root.is_absolute(), "invalid storage path");
     std::fs::create_dir_all(&root)?;
@@ -405,15 +413,21 @@ mod tests {
             ("3.0.0", 2, "tab"),
             ("3.0.0", 1, "other"),
         ] {
+            assert!(!ready(v, d, t));
             assert_eq!(
                 launch(v, d, t).unwrap_err().to_string(),
                 "no matching update"
             );
         }
+        assert!(ready("3.0.0", 1, "tab"));
+        READY.lock().unwrap().as_mut().unwrap().at = Instant::now() - TTL;
+        assert!(!ready("3.0.0", 1, "tab"));
+        READY.lock().unwrap().as_mut().unwrap().at = Instant::now();
         assert_eq!(
             launch("3.0.0", 1, "tab").unwrap_err().to_string(),
             "incorrect SHA-256"
         );
+        assert!(!ready("3.0.0", 1, "tab"));
         assert!(!path.exists());
         assert_eq!(
             launch("3.0.0", 1, "tab").unwrap_err().to_string(),

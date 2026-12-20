@@ -45,3 +45,21 @@ test('the library loads the client stylesheets in production order', () => {
   assert.ok(app.includes('tokens.css'));
   assert.deepEqual(sheets(read('../../docs/design-system/index.html')), app);
 });
+
+test('shared examples and quickfire comparisons ship with the design system', () => {
+  const library = new URL('../../docs/design-system/', client);
+  const html = readFileSync(new URL('index.html', library), 'utf8');
+  assert.doesNotMatch(html, /(?:src|href)="[^"]*\/results\//);
+  const pages = new Map();
+  for (const [, path, anchor] of html.matchAll(/href="(quickfire\/[^"#]+)(?:#([^"]+))?"/g)) {
+    const page = new URL(path, library);
+    const example = readFileSync(page, 'utf8');
+    pages.set(path, example);
+    if (anchor) assert.ok(example.includes('id="' + anchor + '"'), path + '#' + anchor);
+    for (const [, image] of example.matchAll(/<img[^>]* src="([^"]+\.png)"/g)) {
+      assert.ok(readFileSync(new URL(image, page)).length > 0, image);
+    }
+  }
+  const quickfire = [...pages.values()].join('\n');
+  for (let i = 93; i <= 107; i++) assert.match(quickfire, new RegExp('W' + i + '\\b'));
+});

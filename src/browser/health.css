@@ -14,15 +14,13 @@
   scrollbar-width: thin;
 }
 @media (min-width: 651px) {
-  #settings-editor [data-settings="health"] { padding: var(--sp-10) var(--sp-8); }
-  #settings-editor .hl-head { padding-right: 48px; }
+  #settings-editor [data-settings="health"] { padding: var(--sp-10) calc(var(--sp-10) + var(--tap) + var(--sp-4)) var(--sp-10) var(--sp-8); }
 }
 #settings-editor [data-settings="health"] > [data-page="overview"]:not([hidden]) { display: inline-flex; align-items: center; gap: var(--control-gap); min-height: var(--ctl-h-md); padding: 0 var(--control-pad-x); border-radius: var(--control-radius); margin-top: var(--sp-7); }
 @media (min-width: 1140px) {
   /* As the other pages (settings.css): a tall page's 10 px bar sits in the
      right padding, so the 752 px column keeps its width when it scrolls. */
   #settings-editor [data-settings="health"] { padding: var(--sp-10) 30px var(--sp-6) 48px; scrollbar-gutter: stable; }
-  #settings-editor .hl-head { padding-right: 0; }
   /* The link to Name & icon sits at the end of the title row, not under the cards. */
   #settings-editor [data-settings="health"]:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-content: start; }
   #settings-editor [data-settings="health"] > #health-content { grid-area: 1 / 1 / 2 / 3; min-width: 0; }
@@ -39,6 +37,7 @@
 
 /* ------------------------------------------------------------ layout */
 .health-view {
+  overflow-wrap: anywhere;
   container-type: inline-size;
   display: flex;
   flex-direction: column;
@@ -167,8 +166,9 @@
 .hl-kpi small { display: block; color: var(--fg3); font-size: var(--fs-4); }
 .hl-kpi b { display: block; margin-top: var(--sp-2); font: 600 var(--fs-12)/1.2 var(--mono); color: var(--fg); }
 .hl-kpi b span { font-size: var(--fs-5); font-weight: 500; color: var(--fg3); }
-.hl-kpi-sub { display: block; margin-top: var(--sp-1); color: var(--fg3); font: 500 var(--fs-3) var(--mono); }
-.hl-kpi-sub:not(:has(.hl-how)) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* The qualification is part of the reading (budget, memory limit or
+   missing host support). Let the grid row grow to fit the longest one. */
+.hl-kpi-sub { display: block; margin-top: var(--sp-1); color: var(--fg3); font: 500 var(--fs-3)/1.35 var(--mono); white-space: normal; text-wrap: pretty; }
 .hl-kpi-sub svg { width: 12px; height: 12px; color: var(--amber); margin-right: var(--sp-1); }
 .hl-how { display: inline; }
 .hl-how summary { display: inline; color: var(--fg2); text-decoration: underline; text-underline-offset: 2px; border-radius: var(--r-xs); }
@@ -292,6 +292,13 @@
 .hl-cols { display: grid; grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr); gap: var(--sp-7); align-items: stretch; }
 .hl-cols:has(.hl-how-body:not([hidden])) { align-items: start; }
 .hl-cols > .hl-card { margin-bottom: 0; }
+.hl-diagnostics { grid-column: 1 / -1; grid-row: 2; }
+.hl-diagnostics summary { padding: var(--sp-6) var(--panel-pad); font-weight: 600; }
+.hl-readings { display: grid; gap: var(--sp-4); padding: 0 var(--panel-pad) var(--panel-pad); font-size: var(--fs-5); }
+.hl-readings :is(p, dl, dd) { margin: 0; }
+.hl-readings h5 { font-size: var(--fs-6); margin-bottom: var(--sp-3); }
+.hl-readings dl > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--sp-5); border-top: 1px solid var(--line); padding-block: var(--sp-4); }
+.hl-readings dd { color: var(--fg2); font-variant-numeric: tabular-nums; }
 .hl-chart .hl-card-h { flex-wrap: nowrap; }
 .hl-chart .hl-card-h h4 { white-space: nowrap; }
 .hl-chart .hl-card-h small { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -317,6 +324,7 @@
 }
 .hl-cross { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line3); pointer-events: none; }
 .hl-tip {
+  max-width: 100%;
   position: absolute;
   top: var(--sp-2);
   transform: translateX(var(--sp-4));
@@ -326,7 +334,7 @@
   background: var(--bg4);
   color: var(--fg);
   font: 500 var(--fs-2) var(--mono);
-  white-space: nowrap;
+  white-space: normal;
   pointer-events: none;
   box-shadow: var(--shadow-1);
 }
@@ -369,10 +377,15 @@
   .hl-chart .hl-card-h h4, .hl-chart .hl-card-h small { white-space: normal; }
   .hl-kpi { padding: var(--sp-6-5) var(--sp-5); }
   .hl-kpi-sub { font-size: var(--fs-1); }
-  .hl-kpi-sub:not(:has(.hl-how)) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .hl-chk { grid-template-columns: 18px minmax(0, 1fr) minmax(0, 136px) minmax(0, 94px); gap: var(--sp-4); }
 }
+@container (520px < width <= 580px) {
+  /* The close-button gutter leaves room for one less line of recovery steps. */
+  .hl-steps-body { max-height: calc(154px - var(--sp-8)); }
+}
 @container (max-width: 520px) {
+  .hl-readings dl > div { grid-template-columns: minmax(0, 1fr); gap: var(--sp-1); }
+  .hl-chk > .hl-mono { white-space: normal; }
   .hl-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-4); margin-bottom: var(--sp-4); }
   .hl-kpi { padding: var(--sp-4) var(--sp-5); }
   .hl-cols { grid-template-columns: minmax(0, 1fr); }
@@ -384,6 +397,11 @@
   #settings-editor .health-view .hl-ask select { min-height: var(--tap); }
   .health-view .hl-steps-wrap > summary { display: flex; align-items: center; min-height: var(--tap); }
   .health-view .hl-table summary, .health-view .hl-how summary { display: inline-flex; align-items: center; min-height: var(--tap); }
+}
+@media (pointer: coarse) {
+  #settings-editor .health-view :is(.hl-btn, .hl-ask select, summary),
+  #settings-editor [data-settings="health"] > [data-page="overview"]:not([hidden]) { min-height: var(--tap); }
+  .health-view .hl-table summary { display: inline-flex; align-items: center; }
 }
 
 /* ------------------------------------------------------------ member prompt */

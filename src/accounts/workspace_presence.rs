@@ -379,6 +379,27 @@ fn voice_owner(db: &Connection, member: i64, now_ms: i64) -> Result<Option<Voice
     }).optional()?)
 }
 
+/// A stream may stand alone. If its publisher has a voice lease (including
+/// listen-only or an older client without a voice id), it must be here.
+/// The caller holds the presence gate through media registration.
+pub(crate) fn check_share_channel(
+    db: &Connection, member: i64, channel: i64, now_ms: i64,
+) -> Result<()> {
+    let mut stmt = db.prepare_cached(
+        "SELECT DISTINCT p.voice_channel FROM sessions s JOIN workspace_presence p USING(token_hash)
+         WHERE s.member_id=?1 AND p.voice_channel<>?2 AND p.seen_at>?3",
+    )?;
+    let mut rows = stmt.query(params![member, channel, cutoff_at(now_ms)])?;
+    // A revoked lease disappears from the roster immediately, before the next sweep.
+    while let Some(row) = rows.next()? {
+        ensure!(
+            !permissions::can_connect_voice(db, member, row.get(0)?)?,
+            Denied::Conflict("voice_share_channel")
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn check_mic_owner(
     db: &Connection, member: i64, session: &str, channel: i64, id: Option<&str>, now_ms: i64,
 ) -> Result<()> {
@@ -877,6 +898,29 @@ mod tests {
             tokens.push(token);
         }
         Ok((db, tokens))
+    }
+
+    #[test]
+    fn sharing_follows_the_voice_channel_even_without_a_mic() -> Result<()> {
+        let (mut db, tokens) = setup_presence_db(&[(10, "Alpha", "a")], &[(20, "Lounge"), (21, "Studio")])?;
+        let now = CLOCK_BASE_MS + 1;
+        check_share_channel(&db, 10, 21, now)?;
+        for voice in [Value::Null, json!({"mode":"listen"})] {
+            let update: Option<accounts::VoiceUpdate> = serde_json::from_value(voice)?;
+            let tx = db.transaction()?;
+            heartbeat_at(&tx, 10, &tokens[0], "a", Some(20), None, update.as_ref(), now, now * 1000, None)?;
+            check_share_channel(&tx, 10, 20, now)?;
+            assert_eq!(check_share_channel(&tx, 10, 21, now).unwrap_err().to_string(), "conflict:voice_share_channel");
+            check_share_channel(&tx, 10, 21, now + LEASE_MS)?;
+            tx.execute(
+                "INSERT INTO channel_overrides(channel_id,target_type,target_id,allow_bits,deny_bits)
+                 VALUES (20,'member',10,0,?1)",
+                [permissions::PERM_CONNECT_VOICE],
+            )?;
+            check_share_channel(&tx, 10, 21, now)?;
+            tx.rollback()?;
+        }
+        Ok(())
     }
 
     #[test]

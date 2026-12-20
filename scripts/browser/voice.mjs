@@ -205,6 +205,169 @@ let ref;
 async function desktop(b) {
   const [W] = b.size;
   // ----- Join prompt (blocker 1; E7, E9, E10, E11, B5, B7) -----
+  await check('V08-settings', 'Voice & audio separates joining from playback and exposes Advanced as one disclosure', W, async () => {
+    await fresh(b);
+    await click(b, '#open-settings');
+    await click(b, '[data-page=media]');
+    await until(b, q('#prefs-meter') + '?.checkVisibility()');
+    await b.evaluate("Promise.all(document.querySelector('#settings-editor').getAnimations({subtree:true}).filter(a=>a.effect.getTiming().iterations !== Infinity).map(a=>a.finished.catch(()=>{}))).then(()=>true)");
+    const state = await b.evaluate(`(() => {
+      const $ = sel => document.querySelector(sel);
+      const rect = sel => $(sel).getBoundingClientRect();
+      const center = sel => rect(sel).left + rect(sel).width/2;
+      return {
+        cards: [...document.querySelectorAll('[data-settings=media] .card')].map(e=>e.id),
+        playback: [...document.querySelectorAll('#prefs-playback .row')].map(e=>e.dataset.row),
+        join: [...document.querySelectorAll('#join-mode input')].filter(e => e.checkVisibility()).map(e=>e.value),
+        collapsed: $('#prefs-more').hidden, count: $('#advanced-count').textContent,
+        advanced: document.querySelectorAll('#prefs-more .row:not([hidden])').length,
+        target: rect('#more-voice').height,
+        heading: rect('#sr-jm').top, firstRadio:rect('#join-mode label span').top,
+        stacked: rect('#sr-jm').right > rect('#join-mode').left,
+        mic: rect('#prefs-microphone .sel').width, out:rect('#output-field .sel').width,
+        tests: [rect('#settings-mic-test-btn button').width,rect('#play-test-sound').width],
+        threshold: center('.ml-thr') - center('#prefs-meter .gate'), level: center('.ml-you') - center('#prefs-meter')
+      };
+    })()`);
+    assert.deepEqual(state.cards,['prefs-microphone','prefs-playback','prefs-joining','prefs-advanced']);
+    assert.deepEqual(state.playback,['out','voicevol','quality']);
+    assert.deepEqual(state.join,['mic','listen','setup']);
+    assert.ok(state.stacked ? state.heading < state.firstRadio : Math.abs(state.heading-state.firstRadio) <= .5, JSON.stringify(state));
+    assert.ok(state.collapsed && state.target >= 44 && state.count === state.advanced + ' settings', JSON.stringify(state));
+    assert.ok(Math.abs(state.mic - state.out) <= .5 && Math.abs(state.tests[0]-state.tests[1]) <= .5, JSON.stringify(state));
+    assert.ok(Math.abs(state.threshold) <= .5 && Math.abs(state.level) <= .5, JSON.stringify(state));
+    await click(b, '#more-voice');
+    assert.ok(await b.evaluate(q('#prefs-gain') + '.checkVisibility()'));
+    await b.send('Emulation.setTouchEmulationEnabled', {enabled:true, maxTouchPoints:5});
+    try {
+      await until(b, "matchMedia('(pointer:coarse)').matches");
+      const tracks = await b.evaluate(`[...document.querySelectorAll('[data-settings=media] .range-field')].map(e=>{
+        const label=e.closest('.row').querySelector('b').getBoundingClientRect();
+        const field=e.getBoundingClientRect(), track=e.querySelector('input').getBoundingClientRect();
+        return [field.width,track.height,field.left-label.right,field.right,e.querySelector('output').getBoundingClientRect().right];
+      })`);
+      assert.equal(tracks.length,3);
+      assert.ok(tracks.every(([width,height,gap,right,output])=>width===240 && height>=44 && gap>0 && Math.abs(right-output)<=.5),JSON.stringify(tracks));
+    } finally { await b.send('Emulation.setTouchEmulationEnabled', {enabled:false}); }
+    await key(b, 'Escape');
+  });
+  await check('V25-mic-block', 'denial, deafen and a moderator mute leave the mic off without a success sound', W, async () => {
+    await fresh(b);
+    const state = await b.evaluate(`import('/client/room-media.mjs').then(async ({RoomMedia}) => {
+      const rm = Object.create(RoomMedia.prototype);
+      const call = rm.call = {connected:true, listening:true, muted:true, mic:{value:''}};
+      const calls = [];
+      rm.notice = document.createElement('span');
+      rm.announce = message => calls.push(message);
+      rm.cue = cue => calls.push(cue);
+      rm.stateBar = document.createElement('div');
+      rm.stopPreview = () => {};
+      rm.requestMic = async () => {
+        calls.push('capture');
+        rm.serverMuted = () => true;
+        return {getTracks:() => [{stop:() => calls.push('stop')}]};
+      };
+      rm.deafened = true;
+      await rm.activateMic(call);
+      rm.deafened = false;
+      await rm.activateMic(call);
+      await rm.activateMic(call);
+      return {calls, listening:call.listening, muted:call.muted};
+    })`);
+    assert.deepEqual(state, {calls:['Undeafen first to turn on your mic.', 'capture', 'stop', 'Muted by a moderator. Mic stays off.', 'Muted by a moderator. Mic stays off.'], listening:true, muted:true});
+  });
+  await check('V03-room-memory', 'a replacement or removal requires confirmation, and Undo preserves the pending override', W, async () => {
+    await fresh(b);
+    const result = await b.evaluate(`import('/client/room-media.mjs').then(({RoomMedia}) => {
+      const rm = Object.create(RoomMedia.prototype);
+      const key = 'noise.test.voice.preference';
+      const history = [];
+      rm.choiceKey = () => key;
+      rm.rooms = new Map([[1, {name:'Lounge'}]]);
+      rm.stage = rm.joinArea = document.createElement('div');
+      rm.beginCall = (_,mode) => { history.push([mode,localStorage.getItem(key)]); return Promise.resolve(true); };
+      const get = selector => rm.joinArea.querySelector(selector);
+      const choose = () => get('[data-option="2"]').click();
+      const forget = () => get('[data-action=forget-voice]').click();
+      localStorage.setItem(key,'mic');
+      try {
+        rm.showJoin(1);
+        choose();
+        const saved = get('[data-option="1"] .tag').textContent;
+        rm.prompt.confirm.click();
+        rm.showJoin(1);
+        choose();
+        get('.remember input').click();
+        forget();
+        const pending = get('.remember').textContent;
+        forget();
+        rm.prompt.confirm.click();
+        rm.showJoin(1);
+        forget();
+        rm.dismissJoin();
+        const cancelled = localStorage.getItem(key);
+        rm.showJoin(1);
+        forget();
+        rm.prompt.confirm.click();
+        return {saved, pending, cancelled, history};
+      } finally { localStorage.removeItem(key); }
+    })`);
+    assert.deepEqual(result, {saved:'Saved for this room on this device', pending:'Forget when I join', cancelled:'listen',
+      history:[['listen','mic'], ['listen','listen'], ['listen',null]]});
+  });
+  await check('V04-explicit-join', 'room memory and general mode require consent before opening an unsaved mic', W, async () => {
+    await fresh(b);
+    const results = await b.evaluate(`import('/client/room-media.mjs').then(({RoomMedia}) => {
+      const rm = Object.create(RoomMedia.prototype);
+      rm.join = (channel, mode) => mode;
+      return ['mic','listen','setup'].flatMap(joinMode => [null,'mic','listen'].map(saved => {
+        rm.savedJoinChoice = () => saved;
+        rm.preferences = {joinMode};
+        return rm.joinExplicit(1);
+      }));
+    })`);
+    assert.deepEqual(results, ['setup','mic','listen','listen','setup','listen','setup','setup','listen']);
+  });
+  await check('V21-listener', 'the listener action waits for the mic, rejects repeats and respects a prior self-mute until success', W, async () => {
+    await fresh(b);
+    await b.evaluate("document.querySelector('#me-mute').click()");
+    await joinWith(b, 2);
+    await until(b, listening);
+    assert.equal(await b.evaluate("document.querySelector('#me-mute').getAttribute('aria-label')"), 'Turn on microphone');
+    assert.equal(await b.evaluate("document.querySelector('#me-mute').hasAttribute('aria-pressed')"), false);
+    await b.evaluate("document.querySelector('#me-mute').click();document.querySelector('#me-mute').click()");
+    await until(b, connected);
+    assert.equal(await b.evaluate('captures'), 1);
+    assert.equal(await b.evaluate("document.querySelector('#me-mute').getAttribute('aria-pressed')"), 'false');
+    await leave(b);
+  });
+  await check('V28-system-mic', 'a hidden system press is discarded, a denied /mute stays in the draft and a new visible press works', W, async () => {
+    await fresh(b);
+    await b.evaluate(`navigator.mediaSession.setActionHandler = (name, fn) => {
+      if (name === 'togglemicrophone') window.systemMic = fn;
+    }; void 0`);
+    await joinWith(b, 2);
+    await until(b, listening + " && !!window.systemMic");
+    await b.evaluate(`Object.defineProperty(document, 'hidden', {configurable:true, value:true});
+      systemMic();
+      delete document.hidden;
+      document.dispatchEvent(new Event('visibilitychange')); void 0`);
+    assert.equal(await b.evaluate('captures'), 0);
+    await click(b, '#channels button[data-id="' + general + '"]');
+    await until(b, q('#channel-name') + '.textContent === "general"');
+    await b.evaluate(`window.deny = true;
+      const field = document.getElementById('message');
+      field.value = '/mute';
+      field.dispatchEvent(new Event('input',{bubbles:true}));
+      field.form.requestSubmit(); void 0`);
+    await until(b, "captures === 1 && !document.getElementById('send').disabled");
+    assert.equal(await b.evaluate("document.getElementById('message').value"), '/mute');
+    assert.ok(await b.evaluate(listening));
+    await b.evaluate("window.deny = false; systemMic(); void 0");
+    await until(b, connected);
+    assert.equal(await b.evaluate('captures'), 2);
+    await leave(b);
+  });
   await check('R1-enter-option', 'Enter on the focused Listen only option selects it; only confirm joins, with no capture', W, async () => {
     await fresh(b);
     await openRoom(b);
@@ -221,17 +384,16 @@ async function desktop(b) {
     assert.equal(await b.evaluate('captures'), 0, 'listen only never opens the mic');
     await leave(b);
   });
-  await check('R1-enter-test', 'Enter on Check my devices first selects it without joining; confirm opens the device test', W, async () => {
+  await check('R1-enter-test', 'Check devices opens the tester directly without joining or starting capture', W, async () => {
     await fresh(b);
     await openRoom(b);
     await until(b, q('.join-prompt'));
-    await focus(b, option(3));
+    assert.equal(await b.evaluate("document.querySelectorAll('.join-options [role=radio]').length"), 2);
+    await focus(b, '[data-action=check-devices]');
     await key(b, 'Enter');
     await sleep(300);
     assert.equal(await b.evaluate('captures'), 0);
     assert.ok(!(await b.evaluate(listening + ' || ' + connected)), 'no call');
-    assert.match((await active(b)).text, /^Check devices/);
-    await key(b, 'Enter');
     await until(b, q('.join-prompt [data-action=test-mic]') + '?.checkVisibility()');
     await key(b, 'Escape');
     const back = await active(b);
@@ -246,7 +408,7 @@ async function desktop(b) {
     await key(b, 'ArrowDown');
     const next = await active(b);
     assert.equal(next.role, 'radio');
-    assert.equal(Number(next.option), Number(first) % 3 + 1);
+    assert.equal(Number(next.option), Number(first) % 2 + 1);
     assert.equal(await b.evaluate(q('.join-options [aria-checked=true]') + '.dataset.option'), next.option);
     await key(b, '1');
     assert.equal(await b.evaluate(q('.join-options [aria-checked=true]') + '.dataset.option'), '1');
@@ -364,8 +526,6 @@ async function desktop(b) {
     await fresh(b);
     await joinWith(b, 2);
     await until(b, listening);
-    await click(b, '#stage-view-grid, #voice-layout');
-    if (await b.evaluate("document.querySelector('#head-menu:popover-open')")) await b.evaluate("document.querySelector('#head-menu [role=menuitemradio]').click()");
     await until(b, q('.voice-stage.is-grid-mode .tile-watch'));
     // Grid: 16:9 tiles that use the stage's width and never overlap.
     const grid = await b.evaluate(`(() => { const g = document.querySelector('.voice-stage .voice-stage-grid').getBoundingClientRect(); const t = [...document.querySelectorAll('.voice-stage .voice-participants > .voice-participant')].map(e => e.getBoundingClientRect()); return { g: g.width, t: t.map(r => [Math.round(r.left), Math.round(r.right), Math.round(r.top), Math.round(r.bottom)]) }; })()`);
@@ -402,16 +562,16 @@ async function desktop(b) {
     assert.match(text, /Pop out \/ Theater \/ Fullscreen/);
     await key(b, 'Escape');
   });
-  await check('R7-layout-controls', 'Grid/Focus are pressed buttons; Focus never starts a stream; the compact Layout is a menu', W, async () => {
+  await check('R7-layout-controls', 'Layout is absent without a watch; one watch offers Grid and Focus', W, async () => {
     await fresh(b);
     await joinWith(b, 2);
     await until(b, listening);
+    assert.ok(await b.evaluate("document.querySelector('#stage-view-switcher').hidden && document.querySelector('#voice-layout').hidden"));
+    await watchMara(b);
     if (W === 1440) {
       const grid = await b.evaluate(`(() => { const g = document.querySelector('#stage-view-switcher'); return { role: g.getAttribute('role'), tabs: g.querySelectorAll('[role=tab]').length, pressed: [...g.querySelectorAll('button')].map(x => x.getAttribute('aria-pressed')) }; })()`);
       assert.equal(grid.tabs, 0); assert.deepEqual(grid.pressed.filter(Boolean).length, 2);
-      await b.evaluate(q('#stage-view-stream') + '.click()');
-      await sleep(600);
-      assert.equal(await b.evaluate("document.querySelectorAll('.media-tile:not(.stream-ended)').length"), 0, 'Focus started no stream');
+      assert.equal(await b.evaluate(q('#stage-view-grid') + '.ariaLabel'), 'Participant grid');
     } else {
       await click(b, '#voice-layout');
       await until(b, "document.querySelectorAll('#head-menu:popover-open [role=menuitemradio]').length === 2");
@@ -1000,6 +1160,19 @@ async function desktop(b) {
 
 async function phone(b) {
   const [W] = b.size;
+  await check('V30-phone-listener', 'phone listener action has a full touch target and works once', W, async () => {
+    await fresh(b);
+    await joinWith(b, 2);
+    await until(b, listening);
+    const turn = '[data-action=turn-on-mic]';
+    await until(b, q(turn) + '?.checkVisibility()');
+    const height = await b.evaluate(q(turn) + '.getBoundingClientRect().height');
+    assert.ok(height >= 44, String(height));
+    await click(b, turn);
+    await until(b, connected);
+    assert.equal(await b.evaluate('captures'), 1);
+    await leave(b);
+  });
   await check('R5-phone-targets', 'phone: preview Watch, prompt rows, remember and header actions are 44 px or more', W, async () => {
     await fresh(b);
     await openRoom(b);
@@ -1153,9 +1326,24 @@ async function phone(b) {
     await until(b, q('.call-state') + '?.dataset.issue === "denied"');
     const t = await b.evaluate(`(() => { const s = document.querySelector('.call-state'); const btns = [...s.querySelectorAll('button')].filter(e => e.checkVisibility()); const banner = (s.querySelector('.banner') || s).getBoundingClientRect(); return { text: s.textContent, banner: Math.round(banner.bottom), btns: btns.map(e => [e.textContent.trim(), Math.round(e.getBoundingClientRect().top), Math.round(e.getBoundingClientRect().height)]) }; })()`);
     assert.match(t.text, /The browser blocked your microphone/);
-    assert.deepEqual(t.btns.map(([n]) => n), ['Open microphone help', 'Try again'], JSON.stringify(t));
+    assert.deepEqual(t.btns.map(([n]) => n), ['Show help', 'Try again'], JSON.stringify(t));
     assert.ok(t.btns.every(([, top, hh]) => top >= t.banner && hh >= 44), JSON.stringify(t));
     assert.equal(await b.evaluate('captures'), 1);
+    await click(b, '[data-action=retry-mic]');
+    await until(b, q('[data-action=mic-help]') + '?.getAttribute("aria-expanded") === "true"');
+    assert.equal(await b.evaluate('captures'), 2);
+    try {
+      await b.send('Emulation.setDeviceMetricsOverride', { width:320, height:568, deviceScaleFactor:1, mobile:false });
+      await until(b, "document.body.hasAttribute('data-recovery-row')", 3000);
+      assert.equal(await b.evaluate("document.querySelector('.recovery-people').getBoundingClientRect().height"),44);
+      await b.send('Emulation.setDeviceMetricsOverride', { width: 568, height:320, deviceScaleFactor:1, mobile:false });
+      await until(b, "document.body.hasAttribute('data-recovery-split')", 3000);
+      const positions = await b.evaluate(`(() => {
+        const [banner,chat,dock] = ['.call-state','#chat-panel','.call-dock'].map(s=>document.querySelector(s).getBoundingClientRect());
+        return [banner.right, chat.left, banner.bottom, chat.bottom, dock.top, dock.width];
+      })()`);
+      assert.ok(positions[0] <= positions[1] && Math.max(positions[2], positions[3]) <= positions[4]+.5 && positions[5] > 500, JSON.stringify(positions));
+    } finally { await b.send('Emulation.setDeviceMetricsOverride', { width:W, height:b.size[1], deviceScaleFactor:1, mobile:false }); }
     await leave(b);
   });
   await check('R5-phone-banners', 'phone: unplug offers the named replacement first, and banner actions are 44 px', W, async () => {
@@ -1264,8 +1452,10 @@ async function feedbackChecks(b) {
   const theo = h.members.theo.member_id;
   const tile = `document.querySelector('.voice-stage .voice-participants > .voice-participant[data-member-id="${theo}"]')`;
   const inGrid = async () => {
-    await click(b, '#stage-view-grid, #voice-layout');
-    if (await b.evaluate("document.querySelector('#head-menu:popover-open')")) await b.evaluate("document.querySelector('#head-menu [role=menuitemradio]').click()");
+    if (!await b.evaluate(q('#stage-view-switcher') + '.hidden')) {
+      await click(b, '#stage-view-grid, #voice-layout');
+      if (await b.evaluate("document.querySelector('#head-menu:popover-open')")) await b.evaluate("document.querySelector('#head-menu [role=menuitemradio]').click()");
+    }
     await until(b, q('.voice-stage.is-grid-mode:not(.room-preview) .voice-participant'));
   };
   await check('FB1-rings', 'speaking rings are whole: Grid tile (chat closed and open), the room’s row, the Focus strip; phone people row', W, async () => {

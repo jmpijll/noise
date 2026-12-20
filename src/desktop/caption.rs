@@ -172,9 +172,30 @@ pub struct Look {
     pub fg: ColorRef,
 }
 
+// Caption windows remain above dialogs. Check the actual opaque native
+// background, including a pressed Close, rather than the underlying WebView.
+fn luminance(color: ColorRef) -> f64 {
+    let channel = |shift: u32| {
+        let c = f64::from((color >> shift) & 255) / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(0) + 0.7152 * channel(8) + 0.0722 * channel(16)
+}
+
+pub fn readable_ink(bg: ColorRef, preferred: ColorRef, fallback: ColorRef) -> ColorRef {
+    let base = luminance(bg) + 0.05;
+    for ink in [preferred, fallback] {
+        let value = luminance(ink) + 0.05;
+        if value.max(base) >= 3.0 * value.min(base) {
+            return ink;
+        }
+    }
+    if base > 0.225 { 0 } else { 0xffffff }
+}
+
 pub fn look(colors: &Colors, button: Button, hover: bool, pressed: bool, active: bool) -> Look {
     let fg = if active { colors.fg } else { colors.fg_inactive };
-    match (button, pressed, hover) {
+    let mut look = match (button, pressed, hover) {
         (Button::Close, true, _) | (Button::Close, false, true) => Look {
             bg: if pressed { blend(colors.close_bg, colors.bg, 0.8) } else { colors.close_bg },
             fg: colors.close_fg,
@@ -182,7 +203,9 @@ pub fn look(colors: &Colors, button: Button, hover: bool, pressed: bool, active:
         (_, true, _) => Look { bg: colors.pressed_bg, fg: colors.fg_hover },
         (_, false, true) => Look { bg: colors.hover_bg, fg: colors.fg_hover },
         _ => Look { bg: colors.bg, fg },
-    }
+    };
+    look.fg = readable_ink(look.bg, look.fg, colors.fg);
+    look
 }
 
 /// Width of the focus ring, in px at 100 %.
@@ -292,6 +315,19 @@ mod tests {
         assert_eq!(colors.fg, defaults.fg, "a malformed colour keeps the default");
         assert_eq!(colors.close_bg, defaults.close_bg);
         assert_eq!(Colors::from_json(&serde_json::json!("x")), defaults);
+    }
+
+    #[test]
+    fn caption_ink_remains_visible_on_light_dark_and_pressed_dialog_chrome() {
+        for (bg, inactive, active) in [("#0e0e10", "#5c5c64", "#8b8b94"), ("#ededf0", "#8e8e97", "#5c5c66")] {
+            let colors = Colors::from_json(&serde_json::json!({
+                "bg":bg, "fgInactive":inactive, "fg":active, "closeBg":bg, "closeFg":bg, "focus":bg
+            }));
+            assert_eq!(look(&colors, Button::Minimize, false, false, false).fg, colors.fg);
+            let close = look(&colors, Button::Close, true, true, true);
+            assert_eq!(close.fg, colors.fg);
+            assert_eq!(readable_ink(close.bg, colors.focus, close.fg), close.fg);
+        }
     }
 
     #[test]

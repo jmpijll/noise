@@ -642,7 +642,7 @@ fn paint(hwnd: HWND, button: Button) {
             let box_rect = rect;
             DrawTextW(hdc, &mut text, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             if GetFocus() == hwnd {
-                let ring = CreateSolidBrush(COLORREF(colors.focus));
+                let ring = CreateSolidBrush(COLORREF(caption::readable_ink(look.bg, colors.focus, look.fg)));
                 let area = caption::Rect {
                     x: box_rect.left,
                     y: box_rect.top,

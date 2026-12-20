@@ -72,7 +72,7 @@ async function nativeChecks(h) {
         // stream at a time at full width; focusing a stream shows its page.
         await a.waitFor('pager',"document.body.dataset.streamPager==='true'");
         await a.waitFor('focused page in view',"(()=>{const t=document.querySelector('.solo-focus .sender-tile.primary-stream'),r=t.getBoundingClientRect();return r.left>=-1&&r.right<=innerWidth+1&&r.width>=innerWidth*0.9})()");
-      } else assert.ok(focus[1]>grid[1]+4 && focus[1]>focus[0]*1.4,JSON.stringify({grid,focus}));
+      } else assert.ok(focus[0]>grid[1]+4 && focus[0]>focus[1]*1.4,JSON.stringify({grid,focus}));
       console.log(width+' px, picture widths in Grid / Focus: '+grid.join('/')+' → '+focus.join('/'));
     });
     await a.eval('window.streamScene={fail:true}'); await changeSource(a); await a.waitFor('switch error',q('.share-switch.failed'));
@@ -401,7 +401,7 @@ try {
       await a.click(liveButton); await a.waitFor('sources',q('.capture-source'));
       await a.click('.capture-source[data-id="2"]');
       await a.eval(q('.submit')+'.focus()');await a.key('Enter','Enter',13);
-      await a.waitFor('publisher',textOf('.sender-quality')+"?.includes('14.8 Mbps up')");
+      await a.waitFor('publisher',q('.sender-chip')+"?.ariaLabel.includes('14.8 Mbps up')");
       assert.match(await a.eval(textOf('.sender-tile')),/You · Code editor/);
       await harness.watchFixtureShare(h);
       await a.waitFor('sender status',textOf('#sl-stream-text')+"?.includes('2 watching')");
@@ -426,16 +426,17 @@ try {
       await a.click(liveButton);
       await a.waitFor('grant',textOf(menu)+"?.includes('15 of 15 Mbps')");
       const metrics=await a.eval(`(()=>{const m=document.querySelector('.sharing-menu'),s=getComputedStyle(m);return [m.offsetWidth,s.backgroundColor,s.borderRadius,m.querySelectorAll('.share-row').length]})()`);
-      assert.deepEqual(metrics,[ref.menuWidth,ref.menuBg,ref.menuRadius,6]);
+      assert.deepEqual(metrics,[ref.menuWidth,ref.menuBg,ref.menuRadius,5]);
       await a.click(menu+' button:nth-child(5)');
       await a.eval("const audio=document.querySelector('.share-opts select');audio.value='off';audio.dispatchEvent(new Event('change'))");
       await a.click(sheet+' .submit');await a.waitFor('updated','!'+q('.share-switch'));
       await a.click(liveButton); await a.waitFor('audio off',textOf(menu)+"?.includes('Off')");
-      await a.click(menu+' button:nth-child(3)'); await a.click('.share-presets button:last-child');
+      await a.click(menu+' button:nth-of-type(2)'); await a.click('.share-presets button:last-child');
       assert.ok(await a.eval(q('.share-custom select')+'.disabled'));
       assert.ok(await a.eval(q('.share-opts label:last-child input')+'.disabled'));
-      await a.click('.share-presets button:nth-child(2)'); await a.click(sheet+' .submit');
-      await a.waitFor('120 fps',textOf('.sender-quality')+"?.includes('120 fps')");
+      await a.eval("for (const [i,value] of [[2,'120'],[3,'20']]) { const s=document.querySelectorAll('.share-custom select')[i];s.value=value;s.dispatchEvent(new Event('change')) }");
+      await a.click(sheet+' .submit');
+      await a.waitFor('120 fps',q('.sender-chip')+"?.ariaLabel.includes('120 fps')");
       await a.click(liveButton); await a.click(menu+' button:nth-child(6)'); await a.waitFor('hide preview','!'+q('.sender-tile'));
       await a.click(liveButton); await a.click(menu+' button:nth-child(6)');await a.waitFor('preview',q('.sender-tile'));
       pass(width+' E10 live quality, audio and preview, menu geometry and colour');

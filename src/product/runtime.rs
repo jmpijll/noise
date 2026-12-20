@@ -214,13 +214,15 @@ impl Product {
         }
     }
 
-    pub(super) fn close_member_media(&self, member: i64, channel_filter: Option<i64>, reason: &'static [u8]) {
+    pub(super) fn close_voice_media(&self, member: i64, channel_filter: Option<i64>, reason: &'static [u8]) {
         let peers: Vec<_> = self
             .live
             .lock()
             .unwrap()
             .values()
-            .filter(|p| p.member == member && channel_filter.is_none_or(|ch| p.channel == ch))
+            // A voice move must not stop independent video or game audio playback.
+            .filter(|p| p.member == member && (p.voice_receiver || p.track.is_some())
+                && channel_filter.is_none_or(|ch| p.channel == ch))
             .cloned()
             .collect();
         for peer in peers {

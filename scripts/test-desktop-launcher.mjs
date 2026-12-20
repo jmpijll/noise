@@ -75,6 +75,35 @@ test('launcher with servers open in the app', { timeout: 60000 }, async () => {
       'https://bravo.example/client/ · In voice',
       'https://charlie.example/client/',
     ]);
+    // Removing a server also clears its sign-in. Escape must not switch
+    // servers and the initially focused action must be safe on Enter.
+    await browser.evaluate("calls.length = 0; document.querySelectorAll('.btn-danger')[1].click()");
+    assert.equal(await browser.evaluate("calls.some(c=>c[0]==='removeServer')"), false);
+    assert.equal(await browser.evaluate("document.activeElement.textContent"), 'Cancel');
+    assert.match(await browser.evaluate("document.querySelector('dialog').textContent"), /Bravo.*sign-in/s);
+    const press = async (key, code) => {
+      for (const type of ['keyDown','keyUp']) await browser.send('Input.dispatchKeyEvent', {
+        type, key, code:key, windowsVirtualKeyCode:code, text:key === 'Enter' && type === 'keyDown' ? '\r' : '',
+      });
+    };
+    await press('Escape', 27);
+    await waitFor('dialog dismissed', "!document.querySelector('dialog[open]')");
+    assert.equal(await browser.evaluate("calls.some(c=>c[0]==='openServer')"), false);
+    await browser.evaluate("document.querySelectorAll('.btn-danger')[1].click()");
+    await press('Enter', 13);
+    await waitFor('cancelled on Enter', "!document.querySelector('dialog[open]')");
+    assert.equal(await browser.evaluate("calls.some(c=>c[0]==='removeServer')"), false);
+    await browser.evaluate(`window.__noiseDesktop.removeServer = async url => {
+      calls.push(['removeServer',url]); throw Error('Cannot save ' + 'x'.repeat(250));
+    }; document.querySelectorAll('.btn-danger')[1].click(); document.querySelector('#remove-confirm').click()`);
+    await waitFor('failed removal', "document.querySelector('#error').textContent.includes('Cannot save')");
+    assert.deepEqual(await browser.evaluate("calls.filter(c=>c[0]==='removeServer')"), [['removeServer','https://bravo.example/client/']]);
+    assert.equal(await browser.evaluate("getComputedStyle(document.querySelector('#error')).userSelect"), 'text');
+    assert.equal(await browser.evaluate("document.querySelector('#error').scrollWidth <= document.querySelector('#error').clientWidth"), true);
+    await browser.evaluate(`window.__noiseDesktop.removeServer = async url => {
+      state.servers = state.servers.filter(s=>s.url!==url);
+    }; document.querySelectorAll('.btn-danger')[2].click(); document.querySelector('#remove-confirm').click()`);
+    await waitFor('removed and ready for an invite', "document.querySelectorAll('.server-row').length===2 && document.activeElement.id === 'server-input'");
     // Adding a server still goes to the app; with none open there is no Back.
     await browser.evaluate(`calls.length = 0; state.openServers = [];
       window.dispatchEvent(new CustomEvent('noise-desktop-servers', { detail: { openServers: [] } }))`);
@@ -95,6 +124,34 @@ test('launcher with servers open in the app', { timeout: 60000 }, async () => {
     await browser.evaluate("calls.length = 0; document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(await browser.evaluate("calls.filter((c) => c[0] === 'openServer').length"), 0, 'Escape with nothing open does nothing');
+    await browser.evaluate(`
+      window.__noiseDesktop.checkUpdates = async () => window.offer;
+      window.__noiseDesktop.prepareUpdate = async v => { calls.push(['prepare', v]); return !!window.approve; };
+      window.__noiseDesktop.installUpdate = async v => { calls.push(['install', v]); return true; };
+      window.__noiseDesktop.openExternal = async url => { calls.push(['external', url]); };`);
+    const url = 'https://demo.example/download/Noise-Setup.exe';
+    const check = offer => browser.evaluate(`window.offer = ${JSON.stringify({updateAvailable:true,...offer})}; document.getElementById('check-update').click()`);
+    await check({source:'host',latest:'2.0.1',canInstall:false,url:'javascript:void(0)'});
+    await waitFor('unsafe links refused', "document.querySelector('#update-note').textContent.includes('Check again later')");
+    for (const [offer, label] of [
+      [{source:'host',latest:'2.0.1',url,host:{url,origin:'https://demo.example'}}, 'Download from this server'],
+      [{source:'github',latest:'2.0.1+ui.2',url:'https://github.com/jmpijll/noise/releases/tag/v2.0.1+ui.2'}, 'Open GitHub releases'],
+    ]) {
+      await check({...offer,canInstall:false});
+      await waitFor('manual download', `document.querySelector('#check-update').textContent === '${label}'`);
+      await browser.evaluate("document.getElementById('check-update').click()");
+      await waitFor('external download', `calls.some(c=>c[0]==='external' && c[1]==='${offer.url}')`);
+      assert.equal(await browser.evaluate("calls.some(c=>c[0]==='prepare' || c[0]==='install')"),false);
+    }
+    await check({source:'github',latest:'2.0.1',canInstall:true});
+    await waitFor('install offered', "document.querySelector('#check-update').textContent.includes('2.0.1')");
+    await browser.evaluate("document.getElementById('check-update').click()");
+    await waitFor('cancelled', "document.querySelector('#update-note').textContent.includes('cancelled')");
+    await browser.evaluate("window.approve = true; state.openServers = [{voice:true}]; document.getElementById('check-update').click()");
+    await waitFor('busy', "document.querySelector('#update-note').textContent.includes('Finish your call')");
+    assert.equal(await browser.evaluate("calls.some(c=>c[0]==='install')"), false);
+    await browser.evaluate("state.openServers = []; document.getElementById('check-update').click()");
+    await waitFor('installed', "calls.some(c=>c[0]==='install' && c[1]==='2.0.1')");
     assert.deepEqual(browser.pageErrors, []);
   } finally {
     await browser.close();

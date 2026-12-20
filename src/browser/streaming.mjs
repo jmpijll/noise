@@ -5,29 +5,221 @@ import { textEl as el, placePopup, followViewport } from './dom.mjs';
 
 export const INACTIVE_SHARE_MESSAGE = 'Another server controls screen sharing. Stop sharing or leave voice there first.';
 
+// Keep the same buttons when a picture changes size, moves between Equal
+// and Focus, or starts receiving video. In particular, never recreate the
+// range input during a drag or the quality button when its reading arrives.
+export function bindPlaybackControls(media, view, controls) {
+  const { picture, actions, stop, pop, volBtn, volGlass } = controls;
+  const { figure, chip, speaker, volSlider, statsBtn, statsBox, theaterBtn } = view;
+  const fit = () => media.schedulePlaybackFit();
+  const coarse = matchMedia('(pointer: coarse)');
+  const more = btn('', () => {
+    const entries = [{ key:'stats', symbol:'chart', label:'Stats', run:() => view.toggleStats(true, more) }];
+    if (!figure.classList.contains('native-playback')) entries.push({
+      key:'pop', symbol:'pip', label:document.pictureInPictureElement === view.video ? 'Back from pop-out' : 'Pop out',
+      disabled:pop.disabled ? 'Pop out is unavailable in this browser' : '', run:() => pop.click()
+    });
+    entries.push({ key:'theater', symbol:'panel', label:media.theater ? 'Exit theater' : 'Theater', run:() => theaterBtn.click() });
+    media.onStreamMore?.(more, entries);
+  }, 'glass ibtn stream-more');
+  more.setAttribute('aria-haspopup','menu');
+  more.setAttribute('aria-label','More playback controls');
+  more.append(icon('more',0,'xs'));
+  statsBtn.after(more);
+  statsBox.id = 'stream-stats-' + view.legId;
+  for (const control of [chip,statsBtn]) control.setAttribute('aria-controls',statsBox.id);
+  volGlass.id = 'stream-level-' + view.legId;
+  volBtn.setAttribute('aria-controls',volGlass.id);
+  volBtn.append(icon('sliders',0,'xs duo-volume-icon'));
+  const reading = el('span','','touch-reading');
+  const chart = icon('chart',0,'xs touch-chart');
+  chip.append(reading, chart);
+  const switchLabel = el('span','');
+  const sound = btn('', () => {
+    view.autoSound = false;
+    media.toggleGame(view);
+  }, 'glass stream-switch');
+  sound.setAttribute('aria-label', view.name + '’s game audio');
+  sound.append(icon('volx',0,'xs'), switchLabel);
+  actions.before(sound);
+  const digits = el('span','','stream-level');
+  digits.setAttribute('aria-hidden','true');
+  view.volReadout.setAttribute('aria-hidden','true');
+  // paintSpeaker refreshes the icon and the mouse label.
+  view.paintSwitch = on => {
+    sound.setAttribute('aria-pressed',String(on));
+    sound.querySelector('use').setAttribute('href',on ? '#i-vol' : '#i-volx');
+    sound.title = on ? 'Mute game audio' : 'Listen to game';
+    speaker.append(digits);
+    fit();
+  };
+  view.fitReading = ({tier,shortTier,fps,codec}) => {
+    const compact = fps === 0 ? '0 fps' : tier || shortTier;
+    const options = shortTier ? [...new Set([[codec,shortTier].filter(Boolean).join(' · '),shortTier,compact])] : [''];
+    if (view.readings?.join('|') !== options.join('|')) {
+      view.readings = options;
+      fit();
+    }
+  };
+  Object.assign(view,controls,{ more, sound, switchLabel, reading, coarse, stopLabel:stop.querySelector('.stop-label') });
+
+  // The number borrows the speaker face only while the normal reading
+  // is absent. Lock the range's geometry until the native drag ends.
+  let timer;
+  const clear = () => { clearTimeout(timer); speaker.classList.remove('show-level'); };
+  const show = () => {
+    clear();
+    if (!picture.hasAttribute('data-small-level')) return;
+    speaker.classList.add('show-level');
+    digits.textContent = volSlider.value + '%';
+    if (!view.drag) timer = setTimeout(clear,800);
+  };
+  const release = event => {
+    if (!view.drag || event.pointerId !== view.drag.pointer) return;
+    view.drag = null;
+    for (const property of ['left','right','top','bottom']) view.volumeBox.style.removeProperty(property);
+    fit();
+    if (event.type === 'pointercancel') clear(); else show();
+  };
+  volSlider.addEventListener('pointerdown', event => {
+    if (!picture.dataset.playback || !event.isPrimary || event.button) return;
+    view.drag = { pointer:event.pointerId, rect:view.volumeBox.getBoundingClientRect() };
+    show();
+  });
+  volSlider.addEventListener('input',show);
+  volSlider.addEventListener('blur',clear);
+  speaker.addEventListener('click',clear);
+  const observer = new ResizeObserver(fit);
+  observer.observe(picture);
+  const lifetime = new AbortController();
+  const options = {signal:lifetime.signal};
+  window.addEventListener('pointerup',release,{...options,capture:true});
+  window.addEventListener('pointercancel',release,{...options,capture:true});
+  coarse.addEventListener('change',fit,options);
+  document.fonts.addEventListener('loadingdone',fit,options);
+  view.video.addEventListener('resize',() => media.paintChip(view),options);
+  view.releasePlayback = () => { clear(); observer.disconnect(); lifetime.abort(); };
+}
+
+function fitQuality(view) {
+  const { picture, chip, whoGlass, reading } = view;
+  const name = whoGlass.querySelector('b');
+  // The name can be ellipsised, but try dropping codec and then fps
+  // before leaving fewer than 44 px of name text. Never shorten 0 fps.
+  for (const text of view.readings || ['']) {
+    reading.textContent = text;
+    picture.toggleAttribute('data-waiting',!text);
+    picture.style.setProperty('--reading-width',chip.getBoundingClientRect().width + 'px');
+    if (!name || name.clientWidth >= Math.min(44,name.scrollWidth)) break;
+  }
+}
+
+export function fitPlaybackControls(media) {
+  const stage = media.stage.classList;
+  const equal = [];
+  for (const view of media.watching.values()) {
+    const { picture, figure, actions, volBtn, stopLabel, sound, volumeBox } = view;
+    if (!picture || !picture.isConnected) continue;
+    const previous = picture.dataset.playback;
+    const enabled = view.coarse.matches && document.body.dataset.layout !== 'phone' && stage.contains('is-stream-focus');
+    if (!enabled) {
+      if (previous) {
+        delete picture.dataset.playback;
+        picture.removeAttribute('data-small-level');
+        stopLabel.textContent = 'Stop watching';
+        volBtn.setAttribute('aria-label','Stream volume');
+        media.paintChip(view);
+      }
+      continue;
+    }
+    const rect = picture.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    const mode = stage.contains('stream-duo') ? 'duo' :
+      !stage.contains('solo-focus') ? 'solo' : figure.classList.contains('primary-stream') ? 'lead' : 'secondary';
+    const secondary = mode === 'secondary', duo = mode === 'duo';
+    const audio = !!view.gameTrack, playing = media.game?.view === view;
+    const canAdjust = audio && !secondary && (!duo || playing) && !(mode === 'lead' && !playing && media.game);
+    const showSwitch = audio && (duo || secondary || !canAdjust);
+    if (previous !== mode) {
+      picture.dataset.playback = mode;
+      // On the small picture Stop is first visually and in the tab order.
+      // Keep the switch in its original node when the lead changes.
+      if (secondary || previous === 'secondary') {
+        const target = secondary ? actions.nextSibling : actions;
+        if (picture.moveBefore) picture.moveBefore(sound,target);
+        else picture.insertBefore(sound,target);
+      }
+      media.paintChip(view);
+      volBtn.setAttribute('aria-label',duo ? view.name + '’s game volume' : 'Stream volume');
+      if (secondary && !view.statsBox.hidden) view.toggleStats(false);
+    }
+    picture.toggleAttribute('data-switch',showSwitch);
+    picture.toggleAttribute('data-short-stats',rect.height < 184);
+    picture.toggleAttribute('data-short-volume',rect.height < (duo ? 156 : 148));
+    picture.toggleAttribute('data-small-preview',secondary && rect.height < 96);
+    if (!secondary) fitQuality(view);
+    if (view.drag) {
+      const {left,top} = view.drag.rect;
+      Object.assign(volumeBox.style,{left:(left-rect.left)+'px',top:(top-rect.top)+'px',right:'auto',bottom:'auto'});
+      continue;
+    }
+    // Keep an open slider and its focus across the inline/floating boundary.
+    const floating = duo || rect.width < 510 || figure.classList.contains('show-volume');
+    const sliderWidth = floating ? Math.min(120,rect.width-88) : Math.min(120,rect.width-420);
+    picture.style.setProperty('--level-width',Math.max(44,sliderWidth)+'px');
+    picture.toggleAttribute('data-small-level',floating && rect.width < 246);
+    picture.dataset.bar = !canAdjust ? 'none' : floating ? 'popup' : 'inline';
+    if (!canAdjust && figure.classList.contains('show-volume')) {
+      figure.classList.remove('show-volume');
+      volBtn.setAttribute('aria-expanded','false');
+      if (volumeBox.contains(document.activeElement) || document.activeElement === volBtn) (showSwitch ? sound : figure).focus({preventScroll:true});
+    }
+    const pop = !figure.classList.contains('native-playback');
+    const count = 4 + Number(pop) + Number(canAdjust && floating);
+    const width = rect.width - 12 - (showSwitch ? 52 : 0);
+    const folded = !duo && !secondary && width < count * 44;
+    picture.toggleAttribute('data-folded',folded);
+    if (duo && showSwitch) equal.push(view);
+    if (secondary || duo || folded) {
+      picture.toggleAttribute('data-icon-stop',true);
+    } else {
+      picture.removeAttribute('data-icon-stop');
+      const left = picture.dataset.bar === 'inline' ? volumeBox.getBoundingClientRect().right + 8 : rect.left + rect.width - width - 6;
+      for (const label of ['Stop watching','Stop','']) {
+        if (!label) { picture.setAttribute('data-icon-stop',''); break; }
+        stopLabel.textContent = label;
+        if (actions.getBoundingClientRect().left >= left - .5) break;
+      }
+    }
+  }
+  // Both sides use the shortest step required by either picture, even
+  // when stacked. The playing side has one more action to fit.
+  for (const step of ['full','short','icon']) {
+    for (const {sound,switchLabel} of equal) {
+      const on = sound.getAttribute('aria-pressed') === 'true';
+      switchLabel.textContent = step === 'icon' ? '' : step === 'short' ? (on ? 'Mute' : 'Listen') :
+        (on ? 'Game audio on · Mute' : 'Listen to game');
+    }
+    if (equal.every(({sound,actions}) => actions.getBoundingClientRect().left - sound.getBoundingClientRect().right >= 8)) break;
+  }
+}
+
 export function hasStreamingBridge(desktop, state) {
   return (state.streaming == null || state.streaming.version === 1) &&
     ['startNativeShare','openSharePicker','closeSharePicker','listShareSources','selectShareSource',
       'updateNativeShare','cancelShareUpdate'].every(k => typeof desktop?.[k] === 'function');
 }
 
+// Auto remains the adaptive default. Higher resolutions and cadences
+// remain available through Custom, subject to the encoder checks.
 export const presets = {
-  Auto: [1440, 60, 15, 'fits the budget'],
-  Smooth: [1440, 120, 20, '1440p120 · ~20 Mbps'],
-  Sharp: [2160, 60, 30, '4K60 · ~30 Mbps'],
-  Custom: [1440, 60, 15, 'codec · fps · bitrate'],
+  '720p30': [720, 30, 8],
+  '1080p60': [1080, 60, 12],
+  Auto: [1440, 60, 15],
+  Custom: [],
 };
-// Web capture defaults to 1440p60 ~18 Mbps; 4K60 is offered only when the
-// browser reports hardware-efficient 4K60 encode (and proven path bandwidth).
-export function webPresets(hw4k60 = false) {
-  return {
-    Auto: [1440, 60, 18, '1440p60 · ~18 Mbps'],
-    Smooth: [1440, 120, 20, '1440p120 · ~20 Mbps'],
-    Sharp: hw4k60
-      ? [2160, 60, 30, '4K60 · needs ≥30 Mbps up']
-      : [2160, 30, 18, '4K30 · ~18 Mbps'],
-    Custom: [1440, 60, 18, 'codec · fps · bitrate'],
-  };
+export function webPresets() {
+  return {...presets, Auto: [1440, 60, 18]};
 }
 const kinds = { all: 'All', game: 'Games', window: 'Windows', screen: 'Screens' };
 const symbols = {game:'pad', window:'win', screen:'monitor'};
@@ -127,6 +319,26 @@ function captureLabel(active) {
   return codec ? path + ' · ' + codec.toUpperCase() : path;
 }
 
+export function senderHealth(active) {
+  const m = active.metrics || {};
+  const reason = senderConstraintText(active);
+  const waiting = reason === 'Waiting for viewers';
+  const full = waiting ? reason : sendMetrics(active) || 'Measuring upload…';
+  const idle = waiting || !Number.isFinite(m.mbps);
+  const target = m.effective_kbps ?? active.committedKbps ?? active.options?.bitrate * 1000;
+  const grant = active.allocation ? grantText(active.allocation)
+    : Number.isFinite(m.host_grant_kbps) ? rate(m.host_grant_kbps) + ' Mbps' : 'Not reported';
+  const budget = 'Target ' + (Number.isFinite(target) ? rate(target) + ' Mbps' : 'not reported') + ' · Grant ' + grant;
+  const details = [full, reason !== full && reason, budget].filter(Boolean).join('\n');
+  const size = m.height && tier(m.height);
+  const fps = Number.isFinite(m.fps) && m.fps + ' fps';
+  const readings = waiting ? [full, 'Waiting…'] : full === 'Measuring upload…' ? [full, 'Measuring…'] : [
+    full, [m.codec?.toUpperCase(),size,fps].filter(Boolean).join(' · '),
+    [size,fps].filter(Boolean).join(' · '), m.fps === 0 ? fps : size || fps,
+  ].filter(Boolean);
+  return { details, readings, reason, idle, warn:!waiting && (!!reason || (!idle && m.hw === false)) };
+}
+
 export function sharingMenu(share, from, grantFocus = false) {
   const active = share.active;
   if (!active) return;
@@ -136,6 +348,13 @@ export function sharingMenu(share, from, grantFocus = false) {
   menu.setAttribute('role','dialog');
   menu.setAttribute('aria-label','Sharing');
   const close = () => menu.hidePopover();
+  menu.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+    if (from.isConnected) from.focus({preventScroll:true});
+  });
   const row = (symbol, text, value, fn) => {
     const item = fn ? btn('', fn) : el('div');
     item.className = 'share-row';
@@ -146,13 +365,16 @@ export function sharingMenu(share, from, grantFocus = false) {
   const heading = el('h3', 'Sharing ' + (active.title || 'screen') + (Number.isInteger(active.viewers) ? ' · ' + active.viewers + ' watching' : ''));
   heading.append(el('span',captureLabel(active),'share-path'));
   if (active.captureNotice) heading.append(el('span',active.captureNotice,'share-path'));
-  menu.append(heading);
+  const health = el('div', senderHealth(active).details, 'sender-health');
+  health.dataset.grant = '';
+  health.tabIndex = -1;
+  menu.append(heading,health);
   const edit = mode => { close(); share.configure(active.channel, from, mode); };
   const supported = active.nativePending ? !!share.caps : !!active.peer?.pc;
   const change = row('win','Change source…','', () => edit('source'));
   change.disabled = !supported || !!active.switching || !!share.networkOffline;
   const options = active.options;
-  const quality = row('chart','Quality', (options?.preset || 'Custom') + ' · ' + tier(options?.resolution || share.preferences.resolution) + (options?.fps || share.preferences.fps), () => edit('quality'));
+  const quality = row('chart','Quality', tier(options?.resolution || share.preferences.resolution) + (options?.fps || share.preferences.fps), () => edit('quality'));
   if (active.fpsWarning || (active.want4k60 && !active.promoted4k60)) {
     quality.querySelector('small').append(el('span', ' · ' + (active.fpsWarning ||
       (active.metrics?.hw === false ? 'At 30 fps while using software encoding'
@@ -162,9 +384,6 @@ export function sharingMenu(share, from, grantFocus = false) {
   quality.querySelector('small').append(icon('right',14));
   quality.disabled = !supported || !!active.switching || !!share.networkOffline;
   if (share.networkOffline) change.title = quality.title = 'Reconnect before changing your stream';
-  const grant = row('zap','Server grant',grantText(active.allocation));
-  grant.tabIndex = -1;
-  grant.dataset.grant = '';
   const sound = browserAudio(active);
   const browserSound = !active.nativePending && !!sound.track;
   const audioLabel = active.nativePending
@@ -180,15 +399,13 @@ export function sharingMenu(share, from, grantFocus = false) {
   } else if (active.audioNotice) audio.querySelector('small').append(el('span',' · '+active.audioNotice));
   audio.querySelector('small').append(icon('right',14));
   if (!supported) change.title = quality.title = audio.title = 'This capture helper requires stopping and starting a new share';
-  const preview = row('eye','Preview my stream','', () => {
+  const preview = row('eye',active.preview === false ? 'Show preview' : 'Hide preview','', () => {
     active.preview = active.preview === false;
     close(); share.draw();
   });
   preview.disabled = !(active.stream || active.previewFrame || active.previewUrl);
   preview.title = preview.disabled ? 'This capture helper does not provide a local preview'
     : 'Only on this device. Pauses when Noise loses focus.';
-  preview.setAttribute('aria-pressed',String(active.preview !== false && !preview.disabled));
-  if (!preview.disabled && active.preview !== false) preview.querySelector('small').append(icon('check',14));
   menu.append(el('hr'));
   const stop = row('x','Stop sharing','', () => { close(); share.stop(); });
   stop.classList.add('danger');
@@ -212,7 +429,7 @@ export function sharingMenu(share, from, grantFocus = false) {
   place();
   const resizes = new AbortController();
   followViewport(() => place(true), resizes.signal);
-  (grantFocus ? grant : menu.querySelector('button:not(:disabled)')).focus();
+  (grantFocus ? health : menu.querySelector('button:not(:disabled)')).focus();
   menu.addEventListener('toggle', e => { if (e.newState === 'closed') { resizes.abort(); removeSurface(menu); } });
 }
 
@@ -240,7 +457,7 @@ export function picker(share, channel, from, mode, confirm) {
   const framed = sourcesShown && /^https:\/\/[^/]+\/picker\.html$/.test(share.caps?.pickerFrame || '');
   const live = !!active?.live;
   const fixedRate = live && !native && !room?.streaming;
-  const presetTable = native ? presets : webPresets(active?.hw4k60 === true);
+  const presetTable = native ? presets : webPresets();
   const opts = {...{preset:'Auto', resolution:1440, fps:60, bitrate:native ? 15 : 18, codec:'auto', audioMode:'app', cursor:false, maintainFps:true, hdr:false}, ...active?.options};
   const suggestion = native && !live ? share.nativeSuggestion?.(channel) : null;
   if (native && !live) opts.codec = suggestion?.codec || share.preferences?.codec || 'auto';
@@ -264,26 +481,28 @@ export function picker(share, channel, from, mode, confirm) {
   sheet.channel = channel;
   sheet.setAttribute('aria-labelledby','stream-sheet-title');
   sheet.innerHTML = `<header><h3 id="stream-sheet-title"></h3><button type="button" class="dismiss" aria-label="Close" aria-keyshortcuts="Escape"></button></header>
+    <div class="share-body">
     <iframe class="source-frame" title="Capture sources" hidden></iframe><p class="frame-status" role="status" hidden></p>
     <div class="source-tabs"></div><div class="source-wrap"><div class="source-list" role="group" aria-label="Capture sources"></div></div>
     <div class="source-status" role="status"></div>
-    <section class="share-quality"><h4>Quality</h4><div class="share-presets"></div><div class="share-custom"></div></section>
-    <div class="share-estimate"></div><div class="share-opts"></div>
+    <section class="share-quality"><h4 id="share-quality-title">Quality</h4><div class="share-presets" role="group" aria-labelledby="share-quality-title"></div><div class="share-custom"></div></section>
+    <div class="share-estimate"></div><div class="share-opts"></div></div>
     <footer><small></small><button type="button" class="cancel">Cancel</button><button type="button" class="btn-accent submit"></button></footer>`;
   const q = s => sheet.querySelector(s);
   q('.dismiss').append(icon('x',16));
   const roomName = room?.name || 'this room';
   const remote = room?.tracks.find(t => t.kind === 'video' && t.rendition_of == null && t.member_id !== share.memberId());
+  const notices = el('div', '', 'share-notices');
   q('h3').textContent = ({start:'Go live in ' + roomName,source:'Change source',quality:'Stream quality',audio:'Stream audio'})[mode];
   if (mode === 'source') {
-    q('h3').append(el('small',captureLabel(active) + (opts.sourceRate && !fixedRate
+    notices.append(el('small',captureLabel(active) + (opts.sourceRate && !fixedRate
       ? ' · Keeps your codec. Bitrate adjusts to the new source.'
       : ' · Keeps your codec and bitrate target.')));
   } else if (mode === 'start' && active?.captureNotice) {
-    q('h3').append(el('small','Browser capture · ' + active.captureNotice,'capture-notice'));
+    notices.append(el('small','Browser capture · ' + active.captureNotice,'capture-notice'));
   } else if (suggestion) {
     const notice = el('small',suggestion.notice,'capture-notice');
-    q('h3').append(notice);
+    notices.append(notice);
     if (navigator.mediaDevices?.getDisplayMedia) {
       notice.append(' ',btn('Use browser capture instead', () => {
         if (closed || accepted || !sheet.open) return;
@@ -295,7 +514,8 @@ export function picker(share, channel, from, mode, confirm) {
       },'grant-warning'));
     }
   }
-  if (remote) q('h3').append(el('small', (room.members.get(remote.member_id) || 'Another member') + ' is also live.'));
+  if (remote) notices.append(el('small', (room.members.get(remote.member_id) || 'Another member') + ' is also live.'));
+  if (notices.childElementCount) q('.share-body').prepend(notices);
   q('footer small').append(icon('shield',16), 'People who can open ' + roomName + ' can watch without joining.');
   if (room?.streaming && ['source','start'].includes(mode)) q('footer small').append(' The room sees the source name.');
   q('.submit').append(icon('radio',16), mode === 'start' ? 'Go live' : 'Apply', el('kbd','Enter'));
@@ -376,8 +596,7 @@ export function picker(share, channel, from, mode, confirm) {
     return select;
   }
   const presetsBox = q('.share-presets');
-  const summary = {Auto:'Balanced', Smooth:'Fast action', Sharp:'Fine detail', Custom:'Set your own'};
-  for (const [name,[resolution,fps,bitrate,cost]] of Object.entries(presetTable)) {
+  for (const [name,[resolution,fps,bitrate]] of Object.entries(presetTable)) {
     const b = btn('', () => {
       if (name === 'Custom') opts.preset = name;
       else Object.assign(opts, {preset:name,resolution,fps,adaptiveRate:false,sourceRate:false,
@@ -387,7 +606,9 @@ export function picker(share, channel, from, mode, confirm) {
     if (fixedRate && name !== 'Custom' && bitrate !== active.options.bitrate) {
       b.disabled = true; b.title = 'Start a new share to change the host bitrate target';
     }
-    b.append(el('b',name),el('small',diagnostics ? cost : summary[name])); presetsBox.append(b);
+    b.dataset.preset = name;
+    b.append(el('b',name === 'Auto' ? '1440p60' : name));
+    presetsBox.append(b);
   }
   const custom = q('.share-custom');
   const codecs = native ? share.caps.codecs : active?.live ? [active.codec] : [...new Set((globalThis.RTCRtpSender?.getCapabilities('video')?.codecs || []).map(c=>c.mimeType.split('/')[1].toLowerCase()).filter(c=>['h264','h265','vp8','vp9','av1'].includes(c)))];
@@ -397,14 +618,14 @@ export function picker(share, channel, from, mode, confirm) {
   if (live) codec.title = 'Start a new share to change codec';
   field(custom,'Resolution','resolution',[720,1080,1440,2160].map(v=>[v,tier(v)]));
   field(custom,'Frame rate','fps',[30,60,120].map(v=>[v,v+' fps']));
-  const rateChoices = native ? [5,10,15,20,30,50] : [2,5,10,15,18,20,30];
+  const rateChoices = native ? [5,8,10,12,15,20,30,50] : [2,5,8,10,12,15,18,20,30];
   const rateField = field(custom,'Bitrate','bitrate',[...new Set([...rateChoices,opts.bitrate])].sort((a,b)=>a-b).map(v=>[v,v+' Mbps']));
   rateField.disabled = fixedRate;
   if (fixedRate) rateField.title = 'This host accepts bitrate at the start of a share';
   const optsBox = q('.share-opts');
   const audioBox = el('div','','share-audio');
   optsBox.append(audioBox);
-  const audio = field(audioBox,'Stream audio','audioMode',native
+  const audio = field(audioBox,'Audio','audioMode',native
     ? [['off','Off'],['app','Shared app only'],['system','All PC audio']]
     : [['off','Off'],['source','Source audio']]);
   const explanation = el('div','','share-audio-detail');
@@ -457,7 +678,7 @@ export function picker(share, channel, from, mode, confirm) {
     label.append(box,name); optsBox.append(label);
     return box;
   }
-  const cursor = check('Show my cursor','cursor');
+  const cursor = check('Show cursor','cursor');
   if (!native && !navigator.mediaDevices?.getSupportedConstraints?.().cursor) { cursor.disabled = true; cursor.title = 'Cursor capture is controlled by this browser'; }
   const motion = check('Prioritize frame rate','maintainFps');
   const hdr = check('HDR','hdr');
@@ -523,7 +744,7 @@ export function picker(share, channel, from, mode, confirm) {
     if (!closed && sheet.open) timer = setTimeout(refresh,3000);
   }
   function update() {
-    [...presetsBox.children].forEach(b=>b.setAttribute('aria-pressed',String(b.firstChild.textContent===opts.preset)));
+    [...presetsBox.children].forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.preset===opts.preset)));
     custom.hidden = opts.preset !== 'Custom';
     [...custom.querySelectorAll('select')].forEach((s,i)=>s.value = String(opts[['codec','resolution','fps','bitrate'][i]]));
     hdr.disabled = live || !native || !share.caps?.hdr || !['av1','auto'].includes(opts.codec);
@@ -987,6 +1208,7 @@ export function recordReceiverSample(view, report, { blocked, wallNow = Date.now
   const cumulativeLoss = (hasLost || hasReceived) && (received + lost) > 0 ? (100 * lost) / (received + lost) : null;
   view.stats = {
     intervalMs: dtMs,
+    receivedCodec: codec?.mimeType?.split('/')[1]?.toUpperCase() || '',
     codec: codec?.mimeType?.split('/')[1]?.toUpperCase() || String(publication?.codec || '').toUpperCase(),
     hw,
     width,

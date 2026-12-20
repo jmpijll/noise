@@ -123,10 +123,11 @@
     body.dataset.density = density;
     body.dataset.shareDetails = shareDetails ? 'on' : 'off';
     body.dataset.statusline = statusline ? 'on' : 'off';
-    body.dataset.shortcutHints = hints ? 'on' : 'off';
+    const showHints = hints && body.dataset.keyboardTools !== 'hidden';
+    body.dataset.shortcutHints = showHints ? 'on' : 'off';
     for (const control of document.querySelectorAll('[data-hint-key]')) {
       control.dataset.hintTitle ??= control.title;
-      control.title = control.dataset.hintTitle + (hints ? ' (' + control.dataset.hintKey + ')' : '');
+      control.title = control.dataset.hintTitle + (showHints ? ' (' + control.dataset.hintKey + ')' : '');
     }
     if ($('shortcut-hints')) $('shortcut-hints').checked = hints;
     const animate = motion && !reduced.matches;
@@ -226,20 +227,49 @@
     persist();
     editor.close();
   });
-  $('delete-theme').addEventListener('click', async () => {
-    // window.noiseAsk (extras.mjs): a question that does not block the page.
+  $('delete-theme').addEventListener('click', () => {
     const id = editingId;
-    if (!savedThemes.has(id) || !window.noiseAsk) return;
-    if (!(await window.noiseAsk({ title: 'Delete theme', lead: 'Delete this saved theme?', action: 'Delete', danger: true }))) return;
-    if (editingId !== id || !savedThemes.has(id) || !editor.open) return;
+    const item = savedThemes.get(id);
+    if (!item || !editor.open) return;
+    const previous = selected;
     savedThemes.delete(id);
     rebuild();
     selected = DEFAULT_THEME;
     persist();
     editor.close();
     $('settings-create-theme').focus();
+    library.dispatchEvent(new CustomEvent('noise:theme-deleted', { detail: {
+      name: item.name,
+      restore() {
+        savedThemes.set(id, item);
+        selected = previous;
+        rebuild();
+        paint();
+        persist();
+        $('settings-edit-theme').focus();
+      },
+    } }));
   });
+  // Touch keyboards commonly emit composition events or keys without a
+  // physical code. Keep the saved hint preference separate from detection.
+  let hardwareKey = false;
+  function keyboardTools() {
+    const hidden = body.dataset.layout === 'phone' && !hardwareKey && !window.__noiseDesktop;
+    if (hidden === (body.dataset.keyboardTools === 'hidden')) return;
+    body.dataset.keyboardTools = hidden ? 'hidden' : 'shown';
+    for (const control of document.querySelectorAll('[data-page="keybinds"], #sl-shortcuts, #sd-mode, .row:has(#shortcut-hints)')) control.hidden = hidden;
+    if (!editor.open) paint();
+    window.dispatchEvent(new CustomEvent('noise:keybinds'));
+  }
+  window.addEventListener('noise:layout', keyboardTools);
+  window.addEventListener('keydown', function detect(event) {
+    if (!event.isTrusted || !event.code || event.code === 'Unidentified' || event.key === 'Unidentified' || event.key === 'Process' || event.isComposing || event.keyCode === 229) return;
+    hardwareKey = true;
+    window.removeEventListener('keydown', detect, true);
+    keyboardTools();
+  }, true);
   system.addEventListener('change', () => { if (!editor.open) paint(); });
   rebuild();
   paint();
+  keyboardTools();
 })();

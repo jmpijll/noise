@@ -345,8 +345,17 @@ export function resetBinding(id, { desktop = null } = {}) {
   return setBinding(id, s.keys, { desktop });
 }
 export function resetAll() {
+  const previous = overrides;
   overrides = {};
   save();
+  // Restore the complete set atomically, including intentionally unbound
+  // actions. Never overwrite a subsequent edit (including another tab's).
+  return () => {
+    if (Object.keys(overrides).length) return false;
+    overrides = previous;
+    save();
+    return true;
+  };
 }
 // The label shown for a shortcut: its binding, or '' when unbound.
 export const label = (id) => {

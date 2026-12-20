@@ -899,14 +899,14 @@ async fn voice_disconnect_and_move_enforce_permissions_and_drop_media() -> Resul
             .as_i64()
             .context("private_vc")?;
 
-        // Target joins voice1 via workspace_presence + live media.
+        // Join with a real microphone. Independent stream viewers remain connected on moves.
         acct(
             &client,
             &target,
             json!({"op": "online_members", "client_id": "t-1", "voice_channel": voice1}),
         )
         .await?;
-        let target_media = media(&host, &target, voice1, json!({"kind": "watch", "tracks": [3]})).await?;
+        let target_media = media(&host, &target, voice1, json!({"kind": "audio", "track": 3, "codec": "opus", "audio_source": {"kind":"microphone"}})).await?;
 
         // Moving target to a private voice channel target cannot view/connect is refused!
         denied(
@@ -943,7 +943,7 @@ async fn voice_disconnect_and_move_enforce_permissions_and_drop_media() -> Resul
         }));
 
         // Target connects media in voice2, then Mover disconnects target from voice.
-        let target_media2 = media(&host, &target, voice2, json!({"kind": "watch", "tracks": [3]})).await?;
+        let target_media2 = media(&host, &target, voice2, json!({"kind": "audio", "track": 3, "codec": "opus", "audio_source": {"kind":"microphone"}})).await?;
         let seq_disc = current_seq(&client, &target).await?;
         let disc = acct(
             &client,

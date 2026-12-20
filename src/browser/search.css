@@ -4,8 +4,7 @@
    results pane where the members pane is, and the feed's context bar.
 ============================================================ */
 
-/* The field. In the header at wide and regular widths (it replaces the
-   Search button while open), at the top of the pane below that. */
+/* The query stays below the results heading at every width. */
 .search-box {
   position: relative;
   display: none;
@@ -26,31 +25,12 @@
   box-shadow: 0 0 0 var(--glow) var(--amber-soft);
   color: var(--fg);
 }
-.channel-head .search-box {
-  width: var(--search-w-open);
-  flex: 0 1 var(--search-w-open);
-  min-width: var(--search-w);
-  margin-left: var(--sp-3);
+body[data-search="open"] .channel-head #head-search {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: var(--amber-line);
 }
-body[data-search="open"] .channel-head #head-search { display: none; }
 .search-box > svg { flex: none; color: var(--fg3); }
-.search-toks { display: flex; flex: 0 1 auto; min-width: 0; gap: var(--sp-2); overflow: hidden; }
-/* In the pane the chips below show the filters: the field keeps its width. */
-.res-box .search-toks { display: none; }
-.tok {
-  flex: 0 1 auto;
-  min-width: 0;
-  font: 500 var(--fs-4) var(--mono);
-  background: var(--bg4);
-  border: 1px solid var(--line2);
-  border-radius: var(--r-chip);
-  padding: var(--sp-0-5) var(--sp-2-5);
-  color: var(--fg);
-  white-space: nowrap;
-  max-width: 12em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .search-input {
   flex: 1 0 6em;
   min-width: 6em;
@@ -79,8 +59,7 @@ body[data-search="open"] .channel-head #head-search { display: none; }
   left: 0;
   right: 0;
   z-index: 40;
-  min-width: var(--menu-w);
-  max-height: var(--slash-max-h);
+  max-height: min(var(--slash-max-h), 45dvh);
   overflow-y: auto;
   padding: var(--sp-2);
   border-radius: var(--r-lg);
@@ -107,7 +86,8 @@ body[data-search="open"] .channel-head #head-search { display: none; }
 
 /* The results pane (mockup .res), in the members pane's place. */
 .searchpane {
-  width: var(--search-pane-w);
+  width: clamp(var(--search-pane-min), 100% - 360px, var(--search-pane-w));
+  container: results / inline-size;
   flex: none;
   min-height: 0;
   display: flex;
@@ -116,6 +96,8 @@ body[data-search="open"] .channel-head #head-search { display: none; }
   border-left: 1px solid var(--line);
 }
 .searchpane[hidden] { display: none; }
+/* W10 retains the wider reading area while channels are a drawer. */
+body[data-search-drawer] .searchpane { width: clamp(var(--search-pane-min), 45%, var(--search-pane-w)); }
 /* The members pane gives way (its toggle shows off, as in the mockup). */
 body[data-search="open"] #people-toggle.is-active { background: none; color: var(--fg2); }
 body[data-search="open"] .peoplepane,
@@ -130,6 +112,9 @@ body[data-search="open"] #people-scrim { display: none !important; }
   flex: 1;
   min-width: 0;
   margin: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: var(--fs-7);
   font-weight: 600;
   color: var(--fg);
@@ -149,9 +134,14 @@ body[data-search="open"] #people-scrim { display: none !important; }
 }
 .res-order:hover { background: var(--bg3); color: var(--fg); }
 .res-close { width: var(--hb-w); height: var(--hb-w); border-radius: var(--r-md); flex: none; }
-.res-box { display: none; padding: 0 var(--panel-pad) var(--sp-5); }
-.searchpane.has-box .res-box { display: block; }
-.res-box .search-box { display: flex; width: 100%; }
+.res-box { padding: var(--sp-5) var(--panel-pad); }
+.res-box .search-box { width: 100%; height: var(--field-h); }
+body[data-chrome="custom"] .res-count small { display: none; }
+@container results (width < 400px) {
+  body[data-chrome="custom"] .res-h { gap: var(--sp-2); }
+  body[data-chrome="custom"] .res-order { width: var(--hb-w); height: var(--hb-w); padding: 0; justify-content: center; }
+  body[data-chrome="custom"] .res-order span { display: none; }
+}
 .fchips {
   display: flex;
   flex-wrap: wrap;
@@ -297,26 +287,70 @@ body[data-search="open"] #people-scrim { display: none !important; }
 }
 .ctxbar .ub-btn.is-ghost { background: none; }
 
-/* Compact: the pane narrows and the channel sidebar folds into its drawer
-   (live.css); the field stays in the header and the bar keeps its keys
-   (the mockup, scaled), on a line of their own. */
-body[data-layout="compact"] .searchpane { width: min(var(--search-pane-w), 45%); min-width: var(--search-pane-min); }
-body[data-layout="compact"] .ctxbar { flex-wrap: wrap; row-gap: var(--sp-2); }
-body[data-layout="compact"] .ctxbar .sp { flex-basis: 100%; height: 0; }
+/* Align the context bar with Jump and the query. Keep key hints on one line. */
+body:is([data-layout="compact"], [data-layout="wide"], [data-layout="regular"]) .ctxbar {
+  container: context / inline-size;
+  margin-inline: var(--chat-gutter);
+  min-height: var(--field-h);
+  padding-block: 0;
+}
+.ctxbar .cx-k { min-width: min-content; }
+.ctxbar .dv + .cx-k { min-width: 0; }
+.ctxbar .cx-label { overflow: hidden; text-overflow: ellipsis; }
+.ctxbar .cx-k .kbd { flex: none; }
+@container context (width < 466px) {
+  .ctxbar .cx-label, .ctxbar .dv { display: none; }
+}
+@container context (width < 320px) {
+  .ctxbar > svg { display: none; }
+}
+@media (forced-colors: active) {
+  .search-suggest .sg[aria-selected="true"], .rcard.on, .search-box.is-active:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
 
 /* Narrow and phone: results are a sheet over the conversation. Showing a
    result hides the sheet (body[data-search-view="feed"]); the bar's
-   Results brings it back and Back closes search. */
+   Results brings it back and Close search returns to the original place. */
 body:is([data-layout="narrow"], [data-layout="phone"]) .searchpane {
   position: absolute;
-  inset: 0;
+  inset: var(--subbar-h) 0 0;
   z-index: 26;
   width: auto;
   border-left: 0;
 }
 body:is([data-layout="narrow"], [data-layout="phone"])[data-search-view="feed"] .searchpane { display: none; }
-body[data-layout="phone"] .ctxbar { margin: var(--sp-4) var(--sp-5) var(--sp-2); padding-right: var(--sp-3); }
-body[data-layout="phone"] .ctxbar .ub-btn { height: var(--tap); padding: 0 var(--sp-7); }
+body:is([data-layout="phone"], [data-layout="narrow"]) .ctxbar {
+  margin: var(--sp-4) var(--sp-5) var(--sp-2);
+  padding: var(--sp-2);
+  gap: var(--sp-2);
+  container: pager / inline-size;
+}
+body:is([data-layout="phone"], [data-layout="narrow"]) .ctxbar .ub-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--control-gap);
+  flex: none;
+  min-width: var(--tap);
+  height: var(--tap);
+  padding: 0 var(--sp-4);
+}
+.ctxbar .ub-btn[aria-disabled="true"] { color: var(--fg4); cursor: default; }
+.ctxbar .ub-btn ~ .cx-t { flex: 0 1 auto; overflow-wrap: anywhere; text-align: center; }
+@container pager (width < 340px) {
+  .ctxbar .ub-btn span { display: none; }
+}
+body[data-layout="phone"] .fchips {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding-top: var(--sp-2);
+  scroll-padding-inline: var(--panel-pad);
+}
+body[data-layout="phone"] .fchip { flex: none; }
 body[data-layout="phone"] .res-close { width: var(--tap); height: var(--tap); }
 body[data-layout="phone"] .search-box { height: var(--tap); font-size: var(--fs-9); }
 body[data-layout="phone"] .search-suggest .sg { min-height: var(--tap); }

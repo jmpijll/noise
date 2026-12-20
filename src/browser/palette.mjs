@@ -893,11 +893,11 @@ export class Palette {
       back.onclick = () => { this.leaveScope(); this.input.focus({ preventScroll: true }); };
       buttons.push(back);
     }
-    const parts = [...buttons, enter];
+    const parts = [...buttons];
     const move = el('span', 'pal-move');
     move.append(kbd('↑'), kbd('↓'), ' ', el('span', 'pal-lbl', 'move'));
-    parts.push(move);
-    if (!this.scope && !this.input.value.trim().startsWith('>')) {
+    if (item) parts.push(enter, move);
+    if (item && !this.scope && !this.input.value.trim().startsWith('>')) {
       const only = el('span', 'pal-only');
       only.append(kbd('>'), ' ', el('span', 'pal-lbl', 'actions only'));
       parts.push(only);
@@ -907,6 +907,7 @@ export class Palette {
     // query takes focus.
     const active = document.activeElement;
     const had = this.foot.contains(active) ? active.dataset.action || 'other' : null;
+    this.foot.hidden = !parts.length;
     this.foot.replaceChildren(...parts);
     if (had) (this.foot.querySelector('[data-action="' + had + '"]') || this.input).focus({ preventScroll: true });
     // Refit when the selected result changes the footer.

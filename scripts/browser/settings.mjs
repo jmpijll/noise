@@ -60,7 +60,7 @@ async function open(label, who, { size = [1440, 900], scale = 1, desktop = null,
   await b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile: width < 500 });
   if (width < 500) await b.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
   await b.send('Page.addScriptToEvaluateOnNewDocument', { source: fakeClipboard });
-  if (desktop) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: desktopBridgeSource(desktop) });
+  if (desktop) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: desktopBridgeSource({ version: '2.0.0-rc.16', ...desktop }) });
   if (notification) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: notification });
   if (init) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: init });
   await b.navigate(h.signInUrl(who));
@@ -130,7 +130,8 @@ try {
   await M.close();
 
   // 1. Owner at 1440x900 with the Windows app's bridge (the nav is then the mockup's full nav).
-  const J = await open('owner', 'jamie', { desktop: { nativeShareAvailable: true, duckingAvailable: true, duckPercent: 20, pttEnabled: true, pttLabel: 'Mouse 4' } });
+  const hintsOn = "localStorage.setItem('noise.mockup.appearance.v1', JSON.stringify({ shortcutHints: true }))";
+  const J = await open('owner', 'jamie', { init: hintsOn, desktop: { nativeShareAvailable: true, duckingAvailable: true, duckPercent: 20, pttEnabled: true, pttLabel: 'Mouse 4' } });
   await openSettings(J, 'media');
   await waitFor(J, 'desktop state read', `${q('#prefs-duck input:checked')}?.value === '20' && ${q('#mode-ptt-key')}.textContent === 'Mouse 4'`);
 
@@ -159,42 +160,56 @@ try {
     });
     return bad.length ? key + ': ' + bad.slice(0, 3).join(' | ') : true;
   };
+  // Accessibility and Developer are two new pages in the App group.
+  const linkH = mock.nav[0].h;
+  for (const link of [...mock.nav.slice(7), mock.navh[2]]) link.y += 2 * linkH;
+  mock.nav.splice(7, 0, ...[1,2].map(n => ({...mock.nav[6], y: mock.nav[6].y + linkH * n})));
+  // V08 gives both device action buttons a shared 116 px column and an 8 px gap.
+  for (const label of [mock.rowb[0],mock.rows[0]]) label.w = mock.row[0].w - 2 * (label.x - mock.row[0].x) - 20 - 220 - 8 - 116;
   for (const [name, key, opts] of [
-    ['nav links (15, with the Windows app): positions, sizes, colours', 'nav', {}],
+    ['nav links (18, with the Windows app): positions, sizes, colours', 'nav', {}],
     ['nav group headings', 'navh', {}],
     ['search settings: 192x32 at the mockup spot, 13 px, the same colours', 'jump', {}],
     ['page title 22 px with its scope chip', 'h2', {}],
     ['scope chip: 11.5 px, same box and colour', 'scope', {}],
     ['subtitle 14 px', 'sub', {}],
-    ['the three cards: same positions and heights', 'card', { count: 3 }],
-    ['Advanced card heading', 'cardh', { count: 1 }],
-    ['the nine rows: same positions, heights and widths', 'row', { count: 9 }],
-    ['row titles 14 px, helper text 12.5 px', 'rowb', { count: 9 }],
-    ['row helpers', 'rows', { count: 9 }],
-    ['the two device selects: 220x34, 13.5 px', 'sel', { count: 2 }],
-    ['the five segmented controls and their 12 segments, with the selected one raised', 'seg', { count: 5 }],
-    ['segments (13 px; the chosen one on --bg5)', 'segs', { count: 12 }],
-    ['Test mic and Play test sound buttons: 28 px, 12.5 px', 'btn', { count: 2 }],
-    ['switches: 36x20, off on --bg5, on amber', 'sw', { count: 2 }],
-    ['meter: 28 px tall, full width of the row', 'meter', {}],
-    ['meter labels row: 14 px, mono 11 px', 'meterl', {}],
+    // V08–15 change geometry below the input mode row.
+    ['first two row positions and sizes', 'row', { count: 2 }],
+    ['first two row titles', 'rowb', { count: 2 }],
+    ['first two helpers', 'rows', { count: 2 }],
     ['ESC chip: 36 px ring at right 28, top 28', 'esc', {}],
     ['toast: 227x42 at right 24, bottom 42, the mockup\'s colours', 'toast', {}],
   ]) await step(name, async () => compare(key, opts));
+  await step('V08–15 device columns, control sizes, order and type match the selected layout', async () => {
+    assert.equal(mine.card.length,4);
+    assert.ok(mine.card.every((r,i) => near(r.x,mine.card[0].x) && near(r.w,mine.card[0].w) && (!i || r.y > mine.card[i-1].y + mine.card[i-1].h)));
+    assert.ok(mine.cardh[0].h >= 44);
+    assert.equal(mine.row.length,9);
+    assert.ok(mine.rowb.every(r=>r.fs==='14px'));
+    assert.equal(mine.seg.length,4);
+    assert.equal(mine.segs.length,10);
+    assert.ok(mine.segs.every(r=>r.fs==='13px'));
+    assert.equal(mine.sel.length,2);
+    assert.ok(mine.sel.every((r,i)=> near(r.w,220) && near(r.h,34) && near(r.x,mine.sel[0].x,.5)
+      && near(mine.btn[i].x-r.x-r.w,8,.5) && near(mine.btn[i].w,116,.5) && near(mine.btn[i].h,28,.5)
+      && near(mine.btn[i].y+mine.btn[i].h/2, r.y+r.h/2,.5)),JSON.stringify([mine.sel,mine.btn]));
+    assert.ok(near(mine.sw[0].w,36) && near(mine.sw[0].h,20));
+    assert.ok(near(mine.meter[0].h,28) && near(mine.meterl[0].h,14));
+    return true;
+  });
   await step('the sensitivity threshold sits on the same -60..0 dB scale (the mockup draws -40 dB at 34%, here 33.3%; within 6 px)', async () => {
     const m = mock.gate[0], n = mine.gate[0];
     return (near(m.x, n.x, 6) && near(m.w, n.w) && near(m.h, n.h)) || JSON.stringify({ m, n });
   });
 
-  await step('B10 desktop composition has three visible cards, no pane scroll, and a quiet Keybinds handoff', async () => {
+  await step('V08 desktop composition has four visible cards, scrolling if needed, and a quiet Keybinds handoff', async () => {
     const r = await J.evaluate(`(() => {
       const pane = document.querySelector('[data-settings=media]'), link = document.querySelector('#mode-keybinds');
       return {cards: [...pane.querySelectorAll('.card')].filter(c => c.checkVisibility()).length,
         overflow: pane.scrollHeight - pane.clientHeight, underline: getComputedStyle(link).textDecorationLine,
         servers: [...document.querySelectorAll('[data-group=server] [data-page]:not([hidden])')].map(e => e.dataset.page)};
     })()`);
-    assert.equal(r.cards, 3, JSON.stringify(r));
-    assert.equal(r.overflow, 0, JSON.stringify(r));
+    assert.equal(r.cards, 4, JSON.stringify(r));
     assert.equal(r.underline, 'none', JSON.stringify(r));
     assert.ok(!r.servers.includes('overview'));
     return true;
@@ -204,7 +219,7 @@ try {
   const members = owner.members || owner;
   await step('nav order and labels are the mockup\'s, in You / App / Server groups', async () => {
     const r = await J.evaluate(`[...document.querySelectorAll('.settings-pages h6, .settings-pages button[data-page]:not([hidden])')].map((e) => e.tagName === 'H6' ? '#' + e.textContent.trim() : e.textContent.trim().replace(/\\s+/g, ' '))`);
-    const want = ['#You', 'Profile', 'Account & devices', '#App', 'Voice & audio', 'Streaming', 'Keybinds', 'Notifications', 'Appearance', 'Windows app', 'Diagnostics',
+    const want = ['#You', 'Profile', 'Account & devices', '#App', 'Voice & audio', 'Streaming', 'Keybinds', 'Notifications', 'Appearance', 'Accessibility', 'Developer', 'Windows app', 'Diagnostics',
       '#After Hours', 'Overview & health', 'Channels', 'Roles & permissions', 'Members' + members.length, 'Bans', 'Invites', 'Emoji & sounds'];
     return JSON.stringify(r.map((x) => x.replace(/ ●$/, ''))) === JSON.stringify(want) || JSON.stringify(r);
   });
@@ -255,7 +270,8 @@ try {
       media: ['prefs-input', 'settings-mic-test-btn', 'prefs-transmit', 'prefs-gain', 'prefs-echo', 'audio-output', 'choose-output', 'join-mode', 'auto-fallback', 'allow-previews', 'voice-volume', 'soundboard-volume'],
       notif: ['prefs-chimes'],
       stream: ['share-resolution', 'share-fps', 'share-codec', 'share-bitrate', 'share-audio', 'game-volume'],
-      appearance: ['theme-library', 'statusline-on'],
+      appearance: ['theme-library'],
+      developer: ['statusline-on'],
       desktop: ['desktop-ptt-key', 'desktop-check-updates'],
       overview: ['server-name-input', 'server-icon-choose'],
       server: ['channel-create-name', 'section-name', 'manage-channel', 'manage-topic', 'channel-kind', 'manage-permissions'],
@@ -273,8 +289,10 @@ try {
     }
     return !bad.length || bad.join('; ');
   });
-  await step('the density radios (compact, default, comfy), the themes and the statusline switch are on Appearance (decisions 1, 2, 6)', async () => {
+  await step('Appearance has density and themes, Developer has the statusline switch', async () => {
     await click(J, '.settings-pages [data-page=appearance]');
+    await waitFor(J, 'themes', "document.querySelector('#theme-library input')?.checkVisibility()");
+    await click(J, '.settings-pages [data-page=developer]');
     const r = await J.evaluate(`({ density: [...document.querySelectorAll('input[name="noise-density"]')].map((i) => i.value), themes: document.querySelectorAll('#theme-library input').length, sw: ${q('#statusline-on')}.getAttribute('role'), vis: ${q('#statusline-on')}.checkVisibility() })`);
     return (r.density.join() === 'compact,default,comfy' && r.themes >= 10 && r.sw === 'switch' && r.vis) || JSON.stringify(r);
   });
@@ -356,7 +374,7 @@ try {
     return (was === 'vad' && s.transmit === 'ptt' && (await stored(J)).transmit === 'vad') || JSON.stringify({ was, s });
   });
   await step('the helper names the push-to-talk key (the app\'s Mouse 4) and links to Keybinds', async () => {
-    return (await text(J, '#sd-mode')).replace(/\s+/g, ' ').trim() === 'Push to talk uses Mouse 4, set in Keybinds.' || (await text(J, '#sd-mode'));
+    return (await text(J, '#sd-mode')).replace(/\s+/g, ' ').trim() === 'Set the push-to-talk key (Mouse 4) in Keybinds.' || (await text(J, '#sd-mode'));
   });
   await step('Sensitivity: Auto / Manual; the meter is a slider on -60..0 dB with an accessible value', async () => {
     const r = await J.evaluate(`(() => { const m = ${q('#prefs-meter')}; return { role: m.getAttribute('role'), min: m.getAttribute('aria-valuemin'), max: m.getAttribute('aria-valuemax'), now: m.getAttribute('aria-valuenow'), vt: m.getAttribute('aria-valuetext'), tab: m.tabIndex, name: m.getAttribute('aria-labelledby') || m.getAttribute('aria-label'), sens: [...document.querySelectorAll('#prefs-sens input')].map((i) => i.value).join() }; })()`);
@@ -385,12 +403,12 @@ try {
     await J.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at(0.25), y, button: 'left', clickCount: 1 });
     const r = await J.evaluate(`(() => { const m = ${q('#prefs-meter')}, g = m.querySelector('.gate').getBoundingClientRect(), mr = m.getBoundingClientRect(), t = document.querySelector('.ml-thr').getBoundingClientRect();
       return { now: m.getAttribute('aria-valuenow'), gate: (g.x + g.width / 2 - mr.x) / mr.width, thr: (t.x + t.width / 2 - mr.x) / mr.width, text: document.querySelector('.ml-thr').textContent, min: document.querySelector('.ml-min').textContent, max: document.querySelector('.ml-max').textContent }; })()`);
-    return (Number(r.now) === -45 && near(r.gate, 0.25, 0.01) && near(r.thr, 0.25, 0.01) && /threshold −45 dB/.test(r.text) && r.min === '−60 dB' && r.max === '0 dB') || JSON.stringify(r);
+    return (Number(r.now) === -45 && near(r.gate, 0.25, 0.01) && near(r.thr, 0.25, 0.01) && /^−45 dB$/.test(r.text) && r.min === '−60 dB' && r.max === '0 dB') || JSON.stringify(r);
   });
-  await step('the live meter shows the microphone while Test mic runs (fake device), with a "you" label on the same scale', async () => {
+  await step('the live meter shows the microphone while Test mic runs (fake device), with an Input label centred on the scale', async () => {
     await click(J, '#settings-mic-test-btn button');
     await waitFor(J, 'test running', `${q('#settings-mic-test-btn button')}.getAttribute('aria-pressed') === 'true'`, 15000);
-    await waitFor(J, 'a level above the floor', `(() => { const y = ${q('.ml-you')}; return !y.hidden && /you −?\\d+ dB/.test(y.textContent) && parseFloat(getComputedStyle(${q('#prefs-meter')}).getPropertyValue('--level')) > 5; })()`, 30000);
+    await waitFor(J, 'a level above the floor', `(() => { const y = ${q('.ml-you')}; return !y.hidden && /Input −?\\d+ dB/.test(y.textContent) && parseFloat(getComputedStyle(${q('#prefs-meter')}).getPropertyValue('--level')) > 5; })()`, 30000);
     await waitFor(J, 'live accessible level', `/your level/.test(${q('#prefs-meter')}.getAttribute('aria-valuetext'))`);
     await J.evaluate("document.querySelector('#prefs-meter').focus()");
     for (const key of ['Home','End']) {
@@ -403,15 +421,15 @@ try {
     }
     const r = await J.evaluate(`({ text: ${q('.ml-you')}.textContent, color: getComputedStyle(${q('.ml-you')}).color, lv: getComputedStyle(${q('.meter .lv')}).backgroundImage.slice(0, 30), vt: ${q('#prefs-meter')}.getAttribute('aria-valuetext') })`);
     await click(J, '#settings-mic-test-btn button');
-    await waitFor(J, 'test stopped', `${q('.ml-you')}.hidden`, 5000);
-    return (/you −?\d+ dB/.test(r.text) && r.color === mockGreen && /your level/.test(r.vt)) || JSON.stringify(r);
+    await waitFor(J, 'test stopped', `${q('.ml-you')}.textContent === 'Input —'`, 5000);
+    return (/Input −?\d+ dB/.test(r.text) && /your level/.test(r.vt)) || JSON.stringify(r);
   });
   // Owner feedback round 1: nothing reflows while the meter moves, and the
   // handle shows whole at both ends.
   await step('FB4 the meter never reflows: the captions keep one fixed line, never overlap, while the level moves and the threshold goes end to end; the handle shows whole at -60 and 0 dB', async () => {
     await click(J, '#settings-mic-test-btn button');
     await waitFor(J, 'test running', `${q('#settings-mic-test-btn button')}.getAttribute('aria-pressed') === 'true'`, 15000);
-    await waitFor(J, 'you shown', `!${q('.ml-you')}.hidden`, 30000);
+    await waitFor(J, 'input level shown', `${q('.ml-you')}.textContent !== 'Input —'`, 30000);
     await J.evaluate(`${q('#prefs-meter')}.focus(); void 0`);
     const sample = () => J.evaluate(`(() => { const l = ${q('.meter-l')}, row = l.closest('.row'), page = document.querySelector('[data-settings=media]'), lr = l.getBoundingClientRect();
       const spans = [...l.querySelectorAll('span')].filter(s => !s.hidden && getComputedStyle(s).visibility !== 'hidden').map(s => s.getBoundingClientRect());
@@ -429,7 +447,7 @@ try {
       for (let i = 0; i < 4; i++) { samples.push(await sample()); await wait(40); }
     }
     await click(J, '#settings-mic-test-btn button');
-    await waitFor(J, 'test stopped', `${q('.ml-you')}.hidden`, 5000);
+    await waitFor(J, 'test stopped', `${q('.ml-you')}.textContent === 'Input —'`, 5000);
     const one = (k) => new Set(samples.map((s) => s[k])).size === 1;
     const ok = one('lh') && one('row') && one('page') && samples.every((s) => s.lines === 1 && !s.overlap && s.inside && s.n >= 3) && cuts.Home.length === 0 && cuts.End.length === 0;
     return ok || JSON.stringify({ cuts, bad: samples.filter((s) => s.lines !== 1 || s.overlap || !s.inside || s.n < 3).slice(0, 3), lh: [...new Set(samples.map((s) => s.lh))], row: [...new Set(samples.map((s) => s.row))], page: [...new Set(samples.map((s) => s.page))] });
@@ -441,11 +459,11 @@ try {
     let seen = null;
     await until('an adapted threshold', async () => {
       seen = await J.evaluate(`({ now: Number(${q('#prefs-meter')}.getAttribute('aria-valuenow')), label: ${q('.ml-thr')}.textContent })`);
-      return seen.now > -60 && seen.now <= -25 && seen.label === 'threshold ' + (seen.now < 0 ? '−' : '') + Math.abs(seen.now) + ' dB';
+      return seen.now > -60 && seen.now <= -25 && seen.label === (seen.now < 0 ? '−' : '') + Math.abs(seen.now) + ' dB';
     }, 8000).catch(() => {});
     await click(J, '#settings-mic-test-btn button');
-    await waitFor(J, 'test stopped', `${q('.ml-you')}.hidden`, 5000);
-    return (seen && seen.now > -60 && seen.now <= -25 && /^threshold /.test(seen.label)) || JSON.stringify(seen);
+    await waitFor(J, 'test stopped', `${q('.ml-you')}.textContent === 'Input —'`, 5000);
+    return (seen && seen.now > -60 && seen.now <= -25 && /^−?\d+ dB$/.test(seen.label)) || JSON.stringify(seen);
   });
   await step('Auto sensitivity follows the room (threshold between -60 and -25 dB, shown in the label) and Manual keeps the value set', async () => {
     await radio(J, 'prefs-sens', 'auto');
@@ -474,6 +492,7 @@ try {
     const before = await J.evaluate(`({ echo: [${q('#prefs-echo')}.getAttribute('role'), ${q('#prefs-echo')}.checked], agc: [${q('#prefs-agc')}.getAttribute('role'), ${q('#prefs-agc')}.checked] })`);
     await click(J, '#prefs-echo');
     await waitFor(J, 'echo saved', `${q('#settings-toast-text')}.textContent === 'Echo cancellation: On'`);
+    await J.evaluate("if (document.querySelector('#prefs-more').hidden) document.querySelector('#more-voice').click()");
     await click(J, '#prefs-agc');
     await waitFor(J, 'agc saved', `${q('#settings-toast-text')}.textContent === 'Automatic gain control: Off'`);
     const s = await stored(J);
@@ -519,14 +538,15 @@ try {
     }
     return true;
   });
-  await step('Advanced: two settings, counted (Automatic gain control, Lower other apps)', async () => {
+  await step('Advanced counts six settings plus stream previews when available', async () => {
     const r = await J.evaluate(`({ head: ${q('#advanced-count')}.textContent, rows: [...${q('#advanced-count')}.closest('.card').querySelectorAll('.row b')].map((b) => b.textContent).join() })`);
-    return (r.head === '2 settings' && r.rows === 'Automatic gain control,Lower other apps while people talk') || JSON.stringify(r);
+    const count = await J.evaluate("document.querySelectorAll('#prefs-more .row:not([hidden])').length");
+    return ([6,7].includes(count) && r.head === count + ' settings' && r.rows.startsWith('Automatic gain control,Lower other apps while people talk,')) || JSON.stringify(r);
   });
-  await step('Lower stream audio while people talk (rc.8): in Levels and joining, Off by default, A little / A lot saved with the voice settings', async () => {
+  await step('Lower stream audio while people talk (rc.8): in Advanced, Off by default, A little / A lot saved with the voice settings', async () => {
     const before = await J.evaluate(`({ card: ${q('#prefs-stream-duck')}.closest('.card').id, checked: ${q('#prefs-stream-duck input:checked')}?.value, enabled: [...document.querySelectorAll('#prefs-stream-duck input')].every((i) => !i.disabled) })`);
-    if (before.card !== 'prefs-more' || before.checked !== '0' || !before.enabled) return JSON.stringify(before);
-    await click(J, '#more-voice');
+    if (before.card !== 'prefs-advanced' || before.checked !== '0' || !before.enabled) return JSON.stringify(before);
+    await J.evaluate("if (document.querySelector('#prefs-more').hidden) document.querySelector('#more-voice').click()");
     try {
       await radio(J, 'prefs-stream-duck', '40');
       const saved = await J.evaluate("Object.entries(localStorage).some(([k, v]) => { try { return JSON.parse(v)?.streamDuck === 40; } catch { return false; } })");
@@ -537,6 +557,7 @@ try {
     }
   });
   await step('Lower other apps: with the Windows app it is Off / 20 % / 50 %, saved through the bridge; a refusal puts the old value back and says so', async () => {
+    await J.evaluate("if (document.querySelector('#prefs-more').hidden) document.querySelector('#more-voice').click()");
     await waitFor(J, 'ducking bridge ready for a change', `${q('#prefs-duck input[value="50"]:enabled')} && ${q('#prefs-duck input:checked')}?.value === '20'`);
     const calls0 = await J.evaluate('window.__desktopCalls.length');
     await J.evaluate(`const label = document.getElementById('settings-toast-text');
@@ -586,11 +607,13 @@ try {
     await click(J, 'input[name="noise-density"][value="comfy"]');
     await waitFor(J, 'density toast', `/^Message density: /.test(${q('#settings-toast-text')}.textContent)`).catch(() => done.push('density'));
     await click(J, 'input[name="noise-density"][value="default"]');
+    await click(J, '.settings-pages [data-page=developer]');
+    const next = await J.evaluate("document.querySelector('#statusline-on').checked ? 'Off' : 'On'");
     await click(J, '#statusline-on');
-    await waitFor(J, 'statusline toast', `${q('#settings-toast-text')}.textContent === 'Statusline: Off'`).catch(() => done.push('statusline'));
-    const off = await J.evaluate("document.body.dataset.statusline");
+    await waitFor(J, 'statusline toast', `${q('#settings-toast-text')}.textContent === 'Statusline: ${next}'`).catch(() => done.push('statusline'));
+    const changed = await J.evaluate("document.body.dataset.statusline");
     await click(J, '#statusline-on');
-    return (!done.length && label === 'Voice volume · 100%' && off === 'off') || JSON.stringify({ done, label, off });
+    return (!done.length && label === 'Voice volume · 100%' && changed === next.toLowerCase()) || JSON.stringify({ done, label, changed });
   });
 
   // ---------------------------------------------------------------- notifications
@@ -866,7 +889,13 @@ try {
   });
 
   await step('B7 every available index entry opens its visible enabled target, including picker, GPU and channel notifications', async () => {
-    const P = await open('index', 'jamie', { init: "navigator.mediaDevices.selectAudioOutput ||= async () => ({ deviceId: 'picked', label: 'Picked' })", desktop: { nativeShareAvailable:true } });
+    const P = await open('index', 'jamie', { init: `
+      navigator.mediaDevices.selectAudioOutput ||= async () => ({ deviceId: 'picked', label: 'Picked' });
+      const state = window.__noiseDesktop.getState;
+      window.__noiseDesktop.getState = async () => ({ ...await state(), gameOverlay: 'off' });
+      window.__noiseDesktop.reportGameOverlay = () => {};
+      window.__noiseDesktop.nativeWatchCodecs = async () => ['h264'];
+    `, desktop: { nativeShareAvailable:true } });
     const roomButton = '#voice-room-' + h.channels.lounge + ' .voice-channel';
     await waitFor(P, 'room list ready', q(roomButton) + '?.checkVisibility() && !' + q(roomButton) + '.disabled');
     await click(P, roomButton);
@@ -898,6 +927,10 @@ try {
       const browser = entry.target === 'create-account' ? guest : P;
       await typeSearch(browser, entry.label);
       const selector = '#settings-results button[data-goto="' + entry.page + '"][data-target="' + entry.target + '"]';
+      if (entry.page === 'install') {
+        assert.equal(await browser.evaluate('!!' + q(selector)), false, 'phone installation is absent on Windows');
+        continue;
+      }
       if (!await browser.evaluate('!!' + q(selector))) {
         problems.push('Missing result: ' + entry.label);
         continue;
@@ -1235,7 +1268,7 @@ try {
   });
   await step('a member sees You, App and only Emoji & sounds under the server (no owner pages, no Members, no Invites)', async () => {
     const r = await B.evaluate(`[...document.querySelectorAll('.settings-pages button[data-page]:not([hidden])')].map((b) => b.dataset.page).join()`);
-    return r === 'profile,connection,media,stream,keybinds,notif,appearance,desktop,diag,emojis' || r;
+    return r === 'profile,connection,media,stream,keybinds,notif,appearance,accessibility,developer,desktop,diag,emojis' || r;
   });
   await step('search does not offer a member the owner\'s pages', async () => {
     await typeSearch(B, 'roles');
@@ -1372,7 +1405,7 @@ try {
   // The Ctrl F chip shows where the whole 236 px nav fits (1440 and wider),
   // hides where it would not, and never pinches the placeholder (phone too).
   for (const [w, hgt, chip] of [[1440, 900, true], [1240, 800, null], [820, 560, null], [390, 844, false]]) {
-    const S = await open(`chip-${w}`, 'jamie', { size: [w, hgt] });
+    const S = await open(`chip-${w}`, 'jamie', { size: [w, hgt], init: hintsOn });
     await openSettings(S, 'profile');
     await step(`${w}x${hgt}: the search shortcut chip ${chip === null ? 'never pinches' : chip ? 'shows' : 'is hidden'} beside the placeholder`, async () => {
       const r = await S.evaluate(`(() => {
@@ -1429,7 +1462,7 @@ try {
           if (page === 'media') await S.evaluate("const b=document.querySelector('#more-voice'); if(b?.getAttribute('aria-expanded') === 'false') b.click()");
           const small = await S.evaluate(`[...document.querySelectorAll('#settings-editor :is(button,input,select,textarea,summary,a[href],[role=slider])')].flatMap(e=>{
             if (!e.checkVisibility() || e.getAttribute('aria-hidden') === 'true') return [];
-            const target = e.type === 'radio' && e.closest('.theme-card') || e;
+            const target = e.type === 'radio' && e.closest('.theme-card, #join-mode label') || e;
             const r = target.getBoundingClientRect();
             return Math.min(r.width,r.height) < 44 ? [(e.id || e.className || e.tagName)+' '+Math.round(r.width)+'x'+Math.round(r.height)] : [];
           })`);

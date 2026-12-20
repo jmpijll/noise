@@ -140,6 +140,7 @@ pub(super) struct Live {
     pub(super) joined_us: i64,
     /// Tracks a watch peer asked for (empty for publishers).
     pub(super) watching: Vec<u8>,
+    pub(super) voice_receiver: bool,
     /// A watch peer receives media: native peers from admission, browser
     /// peers once the gateway reports their connection up.
     pub(super) receiving: bool,
@@ -152,6 +153,11 @@ pub(super) struct Live {
 }
 
 impl Live {
+    pub(super) fn is_open_share(&self) -> bool {
+        matches!(self.track, Some((_, "video"))) && self.rendition_of.is_none()
+            && self.connection.close_reason().is_none()
+    }
+
     pub(super) fn describe_track<'a>(&self, peers: impl Iterator<Item = &'a Live>) -> Option<Value> {
         let (id, kind) = self.track?;
         let mut value = json!({"track":id,"generation":self.generation,"kind":kind,"codec":self.codec,"member_id":self.member,
@@ -556,7 +562,18 @@ impl Product {
                 } else {
                     None
                 };
-                let presence_gate = is_mic.then(|| prod.lock_presence_gate());
+                let video = matches!(track, Some((_, "video"))) && worker_is_none;
+                let voice = member_server_muted.is_some();
+                let presence_gate = (voice || video).then(|| prod.lock_presence_gate());
+                if video {
+                    accounts::workspace_presence::check_share_channel(db, member, channel, prod.now_ms())?;
+                }
+                if voice || video {
+                    ensure!(!prod.live.lock().unwrap().values().any(|p| {
+                        p.member == member && p.channel != channel
+                            && (p.is_open_share() || (video && voice_preview::is_open_mic(p)))
+                    }), accounts::Denied::Conflict("voice_share_channel"));
+                }
                 let existing_lease_ticket = if is_mic {
                     let now_ms = prod.now_ms();
                     accounts::workspace_presence::check_mic_owner(
@@ -783,6 +800,7 @@ impl Product {
                             joined_us,
                             receiving: !counted_gateway,
                             watching,
+                            voice_receiver: matches!(audio_watch, Some(AudioWatch::Microphone { .. } | AudioWatch::Soundboard { .. })),
                             worker: worker_info.is_some(),
                             title,
                             audio_lane,
@@ -794,7 +812,7 @@ impl Product {
                     product: prod.clone(),
                     id: conn_cloned.stable_id(),
                 };
-                if let Some(gate) = presence_gate {
+                if let Some(gate) = presence_gate.filter(|_| is_mic) {
                     prod.reconcile_room_with_db(db, channel, &gate);
                     drop(gate);
                 }

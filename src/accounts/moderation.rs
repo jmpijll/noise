@@ -405,11 +405,11 @@ pub(super) fn set_server_mute_in_tx(
     }))
 }
 
-fn in_actor_tx(
+fn in_actor_tx<T>(
     db: &mut Connection,
     session: Option<&str>,
-    f: impl FnOnce(&Transaction<'_>, i64, u64) -> Result<Value>,
-) -> Result<(i64, Value)> {
+    f: impl FnOnce(&Transaction<'_>, i64, u64) -> Result<T>,
+) -> Result<(i64, T)> {
     let token = session.ok_or(Denied::Unauthenticated)?;
     let tx = begin(db)?;
     let actor = authenticate(&tx, token)?;
@@ -419,38 +419,34 @@ fn in_actor_tx(
     Ok((actor, result))
 }
 
-/// Host helper for `DisconnectVoice` (returns `(actor_id, result)`).
-pub(crate) fn execute_disconnect_voice(
+/// Acquire the host's presence gate after BEGIN IMMEDIATE and return it
+/// through commit. A media registration cannot slip between a voice move
+/// and the closing of the old room's publishers.
+pub(crate) fn execute_disconnect_voice<G>(
     db: &mut Connection,
     session: Option<&str>,
     member_id: i64,
-) -> Result<(i64, Value)> {
+    on_locked: impl FnOnce() -> G,
+) -> Result<(i64, (Value, G))> {
     in_actor_tx(db, session, |tx, actor, perms| {
-        disconnect_voice_in_tx(tx, actor, perms, member_id)
+        let gate = on_locked();
+        Ok((disconnect_voice_in_tx(tx, actor, perms, member_id)?, gate))
     })
 }
 
-/// Host helper for `MoveVoiceMember` (returns `(actor_id, result)`).
-pub(crate) fn execute_move_voice_member(
+pub(crate) fn execute_move_voice_member<G>(
     db: &mut Connection,
     session: Option<&str>,
     member_id: i64,
     channel_id: i64,
-    now_ms: i64,
-    join_us: i64,
-    live_channel: Option<i64>,
-) -> Result<(i64, Value)> {
+    on_locked: impl FnOnce() -> (G, i64, i64, Option<i64>),
+) -> Result<(i64, (Value, G))> {
     in_actor_tx(db, session, |tx, actor, perms| {
-        move_voice_member_in_tx(
-            tx,
-            actor,
-            perms,
-            member_id,
-            channel_id,
-            now_ms,
-            join_us,
-            live_channel,
-        )
+        let (gate, now_ms, join_us, live_channel) = on_locked();
+        let reply = move_voice_member_in_tx(
+            tx, actor, perms, member_id, channel_id, now_ms, join_us, live_channel,
+        )?;
+        Ok((reply, gate))
     })
 }
 

@@ -3267,6 +3267,58 @@ test('fixed-resolution H264 protects motion only during sustained keyframe starv
   assert.equal(track.contentHint, 'detail');
 });
 
+test('Windows tray tracks and stops a browser capture even before publication', async t => {
+  const previous = globalThis.window;
+  const reports = [];
+  globalThis.window = { __noiseDesktop: { reportBrowserShare: active => reports.push(active) } };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  let stopped = 0;
+  const picture = { kind:'video', readyState:'live', label:'Window', getSettings:()=>({height:720}), stop() { stopped++; } };
+  const stream = { getVideoTracks:()=>[picture], getAudioTracks:()=>[], getTracks:()=>[picture] };
+  const share = Object.assign(Object.create(ScreenShare.prototype), {
+    nativeAvailable:false, preferences:{fps:30,bitrate:5,resolution:720,codec:'h264',audio:false},
+    rooms:new Map(), nativeRooms:new Set(), draw(){},
+    store:{host:async()=>({tracks:[]}),cancel:new AbortController()},
+    configure:async()=>{ media.desktopAction('stop-browser-share'); return null; },
+  });
+  const media = Object.assign(Object.create(RoomMedia.prototype), {screenShare:share});
+  await withFakeNavigator({mediaDevices:{getSupportedConstraints:()=>({}),getDisplayMedia:async()=>stream}},
+    ()=>share.start(7, undefined, null));
+  assert.deepEqual(reports, [true, false]);
+  assert.equal(stopped, 1);
+});
+
+test('Windows tray follows push-to-talk, mute, deafen and release without changing the mute toggle', t => {
+  const previous = globalThis.window;
+  const reports = [];
+  globalThis.window = { __noiseDesktop: { reportVoiceState: s => reports.push(s) } };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  const call = { connected:true, mode:'ptt', sendTrack:{ enabled:false } };
+  const media = Object.assign(Object.create(RoomMedia.prototype), {
+    call, cue() {}, resumeMic() {}, updateGameOverlay() {},
+  });
+  media.setSpeaking(call, false);
+  media.setSpeaking(call, true);
+  media.setSpeaking(call, true);
+  media.setSpeaking(call, false);
+  call.muted = true;
+  media.applyTransmit(call);
+  media.deafened = true;
+  media.applyTransmit(call);
+  media.call = null;
+  media.reportDesktopVoice();
+  assert.deepEqual(reports.map(s => [s.connected, s.muted, s.deafened, s.micOn]), [
+    [true, false, false, false], [true, false, false, true], [true, false, false, false],
+    [true, true, false, false], [true, true, true, false], [false, false, false, false],
+  ]);
+});
+
 test('Windows overlay mirrors the call, never a preview, and drops late portraits on leave', async t => {
   const previous = globalThis.window;
   const reports = [];

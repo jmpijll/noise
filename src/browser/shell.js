@@ -23,7 +23,7 @@
   // The numbers live in tokens.css (--bp-*); everything else keys on
   // body[data-layout].
   const LAYOUTS = [['wide', '--bp-wide'], ['regular', '--bp-regular'], ['compact', '--bp-compact'], ['narrow', '--bp-phone']];
-  let breakpoints = null, phoneShort = 0;
+  let breakpoints = null, phoneShort = 0, searchDockMin = 0, regularMin = 0, compactSide = 0;
   // A phone turned sideways (a touch screen whose short side is below
   // --bp-phone-short) keeps the phone layout however wide it turns: its
   // targets stay 44 px and its call screen stays the phone's. The screen,
@@ -35,6 +35,11 @@
       const style = getComputedStyle(document.documentElement);
       breakpoints = LAYOUTS.map(([name, token]) => [name, parseFloat(style.getPropertyValue(token)) || 0]);
       phoneShort = parseFloat(style.getPropertyValue('--bp-phone-short')) || 0;
+      regularMin = parseFloat(style.getPropertyValue('--bp-regular'));
+      compactSide = parseFloat(style.getPropertyValue('--side-w-compact'));
+      // W10: rail + channels + divider + chat + results (997 CSS px).
+      searchDockMin = parseFloat(style.getPropertyValue('--rail-w')) + compactSide + 1 + 360
+        + parseFloat(style.getPropertyValue('--search-pane-min'));
     }
     if (touch.matches && Math.min(screen.width, screen.height) < phoneShort) return 'phone';
     for (const [name, min] of breakpoints) if (width >= min) return name;
@@ -43,7 +48,13 @@
   function syncLayout() {
     const next = layoutFor(window.innerWidth);
     const previous = body.dataset.layout;
-    if (previous === next) return;
+    const drawer = next === 'compact' && innerWidth < searchDockMin;
+    const changed = drawer !== body.hasAttribute('data-search-drawer');
+    body.toggleAttribute('data-search-drawer', drawer);
+    if (previous === next) {
+      if (changed) window.dispatchEvent(new Event('noise:search-drawer'));
+      return;
+    }
     body.dataset.layout = next;
     window.dispatchEvent(new CustomEvent('noise:layout', { detail: { layout: next, previous } }));
   }
@@ -79,28 +90,37 @@
   const widthKey = 'noise.channelWidth.v2';
   const defaultWidth = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--side-w')) || 264;
   let width = Number(read(widthKey)) || defaultWidth;
-  function size(target) {
-    width = Math.max(200, Math.min(380, target));
+  // W14: a temporary cap must not overwrite the preferred width.
+  const leftLimit = () => body.dataset.search === 'open' && innerWidth >= regularMin
+    ? Math.min(380, compactSide + innerWidth - regularMin + 1) : 380;
+  function size(target, limit = 380) {
+    width = Math.max(200, Math.min(limit, target));
     panes.style.setProperty('--left', width + 'px');
     handle.setAttribute('aria-valuemin', '200');
-    handle.setAttribute('aria-valuemax', '380');
-    handle.setAttribute('aria-valuenow', String(Math.round(width)));
+    handle.setAttribute('aria-valuemax', String(leftLimit()));
+    handle.setAttribute('aria-valuenow', String(Math.round(Math.min(width, leftLimit()))));
   }
   size(width);
+  const syncLeft = () => size(width);
+  window.addEventListener('resize', syncLeft);
+  new MutationObserver(syncLeft).observe(body, {attributes: true, attributeFilter: ['data-search']});
   handle.onpointerdown = e => {
     if (e.button !== 0) return;
     handle.setPointerCapture(e.pointerId);
     e.preventDefault();
   };
   handle.onpointermove = e => {
-    if (handle.hasPointerCapture(e.pointerId)) size(e.clientX - $('navigation').getBoundingClientRect().left);
+    if (handle.hasPointerCapture(e.pointerId)) size(e.clientX - $('navigation').getBoundingClientRect().left, leftLimit());
   };
   handle.onlostpointercapture = () => save(widthKey, width);
   handle.ondblclick = () => { size(defaultWidth); save(widthKey, width); };
   handle.onkeydown = e => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
     e.preventDefault();
-    size(e.key === 'Home' ? 200 : e.key === 'End' ? 380 : width + (e.key === 'ArrowLeft' ? -12 : 12));
+    const max = leftLimit(), now = Math.min(width, max);
+    const next = e.key === 'Home' ? 200 : e.key === 'End' ? max : now + (e.key === 'ArrowLeft' ? -12 : 12);
+    if (now === max && next >= max) return;
+    size(next, max);
     save(widthKey, width);
   };
 
@@ -120,6 +140,11 @@
       const box = el.parentElement?.getBoundingClientRect();
       return Math.max(min, Math.min(max, (box?.width || innerWidth) - room));
     };
+    let preferred = width;
+    function remember() {
+      preferred = width;
+      save(key, preferred);
+    }
     function size(target, keep = true) {
       const hi = limit();
       width = target == null ? null : Math.round(Math.max(min, Math.min(hi, target)));
@@ -128,7 +153,7 @@
       grip.setAttribute('aria-valuemin', String(min));
       grip.setAttribute('aria-valuemax', String(Math.round(hi)));
       grip.setAttribute('aria-valuenow', String(Math.round(width ?? fallback())));
-      if (keep) save(key, width);
+      if (keep) remember();
       window.dispatchEvent(new CustomEvent('noise:pane-resize', { detail: { pane, width } }));
     }
     if (width != null) size(width, false);
@@ -144,7 +169,11 @@
     grip.onpointermove = e => {
       if (grab && grip.hasPointerCapture(e.pointerId)) size(grab.w + grab.x - e.clientX, false);
     };
-    grip.onlostpointercapture = () => { grab = null; grip.classList.remove('dragging'); save(key, width); };
+    grip.onlostpointercapture = () => {
+      if (grab && el.getBoundingClientRect().width !== grab.w) remember();
+      grab = null;
+      grip.classList.remove('dragging');
+    };
     grip.ondblclick = () => size(null);
     grip.onkeydown = e => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
@@ -152,8 +181,15 @@
       const now = width ?? fallback();
       size(e.key === 'Home' ? min : e.key === 'End' ? limit() : now + (e.key === 'ArrowLeft' ? 16 : -16));
     };
-    // A narrower window keeps the content its room.
-    window.addEventListener('resize', () => { if (width != null && width > limit()) size(width, false); });
+    // Restore the user's width when the window or the other pane gives room back.
+    const watch = new ResizeObserver(() => {
+      if (grab || !el.offsetWidth) return;
+      const hi = limit();
+      grip.setAttribute('aria-valuemax', String(Math.round(hi)));
+      if (preferred != null && width !== Math.round(Math.max(min, Math.min(hi, preferred)))) size(preferred, false);
+    });
+    watch.observe(el.parentElement);
+    watch.observe(el);
     grip.addEventListener('focus', () => grip.setAttribute('aria-valuenow', String(Math.round(width ?? fallback()))));
   }
   paneSplitter('split-chat', 'chat-panel', '--chat-panel-w', 'noise.chatPaneWidth.v1', 280, 720, 360);
@@ -202,7 +238,7 @@
   }
   let target = location.origin;
   let profile = { name: '', iconUrl: '' };
-  let unread = { dms: 0, mentions: 0 };
+  let unread = { dms: 0, mentions: 0, unread: false };
   const aliasKey = 'noise.serverAlias.v1';
   const localName = $('connection-alias');
   localName.placeholder = location.host;
@@ -335,8 +371,8 @@
     save(key, (Array.isArray(saved) ? saved : []).filter((entry) => { try { return destination(entry).origin !== here; } catch { return false; } }));
   });
   window.addEventListener('noise:unread', (e) => {
-    const next = { dms: Number(e.detail?.dms) || 0, mentions: Number(e.detail?.mentions) || 0 };
-    if (next.dms === unread.dms && next.mentions === unread.mentions) return;
+    const next = { dms: Number(e.detail?.dms) || 0, mentions: Number(e.detail?.mentions) || 0, unread: !!e.detail?.unread };
+    if (next.dms === unread.dms && next.mentions === unread.mentions && next.unread === unread.unread) return;
     unread = next;
     // The other open servers' rails show it too.
     if (desktop) { try { desktop.reportUnread?.(next); } catch {} }
@@ -380,8 +416,24 @@
     }
   };
   const picker = $('server-picker');
-  $('add-server').onclick = () => {
-    if (desktop) { Promise.resolve(desktop.openLauncher?.()).catch(() => {}); return; }
+  $('entry-server').onclick = $('add-server').onclick = async () => {
+    if (desktop?.openLauncher) {
+      try { await desktop.openLauncher(); return; }
+      catch { $('login-status').textContent = 'Could not open the server list. Try again.'; return; }
+    }
+    const saved = $('entry-saved');
+    saved.replaceChildren();
+    if (panes.hidden) for (const origin of origins.keys()) {
+      if (origin === location.origin) continue;
+      const link = document.createElement('a');
+      link.href = origin + '/client/';
+      link.textContent = new URL(origin).host;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      saved.append(link);
+    }
+    saved.hidden = !saved.childElementCount;
+    $('add-server-title').textContent = panes.hidden ? 'Switch server' : 'Add a server';
     $('server-address').value = $('picker-error').textContent = '';
     picker.showModal();
   };
@@ -459,7 +511,8 @@
       return token('--bg1');
     };
     const style = () => {
-      const strip = panes.hidden ? titlebar : head;
+      const strip = panes.hidden ? titlebar : [...panes.querySelectorAll('.ctx-h, .thr-h, .res-h')]
+        .find(el => el.offsetWidth && el.getBoundingClientRect().top === head.getBoundingClientRect().top) || head;
       body.append(probe);
       const bg = hex(surface(strip));
       const colors = {

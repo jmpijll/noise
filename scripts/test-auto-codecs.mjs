@@ -287,6 +287,91 @@ test('native NVENC preference is independent of browser encoders and respects HD
   assert.equal(probes.length,0);
 });
 
+test('W57: browser picker, options, presence and offer waits all recheck the active call before publishing', async t => {
+  for (const at of ['picker','options','presence','offer','host']) {
+    let blocked = false, picked = 0, sent = 0, stopped = 0;
+    const wait = async point => { await Promise.resolve(); if (at === point) blocked = true; };
+    const video = {kind:'video',label:'Example window',getSettings:()=>({height:720}),applyConstraints:async()=>{},stop(){ stopped++; }};
+    const audio = {kind:'audio',addEventListener(){},stop(){ stopped++; }};
+    const stream = {getVideoTracks:()=>[video],getAudioTracks:()=>[audio],getTracks:()=>[video,audio]};
+    replace(t, globalThis, 'navigator', { mediaDevices: {
+      getSupportedConstraints:()=>({}),
+      getDisplayMedia:async()=>{ await wait('picker'); return stream; },
+    }});
+    replace(t, globalThis, 'RTCRtpSender', {getCapabilities:kind=>({codecs:[{mimeType:kind === 'video' ? 'video/VP8' : 'audio/opus'}]})});
+    replace(t, globalThis, 'RTCPeerConnection', class {
+      iceGatheringState = 'complete';
+      addTransceiver(){ return {mid:'0',setCodecPreferences(){}}; }
+      async createOffer(){ await wait('offer'); return {sdp:'test'}; }
+      async setLocalDescription(description){ this.localDescription = description; }
+      close(){}
+    });
+    const share = Object.assign(Object.create(ScreenShare.prototype), {
+      preferences:{codec:'vp8',resolution:720,fps:30}, draw(){}, blocked:()=>blocked,
+      configure:async()=>{ picked++; await wait('options'); return {codec:'vp8',resolution:720,fps:30,bitrate:3,audioMode:'source'}; },
+      store:{host:async area=>{
+        if (area === 'presence') { await wait('presence'); return {tracks:[]}; }
+        sent++;
+        throw Error('conflict:voice_share_channel');
+      }},
+    });
+    const pending = share.start(7), settled = share.active.settled.promise;
+    await pending;
+    assert.equal(await settled,false,at);
+    assert.deepEqual([share.active,picked,stopped,sent],[null,at === 'picker' ? 0 : 1,2,at === 'host' ? 1 : 0],at);
+    assert.match(share.error.text,/Share in your call’s channel/,at);
+  }
+});
+
+test('W57: a changed call or host conflict prevents native sharing and any encoder or browser fallback', async t => {
+  for (const at of ['presence','preview','startup','event']) {
+    let blocked = false, starts = 0;
+    replace(t, globalThis, 'window',{__noiseDesktop:{
+      async startNativeShare(){
+        starts++;
+        if (at === 'startup') throw Error('conflict:voice_share_channel');
+        return {shareId:8};
+      },
+    }});
+    const share = Object.assign(Object.create(ScreenShare.prototype), {
+      caps:{codecs:['av1','h264']}, nativeAvailable:true, preferences:{nativeGpu:true}, draw(){},
+      getNativeCredentials:()=>({}), blocked:()=>blocked,
+      store:{host:async()=>{ blocked = at === 'presence'; return {tracks:[]}; }},
+      previewShare:async()=>{ blocked = at === 'preview'; return {order:['av1','h264']}; },
+    });
+    const pending = share.start(7,{codec:'auto',resolution:720,fps:30,bitrate:3}), settled = share.active.settled.promise;
+    await pending;
+    if (at === 'event') share.nativeStatus({state:'error',startId:share.active.startId,shareId:8,
+      message:'Host refused: conflict:voice_share_channel',retryWithBrowser:true});
+    assert.equal(await settled,false,at);
+    assert.equal(starts,['presence','preview'].includes(at) ? 0 : 1,at);
+    assert.deepEqual([share.active,share.retryH264,share.browserRetry],[null,null,null],at);
+    assert.match(share.error.text,/Share in your call’s channel/,at);
+  }
+});
+
+test('W57: a blocked rejoin preserves its card and previous mute until a new explicit action', async () => {
+  let blocked = true, joined = false, announcement;
+  const ic = {channel:7,name:'Lounge',wasMuted:true};
+  const media = Object.assign(Object.create(RoomMedia.prototype), {
+    interruptedCall:ic, premuted:true, rooms:new Map([[7,{name:'Lounge'}]]),
+    joinBlocked:(_, {accessOnly} = {}) => !accessOnly && blocked ? 'Stop sharing first.' : null,
+    announce:message=>{ announcement = message; }, drawIssue(){}, drawRejoinBar(){}, hostReachability:()=>true,
+    confirmJoin:async()=>{ joined = true; return true; },
+  });
+  media.handleOnlineValidated([7]);
+  assert.equal(ic.validated,true);
+  assert.equal(await media.rejoinInterrupted('mic'),false);
+  assert.equal(announcement,'Stop sharing first.');
+  assert.equal(media.interruptedCall,ic);
+  assert.equal(media.premuted,true);
+  blocked = false;
+  assert.equal(joined,false);
+  assert.equal(await media.rejoinInterrupted('mic'),true);
+  assert.equal(joined,true);
+  assert.equal(media.interruptedCall,null);
+});
+
 test('native start rechecks compatibility and pins the resolved codec in the bridge request and updates', async t=>{
   const sent = [];
   replace(t, globalThis, 'window',{__noiseDesktop:{

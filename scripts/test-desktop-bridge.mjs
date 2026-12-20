@@ -75,10 +75,12 @@ assert.ok(posted.every((m, i) => m.id === i + 1), 'call IDs count up');
 // on to the server in voice are fire-and-forget (no call ID).
 posted.length = 0;
 bridge.reportUnread({ dms: 1, mentions: 2 });
+bridge.reportBrowserShare(true);
 bridge.voiceKey({ ptt: true });
 bridge.voiceKey({ action: 'toggle-mute' });
 assert.deepEqual(posted.map(({ id, cmd, payload }) => [id, cmd, payload]), [
   [0, 'reportUnread', { dms: 1, mentions: 2 }],
+  [0, 'reportBrowserShare', { active: true }],
   [0, 'voiceKey', { ptt: true }],
   [0, 'voiceKey', { action: 'toggle-mute' }],
 ]);
@@ -90,6 +92,7 @@ await assert.rejects(frame.bridge.openSharePicker(), /click/);
 await assert.rejects(frame.bridge.capturePttKey(), /click/);
 await assert.rejects(frame.bridge.captureHotkey({ allowModifiers: true }), /click/);
 await assert.rejects(frame.bridge.openExternal('https://example.com'), /click/);
+frame.bridge.reportBrowserShare(true);
 assert.equal(frame.posted.length, 0);
 
 // A hidden server can remain loaded. A start retired on that page must

@@ -271,7 +271,10 @@ const tap = (b, sel) => tapEl(b, q(sel));
 // Signs in again after a sign-out or lock (the link's session is gone).
 async function passwordSignIn(b) {
   await waitFor(b, 'sign-in screen or the locked banner', `${q('#login')}.checkVisibility() || ${q('#session-signin')}.checkVisibility()`);
-  if (await visible(b, '#session-signin')) await click(b, '#session-signin');
+  if (await visible(b, '#session-signin')) {
+    await click(b, '#session-signin');
+    await click(b, '#reauth-switch');
+  }
   await waitFor(b, 'sign-in screen', `${q('#login')}.checkVisibility()`);
   await b.evaluate(`${q('#username')}.value = 'jamie'; ${q('#password')}.value = ${JSON.stringify(h.password)}; ${q('#login')}.requestSubmit()`);
   await waitFor(b, 'signed in again', SIGNED_IN, 30000);
@@ -945,6 +948,20 @@ section('call', async () => {
   await waitFor(b, 'room chat below', `${q('#voice-chat-toggle')}?.getAttribute('aria-pressed') === 'true' && ${q('#compose-form')}.checkVisibility()`);
   assert.ok((await rect(b, '#compose-form')).top >= tile.bottom, 'chat below the stream');
   assert.deepEqual(await tinyTargets(b, '.workspace'), [], 'call screen targets under 44 px');
+  await device(b, 320, 568, true);
+  await waitFor(b, 'short portrait stream tools', "document.querySelector('#compose-form').dataset.toolRow === 'grouped'");
+  const fieldBefore = await rect(b, '#message');
+  await tap(b, '#compose-more');
+  await waitFor(b, 'floating tools', "document.querySelector('#compose-more').getAttribute('aria-expanded') === 'true'");
+  assert.deepEqual(await rect(b, '#message'), fieldBefore, 'W94: opening + leaves the draft in place');
+  for (const id of ['#attach', '#emoji-btn', '#gif-btn']) {
+    const r = await rect(b, id);
+    assert.ok(r.height >= 44 && r.width >= 44 && r.bottom <= fieldBefore.top && await inViewport(b, id), 'W94: ' + id);
+  }
+  await tap(b, '#compose-more');
+  assert.equal(await visible(b, '#attach'), false, 'W94: a second tap closes the tools');
+  await device(b, 390, 844, true);
+  await waitFor(b, 'normal portrait toolbar', "!document.querySelector('#compose-form').dataset.toolRow");
   await waitFor(b, 'stream speaker', `${q('#room-media .stream-vol-btn')}.checkVisibility()`, 20000);
   const voiceBefore = await voiceVolumes(b);
   await click(b, '#room-media .stream-vol-btn');
@@ -2274,6 +2291,35 @@ section('portrait-pager', async () => {
   const first = await nameShown();
   assert.equal(await b.evaluate("document.querySelector('.stream-pager-text').textContent"), '1/2', 'the indicator at 1/2');
   assert.equal(await b.evaluate("document.querySelector('.stream-pager-prev').disabled"), true, 'previous disabled on the first page');
+  // W93. The selected stream and the audible one are independent.
+  const audible = `[...${PAGER_BOX}.children].findIndex(tile => tile.querySelector('.stream-speaker[aria-pressed=true]'))`;
+  const marked = `[...document.querySelectorAll('.stream-pager-dot')].findIndex(dot => dot.querySelector('use[href="#i-vol"]'))`;
+  await waitFor(b, 'speaker marks the audible page', `${audible} === ${marked}`);
+  for (const selector of ['.spec-pill','.stream-vol-btn']) {
+    const opener = `${onScreen}[0].querySelector('${selector}')`;
+    if (!await b.evaluate(`${opener}.checkVisibility()`)) continue;
+    await press(b, { expr:opener }, 'open '+selector);
+    await waitFor(b, 'pager stays clear of '+selector, "document.querySelector('.stream-pager').hidden");
+    await b.send('Input.dispatchKeyEvent', {type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    await b.send('Input.dispatchKeyEvent', {type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    await waitFor(b, 'pager returns after Escape', controls);
+  }
+  // W92. Turning the phone keeps the live mic control on the picture.
+  await device(b, 568, 320, true);
+  const mic = '#room-media [data-fill="true"] .stream-mic';
+  await waitFor(b, 'filled picture mic', `${q(mic)}?.checkVisibility()`);
+  assert.ok(await b.evaluate(`(() => {
+    const m = ${q(mic)}, r = m.getBoundingClientRect();
+    return r.width >= 44 && r.height >= 44 && m.nextElementSibling.matches('.stream-vol-btn') &&
+      r.left - m.parentElement.querySelector('.stream-stop').getBoundingClientRect().right >= 220;
+  })()`), '44 px mic before Volume, clear of Stop');
+  const wasOff = await b.evaluate(`${q(mic)}.getAttribute('aria-pressed')`);
+  await press(b, mic, 'toggle mic on video');
+  await waitFor(b, 'mic state changed', `${q(mic)}.getAttribute('aria-pressed') !== '${wasOff}'`);
+  await press(b, mic, 'restore mic on video');
+  await device(b, 390, 844, true);
+  await showPage(b, 0);
+  steps.push('Stats and Volume clear the pager, landscape mic toggles');
   await press(b, '.stream-pager-next', 'Next stream');
   await waitFor(b, 'next: page 2', `${PAGER_BOX}.dataset.page === '1' && document.querySelector('.stream-pager-text').textContent === '2/2' && ${ownTop}`, 10000);
   await wait(400);

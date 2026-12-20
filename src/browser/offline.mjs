@@ -136,8 +136,12 @@ async function transport(gate, token, area, command, pin, { cancel = null, keepa
   // A rate limit (HTTP 429, rc.4 voice invites) carries the host's JSON
   // refusal and when to try again: a HostError 'rate_limited' with
   // `retryAfterMs`, not a bare status.
-  if (!response.ok && response.status !== 429) throw new Error('HTTP ' + response.status);
+  // Pinned account entry must be able to withdraw the invite's key match
+  // if the server has changed since preview.
+  const checkPin = !gate && pin && area === 'account' && response.status === 409;
+  if (!response.ok && response.status !== 429 && !checkPin) throw new Error('HTTP ' + response.status);
   const data = await response.json().catch(() => null);
+  if (checkPin && data?.error !== 'server_identity_changed') throw new Error('HTTP 409');
   if (data?.ok === false && typeof data.error === 'string') {
     const error = new HostError(data.error);
     error.detail = data.detail;
@@ -2465,9 +2469,16 @@ export class NoiseOffline extends EventTarget {
     }
   }
 
-  async flush(confirmedId) {
+  // The text and file list are immutable for an outbox id. Recheck the
+  // mutable state inside the same cross-tab lock as the requested action.
+  checkOutboxItem(item, expected) {
+    if (expected && (!item || item.id !== expected.id || item.state !== expected.state || item.reason !== expected.reason))
+      throw new Error('message changed');
+  }
+  async flush(confirmedId, expected = null) {
     return this.serial(async () => {
       await this.verify();
+      if (expected) this.checkOutboxItem((await this.outbox()).find((o) => o.id === confirmedId), expected);
       try {
         await this.deliver(confirmedId);
       } finally {
@@ -2480,10 +2491,11 @@ export class NoiseOffline extends EventTarget {
   // original's receipt is checked first: if it reached the host after all,
   // nothing is re-sent. Otherwise the original is swapped for a text-only
   // replacement in one transaction, and its new id is returned for flush().
-  async retryWithoutFiles(id) {
+  async retryWithoutFiles(id, expected = null) {
     return this.serial(async () => {
       await this.verify();
       const item = (await this.outbox()).find((o) => o.id === id);
+      this.checkOutboxItem(item, expected);
       if (!item || item.state !== 'failed' || !item.body.trim()) return null;
       await this.permission(item.c);
       const receipt = await this.host('history', { op: 'get_receipt', channel_id: item.c, client_message_id: item.id });
@@ -2496,8 +2508,9 @@ export class NoiseOffline extends EventTarget {
       const replacement = { ...item, id: crypto.randomUUID(), created: now(), state: 'pending', files: [] };
       delete replacement.reason;
       await this.lockedInsert(async (t) => {
-        await this.profile(t);
-        if (!(await result(t.outbox.get([this.p, item.id])))) throw new Error('message changed');
+        const x = await this.profile(t);
+        if (x.locked || this.lockedNow) throw new Error('sign in again');
+        this.checkOutboxItem(await result(t.outbox.get([this.p, item.id])), item);
         t.outbox.delete([this.p, item.id]);
         return t.outbox.add(replacement);
       });
@@ -2508,10 +2521,12 @@ export class NoiseOffline extends EventTarget {
 
   // Discarding an item ends what shows it here and in other tabs at once
   // ('discarded', with its id), before their outbox is read again.
-  async discard(id) {
+  async discard(id, expected = null) {
     await this.serial(() =>
       this.write(async (t) => {
-        await this.profile(t);
+        const x = await this.profile(t);
+        if (x.locked || this.lockedNow) throw new Error('sign in again');
+        if (expected) this.checkOutboxItem(await result(t.outbox.get([this.p, id])), expected);
         t.outbox.delete([this.p, id]);
       }),
     );

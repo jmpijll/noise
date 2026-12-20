@@ -79,10 +79,12 @@ function callInfo(media) {
   if (!call) return null;
   const count = people(media, call.channel);
   const status = !call.connected ? 'Connecting…'
+    : call.micIssue === 'denied' ? 'Mic blocked' : call.micIssue === 'device' ? 'Mic unavailable'
     : [call.listening ? 'Listening only' : count === 1 ? '1 person' : count + ' people', call.pingText].filter(Boolean).join(' · ');
   return {
     channel: call.channel, name: call.name || 'Voice', connected: !!call.connected, listening: !!call.listening,
-    micOff: !!(call.muted || call.listening || media.deafened), micLocked: !!(call.listening || media.deafened),
+    micOff: !!(call.muted || call.listening || media.deafened || media.serverMuted?.()),
+    micLocked: !call.connected || !call.listening && !!(media.deafened || media.serverMuted?.()),
     quality: call.quality || 'good', ping: call.pingText || '', status,
   };
 }
@@ -120,33 +122,91 @@ function build() {
   chip.hidden = true;
   const chipBars = bars();
   const chipRoom = element('span', 'hchip-room');
-  const chipPing = element('span', 'hchip-ping mono');
-  chip.append(chipBars, chipRoom, chipPing);
+  const chipMic = element('span', 'hchip-mic');
+  chipMic.setAttribute('aria-hidden', 'true');
+  chipMic.append(icon('mic', 16));
+  chip.append(chipBars, chipRoom, chipMic);
   // Focus stays in the text field until the tap ends, so the chip does not
   // move away under the finger; openCall() then closes the keyboard first.
   chip.onpointerdown = (e) => e.preventDefault();
-  chip.onclick = () => openCall();
+  chip.onclick = () => {
+    if (!body.hasAttribute('data-recovery-typing')) return openCall();
+    document.activeElement?.blur();
+    setKeyboard(false);
+    const panel = current.media?.stateBar;
+    (panel?.querySelector('select:not([hidden])') || panel?.querySelector('[data-action=retry-mic]'))?.focus();
+  };
 
   // mhdr: back to the chat from the call screen, and the room's head count.
   const back = iconButton('call-back', 'icon-button call-back', 'Back to chat', 'down');
   back.hidden = true;
   back.onclick = () => backToChat();
   const count = element('small', 'room-count tabular');
+  const peopleButton = element('button', 'recovery-count tabular');
+  peopleButton.type = 'button';
+  peopleButton.hidden = true;
+  peopleButton.onclick = () => showPeople(peopleButton);
+  const peopleRow = element('div', 'recovery-people');
+  peopleRow.hidden = true;
   count.id = 'room-count';
   count.hidden = true;
 
-  // kb: + unfolds the composer's chips while the keyboard is open.
+  // The keyboard and pinch-zoom layouts can unfold the toolbar. On short
+  // call screens the same buttons float above the draft without moving it.
   const more = iconButton('compose-more', 'ib compose-more', 'More: attachment, emoji and GIF', 'plus');
   more.setAttribute('aria-expanded', 'false');
-  more.setAttribute('aria-controls', 'compose-form');
+  more.setAttribute('aria-controls', 'compose-tools');
   more.onpointerdown = (e) => e.preventDefault(); // keep the keyboard open
-  more.onclick = () => {
-    $('compose-form').dataset.unfold = 'true';
+  const form = $('compose-form'), tools = $('compose-tools');
+  function closeTools() {
+    if (!form.hasAttribute('data-tools-open')) return;
+    form.removeAttribute('data-tools-open');
+    more.setAttribute('aria-expanded', 'false');
+  }
+  more.onclick = e => {
+    if (form.dataset.toolRow === 'grouped') {
+      if (form.hasAttribute('data-tools-open')) return closeTools();
+      form.setAttribute('data-tools-open', '');
+      if (!e.detail) tools.querySelector('button:enabled')?.focus({ preventScroll: true });
+    } else form.dataset.unfold = 'true';
     more.setAttribute('aria-expanded', 'true');
-    // Focus stays in the text field: anywhere else, the keyboard would close.
   };
+  tools.addEventListener('click', e => { if (e.target.closest('button')) closeTools(); }, true);
+  const outside = e => {
+    if (!more.contains(e.target) && !tools.contains(e.target)) closeTools();
+  };
+  document.addEventListener('pointerdown', outside, true);
+  document.addEventListener('focusin', outside);
+  document.addEventListener('keydown', e => {
+    if (!form.hasAttribute('data-tools-open') || e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeTools();
+    more.focus({ preventScroll: true });
+  }, true);
+  const shortPortrait = matchMedia('(orientation: portrait) and (max-height: 700px)');
+  function fitTools() {
+    const split = body.hasAttribute('data-recovery-split');
+    const recovery = body.hasAttribute('data-mic-recovery');
+    const watching = shortPortrait.matches && !!document.querySelector('#stage-split.is-voice-chat #room-media .voice-stage.is-stream-focus:not([hidden])');
+    let mode = '';
+    if (isPhone() && (watching || (recovery && split))) {
+      // Four targets, frame and text insets leave 180px at 374.
+      mode = watching || body.hasAttribute('data-keyboard-inset') || form.getBoundingClientRect().width < 374 ? 'grouped' : 'inline';
+    }
+    if ((form.dataset.toolRow || '') === mode) return;
+    closeTools();
+    delete form.dataset.unfold;
+    more.setAttribute('aria-expanded', 'false');
+    setIcon($('attach'), mode === 'grouped' ? 'file' : 'plus');
+    if (mode) form.dataset.toolRow = mode;
+    else delete form.dataset.toolRow;
+  }
+  new ResizeObserver(fitTools).observe(form);
+  new MutationObserver(fitTools).observe(body, { attributeFilter: ['data-layout', 'data-mic-recovery', 'data-recovery-split', 'data-keyboard-inset'] });
+  shortPortrait.addEventListener('change', fitTools);
 
-  ui = { pill, open, pillBars, room, status, mute, leave, chip, chipBars, chipRoom, chipPing, back, count, more };
+  ui = { pill, open, pillBars, room, status, mute, leave, chip, chipBars, chipRoom, chipMic, back, count, peopleButton, peopleRow, more, fitTools };
   place();
   return ui;
 }
@@ -160,9 +220,9 @@ function place() {
   const actions = $('head-actions');
   if (actions && ui.chip.nextElementSibling !== actions) actions.before(ui.chip);
   const left = document.querySelector('.stage-header-left');
-  if (left && ui.count.parentElement !== left) left.append(ui.count);
-  const attach = $('attach');
-  if (attach && ui.more.nextElementSibling !== attach) attach.before(ui.more);
+  if (left && ui.count.parentElement !== left) left.append(ui.count, ui.peopleButton);
+  const tools = $('compose-tools');
+  if (tools && ui.more.nextElementSibling !== tools) tools.before(ui.more);
 }
 
 // ------------------------------------------------------------ navigation
@@ -335,10 +395,13 @@ function measure() {
   setKeyboard(open);
 }
 function setKeyboard(open) {
-  if (open === keyboardOpen && body.dataset.keyboard) return;
+  if (open === keyboardOpen && body.dataset.keyboard) {
+    if (body.hasAttribute('data-mic-recovery')) draw();
+    return;
+  }
   keyboardOpen = open;
   body.dataset.keyboard = open ? 'open' : 'closed';
-  if (!open && $('compose-form')) {
+  if (!open && $('compose-form') && !$('compose-form').hasAttribute('data-tools-open')) {
     delete $('compose-form').dataset.unfold;
     ui?.more.setAttribute('aria-expanded', 'false');
   }
@@ -346,6 +409,77 @@ function setKeyboard(open) {
 }
 let measuring = 0;
 const remeasure = () => { cancelAnimationFrame(measuring); measuring = requestAnimationFrame(measure); };
+
+// In a short recovery view use the same roster, with self first. Keep
+// the grid mounted so dismissing recovery restores its scroll position.
+function recoveryPeople(media) {
+  const room = media.rooms.get(media.call.channel);
+  const ids = new Set([media.memberId, ...(room?.occupants || [])]);
+  return [...ids].map(id => {
+    const self = id === media.memberId;
+    const name = self ? 'You' : room?.members.get(id) || 'Member';
+    const state = room?.preview?.members?.find(member => member.member_id === id);
+    const muted = self || state?.muted || state?.server_muted || room?.serverMuted?.includes(id);
+    const speaking = !muted && (state?.speaking || media.speakingMembers.has(id));
+    const label = name + (self ? ', listening only' : muted ? ', muted' : speaking ? ', speaking' : '');
+    return {id, label, speaking};
+  });
+}
+function showPeople(opener) {
+  const media = current.media;
+  if (!media?.call) return;
+  const dialog = element('dialog', 'recovery-list');
+  dialog.setAttribute('aria-label', 'People in ' + media.call.name);
+  const close = element('button', 'btn', 'Close');
+  close.type = 'button';
+  close.onclick = () => dialog.close();
+  dialog.append(close);
+  for (const person of recoveryPeople(media)) {
+    const line = element('p');
+    line.append(media.memberBadge(person.id), person.label);
+    dialog.append(line);
+  }
+  dialog.onclose = () => { dialog.remove(); if (opener.isConnected) opener.focus(); };
+  body.append(dialog);
+  dialog.showModal();
+}
+function drawRecoveryPeople(active, media) {
+  const row = ui.peopleRow;
+  const split = $('stage-split');
+  // Size against the collapsed recovery panel, so opening Help never
+  // toggles between the row and full tiles.
+  const budget = active ? split.clientHeight - media.callDock.offsetHeight - 132 - 200 - $('compose-form').offsetHeight : 0;
+  row.hidden = !active || budget >= 99;
+  body.toggleAttribute('data-recovery-row', !row.hidden);
+  if (row.hidden) return;
+  if (row.parentElement !== media.stage) media.stageBody.after(row);
+  const all = recoveryPeople(media);
+  const slots = Math.max(2, Math.floor((split.clientWidth - 20) / 48));
+  const shown = all.length > slots ? slots - 1 : all.length;
+  const signature = JSON.stringify([shown, all]);
+  if (row.dataset.signature === signature) return;
+  row.dataset.signature = signature;
+  const previous = row.querySelector('button');
+  const refocus = previous && document.activeElement === previous;
+  row.replaceChildren();
+  for (const person of all.slice(0, shown)) {
+    const item = element('span','recovery-person');
+    item.setAttribute('role','img');
+    item.setAttribute('aria-label',person.label);
+    item.classList.toggle('is-speaking', !!person.speaking);
+    item.append(media.memberBadge(person.id));
+    row.append(item);
+  }
+  if (shown === all.length) return;
+  const more = previous || element('button', 'recovery-person');
+  more.type = 'button';
+  more.onclick = () => showPeople(more);
+  more.classList.toggle('is-speaking', all.slice(shown).some(p => p.speaking));
+  setText(more, '+' + (all.length - shown));
+  setLabel(more, 'Show everyone · ' + all.slice(shown).map(p => p.label).join(', '));
+  row.append(more);
+  if (refocus) more.focus({preventScroll:true});
+}
 
 // ---------------------------------------------------------------- drawing
 function draw() {
@@ -359,21 +493,36 @@ function draw() {
   body.dataset.call = info ? (info.connected ? 'on' : 'connecting') : 'none';
   body.dataset.callHere = String(callHere);
 
+  const recovering = !!(phone && callHere && ['denied','device'].includes(media.call.micIssue)
+    && media.stage.classList.contains('is-grid-mode') && !media.stage.querySelector('.media-tile:not([hidden])'));
+  const split = recovering && (widthSides.get(innerWidth) || orientation()) === 'landscape' && innerHeight <= 420;
+  const typing = split && body.hasAttribute('data-keyboard-inset');
+  body.toggleAttribute('data-mic-recovery', recovering);
+  body.toggleAttribute('data-recovery-split', split);
+  body.toggleAttribute('data-recovery-typing', typing);
   // vpill / hchip
   ui.pill.hidden = !(phone && info && !callHere && !keyboardOpen);
-  ui.chip.hidden = !(phone && info && !callHere && keyboardOpen);
+  ui.chip.hidden = !(phone && info && (!callHere && keyboardOpen || typing));
   if (info) {
     setText(ui.room, info.name);
     setText(ui.status, info.status);
     ui.pillBars.dataset.quality = ui.chipBars.dataset.quality = info.connected ? info.quality : 'ok';
     setLabel(ui.open, 'Open the call · ' + info.name + ' · ' + info.status);
-    setText(ui.chipRoom, info.name);
-    setText(ui.chipPing, info.ping);
-    setLabel(ui.chip, 'Open the call · ' + info.name + (info.ping ? ' · ' + info.ping : ''));
-    setLabel(ui.mute, info.listening ? 'Listening only' : media.deafened ? 'Muted while deafened' : info.micOff ? 'Unmute' : 'Mute');
-    ui.mute.setAttribute('aria-pressed', String(info.micOff));
+    const call = media.call;
+    const blocked = call.micIssue === 'denied';
+    const state = !info.connected ? 'Connecting' : media.serverMuted?.() ? 'Muted by a moderator'
+      : media.deafened ? 'Deafened' : blocked ? 'Microphone blocked' : call.micIssue === 'device' ? 'Microphone unavailable'
+      : info.listening ? 'Listening only, microphone off' : info.micOff ? 'Muted'
+      : media.isPtt(call) ? 'Push to talk' : 'Microphone on';
+    setText(ui.chipRoom, typing ? info.status : info.name);
+    ui.chipMic.classList.toggle('is-blocked', blocked);
+    setIcon(ui.chipMic, !info.connected ? 'more' : media.deafened ? 'headoff' : info.micOff ? 'micoff' : 'mic');
+    setLabel(ui.chip, 'Open the call · ' + info.name + ' · ' + state);
+    setLabel(ui.mute, info.listening ? 'Turn on microphone' : media.serverMuted?.() ? 'Muted by a moderator' : media.deafened ? 'Muted while deafened' : info.micOff ? 'Unmute' : 'Mute');
+    if (info.listening) ui.mute.removeAttribute('aria-pressed');
+    else ui.mute.setAttribute('aria-pressed', String(info.micOff));
     ui.mute.disabled = info.micLocked;
-    ui.mute.classList.toggle('is-off', info.micOff);
+    ui.mute.classList.toggle('is-off', info.micOff && !info.listening);
     ui.mute.classList.toggle('held-by-deafen', !!media.deafened && !info.listening);
     setIcon(ui.mute, info.micOff ? 'micoff' : 'mic');
     setLabel(ui.leave, info.connected ? 'Leave ' + info.name : 'Cancel joining ' + info.name);
@@ -382,12 +531,16 @@ function draw() {
   // mhdr: back to the chat, and who is in the room.
   ui.back.hidden = !(phone && voiceHere);
   if (lastText) setLabel(ui.back, 'Back to #' + lastText.name);
-  ui.count.hidden = !(phone && voiceHere);
+  ui.count.hidden = !(phone && voiceHere && !split);
+  ui.peopleButton.hidden = !split;
+  if (split) setText(ui.peopleButton, people(media, info.channel) + ' in voice');
+  drawRecoveryPeople(recovering && !split, media);
   if (voiceHere) setText(ui.count, people(media, media?.selectedRoom ?? channel.channel_id) + ' in voice');
 
   // The room's chat sits under the stage on a phone (no drawer).
   voiceChat(phone && voiceHere ? channel.channel_id : null);
-  tiles();
+  ui.fitTools();
+  tiles(info);
   streamFill();
   session(info);
 }
@@ -416,10 +569,28 @@ function voiceChat(id) {
 // buttons, a 44 px switch to the other watched stream (in any room), shown
 // while one stream fills the screen. Its volume and fullscreen buttons are
 // WP7's; on a phone fullscreen is the fill below (room-media onFullscreen).
-function tiles() {
+function tiles(info) {
   for (const figure of document.querySelectorAll('#room-media .media-tile:not(.stream-ended)')) {
     const actions = figure.querySelector('.stream-actions');
-    if (!actions || actions.querySelector(':scope > .tile-next')) continue;
+    if (!actions) continue;
+    const volume = actions.querySelector('.stream-vol-btn');
+    if (volume) {
+      let mic = actions.querySelector('.stream-mic');
+      if (!mic) {
+        mic = iconButton('', 'glass ibtn stream-mic', 'Mute', 'mic');
+        mic.onclick = () => current.media?.toggleSelfMute();
+        volume.before(mic);
+      }
+      mic.hidden = !info?.connected;
+      if (!mic.hidden) {
+        setLabel(mic, ui.mute.getAttribute('aria-label'));
+        mic.disabled = info.micLocked;
+        if (info.listening) mic.removeAttribute('aria-pressed');
+        else mic.setAttribute('aria-pressed', String(info.micOff));
+        setIcon(mic, info.micOff ? 'micoff' : 'mic');
+      }
+    }
+    if (actions.querySelector(':scope > .tile-next')) continue;
     const next = iconButton('', 'glass ibtn tile-next', 'Show the other stream', 'right');
     next.hidden = true;
     next.onclick = () => switchFill(figure);
@@ -665,7 +836,12 @@ function pager() {
   const on = isPhone() && orientation() === 'portrait' && body.dataset.streamFill !== 'true' && pages.length >= 2;
   if (!on) {
     delete body.dataset.streamPager;
-    if (pagerUi) pagerUi.root.hidden = true;
+    if (pagerUi) {
+      pagerUi.observer.disconnect();
+      pagerUi.box?.removeEventListener('scroll', syncPager);
+      pagerUi.box = null;
+      pagerUi.root.hidden = true;
+    }
     return;
   }
   if (!pagerUi) {
@@ -683,7 +859,7 @@ function pager() {
     dots.setAttribute('aria-hidden', 'true');
     count.append(text, dots);
     root.append(prev, count, next);
-    pagerUi = { root, prev, next, text, dots, box: null };
+    pagerUi = { root, prev, next, text, dots, box: null, observer: new MutationObserver(syncPager) };
   }
   const was = body.dataset.streamPager === 'true';
   body.dataset.streamPager = 'true';
@@ -694,8 +870,10 @@ function pager() {
     pagerUi.box?.removeEventListener('scroll', syncPager);
     box.addEventListener('scroll', syncPager, { passive: true });
     pagerUi.box = box;
+    // Panel toggles and changes of game audio don't require a stage redraw.
+    pagerUi.observer.disconnect();
+    pagerUi.observer.observe(box, { subtree: true, attributes: true, attributeFilter: ['aria-expanded','aria-pressed'] });
   }
-  pagerUi.root.hidden = false;
   syncPager();
 }
 function syncPager() {
@@ -704,10 +882,18 @@ function syncPager() {
   const pages = pagerPages(box);
   if (pages.length < 2) return;
   const at = pagerAt(box, pages.length);
+  pagerUi.root.hidden = !!pages[at].querySelector('.stream-stats-overlay:not([hidden]), .stream-vol-btn[aria-expanded=true]');
   setText(pagerUi.text, (at + 1) + '/' + pages.length);
   pagerUi.root.title = 'Stream ' + (at + 1) + ' of ' + pages.length + ': ' + streamName(pages[at]);
   if (pagerUi.dots.childElementCount !== pages.length) pagerUi.dots.replaceChildren(...pages.map(() => element('span', 'stream-pager-dot')));
-  [...pagerUi.dots.children].forEach((dot, i) => dot.classList.toggle('is-on', i === at));
+  const audible = pages.findIndex(page => page.querySelector('.stream-speaker[aria-pressed=true]'));
+  if (audible >= 0) pagerUi.root.title += ' · Audio from ' + streamName(pages[audible]);
+  pagerUi.root.setAttribute('aria-label', pagerUi.root.title);
+  [...pagerUi.dots.children].forEach((dot, i) => {
+    dot.classList.toggle('is-on', i === at);
+    if (i === audible && !dot.firstChild) dot.append(icon('vol', 0, 'xs'));
+    if (i !== audible && dot.firstChild) dot.replaceChildren();
+  });
   pagerUi.prev.disabled = at === 0;
   pagerUi.next.disabled = at === pages.length - 1;
   if (at > 0) setLabel(pagerUi.prev, 'Previous stream: ' + streamName(pages[at - 1]));
@@ -744,7 +930,14 @@ function session(info) {
       }) : null;
     } catch {}
     for (const [action, handler] of [
-      ['togglemicrophone', () => current.media?.toggleSelfMute()],
+      ['togglemicrophone', () => {
+        const media = current.media;
+        if (media?.call?.listening && document.hidden) {
+          media.call.blockedSystemMic = true;
+          return;
+        }
+        media?.toggleSelfMute();
+      }],
       ['hangup', () => leaveCall()],
     ]) {
       try { ms.setActionHandler(action, info ? handler : null); } catch {}
@@ -827,7 +1020,17 @@ window.visualViewport?.addEventListener('scroll', remeasure);
 window.addEventListener('resize', remeasure);
 window.addEventListener('pageshow', remeasure);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) remeasure();
+  if (!document.hidden) {
+    const media = current.media;
+    if (media?.call?.blockedSystemMic) {
+      delete media.call.blockedSystemMic;
+      if (media.call.listening) {
+        const message = 'Mic stayed off. Use Turn on mic in Noise to enable it.';
+        media.micFeedback(message);
+      }
+    }
+    remeasure();
+  }
 });
 window.addEventListener('noise:layout', () => { remeasure(); draw(); });
 navigator.virtualKeyboard?.addEventListener?.('geometrychange', remeasure);

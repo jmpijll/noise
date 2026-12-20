@@ -248,7 +248,7 @@ async function liveRates(pub,view,ready) {
     const last=reports.filter(s=>s.path==='browser').at(-1).metrics;
     const params=await pub.evaluate('senderTrace.at(-1)');
     await click(pub,liveButton);
-    const grant=await until('grant row',()=>pub.evaluate(query(menu+' [data-grant] small')+'?.textContent'));
+    const grant=await until('sender health grant',()=>pub.evaluate(query(menu+' [data-grant]')+'?.textContent.split(" · Grant ").at(-1)'));
     await pub.evaluate(query(menu)+'.hidePopover()');
     const warnings=await pub.evaluate('collectRateWarnings();window.rateWarnings');
     const expected=Math.min(mbps*1000,motion.hostKbps || Infinity);
@@ -323,7 +323,7 @@ async function exercise() {
   }
   if (motion) {
     const preset=await until('active preset',()=>pub.evaluate(query(sheet+' .share-presets [aria-pressed=true] b')+'?.textContent'));
-    assert.equal(preset,motion.customMbps || motion.senderFps===30 || motion.fixed ? 'Custom':'Auto');
+    assert.equal(preset,motion.customMbps || motion.senderFps===30 || motion.fixed ? 'Custom':'1440p60');
     console.log('Applied preset',preset);
   }
   await click(pub, sheet+' .submit');
@@ -602,12 +602,11 @@ async function exercise() {
   await click(pub,'button[data-page=health]');
   const reports = '[data-part="stream-clients"]';
   await until('owner report rows',()=>pub.evaluate('!!'+query(reports)));
-  await click(pub,'summary[data-key=chart-table]');
+  await click(pub,'summary[data-key=diagnostics]');
   const summary=await pub.evaluate(query(reports)+'.innerText');
   const expectedCodec=codec==='auto'?actualCodec:codec;
   assert.match(summary,new RegExp((bridge?"NVENC sender .*":"Browser sender .*")+expectedCodec.toUpperCase()));
-  // The bridge fixture changes the sender only. The watcher is always WebRTC.
-  assert.match(summary,new RegExp("WebRTC viewer .*"+expectedCodec.toUpperCase()));
+  assert.match(summary,new RegExp("Viewer .*"+expectedCodec.toUpperCase()));
   assert.match(summary,bridge?/encoded 60 fps/:/capture [0-9]+ fps/);
   if(audit) {
     assert.match(summary,/longest callback gap \d+ ms/);

@@ -15,7 +15,7 @@ export async function goLiveSheet(app, watch = true) {
 async function publish(app) {
   await app.click('.capture-source[data-id="2"]');
   await app.click('.stream-sheet .submit');
-  await app.waitFor('sender metrics',"document.querySelector('.sender-quality')?.textContent.includes('14.8 Mbps up')");
+  await app.waitFor('sender metrics',"document.querySelector('.sender-chip')?.ariaLabel.includes('14.8 Mbps up')");
   await app.h.watchFixtureShare();
   await app.waitFor('viewer count',"document.querySelector('.sender-count')?.textContent==='2'");
 }

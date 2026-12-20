@@ -50,7 +50,7 @@ use tao::{
     window::{Icon as WindowIcon, Window, WindowBuilder},
 };
 use tray_icon::{
-    Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
+    Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
 };
 use wry::{
@@ -61,7 +61,7 @@ use wry::{
 use crate::desktop::{
     config::{DesktopConfig, DesktopPrefs, normalize_server_url, set_launch_on_startup, webview_data_dir},
     hotkeys::HotkeyEvent,
-    icon::render_noise_icon_rgba,
+    icon::{TrayStatus, Voice, render_noise_icon_rgba},
 };
 
 /// Noise for Windows' version: a release candidate says so (2.0.0-rc.3;
@@ -160,6 +160,10 @@ const BRIDGE_JS: &str = r#"(function () {
     },
     reportVoiceState: (state) => {
       try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'reportVoiceState', payload: state || {} })); } catch {}
+    },
+    reportBrowserShare: (active) => {
+      if (window !== window.top) return;
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'reportBrowserShare', payload: { active: !!active } })); } catch {}
     },
     // The app's push to talk ({ ptt: pressed }), mute or deafen key
     // ({ action: 'toggle-mute' | 'toggle-deafen' }) pressed in this page
@@ -490,14 +494,7 @@ pub fn run() {
     let rgba32 = render_noise_icon_rgba(32);
     let tray_icon = TrayIconImage::from_rgba(rgba32, 32, 32)
         .ok()
-        .and_then(|img| {
-            TrayIconBuilder::new()
-                .with_menu(Box::new(tray_menu))
-                .with_tooltip("Noise")
-                .with_icon(img)
-                .build()
-                .ok()
-        });
+        .and_then(|img| notify::create_icon(img, tray_menu).ok());
 
     if let Some(tray) = &tray_icon {
         let proxy_note = proxy.clone();
@@ -588,12 +585,24 @@ pub fn run() {
                 ..
             } => {
                 let min_tray = shared_cfg.lock().unwrap().prefs.minimize_to_tray;
-                if !really_exit && min_tray && tray_icon.is_some() {
+                if !really_exit && min_tray && let Some(tray) = &tray_icon {
                     save_placement(&window, &shared_cfg);
                     cancel_capture(&pending_capture, &pages, None);
                     window.set_visible(false);
                     hide_if_still_visible(&window);
                     drive(&window, &mut chrome, host_state::Event::Hidden);
+                    if !shared_cfg.lock().unwrap().tray_notice_shown {
+                        let status = tray_status(&pages.servers, streaming.active_share_title());
+                        if notify::show(tray.window_handle() as isize, "Noise is still running", &tray_notice(status)) {
+                            // Clicking this notice restores Noise, not a previous conversation.
+                            NOTIFY_TARGET.with(|t| t.borrow_mut().take());
+                            let mut cfg = shared_cfg.lock().unwrap();
+                            cfg.tray_notice_shown = true;
+                            if let Err(e) = cfg.save() {
+                                log::line("config", &format!("could not save the tray notice setting: {e}"));
+                            }
+                        }
+                    }
                 } else {
                     *control_flow = ControlFlow::Exit;
                 }
@@ -869,10 +878,14 @@ pub fn run() {
                     }
                 }
                 UserEvent::TrayStopSharing => {
-                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                    if streaming.active_share_title().is_none() {
+                        if let Some(view) = pages.servers.browser_share().and_then(|id| pages.views.get(&id)) {
+                            dispatch_window_event(&view.webview, "noise-desktop-action", &json!({ "action": "stop-browser-share" }));
+                        }
+                    } else if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.stop_active(&ctx);
                     }
-                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
                 }
                 // The launcher, as Add server: every open server stays.
                 UserEvent::TraySwitchServer => {
@@ -972,25 +985,25 @@ pub fn run() {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.helper_line(&ctx, token, line);
                     }
-                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
                 }
                 UserEvent::ShareHelperExit(token) => {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.helper_exit(&ctx, token);
                     }
-                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
                 }
                 UserEvent::ShareHelperWriteFailed(token) => {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.helper_write_failed(&ctx, token);
                     }
-                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
                 }
                 UserEvent::ShareWrite { token, update, outcome } => {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.write_done(&ctx, token, update, outcome);
                     }
-                    refresh_tray_share(tray_icon.as_ref(), streaming.active_share_title());
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
                 }
                 UserEvent::ShareSources { doc, sources } => {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
@@ -1664,8 +1677,7 @@ fn settle(
     }
     let prefs = shared_cfg.lock().unwrap().prefs.clone();
     refresh_tray(&prefs, Some(pages.servers.voice_state()));
-    refresh_tray_tooltip(tray);
-    refresh_tray_share(tray, streaming.active_share_title());
+    refresh_tray_status(tray, &pages.servers, streaming.active_share_title());
 }
 
 /// Answer page `page`'s command; returns the page changes it asks for.
@@ -1945,15 +1957,20 @@ fn handle_ipc(
         }
         "prepareUpdate" | "installUpdate" => {
             let version = msg.payload.get("version").and_then(Value::as_str).unwrap_or("");
-            if pages.servers.shown() != page || !is_foreground_window(window)
-                || !shared_cfg.lock().unwrap().is_saved_server_origin(&page_url)
+            let server_origin = update_host(&shared_cfg.lock().unwrap(), &page_url);
+            let launcher = page == servers::LAUNCHER && config::is_launcher_origin(&page_url);
+            if pages.servers.shown() != page || !is_foreground_window(window) {
+                reply(pages, false, &json!("Return to this Noise window and try the update again."));
+                return Vec::new();
+            }
+            if (!launcher && (server_origin.is_none() || config::is_launcher_origin(&page_url)))
                 || config::url_origin(origin_url) != config::url_origin(&page_url)
                 || doc.is_none_or(str::is_empty) || !updater::install::allowed(version, VERSION)
             {
-                reply(pages, false, &json!("Open the current server to update to a newer Windows version."));
+                reply(pages, false, &json!("Open Noise to update to a newer Windows version."));
                 return Vec::new();
             }
-            if pages.servers.voice().is_some() || streaming.active_share_title().is_some() {
+            if pages.servers.voice().is_some() || streaming.active_share_title().is_some() || pages.servers.browser_share().is_some() {
                 reply(pages, false, &json!("Finish your call or share before updating."));
                 return Vec::new();
             }
@@ -1972,6 +1989,10 @@ fn handle_ipc(
             }
             // Web content cannot authorize an executable. Ask in a native
             // dialog and bind that one approval to this version and document.
+            if updater::install::ready(version, doc_gen, doc.unwrap_or_default()) {
+                reply(pages, true, &json!(true));
+                return Vec::new();
+            }
             if !confirm_windows_update(native_hwnd(window.hwnd()), version) {
                 reply(pages, true, &json!(false));
                 return Vec::new();
@@ -1980,12 +2001,8 @@ fn handle_ipc(
             let version = version.to_owned();
             let doc_token = msg.doc.clone();
             let proxy_bg = proxy.clone();
-            let Some(server_origin) = config::url_origin(&page_url) else {
-                reply(pages, false, &json!("Unknown update server."));
-                return Vec::new();
-            };
             let spawned = std::thread::Builder::new().name("noise-update-download".into()).spawn(move || {
-                let ok = updater::install::prepare(version, &server_origin, doc_gen, doc_token.clone().unwrap_or_default()).is_ok();
+                let ok = updater::install::prepare(version, server_origin.as_deref(), doc_gen, doc_token.clone().unwrap_or_default()).is_ok();
                 let value = if ok { json!(true) } else { json!("Could not download and verify the official release. Check Settings for other downloads.") };
                 drop(guard);
                 let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
@@ -2005,17 +2022,13 @@ fn handle_ipc(
             // The server this page is for (or, from the launcher, the one
             // opened last) may offer an installer GitHub does not list (a
             // release candidate): only a saved server's origin is asked.
-            let host_origin = {
-                let cfg = shared_cfg.lock().unwrap();
-                let page_or_last = if config::is_launcher_origin(&page_url) { cfg.last_server.clone() } else { Some(page_url.clone()) };
-                page_or_last.filter(|u| cfg.is_saved_server_origin(u)).and_then(|u| config::url_origin(&u))
-            };
+            let host_origin = update_host(&shared_cfg.lock().unwrap(), &page_url);
             let spawned = std::thread::Builder::new()
                 .name("noise-update-check".into())
                 .spawn(move || {
                     let _guard = guard;
                     let (ok, value) = match updater::check_updates_blocking(host_origin) {
-                        Ok(status) => (true, serde_json::to_value(status).unwrap_or(Value::Null)),
+                        Ok(status) => (true, status.for_page()),
                         Err(err) => (false, json!(err.to_string())),
                     };
                     let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
@@ -2120,18 +2133,24 @@ fn handle_ipc(
         "reportVoiceState" => {
             let flag = |key: &str| msg.payload.get(key).and_then(Value::as_bool).unwrap_or(false);
             let (connected, muted, deafened) = (flag("connected"), flag("muted"), flag("deafened"));
-            let steps = pages.servers.report_call(page, connected.then_some((muted, deafened)));
+            // Older servers only report mute and deafen.
+            let mic_on = msg.payload.get("micOn").and_then(Value::as_bool).unwrap_or(!muted && !deafened);
+            let steps = pages.servers.report_voice(page, connected.then_some((muted, deafened)), mic_on);
             if deafened && pages.servers.voice() == Some(page) {
                 ducking.set_remote_speech(false);
             }
             return steps;
+        }
+        // A WebView2 fallback uses getDisplayMedia, not the native helper.
+        "reportBrowserShare" => {
+            pages.servers.report_browser_share(page, msg.payload["active"] == true);
         }
         // The page's unread counts, for the other pages' server rail.
         "reportUnread" => {
             let count = |key: &str| {
                 msg.payload.get(key).and_then(Value::as_u64).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX))
             };
-            pages.servers.report_unread(page, count("dms"), count("mentions"));
+            pages.servers.report_unread(page, count("dms"), count("mentions"), msg.payload["unread"] == true);
         }
         // A voice key pressed in the shown page goes to the server in
         // voice: only from the shown page of a window in front, and a press
@@ -2518,6 +2537,13 @@ impl Drop for UpdateCheckGuard {
     fn drop(&mut self) {
         UPDATE_CHECK_RUNNING.store(false, Ordering::SeqCst);
     }
+}
+
+// Checking and preparing use the same optional saved mirror. The built-in
+// launcher can also update from the official release alone before first login.
+fn update_host(cfg: &DesktopConfig, page_url: &str) -> Option<String> {
+    let url = if config::is_launcher_origin(page_url) { cfg.last_server.as_deref()? } else { page_url };
+    config::url_origin(url).filter(|_| cfg.is_saved_server_origin(url) && !config::is_launcher_origin(url))
 }
 
 fn confirm_windows_update(hwnd: windows::Win32::Foundation::HWND, version: &str) -> bool {
@@ -2971,6 +2997,7 @@ thread_local! {
     static TRAY_ITEMS: std::cell::RefCell<Option<(MenuItem, MenuItem, MenuItem)>> = const { std::cell::RefCell::new(None) };
     static TRAY_VOICE: std::cell::Cell<(bool, bool, bool)> = const { std::cell::Cell::new((false, false, false)) };
     static TRAY_SHARE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static TRAY_STATUS: std::cell::Cell<TrayStatus> = std::cell::Cell::new(TrayStatus::default());
     /// The server origin and conversation the last notification named,
     /// for its click (F-10).
     static NOTIFY_TARGET: std::cell::RefCell<Option<(String, Option<u64>)>> = const { std::cell::RefCell::new(None) };
@@ -3003,6 +3030,48 @@ mod tray_tests {
     use super::*;
 
     #[test]
+    fn launcher_uses_only_a_saved_mirror_or_the_official_release() {
+        let mut cfg = DesktopConfig::default();
+        let launcher = "https://noise.localhost/";
+        assert_eq!(update_host(&cfg, launcher), None);
+        cfg.upsert_server("https://a.example/client/".into(), None);
+        assert_eq!(update_host(&cfg, launcher).as_deref(), Some("https://a.example"));
+        assert_eq!(update_host(&cfg, "https://b.example/"), None);
+        cfg.last_server = Some("https://b.example/".into());
+        assert_eq!(update_host(&cfg, launcher), None);
+    }
+
+    #[test]
+    fn tray_follows_voice_owner_transmission_and_unread_on_other_servers() {
+        let mut servers = servers::Servers::default();
+        servers.open("https://a.example/client/");
+        servers.open("https://b.example/client/");
+        servers.report_voice(1, Some((false, false)), true);
+        servers.report_unread(2, 0, 0, true);
+        let live = tray_status(&servers, Some("Display"));
+        assert_eq!(live, TrayStatus { voice: Voice::Live, sharing: true, unread: true });
+        assert!(tray_notice(live).contains("mic is on"));
+        assert!(tray_tooltip_text(live, Some("Display")).contains("Unread · Sharing Display"));
+        servers.report_voice(1, Some((false, false)), false); // released push-to-talk
+        let quiet = tray_status(&servers, None);
+        assert_eq!(quiet.voice, Voice::Muted);
+        assert!(tray_notice(quiet).contains("mic is off"));
+        servers.report_voice(2, Some((true, true)), true);
+        servers.report_voice(1, Some((false, false)), true); // late report
+        assert_eq!(tray_status(&servers, None).voice, Voice::Deafened);
+        servers.report_browser_share(2, true);
+        servers.show(1);
+        assert_eq!(servers.browser_share(), Some(2));
+        assert!(tray_status(&servers, None).sharing);
+        servers.navigated(2);
+        assert_eq!(tray_status(&servers, None), TrayStatus::default());
+        servers.report_unread(1, 1, 0, false);
+        assert!(servers.has_unread());
+        servers.close("https://a.example");
+        assert!(!servers.has_unread());
+    }
+
+    #[test]
     fn the_tray_names_the_current_keys_and_state() {
         let mut prefs = config::DesktopPrefs { mute_label: "F8".into(), ..Default::default() };
         assert_eq!(tray_labels(&prefs, (true, true, false)).0, "Unmute microphone (F8)");
@@ -3033,35 +3102,58 @@ fn refresh_tray(prefs: &config::DesktopPrefs, voice: Option<(bool, bool, bool)>)
     });
 }
 
-fn tray_tooltip_text((connected, muted, deafened): (bool, bool, bool), share_title: Option<&str>) -> String {
-    let base = if !connected {
-        "Noise"
-    } else if deafened {
-        "Noise — In voice (Deafened)"
-    } else if muted {
-        "Noise — In voice (Muted)"
-    } else {
-        "Noise — In voice (Live)"
+fn tray_status(servers: &servers::Servers, title: Option<&str>) -> TrayStatus {
+    let voice = match servers.voice_state() {
+        (false, ..) => Voice::Idle,
+        (_, _, true) => Voice::Deafened,
+        _ if servers.mic_on() => Voice::Live,
+        _ => Voice::Muted,
     };
-    match share_title {
-        Some(title) if !title.is_empty() => format!("{base} · Sharing {title}"),
-        Some(_) => format!("{base} · Sharing"),
-        None => base.to_owned(),
+    TrayStatus { voice, sharing: title.is_some() || servers.browser_share().is_some(), unread: servers.has_unread() }
+}
+
+fn tray_notice(status: TrayStatus) -> String {
+    let call = match status.voice {
+        Voice::Idle => "You’re not in a call.",
+        Voice::Live => "You’re still in a call. Your mic is on.",
+        Voice::Muted => "You’re still in a call. Your mic is off.",
+        Voice::Deafened => "You’re still in a call. You’re deafened and your mic is off.",
+    };
+    let sharing = if status.sharing { " You’re still sharing." } else { "" };
+    format!("{call}{sharing} Open Noise from the system tray or choose Exit Noise to quit.")
+}
+
+fn tray_tooltip_text(status: TrayStatus, title: Option<&str>) -> String {
+    let mut tip = match status.voice {
+        Voice::Idle => "Noise",
+        Voice::Live => "Noise — In voice (Mic on)",
+        Voice::Muted => "Noise — In voice (Mic off)",
+        Voice::Deafened => "Noise — In voice (Deafened)",
+    }.to_owned();
+    if status.unread {
+        tip.push_str(" · Unread");
     }
+    if let Some(title) = title {
+        tip.push_str(" · Sharing");
+        if !title.is_empty() {
+            tip.push(' ');
+            tip.extend(title.chars().filter(|c| !c.is_control()).take(38));
+        }
+    }
+    tip
 }
 
-fn refresh_tray_tooltip(tray: Option<&tray_icon::TrayIcon>) {
+fn refresh_tray_status(tray: Option<&tray_icon::TrayIcon>, servers: &servers::Servers, title: Option<&str>) {
     let Some(tray) = tray else { return };
-    let voice = TRAY_VOICE.with(std::cell::Cell::get);
-    let tip = TRAY_SHARE.with(|s| tray_tooltip_text(voice, s.borrow().as_deref()));
-    let _ = tray.set_tooltip(Some(&tip));
-}
-
-/// Update the tray's "Stop sharing" menu item and tooltip when share state
-/// changes. Noise's share indicator stays in the Noise window and tray rather
-/// than floating over fullscreen games.
-fn refresh_tray_share(tray: Option<&tray_icon::TrayIcon>, title: Option<&str>) {
-    let changed = TRAY_SHARE.with(|s| {
+    let status = tray_status(servers, title);
+    let title = title.or(status.sharing.then_some(""));
+    let changed = TRAY_STATUS.with(|s| s.get() != status);
+    if changed && let Ok(image) = TrayIconImage::from_rgba(status.rgba(), 32, 32)
+        && tray.set_icon(Some(image)).is_ok()
+    {
+        TRAY_STATUS.with(|s| s.set(status));
+    }
+    let title_changed = TRAY_SHARE.with(|s| {
         let mut slot = s.borrow_mut();
         if slot.as_deref() == title {
             false
@@ -3070,7 +3162,10 @@ fn refresh_tray_share(tray: Option<&tray_icon::TrayIcon>, title: Option<&str>) {
             true
         }
     });
-    if !changed {
+    if changed || title_changed {
+        let _ = tray.set_tooltip(Some(tray_tooltip_text(status, title)));
+    }
+    if !title_changed {
         return;
     }
     TRAY_ITEMS.with(|t| {
@@ -3092,7 +3187,6 @@ fn refresh_tray_share(tray: Option<&tray_icon::TrayIcon>, title: Option<&str>) {
             }
         }
     });
-    refresh_tray_tooltip(tray);
 }
 
 /// Recovery from a stalled or failed WebView (F-04), bounded: each page's

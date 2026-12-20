@@ -1,0 +1,161 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Noise · Quickfire</title><style>
+@font-face{font-family:Figtree;src:url(../../../assets/fonts/figtree/Figtree-Variable.woff2) format('woff2');font-weight:300 900}
+*{box-sizing:border-box}body{margin:0;color:var(--foreground,CanvasText);font:14px/1.35 Figtree,system-ui}section{margin:auto;max-width:720px;padding:4px 2px 12px}h2{font-size:17px;margin:0 0 5px}p{margin:3px 0 10px;color:var(--muted-foreground,GrayText);font-size:13px}
+.row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}h3{margin:3px 0 7px;font-size:14px;font-weight:650}em{color:var(--success,#399f78);font-style:normal;font-weight:600;font-size:12px;margin-left:6px}
+.ui{--bg0: #09090a;
+  --bg1: #0e0e10;
+  --bg2: #121214;
+  --bg3: #18181b;
+  --bg4: #1f1f23;
+  --bg5: #27272c;
+  --line: rgba(255, 255, 255, 0.055);
+  --line2: rgba(255, 255, 255, 0.09);
+  --line3: rgba(255, 255, 255, 0.14);
+  --fg: #ececef;
+  --fg2: #a8a8b0;
+  --fg3: #8b8b94;
+  --fg4: #5c5c64;
+  --txt: #dcdce0;
+  --live: #c62f2f;
+  --live-ink: #ffffff;
+  --live-soft: rgba(198, 47, 47, 0.16);
+  --amber: #ffb562;
+  --amber-ink: #1c150f;
+  --amber-soft: rgba(255, 181, 98, 0.1);
+  --amber-line: rgba(255, 181, 98, 0.32);
+  --green: #3ecf8e;
+  --green-soft: rgba(62, 207, 142, 0.12);
+  --green-line: rgba(62, 207, 142, 0.4);
+  --red: #f25f5c;
+  --red-ink: #ffffff;
+  --red-soft: rgba(242, 95, 92, 0.13);
+  --red-line: rgba(242, 95, 92, 0.36);
+  --blue: #7aa7ff;
+  --blue-soft: rgba(122, 167, 255, 0.12);
+  --focus: #ffb562;color:var(--fg);background:var(--bg2);border-radius:13px;overflow:hidden;font:14px/1.35 Figtree,system-ui;box-shadow:0 0 0 1px #8883}
+.i{height:18px;width:18px;stroke:currentColor;stroke-width:1.75;fill:none;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;flex:none}
+.flex{display:flex;align-items:center;gap:8px}.end{margin-left:auto}.muted{color:var(--fg2)}.ok{color:var(--green)}.gold{color:var(--amber)}
+@media(max-width:600px){.row{grid-template-columns:1fr}article{max-width:340px;width:100%;margin:auto}}
+.row{grid-template-columns:repeat(2,320px);justify-content:center;gap:8px 18px}.phone{display:flex;flex-direction:column;height:568px;width:320px;position:relative;background:var(--bg1)}.phone>*{flex:none}
+.hd{height:52px;padding:0 13px;border-bottom:1px solid var(--line2);font-weight:650}.hd small{font-weight:400}.pic{height:180px;position:relative}.art{width:100%;height:100%}.ov{position:absolute;inset:8px 8px auto;gap:6px}.live{font-size:10px;background:var(--live);border-radius:4px;font-weight:750;padding:2px 5px}.glass{background:#09090ac9;border:1px solid #ffffff17;padding:0 8px;display:inline-flex;align-items:center;gap:6px;height:24px;border-radius:8px;font-size:12px}.br{top:auto;bottom:8px}.br .glass{height:44px;min-width:44px;border-radius:12px;justify-content:center;font-size:13px}
+.people{height:87px;justify-content:space-evenly;gap:0;text-align:center;font-size:12px;color:var(--fg2)}.av{display:block;width:36px;height:36px;border-radius:50%;margin:0 auto 6px;overflow:hidden}.people .talk{outline:2px solid var(--green);outline-offset:2px}
+.dock{height:65px;border-block:1px solid var(--line2);justify-content:center;gap:6px}.dock span{height:48px;width:45px;border-radius:14px;display:grid;place-items:center;background:var(--bg5)}.dock .leave{color:var(--red);background:var(--red-soft)}
+.feed{display:flex;flex:1;flex-direction:column;justify-content:flex-end;overflow:hidden;gap:10px;background:var(--bg2);padding:0 12px 4px}.msg{display:flex;gap:10px;font-size:14px;color:var(--txt);line-height:19px;flex:none}.msg .av{margin:2px 0 0;width:30px;height:30px;flex:none}.msg b{font-size:13px;color:var(--fg)}time{font-size:11px;color:var(--fg3);margin-left:7px}.compose{height:132px;padding:6px 10px;background:var(--bg2)}.box{height:100px;border-radius:14px;background:var(--bg4);border:1px solid var(--line2);padding:0 10px;color:var(--fg2)}.box>div{height:48px;display:flex;align-items:center;gap:18px}.box strong{font-size:12px}.send{border-radius:10px;background:var(--amber);color:var(--amber-ink);padding:9px;display:flex}.short{height:76px}.short .box{height:48px;padding-right:4px}.short .box>div{height:46px;gap:12px}
+.sheet{position:absolute;inset:144px 0 0;display:flex;flex-direction:column;border-radius:18px 18px 0 0;background:var(--bg2);box-shadow:0 -1px 0 var(--line3),0 -50px 90px #0009;overflow:hidden}.sheet .hd{flex:none;margin-bottom:8px}.sheet .compose{flex:none}.sheet .feed{gap:13px}
+@media(max-width:677px){.row{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.phone{zoom:.84}}
+@media(max-width:568px){.row{grid-template-columns:1fr}.phone{zoom:1}}@media(max-width:330px){.phone{zoom:.88}}</style><svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5Z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/></symbol>
+<symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+<symbol id="i-head" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+<symbol id="i-share" viewBox="0 0 24 24"><path d="m9 10 3-3 3 3"/><path d="M12 13V7"/><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M12 17v4"/><path d="M8 21h8"/></symbol>
+<symbol id="i-music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
+<symbol id="i-phoneoff" viewBox="0 0 24 24"><path d="M10.1 13.9a14 14 0 0 0 3.732 2.668 1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2 18 18 0 0 1-12.728-5.272"/><path d="M22 2 2 22"/><path d="M4.76 13.582A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 .244.473"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+<symbol id="i-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" x2="9.01" y1="9" y2="9"/><line x1="15" x2="15.01" y1="9" y2="9"/></symbol>
+<symbol id="i-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+<symbol id="i-max" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+<symbol id="i-chat" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></symbol>
+<symbol id="i-send" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol></svg><svg width="0" height="0" style="position:absolute" aria-hidden="true"><g id="faces">
+  <g transform="translate(0 0)">
+        <rect width="64" height="64" fill="#2A354D"/>
+        <circle cx="48" cy="14" r="18" fill="#FFB562" opacity="0.14"/>
+        <path d="M11 64c2-12 10-18 21-18s19 6 21 18Z" fill="#1C212C"/>
+        <path d="M23 48c3 5 15 5 18 0l2 16H21Z" fill="#293040"/>
+        <path d="M26 48v10M38 48v10" stroke="#FFB562" stroke-width="1.5" stroke-linecap="round" opacity="0.7"/>
+        <rect x="27" y="39" width="10" height="9" rx="4" fill="#DFAA88"/>
+        <ellipse cx="32" cy="31" rx="12.5" ry="13.5" fill="#EBB998"/>
+        <circle cx="19.5" cy="31.5" r="2.7" fill="#DFAA88"/>
+        <circle cx="44.5" cy="31.5" r="2.7" fill="#DFAA88"/>
+        <path d="M18 30c-1-10 5-17 15-17 9 0 14 5 14 14-2-4-5-6-9-6-4 0-8 2-12 1-4-1-6 3-8 8Z" fill="#6E3F2B"/>
+        <path d="M21 18c4-5 12-6 18-3 4 2 7 6 7 11-3-5-8-6-13-5-5 1-9-1-12-3Z" fill="#8A5138"/>
+        <circle cx="26.5" cy="31" r="4.6" fill="rgba(255,255,255,0.08)" stroke="#3D261C" stroke-width="1.8"/>
+        <circle cx="37.5" cy="31" r="4.6" fill="rgba(255,255,255,0.08)" stroke="#3D261C" stroke-width="1.8"/>
+        <path d="M31.1 31h1.8" stroke="#3D261C" stroke-width="1.7"/>
+        <circle cx="26.5" cy="31.2" r="1.4" fill="#211915"/>
+        <circle cx="37.5" cy="31.2" r="1.4" fill="#211915"/>
+        <path d="M29 37.8c1.9 1.6 4.1 1.6 6 0" fill="none" stroke="#8C543E" stroke-width="1.6" stroke-linecap="round"/>
+
+  </g>
+  <g transform="translate(64 0)">
+        <rect width="64" height="64" fill="#1E3B36"/>
+        <circle cx="16" cy="14" r="20" fill="#4DD48A" opacity="0.14"/>
+        <path d="M15 30c0-11 7-18 17-18s17 7 17 18c0 9-2 15-6 18H21c-4-3-6-9-6-18Z" fill="#231B20"/>
+        <path d="M16 32v-3a16 16 0 0 1 32 0v3" fill="none" stroke="#E5A254" stroke-width="3.2" stroke-linecap="round"/>
+        <path d="M12 64c2-11 9-17 20-17s18 6 20 17Z" fill="#2A4D46"/>
+        <path d="M25 47c3 4 11 4 14 0" fill="none" stroke="#4DD48A" stroke-width="1.6" opacity="0.5"/>
+        <rect x="27.5" y="39" width="9" height="9" rx="4" fill="#C98D6B"/>
+        <ellipse cx="32" cy="31.5" rx="11.8" ry="12.8" fill="#D99E7B"/>
+        <path d="M19 29c1-9 7-14 14-14 7 0 12 4 12 13-3-4-8-6-14-5-5 1-9 3-12 6Z" fill="#2A1F24"/>
+        <path d="M25 17c5-2 11-1 15 3" fill="none" stroke="#A65A3E" stroke-width="2" stroke-linecap="round" opacity="0.75"/>
+        <rect x="14" y="26.5" width="5.2" height="11.5" rx="2.6" fill="#262A33" stroke="#FFB562" stroke-width="1.1"/>
+        <rect x="44.8" y="26.5" width="5.2" height="11.5" rx="2.6" fill="#262A33" stroke="#FFB562" stroke-width="1.1"/>
+        <circle cx="27.2" cy="31.5" r="1.5" fill="#1E1719"/>
+        <circle cx="36.8" cy="31.5" r="1.5" fill="#1E1719"/>
+        <path d="M24.8 27.6c1.5-.8 3.2-.8 4.6-.1M34.6 27.5c1.4-.7 3.1-.7 4.6.1" fill="none" stroke="#2A1F24" stroke-width="1.4" stroke-linecap="round"/>
+        <path d="M28.2 37.2c2.2 2.1 5.4 2.1 7.6 0" fill="none" stroke="#7A4432" stroke-width="1.7" stroke-linecap="round"/>
+
+  </g>
+  <g transform="translate(128 0)">
+        <rect width="64" height="64" fill="#3B2A38"/>
+        <circle cx="48" cy="48" r="20" fill="#F28B50" opacity="0.12"/>
+        <path d="M11 64c2-11 10-17 21-17s19 6 21 17Z" fill="#B87D3B"/>
+        <path d="M24 47h16v6c-4 3-12 3-16 0Z" fill="#9A652D"/>
+        <rect x="27" y="39" width="10" height="9" rx="4" fill="#8D5A43"/>
+        <ellipse cx="32" cy="31.5" rx="12.2" ry="13" fill="#9E684E"/>
+        <circle cx="19.6" cy="32" r="2.6" fill="#8D5A43"/>
+        <circle cx="44.4" cy="32" r="2.6" fill="#8D5A43"/>
+        <circle cx="19.2" cy="34.4" r="1.2" fill="#E3E6EC"/>
+        <path d="M19 28c-1-7 3-13 9-15 3-1 8-1 11 1 5 2 7 7 6 14-2-4-6-6-13-6s-11 2-13 6Z" fill="#1D181B"/>
+        <circle cx="24" cy="18" r="4" fill="#1D181B"/>
+        <circle cx="31" cy="15.5" r="4.5" fill="#1D181B"/>
+        <circle cx="38.5" cy="17.5" r="4.2" fill="#1D181B"/>
+        <circle cx="43" cy="22" r="3.4" fill="#1D181B"/>
+        <path d="M24.8 28.4h4.2M35 28.4h4.2" stroke="#1D181B" stroke-width="1.6" stroke-linecap="round"/>
+        <circle cx="26.9" cy="31.8" r="1.45" fill="#181213"/>
+        <circle cx="37.1" cy="31.8" r="1.45" fill="#181213"/>
+        <path d="M29.2 38.1c1.8.8 3.8.8 5.6 0" fill="none" stroke="#5D3626" stroke-width="1.6" stroke-linecap="round"/>
+
+  </g>
+  <g transform="translate(192 0)">
+        <rect width="64" height="64" fill="#363229"/>
+        <circle cx="18" cy="16" r="18" fill="#FFB562" opacity="0.14"/>
+        <path d="M12 64c2-11 9-17 20-17s18 6 20 17Z" fill="#D5CEC2"/>
+        <path d="M24 47c3 4.5 13 4.5 16 0" fill="none" stroke="#A9A091" stroke-width="2"/>
+        <rect x="27.5" y="39.5" width="9" height="8.5" rx="4" fill="#DFB092"/>
+        <ellipse cx="32" cy="32.5" rx="11.8" ry="12.5" fill="#F0C4A8"/>
+        <path d="M20 27c2 3 6 4 12 2 5-1.5 9-1 12 1v-7H20Z" fill="#A68251"/>
+        <path d="M18.5 25c1-10 6.5-15 13.5-15s12.5 5 13.5 15Z" fill="#3B5257"/>
+        <rect x="17" y="22.5" width="30" height="6.2" rx="3.1" fill="#49656B"/>
+        <path d="M23 23v5M29 23v5M35 23v5M41 23v5" stroke="#364C51" stroke-width="1.2"/>
+        <circle cx="27.2" cy="32.6" r="1.45" fill="#231C18"/>
+        <circle cx="36.8" cy="32.6" r="1.45" fill="#231C18"/>
+        <circle cx="24" cy="35.6" r="2.1" fill="#E39784" opacity="0.35"/>
+        <circle cx="40" cy="35.6" r="2.1" fill="#E39784" opacity="0.35"/>
+        <path d="M28.6 38.2c2 1.8 4.8 1.8 6.8 0" fill="none" stroke="#8F5D46" stroke-width="1.6" stroke-linecap="round"/>
+
+  </g>
+</g><defs><linearGradient id="wd-mist" x2="0" y2="1"><stop stop-color="#527fac"/><stop offset=".58" stop-color="#a7dacf"/><stop offset="1" stop-color="#387e82"/></linearGradient>
+<linearGradient id="wd-ice" x2="0" y2="1"><stop stop-color="#e0f6e8"/><stop offset="1" stop-color="#527c96"/></linearGradient>
+<path id="wd-fir" d="M0 0L-3 10H-1L-5 18H-2L-7 26H7L2 18H5L1 10H3Z"/>
+</defs>
+<symbol id="wd-lake" viewBox="0 0 320 180" preserveAspectRatio="xMidYMid slice">
+<path fill="url(#wd-mist)" d="M0 0h320v180H0z"/>
+<circle cx="92" cy="68" r="26" fill="#ffffdf" opacity=".8"/>
+<path fill="#cedce0" opacity=".7" d="M23 60h63l-33-4-7 1-12-2zM152 32h113l-22-3-31 1-7-3-36 3z"/>
+<path fill="#709eac" d="m0 87 54-28 55 31 44-14 40 14 48-38 30 18 49-11v66H0z"/>
+<path fill="url(#wd-ice)" d="m45 118 76-47 15 3 42-38 24 31 11-6 69 57z"/>
+<path fill="#3c6684" d="m178 36 24 31 11-6 69 57h-86l-17-35-16 7 15-31-7 2z"/>
+<path fill="#edf7eb" d="m153 59 25-23 23 30-16-9 5 12-14-17-9 12 1-8z"/>
+<path fill="#244f66" d="M0 61q34 3 68 33l63 26H0zm320 5-51 9-27 21-69 24h147z"/>
+<path fill="#5aafb4" d="M0 115h320v65H0z"/>
+<path fill="#adddd6" d="M12 116h274l-106 3-99-1zm117 6h55l-25 2h-49zm38 5h35l-23 1zm-68 5h67l-62 2zm55 9h43l-28 2zm-15 9h20l-5 2z"/>
+<g fill="#153d48"><path d="M0 73l41 18 24 23 49 9H0zm320-1-18 17-44 26-44 5h106z"/>
+<use href="#wd-fir" transform="translate(2 119) scale(1.47) translate(0 -26)"/><use href="#wd-fir" transform="translate(14 119) scale(1.04) translate(0 -26)"/><use href="#wd-fir" transform="translate(24 119) scale(0.77) translate(0 -26)"/><use href="#wd-fir" transform="translate(35 119) scale(0.64) translate(0 -26)"/><use href="#wd-fir" transform="translate(46 119) scale(0.62) translate(0 -26)"/><use href="#wd-fir" transform="translate(57 119) scale(0.65) translate(0 -26)"/><use href="#wd-fir" transform="translate(63 119) scale(0.72) translate(0 -26)"/><use href="#wd-fir" transform="translate(74 119) scale(0.65) translate(0 -26)"/><use href="#wd-fir" transform="translate(85 119) scale(0.49) translate(0 -26)"/><use href="#wd-fir" transform="translate(97 119) scale(0.27) translate(0 -26)"/><use href="#wd-fir" transform="translate(225 119) scale(0.28) translate(0 -26)"/><use href="#wd-fir" transform="translate(238 119) scale(0.41) translate(0 -26)"/><use href="#wd-fir" transform="translate(251 119) scale(0.47) translate(0 -26)"/><use href="#wd-fir" transform="translate(260 119) scale(0.46) translate(0 -26)"/><use href="#wd-fir" transform="translate(271 119) scale(0.52) translate(0 -26)"/><use href="#wd-fir" transform="translate(282 119) scale(0.69) translate(0 -26)"/><use href="#wd-fir" transform="translate(296 119) scale(1.02) translate(0 -26)"/><use href="#wd-fir" transform="translate(310 119) scale(1.46) translate(0 -26)"/><use href="#wd-fir" transform="translate(318 119) scale(1.85) translate(0 -26)"/></g>
+<path fill="#0c2537" d="M0 124l30 19 44 12 60 25H0zm320 8-61 20-26 19-44 9h131z"/>
+<path fill="#e1ae6a" d="M163 127h18l-3 3h-11z"/><path fill="#fff2ca" d="M173 113v13h-9z"/>
+</symbol></svg><section><h2>W94 · Reading chat under a stream</h2><p>Same 320 × 568 phone, same call. Compare how much of the conversation stays visible.</p><div class="row">
+<article><h3>Before · Current layout</h3><div class="ui phone"><div class="hd flex"><svg class="i" aria-hidden="true"><use href="#i-left"/></svg><svg class="i" aria-hidden="true"><use href="#i-vol"/></svg> Lounge <small class="muted">4 in voice</small><span class="end"><svg class="i" aria-hidden="true"><use href="#i-chat"/></svg></span><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></div><div class="pic"><svg class="art"><use href="#wd-lake" width="100%" height="100%"/></svg><div class="flex ov"><span class="live">LIVE</span><span class="glass">Mara</span><span class="glass end">720p60</span></div><div class="flex ov br"><span class="glass"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg> Stop watching</span><span class="glass end"><svg class="i" aria-hidden="true"><use href="#i-vol"/></svg></span><span class="glass"><svg class="i" aria-hidden="true"><use href="#i-max"/></svg></span></div></div><div class="people flex"><div><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg>Mara</div><div><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg>Ari</div><div><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg>Noor</div><div><svg class="av " viewBox="192 0 64 64"><use href="#faces"/></svg>You</div></div><div class="dock flex"><span class=""><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-head"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-share"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></span><span class="leave"><svg class="i" aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div><div class="feed"><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:00</time><br>Meet by the dock?</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:01</time><br>On my way</div></div><div class="msg"><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg><div><b>Noor</b><time>18:02</time><br>I see the boat</div></div><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:03</time><br>Which way now?</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:04</time><br>Left at the lake</div></div><div class="msg"><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg><div><b>Noor</b><time>18:05</time><br>Wait for the others</div></div><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:06</time><br>I’m just behind you</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:07</time><br>Ready when you are</div></div></div><div class="compose "><div class="box"><div>Message Lounge</div><div><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><svg class="i" aria-hidden="true"><use href="#i-smile"/></svg><strong>GIF</strong><span class="end send"><svg class="i" aria-hidden="true"><use href="#i-send"/></svg></span></div></div></div></div><p>One message barely fits.</p></article>
+<article><h3>A · One-line composer<em>Selected</em></h3><div class="ui phone"><div class="hd flex"><svg class="i" aria-hidden="true"><use href="#i-left"/></svg><svg class="i" aria-hidden="true"><use href="#i-vol"/></svg> Lounge <small class="muted">4 in voice</small><span class="end"><svg class="i" aria-hidden="true"><use href="#i-chat"/></svg></span><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></div><div class="pic"><svg class="art"><use href="#wd-lake" width="100%" height="100%"/></svg><div class="flex ov"><span class="live">LIVE</span><span class="glass">Mara</span><span class="glass end">720p60</span></div><div class="flex ov br"><span class="glass"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg> Stop watching</span><span class="glass end"><svg class="i" aria-hidden="true"><use href="#i-vol"/></svg></span><span class="glass"><svg class="i" aria-hidden="true"><use href="#i-max"/></svg></span></div></div><div class="people flex"><div><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg>Mara</div><div><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg>Ari</div><div><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg>Noor</div><div><svg class="av " viewBox="192 0 64 64"><use href="#faces"/></svg>You</div></div><div class="dock flex"><span class=""><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-head"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-share"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></span><span class="leave"><svg class="i" aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div><div class="feed"><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:00</time><br>Meet by the dock?</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:01</time><br>On my way</div></div><div class="msg"><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg><div><b>Noor</b><time>18:02</time><br>I see the boat</div></div><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:03</time><br>Which way now?</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:04</time><br>Left at the lake</div></div><div class="msg"><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg><div><b>Noor</b><time>18:05</time><br>Wait for the others</div></div><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:06</time><br>I’m just behind you</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:07</time><br>Ready when you are</div></div></div><div class="compose short"><div class="box"><div><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Message Lounge<span class="end send"><svg class="i" aria-hidden="true"><use href="#i-send"/></svg></span></div></div></div></div><p>Keep people visible. Tap + for extras.</p></article>
+<article><h3>B · Fold people into the header</h3><div class="ui phone"><div class="hd flex"><svg class="i" aria-hidden="true"><use href="#i-left"/></svg><svg class="i" aria-hidden="true"><use href="#i-vol"/></svg> Lounge <small class="gold">4 in voice ▾</small><span class="end"><svg class="i" aria-hidden="true"><use href="#i-chat"/></svg></span><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></div><div class="pic"><svg class="art"><use href="#wd-lake" width="100%" height="100%"/></svg><div class="flex ov"><span class="live">LIVE</span><span class="glass">Mara</span><span class="glass end">720p60</span></div><div class="flex ov br"><span class="glass"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg> Stop watching</span><span class="glass end"><svg class="i" aria-hidden="true"><use href="#i-vol"/></svg></span><span class="glass"><svg class="i" aria-hidden="true"><use href="#i-max"/></svg></span></div></div><div class="dock flex"><span class=""><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-head"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-share"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></span><span class="leave"><svg class="i" aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div><div class="feed"><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:00</time><br>Meet by the dock?</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:01</time><br>On my way</div></div><div class="msg"><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg><div><b>Noor</b><time>18:02</time><br>I see the boat</div></div><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:03</time><br>Which way now?</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:04</time><br>Left at the lake</div></div><div class="msg"><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg><div><b>Noor</b><time>18:05</time><br>Wait for the others</div></div><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:06</time><br>I’m just behind you</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:07</time><br>Ready when you are</div></div></div><div class="compose "><div class="box"><div>Message Lounge</div><div><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><svg class="i" aria-hidden="true"><use href="#i-smile"/></svg><strong>GIF</strong><span class="end send"><svg class="i" aria-hidden="true"><use href="#i-send"/></svg></span></div></div></div></div><p>More chat, but you lose the speaker ring.</p></article>
+<article><h3>C · Open chat as a sheet</h3><div class="ui phone"><div class="hd flex"><svg class="i" aria-hidden="true"><use href="#i-left"/></svg><svg class="i" aria-hidden="true"><use href="#i-vol"/></svg> Lounge <small class="muted">4 in voice</small><span class="end"><svg class="i" aria-hidden="true"><use href="#i-chat"/></svg></span><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></div><div class="pic"><svg class="art"><use href="#wd-lake" width="100%" height="100%"/></svg><div class="flex ov"><span class="live">LIVE</span><span class="glass">Mara</span><span class="glass end">720p60</span></div><div class="flex ov br"><span class="glass"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg> Stop watching</span><span class="glass end"><svg class="i" aria-hidden="true"><use href="#i-vol"/></svg></span><span class="glass"><svg class="i" aria-hidden="true"><use href="#i-max"/></svg></span></div></div><div class="people flex"><div><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg>Mara</div><div><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg>Ari</div><div><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg>Noor</div><div><svg class="av " viewBox="192 0 64 64"><use href="#faces"/></svg>You</div></div><div class="dock flex"><span class=""><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-head"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-share"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-music"/></svg></span><span class=""><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></span><span class="leave"><svg class="i" aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div><div class="sheet"><div class="hd flex">Lounge chat<span class="end"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></span></div><div class="feed"><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:00</time><br>Meet by the dock?</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:01</time><br>On my way</div></div><div class="msg"><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg><div><b>Noor</b><time>18:02</time><br>I see the boat</div></div><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:03</time><br>Which way now?</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:04</time><br>Left at the lake</div></div><div class="msg"><svg class="av " viewBox="128 0 64 64"><use href="#faces"/></svg><div><b>Noor</b><time>18:05</time><br>Wait for the others</div></div><div class="msg"><svg class="av " viewBox="0 0 64 64"><use href="#faces"/></svg><div><b>Mara</b><time>18:06</time><br>I’m just behind you</div></div><div class="msg"><svg class="av talk" viewBox="64 0 64 64"><use href="#faces"/></svg><div><b>Ari</b><time>18:07</time><br>Ready when you are</div></div></div><div class="compose "><div class="box"><div>Message Lounge</div><div><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><svg class="i" aria-hidden="true"><use href="#i-smile"/></svg><strong>GIF</strong><span class="end send"><svg class="i" aria-hidden="true"><use href="#i-send"/></svg></span></div></div></div></div></div><p>More history. A tap opens it over the video.</p></article></div></section></html>

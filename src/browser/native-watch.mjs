@@ -52,7 +52,7 @@ export function panelLayout(video) {
   }
   if (r <= x || b <= y) return null;
   const holes = [];
-  const overlays = document.querySelectorAll('dialog[open], :popover-open, [role="menu"], [role="dialog"], .stream-toast, .tooltip, .context-menu, .sharing-menu, .stream-sheet, #settings-toast, .drawer, [role="alert"]');
+  const overlays = document.querySelectorAll('dialog[open], :popover-open, [role="menu"], [role="dialog"], .stream-toast, .tooltip, .context-menu, .sharing-menu, .stream-sheet, #settings-toast, .drawer, .chat-panel, [role="alert"]');
   for (const item of new Set([...(fullscreen === video || !picture ? [] : picture.children),...overlays])) {
     if (item === video || item.contains(video) || !visible(item)) continue;
     if (item.matches('dialog:modal')) return null;

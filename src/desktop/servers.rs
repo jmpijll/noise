@@ -37,6 +37,9 @@ pub struct Server {
     pub origin: String,
     pub dms: u32,
     pub mentions: u32,
+    unread: bool,
+    mic_on: bool,
+    browser_share: bool,
     /// The page's call while connected: (muted, deafened).
     pub call: Option<(bool, bool)>,
     /// Asked to leave its call (voice moved on): until it has, its reports
@@ -92,7 +95,10 @@ impl Servers {
         }
         self.next_id += 1;
         let id = self.next_id;
-        self.open.push(Server { id, url: without_fragment(url).to_owned(), origin, dms: 0, mentions: 0, call: None, leaving: false });
+        self.open.push(Server {
+            id, url: without_fragment(url).to_owned(), origin, dms: 0, mentions: 0, unread: false,
+            call: None, mic_on: false, browser_share: false, leaving: false,
+        });
         self.shown = id;
         steps.push(Step::Create { id, url: url.to_owned() });
         steps.push(Step::Show(id));
@@ -132,6 +138,34 @@ impl Servers {
     /// Page `id`'s document went (a navigation or reload): its call with it.
     pub fn navigated(&mut self, id: u64) {
         self.report_call(id, None);
+        self.report_unread(id, 0, 0, false);
+        self.report_browser_share(id, false);
+    }
+
+    pub fn report_voice(&mut self, id: u64, call: Option<(bool, bool)>, mic_on: bool) -> Vec<Step> {
+        let steps = self.report_call(id, call);
+        if let Some(server) = self.open.iter_mut().find(|s| s.id == id) {
+            server.mic_on = mic_on && call == Some((false, false));
+        }
+        steps
+    }
+
+    pub fn mic_on(&self) -> bool {
+        self.voice.and_then(|id| self.get(id)).is_some_and(|s| s.mic_on)
+    }
+
+    pub fn has_unread(&self) -> bool {
+        self.open.iter().any(|s| s.unread || s.dms > 0 || s.mentions > 0)
+    }
+
+    pub fn report_browser_share(&mut self, id: u64, active: bool) {
+        if let Some(server) = self.open.iter_mut().find(|s| s.id == id) {
+            server.browser_share = active;
+        }
+    }
+
+    pub fn browser_share(&self) -> Option<u64> {
+        self.open.iter().rev().find(|s| s.browser_share).map(|s| s.id)
     }
 
     /// Page `id` reports its call: `Some((muted, deafened))` while connected.
@@ -158,10 +192,10 @@ impl Servers {
     }
 
     /// Page `id`'s unread counts; whether they changed.
-    pub fn report_unread(&mut self, id: u64, dms: u32, mentions: u32) -> bool {
+    pub fn report_unread(&mut self, id: u64, dms: u32, mentions: u32, unread: bool) -> bool {
         match self.open.iter_mut().find(|s| s.id == id) {
-            Some(s) if (s.dms, s.mentions) != (dms, mentions) => {
-                (s.dms, s.mentions) = (dms, mentions);
+            Some(s) if (s.dms, s.mentions, s.unread) != (dms, mentions, unread) => {
+                (s.dms, s.mentions, s.unread) = (dms, mentions, unread);
                 true
             }
             _ => false,
@@ -227,7 +261,7 @@ impl Servers {
                         "url": s.url,
                         "shown": s.id == self.shown,
                         "voice": Some(s.id) == self.voice,
-                        "sharing": Some(s.id) == self.sharing,
+                        "sharing": s.browser_share || Some(s.id) == self.sharing,
                         "dms": s.dms,
                         "mentions": s.mentions,
                     })
@@ -277,8 +311,8 @@ mod tests {
     fn adding_a_server_keeps_the_current_one_open_and_online() {
         let mut s = Servers::default();
         assert_eq!(s.open(A), vec![Step::Create { id: 1, url: A.into() }, Step::Show(1)]);
-        assert!(s.report_unread(1, 0, 2));
-        assert!(!s.report_unread(1, 0, 2), "unchanged");
+        assert!(s.report_unread(1, 0, 2, true));
+        assert!(!s.report_unread(1, 0, 2, true), "unchanged");
         // Add server: the launcher is shown, A stays open.
         assert_eq!(s.show(LAUNCHER), vec![Step::Show(LAUNCHER)]);
         assert_eq!(s.target(), LAUNCHER);

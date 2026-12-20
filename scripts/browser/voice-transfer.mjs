@@ -217,7 +217,8 @@ try {
     const hints = "Array.from(document.querySelectorAll('.join-options kbd, .join-actions kbd')).filter(k=>k.offsetWidth).length";
     assert.equal(await b.evaluate(hints), 0);
     await b.evaluate("document.body.dataset.shortcutHints='on'");
-    assert.ok(await b.evaluate(hints) >= 5);
+    // V05 moved Check devices out of the mutually exclusive join modes.
+    assert.deepEqual(await b.evaluate("Array.from(document.querySelectorAll('.join-options kbd, .join-actions kbd')).filter(k=>k.offsetWidth).map(k=>k.textContent)"), ['1','2','Esc','Enter']);
     await b.evaluate("document.body.dataset.shortcutHints='off'");
     assert.equal(await b.evaluate(hints), 0);
     if (listen) await click(b, '.join-options [data-option="2"]');
@@ -318,6 +319,7 @@ try {
     window.nextBuild = document.querySelector('meta[name=noise-build]').content;
     window.nextWindows = '2.0.0-rc.12';
     window.installs = [];
+    window.__noiseDesktop.checkUpdates = async () => ({ source:'github', latest:window.nextWindows, canInstall:true });
     window.__noiseDesktop.prepareUpdate = async v => {
       if (!window.approve) return false;
       if (window.stall) await new Promise(resolve => { window.complete = resolve; });
@@ -339,12 +341,20 @@ try {
       return { modal: dialog.matches(':modal'), blur: getComputedStyle(dialog,'::backdrop').backdropFilter,
         centered: Math.abs(r.left+r.right-innerWidth)<2 && Math.abs(r.top+r.bottom-innerHeight)<2,
         fits: r.left>=0 && r.top>=0 && dialog.scrollWidth<=dialog.clientWidth && dialog.scrollHeight<=dialog.clientHeight,
-        skip: document.querySelector('#update-later').textContent };
+        later: document.querySelector('#update-later').textContent, skip: document.querySelector('#update-skip').textContent };
     })()`);
-    assert.ok(card.modal && card.centered && card.fits && card.blur.includes('blur(') && card.skip === 'Skip', JSON.stringify(card));
+    assert.ok(card.modal && card.centered && card.fits && card.blur.includes('blur(') && card.later === 'Later' && card.skip === 'Skip this version', JSON.stringify(card));
   }
   for (const type of ['keyDown','keyUp']) await a.send('Input.dispatchKeyEvent', {type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
-  await waitFor(a,'Escape skips update', "!document.querySelector('#update-banner').open");
+  await waitFor(a,'Escape defers update', "!document.querySelector('#update-banner').open");
+  assert.equal(await a.evaluate("localStorage.getItem('noise.update.skippedWindows.v1')"), null);
+  assert.equal(await a.evaluate("document.querySelector('[data-page=desktop] .update-dot').hidden"), false);
+  await click(a, '#open-settings');
+  await click(a, '[data-page=desktop]');
+  await click(a, '[data-settings=desktop] .review-update');
+  await click(a, '#update-skip');
+  assert.equal(await a.evaluate("localStorage.getItem('noise.update.skippedWindows.v1')"), '2.0.0-rc.12');
+  await click(a, '#settings-close');
   await a.evaluate("window.checkedVersion=false; window.dispatchEvent(new Event('online')); void 0");
   await waitFor(a,'skipped version checked', 'window.checkedVersion');
   assert.equal(await a.evaluate(showing('windows')),false);

@@ -365,6 +365,19 @@ test('registry: stored bindings are repaired on load', () => {
   assert.deepEqual(JSON.parse(store.get('noise.keybinds.v1')), { palette: 'Mod+Shift+M', mute: '', 'unread-next': 'Mod+Alt+@' }, 'the repair is saved');
 });
 
+test('undo restores the complete reset including intentionally unbound keys, preserving newer edits', () => {
+  const before = store.get('noise.keybinds.v1');
+  const undo = Keys.resetAll();
+  assert.equal(Keys.binding('mute'), 'Mod+Shift+M');
+  assert.equal(undo(), true);
+  assert.equal(store.get('noise.keybinds.v1'), before);
+  assert.equal(Keys.binding('mute'), '');
+  const stale = Keys.resetAll();
+  Keys.setBinding('ptt', 'G');
+  assert.equal(stale(), false);
+  assert.equal(Keys.binding('ptt'), 'G');
+});
+
 test('registry: no two actions ever share a key', () => {
   Keys.resetAll();
   assert.deepEqual(Keys.duplicates(), [], 'the defaults are unique');

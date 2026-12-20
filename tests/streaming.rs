@@ -741,6 +741,36 @@ async fn streaming_flag_off_is_stock() -> Result<()> {
 // ---------- Presence ----------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voice_and_share_use_one_room_while_watching_is_independent() -> Result<()> {
+    bounded(async {
+        let rig = Rig::new().await?;
+        let other = rig.voice_room("Studio").await?;
+        let (sender, member) = rig.member("Sender").await?;
+        let (friend, _) = rig.member("Friend").await?;
+        let _source = rig.publish(&friend, other, 11, 12_000).await?;
+        let _watch = rig.watch(&sender, other, &[11]).await?;
+        let broadcast = rig.publish(&sender, VOICE, 21, 12_000).await?;
+        let conflict = "conflict:voice_share_channel";
+        denied(&rig.join(&sender, other, video(31)).await?, conflict);
+        let join = json!({"op":"online_members","client_id":"web","voice_channel":other,"takeover":true});
+        denied(&rig.call(&sender, "account", join).await?, conflict);
+        rig.heartbeat(&sender, "web", Some(VOICE)).await?;
+        let moved = rig.owner("account", json!({
+            "op":"move_voice_member", "member_id":member, "channel_id":other
+        })).await?;
+        assert_eq!(moved["moved"], true);
+        timeout(WAIT, broadcast.conn.closed()).await?;
+        // A listener has no live microphone but still has a voice lease.
+        denied(&rig.join(&sender, VOICE, video(31)).await?, conflict);
+        let _same = rig.publish(&sender, other, 31, 12_000).await?;
+        rig.owner("account", json!({"op":"disconnect_voice", "member_id":member})).await?;
+        timeout(WAIT, _same.conn.closed()).await?;
+        assert_eq!(root(&rig.presence(&friend, other).await?, 11)["viewers"], 1);
+        Ok(())
+    }).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_quality_reports_are_bound_to_live_media_and_visible_only_in_owner_health() -> Result<()> {
     bounded(async {
         let rig = Rig::new().await?;

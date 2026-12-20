@@ -428,8 +428,7 @@ async function exerciseMedia(a, b, c) {
   assert.equal(await c.evaluate("document.querySelectorAll('.media-tile video').length"), 2);
   await c.evaluate("testMedia.denyMic = true");
   await click(c, '[data-action=join-from-watch]');
-  await click(c, '.join-options > :nth-child(3)');
-  await click(c, '.join-actions button:last-child');
+  await click(c, '[data-action=check-devices]');
   await click(c, '.join-prompt [data-action=test-mic]');
   await waitFor(c,'mic test reports denied input', "document.querySelector('.join-prompt .mic-test-status')?.dataset.state==='error' && document.querySelector('.join-prompt [role=meter]').hidden");
   await click(c, '.join-prompt [data-action=test-done]');

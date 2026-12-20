@@ -1,9 +1,10 @@
 import { nativeCodecs, startNativeView } from './native-watch.mjs';
+import { chooseReplacement, finishReplacement } from './stream-replacement.mjs';
 import { playChime, removeSurface, roomCues, cueEnabled, cueGroups } from './extras.mjs';
 import { icon, setIcon } from './icons.mjs';
 import { textElIf as node, placePopup, followViewport } from './dom.mjs';
 import { composing, desktopDedupe, inAppKey, isDesktopPttKey, label as shortcutLabel, matches as shortcutMatches, paintHints } from './shortcuts.mjs';
-import { recordReceiverSample, updateVideoPlayout, sendMetrics, senderConstraintText, toast } from './streaming.mjs';
+import { bindPlaybackControls, fitPlaybackControls, recordReceiverSample, updateVideoPlayout, sendMetrics, senderHealth, toast } from './streaming.mjs';
 import { STILL, formatDuration, publishStills, validStill } from './voice-preview.mjs';
 import { createGateClock, createVoiceNsNode, voiceNsSupported } from './voice-ns.mjs';
 
@@ -73,6 +74,7 @@ function mediaError(err) {
     NotReadableError: 'The browser could not open this microphone.',
     OverconstrainedError: 'This microphone is no longer available.',
     browser_media_disabled: 'The host has browser media turned off.',
+    'conflict:voice_share_channel': 'Stop sharing before joining a different call.',
     unsupported_codec: 'This stream uses a codec the browser and host cannot negotiate.',
     server_busy: 'The host is at its media connection limit.',
     track_busy: 'The microphone track is in use. Try joining again.',
@@ -251,7 +253,7 @@ export class Peer {
   // Startup errors reject; the caller decides whether to retry or fail.
   // Failures after startup (lost connection, unreachable media port) go
   // through the `failed` callback.
-  async start(entries, connected = () => {}) {
+  async start(entries, connected = () => {}, beforeOffer = null) {
     const { signal } = this.life;
     signal.throwIfAborted();
     const pc = this.pc = new RTCPeerConnection({ iceServers: [], bundlePolicy: 'max-bundle' });
@@ -321,6 +323,9 @@ export class Peer {
     if (this.voiceId) offer.voice_id = this.voiceId;
     const videoBitrate = entries.find((e) => e.track && e.map.kind === 'video')?.sendEncodings?.[0]?.maxBitrate;
     if (videoBitrate > 0) offer.video_target_kbps = Math.round(videoBitrate / 1000);
+    // Gathering candidates can outlast a room change. A publisher may
+    // need to revalidate the destination before any offer leaves the page.
+    beforeOffer?.();
     const answer = await this.store.host('rtc', offer);
     signal.throwIfAborted();
     this.watchId = answer?.watch_id;
@@ -1285,6 +1290,7 @@ export class RoomMedia {
       if (view.volume != null) continue;
       if (view.volSlider) {
         view.volSlider.value = String(pct);
+        view.volSlider.setAttribute('aria-valuetext', pct + '%');
         syncRangeFill(view.volSlider);
       }
       if (view.volReadout) view.volReadout.textContent = pct + '%';
@@ -1466,7 +1472,11 @@ export class RoomMedia {
     const shown = new Map([...raw].map(([id, on]) => [id, this.speakingShown(id, on)]));
     for (const el of els) {
       const on = !!shown.get(Number(el.dataset.memberId));
-      if (el.classList.contains('is-speaking') !== on) el.classList.toggle('is-speaking', on);
+      if (el.classList.contains('is-speaking') !== on) {
+        el.classList.toggle('is-speaking', on);
+        const open = el.querySelector('.occupant-open[data-name]');
+        if (open && !el.dataset.micState) open.setAttribute('aria-label', open.dataset.name + (on ? ', speaking' : '') + ', open profile');
+      }
     }
     this.updateGameOverlay?.();
   }
@@ -1770,13 +1780,14 @@ export class RoomMedia {
     // Focus only lays out what you watch: it never starts a stream (each
     // stream starts from its own Watch control).
     if (mode === 'stream') {
-      const tiles = [...this.activeViews(room.channel).map(v => v.figure), ...(this.senderTile?.isConnected ? [this.senderTile] : [])];
+      const tiles = [...this.activeViews(room.channel).map(v => v.figure), ...(this.senderTile?.parentElement === this.tiles ? [this.senderTile] : [])];
       if (!tiles.length) return;
       this.stageView = 'stream';
       // Focus with several streams: one leads (the one last picked, or the first).
       if (!tiles.includes(this.focusTile)) this.focusTile = tiles[0];
     } else {
-      this.stageView = 'grid';
+      // Equal and participant Grid have different one-stream fallbacks.
+      this.stageView = this.stage.dataset.streamCount === '2' ? 'equal' : 'grid';
       if (this.theater) this.setTheater(false);
     }
     this.drawStage();
@@ -1818,33 +1829,46 @@ export class RoomMedia {
       liveStreamCount: videos.length,
       hasPlayableStream: playable.length > 0,
       watchedNames: watched.map((v) => room.members.get(v.track.member_id) || 'Member'),
+      multiple: watched.length + Number(!!selfPreview) >= 2,
       // Streams at one size are the Grid of streams: Focus is one leading.
       isStreamFocus: (watched.length > 0 || selfPreview) && this.stageView !== 'grid' &&
         !(channel === this.selectedRoom && this.stage.classList.contains('stream-duo')),
-      hasWatched: watched.length > 0 || selfPreview,
+      hasWatched: watched.length > 0,
       isJoined: this.call?.channel === channel,
     };
   }
 
   memberVoiceInfo(memberId) {
     const isSelf = memberId === this.memberId;
+    let streamOnly = null;
     for (const room of this.rooms.values()) {
-      const inRoom = room.occupants.includes(memberId) ||
-        (isSelf && this.call?.channel === room.channel && this.call.connected);
-      if (!inRoom) continue;
-      const isStreaming = room.tracks.some((t) => t.kind === 'video' && t.rendition_of == null && t.member_id === memberId) ||
+      const local = isSelf && this.call?.channel === room.channel;
+      const joined = room.occupants.indexOf(memberId);
+      const published = room.tracks.some((t) => t.kind === 'video' && t.rendition_of == null && t.member_id === memberId);
+      if (joined < 0 && !(local && this.call.connected)) {
+        // Combined rosters on older hosts cannot distinguish a publisher
+        // from a caller. Prefer a confirmed call across partial room updates.
+        if (room.separateVoice && published) {
+          streamOnly = { channelId: room.channel, roomName: room.name, isStreaming: true, isStreamOnly: true };
+        }
+        continue;
+      }
+      const isStreaming = published ||
         (isSelf && this.screenShare?.active?.channel === room.channel && !!(this.screenShare.active.stream || this.screenShare.active.nativeReady));
       const hasMic = room.tracks.some((t) => t.kind === 'audio' && t.audio_kind === 'microphone' && t.member_id === memberId);
-      const joined = room.occupants.indexOf(memberId);
+      const state = room.preview?.members?.find(m => m.member_id === memberId);
+      const serverMuted = state?.server_muted === true || room.serverMuted?.includes(memberId) === true;
+      const isMuted = serverMuted || (local ? !!this.call.muted : state?.muted === true);
       return {
         channelId: room.channel,
         roomName: room.name,
         // The host lists occupants in join order; you sort last until listed.
         order: joined < 0 ? room.occupants.length : joined,
         isStreaming,
-        isDeafened: isSelf && !!this.deafened,
-        isMuted: isSelf ? !!(this.call?.muted || this.deafened) : room.preview?.members?.some(m => m.member_id === memberId && m.muted) === true,
-        isListening: isSelf ? !!this.call?.listening : !hasMic,
+        serverMuted, isMuted,
+        isDeafened: local && !!this.deafened,
+        isListening: local && !!this.call.listening,
+        micUnknown: !local && !hasMic && !serverMuted && typeof state?.muted !== 'boolean',
       };
     }
     if (isSelf && this.call) {
@@ -1853,11 +1877,11 @@ export class RoomMedia {
         roomName: this.call.name,
         isStreaming: this.screenShare?.active?.channel === this.call.channel && !!(this.screenShare.active.stream || this.screenShare.active.nativeReady),
         isDeafened: !!this.deafened,
-        isMuted: !!(this.call.muted || this.deafened),
+        isMuted: !!this.call.muted,
         isListening: !!this.call.listening,
       };
     }
-    return null;
+    return streamOnly;
   }
 
   cue(kind) {
@@ -1903,9 +1927,11 @@ export class RoomMedia {
       pipelineReports:presence.stream_quality_pipeline === true,
       gameReports:presence.stream_quality_game === true,
       preview: presence.voice_preview?.version === 1 ? presence.voice_preview : null, channel, name: room.name, tracks: presence.tracks || [], occupants: presence.voice_members ?? presence.members,
+      separateVoice: Array.isArray(presence.voice_members),
       soundboard: soundboardList(presence), members, controls, channelButton: group.querySelector('.voice-channel'),
       serverMuted: Array.isArray(presence.server_muted_members) ? presence.server_muted_members : [] };
     this.rooms.set(channel, catalog);
+    this.replacementChooser?.refresh();
     if (this.call?.channel === channel) {
       this.publishMuteState();
       this.reportDecoders(this.call);
@@ -1943,6 +1969,8 @@ export class RoomMedia {
     catalog.gameReports = presence.stream_quality_game === true;
     catalog.tracks = presence.tracks || [];
     catalog.occupants = presence.voice_members ?? presence.members;
+    catalog.separateVoice = Array.isArray(presence.voice_members);
+    catalog.serverMuted = Array.isArray(presence.server_muted_members) ? presence.server_muted_members : [];
     catalog.soundboard = soundboardList(presence);
     catalog.preview = presence.voice_preview?.version === 1 ? presence.voice_preview : null;
     const sidebar = catalog.channelButton?.closest('.live-room');
@@ -1952,8 +1980,6 @@ export class RoomMedia {
         const id = Number(el.dataset.memberId);
         const speaking = catalog.preview?.members?.some(m => m.member_id === id && m.speaking) === true;
         el.dataset.previewSpeaking = String(speaking);
-        const open = el.querySelector('.occupant-open[data-name]');
-        if (open && open.dataset.muted !== 'true') open.setAttribute('aria-label', open.dataset.name + (speaking ? ', speaking' : ''));
       }
     }
     catalog.members = members;
@@ -1964,6 +1990,7 @@ export class RoomMedia {
       if (this.call.connected) this.syncSoundboardBar();
     }
     catalog.unavailable = false;
+    this.replacementChooser?.refresh();
     for (const [key, view] of this.watching) {
       if (view.channel !== channel) continue;
       const live = catalog.tracks.find((t) => publicationKey(channel, t) === key);
@@ -2090,13 +2117,39 @@ export class RoomMedia {
     const local = own?.channel === room.channel && own.live && own.preview !== false && (own.stream || own.previewUrl || own.previewFrame) ? own : null;
     this.drawSender(local);
     this.reportDecoders(this.call);
-    const count = watched.length + (local ? 1 : 0);
-    if (local && !local.arranged) { local.arranged = true; if (watched.length) this.stageView = 'grid'; }
+    const stripPreview = !!local && watched.length === 2;
+    if (local && !local.arranged) {
+      local.arranged = true;
+      if (watched.length === 1) this.stageView = 'equal';
+    }
     // Two or more streams share the stage at one size (fitStreams) until
     // one is picked to lead (a click on it, or Focus): rc.8 owner feedback.
     // A phone keeps its pager, one stream a page.
-    const tiles = [...watched.map(v=>v.figure),...(local?[this.senderTile]:[])];
-    const chosen = this.stageView !== 'grid' && (document.body.dataset.layout === 'phone' || tiles.includes(this.focusTile));
+    const tiles = watched.map(v => v.figure);
+    if (local) {
+      const tile = this.senderTile;
+      tile.classList.toggle('media-tile', !stripPreview);
+      tile.classList.toggle('voice-participant', stripPreview);
+      if (stripPreview) {
+        tile.classList.remove('primary-stream');
+        tile.setAttribute('role','button');
+        tile.setAttribute('aria-haspopup','dialog');
+        tile.setAttribute('aria-label','You · Live · Sharing');
+        tile.dataset.memberId = String(this.memberId);
+      } else {
+        tile.removeAttribute('role');
+        tile.removeAttribute('aria-haspopup');
+        tile.querySelector('.nm')?.remove();
+        tile.querySelector('.tile-live-pill')?.remove();
+        tile.setAttribute('aria-label','Your stream');
+        delete tile.dataset.memberId;
+        if (tile.parentElement !== this.tiles) this.tiles.append(tile);
+        tiles.push(tile);
+      }
+    }
+    const count = tiles.length;
+    if (count < 2 && this.stageView === 'equal') this.stageView = 'stream';
+    const chosen = this.stageView === 'stream' && (document.body.dataset.layout === 'phone' || tiles.includes(this.focusTile));
     const duo = count >= 2 && !chosen;
     this.stage.classList.toggle('stream-duo',duo);
     if (duo && this.theater) this.setTheater(false);
@@ -2104,6 +2157,13 @@ export class RoomMedia {
     const focusStream = (count > 0 || !!ended) && (this.stageView !== 'grid' || duo || !!local);
     this.stage.classList.toggle('solo-focus',count >= 2 && chosen);
     const primary = tiles.includes(this.focusTile) ? this.focusTile : tiles[0];
+    // Keep reading and keyboard order in sync with the pictures. An atomic
+    // move preserves playback and iframe state where supported.
+    const first = chosen ? primary : tiles[0];
+    if (count === 2 && this.tiles.firstElementChild !== first) {
+      if (this.tiles.moveBefore) this.tiles.moveBefore(first, this.tiles.firstElementChild);
+      else this.tiles.insertBefore(first, this.tiles.firstElementChild);
+    }
     tiles.forEach(t=>t.classList.toggle('primary-stream',t===primary));
     this.stage.classList.toggle('is-stream-focus', focusStream);
     this.stage.classList.toggle('is-grid-mode', !focusStream);
@@ -2171,6 +2231,7 @@ export class RoomMedia {
     }
     if (joinFocus && !joinFocus.isConnected) this.joinArea.querySelector('[data-action=show-join]:not(:disabled)')?.focus({ preventScroll: true });
     const people = new Set(room.occupants);
+    if (stripPreview) people.add(this.memberId);
     if (joined && this.call.connected) people.add(this.memberId);
     for (const track of videos) people.add(track.member_id);
     const names = [...people].map(id => room.members.get(id) || 'Member');
@@ -2205,6 +2266,15 @@ export class RoomMedia {
       said.dataset.muted = String(muted);
       said.textContent = serverMuted ? ', muted by a moderator' : voiceStateText(muted, speaking);
       tag.append(said);
+      if (self && stripPreview) {
+        const tile = this.senderTile;
+        tile.classList.toggle('is-speaking', this.speakingShown(id, speaking));
+        tile.querySelector('.nm')?.remove();
+        tile.append(tag);
+        if (!tile.querySelector('.tile-live-pill')) tile.append(node('span', 'LIVE', 'tile-live-pill'));
+        cards.unshift(tile);
+        continue;
+      }
       card.append(tag);
       if (!self) {
         const tools = node('div', '', 'person-actions');
@@ -2269,7 +2339,14 @@ export class RoomMedia {
   // mobile.css). A column without room for one row of the smallest tiles
   // (a phone turned sideways) keeps the plain layout, unfitted.
   // Both layouts of the stage: the streams at one size, then the people.
-  fitStage() { this.fitStreams(); this.fitLead(); this.fitGrid(); }
+  fitStage() { this.fitStreams(); this.fitLead(); this.fitGrid(); this.schedulePlaybackFit(); }
+
+  schedulePlaybackFit() {
+    if (!this.playbackFrame && this.watching.size) this.playbackFrame = requestAnimationFrame(() => {
+      this.playbackFrame = 0;
+      fitPlaybackControls(this);
+    });
+  }
   // The lead of two streams (Focus) beside the other or above it, whichever
   // makes it larger (fitLead); the phone and narrow layouts keep their own.
   fitLead() {
@@ -2377,6 +2454,8 @@ export class RoomMedia {
 
   drawSender(active) {
     if (!active) {
+      this.senderResize?.disconnect();
+      this.senderResize = null;
       this.previewObserver?.disconnect();
       this.previewObserver = null;
       this.syncSenderPreview(null);
@@ -2403,10 +2482,20 @@ export class RoomMedia {
       const constraintEl = node('span','','glass sender-constraint');
       constraintEl.hidden = true;
       constraintWrap.append(constraintEl);
-      const quality = node('div','','ov br');
-      const chip = node('span','','glass mono sender-chip');
-      chip.append(node('i','','gd'),node('span','','sender-quality')); quality.append(chip);
-      pic.append(video,paused,who,constraintWrap,quality); tile.append(pic); this.tiles.append(tile);
+      const top = node('div','','sender-top');
+      const chip = button('', e => this.screenShare.activate(this.selectedRoom, e.currentTarget));
+      chip.className = 'sender-chip';
+      chip.setAttribute('aria-haspopup','dialog');
+      chip.setAttribute('aria-expanded','false');
+      const face = node('span','','glass mono');
+      face.append(node('i','','gd'),node('span','','sender-quality'),svgIcon('chart','xs'));
+      chip.append(face);
+      top.append(who,chip);
+      pic.append(video,paused,top,constraintWrap); tile.append(pic); this.tiles.append(tile);
+      if (globalThis.ResizeObserver) {
+        this.senderResize = new ResizeObserver(() => this.fitSender());
+        this.senderResize.observe(pic);
+      }
       this.bindFocusTile(tile);
       this.previewInView = !globalThis.IntersectionObserver;
       if (globalThis.IntersectionObserver) {
@@ -2424,23 +2513,36 @@ export class RoomMedia {
     const count = tile.querySelector('.sender-count');
     count.hidden = !Number.isInteger(active.viewers);
     if (!count.hidden) count.replaceChildren(svgIcon('eye','xs'),String(active.viewers));
-    tile.querySelector('.sender-quality').textContent = sendMetrics(active) || 'Measuring upload…';
-    const constraint = senderConstraintText(active);
+    const { details, readings, reason:constraint, idle, warn } = senderHealth(active);
+    this.senderReadings = readings;
+    this.fitSender();
     const constraintEl = tile.querySelector('.sender-constraint');
     if (constraintEl) {
       constraintEl.hidden = !constraint;
       if (constraintEl.textContent !== constraint) constraintEl.textContent = constraint;
     }
     const dot = tile.querySelector('.gd');
-    const sw = active.metrics?.hw === false;
-    dot.hidden = active.metrics?.hw == null && !constraint;
-    dot.classList.toggle('amber', sw || !!constraint);
+    dot.classList.toggle('neutral', idle);
+    dot.classList.toggle('amber', warn);
     const chip = tile.querySelector('.sender-chip');
+    chip.setAttribute('aria-label','Sharing and stream health · ' + details.replaceAll('\n', ' · '));
     if (chip) {
       const details = document.body?.dataset.shareDetails === 'on' ? active.diagnostics : null;
       const tip = [constraint, details].filter(Boolean).join('\n');
       if (tip && chip.title !== tip) chip.title = tip;
       else if (!tip && chip.title) chip.removeAttribute('title');
+    }
+  }
+
+  fitSender() {
+    const tile = this.senderTile;
+    if (!tile) return;
+    const reading = tile.querySelector('.sender-quality');
+    const name = tile.querySelector('.sender-name');
+    if (tile.isConnected) tile.toggleAttribute('data-short', tile.querySelector('.stream-picture').clientHeight < 96);
+    for (const text of this.senderReadings) {
+      reading.textContent = text;
+      if (!name.isConnected || name.clientWidth >= Math.min(44, name.scrollWidth)) break;
     }
   }
 
@@ -2478,10 +2580,19 @@ export class RoomMedia {
   }
 
   bindFocusTile(tile) {
-    tile.addEventListener('click',e=>{ if (!e.target.closest('button,input') && (this.stage.classList.contains('stream-duo') || this.stage.classList.contains('solo-focus'))) {
-      this.focusTile = tile; this.setStageView('stream');
-    }});
-    tile.addEventListener('keydown',e=>{ if(e.key==='Enter' && e.target===tile) tile.click(); });
+    tile.addEventListener('click',e=>{
+      if (tile === this.senderTile && tile.parentElement === this.participants) {
+        this.screenShare.activate(this.selectedRoom, tile);
+        return;
+      }
+      if (!e.target.closest('button,input,.stream-stats-overlay,.stream-volume') && (this.stage.classList.contains('stream-duo') || (this.stage.classList.contains('solo-focus') && !tile.classList.contains('primary-stream')))) {
+        this.focusTile = tile;
+        this.setStageView('stream');
+      }
+    });
+    tile.addEventListener('keydown',e=>{
+      if ((e.key === 'Enter' || e.key === ' ') && e.target === tile) { e.preventDefault(); tile.click(); }
+    });
   }
 
   // Watching while you are not in this room's call: the viewer bar replaces
@@ -2531,12 +2642,16 @@ export class RoomMedia {
     }
   }
 
-  startWatching(channel, track) {
+  chooseReplacement(channel, track, anchorButton) {
+    chooseReplacement(this, channel, track, anchorButton);
+  }
+
+  startWatching(channel, track, replacement = null) {
     if (track.member_id === this.memberId) return Promise.resolve(false);
     const origin = this.watchOrigin?.();
     if (this.selectedRoom !== channel) this.openRoom?.(channel);
     this.dismissJoin();
-    const pending = this.watch(channel, track);
+    const pending = this.watch(channel, track, replacement);
     const view = this.watching.get(publicationKey(channel, track));
     if (view) {
       view.origin ??= origin;
@@ -2717,6 +2832,7 @@ export class RoomMedia {
     if (call) this.paintStatus(call);
     if (
       this.stateBar.dataset.issue === issue &&
+      (issue !== 'listen' || this.stateBar.layout === document.body.dataset.layout) &&
       this.stateBar.call === call &&
       this.stateBar.attempt === call?.attempt &&
       this.stateBar.interrupted === interrupted &&
@@ -2729,17 +2845,18 @@ export class RoomMedia {
       return;
     }
     clearInterval(this.stateClock);
+    this.stateBar.layout = document.body.dataset.layout;
     this.stateBar.call = call;
     this.stateBar.attempt = call?.attempt;
     this.stateBar.interrupted = interrupted;
     this.stateBar.interruptedValidated = !!interrupted?.validated;
-    if (issue !== 'denied') { this.micToast?.remove(); if (call) call.denialToast = false; }
+    if (!call || call.micIssue !== 'denied') this.micToast?.remove();
     if (issue) this.stateBar.dataset.issue = issue;
     else delete this.stateBar.dataset.issue;
     this.stateBar.replaceChildren();
     this.stateBar.className = 'call-state';
     if (!issue) return;
-    const retry = () => this.capture(call);
+    const retry = () => issue === 'unplug' ? this.capture(call) : this.activateMic(call);
     const banner = (symbol, kind, title, text, ...buttons) => {
       this.stateBar.classList.add('banner', kind);
       const body = node('div', '', 't');
@@ -2796,33 +2913,66 @@ export class RoomMedia {
     }
     if (issue === 'listen') {
       this.stateBar.classList.add('st1', 'is-listening');
-      const turnOn = labelButton('Turn on microphone', 'mic', retry);
+      const turnOn = labelButton(this.stateBar.layout === 'phone' ? 'Turn on mic' : 'Turn on microphone', 'mic', retry);
+      turnOn.title = 'Turn on microphone';
+      turnOn.setAttribute('aria-label', turnOn.title);
       turnOn.classList.add('btn-accent');
       turnOn.dataset.action = 'turn-on-mic';
-      this.stateBar.append(svgIcon('micoff', 's'), node('b', 'Listening only'), node('span', call.name + ' · your mic is off', 'mono-sub'), turnOn);
+      const text = node('span', '', 'listener-text');
+      text.append(node('b', 'Listening only'), node('span', 'Your mic is off'));
+      this.stateBar.append(svgIcon('micoff', 's'), text, turnOn);
     } else if (issue === 'denied' || issue === 'device') {
-      // The mockup's own row under the banner, not inside it.
+      const denied = issue === 'denied';
       const box = node('div', '', 'banner err');
       const body = node('div', '', 't');
-      body.append(node('b', issue === 'denied' ? 'The browser blocked your microphone' : call.problem), document.createTextNode('You’re in ' + call.name + ', listening only.'));
+      body.append(node('b', denied ? 'The browser blocked your microphone' : call.problem),
+        document.createTextNode(denied ? 'Listening only. Your mic is off.' : 'Connect a mic or close other apps using it.'));
       box.append(svgIcon('micoff', 's'), body);
       this.stateBar.classList.add('has-banner');
       this.stateBar.append(box);
       const row = node('div', '', 'banner-actions');
-      const help = button('Open microphone help', () => {
-        if (!this.stateBar.querySelector('.mic-help')) this.stateBar.append(node('p', 'Allow microphone access in the browser’s site permissions, select an input in Voice settings, then try again.', 'mic-help'));
-      });
       const again = button('Try again', retry);
-      again.classList.add('ghost');
-      row.append(help, again);
+      again.dataset.action = 'retry-mic';
+      row.append(again);
       this.stateBar.append(row);
-      if (issue === 'denied' && !call.denialToast) {
-        call.denialToast = true;
-        this.micToast = toast('mic','Microphone blocked','Listening only in ' + call.name,'Help',()=>{
-          this.openRoom?.(call.channel);
-          const target = this.stateBar.querySelector('.banner-actions button');
-          target?.click(); target?.focus();
+      if (denied) {
+        const advice = node('p', 'Allow microphone access in your browser’s site permissions, then try again.', 'mic-help');
+        advice.id = 'call-mic-help';
+        const showHelp = (open) => {
+          call.showMicHelp = open;
+          advice.hidden = !open;
+          help.textContent = open ? 'Hide help' : 'Show help';
+          help.setAttribute('aria-expanded', String(open));
+        };
+        const help = button('', () => showHelp(advice.hidden));
+        help.dataset.action = 'mic-help';
+        help.setAttribute('aria-controls', advice.id);
+        showHelp(!!call.showMicHelp);
+        row.prepend(help);
+        this.stateBar.append(advice);
+      } else {
+        const select = node('select', '', 'retry-input');
+        select.setAttribute('aria-label', 'Microphone');
+        select.hidden = true;
+        const choose = button('Choose input', () => {
+          select.hidden = !select.hidden;
+          choose.setAttribute('aria-expanded', String(!select.hidden));
+          if (!select.hidden) select.focus();
         });
+        choose.hidden = true;
+        choose.setAttribute('aria-expanded','false');
+        row.prepend(choose);
+        this.stateBar.append(select);
+        select.onchange = () => { call.mic.value = select.value; };
+        navigator.mediaDevices?.enumerateDevices?.().then(devices => {
+          if (!select.isConnected) return;
+          const inputs = devices.filter(d => d.kind === 'audioinput' && d.deviceId && !['default','communications'].includes(d.deviceId));
+          const choices = inputs.filter(d => d.deviceId !== call.mic.value);
+          if (!choices.length || !call.mic.value && inputs.length < 2) return;
+          select.append(new Option('System default', ''), ...inputs.map((d,i) => new Option(d.label || 'Microphone ' + (i+1), d.deviceId)));
+          select.value = call.mic.value;
+          choose.hidden = false;
+        }).catch(() => {});
       }
     } else if (issue === 'unplug') {
       banner('micoff', 'warn', call.lostDevice + ' disconnected · mic off', 'People can’t hear you until you choose an input.');
@@ -2916,12 +3066,28 @@ export class RoomMedia {
     return ['noise.join', this.store.pin || location.host, this.memberId, channel].join('.');
   }
 
-  joinChoice(channel) {
+  // Only an explicit saved mic choice and the matching general preference
+  // authorize skipping the prompt. Transfers and rejoining have separate rules.
+  joinExplicit(channel) {
+    if (this.call?.channel === channel) return this.call.settled.promise;
+    if (this.joinBlocked?.(channel)) { this.showJoin(channel); return Promise.resolve(false); }
+    const saved = this.savedJoinChoice(channel);
+    const general = this.preferences?.joinMode;
+    const mode = saved === 'listen' || !saved && general === 'listen' ? 'listen'
+      : saved === 'mic' && general === 'mic' ? 'mic' : 'setup';
+    return this.join(channel, mode);
+  }
+
+  savedJoinChoice(channel) {
     try {
       const choice = localStorage.getItem(this.choiceKey(channel));
       if (choice === 'listen' || choice === 'mic') return choice;
     } catch {}
-    return this.preferences?.joinMode === 'listen' ? 'listen' : 'mic';
+    return null;
+  }
+
+  joinChoice(channel) {
+    return this.savedJoinChoice(channel) || (this.preferences?.joinMode === 'listen' ? 'listen' : 'mic');
   }
 
   dismissJoin(restore = false) {
@@ -2984,45 +3150,77 @@ export class RoomMedia {
     const choices = node('div', '', 'join-options');
     choices.setAttribute('role', 'radiogroup');
     choices.setAttribute('aria-labelledby', 'join-heading');
-    const labels = ['Join with microphone', 'Listen only', 'Check my devices first'];
-    const details = ['', 'Your mic stays off. Turn it on from the call any time.', 'Mic and speaker test, then join'];
+    const labels = ['Join with microphone', 'Listen only'];
+    const details = ['', 'Your mic stays off. Turn it on from the call any time.'];
+    const saved = this.savedJoinChoice(channel);
+    let choice, forgetting = false;
     const remember = node('input');
     remember.type = 'checkbox';
     const label = node('label', '', 'remember');
-    label.append(remember, 'Remember my choice for ' + room.name);
+    const summary = node('span');
+    const forget = button('Forget', () => {
+      forgetting = !forgetting;
+      updateMemory();
+    });
+    forget.classList.add('ghost');
+    forget.dataset.action = 'forget-voice';
+    forget.hidden = !saved;
+    label.append(remember, summary);
+    const memory = node('div', '', 'join-memory');
+    const storageError = node('span', '', 'join-storage-error');
+    storageError.setAttribute('role','alert');
+    memory.append(label, forget, storageError);
+    function updateMemory() {
+      const current = choice === 1 ? 'listen' : 'mic';
+      remember.hidden = forgetting || saved === current;
+      summary.textContent = forgetting ? 'Forget when I join' : !saved ? 'Remember my choice for ' + room.name
+        : saved === current ? 'Saved for this room' : 'Save “' + labels[choice] + '” instead';
+      forget.textContent = forgetting ? 'Undo' : 'Forget';
+    }
     const cancel = button('Cancel', () => this.dismissJoin(true));
     cancel.classList.add('ghost');
     cancel.append(node('kbd', 'Esc'));
     const test = node('div', '', 'join-test');
     const actions = node('div', '', 'join-actions');
+    const check = button('Check devices', () => {
+      const tester = createMicTester({
+        getDeviceId: () => this.preferences?.inputId || '',
+        signal: life.signal,
+      });
+      const back = button('Done', () => {
+        tester.stop();
+        test.replaceChildren();
+        choices.hidden = actions.hidden = check.hidden = false;
+        confirm.focus();
+      });
+      back.dataset.action = 'test-done';
+      test.append(node('b', labels[choice]), tester.element, button('Test speaker', () => playChime('join', true, this.outputId)), back);
+      choices.hidden = actions.hidden = check.hidden = true;
+      tester.toggle.focus();
+    });
+    check.dataset.action = 'check-devices';
+    const header = node('div', '', 'join-heading');
+    header.append(heading, check);
     const confirm = button('', () => {
-      if (choice === 2) {
-        const tester = createMicTester({
-          getDeviceId: () => this.preferences?.inputId || '',
-          onTestingChange: testing => { if (testing) back.focus(); },
-          signal: life.signal,
-        });
-        const back = button('Done', () => {
-          tester.stop();
-          test.replaceChildren();
-          choices.hidden = actions.hidden = false;
-          select(previous);
-          confirm.focus();
-        });
-        back.dataset.action = 'test-done';
-        test.append(tester.element, button('Test speaker', () => playChime('join', true, this.outputId)), back);
-        choices.hidden = actions.hidden = true;
-        tester.toggle.focus();
-        return;
-      }
       const mode = choice === 1 ? 'listen' : 'mic';
-      if (remember.checked) try { localStorage.setItem(this.choiceKey(channel), mode); } catch {}
+      const reason = this.joinBlocked?.(channel);
+      if (reason) { this.announce(reason); return; }
+      if (forgetting || remember.checked) {
+        try {
+          if (forgetting) localStorage.removeItem(this.choiceKey(channel));
+          else localStorage.setItem(this.choiceKey(channel), mode);
+        } catch {
+          storageError.textContent = 'Could not update the saved voice choice. Join again to continue without saving.';
+          forgetting = remember.checked = false;
+          updateMemory();
+          return;
+        }
+      }
       this.confirmJoin(channel, mode);
       this.stage.focus();
     });
     confirm.classList.add('btn-accent');
-    actions.append(label, node('span', '', 'ft'), cancel, confirm);
-    let choice, previous = this.joinChoice(channel) === 'listen' ? 1 : 0;
+    actions.append(memory, cancel, confirm);
     const options = labels.map((text, i) => {
       const option = button('', () => { select(i); confirm.focus(); });
       option.setAttribute('role', 'radio');
@@ -3032,35 +3230,48 @@ export class RoomMedia {
       if (i === 0) this.micDetail(detail);
       copy.append(detail);
       option.setAttribute('aria-keyshortcuts', String(i + 1));
-      option.append(node('kbd', String(i + 1)), copy);
-      if (i === previous) option.append(node('small', 'default', 'tag'));
+      option.append(copy);
+      if (saved === (i === 1 ? 'listen' : 'mic')) {
+        const tag = node('small', 'Saved', 'tag');
+        tag.append(node('span', ' for this room on this device', 'sr-only'));
+        option.append(tag);
+      }
+      option.append(node('kbd', String(i + 1)));
       choices.append(option);
       return option;
     });
     function select(i) {
+      if (choice !== i) remember.checked = false;
       choice = i;
-      if (i !== 2) previous = i;
+      updateMemory();
       options.forEach((el, j) => {
         el.setAttribute('aria-checked', String(i === j));
         el.tabIndex = i === j ? 0 : -1;
       });
-      confirm.dataset.action = i === 1 ? 'listen-only' : i === 2 ? 'check-devices' : 'confirm-voice';
-      confirm.replaceChildren(['Join with mic', 'Listen only', 'Check devices'][i], node('kbd', 'Enter'));
+      confirm.dataset.action = i === 1 ? 'listen-only' : 'confirm-voice';
+      confirm.replaceChildren(['Join with mic', 'Listen only'][i], node('kbd', 'Enter'));
     }
-    select(previous);
-    form.append(heading, choices, test, actions);
+    select(this.joinChoice(channel) === 'listen' ? 1 : 0);
+    form.append(header, choices, test, actions);
     form.onkeydown = e => {
       if (composing(e) || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      // Moving focus from a choice to confirmation must not let a held
+      // key confirm permission to use a microphone.
+      if (e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const option = e.target.closest?.('[role=radio]');
       if (e.key === 'Escape') {
         if (actions.hidden) test.querySelector('[data-action=test-done]')?.click();
         else cancel.click();
-      } else if (!actions.hidden && /^[123]$/.test(e.key)) {
+      } else if (!actions.hidden && /^[12]$/.test(e.key)) {
         select(Number(e.key) - 1);
         if (option) options[choice].focus();
       } else if (option && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
         const step = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1;
-        select((choice + step + 3) % 3);
+        select((choice + step + options.length) % options.length);
         options[choice].focus();
       } else if (option && (e.key === 'Enter' || e.key === ' ')) {
         // Activates the focused option only; the main button confirms.
@@ -3270,7 +3481,9 @@ export class RoomMedia {
     if (!ic) return;
     const allowed = isAllowed(ic.channel);
     const room = this.rooms.get(ic.channel);
-    if (!allowed || !room || room.unavailable || this.joinBlocked?.(ic.channel)) {
+    // A temporary share in a different room must not erase the rejoin
+    // choice. Only invalidate the room here if access was actually lost.
+    if (!allowed || !room || room.unavailable || this.joinBlocked?.(ic.channel, {accessOnly:true})) {
       this.interruptedCall = null;
       this.drawIssue();
       this.drawRejoinBar();
@@ -3300,6 +3513,11 @@ export class RoomMedia {
     const room = this.rooms.get(ic.channel);
     if (!room || room.unavailable) {
       this.dismissInterruptedCall();
+      return Promise.resolve(false);
+    }
+    const blocked = this.joinBlocked?.(ic.channel);
+    if (blocked) {
+      this.announce?.(blocked);
       return Promise.resolve(false);
     }
     this.interruptedCall = null;
@@ -3386,6 +3604,34 @@ export class RoomMedia {
     return accepted;
   }
 
+  micDeniedNotice(call) {
+    this.micToast = toast('mic', 'Microphone blocked', 'Listening only in ' + call.name, 'Help', () => {
+      if (this.call !== call || call.micIssue !== 'denied') return;
+      call.showMicHelp = true;
+      if (document.body.dataset.layout === 'phone') document.activeElement?.blur();
+      this.openRoom?.(call.channel);
+      requestAnimationFrame(() => {
+        const help = this.stateBar.querySelector('[data-action=mic-help]');
+        if (help?.getAttribute('aria-expanded') === 'false') help.click();
+        help?.focus();
+      });
+    });
+    if (document.body.dataset.layout !== 'phone') return;
+    const notice = this.micToast;
+    const header = document.getElementById('channel-head');
+    notice.style.top = (header.getBoundingClientRect().bottom + 4) + 'px';
+    requestAnimationFrame(() => {
+      if (!notice.isConnected) return;
+      const rect = notice.getBoundingClientRect();
+      const obstacles = document.querySelectorAll('.call-state, .call-dock, #compose-form, #call-pill, .slash-pop');
+      for (const el of obstacles) {
+        if (!el.checkVisibility()) continue;
+        const r = el.getBoundingClientRect();
+        if (r.height && r.bottom > rect.top && r.top < rect.bottom) { notice.remove(); break; }
+      }
+    });
+  }
+
   listen(call, micIssue = '') {
     if (this.onClaimVoice && !call.voiceId) {
       if (call.transfer && !call.transfer.reload && micIssue) {
@@ -3401,6 +3647,7 @@ export class RoomMedia {
     }
     call.connected = call.listening = true;
     this.connectedSound(call);
+    if (micIssue === 'denied' && call.micIssue === 'denied') call.showMicHelp = true;
     call.micIssue = micIssue;
     call.publisherUp = false;
     call.settled.done(true);
@@ -3409,6 +3656,14 @@ export class RoomMedia {
     this.onRoomChange?.();
     this.drawCall(call);
     this.redraw();
+    if (micIssue === 'denied') {
+      const help = this.stateBar.querySelector('[data-action=mic-help]');
+      if (call.showMicHelp && help?.getAttribute('aria-expanded') === 'false') help.click();
+      this.micDeniedNotice(call);
+    } else if (micIssue === 'device') {
+      const title = this.stateBar.querySelector('.banner b');
+      if (title) title.textContent = call.problem;
+    }
     const room = this.rooms.get(call.channel);
     if (room) this.syncMics(room);
     // Listening still needs the receivers: connecting until they are up.
@@ -3455,6 +3710,7 @@ export class RoomMedia {
       call.transmit?.close().catch(() => {});
       call.transmit = call.stream = call.sendTrack = call.gainNode = null;
       this.detachSpeakingProbe('self');
+      this.finishActivation(call, false);
       call.lostDevice = track.label || 'Microphone';
       // The publisher is gone on purpose: nothing to reconnect.
       if (call.net === 'connecting' || call.net === 'retry') { clearTimeout(call.retry); this.setNet(call, ''); }
@@ -3507,7 +3763,49 @@ export class RoomMedia {
     return label;
   }
 
-  async capture(call) {
+  micBlock() {
+    return this.serverMuted?.() ? 'Muted by a moderator. Mic stays off.'
+      : this.deafened ? 'Undeafen first to turn on your mic.' : '';
+  }
+
+  micFeedback(message) {
+    // The stage can be hidden behind chat, so use the workspace notice.
+    if (this.onMicFeedback) this.onMicFeedback(message);
+    else this.announce(message);
+  }
+
+  // A listener can have a prior self-mute. Only an explicit activation
+  // clears it, once, after the publisher connects. Automatic device changes
+  // and ordinary mic joins never enter this path.
+  activateMic(call) {
+    if (!call || call !== this.call || !call.connected || !call.listening || call.busy || call.activation) return false;
+    const blocked = this.micBlock();
+    if (blocked) {
+      this.micFeedback(blocked);
+      return false;
+    }
+    const activation = call.activation = settleable();
+    this.stateBar.querySelector('[data-action=turn-on-mic], [data-action=retry-mic]')?.setAttribute('aria-busy','true');
+    void this.capture(call, activation);
+    return activation.promise;
+  }
+
+  finishActivation(call, success) {
+    const activation = call?.activation;
+    if (!activation) return;
+    call.activation = null;
+    if (this.call === call) this.stateBar.querySelector('[aria-busy=true]')?.removeAttribute('aria-busy');
+    if (success) {
+      call.muted = this.premuted = false;
+      call.micIssue = '';
+      this.micToast?.remove();
+      this.setSpeaking(call, false);
+      this.cue('unmute');
+    }
+    activation.done(success);
+  }
+
+  async capture(call, activation = null) {
     if (this.call !== call || call.busy) return;
     call.busy = true;
     this.stopPreview(call);
@@ -3516,6 +3814,7 @@ export class RoomMedia {
         const stream = await this.requestMic(call,call.mic.value);
         if (this.call !== call) { stopStream(stream); return; }
         call.stream = stream;
+        if (activation && this.micBlock()) throw Error(this.micBlock());
         const mic = stream.getAudioTracks()[0];
         if (!mic) throw Error('The microphone produced no audio track.');
         this.monitorMic(call, stream);
@@ -3551,9 +3850,10 @@ export class RoomMedia {
       if (this.call !== call || call.transmit !== context || !call.sendTrack) return;
       await this.shapeVoice(call);
       if (this.call !== call || call.transmit !== context || !call.sendTrack) return;
+      if (activation && this.micBlock()) throw Error(this.micBlock());
       this.rememberVoice('inputId',call.mic.value);
       this.rememberVoice('echo',call.echo.checked);
-      call.micIssue = '';
+      if (!activation) call.micIssue = '';
       call.listening = false;
       this.drawCall(call);
       this.connectCall(call);
@@ -3575,8 +3875,15 @@ export class RoomMedia {
       call.sendTrack = null;
       call.gainNode = null;
       call.stream = null;
+      this.finishActivation(call, false);
+      if (activation && this.micBlock()) {
+        this.micFeedback(this.micBlock());
+        return;
+      }
       call.problem = mediaError(error);
+      const retrying = document.activeElement?.dataset.action === 'retry-mic';
       this.listen(call, error.name === 'NotAllowedError' ? 'denied' : 'device');
+      if (retrying) this.stateBar.querySelector('[data-action=retry-mic]')?.focus();
     } finally {
       call.busy = false;
     }
@@ -3599,8 +3906,35 @@ export class RoomMedia {
     this.publish(call);
   }
 
+  cancelActivation(call, reason) {
+    this.finishActivation(call, false);
+    call.publishGen++;
+    call.publisher?.close();
+    call.publisher = null;
+    call.stopDeviceMonitor?.();
+    stopStream(call.stream);
+    call.nsNode?.destroy();
+    call.nsNode = null;
+    call.nsActive = false;
+    clearInterval(call.gateTimer);
+    call.gateClock?.stop();
+    call.gateClock = null;
+    call.transmit?.close().catch(() => {});
+    call.sendTrack?.stop();
+    call.transmit = call.stream = call.sendTrack = call.gainNode = null;
+    clearTimeout(call.retry);
+    clearTimeout(call.deadline);
+    call.net = '';
+    this.listen(call, call.micIssue);
+    this.micFeedback(reason);
+  }
+
   failCall(call) {
     if (this.call !== call) return;
+    if (call.activation && !call.listening) {
+      this.cancelActivation(call, 'Microphone could not connect. Try again.');
+      return;
+    }
     clearTimeout(call.deadline);
     clearTimeout(call.retry);
     call.deadline = null;
@@ -3659,7 +3993,7 @@ export class RoomMedia {
   // five attempts within 30 s, then the final failure.
   mediaFailed(call, error) {
     if (this.call !== call || call.net === 'failed') return;
-    if (['forbidden','not_found','member_removed','unauthenticated'].includes(error.message)) {
+    if (['forbidden','not_found','member_removed','unauthenticated','conflict:voice_share_channel'].includes(error.message)) {
       this.endCall();
       this.report(error, call.channel);
       return;
@@ -3767,6 +4101,13 @@ export class RoomMedia {
       }], () => {
         if (this.call !== call || call.publisher !== peer) return;
         call.publisherUp = true;
+        if (call.activation) {
+          if (this.micBlock()) {
+            this.cancelActivation(call, this.micBlock());
+            return;
+          }
+          this.finishActivation(call, true);
+        }
         if (!call.connected) {
           call.connected = true;
           call.settled.done(true);
@@ -3808,7 +4149,7 @@ export class RoomMedia {
     ping.dataset.hook = 'connection';
     ping.title = 'Connection details';
     ping.hidden = !call.pingText;
-    ping.onclick = () => window.dispatchEvent(new CustomEvent('noise:connection', { cancelable: true }));
+    ping.onclick = () => this.openConnection(ping);
     call.pingEl = ping;
     call.barsEl = bars;
     call.statusEl = st;
@@ -3824,7 +4165,29 @@ export class RoomMedia {
     const word = call.net === 'retry' ? 'Reconnecting…' : call.net === 'failed' ? 'Voice disconnected' : call.listening ? 'Listening only'
       : call.net === 'connecting' || !call.connected ? 'Connecting…' : 'Voice connected';
     const server = this.serverName?.() || document.getElementById('server-heading')?.textContent || location.host;
-    const sub = call.name + (call.listening ? ' · your mic is off' : ' · ' + server);
+    const nav = document.getElementById('navigation');
+    const docked = nav?.hasAttribute('data-docked');
+    const full = call.name + (call.listening ? ' · your mic is off' : ' · ' + server);
+    const sub = call.listening && docked && matchMedia('(pointer: coarse)').matches ? call.name + ' · mic off' : full;
+    st.setAttribute('aria-label', 'Return to the call, ' + word + ', ' + full);
+    // Keep the focusable node in place when the signal and reading trade roles.
+    const ping = call.pingEl, bars = call.barsEl;
+    if (ping && bars) {
+      const details = call.net === 'failed' || (call.connected && call.net !== 'connecting' && call.net !== 'retry');
+      const value = call.net === 'failed' ? '' : call.pingText || '';
+      const onBars = docked && details && (!value || nav.hasAttribute('data-tight'));
+      if (onBars) {
+        if (bars.parentNode !== ping) ping.replaceChildren(bars);
+      } else {
+        if (bars.parentNode === ping) st.parentNode.prepend(bars);
+        if (ping.textContent !== value) ping.textContent = value;
+      }
+      ping.classList.toggle('signal-detail', !!onBars);
+      ping.hidden = !details || (!docked && !value);
+      ping.title = 'Connection details · ' + (call.net === 'unstable' ? 'Unstable connection' : word) +
+        (value ? ' · ' + value : '');
+      ping.setAttribute('aria-label', ping.title);
+    }
     const b = st.querySelector('b'), small = st.querySelector('small');
     if (b.textContent !== word) b.textContent = word;
     if (small.textContent !== sub) small.textContent = sub;
@@ -3836,7 +4199,8 @@ export class RoomMedia {
 
   setMuted(next) {
     const call = this.call;
-    if (call?.listening) { if (!next) this.capture(call); return; }
+    if (call?.activation) return false;
+    if (call?.listening) return !next && this.activateMic(call);
     if (call) call.muted = next;
     this.premuted = next;
     this.cue(next ? 'mute' : 'unmute');
@@ -3916,7 +4280,7 @@ export class RoomMedia {
     call.popoverTester = null;
     const panel = this.voicePanel(call);
     const toggleMute = () => {
-      if (call.listening) { this.capture(call); return; }
+      if (call.listening) return this.activateMic(call);
       this.setMuted(!call.muted);
     };
     const toggleDeaf = () => this.setDeafened(!this.deafened);
@@ -4170,7 +4534,9 @@ export class RoomMedia {
     const actions = node('div', '', 'vc-btns');
     if (call.listening) {
       // Listening only: the status itself returns to the call (above).
-      const turnOn = labelButton('Turn on microphone', 'mic', () => this.capture(call));
+      const turnOn = labelButton('Turn on mic', 'mic', () => this.activateMic(call));
+      turnOn.title = 'Turn on microphone';
+      turnOn.setAttribute('aria-label', turnOn.title);
       turnOn.dataset.action = 'panel-turn-on-mic';
       turnOn.classList.add('vc-turn-on');
       actions.classList.add('is-listening');
@@ -4335,7 +4701,7 @@ export class RoomMedia {
   applyTransmit(call) {
     const ptt = this.isPtt(call);
     const held = !!call.pressed || (this.desktopPttEnabled && !!call.desktopPressed);
-    const enabled = call.net !== 'failed' && !this.deafened && !call.muted && !call.testing && !this.externalTesting && (!ptt || held);
+    const enabled = !call.activation && call.net !== 'failed' && !this.deafened && !call.muted && !call.testing && !this.externalTesting && (!ptt || held);
     if (call.sendTrack) {
       const talking = !!(call.connected && !call.listening && ptt && enabled && held);
       if (talking !== !!call.pttAudible) {
@@ -4347,7 +4713,8 @@ export class RoomMedia {
       const mic = call.stream?.getAudioTracks()[0];
       if (mic) mic.enabled = enabled;
       if (enabled && this.call === call) this.resumeMic();
-      this.updateGameOverlay?.();
+      if (this.call === call && call.connected && globalThis.window?.__noiseDesktop?.reportVoiceState) this.reportDesktopVoice();
+      else this.updateGameOverlay?.();
     }
     if (call.hold) {
       call.hold.setAttribute('aria-pressed', String(enabled && ptt));
@@ -4397,7 +4764,8 @@ export class RoomMedia {
   // a call they change the one state every control paints from.
   toggleSelfMute() {
     const call = this.call;
-    if (call?.listening) { this.capture(call); return; }
+    if (call?.activation) return false;
+    if (call?.listening) return this.activateMic(call);
     if (this.deafened) return;
     // Muted by a moderator: no key unmutes (nor chimes as if it did).
     if (call && this.serverMuted?.()) return;
@@ -4444,7 +4812,7 @@ export class RoomMedia {
       }
       if (call.net === 'retry' || call.net === 'failed') {
         result.rtt = null;
-        if (call.pingEl) call.pingEl.hidden = true;
+        this.paintStatus(call);
         call.updateConnection?.();
         return this.streamStats(result);
       }
@@ -4459,7 +4827,6 @@ export class RoomMedia {
       call.path = path;
       call.pingText = result.rtt == null ? '' : result.rtt + ' ms';
       call.quality = result.rtt == null || result.rtt < 80 ? 'good' : result.rtt < 160 ? 'ok' : 'bad';
-      if (call.pingEl) { call.pingEl.textContent = call.pingText; call.pingEl.hidden = !call.pingText; }
       if (result.rtt != null) call.pings = [...(call.pings || []), result.rtt].slice(-30);
       if (result.rtt != null || result.audio) call.measuredAt = Date.now();
       // Unstable: 3 % or more lost over the interval; clears below 1.5 %.
@@ -4581,6 +4948,7 @@ export class RoomMedia {
   desktopAction(action) {
     if (action === 'toggle-mute') this.toggleSelfMute();
     else if (action === 'toggle-deafen') this.toggleDeafen();
+    else if (action === 'stop-browser-share' && this.screenShare?.active?.stream) this.screenShare.stop();
     // Noise for Windows: voice moved to another open server.
     else if (action === 'leave-voice') this.endCall();
   }
@@ -4595,6 +4963,9 @@ export class RoomMedia {
       // Deafened is muted too: no microphone audio goes out (applyTransmit).
       muted: !!(call && (call.muted || call.listening || this.deafened)),
       deafened: !!(call && this.deafened),
+      // The mute toggle can stay off while push-to-talk is released.
+      micOn: !!(call?.connected && call.sendTrack?.enabled && call.sendTrack.readyState !== 'ended'
+        && !call.listening && !call.muted && !this.deafened && !this.serverMuted?.()),
     };
     const key = JSON.stringify(state);
     if (key === this.lastVoiceReport) return this.updateGameOverlay?.();
@@ -4958,6 +5329,8 @@ export class RoomMedia {
     call.mediaGen = (call.mediaGen || 0) + 1;
     if (call.listenerTimers) { for (const t of call.listenerTimers) clearTimeout(t); call.listenerTimers.clear(); }
     removeSurface(this.connectionPop);
+    this.finishActivation(call, false);
+    this.micToast?.remove();
     this.call = null;
     this.updateGameOverlay?.();
     // Out of the room as this page draws it now, not when the host's next
@@ -5027,7 +5400,7 @@ export class RoomMedia {
     this.voiceBar.replaceChildren(...nodes);
   }
 
-  watch(channel, track) {
+  watch(channel, track, replacement = null) {
     const room = this.rooms.get(channel);
     const key = publicationKey(channel, track);
     if (this.watching.has(key)) return this.watching.get(key).settled.promise;
@@ -5074,7 +5447,7 @@ export class RoomMedia {
     };
     // Top right: the quality chip, full and short (mockup `qual`).
     const quality = node('div', '', 'ov tr');
-    const chip = button('', () => toggleStats());
+    const chip = button('', () => toggleStats(statsBox.hidden, chip));
     chip.className = 'glass mono spec-pill';
     chip.dataset.shortcutFor = 'stream-stats';
     chip.dataset.title = 'Stream quality and stats';
@@ -5099,6 +5472,7 @@ export class RoomMedia {
     const savedPct = this.streamVolumeOf(track.member_id);
     const initPct = savedPct ?? Math.round((this.gameVolume ?? 1) * 100);
     volSlider.value = String(initPct);
+    volSlider.setAttribute('aria-valuetext', initPct + '%');
     volSlider.setAttribute('aria-label', name + '’s stream volume');
     syncRangeFill(volSlider);
     const volReadout = node('span', initPct + '%', 'mono stream-vol-readout');
@@ -5106,6 +5480,7 @@ export class RoomMedia {
       const pct = Number(volSlider.value);
       syncRangeFill(volSlider);
       volReadout.textContent = pct + '%';
+      volSlider.setAttribute('aria-valuetext', pct + '%');
       view.volume = pct / 100;
       view.autoSound = false;
       if (this.game?.view === view) this.game.audio.volume = this.duckedGameVolume(view);
@@ -5120,7 +5495,7 @@ export class RoomMedia {
     const stop = button('', () => this.stopWatch(key, true));
     stop.className = 'glass stream-stop';
     stop.append(svgIcon('x', 'xs'), node('span', 'Stop watching', 'stop-label'));
-    const statsBtn = button('', () => toggleStats());
+    const statsBtn = button('', () => toggleStats(statsBox.hidden, statsBtn));
     const pop = button('', () => {
       if (document.pictureInPictureElement === video) document.exitPictureInPicture().catch(e => this.report(e));
       else video.requestPictureInPicture?.().catch(e => this.report(e));
@@ -5136,7 +5511,8 @@ export class RoomMedia {
       if (open && !statsBox.hidden) toggleStats(false);
       figure.classList.toggle('show-volume', open);
       volBtn.setAttribute('aria-expanded', String(open));
-      if (open) volSlider.focus();
+      this.schedulePlaybackFit();
+      if (open) volSlider.focus({preventScroll:true});
     });
     volBtn.className = 'glass ibtn stream-vol-btn';
     volBtn.setAttribute('aria-expanded', 'false');
@@ -5170,10 +5546,12 @@ export class RoomMedia {
     // picture (the figure's own keydown no longer sees it). Anything that
     // handled Esc itself (a menu, a dialog) marks the event and wins.
     const statsEscape = e => {
-      if (e.key !== 'Escape' || e.defaultPrevented || statsBox.hidden || figure.contains(e.target)) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || statsBox.hidden || e.target.closest?.('.media-tile')) return;
+      if (this.lastStats !== view) return;
       toggleStats(false);
+      e.preventDefault();
     };
-    const toggleStats = (open = statsBox.hidden) => {
+    const toggleStats = (open = statsBox.hidden, opener = document.activeElement) => {
       document.removeEventListener('keydown', statsEscape);
       if (open) document.addEventListener('keydown', statsEscape);
       if (open && figure.classList.contains('show-volume')) {
@@ -5182,23 +5560,40 @@ export class RoomMedia {
       }
       const wasOpen = !statsBox.hidden;
       statsBox.hidden = !open;
+      figure.classList.toggle('show-stats', open);
       statsBtn.classList.toggle('is-active', open);
       statsBtn.setAttribute('aria-pressed', String(open));
       chip.setAttribute('aria-expanded', String(open));
+      this.paintChip(view);
+      this.schedulePlaybackFit();
       if (open) {
-        if (view.native) this.paintViewStats(view);
-        else this.sampleView(view);
+        this.lastStats = view;
+        this.paintViewStats(view);
+        if (!view.native) this.sampleView(view);
         if (!wasOpen) {
-          const from = document.activeElement;
-          statsOpener = figure.contains(from) && from !== statsBox ? from : figure;
+          statsOpener = figure.contains(opener) && opener !== statsBox ? opener : figure;
           statsBox.scrollTop = 0;
           statsBox.focus({preventScroll:true});
         }
-      } else if (wasOpen && (statsBox.contains(document.activeElement) || document.activeElement === document.body)) {
-        (statsOpener?.isConnected && statsOpener.checkVisibility() ? statsOpener : figure).focus({preventScroll:true});
+      } else if (wasOpen) {
+        if (this.lastStats === view) this.lastStats = null;
+        const from = document.activeElement;
+        if (statsBox.contains(from) || from === statsBtn || from === chip || from === document.body) {
+          const target = [statsOpener, view.more, statsBtn, chip, figure].find(el => el?.isConnected && el.checkVisibility());
+          target?.focus({preventScroll:true});
+        }
       }
     };
     const state = node('span', 'Connecting…', 'stream-connecting shimmer');
+    const cancel = replacement && button('Cancel', () => {
+      if (this.watching.get(key) === view && view.replacement) this.stopWatch(key, true);
+    });
+    if (cancel) {
+      state.className = 'stream-connecting replacement-pending';
+      cancel.className = 'btn switch-cancel';
+      cancel.setAttribute('aria-label', 'Cancel connecting to ' + name + '’s stream');
+      state.append(cancel);
+    }
     // The browser held the stream's sound back (autoplay): one clear way on.
     const soundBtn = button('', () => { if (this.game?.view === view) this.play(this.game.audio); });
     soundBtn.className = 'glass stream-sound';
@@ -5224,6 +5619,7 @@ export class RoomMedia {
           const fromVolume = figure.querySelector('.stream-volume')?.contains(document.activeElement);
           figure.classList.remove('show-volume');
           volBtn.setAttribute('aria-expanded', 'false');
+          this.schedulePlaybackFit();
           (fromVolume && volBtn.checkVisibility() ? volBtn : figure).focus({preventScroll:true});
         }
         e.stopPropagation();
@@ -5232,7 +5628,7 @@ export class RoomMedia {
     };
     // Resolves true once the stream's connection is up, false if it stops first.
     const legId = 'leg-' + (++this.nextLegSeq);
-    const view = { started: Date.now(), channel, key, legId, track, publication: track, name, figure, video, speaker, soundBtn, autoSound: true, volumeBox: volume, volSlider, volReadout, theaterBtn,
+    const view = { started: Date.now(), channel, key, legId, track, replacement, publication: replacement?.publication || track, name, figure, video, speaker, soundBtn, autoSound: true, volumeBox: volume, volSlider, volReadout, theaterBtn,
       chip, dot, full, short, duoQuality, statsBox, statsBtn, toggleStats, statsEscape, paintWho, stats: null, trace: [],
       framesPresented: 0, lastPresentedAt: null, vfcHandle: null, vfcSupported: typeof video.requestVideoFrameCallback === 'function', settled: settleable() };
     // A displayed default is not an override. Keep following Settings
@@ -5245,6 +5641,7 @@ export class RoomMedia {
       this.onStreamMenu(view, e);
     });
     this.watching.set(key, view);
+    bindPlaybackControls(this, view, { picture, actions, stop, pop, volBtn, volGlass, whoGlass });
     this.bindFocusTile(figure);
     this.tiles.append(figure);
     // The Fullscreen control says what it does now (rc.3 F-21).
@@ -5260,11 +5657,23 @@ export class RoomMedia {
     this.paintChip(view);
     this.redraw();
     this.updateGameAudio(view, track, room);
+    const connected = () => {
+      if (view.replacement) {
+        view.replacement = null;
+        if (document.activeElement === cancel) figure.focus({preventScroll:true});
+        state.textContent = 'Waiting for video…';
+      }
+      view.connected = true;
+      view.settled.done(true);
+      this.autoSound(view);
+    };
     const receive = (publication) => {
       if (this.watching.get(key) !== view || view.stopping || view.peer || this.networkOffline) return;
       view.publication = publication;
       const peer = view.peer = new Peer(this.store, channel, (error) => {
         if (this.watching.get(key) !== view || view.peer !== peer || view.stopping) return;
+        if (view.replacement && !['forbidden','not_found','unauthenticated','member_removed','server_identity_changed'].includes(error.message))
+          return this.stopWatch(key, false, error.message === 'unsupported_codec' ? 'unsupported' : 'connection');
         this.stopWatch(key);
         this.report(error, channel);
       });
@@ -5301,18 +5710,28 @@ export class RoomMedia {
       // visible stream) the statusline all read this stream's own numbers.
       view.sampler = setInterval(() => this.sampleView(view), 1000);
       peer.start([{ map: watchMap(publication), receive: (remote, receiver) => {
+        if (this.watching.get(key) !== view || view.stopping) return;
         view.videoReceiver = receiver;
         view.playoutMs = 50;
         this.attach(video, remote);
       } }], () => {
-        view.settled.done(true);
-        view.connected = true;
+        if (this.watching.get(key) !== view || view.stopping) return;
+        connected();
         this.reportQuality?.(this.rooms.get(view.channel), view, view.publication, false);
-        this.autoSound(view);
       }).catch((error) => peer.fail(error));
     };
-    const browser = () => this.decodeState(track).then(problem => {
+    const browser = () => this.decodeState(view.replacement?.publication || track).then(problem => {
       if (this.watching.get(key) !== view || view.stopping) return;
+      if (view.replacement) {
+        const selected = view.replacement.publication;
+        if (problem === 'unsupported') return this.stopWatch(key, false, problem);
+        const live = this.rooms.get(channel)?.tracks.find(t => publicationKey(channel, t) === publicationKey(channel, selected));
+        if (!live || live.codec !== selected.codec || live.format?.height !== selected.format?.height) {
+          return this.stopWatch(key, false, 'ended');
+        }
+        receive(live);
+        return;
+      }
       if (!problem) { receive(track); return; }
       state.remove();
       const mid = node('div','','decode-state');
@@ -5348,7 +5767,7 @@ export class RoomMedia {
       // connection settles the original Watch; leaving settles it false.
       if (problem === 'unsupported') view.settled.done(false);
     });
-    const native = nativeCodecs(this);
+    const native = view.publication.track === track.track && nativeCodecs(this);
     if (!native || !Number.isSafeInteger(track.generation)) browser();
     else native.then(supported => {
       if (this.watching.get(key) !== view || view.stopping) return;
@@ -5357,10 +5776,8 @@ export class RoomMedia {
       view.vfcSupported = false;
       view.native = startNativeView(this, view, {
         ready: () => {
+          connected();
           state.remove();
-          view.connected = true;
-          view.settled.done(true);
-          this.autoSound(view);
         },
         ended: () => this.streamEnded(view),
         fallback: () => {
@@ -5374,7 +5791,8 @@ export class RoomMedia {
           // Keep this watch in the browser, but let a later Watch try again.
           if (this.networkOffline || this.life.signal.aborted) { this.stopWatch(key); return; }
           picture.append(state);
-          state.textContent = 'Trying browser playback…';
+          if (view.replacement) state.firstChild.textContent = 'Trying browser playback…';
+          else state.textContent = 'Trying browser playback…';
           toast('watch', 'Native playback unavailable', 'Trying the browser decoder for this stream.', 'Dismiss', () => {});
           browser();
         },
@@ -5515,7 +5933,7 @@ export class RoomMedia {
     const entries = [];
     const pop = control('pop');
     if (pop && !pop.disabled) entries.push({ symbol: 'pip', label: document.pictureInPictureElement === view.video ? 'Back from pop-out' : 'Pop out', key: 'pop', run: () => pop.click() });
-    const leads = this.stageView !== 'grid' && (this.focusTile === view.figure || this.stage.dataset.streamCount === '1');
+    const leads = this.stageView === 'stream' && (this.focusTile === view.figure || this.stage.dataset.streamCount === '1');
     if (!leads) entries.push({ symbol: 'focus', label: 'Focus', key: 'focus', run: () => { this.focusTile = view.figure; this.setStageView('stream'); } });
     const full = document.fullscreenElement === view.figure;
     entries.push({ symbol: 'max', label: full ? 'Exit fullscreen' : 'Fullscreen', key: 'full', run: () => control('full')?.click() });
@@ -5544,14 +5962,22 @@ export class RoomMedia {
     if (view.short.textContent !== short) view.short.textContent = short;
     const duo = [codec, tier, fps != null ? fps + ' fps' : ''].filter(Boolean).join(' · ');
     if (view.duoQuality.textContent !== duo) view.duoQuality.textContent = duo;
-    view.chip.hidden = !full;
+    view.chip.hidden = !full && !view.picture?.dataset.playback;
     view.dot.hidden = s?.hw == null && !s?.sustainedFreeze;
     view.dot.classList.toggle('amber', s?.hw === false || s?.sustainedFreeze === true);
     const label = 'Stream quality: ' + full + (s?.hw === true ? ', hardware decode' : s?.hw === false ? ', software or limited decode' : '') + (s?.limitingReason ? ', ' + s.limitingReason : '') + '. Open stats';
-    if (view.chip.getAttribute('aria-label') !== label) view.chip.setAttribute('aria-label', label);
+    const mode = view.picture?.dataset.playback;
+    const waiting = !shortTier && mode;
+    const closing = !view.statsBox?.hidden && mode;
+    const accessible = waiting ? (closing ? 'Close stats' : 'Open stats · No reading yet') :
+      closing ? label.replace(/Open stats$/, 'Close stats') : label;
+    if (mode === 'duo') view.chip.setAttribute('aria-pressed', String(!!closing));
+    else view.chip.removeAttribute('aria-pressed');
+    if (view.chip.getAttribute('aria-label') !== accessible) view.chip.setAttribute('aria-label', accessible);
+    view.fitReading?.({ tier, shortTier, fps, codec: s?.receivedCodec ?? s?.codec });
     // The tooltip names the current Stats key, also right after a rebind.
     const key = document.body.dataset.shortcutHints === 'on' && shortcutLabel('stream-stats');
-    const title = 'Stream quality and stats' + (key ? ' (' + key + ')' : '');
+    const title = (closing ? 'Close stats' : 'Stream quality and stats') + (key ? ' (' + key + ')' : '');
     if (view.chip.title !== title) view.chip.title = title;
   }
 
@@ -5577,6 +6003,13 @@ export class RoomMedia {
     if (view.native && s.compositorFps != null) rows.push(['presented', s.compositorFps + ' fps']);
     if (s.playbackState && s.playbackState !== 'active') rows.push(['state', s.playbackState]);
     if (s.limitingReason) rows.push(['limiting', s.limitingReason]);
+    if (view.picture?.dataset.playback && !view.video?.videoHeight && !s.height && !Number.isFinite(s.fps)) {
+      const offered = view.publication?.codec || view.track?.codec;
+      const pending = node('div', 'Waiting for video');
+      if (offered) pending.append(node('div', String(offered).toUpperCase() + ' · advertised'));
+      view.statsBox.replaceChildren(pending);
+      return;
+    }
     const list = node('div', '', 'kv');
     for (const [label, value, good] of rows) list.append(node('span', label), node('b', value ?? '—', good ? 'g' : ''));
     view.statsBox.replaceChildren(list);
@@ -5648,6 +6081,7 @@ export class RoomMedia {
     view.speaker.setAttribute('aria-pressed', String(on));
     view.speaker.setAttribute('aria-label', on ? 'Mute ' + view.name + '’s stream' : 'Play ' + view.name + '’s stream audio');
     view.speaker.title = on ? 'Mute game audio' : 'Listen to game';
+    view.paintSwitch?.(on);
   }
 
   toggleGame(view) {
@@ -5719,6 +6153,7 @@ export class RoomMedia {
   // darkened, under the notice for five seconds, then the viewer goes back
   // where they pressed Watch (or stays in their call).
   streamEnded(view) {
+    if (view.replacement) return this.stopWatch(view.key, false, 'ended');
     const visible = this.selectedRoom === view.channel && !this.life.signal.aborted && !view.figure.hidden;
     let still = null;
     if (visible && view.video.videoWidth) {
@@ -5773,10 +6208,14 @@ export class RoomMedia {
   // waits too.
   // Resolves once the tile has gone. `restore`: a stop by the viewer, who
   // then goes back where they pressed Watch (returnFromWatch).
-  stopWatch(key, restore = false) {
+  stopWatch(key, restore = false, failure = null) {
     const view = this.watching.get(key);
     if (!view) return Promise.resolve();
     if (view.stopping) return view.stopping;
+    if (view.replacement) {
+      view.replacement.cancelled = restore;
+      view.replacement.failure = failure;
+    }
     this.reportQuality?.stop?.(view);
     const first = this.beforeStopWatch?.(view);
     if (first) {
@@ -5789,11 +6228,14 @@ export class RoomMedia {
 
   finishStopWatch(key, view, restore = false) {
     if (this.watching.get(key) !== view) return;
+    const focused = view.replacement && view.figure.contains(document.activeElement);
     view.settled.done(false);
     clearInterval(view.sampler);
     if (view.vfcHandle != null) view.video?.cancelVideoFrameCallback?.(view.vfcHandle);
     view.vfcHandle = null;
     document.removeEventListener('keydown', view.statsEscape);
+    if (this.lastStats === view) this.lastStats = null;
+    view.releasePlayback?.();
     document.removeEventListener('fullscreenchange', view.paintFull);
     this.watching.delete(key);
     if (this.gameSelection?.view === view) this.gameSelection = null;
@@ -5804,7 +6246,8 @@ export class RoomMedia {
     view.figure.remove();
     if (!this.activeViews(this.selectedRoom).length && this.theater) this.setTheater(false);
     this.redraw();
-    if (restore) this.returnFromWatch(view);
+    if (view.replacement) finishReplacement(this, view, focused);
+    else if (restore) this.returnFromWatch(view);
   }
 
   removeRoom(channel) {
@@ -5827,6 +6270,7 @@ export class RoomMedia {
   }
 
   reset() {
+    this.replacementChooser?.close(false);
     this.reportQuality?.reset?.();
     clearInterval(this.stateClock);
     clearTimeout(this.offlineGraceTimer);

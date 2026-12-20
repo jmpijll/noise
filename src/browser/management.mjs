@@ -120,8 +120,8 @@ const sortByPosition = (a, b) => (a.position ?? 0) - (b.position ?? 0) || a.chan
 // ---------------------------------------------------------------- dialogs
 // One modal dialog for every management question. `actions`: { label,
 // kind: 'primary' | 'danger' | 'cancel', run }; run may throw (shown inline,
-// the dialog stays) or return false (stays, no error). The first primary or
-// danger action is the form's submit (Enter).
+// the dialog stays) or return false (stays, no error). Only a primary
+// action can be the implicit submit. Danger requires explicit activation.
 function dialogShell() {
   let d = $('mgmt-dialog');
   if (d) return d;
@@ -162,6 +162,8 @@ export function openDialog({ title, lead = '', body = [], actions = [], opener =
   form.append(...body, error);
   const bar = el('div', '', 'dialog-actions');
   const buttons = [];
+  const destructive = actions.some((a) => a.kind === 'danger');
+  let cancel;
   let submit = null;
   const api = {
     dialog: d, form, signal: d.life.signal,
@@ -174,7 +176,13 @@ export function openDialog({ title, lead = '', body = [], actions = [], opener =
     b.dataset.action = a.key || a.kind || 'action';
     if (a.disabled) disable(b, a.disabled);
     buttons.push(b);
-    if (a.kind === 'cancel') { b.onclick = () => api.close(); bar.append(b); continue; }
+    if (a.kind === 'cancel') {
+      cancel = b;
+      b.autofocus = destructive;
+      b.onclick = () => api.close();
+      bar.append(b);
+      continue;
+    }
     const go = async () => {
       if (b.disabled || form.getAttribute('aria-busy') === 'true') return;
       api.error('');
@@ -189,7 +197,7 @@ export function openDialog({ title, lead = '', body = [], actions = [], opener =
       }
     };
     b.onclick = go;
-    if (!submit && (a.kind === 'primary' || a.kind === 'danger')) { submit = go; b.type = 'submit'; b.onclick = null; }
+    if (!submit && a.kind === 'primary') { submit = go; b.type = 'submit'; b.onclick = null; }
     bar.append(b);
   }
   form.onsubmit = (e) => { e.preventDefault(); submit?.(); };
@@ -197,7 +205,7 @@ export function openDialog({ title, lead = '', body = [], actions = [], opener =
   nodes.push(form);
   d.replaceChildren(...nodes);
   d.showModal();
-  const first = focus?.() || form.querySelector('input:not([type=hidden]):not(:disabled), textarea, select') || buttons.find((b) => !b.disabled && b.type === 'submit') || buttons[0];
+  const first = (destructive && cancel) || focus?.() || form.querySelector('input:not([type=hidden]):not(:disabled), textarea, select') || buttons.find((b) => !b.disabled && b.type === 'submit') || buttons[0];
   first?.focus();
   return api;
 }
@@ -245,6 +253,7 @@ function switchRow(labelText, hint, checked, onChange) {
 export function createManagement(ctx) {
   const state = { loaded: false, isOwner: false, highest: 0, server: new Set(), channels: new Map(), sig: '' };
   let rolesCache = null;
+  let rolesRead = 0;
   let loading = null;
   const host = (op, fields = {}) => {
     const st = ctx.store();
@@ -277,6 +286,11 @@ export function createManagement(ctx) {
   }
   function reset() {
     inviteRequest++;
+    rolesRead++;
+    rolesView.request++;
+    rolesView.edits.clear();
+    $('role-save-error')?.replaceChildren();
+    Object.assign(rolesView, { root: null, selected: null, error: '', list: [], creating: '' });
     Object.assign(state, { loaded: false, isOwner: false, highest: 0, server: new Set(), channels: new Map(), sig: '' });
     rolesCache = null;
     for (const entry of [...inviteCards.values()]) entry.remove();
@@ -329,9 +343,14 @@ export function createManagement(ctx) {
 
   async function roles(fresh = false) {
     if (!fresh && rolesCache) return rolesCache;
+    const read = ++rolesRead;
+    const store = ctx.store();
     const { roles: list } = await host('list_roles');
-    rolesCache = list || [];
-    return rolesCache;
+    if (store !== ctx.store()) return [];
+    // Other role consumers share this cache. An older response must not
+    // refill it after a write or replace a more recent list.
+    if (read === rolesRead) rolesCache = list || [];
+    return list || [];
   }
   const everyoneRole = (list) => list.find((r) => r.is_everyone);
   function roleColor(role) { return role?.color || null; }
@@ -346,19 +365,22 @@ export function createManagement(ctx) {
   // After a change: permissions and the page catch up (the host's events
   // say the same a moment later; this is for the one who asked).
   function changed() {
+    rolesRead++;
     rolesCache = null;
     after(loadPermissions);
     ctx.refresh();
   }
 
   // ------------------------------------------------ Settings › Roles & permissions
-  const rolesView = { root: null, selected: null, error: '', drag: null };
+  const rolesView = { root: null, selected: null, error: '', drag: null, request: 0, list: [], creating: '', edits: new Map() };
   async function renderRoles(root = rolesView.root, { fresh = true } = {}) {
     if (!root) return;
     rolesView.root = root;
+    const request = ++rolesView.request;
     let list;
     try { list = await roles(fresh); }
     catch (e) {
+      if (request !== rolesView.request) return;
       const retry = button('Try again', 'btn', () => renderRoles(root), 'refresh');
       retry.dataset.ctl = 'roles:retry';
       const box = el('div', '', 'roles-failed');
@@ -366,7 +388,8 @@ export function createManagement(ctx) {
       root.replaceChildren(box);
       return;
     }
-    if (!root.isConnected) return;
+    if (!root.isConnected || request !== rolesView.request) return;
+    rolesView.list = list;
     drawRoles(list);
   }
   function drawRoles(list) {
@@ -374,7 +397,13 @@ export function createManagement(ctx) {
     const ordered = [...list].sort((a, b) => b.position - a.position || a.role_id - b.role_id);
     if (!ordered.some((r) => r.role_id === rolesView.selected)) rolesView.selected = ordered[0]?.role_id ?? null;
     const focusedRole = document.activeElement?.closest?.('.role-row')?.dataset.roleId;
-    const focusedCtl = document.activeElement?.dataset?.ctl;
+    const dialog = $('mgmt-dialog');
+    const returnCtl = dialog?.open && root.contains(dialog.opener) ? dialog.opener?.dataset.ctl : null;
+    const active = root.contains(document.activeElement) ? document.activeElement : null;
+    const focusedCtl = active?.dataset.ctl;
+    const selection = active?.selectionStart != null ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+    // Replacing a focused field during a host refresh isn't a user blur.
+    if (active?.id === 'role-name-input') active.onblur = null;
     const side = el('div', '', 'roles-side');
     const rail = el('ul', '', 'role-rail');
     rail.setAttribute('role', 'listbox');
@@ -397,10 +426,19 @@ export function createManagement(ctx) {
       else if (movable(role)) hintTitle(li, 'Drag to reorder', 'Alt ↑ / Alt ↓');
       else li.title = roleBlock(role) || '';
       li.setAttribute('aria-label', (role.is_everyone ? '@everyone' : role.name) + ', ' + (role.is_everyone ? 'every member' : (role.member_ids?.length || 0) + ' members') + (role.builtin ? ', built in' : ''));
-      li.onclick = () => { rolesView.selected = role.role_id; drawRoles(list); rail.isConnected && rolesView.root.querySelector('.role-row[aria-selected=true]')?.focus(); };
+      li.onclick = () => {
+        rolesView.selected = role.role_id;
+        drawRoles(list);
+        if (document.body.dataset.layout === 'phone') {
+          const detail = root.querySelector('.role-detail');
+          detail.focus({ preventScroll: true });
+          detail.scrollIntoView({ block: 'start' });
+        } else root.querySelector('.role-row[aria-selected=true]')?.focus();
+      };
       li.onkeydown = (e) => {
         const rows = [...rail.children];
         const at = rows.indexOf(li);
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); li.click(); return; }
         if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
           e.preventDefault();
           if (movable(role)) moveRole(role, e.key === 'ArrowUp' ? -1 : 1, list);
@@ -444,7 +482,9 @@ export function createManagement(ctx) {
     }
     const create = el('form', '', 'role-create');
     create.id = 'role-create-form';
-    const nameInput = input('', { maxLength: 32, placeholder: 'New role name' });
+    const nameInput = input(rolesView.creating, { maxLength: 32, placeholder: 'New role name' });
+    nameInput.dataset.ctl = 'role:create-name';
+    nameInput.oninput = () => { rolesView.creating = nameInput.value; };
     nameInput.id = 'role-create-name';
     nameInput.setAttribute('aria-label', 'New role name');
     const add = button('Create role', 'btn', null, 'plus');
@@ -461,7 +501,7 @@ export function createManagement(ctx) {
         const role = await host('create_role', { name });
         rolesView.selected = role.role_id;
         rolesView.error = '';
-        nameInput.value = '';
+        rolesView.creating = nameInput.value = '';
         changed();
         await renderRoles();
         ctx.toast?.('Role created.');
@@ -475,63 +515,157 @@ export function createManagement(ctx) {
     error.setAttribute('role', 'alert');
     error.hidden = !rolesView.error;
     rolesView.root.replaceChildren(error, side, detail);
+    if (returnCtl) dialog.opener = root.querySelector('[data-ctl="' + CSS.escape(returnCtl) + '"]');
     if (focusedRole) rolesView.root.querySelector('.role-row[data-role-id="' + focusedRole + '"]')?.focus({ preventScroll: true });
-    else if (focusedCtl) rolesView.root.querySelector('[data-ctl="' + focusedCtl + '"]')?.focus({ preventScroll: true });
+    else if (focusedCtl) {
+      const next = root.querySelector('[data-ctl="' + CSS.escape(focusedCtl) + '"]');
+      next?.focus({ preventScroll: true });
+      if (selection) next?.setSelectionRange(...selection);
+    }
   }
   function setRolesError(text) {
     rolesView.error = text;
     const box = rolesView.root?.querySelector('.roles-error');
     if (box) { box.textContent = text; box.hidden = !text; }
   }
+  // The host replaces the whole permission set. Serialize edits per role
+  // and apply each toggle to the last acknowledged set, never a draft grant.
+  function saveRole(id, edit, key, value) {
+    if (rolesView.edits.get(id) !== edit) return;
+    if (edit.pending.get(key)?.value === value) return;
+    // A → B → A is three operations. Acknowledging the first A may
+    // update the server baseline but must leave the last A pending.
+    const operation = { value };
+    const latestEdit = () => edit.pending.get(key) === operation;
+    const permission = PERMS.includes(key);
+    edit.pending.set(key, operation);
+    edit.errors.delete(key);
+    $('role-save-error')?.replaceChildren();
+    const status = rolesView.selected === id && rolesView.root?.querySelector('.role-state');
+    if (status) status.textContent = 'Saving…';
+    if (permission && rolesView.selected === id) {
+      // The confirmation may outlive its original switch after a refresh.
+      const sw = rolesView.root?.querySelector('[data-perm="' + key + '"]');
+      if (sw) sw.checked = value;
+    }
+    const current = () => rolesView.edits.get(id) === edit;
+    edit.tail = edit.tail.then(async () => {
+      if (!current()) return;
+      const role = rolesView.list.find((r) => r.role_id === id);
+      if (!role) {
+        if (latestEdit()) edit.pending.delete(key);
+        return;
+      }
+      const fields = { role_id: id };
+      if (permission) {
+        fields.permissions = PERMS.filter((p) => p === key ? value : role.permissions?.includes(p));
+      } else fields[key] = value;
+      try {
+        const saved = await host(permission ? 'set_role_permissions' : 'update_role', fields);
+        if (!current()) return;
+        // An outstanding render may still hold the list from before this
+        // write. Keep its response out of the next serialized permission set.
+        rolesView.request++;
+        const latest = rolesView.list.find((r) => r.role_id === id);
+        if (latest) Object.assign(latest, fields, saved);
+        changed();
+        if (!latestEdit()) return;
+        if (key === 'name' && edit.name?.trim() === value) delete edit.name;
+        if (key === 'color') delete edit.color;
+        edit.saved = true;
+        ctx.toast?.(key === 'name' ? 'Role name saved.' : key === 'color' ? 'Role colour saved.' : PERM_INFO[key][0] + (value ? ' enabled.' : ' disabled.'));
+      } catch (e) {
+        if (!current() || !latestEdit()) return;
+        const label = permission ? PERM_INFO[key][0] : key === 'name' ? 'Role name' : 'Colour';
+        edit.errors.set(key, label + ' not saved. ' + errorText(e));
+        if (key === 'name') edit.refusedName = value;
+        $('role-save-error')?.replaceChildren(edit.errors.get(key));
+      }
+      if (latestEdit()) edit.pending.delete(key);
+      if (rolesView.root?.isConnected) drawRoles(rolesView.list);
+    });
+  }
   function roleDetail(role, list, ordered) {
+    const id = role.role_id;
+    if (!rolesView.edits.has(id)) rolesView.edits.set(id, { pending: new Map(), errors: new Map(), tail: Promise.resolve() });
+    const edit = rolesView.edits.get(id);
     const box = el('div', '', 'role-detail');
+    box.tabIndex = -1;
+    box.setAttribute('role', 'group');
     box.setAttribute('aria-label', 'Role ' + (role.is_everyone ? '@everyone' : role.name));
     const block = roleBlock(role);
     const head = el('div', '', 'role-detail-head');
-    const name = input(role.is_everyone ? 'everyone' : role.name, { maxLength: 32 });
+    const name = input(role.is_everyone ? 'everyone' : edit.name ?? role.name, { maxLength: 32 });
     name.id = 'role-name-input';
     name.dataset.ctl = 'role:name';
     name.setAttribute('aria-label', 'Role name');
     disable(name, role.is_everyone ? 'The everyone role can’t be renamed.' : block);
     const color = el('input');
     color.type = 'color';
-    color.value = role.color || '#8d8d8d';
-    // An uncoloured role stays uncoloured until a colour is picked.
-    color.dataset.cleared = role.color ? '' : '1';
+    const shade = 'color' in edit ? edit.color : role.color;
     color.dataset.ctl = 'role:color';
     color.setAttribute('aria-label', 'Role colour');
     disable(color, block);
-    const save = button('Save', 'btn', null);
-    save.dataset.ctl = 'role:save';
-    disable(save, block);
+    const status = el('p', '', 'mgmt-note role-state');
+    status.textContent = edit.pending.size ? 'Saving…' : edit.errors.size ? 'Changes not saved' : edit.name != null ? 'Unsaved name' : edit.saved ? 'Saved' : 'Changes save automatically.';
     const swatches = el('div', '', 'role-swatches');
     swatches.setAttribute('role', 'group');
     swatches.setAttribute('aria-label', 'Colours');
+    const paintColor = (value) => {
+      color.value = value || '#8d8d8d';
+      // An uncoloured role stays uncoloured until a colour is picked.
+      color.dataset.cleared = value ? '' : '1';
+      for (const swatch of swatches.children)
+        swatch.setAttribute('aria-pressed', String(swatch.dataset.ctl === 'role:swatch:' + (value || 'none')));
+    };
+    const saveColor = (value) => {
+      if (value === (shade || null) && !edit.errors.has('color') && !edit.pending.has('color')) return;
+      edit.color = value;
+      paintColor(value);
+      saveRole(id, edit, 'color', value);
+    };
     for (const c of [null, ...PICK_COLORS]) {
-      const s = button('', 'role-swatch' + (c ? '' : ' is-none'), () => { color.value = c || '#8d8d8d'; color.dataset.cleared = c ? '' : '1'; save.click(); });
+      const s = button('', 'role-swatch' + (c ? '' : ' is-none'), () => saveColor(c));
+      s.dataset.ctl = 'role:swatch:' + (c || 'none');
       s.setAttribute('aria-label', c ? 'Colour ' + c : 'No colour');
       s.title = c ? c : 'No colour';
       if (c) s.style.setProperty('--swatch', c);
-      s.setAttribute('aria-pressed', String((role.color || null) === c));
       disable(s, block);
       swatches.append(s);
     }
-    save.onclick = async () => {
-      const fields = { role_id: role.role_id };
-      const newName = name.value.trim();
-      if (!role.is_everyone && newName !== role.name) fields.name = newName;
-      const newColor = color.dataset.cleared === '1' ? null : color.value;
-      if ((newColor || null) !== (role.color || null)) fields.color = newColor;
-      if (Object.keys(fields).length === 1) return;
-      save.disabled = true;
-      try { await host('update_role', fields); rolesView.error = ''; changed(); await renderRoles(); ctx.toast?.('Role saved.'); }
-      catch (e) { setRolesError(errorText(e)); save.disabled = false; }
+    paintColor(shade);
+    color.onchange = () => saveColor(color.value);
+    name.oninput = () => {
+      edit.name = name.value;
+      status.textContent = 'Unsaved name';
     };
-    color.onchange = () => { color.dataset.cleared = ''; save.click(); };
-    name.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); save.click(); } };
+    const saveName = () => {
+      if (name.disabled || edit.name == null) return;
+      const value = name.value.trim();
+      if (value === role.name && !edit.pending.has('name')) {
+        delete edit.name;
+        edit.errors.delete('name');
+        name.value = role.name;
+        status.textContent = 'Saved';
+        head.querySelector('[data-error="name"]')?.remove();
+      } else saveRole(id, edit, 'name', value);
+    };
+    name.onblur = () => {
+      if (!edit.errors.has('name') || edit.refusedName !== name.value.trim()) saveName();
+    };
+    name.onkeydown = (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); saveName(); } };
     const titleRow = el('div', '', 'role-title-row');
-    titleRow.append(roleDot(role), name, color, save);
-    head.append(titleRow, swatches);
+    titleRow.append(roleDot(role), name, color);
+    head.append(titleRow, status, swatches);
+    const showError = (parent, key) => {
+      if (!edit.errors.has(key)) return;
+      const message = el('p', edit.errors.get(key), 'mgmt-error');
+      message.dataset.error = key;
+      if (key === 'color') message.append(button('Retry', 'btn', () => saveColor(edit.color)));
+      parent.append(message);
+    };
+    showError(head, 'name');
+    showError(head, 'color');
     // Hierarchy: up, down, delete.
     const tools = el('div', '', 'role-tools');
     const above = ordered.filter((r) => !r.is_everyone);
@@ -564,17 +698,16 @@ export function createManagement(ctx) {
         if (key === 'manage_invites') hint = 'See and revoke everyone’s invite links.';
         if (key === 'manage_expressions') hint = 'Delete anyone’s custom emoji and soundboard clips.';
         const reason = block || grantBlock(key, role);
-        const [row, box2] = switchRow(label, hint, perms.has(key), async (on, sw) => {
-          const next = new Set(perms);
-          if (on) next.add(key); else next.delete(key);
-          sw.disabled = true;
-          try {
-            await host('set_role_permissions', { role_id: role.role_id, permissions: PERMS.filter((p) => next.has(p)) });
-            rolesView.error = '';
-            perms.clear(); for (const p of next) perms.add(p);
-            changed();
-            await renderRoles();
-          } catch (e) { sw.checked = !on; sw.disabled = false; setRolesError(errorText(e)); }
+        const [row, box2] = switchRow(label, hint, edit.pending.get(key)?.value ?? perms.has(key), (on, sw) => {
+          const save = () => saveRole(id, edit, key, on);
+          if (on && (key === 'administrator' || (role.is_everyone && /^(manage_|kick_|ban_|move_|mute_)/.test(key)))) {
+            sw.checked = false;
+            openDialog({
+              title: 'Grant ' + label + ' to ' + (role.is_everyone ? '@everyone' : role.name) + '?',
+              lead: (role.is_everyone ? 'This affects every member. ' : 'This affects everyone with this role. ') + hint,
+              opener: sw, actions: [{ label: 'Cancel', kind: 'cancel' }, { label: 'Grant permission', kind: 'danger', key: 'grant', run: save }],
+            });
+          } else save();
         });
         box2.dataset.perm = key;
         box2.dataset.ctl = 'perm:' + key;
@@ -582,6 +715,7 @@ export function createManagement(ctx) {
         if (reason) row.title = reason;
         if (key === 'administrator') row.classList.add('is-admin');
         set.append(row);
+        showError(set, key);
       }
       box.append(set);
     }
@@ -676,6 +810,7 @@ export function createManagement(ctx) {
       lead: (n ? n + (n === 1 ? ' member loses it' : ' members lose it') + ', along with any channel access it gave. ' : 'Any channel access it gave goes too. ') + 'This can’t be undone.',
       actions: [{ label: 'Cancel', kind: 'cancel' }, { label: 'Delete role', kind: 'danger', key: 'delete-role', run: async () => {
         await host('delete_role', { role_id: role.role_id });
+        rolesView.edits.delete(role.role_id);
         rolesView.selected = null;
         changed();
         await renderRoles();
@@ -761,7 +896,10 @@ export function createManagement(ctx) {
   }
 
   // ------------------------------------------------ moderation
-  const inVoice = (id) => ctx.media()?.memberVoiceInfo?.(id) || null;
+  const inVoice = (id) => {
+    const info = ctx.media()?.memberVoiceInfo?.(id);
+    return info?.isStreamOnly ? null : info;
+  };
   const voiceRooms = () => (ctx.channels() || []).filter((c) => c.kind === 'voice' && c.accessible !== false).sort(sortByPosition);
   // The menu entries a member's menus offer (the member list, the card's
   // Moderate button, a voice tile, a voice row): only what this member's
@@ -775,7 +913,19 @@ export function createManagement(ctx) {
     const call = ctx.media()?.call;
     if (!self && call?.connected && voice?.channelId !== call.channel) {
       const room = channelById(call.channel);
-      if (room) entries.push({ symbol: 'adduser', label: 'Invite to ' + room.name, key: 'invite-voice', run: () => sendInvite(call.channel, [memberId]) });
+      if (room && room.accessible !== false) {
+        const channelId = room.channel_id;
+        entries.push({ symbol: 'adduser', label: 'Invite to ' + room.name, key: 'invite-voice', channelId, run: () => {
+          const current = ctx.media()?.call;
+          if (!current?.connected || current.channel !== channelId || !memberById(memberId) ||
+              inVoice(memberId)?.channelId === channelId || !canInviteVoice(channelId)) {
+            ctx.status('Voice call changed. No invite sent.');
+            return;
+          }
+          // The host checks the recipient's current channel permissions.
+          return sendInvite(channelId, [memberId]);
+        } });
+      }
     }
     if (self) return entries;
     // Above this member in the hierarchy (the owner, a higher role): none of
@@ -820,7 +970,7 @@ export function createManagement(ctx) {
   // letting go says why. Keyboard: the member's menu, Move to….
   // `row`: the member's row; `memberId`, `roomId`: who and from where.
   function decorateOccupant(row, memberId, roomId) {
-    if (!can('move_members') || memberId === me().member_id) return;
+    if (!can('move_members') || memberId === me().member_id || row.hasAttribute('data-share-only')) return;
     row.dataset.movable = '';
     row.addEventListener('pointerdown', (e) => startDrag(e, row, memberId, roomId));
     // Held on touch: the page does not scroll while the member is carried
@@ -999,7 +1149,6 @@ export function createManagement(ctx) {
         ctx.status(target.display_name + ' was kicked.');
         ctx.refresh();
       } }],
-      focus: () => reason,
     });
   }
   function openResetPassword(target, opener) {
@@ -1049,7 +1198,6 @@ export function createManagement(ctx) {
         ctx.status(target.display_name + ' was banned.');
         ctx.refresh();
       } }],
-      focus: () => reason,
     });
   }
 

@@ -21,7 +21,7 @@
   };
   const $ = (s) => document.querySelector(s);
   const tabs = $('.source-tabs'), strip = $('.source-list');
-  const status = $('.source-actions span'), more = $('.sources-next');
+  const status = $('.source-actions span'), more = $('.sources-next'), back = $('.sources-prev');
   // The host names the sheet's action (Go live or Apply) in the fragment.
   const go = el('button', new URLSearchParams(location.hash.slice(1)).get('action') === 'apply' ? 'Apply' : 'Go live', 'confirm');
   go.type = 'button';
@@ -147,8 +147,21 @@
   system.onclick = () => post({ op: 'system' });
   link.append(system);
   tabs.append(link);
-  more.onclick = () => strip.scrollBy({ left: strip.clientWidth, behavior: 'smooth' });
-  strip.onscroll = () => { more.disabled = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 2; };
+  function page(direction) {
+    strip.scrollBy({ left: direction * strip.clientWidth,
+      behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+  }
+  back.onclick = () => page(-1);
+  more.onclick = () => page(1);
+  function updatePager() {
+    const active = document.activeElement;
+    back.hidden = strip.scrollLeft <= 2;
+    more.hidden = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 2;
+    if (active === more && more.hidden && !back.hidden) back.focus({ preventScroll:true });
+    if (active === back && back.hidden && !more.hidden) more.focus({ preventScroll:true });
+  }
+  strip.onscroll = updatePager;
+  new ResizeObserver(updatePager).observe(strip);
   strip.onkeydown = (e) => {
     const names = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
     if (!names.includes(e.key)) return;
@@ -162,7 +175,12 @@
   document.addEventListener('keydown', (e) => {
     // Esc closes the host's sheet, as it does outside this frame.
     if (e.key === 'Escape') { e.preventDefault(); post({ op: 'cancel' }); return; }
-    if (e.key === 'Enter' && !e.isComposing && !e.target.closest('.source-tabs,.confirm')) confirm(e);
+    // Enter selects a newly tabbed-to card first. Never confirm the old
+    // selection from a different card or a paging button.
+    if (e.key === 'Enter' && !e.isComposing && e.target.matches('.capture-source') && e.target.dataset.id === selected) {
+      e.preventDefault();
+      if (!e.repeat) confirm(e);
+    }
   });
 
   function jpegUrl(base64) {
@@ -243,15 +261,16 @@
       const atIdx = strip.children[idx] || null;
       if (atIdx !== entry.button) strip.insertBefore(entry.button, atIdx);
     });
-    const shown = Math.min(matches.length, innerWidth <= 600 ? 1 : 3);
     status.textContent = closed ? 'Sources unavailable · use the Windows picker'
       : !bound ? 'Loading sources…'
       : matches.length ? '' : 'No sources in this category';
-    more.hidden = matches.length <= shown;
     go.disabled = !bound || !selected;
-    if (resetScroll) strip.scrollLeft = 0;
+    if (resetScroll) {
+      strip.scrollLeft = 0;
+      cards.get(selected)?.button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
     else if (strip.scrollLeft !== left) strip.scrollLeft = left;
-    strip.onscroll();
+    updatePager();
     if (focused && document.activeElement?.dataset?.id !== focused) {
       cards.get(focused)?.button.focus({ preventScroll: true });
     }

@@ -37,6 +37,7 @@ const PAGE_TITLES = {
   profile: ['Profile', 'Your account'], connection: ['Account & devices', 'Your account'],
   media: ['Voice & audio', 'This device'], stream: ['Streaming', 'This device'], keybinds: ['Keybinds', 'This device'],
   accessibility: ['Accessibility', 'This device'], developer: ['Developer', 'This device'],
+  install: ['Install Noise', 'This device'],
   notif: ['Notifications', 'This device'], appearance: ['Appearance', 'This device'], desktop: ['Windows app', 'This device'],
   diag: ['Diagnostics', 'This device'], health: ['Overview & health', 'Server'], overview: ['Name & icon', 'Server'],
   server: ['Channels', 'Server'], access: ['Roles & permissions', 'Server'], members: ['Members', 'Server'],
@@ -50,7 +51,7 @@ export const DESKTOP_KEYS_STORE = 'noise.desktop.globalKeys.v1';
 // The Windows installer: this server's own copy when it serves one
 // (`/download/manifest.json`, NOISE_DOWNLOADS_DIR), else the matching GitHub
 // release. Looked up once per page.
-export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.15/Noise-Setup.exe';
+export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Setup.exe';
 let windowsSetup = null;
 export function windowsDownload() {
   windowsSetup ??= fetch('/download/manifest.json', { cache: 'no-cache' })
@@ -397,6 +398,7 @@ export class Settings {
       this.clearSearch();
       clearTimeout(this.toastTimer);
       $('settings-toast').hidden = true;
+      $('settings-undo').onclick = null;
       this.closeHealth();
       const opener = this.opener;
       this.opener = null;
@@ -829,14 +831,25 @@ export class Settings {
   // A device setting saves the moment it changes; the toast says so
   // ("Noise suppression: Standard"). Errors appear next to their field and
   // the toast only echoes them.
-  toast(text, tone = '') {
+  toast(text, tone = '', undo = null) {
     const box = $('settings-toast');
+    const action = $('settings-undo');
+    action.hidden = !undo;
+    action.onclick = undo;
     $('settings-toast-text').textContent = text;
     if (tone) box.dataset.tone = tone; else delete box.dataset.tone;
     box.querySelector('use')?.setAttribute('href', tone === 'err' ? '#i-alert' : '#i-check');
     box.hidden = false;
     clearTimeout(this.toastTimer);
-    this.toastTimer = setTimeout(() => { box.hidden = true; }, 3600);
+    const hide = () => {
+      if (undo && (box.matches(':focus-within') || box.matches(':hover'))) {
+        this.toastTimer = setTimeout(hide, 1000);
+        return;
+      }
+      box.hidden = true;
+      action.onclick = null;
+    };
+    this.toastTimer = setTimeout(hide, undo ? 12000 : tone === 'err' ? 8000 : 3600);
   }
 
   // ------------------------------------------------------------ server save states (mockup: states › ssave)
@@ -1033,6 +1046,17 @@ export class Settings {
       submit();
     };
     on('allow-previews', 'change', savePreview);
+    const advanced = $('prefs-more');
+    advanced.hidden = true;
+    $('more-voice').setAttribute('aria-expanded', 'false');
+    const countAdvanced = () => {
+      const n = advanced.querySelectorAll(':scope > .row:not([hidden])').length;
+      $('advanced-count').textContent = n + (n === 1 ? ' setting' : ' settings');
+    };
+    const observer = new MutationObserver(countAdvanced);
+    observer.observe(advanced, {subtree:true, attributes:true, attributeFilter:['hidden'], childList:true});
+    signal.addEventListener('abort', () => observer.disconnect(), {once:true});
+    countAdvanced();
     on('more-voice', 'click', () => {
       const panel = $('prefs-more');
       panel.hidden = !panel.hidden;
@@ -1040,7 +1064,7 @@ export class Settings {
     });
     on('channel-notifications', 'click', () => {
       const bell = $('head-notifications');
-      this.opener = bell;
+      this.opener = null; // The menu owns focus and restores its visible anchor.
       $('settings-editor').close();
       bell.click();
     });
@@ -1086,9 +1110,14 @@ export class Settings {
       } catch (e) {
         if (!signal.aborted) {
           field.value = media.outputId;
-          this.outputError(e, 'Could not change the audio output.');
+          if (!prompt || e.name !== 'NotAllowedError' && e.name !== 'AbortError') this.outputError(e, 'Could not change the audio output.');
         }
-      } finally { if (!signal.aborted) field.disabled = choose.disabled = false; }
+      } finally {
+        if (!signal.aborted) {
+          field.disabled = choose.disabled = false;
+          if (prompt && choose.checkVisibility()) choose.focus({ preventScroll:true });
+        }
+      }
     };
     on('audio-output', 'change', () => chooseOutput(false));
     on('choose-output', 'click', () => chooseOutput(true));
@@ -1155,33 +1184,8 @@ export class Settings {
     meter.closest('.row').style.setProperty('--gate', pct(threshold).toFixed(2) + '%');
     meter.style.setProperty('--level', level ? pct(level.db).toFixed(2) + '%' : '0%');
     meter.setAttribute('aria-valuenow', String(threshold));
-    $('prefs-meter').closest('.row').querySelector('.ml-thr').textContent = 'threshold ' + dB(threshold) + ' dB';
-    const you = $('prefs-meter').closest('.row').querySelector('.ml-you');
-    you.hidden = !level;
-    if (level) {
-      you.textContent = 'you ' + dB(Math.max(-60, level.db)) + ' dB';
-      you.style.setProperty('--level', pct(level.db).toFixed(2) + '%');
-    }
-    // One line, as the mockup draws it: −60 dB, the threshold, you, 0 dB.
-    // Each caption is centred on its mark and, where two would touch, they
-    // stand side by side instead (in the marks' order), inside the end
-    // labels; the end labels give way only when the line is too narrow for
-    // all four. Fixed widths (CSS), so nothing moves the page.
-    const scale = you.parentElement;
-    const width = scale.clientWidth, gap = 8;
-    const low = scale.querySelector('.ml-min'), high = scale.querySelector('.ml-max');
-    const captions = [{ el: scale.querySelector('.ml-thr'), at: pct(threshold) }, ...(level ? [{ el: you, at: pct(Math.max(-60, level.db)) }] : [])]
-      .map((c) => ({ ...c, w: c.el.offsetWidth }))
-      .sort((a, b) => a.at - b.at);
-    const room = captions.reduce((sum, c) => sum + c.w + gap, 0);
-    const ends = low.offsetWidth + high.offsetWidth + room + gap <= width;
-    low.style.visibility = high.style.visibility = ends ? '' : 'hidden';
-    const left = ends ? low.offsetWidth + gap : 0, right = ends ? width - high.offsetWidth - gap : width;
-    let edge = left;
-    for (const c of captions) { c.x = Math.max(edge, Math.min(width * c.at / 100 - c.w / 2, right - c.w)); edge = c.x + c.w + gap; }
-    edge = right;
-    for (const c of [...captions].reverse()) { c.x = Math.max(0, Math.min(c.x, edge - c.w)); edge = c.x - gap; }
-    for (const c of captions) c.el.style.left = c.x.toFixed(1) + 'px';
+    meter.querySelector('.ml-thr').textContent = dB(threshold) + ' dB';
+    meter.closest('.row').querySelector('.ml-you').textContent = 'Input ' + (level ? dB(Math.max(-60, level.db)) + ' dB' : '—');
     // Assistive technology hears the threshold at once and the level a few times a second.
     const now = performance.now();
     const text = 'Threshold ' + dB(threshold) + ' dB' + (manual ? '' : ', automatic') + (level ? ', your level ' + dB(level.db) + ' dB, ' + (level.db >= threshold ? 'above' : 'below') + ' the threshold' : '');
@@ -1430,7 +1434,13 @@ export class Settings {
       });
     }
     // Appearance (themes.js owns the storage and the page; the toast confirms it).
-    on('theme-library', 'change', (e) => { const name = e.target.closest('.theme-card')?.querySelector('b, strong, h4, span')?.textContent?.trim(); this.toast('Theme: ' + (name || e.target.value)); });
+    on('theme-library', 'change', (e) => this.toast('Theme: ' + e.target.getAttribute('aria-label')));
+    on('theme-library', 'noise:theme-deleted', ({ detail }) => {
+      this.toast(detail.name + ' deleted', '', () => {
+        detail.restore();
+        this.toast(detail.name + ' restored');
+      });
+    });
     for (const radio of document.querySelectorAll('input[name="noise-density"]'))
       radio.addEventListener('change', () => this.toast('Message density: ' + (radio.closest('label')?.textContent || radio.value).trim()), { signal });
     on('statusline-on', 'change', () => this.toast('Statusline: ' + ($('statusline-on').checked ? 'On' : 'Off')));
@@ -2044,7 +2054,7 @@ export class Settings {
     if (page === 'notif') this.notifFields();
     if (page === 'diag') this.diagFields();
     if (page === 'members') this.renderMembers();
-    if (page === 'desktop') this.loadDesktopState().catch((e) => this.note('Could not read desktop settings' + (e?.message ? ': ' + e.message : '.')));
+    if (page === 'desktop') this.loadDesktopState().catch((e) => this.toast('Could not read desktop settings' + (e?.message ? ': ' + e.message : '.'), 'err'));
     if (page === 'keybinds') this.keybindsPage();
   }
 
@@ -2054,6 +2064,7 @@ export class Settings {
     if (!this.keybinds) {
       const bridge = window.__noiseDesktop;
       this.keybinds = mountKeybinds($('keybinds-page'), {
+        toast: (...args) => this.toast(...args),
         desktop: () => bridge ? { ...this.desktop, globalHotkeys: this.desktop?.globalHotkeys !== false, pttEnabled: !!this.desktop?.pttEnabled, pttLabel: this.desktop?.pttLabel || '' } : null,
         saveDesktopHotkey: bridge?.captureHotkey ? async (id, picked, active = () => true) => {
           picked ||= await bridge.captureHotkey({ allowModifiers: true });
@@ -2082,11 +2093,25 @@ export class Settings {
   // show the explanation when the native controls are unavailable.
   initDesktop() {
     const bridge = window.__noiseDesktop;
+    const signal = this.life.signal;
+    const syncPages = () => {
+      const phone = !bridge && document.body.dataset.layout === 'phone';
+      this.link('desktop').hidden = phone;
+      this.link('install').hidden = !phone;
+      document.querySelector('[data-row="desktop-notify"]').hidden = phone;
+      if (['desktop', 'install', 'keybinds'].includes(this.activePage) && !this.pageVisible(this.activePage) && $('settings-editor').open) {
+        this.page(this.activePage === 'keybinds' ? 'accessibility' : phone ? 'install' : 'desktop');
+        this.link(this.activePage).focus();
+      }
+      if ($('settings-search').value) this.search();
+    };
+    window.addEventListener('noise:layout', syncPages, { signal });
+    window.addEventListener('noise:keybinds', syncPages, { signal });
+    syncPages();
     $('windows-controls').hidden = !bridge;
     $('windows-explanation').hidden = !!bridge;
     $('windows-get').hidden = !!bridge;
     if (!bridge) return;
-    const signal = this.life.signal;
     for (const input of document.querySelectorAll('[data-desktop-pref]')) {
       input.addEventListener('change', async () => {
         const key = input.dataset.desktopPref;
@@ -2094,10 +2119,11 @@ export class Settings {
         input.disabled = true;
         try {
           await this.saveDesktopPrefs({ [key]: value });
+          if (!signal.aborted) this.toast(input.closest('label').textContent.trim() + (value ? ' on' : ' off'));
         } catch (e) {
           if (signal.aborted) return;
           input.checked = !value;
-          this.note('Could not save this desktop setting' + (e?.message ? ': ' + e.message : '.'));
+          this.toast('Could not save this desktop setting' + (e?.message ? ': ' + e.message : '.'), 'err');
         } finally {
           input.disabled = false;
         }
@@ -2109,9 +2135,10 @@ export class Settings {
         overlay.disabled = true;
         try {
           await this.saveDesktopPrefs({ gameOverlay: overlay.value });
+          if (!signal.aborted) this.toast('Overlay: ' + overlay.selectedOptions[0].textContent);
         } catch {
           overlay.value = this.desktop?.gameOverlay || 'off';
-          if (!signal.aborted) this.note('Could not save your overlay position.');
+          if (!signal.aborted) this.toast('Could not save your overlay position.', 'err');
         } finally {
           overlay.disabled = false;
         }
@@ -2206,10 +2233,10 @@ export class Settings {
       }
       await this.saveDesktopPrefs({ pttVk, pttLabel }, active);
       if (!active()) return;
-      this.note('Push-to-Talk key set to ' + pttLabel + '.');
+      this.toast('Push-to-Talk key set to ' + pttLabel + '.');
     } catch (e) {
       if (e?.message === 'Cancelled') return 'cancelled';
-      if (active() && !this.life.signal.aborted) this.note('Could not set the Push-to-Talk key' + (e?.message ? ': ' + e.message : '.'));
+      if (active() && !this.life.signal.aborted) this.toast('Could not set the Push-to-Talk key' + (e?.message ? ': ' + e.message : '.'), 'err');
     } finally {
       delete keyButton.dataset.capturing;
       keyButton.classList.remove('is-capturing');
@@ -2235,26 +2262,44 @@ export class Settings {
         status.replaceChildren(document.createTextNode('Could not check for updates: ' + info.error));
       } else if (available) {
         status.replaceChildren(document.createTextNode('Noise ' + (latest || 'update') + ' is available' + (current ? ' (you have ' + current + ')' : '') + '. '));
-        const safeUrl = safeHref(url);
-        if (info.source === 'github' && bridge.prepareUpdate && bridge.installUpdate && this.updateWindows) {
+        // Only the native check knows which releases Setup can verify.
+        // Host-only builds and UI tags still have a manual download path.
+        const href = safeHref(url);
+        const location = href && new URL(href);
+        const fromHost = info.source === 'host';
+        const manual = href && (fromHost
+          ? info.host?.url === href && location.origin === info.host.origin && location.pathname.startsWith('/download/')
+            && (location.protocol === 'https:' || /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(location.hostname))
+          : href === 'https://github.com/jmpijll/noise/releases' || href.startsWith('https://github.com/jmpijll/noise/releases/'));
+        if (latest && info.source === 'github' && info.canInstall === true && bridge.prepareUpdate && bridge.installUpdate && this.updateWindows) {
+          const progress = document.createElement('span');
           const install = document.createElement('button');
           install.type = 'button';
           install.className = 'chrome-btn is-active';
           install.textContent = 'Update Windows app';
-          install.onclick = () => this.updateWindows(latest, status);
-          status.append(install, document.createTextNode(' '));
-        }
-        if (safeUrl) {
+          install.onclick = async () => {
+            control.disabled = install.disabled = true;
+            try { await this.updateWindows(latest, progress, info); }
+            finally { control.disabled = install.disabled = false; }
+          };
+          status.append(install, document.createTextNode(' '), progress);
+        } else if (manual && bridge.openExternal) {
           const link = document.createElement('a');
-          link.href = safeUrl;
-          link.textContent = info.source === 'host' ? 'Download from this server' : 'Download';
+          link.href = href;
+          link.textContent = fromHost ? 'Download from this server' : 'Open GitHub releases';
           link.rel = 'noopener noreferrer';
-          link.addEventListener('click', (e) => {
+          const progress = document.createElement('span');
+          link.addEventListener('click', async (e) => {
             e.preventDefault();
-            try { Promise.resolve(bridge.openExternal?.(safeUrl)).catch(() => {}); } catch {}
+            try {
+              await bridge.openExternal(href);
+              progress.textContent = ' Opened in your browser.';
+            } catch (error) {
+              progress.textContent = ' ' + (error?.message || 'Could not open the download. Try again.');
+            }
           });
-          status.append(link);
-        }
+          status.append(link, progress);
+        } else status.append('No verified download link is available. Check again later.');
       } else {
         status.replaceChildren(document.createTextNode('Noise is up to date' + (current ? ' (' + current + ')' : '') + '.'));
       }

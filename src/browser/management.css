@@ -57,7 +57,7 @@
 #settings-editor .roles-editor { display: grid; grid-template-columns: minmax(180px, 220px) minmax(0, 1fr); align-items: start; overflow: hidden; }
 .roles-editor > .roles-error { grid-column: 1 / -1; margin: var(--sp-5) var(--sp-5) 0; }
 .roles-side { display: grid; gap: var(--sp-5); padding: var(--sp-5); border-right: 1px solid var(--line); align-content: start; min-width: 0; }
-.role-rail { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-1); }
+.role-rail { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-1); min-width: 0; }
 .role-row { display: grid; grid-template-columns: 12px 10px minmax(0, 1fr) auto; align-items: center; gap: var(--sp-3); min-height: var(--ctl-h-md); padding: 0 var(--sp-4); border-radius: var(--r-sm); color: var(--fg2); font-size: var(--fs-6); cursor: pointer; user-select: none; }
 .role-row:hover { background: var(--bg3); color: var(--fg); }
 .role-row[aria-selected="true"] { background: var(--bg4); color: var(--fg); }
@@ -72,7 +72,10 @@
 .role-create { display: flex; align-items: center; gap: var(--action-gap); margin: 0; }
 .role-create input { flex: 1; min-width: 0; }
 .role-detail { display: grid; gap: var(--sp-6); padding: var(--sp-7) var(--panel-pad); min-width: 0; }
-.role-detail-head { display: grid; gap: var(--sp-4); }
+.role-detail-head { display: grid; gap: var(--sp-4); min-width: 0; }
+.role-detail :is(.perm-group, .role-members, .role-add, .role-tools) { min-width: 0; overflow-wrap: anywhere; }
+.role-detail:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.mgmt-dialog, .mgmt-error { overflow-wrap: anywhere; }
 .role-title-row { display: flex; align-items: center; gap: var(--sp-4); }
 .role-title-row input:not([type=color]) { flex: 1; min-width: 0; font-weight: 600; }
 .role-title-row input[type=color] { flex: none; width: 34px; height: 34px; padding: var(--sp-1); border: 1px solid var(--line2); border-radius: var(--control-radius); background: var(--bg1); cursor: pointer; }
@@ -291,6 +294,21 @@ body[data-layout="phone"] #settings-editor .roles-editor .role-swatch[aria-press
 body[data-layout="phone"] #settings-editor .roles-editor .role-swatches { gap: 0; }
 body[data-layout="phone"] #settings-editor .roles-editor .role-chip-x { width: var(--tap); height: var(--tap); min-height: var(--tap); }
 body[data-layout="phone"] #settings-editor .roles-editor .role-title-row input[type=color] { width: var(--tap); height: var(--tap); min-height: var(--tap); }
+@media (pointer: coarse) {
+  #settings-editor .roles-editor :is(.role-row, .btn, input:not(.sw), select, .mgmt-switch),
+  .mgmt-form .dialog-actions button, .delete-dialog .dialog-actions button { min-height: var(--tap); }
+  #settings-editor .roles-editor :is(.role-title-row input[type=color], .role-chip-x, .role-swatch) {
+    width: var(--tap); height: var(--tap); min-height: var(--tap);
+  }
+}
+@media (forced-colors: active) {
+  #settings-editor .roles-editor :is(.role-row[aria-selected="true"], .role-swatch[aria-pressed="true"]) {
+    border: 2px solid Highlight;
+  }
+  #settings-editor .roles-editor :is(.role-row, .role-swatch):focus-visible { outline: 2px dashed ButtonText; }
+  #settings-editor .roles-editor input.sw, .mgmt-dialog input.sw { appearance: auto; }
+  #settings-editor .roles-editor input.sw::after, .mgmt-dialog input.sw::after { display: none; }
+}
 .menu-popover .menu-note { padding: var(--sp-3) var(--control-pad-x) var(--sp-4); max-width: 26ch; border-bottom: 1px solid var(--line, currentColor); }
 /* Unread indicator on a voice channel with a pending voice invite. */
 #channels [data-id].has-voice-invite { position: relative; }

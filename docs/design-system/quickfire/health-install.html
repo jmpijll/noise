@@ -1,0 +1,144 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Noise · Quickfire</title><style>
+@font-face{font-family:Figtree;src:url(../../../assets/fonts/figtree/Figtree-Variable.woff2) format('woff2');font-weight:300 900}
+*{box-sizing:border-box}body{margin:0;color:var(--foreground,CanvasText);font:14px/1.35 Figtree,system-ui}section{margin:auto;max-width:720px;padding:4px 2px 12px}h2{font-size:17px;margin:0 0 5px}p{margin:3px 0 10px;color:var(--muted-foreground,GrayText);font-size:13px}
+.row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}h3{margin:3px 0 7px;font-size:14px;font-weight:650}em{color:var(--success,#399f78);font-style:normal;font-weight:600;font-size:12px;margin-left:6px}
+.ui{--bg0: #09090a;
+  --bg1: #0e0e10;
+  --bg2: #121214;
+  --bg3: #18181b;
+  --bg4: #1f1f23;
+  --bg5: #27272c;
+  --line: rgba(255, 255, 255, 0.055);
+  --line2: rgba(255, 255, 255, 0.09);
+  --line3: rgba(255, 255, 255, 0.14);
+  --fg: #ececef;
+  --fg2: #a8a8b0;
+  --fg3: #8b8b94;
+  --fg4: #5c5c64;
+  --txt: #dcdce0;
+  --live: #c62f2f;
+  --live-ink: #ffffff;
+  --live-soft: rgba(198, 47, 47, 0.16);
+  --amber: #ffb562;
+  --amber-ink: #1c150f;
+  --amber-soft: rgba(255, 181, 98, 0.1);
+  --amber-line: rgba(255, 181, 98, 0.32);
+  --green: #3ecf8e;
+  --green-soft: rgba(62, 207, 142, 0.12);
+  --green-line: rgba(62, 207, 142, 0.4);
+  --red: #f25f5c;
+  --red-ink: #ffffff;
+  --red-soft: rgba(242, 95, 92, 0.13);
+  --red-line: rgba(242, 95, 92, 0.36);
+  --blue: #7aa7ff;
+  --blue-soft: rgba(122, 167, 255, 0.12);
+  --focus: #ffb562;color:var(--fg);background:var(--bg2);border-radius:13px;overflow:hidden;font:14px/1.35 Figtree,system-ui;box-shadow:0 0 0 1px #8883}
+.i{height:18px;width:18px;stroke:currentColor;stroke-width:1.75;fill:none;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;flex:none}
+.flex{display:flex;align-items:center;gap:8px}.end{margin-left:auto}.muted{color:var(--fg2)}.ok{color:var(--green)}.gold{color:var(--amber)}
+@media(max-width:600px){.row{grid-template-columns:1fr}article{max-width:340px;width:100%;margin:auto}}
+.ui{padding:14px;display:flex;flex-direction:column;gap:10px;font-size:13px;border:1px solid var(--line2);line-height:1.35}.ui b,.ui strong{font-weight:600}.ui b{font-size:15px;letter-spacing:-.25px}.ui small{font-size:12px;color:var(--fg2)}.ui .action{color:var(--amber);font-weight:600}.btn,.field,.note,.keys{padding:9px 10px;border-radius:8px;background:var(--bg4);border:1px solid var(--line2)}.btn{font-weight:600;text-align:center}.pri{color:var(--amber-ink);background:var(--amber)}.note{display:flex;align-items:center;justify-content:space-between;font-size:12px;gap:4px}.danger{background:var(--red-soft);color:var(--red);border-color:var(--red-line)}.key{font-size:12px;background:var(--bg5);padding:4px 7px;border-radius:5px;border:1px solid var(--line3);margin-left:auto}.title{font-size:12px;font-weight:600;color:var(--fg2);display:flex;align-items:center;gap:6px}.brand{display:flex;align-items:center;gap:7px}.brand svg{height:23px;width:auto}.brand svg:first-child{height:28px}.ui .mark{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:#423858;color:#dfc7ff;font-weight:650;font-size:14px}.server{line-height:1.25}.server small{display:block;margin-top:3px}.ui .ok{display:flex;align-items:center;gap:5px;font-size:12px}.ok svg{width:15px}.field{height:34px;margin-top:4px;background:var(--bg1)}.nav{display:flex;gap:11px;color:var(--fg2);font-size:12px;align-items:center;height:26px;border-bottom:1px solid var(--line2);padding-bottom:8px}.nav strong{color:var(--amber)}.auth{min-height:312px}.toast{min-height:153px}.shortcuts{min-height:168px}.invite{min-height:226px}.foot{margin-top:auto;display:grid;gap:9px}.ui .center{text-align:center}.ui .i{width:16px;height:16px}.row article>p{margin-top:7px;font-size:12.5px}.ui .sep{height:1px;background:var(--line2)}h2{border-top:1px solid var(--border,#8884);padding-top:10px}section{padding-bottom:2px}.tabs{font-size:12px;display:flex;gap:4px}.tabs span{flex:1;background:var(--bg4);border-radius:6px;text-align:center;padding:6px}.tabs .on{background:var(--amber-soft);color:var(--amber)}.ui .host{font-size:16px}.ui .trust{font-size:12px;color:var(--fg2)}@media(min-width:601px){.row article{display:flex;flex-direction:column}.row article .ui{flex:1}.row article>p{min-height:36px}}
+h3{font-size:13.5px}em{font-size:11.5px}
+.ui{padding:12px;gap:9px}.ui .mini{font-size:11px;color:var(--fg2)}.ui .field{display:flex;align-items:center;margin-top:3px;color:var(--fg)}.btn{padding:8px 10px}.ui .focused{outline:2px solid var(--focus);outline-offset:2px}.ui .action{font-size:12px}
+.dim{color:var(--fg3)}.ui .note{gap:7px;line-height:1.35}.switch{width:30px;height:17px;border-radius:20px;background:#48484e;padding:3px;margin-left:auto;display:flex;flex:none}.switch:after{content:'';border-radius:100%;width:11px;height:11px;background:var(--fg)}.enabled{background:var(--amber);justify-content:flex-end}.enabled:after{background:var(--bg1)}.ui .sub{display:flex;gap:7px;align-items:center;font-size:12px;color:var(--fg2);min-height:18px}.inset{background:var(--bg3);padding:10px;border:1px solid var(--line2);border-radius:10px;display:grid;gap:8px}.ui .caption{display:flex;justify-content:space-between;font-size:12px;color:var(--fg2);align-items:center}.caption svg{width:14px}.ui .bar{margin-top:auto;display:flex;align-items:center;justify-content:flex-end;gap:10px}.ui .bar .btn{font-size:12px}.ui .bar .mini{margin-right:auto}.ui .weak{opacity:.62}.ui .draft{color:var(--fg2);font-size:12px;padding:8px;border-radius:7px;background:var(--bg4)}.ui .warning{background:var(--amber-soft);border-radius:8px;padding:9px;font-size:12px;color:var(--amber)}
+.ui .role{display:flex;gap:6px;align-items:center}.role:before{content:'';background:#ab92ec;height:10px;width:10px;border-radius:50%}.ui .muted{font-size:12px}.ui .channel{background:var(--bg3);padding:8px 10px;border:1px solid var(--line2);border-radius:7px}.ui .notice{font-size:12px;line-height:1.4;padding:9px;background:var(--bg4);border:1px solid var(--line2);border-radius:10px}.ui .tray{display:flex;align-items:center;gap:9px;justify-content:flex-end;padding:6px 8px;background:#25262b;border-radius:5px;font:11px system-ui}.ui .app svg{height:20px;display:block}.ui .app{position:relative}.ui .app .state{display:grid;place-items:center;position:absolute;right:-5px;bottom:-4px;background:var(--green);color:var(--bg0);border-radius:10px;border:1px solid var(--bg0);width:15px;height:15px}.ui .state svg{width:11px;height:11px;stroke-width:2.4}
+.ui .chart{display:block;width:100%;height:44px;background:linear-gradient(transparent 48%,var(--line2) 49%,transparent 51%);border-bottom:1px solid var(--line2)}.ui .data{padding:8px;border-radius:8px;border:1px solid var(--line2);background:var(--bg3);display:grid;gap:6px}.ui .chart-title{font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px}.ui .bar .danger{white-space:nowrap}.ui .tab{color:var(--fg2);padding:6px 0;border-bottom:1px solid var(--line2);font-size:12px}.ui .tab b{font-size:12px;color:var(--amber)}.ui .tray .app{margin:0 4px}.ui .win{display:flex;align-items:center;font-size:12px;gap:6px;padding-bottom:7px;border-bottom:1px solid var(--line2)}.win .app svg{height:15px}.win .end{letter-spacing:5px}.ui .phone-row{display:flex;gap:7px;align-items:center;min-height:37px}.ui .phone-row+.phone-row{border-top:1px solid var(--line2)}.ui .foot{gap:6px}
+</style><svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-hash" viewBox="0 0 24 24"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></symbol>
+<symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5Z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/></symbol>
+<symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+<symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-phoneoff" viewBox="0 0 24 24"><path d="M10.1 13.9a14 14 0 0 0 3.732 2.668 1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2 18 18 0 0 1-12.728-5.272"/><path d="M22 2 2 22"/><path d="M4.76 13.582A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 .244.473"/></symbol>
+<symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+<symbol id="i-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+<symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></symbol>
+<symbol id="i-bell" viewBox="0 0 24 24"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol id="i-keys" viewBox="0 0 24 24"><path d="M10 8h.01M12 12h.01M14 8h.01M16 12h.01M18 8h.01M6 8h.01M7 16h10M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></symbol>
+<symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+<symbol id="i-win" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20"/><path d="M6 6.5h.01M9 6.5h.01"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+<symbol id="i-pulse" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
+<symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+<symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+<symbol id="i-square" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="1"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></symbol>
+<symbol id="i-export" viewBox="0 0 24 24"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" x2="12" y1="2" y2="15"/></symbol></svg>
+<section id="W105"><h2>W105 · Where to find stream diagnostics</h2><p>Previously, the reports are under “Show as table” and disappear when there’s no data.</p><div class="row">
+<article><h3>A · Health card<em>Selected</em></h3><div class="ui W105"><div class="caption"><strong>Health</strong> Last 5 min</div><div class="chart-title"><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg> Outbound traffic</div><svg viewBox="0 0 200 44" class="chart" preserveAspectRatio="none"><path fill="var(--amber-soft)" d="M0 37L15 34 31 35 38 16 54 22 67 19 75 29 85 28 93 9 102 11 109 4 120 17 130 19 141 31 148 24 164 30 180 19 200 21V44H0Z"/><path fill="none" stroke="var(--amber)" stroke-width="1.7" d="M0 37L15 34 31 35 38 16 54 22 67 19 75 29 85 28 93 9 102 11 109 4 120 17 130 19 141 31 148 24 164 30 180 19 200 21"/></svg><div class="sub">›　Show as table</div><div class="data"><div class="chart-title"><svg class="i" aria-hidden="true"><use href="#i-chart"/></svg> Stream diagnostics<span class="end">⌃</span></div><div class="caption">Active streams <strong>1</strong></div><small>No client reports yet. Members can turn reporting off.</small></div></div><p>A separate, collapsible card. Shown open here.</p></article>
+<article><h3>B · Chart details</h3><div class="ui W105"><div class="caption"><strong>Health</strong> Last 5 min</div><div class="chart-title"><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg> Outbound traffic</div><svg viewBox="0 0 200 44" class="chart" preserveAspectRatio="none"><path fill="var(--amber-soft)" d="M0 37L15 34 31 35 38 16 54 22 67 19 75 29 85 28 93 9 102 11 109 4 120 17 130 19 141 31 148 24 164 30 180 19 200 21V44H0Z"/><path fill="none" stroke="var(--amber)" stroke-width="1.7" d="M0 37L15 34 31 35 38 16 54 22 67 19 75 29 85 28 93 9 102 11 109 4 120 17 130 19 141 31 148 24 164 30 180 19 200 21"/></svg><div class="data"><strong>⌄　Table and stream details</strong><div class="caption">18:07 <span>6.2 Mbps</span></div><div class="sep"></div><div class="caption">Active streams <strong>1</strong></div><small>No client reports yet. Members can turn reporting off.</small></div></div><p>Keeps Health compact. Reports stay behind the chart disclosure.</p></article>
+<article><h3>C · Developer</h3><div class="ui W105"><div class="caption">Settings <svg class="i" aria-hidden="true"><use href="#i-gear"/></svg></div><b>Developer</b><div class="btn">Copy diagnostics</div><div class="data"><div class="chart-title"><svg class="i" aria-hidden="true"><use href="#i-chart"/></svg> Stream diagnostics<span class="end">⌃</span></div><div class="caption">Active streams <strong>1</strong></div><small>No client reports yet. Members can turn reporting off.</small></div></div><p>Groups troubleshooting tools. Owners must leave Health.</p></article></div></section>
+<section id="W106"><h2>W106 · Closing the Windows app in a call</h2><p>Previously, Close hides Noise in the tray. The call and mic stay on.</p><div class="row">
+<article><h3>A · First notice</h3><div class="ui W106"><div class="win"><div class="app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg></div> Noise<span class="end">−　□　×</span></div><div class="notice"><div class="flex"><div class="app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg></div><strong>Noise is still running</strong></div><div style="margin-top:7px">You’re still in Lounge. Your mic is on.</div></div><div class="foot"><small>Later closes</small><div class="tray">⌃ <div class="app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg></div> <svg class="i" aria-hidden="true"><use href="#i-vol"/></svg> 18:07</div></div></div><p>Explain it once. Later, the tray icon gives no mic status.</p></article>
+<article><h3>B · Status icon<em>Selected</em></h3><div class="ui W106"><div class="win"><div class="app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg></div> Noise<span class="end">−　□　×</span></div><div class="notice"><div class="flex"><div class="app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg></div><strong>Noise is still running</strong></div><div style="margin-top:7px">You’re still in Lounge. Your mic is on.</div></div><div class="foot"><small>Later closes · Mic on</small><div class="tray">⌃ <div class="app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg><span class="state"><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg></span></div> <svg class="i" aria-hidden="true"><use href="#i-vol"/></svg> 18:07</div></div></div><p>Keep a visible status mark for the mic, sharing or unread activity.</p></article>
+<article><h3>C · Exit by default</h3><div class="ui W106"><div class="win"><div class="app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg></div> Noise<span class="end">−　□　×</span></div><b>Leave the call and exit?</b><small>You can keep Noise running in the tray instead.</small><div class="foot"><div class="btn">Keep running</div><div class="btn danger">Leave and exit</div></div></div><p>Ask on first close and confirm during calls. Changes the default.</p></article></div></section>
+<section id="W107"><h2>W107 · Install and notification options on phones</h2><p>Previously, a phone can show a Windows download and a desktop notification switch.</p><div class="row">
+<article><h3>A · Hide both</h3><div class="ui W107"><div class="flex"><svg class="i" aria-hidden="true"><use href="#i-left"/></svg><b>Settings</b><span class="end"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></span></div><div class="tab">Voice　 Theme　<b>Sounds</b></div><div class="phone-row">Message sound<span class="switch enabled"></span></div><div class="phone-row">Join sound<span class="switch enabled"></span></div><div class="phone-row">Leave sound<span class="switch"></span></div></div><p>Remove unavailable features. No install guidance.</p></article>
+<article><h3>B · Install help<em>Selected</em></h3><div class="ui W107"><div class="flex"><svg class="i" aria-hidden="true"><use href="#i-left"/></svg><b>Settings</b><span class="end"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></span></div><div class="tab">Voice　 Theme　<b>Install</b></div><div class="phone-row"><div class="app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg></div><b>Install Noise</b></div><div class="btn pri">Install on this phone</div><small>On iPhone, use Share, then Add to Home Screen.</small></div><p>Use the available install route. Hide notifications until supported.</p></article>
+<article><h3>C · Add Web Push</h3><div class="ui W107"><div class="flex"><svg class="i" aria-hidden="true"><use href="#i-left"/></svg><b>Settings</b><span class="end"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></span></div><div class="tab">Voice　 Theme　<b>Install</b></div><div class="phone-row"><div class="app"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg></div><b>Install Noise</b></div><div class="btn pri">Install on this phone</div><div class="phone-row"><svg class="i" aria-hidden="true"><use href="#i-bell"/></svg> Background mentions<span class="switch enabled"></span></div></div><p>Also deliver mentions when closed. Requires host and client work.</p></article></div></section></html>

@@ -1,0 +1,103 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Noise · Quickfire</title><style>
+@font-face{font-family:Figtree;src:url(../../../assets/fonts/figtree/Figtree-Variable.woff2) format('woff2');font-weight:300 900}
+*{box-sizing:border-box}body{margin:0;color:var(--foreground,CanvasText);font:14px/1.35 Figtree,system-ui}section{margin:auto;max-width:720px;padding:4px 2px 12px}h2{font-size:17px;margin:0 0 5px}p{margin:3px 0 10px;color:var(--muted-foreground,GrayText);font-size:13px}
+.row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}h3{margin:3px 0 7px;font-size:14px;font-weight:650}em{color:var(--success,#399f78);font-style:normal;font-weight:600;font-size:12px;margin-left:6px}
+.ui{--bg0: #09090a;
+  --bg1: #0e0e10;
+  --bg2: #121214;
+  --bg3: #18181b;
+  --bg4: #1f1f23;
+  --bg5: #27272c;
+  --line: rgba(255, 255, 255, 0.055);
+  --line2: rgba(255, 255, 255, 0.09);
+  --line3: rgba(255, 255, 255, 0.14);
+  --fg: #ececef;
+  --fg2: #a8a8b0;
+  --fg3: #8b8b94;
+  --fg4: #5c5c64;
+  --txt: #dcdce0;
+  --live: #c62f2f;
+  --live-ink: #ffffff;
+  --live-soft: rgba(198, 47, 47, 0.16);
+  --amber: #ffb562;
+  --amber-ink: #1c150f;
+  --amber-soft: rgba(255, 181, 98, 0.1);
+  --amber-line: rgba(255, 181, 98, 0.32);
+  --green: #3ecf8e;
+  --green-soft: rgba(62, 207, 142, 0.12);
+  --green-line: rgba(62, 207, 142, 0.4);
+  --red: #f25f5c;
+  --red-ink: #ffffff;
+  --red-soft: rgba(242, 95, 92, 0.13);
+  --red-line: rgba(242, 95, 92, 0.36);
+  --blue: #7aa7ff;
+  --blue-soft: rgba(122, 167, 255, 0.12);
+  --focus: #ffb562;color:var(--fg);background:var(--bg2);border-radius:13px;overflow:hidden;font:14px/1.35 Figtree,system-ui;box-shadow:0 0 0 1px #8883}
+.i{height:18px;width:18px;stroke:currentColor;stroke-width:1.75;fill:none;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle;flex:none}
+.flex{display:flex;align-items:center;gap:8px}.end{margin-left:auto}.muted{color:var(--fg2)}.ok{color:var(--green)}.gold{color:var(--amber)}
+@media(max-width:600px){.row{grid-template-columns:1fr}article{max-width:340px;width:100%;margin:auto}}
+.ui{padding:14px;display:flex;flex-direction:column;gap:10px;font-size:13px;border:1px solid var(--line2);line-height:1.35}.ui b,.ui strong{font-weight:600}.ui b{font-size:15px;letter-spacing:-.25px}.ui small{font-size:12px;color:var(--fg2)}.ui .action{color:var(--amber);font-weight:600}.btn,.field,.note,.keys{padding:9px 10px;border-radius:8px;background:var(--bg4);border:1px solid var(--line2)}.btn{font-weight:600;text-align:center}.pri{color:var(--amber-ink);background:var(--amber)}.note{display:flex;align-items:center;justify-content:space-between;font-size:12px;gap:4px}.danger{background:var(--red-soft);color:var(--red);border-color:var(--red-line)}.key{font-size:12px;background:var(--bg5);padding:4px 7px;border-radius:5px;border:1px solid var(--line3);margin-left:auto}.title{font-size:12px;font-weight:600;color:var(--fg2);display:flex;align-items:center;gap:6px}.brand{display:flex;align-items:center;gap:7px}.brand svg{height:23px;width:auto}.brand svg:first-child{height:28px}.ui .mark{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:#423858;color:#dfc7ff;font-weight:650;font-size:14px}.server{line-height:1.25}.server small{display:block;margin-top:3px}.ui .ok{display:flex;align-items:center;gap:5px;font-size:12px}.ok svg{width:15px}.field{height:34px;margin-top:4px;background:var(--bg1)}.nav{display:flex;gap:11px;color:var(--fg2);font-size:12px;align-items:center;height:26px;border-bottom:1px solid var(--line2);padding-bottom:8px}.nav strong{color:var(--amber)}.auth{min-height:312px}.toast{min-height:153px}.shortcuts{min-height:168px}.invite{min-height:226px}.foot{margin-top:auto;display:grid;gap:9px}.ui .center{text-align:center}.ui .i{width:16px;height:16px}.row article>p{margin-top:7px;font-size:12.5px}.ui .sep{height:1px;background:var(--line2)}h2{border-top:1px solid var(--border,#8884);padding-top:10px}section{padding-bottom:2px}.tabs{font-size:12px;display:flex;gap:4px}.tabs span{flex:1;background:var(--bg4);border-radius:6px;text-align:center;padding:6px}.tabs .on{background:var(--amber-soft);color:var(--amber)}.ui .host{font-size:16px}.ui .trust{font-size:12px;color:var(--fg2)}@media(min-width:601px){.row article{display:flex;flex-direction:column}.row article .ui{flex:1}.row article>p{min-height:36px}}</style><svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+<symbol id="i-keys" viewBox="0 0 24 24"><path d="M10 8h.01M12 12h.01M14 8h.01M16 12h.01M18 8h.01M6 8h.01M7 16h10M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol></svg><section><h2>W98 · Reset keys and delete a theme</h2><p>Previously, Reset happens immediately. Delete asks first. Neither can be undone.</p><div class="row">
+<article><h3>A · Undo both<em>Selected</em></h3><div class="ui toast"><span class="title">After either action</span><div class="note">All keys reset<span class="action">Undo</span></div><div class="note">Dusk deleted<span class="action">Undo</span></div></div><p>Fast recovery, if you catch the notice.</p></article>
+<article><h3>B · Confirm both</h3><div class="ui toast"><b>Reset all keys?</b><small>Your custom keys will be lost.</small><div class="foot"><div class="flex"><div class="btn">Cancel</div><div class="btn danger">Reset keys</div></div></div></div><p>Extra tap. No recovery afterward.</p></article>
+<article><h3>C · Mix the two</h3><div class="ui toast"><div class="note">All keys reset<span class="action">Undo</span></div><div class="sep"></div><strong>Delete Dusk?</strong><div class="flex"><div class="btn">Cancel</div><div class="btn danger">Delete</div></div></div><p>Undo Reset. Confirm Delete.</p></article></div></section><section><h2>W99 · Keybinds on a phone</h2><p>Previously, the recorder waits for a physical key even when no keyboard is connected.</p><div class="row">
+<article><h3>A · Hide until typing<em>Selected</em></h3><div class="ui shortcuts"><div class="nav"><strong>Audio</strong> Theme Notifications</div><b>Voice &amp; audio</b><div class="flex">Input device</div><div class="field muted">System default</div></div><p>Show keyboard tools after a physical keypress. Detection can be imperfect.</p></article>
+<article><h3>B · Read-only list</h3><div class="ui shortcuts"><div class="nav">Audio <strong>Keybinds</strong> Theme</div><b>Keybinds</b><div class="flex">Mute mic<span class="key">Ctrl M</span></div><small>Connect a keyboard to change keys.</small></div><p>Keep shortcuts discoverable. Uses a settings tab.</p></article>
+<article><h3>C · Keep editing</h3><div class="ui shortcuts"><div class="nav">Audio <strong>Keybinds</strong> Theme</div><b>Keybinds</b><div class="note">Mute mic<span class="gold">Press a key…</span></div><small>Requires a physical keyboard.</small></div><p>A hint explains why recording can stall.</p></article></div></section><section><h2>W100 · An expired invite</h2><p>Previously, the notice leaves you with no next step. These examples assume a matching server key.</p><div class="row">
+<article><h3>A · Two ways out<em>Selected</em></h3><div class="ui invite"><div class="flex"><span class="mark">AH</span><div class="server"><b>After Hours</b><small>lounge.example</small></div></div><b>This invite has expired</b><small>Ask Ari for a fresh invite.</small><div class="foot"><div class="btn pri">Use another invite link</div><div class="action center">Sign in to After Hours</div></div></div><p>Keep the inviter visible and allow a fresh link.</p></article>
+<article><h3>B · Go to sign-in</h3><div class="ui invite"><div class="brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1450 405">
+  <title>Noise wordmark</title>
+  <g fill="#ececef" fill-rule="evenodd">
+    <path d="m4 399 70-225c12-37 33-55 70-55h178c40 0 62 29 53 68l-55 212H211l50-185c2-9-1-13-10-13h-68c-14 0-22 6-26 20l-49 178Z"/>
+    <path d="M432 399c-52 0-83-37-70-89l30-111c14-51 44-80 94-80h143c47 0 74 35 62 82l-33 123c-13 47-43 75-89 75Zm44-88h73c13 0 21-7 25-21l17-65c4-16-3-24-18-24h-69c-15 0-23 8-27 22l-17 66c-4 14 2 22 16 22Z"/>
+    <path d="m665 399 69-280h96l-69 280Zm74-345 67-47 47 45-68 49Z"/>
+    <path d="m778 399 61-84h151c9 0 12-10 4-12l-126-24c-38-7-51-28-43-64l6-24c11-47 39-72 84-72h224l-47 77H939c-8 0-12 11-3 13l124 23c37 7 50 31 41 65l-8 34c-12 46-40 68-86 68Z"/>
+    <path d="M1161 399c-42 0-66-31-56-73l36-138c12-45 39-69 82-69h155c44 0 68 29 57 73l-15 60c-2 7-5 10-13 12l-192 36c-8 1-10 15-1 15h202l-55 84Zm65-166 98-18c7-1 9-4 10-10l1-5c1-5-1-8-7-8h-69c-14 0-21 6-25 18Z"/>
+  </g>
+</svg></div><b>Sign in to Noise</b><div class="note">Your invite expired.</div><div>Username<div class="field"></div></div></div><p>Faster for members. Loses who to ask.</p></article>
+<article><h3>C · Sign-in link</h3><div class="ui invite"><div class="flex"><span class="mark">AH</span><div class="server"><b>After Hours</b><small>lounge.example</small></div></div><b>This invite has expired</b><small>Ask Ari for a fresh invite.</small><div class="foot"><div class="action center">Sign in to After Hours</div></div></div><p>Simpler. Guests need to reopen a new link.</p></article></div></section><section><h2>W101 · Which server is asking for your password?</h2><p>Previously, every server says “Sign in to Noise”. The examples show arrival from a valid invite.</p><div class="row">
+<article><h3>A · Server header<em>Selected</em></h3><div class="ui auth"><div class="brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1450 405">
+  <title>Noise wordmark</title>
+  <g fill="#ececef" fill-rule="evenodd">
+    <path d="m4 399 70-225c12-37 33-55 70-55h178c40 0 62 29 53 68l-55 212H211l50-185c2-9-1-13-10-13h-68c-14 0-22 6-26 20l-49 178Z"/>
+    <path d="M432 399c-52 0-83-37-70-89l30-111c14-51 44-80 94-80h143c47 0 74 35 62 82l-33 123c-13 47-43 75-89 75Zm44-88h73c13 0 21-7 25-21l17-65c4-16-3-24-18-24h-69c-15 0-23 8-27 22l-17 66c-4 14 2 22 16 22Z"/>
+    <path d="m665 399 69-280h96l-69 280Zm74-345 67-47 47 45-68 49Z"/>
+    <path d="m778 399 61-84h151c9 0 12-10 4-12l-126-24c-38-7-51-28-43-64l6-24c11-47 39-72 84-72h224l-47 77H939c-8 0-12 11-3 13l124 23c37 7 50 31 41 65l-8 34c-12 46-40 68-86 68Z"/>
+    <path d="M1161 399c-42 0-66-31-56-73l36-138c12-45 39-69 82-69h155c44 0 68 29 57 73l-15 60c-2 7-5 10-13 12l-192 36c-8 1-10 15-1 15h202l-55 84Zm65-166 98-18c7-1 9-4 10-10l1-5c1-5-1-8-7-8h-69c-14 0-21 6-25 18Z"/>
+  </g>
+</svg></div><div class="flex"><span class="mark">AH</span><div class="server"><b>After Hours</b><small>lounge.example</small></div></div><div class="ok"><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg>Server key matches</div><div class="foot"><div>Username<div class="field"></div></div><div>Password<div class="field"></div></div><div class="btn pri">Sign in</div></div></div><p>Always show the host. Include verified invite details when available.</p></article>
+<article><h3>B · Inside the invite</h3><div class="ui auth"><div class="flex"><span class="mark">AH</span><div class="server"><b>After Hours</b><small>lounge.example</small></div></div><small>Ari invited you to After Hours.</small><div class="tabs"><span>Join</span><span class="on">Sign in</span></div><div class="foot"><div>Username<div class="field"></div></div><div>Password<div class="field"></div></div><div class="btn pri">Sign in</div></div><div class="ok"><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg>Server key matches</div></div><p>Keeps the invite in view. Direct sign-in stays generic.</p></article>
+<article><h3>C · Host in title</h3><div class="ui auth"><div class="brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Noise</title>
+  <rect width="64" height="64" rx="15" fill="#ffb562"/>
+  <g fill="#241b17">
+    <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+    <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
+  </g>
+</svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1450 405">
+  <title>Noise wordmark</title>
+  <g fill="#ececef" fill-rule="evenodd">
+    <path d="m4 399 70-225c12-37 33-55 70-55h178c40 0 62 29 53 68l-55 212H211l50-185c2-9-1-13-10-13h-68c-14 0-22 6-26 20l-49 178Z"/>
+    <path d="M432 399c-52 0-83-37-70-89l30-111c14-51 44-80 94-80h143c47 0 74 35 62 82l-33 123c-13 47-43 75-89 75Zm44-88h73c13 0 21-7 25-21l17-65c4-16-3-24-18-24h-69c-15 0-23 8-27 22l-17 66c-4 14 2 22 16 22Z"/>
+    <path d="m665 399 69-280h96l-69 280Zm74-345 67-47 47 45-68 49Z"/>
+    <path d="m778 399 61-84h151c9 0 12-10 4-12l-126-24c-38-7-51-28-43-64l6-24c11-47 39-72 84-72h224l-47 77H939c-8 0-12 11-3 13l124 23c37 7 50 31 41 65l-8 34c-12 46-40 68-86 68Z"/>
+    <path d="M1161 399c-42 0-66-31-56-73l36-138c12-45 39-69 82-69h155c44 0 68 29 57 73l-15 60c-2 7-5 10-13 12l-192 36c-8 1-10 15-1 15h202l-55 84Zm65-166 98-18c7-1 9-4 10-10l1-5c1-5-1-8-7-8h-69c-14 0-21 6-25 18Z"/>
+  </g>
+</svg></div><b class="host">Sign in to lounge.example</b><small>Use your account on this host.</small><div class="foot"><div>Username<div class="field"></div></div><div>Password<div class="field"></div></div><div class="btn pri">Sign in</div></div></div><p>Compact. No server image or key status.</p></article></div></section></html>

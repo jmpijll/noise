@@ -356,10 +356,17 @@ pub(super) async fn dispatch(
                                 )?);
                             }
                             let join_us = accounts::workspace_presence::join_clock();
-                            let mic_start = voice_channel.and_then(|ch| {
+                            let mic_start = if let Some(ch) = voice_channel {
                                 let peers = prod.live.lock().unwrap();
+                                // The same gate protects the inverse check in media admission.
+                                // Watching, including watching a different channel, is independent.
+                                ensure!(!peers.values().any(|p| {
+                                    p.member == member && p.channel != ch && p.is_open_share()
+                                }), accounts::Denied::Conflict("voice_share_channel"));
                                 earliest_live_mic(&peers, member, ch)
-                            });
+                            } else {
+                                None
+                            };
                             Ok((gate, now_ms, join_us, mic_start))
                         },
                     )?;
@@ -429,29 +436,19 @@ pub(super) async fn dispatch(
             let prod = product.clone();
             let reply = product
                 .with_write_db(move |db| {
-                    let (actor, reply) =
-                        accounts::execute_disconnect_voice(db, session.as_deref(), member_id)?;
-                    let live_channel = {
-                        let _changes = prod.lock_changes();
-                        let ch = prod
-                            .live
-                            .lock()
-                            .unwrap()
-                            .values()
-                            .find(|p| {
-                                p.member == member_id && p.connection.close_reason().is_none()
-                            })
-                            .map(|p| p.channel);
-                        prod.close_member_media(member_id, None, b"disconnected from voice");
-                        ch
-                    };
-                    let gate = prod.lock_presence_gate();
+                    let (actor, (reply, gate)) = accounts::execute_disconnect_voice(
+                        db, session.as_deref(), member_id, || prod.lock_presence_gate(),
+                    )?;
+                    let live_channel = prod.live.lock().unwrap().values()
+                        .find(|p| p.member == member_id && voice_preview::is_open_mic(p))
+                        .map(|p| p.channel);
+                    let prev_ch = reply["previous_channel_id"].as_i64().or(live_channel);
+                    prod.close_voice_media(member_id, prev_ch, b"disconnected from voice");
                     prod.reconcile_all_with_db(db, &gate);
                     drop(gate);
                     if let Some(state) = &prod.preview {
                         state.flush_and_publish(&prod, db, None)?;
                     }
-                    let prev_ch = reply["previous_channel_id"].as_i64().or(live_channel);
                     prod.emit(ServerEvent::Moderation {
                         member_id,
                         action: "voice_disconnected".into(),
@@ -472,36 +469,18 @@ pub(super) async fn dispatch(
             let prod = product.clone();
             let reply = product
                 .with_write_db(move |db| {
-                    let live_channel = prod
-                        .live
-                        .lock()
-                        .unwrap()
-                        .values()
-                        .find(|p| p.member == member_id && p.connection.close_reason().is_none())
-                        .map(|p| p.channel);
-                    let now_ms = prod.now_ms();
-                    let join_us = accounts::workspace_presence::join_clock();
-                    let (actor, reply) = accounts::execute_move_voice_member(
-                        db,
-                        session.as_deref(),
-                        member_id,
-                        channel_id,
-                        now_ms,
-                        join_us,
-                        live_channel,
+                    let (actor, (reply, gate)) = accounts::execute_move_voice_member(
+                        db, session.as_deref(), member_id, channel_id, || {
+                            let gate = prod.lock_presence_gate();
+                            let live_channel = prod.live.lock().unwrap().values()
+                                .find(|p| p.member == member_id && voice_preview::is_open_mic(p))
+                                .map(|p| p.channel);
+                            (gate, prod.now_ms(), accounts::workspace_presence::join_clock(), live_channel)
+                        },
                     )?;
-                    let moved = reply["moved"] == true;
                     let prev_ch = reply["previous_channel_id"].as_i64();
-                    if moved {
-                        {
-                            let _changes = prod.lock_changes();
-                            prod.close_member_media(
-                                member_id,
-                                prev_ch,
-                                b"moved to another voice channel",
-                            );
-                        }
-                        let gate = prod.lock_presence_gate();
+                    if reply["moved"] == true {
+                        prod.close_voice_media(member_id, prev_ch, b"moved to another voice channel");
                         prod.reconcile_all_with_db(db, &gate);
                         drop(gate);
                         if let Some(state) = &prod.preview {

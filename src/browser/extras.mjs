@@ -78,7 +78,7 @@ export function askConfirm({ title, lead = '', action = 'OK', danger = false } =
     dialog.addEventListener('close', () => finish(false), { once: true });
     document.body.append(dialog);
     dialog.showModal();
-    ok.focus();
+    (danger ? cancel : ok).focus();
   });
 }
 // themes.js is a classic script: it asks through this.

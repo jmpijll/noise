@@ -53,7 +53,7 @@
 // end closes it; an open menu follows its row across a sidebar redraw;
 // handoffs (More → Notification settings, Edit profile, Invite people);
 // In view follows the hit on screen; cards as in the mockup (prose, "code
-// block · 3 lines"); at 820 px the field stays in the header.
+// block · 3 lines"); at 820 px the field stays under the results heading.
 // Review round 11: a clock rollback and a cache trim leave no hole, and a
 // hole left anyway opens in context; search and the drawers (one inert
 // manager); the bar redrawn for a new layout, focus kept, Esc to a control
@@ -110,7 +110,7 @@ const pane = (b) => b.evaluate(`(() => {
     cards: [...p.querySelectorAll('.rcard')].map((c) => ({ channel: Number(c.dataset.channel), seq: Number(c.dataset.seq), text: c.querySelector('.txt').textContent,
       marks: [...c.querySelectorAll('mark')].map((m) => m.textContent), on: c.classList.contains('on'), inView: !!c.querySelector('.inview') })),
     chips: [...p.querySelectorAll('.fchip')].map((c) => (c.classList.contains('add') ? 'add ' : '') + c.textContent.trim()),
-    tokens: [...document.querySelectorAll('.search-box .tok')].map((t) => t.textContent),
+    tokens: [...document.querySelectorAll('#search-pane .fchip:not(.add)')].map((t) => t.textContent),
   };
 })()`);
 const settled = `document.body.dataset.search === 'open' && !${q('#search-pane .res-note')}.textContent.includes('Searching')`;
@@ -251,21 +251,21 @@ try {
   await A.evaluate(`(() => { const f = ${q('#feed')}; f.scrollTop = f.scrollHeight; })()`);
   await until('#general read', async () => (await readOf('jamie', ch.general)).unread === 0);
 
-  // 1. Ctrl F opens search from anywhere: the field in the header, focused.
+  // 1. Ctrl F opens search from anywhere, with the query focused.
   await A.evaluate(`${q('#message')}.focus()`);
   await ctrlF(A);
   await waitFor(A, 'search open', `document.body.dataset.search === 'open' && document.activeElement === ${INPUT}`);
-  const head = await A.evaluate(`({ inHeader: !!document.querySelector('.channel-head .search-box.is-active'), button: getComputedStyle(${q('#head-search')}).display, role: ${INPUT}.getAttribute('role'), members: getComputedStyle(${q('#people')}).display })`);
-  check('Ctrl F opens search: the field in the header (a combobox), the results pane where the members were', head.inHeader && head.button === 'none' && head.role === 'combobox' && head.members === 'none', JSON.stringify(head));
+  const head = await A.evaluate(`({ inPane: !!document.querySelector('.res-box .search-box.is-active'), button: getComputedStyle(${q('#head-search')}).display, role: ${INPUT}.getAttribute('role'), members: getComputedStyle(${q('#people')}).display })`);
+  check('Ctrl F opens search: the field beneath the results heading (a combobox), the results pane where the members were', head.inPane && head.button !== 'none' && head.role === 'combobox' && head.members === 'none', JSON.stringify(head));
 
   // 2. Tokens with autocomplete become chips.
   await type(A, 'from:Jul');
   await waitFor(A, 'member suggestion', `!${q('#search-suggest')}.hidden && ${q('#search-suggest')}.textContent.includes('Jules')`);
   const suggest = await A.evaluate(`({ expanded: ${INPUT}.getAttribute('aria-expanded'), active: ${INPUT}.getAttribute('aria-activedescendant'), options: [...document.querySelectorAll('#search-suggest [role=option]')].map((o) => o.querySelector('.sg-t').textContent) })`);
   await searchKey(A, 'Enter');
-  await waitFor(A, 'from chip', `[...document.querySelectorAll('.search-box .tok')].some((t) => t.textContent === 'from:Jules')`);
+  await waitFor(A, 'from chip', `[...document.querySelectorAll('#search-pane .fchip:not(.add)')].some((t) => t.textContent === 'from:Jules')`);
   await type(A, 'has:code ');
-  await waitFor(A, 'has chip', `[...document.querySelectorAll('.search-box .tok')].some((t) => t.textContent === 'has:code')`);
+  await waitFor(A, 'has chip', `[...document.querySelectorAll('#search-pane .fchip:not(.add)')].some((t) => t.textContent === 'has:code')`);
   await type(A, 'stutter');
   await waitFor(A, 'four results', `${cardsIn(4)} && [...document.querySelectorAll('#search-pane .rcard')].every((c) => !!c.querySelector('mark'))`);
   // The cards of messages kept here say how long their code is (the mockup's
@@ -372,7 +372,7 @@ try {
   check('removing has:code adds Jules’s private note without code', p.cards.some((c) => c.channel === vault) && p.tokens.join() === 'from:Jules', JSON.stringify(p.cards.map((c) => c.channel)));
   await A.evaluate(`(() => { const i = ${INPUT}; i.focus(); i.setSelectionRange(0, 0); })()`);
   await searchKey(A, 'Backspace');
-  await waitFor(A, 'no chips', `document.querySelectorAll('.search-box .tok').length === 0 && ${settled} && !!document.querySelector('#search-pane .rcard')`);
+  await waitFor(A, 'no chips', `document.querySelectorAll('#search-pane .fchip:not(.add)').length === 0 && ${settled} && !!document.querySelector('#search-pane .rcard')`);
   await waitFor(A, 'Mara’s "stutters" found by prefix', `[...document.querySelectorAll('#search-pane .rcard')].some((c) => c.textContent.includes('tell me if it stutters'))`);
   check('Backspace at the start removes the last chip; the last word matches as a prefix', true);
 
@@ -428,9 +428,9 @@ try {
   const sheet = await A.evaluate(`(() => { const r = ${q('#search-pane')}.getBoundingClientRect(); return { w: Math.round(r.width), box: !!document.querySelector('#search-pane .search-box.is-active'), h: Math.round(${q('.search-box')}.getBoundingClientRect().height) }; })()`);
   await searchKey(A, 'ArrowDown');
   await waitFor(A, 'phone: result shown', `document.body.dataset.searchView === 'feed' && !${q('#search-ctxbar')}.hidden && !!${jumped}`);
-  const phone = await A.evaluate(`(() => { const btns = [...${q('#search-ctxbar')}.querySelectorAll('button')]; return { pane: getComputedStyle(${q('#search-pane')}).display, buttons: btns.map((b) => [b.textContent, Math.round(b.getBoundingClientRect().height)]) }; })()`);
-  check('phone: a full-width sheet with the field in it; showing a result moves it aside, the bar offers Results and Back (44 px)',
-    sheet.w >= 388 && sheet.box && sheet.h >= 44 && phone.pane === 'none' && JSON.stringify(phone.buttons) === JSON.stringify([['Results', 44], ['Back', 44]]), JSON.stringify({ sheet, phone }));
+  const phone = await A.evaluate(`(() => { const btns = [...${q('#search-ctxbar')}.querySelectorAll('button')]; return { pane: getComputedStyle(${q('#search-pane')}).display, buttons: btns.map((b) => [b.getAttribute('aria-label'), Math.round(b.getBoundingClientRect().height)]) }; })()`);
+  check('phone: a full-width sheet with the field in it; showing a result moves it aside, the bar offers paging and close controls (44 px)',
+    sheet.w >= 388 && sheet.box && sheet.h >= 44 && phone.pane === 'none' && JSON.stringify(phone.buttons) === JSON.stringify([['Results', 44], ['Previous result', 44], ['Next result', 44], ['Close search', 44]]), JSON.stringify({ sheet, phone }));
   await A.evaluate(`[...${q('#search-ctxbar')}.querySelectorAll('button')].find((b) => b.textContent === 'Results').click()`);
   await waitFor(A, 'sheet back', `document.body.dataset.searchView === undefined && getComputedStyle(${q('#search-pane')}).display !== 'none'`);
   await searchKey(A, 'Escape');
@@ -1599,7 +1599,7 @@ try {
     const typeKeys = async (text) => {
       await keyDown('a', 'KeyA', 65, { modifiers: 2 });
       await keyDown('Backspace', 'Backspace', 8);
-      for (let i = 0; i < 8 && (await A.evaluate(`document.querySelectorAll('.search-box .tok, #search-pane .fchip:not(.add)').length`)); i++) await keyDown('Backspace', 'Backspace', 8);
+      for (let i = 0; i < 8 && (await A.evaluate(`document.querySelectorAll('#search-pane .fchip:not(.add)').length`)); i++) await keyDown('Backspace', 'Backspace', 8);
       await A.send('Input.insertText', { text });
     };
 
@@ -1624,13 +1624,13 @@ try {
         await waitFor(A, 'open', `document.body.dataset.search === 'open'`);
         want((await at('Ctrl F')) === 'search-input (sheet)');
         await typeKeys('stutter');
-        await waitFor(A, 'results', `${settled} && document.querySelectorAll('#search-pane .rcard').length >= 2 && !document.querySelector('.search-box .tok')`);
+        await waitFor(A, 'results', `${settled} && document.querySelectorAll('#search-pane .rcard').length >= 2 && !document.querySelector('#search-pane .fchip:not(.add)')`);
         want((await at('typed')) === 'search-input (sheet)');
         await downKey();
-        await soft('result 1 in context', `document.body.dataset.searchView === 'feed' && !!${jumped} && ${q('#search-ctxbar')}.textContent.includes('Result 1 ')`);
+        await soft('result 1 in context', `document.body.dataset.searchView === 'feed' && !!${jumped} && ${q('#search-ctxbar .cx-t')}.textContent.startsWith('1 of ')`);
         want((await at('↓')) === 'search-ctxbar');
         await downKey();
-        await soft('result 2 in context', `${q('#search-ctxbar')}.textContent.includes('Result 2 ') && !!${jumped}`);
+        await soft('result 2 in context', `${q('#search-ctxbar .cx-t')}.textContent.startsWith('2 of ') && !!${jumped}`);
         want((await at('↓ again')) === 'search-ctxbar');
         const seq = await A.evaluate(`${jumped}?.dataset.seq ?? null`);
         await enterKey();
@@ -1838,11 +1838,11 @@ try {
 
     // Round 10, #6: result cards as in the mockup (its first card: the prose
     // with the match marked, "code block · 3 lines", 81 px), and at 820 px
-    // the field in the header and the bar's keys.
+    // the field under the results heading and the bar's keys.
     // Rewritten in round 19 (ruling R1): the card's words are the host's
     // excerpt as it is (here the prose, then the code the excerpt holds),
     // its marks the host's; the metadata line still names the code.
-    const name6 = 'result cards: the host’s excerpt with its marks, code as “code block · 3 lines”; at 820 px the field stays in the header and the bar keeps its keys';
+    const name6 = 'result cards preserve the host’s excerpt, marks and code label. At 820 px the field stays in results and the bar keeps its keys';
     await item(name6, async () => {
       await toGeneral();
       const out = {};
@@ -1853,7 +1853,7 @@ try {
       const card = `[...document.querySelectorAll('#search-pane .rcard')].find((c) => c.textContent.includes('vermilion fix'))`;
       const clear = async () => {
         await type(A, '');
-        for (let i = 0; i < 8 && (await A.evaluate(`document.querySelectorAll('.search-box .tok').length`)); i++) await searchKey(A, 'Backspace');
+        for (let i = 0; i < 8 && (await A.evaluate(`document.querySelectorAll('#search-pane .fchip:not(.add)').length`)); i++) await searchKey(A, 'Backspace');
       };
       const run = async () => {
         await ctrlF(A);
@@ -1862,7 +1862,7 @@ try {
         await type(A, 'has:code ');
         await type(A, 'vermilion');
         await searchKey(A, 'Enter');
-        await waitFor(A, 'the card', `${cardWith('vermilion fix')} && document.querySelectorAll('.search-box .tok').length === 2 && (${card}?.querySelector('.sst')?.textContent.includes(' · ') ?? false)`, 8000).catch(() => {});
+        await waitFor(A, 'the card', `${cardWith('vermilion fix')} && document.querySelectorAll('#search-pane .fchip:not(.add)').length === 2 && (${card}?.querySelector('.sst')?.textContent.includes(' · ') ?? false)`, 8000).catch(() => {});
         await frames();
         return A.evaluate(`(() => { const c = ${card}; return { txt: c.querySelector('.txt').textContent, code: c.querySelector('.txt').classList.contains('is-code'), marks: [...c.querySelectorAll('.txt mark')].map((m) => m.textContent), sst: c.querySelector('.sst')?.textContent ?? null, h: Math.round(c.getBoundingClientRect().height) }; })()`);
       };
@@ -1875,7 +1875,7 @@ try {
         out.compact = await run();
         await A.evaluate(`${card}.click()`);
         await waitFor(A, 'shown', `${jumped}?.textContent.includes('vermilion fix') && !${q('#search-ctxbar')}.hidden`);
-        out.compactBar = await A.evaluate(`({ header: !!document.querySelector('#channel-head .search-box.is-active'), keys: [...${q('#search-ctxbar')}.querySelectorAll('.cx-k')].filter((k) => k.checkVisibility()).map((k) => k.textContent.trim()) })`);
+        out.compactBar = await A.evaluate(`({ inPane: !!document.querySelector('.res-box .search-box.is-active'), keys: [...${q('#search-ctxbar')}.querySelectorAll('.cx-k')].filter((k) => k.checkVisibility()).map((k) => k.textContent.trim()) })`);
       } finally {
         // The chips go (the query is kept for the next search).
         if (await A.evaluate(`document.body.dataset.search !== 'open'`)) await ctrlF(A);
@@ -1889,7 +1889,7 @@ try {
       // mark, R1b), no code, 81 px (±2).
       check(name6, out.wide.txt === prose && !out.wide.code && out.wide.marks.join() === 'vermilion' && out.wide.sst === 'code block · 3 lines' && out.wide.h <= 83
         && out.compact.txt === prose && out.compact.sst === 'code block · 3 lines'
-        && out.compactBar.header && out.compactBar.keys.length === 2 && out.compactBar.keys[0] === '↓ next result' && out.compactBar.keys[1].startsWith('Esc back to your place'),
+        && out.compactBar.inPane && out.compactBar.keys.length === 2 && out.compactBar.keys[0] === '↓ next result' && out.compactBar.keys[1].startsWith('Esc back to your place'),
         JSON.stringify(out));
     });
 
@@ -1903,7 +1903,7 @@ try {
     const freshQuery = async () => {
       if (await A.evaluate(`document.body.dataset.search !== 'open'`)) await ctrlF(A);
       await type(A, '');
-      for (let i = 0; i < 8 && (await A.evaluate(`document.querySelectorAll('.search-box .tok').length`)); i++) await searchKey(A, 'Backspace');
+      for (let i = 0; i < 8 && (await A.evaluate(`document.querySelectorAll('#search-pane .fchip:not(.add)').length`)); i++) await searchKey(A, 'Backspace');
       await waitFor(A, 'results cleared', `!document.querySelector('#search-pane .rcard')`, 5000);
     };
     // The page's store (offline.mjs), called with `s`.
@@ -2071,7 +2071,7 @@ try {
     });
 
     // Round 11, #3: the layout changes while searching. At 390×844 a result
-    // shown (the bar's Results and Back), then 820×560: the bar drawn for
+    // shown (the bar's paging and close controls), then 820×560: the bar drawn for
     // that mode (its keys, no phone buttons), focus kept. Search opened
     // from More › Search messages at 390×844, then 1440×900 (More hidden):
     // focus stays in the field, and Esc puts it on a control that is shown.
@@ -2079,7 +2079,7 @@ try {
     await item(name10, async () => {
       await toGeneral();
       const out = {};
-      const barNow = `({ buttons: [...${q('#search-ctxbar')}.querySelectorAll('button')].map((b) => b.textContent.trim()), keys: [...${q('#search-ctxbar')}.querySelectorAll('.cx-k')].filter((k) => k.checkVisibility()).length })`;
+      const barNow = `({ buttons: [...${q('#search-ctxbar')}.querySelectorAll('button')].map((b) => b.getAttribute('aria-label')), keys: [...${q('#search-ctxbar')}.querySelectorAll('.cx-k')].filter((k) => k.checkVisibility()).length })`;
       await size(A, 390, 844, true);
       try {
         await waitFor(A, 'phone', "document.body.dataset.layout === 'phone'");
@@ -2123,15 +2123,15 @@ try {
         await waitFor(A, 'wide again', "document.body.dataset.layout === 'wide'");
       }
       const field = (x) => ['search:input', 'search-input'].includes(x);
-      check(name10, out.phone.buttons.join() === 'Results,Back' && out.compact.buttons.length === 0 && out.compact.keys === 2 && out.compact.at !== 'BODY'
+      check(name10, out.phone.buttons.join() === 'Results,Previous result,Next result,Close search' && out.compact.buttons.length === 0 && out.compact.keys === 2 && out.compact.at !== 'BODY'
         && field(out.opened) && field(out.wide) && out.esc.at !== 'BODY' && out.esc.shown, JSON.stringify(out));
     });
 
     // Round 11, #4: a redraw while each focusable search control has focus
     // (a result edited elsewhere, its words kept): focus stays on that
     // control. 1440×900: the field, a chip, an add chip, sort, close, the
-    // results; 390×844 with the result shown: the bar's Results and Back.
-    const name11 = 'a redraw (a result edited elsewhere) keeps focus on each search control: field, chip, add chip, sort, close, results; on a phone the bar’s Results and Back';
+    // results; 390×844 with the result shown: the bar's paging and close controls.
+    const name11 = 'a redraw (a result edited elsewhere) keeps focus on each search control: field, chip, add chip, sort, close, results; on a phone the bar’s paging and close controls';
     await item(name11, async () => {
       await toGeneral();
       const saffron = (await say('jules', ch.general, 'saffron audit line')).message;
@@ -2162,10 +2162,10 @@ try {
         await A.evaluate(`${INPUT}.focus()`);
         await downKey();
         await softWait(A, 'in context', `document.body.dataset.searchView === 'feed' && !${q('#search-ctxbar')}.hidden`);
-        for (const label of ['Results', 'Back']) {
-          await A.evaluate(`[...${q('#search-ctxbar')}.querySelectorAll('button')].find((b) => b.textContent === ${JSON.stringify(label)})?.focus()`);
+        for (const label of ['Results', 'Previous result', 'Next result', 'Close search']) {
+          await A.evaluate(`[...${q('#search-ctxbar')}.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === ${JSON.stringify(label)})?.focus()`);
           await redraw();
-          out[label] = await A.evaluate(`document.activeElement?.closest('#search-ctxbar') && document.activeElement.textContent === ${JSON.stringify(label)}`);
+          out[label] = await A.evaluate(`document.activeElement?.closest('#search-ctxbar') && document.activeElement.getAttribute('aria-label') === ${JSON.stringify(label)}`);
         }
         out.at = await ctlAt();
       } finally {
@@ -2175,7 +2175,7 @@ try {
         await size(A, 1440, 900);
         await waitFor(A, 'wide again', "document.body.dataset.layout === 'wide'");
       }
-      check(name11, [...controls.map(([l]) => l), 'Results', 'Back'].every((l) => out[l] === true), JSON.stringify(out));
+      check(name11, [...controls.map(([l]) => l), 'Results', 'Previous result', 'Next result', 'Close search'].every((l) => out[l] === true), JSON.stringify(out));
     });
 
     // Round 11, #5: Tab from the last item of #general's notification menu
@@ -2508,9 +2508,27 @@ try {
         await A.evaluate(`${q('#nav-toggle')}.click()`);
         await waitFor(A, 'channel drawer', "document.body.dataset.navOpen === 'true'");
         out.drawer = await ctlAt();
+        await keyDown('Escape', 'Escape', 27);
+        await frames();
+        out.escape = await look();
+        await A.evaluate(`${q('#nav-toggle')}.click()`);
+        await waitFor(A, 'reopened channel drawer', "document.body.dataset.navOpen === 'true'");
         await ctrlFKey();
         await frames();
         out.compact = await look();
+        const sizes = [];
+        for (const width of [996, 997, 1099, 1100, 1099, 997, 996]) {
+          await size(A, width, 560);
+          await frames();
+          const sample = await A.evaluate(`({
+            side: ${q('#navigation')}.offsetWidth, chat: ${q('#channel-head')}.offsetWidth,
+            results: ${q('#search-pane')}.offsetWidth, focus: document.activeElement === ${INPUT}
+          })`);
+          sizes.push([width, sample]);
+        }
+        check('W10 and W14 preserve search focus and dock channels at 997 px', sizes.every(([w, s]) =>
+          s.focus && s.side === (w < 997 ? 0 : w < 1100 ? 232 : 233) && s.chat >= 360 &&
+          (w === 997 ? s.results === 340 : w >= 1099 ? s.results === 420 : s.results >= 340)), JSON.stringify(sizes));
         await closeEverything();
         await toPhone();
         await ctrlFKey();
@@ -2529,19 +2547,19 @@ try {
         await toWide();
       }
       const ok = (x) => x.nav === 'false' && ['search:input', 'search-input'].includes(x.at) && !x.inert && x.shown;
-      check(name18, ok(out.compact) && ok(out.phone) && out.phone.view === null, JSON.stringify(out));
+      check(name18, ok(out.escape) && ok(out.compact) && ok(out.phone) && out.phone.view === null, JSON.stringify(out));
     });
 
     // Round 12, #4: a resize into the phone's sheet. A: search open, no
     // result shown, focus on the composer: the sheet opens and its field
     // takes focus. B: a result shown in context: it stays shown (the sheet
-    // stepped aside, the bar's Results and Back), focus on a shown control.
-    const name19 = 'a resize into the phone’s sheet: without a result the sheet opens with focus in its field; with a result in context it stays shown with the bar’s Results and Back';
+    // stepped aside, the bar's paging and close controls), focus on a shown control.
+    const name19 = 'a resize into the phone’s sheet: without a result the sheet opens with focus in its field; with a result in context it stays shown with the bar’s paging and close controls';
     await item(name19, async () => {
       await toGeneral();
       const out = {};
       const look = async () => ({ at: await ctlAt(), ...(await A.evaluate(`({ view: document.body.dataset.searchView ?? null, sheet: ${q('#search-pane')}.checkVisibility(),
-        bar: !${q('#search-ctxbar')}.hidden && ${q('#search-ctxbar')}.checkVisibility(), buttons: [...${q('#search-ctxbar')}.querySelectorAll('button')].filter((b) => b.checkVisibility()).map((b) => b.textContent.trim()),
+        bar: !${q('#search-ctxbar')}.hidden && ${q('#search-ctxbar')}.checkVisibility(), buttons: [...${q('#search-ctxbar')}.querySelectorAll('button')].filter((b) => b.checkVisibility()).map((b) => b.getAttribute('aria-label')),
         row: !!${jumped} && ${jumped}.checkVisibility(), focusShown: !!document.activeElement && document.activeElement !== document.body && document.activeElement.checkVisibility() && !document.activeElement.closest('[inert]') })`)) });
       try {
         await ctrlF(A);
@@ -2566,7 +2584,7 @@ try {
         await toWide();
       }
       check(name19, out.a.sheet && out.a.view === null && ['search:input', 'search-input'].includes(out.a.at)
-        && out.b.view === 'feed' && !out.b.sheet && out.b.bar && out.b.buttons.join() === 'Results,Back' && out.b.row && out.b.focusShown && out.b.at !== 'BODY', JSON.stringify(out));
+        && out.b.view === 'feed' && !out.b.sheet && out.b.bar && out.b.buttons.join() === 'Results,Previous result,Next result,Close search' && out.b.row && out.b.focusShown && out.b.at !== 'BODY', JSON.stringify(out));
     });
 
     // Round 12, #5: the host's context reply is drawn whatever this device

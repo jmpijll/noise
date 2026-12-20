@@ -1,0 +1,36 @@
+{
+  "label": "RC16   /   PUBLIC PLAYTEST",
+  "headline": "Watch together. Keep the chat in view.",
+  "cards": [
+    [
+      "STREAMS",
+      "Two views, one soundtrack",
+      "Watch two streams side by side or give one more room. Adjust the one you hear, switch views and keep your own preview in the people strip."
+    ],
+    [
+      "CHAT",
+      "Follow the chat",
+      "Step through search results. On phones, open threads and pins from below and see more chat under a stream."
+    ],
+    [
+      "PROFILES",
+      "Stay in place",
+      "Read mute status and adjust volume while profile details update."
+    ],
+    [
+      "VOICE",
+      "Join your way",
+      "Check devices or listen only. On Windows, close to the tray to stay in the call."
+    ],
+    [
+      "SIGN-IN",
+      "Pick up where you left off",
+      "See which server you’re joining. If your session expires, sign back in to the same account to recover your drafts and reading position."
+    ],
+    [
+      "SETTINGS",
+      "Fewer surprises",
+      "Undo a key reset or theme deletion. Role changes save automatically, with confirmation for high-risk grants."
+    ]
+  ]
+}

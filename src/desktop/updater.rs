@@ -42,6 +42,18 @@ pub struct UpdateStatus {
     pub host: Option<HostOffer>,
 }
 
+impl UpdateStatus {
+    // Both the launcher and the server UI need the installer's exact release
+    // rules. A host-only candidate has no authoritative GitHub asset to verify.
+    pub(super) fn for_page(&self) -> Value {
+        let mut status = serde_json::json!(self);
+        status["canInstall"] = Value::Bool(
+            self.source == "github" && self.update_available && install::allowed(&self.latest, &self.current),
+        );
+        status
+    }
+}
+
 /// A server's `/download/manifest.json` setup entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -458,11 +470,15 @@ mod tests {
         assert!(status.update_available);
         assert_eq!((status.source, status.latest.as_str()), ("host", "2.0.0-rc.9"));
         assert_eq!(status.url, offer.url);
+        assert_eq!(status.for_page()["canInstall"], false);
         assert!(status.note.contains("noise.example.com") && status.note.contains("2.0.0-rc.8"), "{}", status.note);
 
         // GitHub has the final release: it wins over the host's candidate.
         let status = combine("2.0.0-rc.8", Ok(github("2.0.0", "2.0.0-rc.8")), Some(offer.clone())).unwrap();
         assert_eq!((status.source, status.latest.as_str()), ("github", "2.0.0"));
+        assert_eq!(status.for_page()["canInstall"], true);
+        assert_eq!(github("2.0.0-rc.9+ui.2", "2.0.0-rc.8").for_page()["canInstall"], false);
+        assert_eq!(github("2.0.1-rc.1", "2.0.0").for_page()["canInstall"], false);
         assert_eq!(status.host.as_ref(), Some(&offer), "the host's offer is still reported");
 
         // GitHub unreachable: the host's offer answers alone, labelled.

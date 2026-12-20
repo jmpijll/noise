@@ -3,6 +3,60 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createManagement } from '../src/browser/management.mjs';
+import { RoomMedia } from '../src/browser/room-media.mjs';
+
+test('a stream needs an original video and a separate voice roster to establish streaming only', () => {
+  const video = { kind: 'video', member_id: 2 };
+  const room = { channel: 7, name: 'Lounge', occupants: [], tracks: [video] };
+  const media = Object.assign(Object.create(RoomMedia.prototype), { memberId: 1, rooms: new Map([[7, room]]) });
+  const info = () => media.memberVoiceInfo(2);
+  assert.equal(info(), null);
+  room.separateVoice = true;
+  room.tracks = [{ ...video, rendition_of: 5 }];
+  assert.equal(info(), null);
+  room.tracks = [video];
+  assert.equal(info().isStreamOnly, true);
+  room.occupants.push(2);
+  assert.equal(info().isStreaming, true);
+  assert.ok(!info().isStreamOnly);
+  assert.equal(info().isListening, false);
+  assert.equal(info().isMuted, false);
+  assert.equal(info().micUnknown, true);
+  room.preview = { members: [{ member_id: 2, muted: true }] };
+  assert.equal(info().isMuted, true);
+  assert.equal(info().micUnknown, false);
+  room.serverMuted = [2];
+  assert.equal(info().serverMuted, true);
+});
+
+test('profile invitations recheck both people and never offer call moderation for a stream alone', async () => {
+  const sent = [];
+  const room = { channel_id: 7, kind: 'voice', name: 'Studio' };
+  const target = { member_id: 2, display_name: 'Nova' };
+  let info = { channelId: 7, isStreamOnly: true };
+  const media = { call: { connected: true, channel: 7 }, memberVoiceInfo: () => info };
+  const management = createManagement({
+    me: () => ({ member_id: 1, rank: 'owner' }), members: () => [target], channels: () => [room],
+    media: () => media, status() {}, store: () => ({ host: async (_, command) => { sent.push(command); } }),
+  });
+  const entries = () => management.memberEntries(2);
+  const invite = entries().find(x => x.key === 'invite-voice');
+  assert.equal(invite.channelId, 7);
+  assert.ok(!entries().some(x => ['move', 'disconnect', 'server-mute'].includes(x.key)));
+  media.call.channel = 8;
+  await invite.run();
+  media.call.channel = 7;
+  media.call.connected = false;
+  await invite.run();
+  media.call.connected = true;
+  info = { channelId: 7 };
+  await invite.run();
+  assert.ok(!entries().some(x => x.key === 'invite-voice'));
+  assert.deepEqual(sent, []);
+  info = { channelId: 9 };
+  await entries().find(x => x.key === 'invite-voice').run();
+  assert.deepEqual(sent, [{ op: 'invite_to_voice', channel_id: 7, member_ids: [2] }]);
+});
 
 function fixture(t) {
   const cards = new Set(), receipts = new Map(), joins = [];
@@ -17,6 +71,7 @@ function fixture(t) {
   const env = {
     document: {
       createElement: node, createElementNS: node, createTextNode: String, querySelectorAll: () => [],
+      getElementById: () => null,
       querySelector: () => ({ prepend: (card) => cards.add(card) }),
     },
     navigator: { onLine: true },

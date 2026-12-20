@@ -17,14 +17,14 @@ import { el, kbd } from './dom.mjs';
 //   captureDesktopPtt()  records the global push-to-talk key (bridge)
 //   openDesktop()        Settings › Windows app
 //   signal               ends the page's listeners
-export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = null, saveDesktopHotkey = null, cancelDesktopCapture = null, openDesktop = null, signal } = {}) {
+export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = null, saveDesktopHotkey = null, cancelDesktopCapture = null, openDesktop = null, toast, signal } = {}) {
   let desktopError = null;
   let desktopCapture = null;
   let cancelledAt = 0;
   let recording = null; // { id }
   let warning = null; // { id, conflict, combo, reset }
   let drawing = false; // a redraw moves focus; that blur is not the user's
-  const live = el('p', 'sr-only');
+  const live = el('p', 'kb-feedback');
   live.setAttribute('role', 'status');
   live.id = 'keybinds-status';
   const intro = el('p', 'media-hint', 'Keys for this device. Changes apply at once. Keys that type a letter work outside text fields.');
@@ -36,15 +36,19 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
   reset.onclick = () => {
     stop();
     warning = null;
-    Keys.resetAll();
-    draw();
+    const undo = Keys.resetAll();
     // Reset all is disabled now: focus goes to the first key.
     list.querySelector('[data-ctl^="record:"]')?.focus();
-    say('All keys are back to their defaults.');
+    live.textContent = '';
+    toast('All keys reset', '', () => {
+      if (!undo()) return toast('Keys have changed since the reset.', 'err');
+      reset.focus();
+      toast('Keybinds restored');
+    });
   };
-  root.replaceChildren(intro, list, reset, live);
+  root.replaceChildren(intro, live, list, reset);
 
-  const say = (text) => { live.textContent = ''; requestAnimationFrame(() => { live.textContent = text; }); };
+  const say = (text) => { live.textContent = text; };
   // A key nobody has: the warning that says so (no conflict is "free").
   const freeNow = (w) => ({ kind: 'free', title: Keys.keyLabel(w.combo) + ' is free now', text: 'Use it for ' + Keys.shortcut(w.id).label.toLowerCase() + '?' });
   const same = (a, b) => (a?.kind || 'free') === (b?.kind || 'free') && a?.other === b?.other && (!a || !b || a.title === b.title);
@@ -114,7 +118,11 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
         desktopCapture = capture;
         desktopError = null;
         draw();
-        try { await saveDesktopHotkey(s.id, null, () => capture.active); }
+        try {
+          await saveDesktopHotkey(s.id, null, () => capture.active);
+          const label = desktop()?.[s.id + 'Label'];
+          if (capture.active && label) say(s.label + ' is now ' + label + '.');
+        }
         catch (e) {
           if (e?.message === 'Cancelled' && capture.active) cancelledAt = Date.now();
           else if (capture.active) desktopError = { id: s.id, message: e?.message || String(e) };
@@ -160,7 +168,10 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
       back.onclick = async () => {
         if (globalFixed) {
           desktopError = null;
-          try { await saveDesktopHotkey(s.id, { vk: s.id === 'mute' ? 77 : 68, mods: 3 }); }
+          try {
+            await saveDesktopHotkey(s.id, { vk: s.id === 'mute' ? 77 : 68, mods: 3 });
+            say(s.label + ' is back to ' + Keys.keyLabel(s.keys) + '.');
+          }
           catch (e) { desktopError = { id: s.id, message: e?.message || String(e) }; }
           draw();
           return;
@@ -344,6 +355,7 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
   // place, so focus (Tab, a click elsewhere) goes on from where it is.
   function stop(redraw = true) {
     if (!recording) return;
+    live.textContent = '';
     const id = recording.id;
     recording = null;
     if (redraw) { draw(); return; }

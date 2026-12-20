@@ -168,6 +168,7 @@ body[data-layout="phone"] #soundboard-popover .sb-clip-btn {
 }
 
 /* Phone-only parts are absent elsewhere. */
+#compose-tools { display: contents; }
 .call-pill,
 .hchip,
 .call-back,
@@ -271,6 +272,49 @@ body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not
   }
   html[data-phone-app] body:not([data-keyboard-inset]) #send { grid-area: 3 / 5; }
 }
+/* Use the actual room chat width after safe areas. A floating tool group
+   shares the inline controls and leaves the feed and keyboard in place. */
+body[data-layout="phone"] #compose-form[data-tool-row] {
+  display: grid;
+  grid-template-columns: var(--tap) minmax(0, 1fr) var(--tap);
+  padding: var(--sp-2);
+  align-items: end;
+}
+body[data-layout="phone"] #compose-form[data-tool-row] .tb { display: contents; }
+body[data-layout="phone"] #compose-form[data-tool-row] :is(#reply-bar, #draft-files) { grid-column: 1 / -1; }
+body[data-layout="phone"] #compose-form[data-tool-row] #message {
+  grid-area: 3 / 2;
+  min-width: 0;
+  line-height: var(--sp-9-5);
+  padding: var(--sp-5-5) var(--sp-2);
+}
+body[data-layout="phone"] #compose-form[data-tool-row] #message::placeholder { white-space: nowrap; text-overflow: ellipsis; }
+body[data-layout="phone"] #compose-form[data-tool-row] #send { grid-area: 3 / -2; }
+body[data-layout="phone"] #compose-form[data-tool-row="inline"] {
+  grid-template-columns: var(--tap) minmax(0, 1fr) repeat(3, var(--tap));
+}
+body[data-layout="phone"] #compose-form[data-tool-row="inline"] #attach { display: grid; grid-area: 3 / 1; }
+body[data-layout="phone"] #compose-form[data-tool-row="inline"] #emoji-btn { display: grid; grid-area: 3 / 3; }
+body[data-layout="phone"] #compose-form[data-tool-row="inline"] #gif-btn { display: grid; grid-area: 3 / 4; margin: 0; padding: 0; }
+body[data-layout="phone"] #compose-form[data-tool-row="inline"] .compose-more { display: none; }
+body[data-layout="phone"] #compose-form[data-tool-row="grouped"] .compose-more { display: grid; grid-area: 3 / 1; }
+body[data-layout="phone"] #compose-form[data-tool-row="grouped"] #compose-tools { display: none; }
+body[data-layout="phone"] #compose-form[data-tool-row="grouped"][data-tools-open] #compose-tools {
+  position: absolute;
+  bottom: calc(100% + var(--sp-2));
+  left: 0;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: var(--sp-2);
+  gap: var(--action-gap);
+  background: var(--bg3);
+  border: 1px solid var(--line3);
+  border-radius: var(--r-2xl);
+  box-shadow: var(--shadow-2);
+}
+body[data-layout="phone"] #compose-form[data-tools-open] #compose-tools button { display: grid; margin: 0; }
 /* Pinched landscape Safari can leave just 125 CSS pixels for the chat. */
 body[data-layout="phone"][data-short-zoom] #channel-head {
   height: var(--tap);
@@ -327,6 +371,100 @@ body[data-layout="phone"] .post-main > .post-head + .post-text {
 body[data-layout="phone"] #message {
   min-height: var(--tap);
 }
+/* R02–R05. Keep the end gutter even when the sole tap target is hidden.
+   The shade survives a jump highlight and leaves the mention stripe alone. */
+body[data-layout="phone"] #feed > .post:has(> .post-more) {
+  padding-right: calc(var(--tap) + var(--sp-3) + var(--sp-2));
+  flex: none;
+}
+body[data-layout="phone"] #feed > .post.is-first { min-height: var(--tap); }
+body[data-layout="phone"] #feed > .post > .post-main::before { content: none; }
+body[data-layout="phone"] #feed > .post > .rp { padding-right: 0; min-height: var(--tap); }
+body[data-layout="phone"] #feed > .post > .hovbar { display: none; }
+body[data-layout="phone"] #feed .post-text { cursor: pointer; }
+body[data-layout="phone"] #feed .post-more {
+  display: grid;
+  transition: none;
+  place-items: center;
+  position: absolute;
+  z-index: 2;
+  right: var(--sp-3);
+  top: 0;
+  width: var(--tap);
+  height: var(--tap);
+  color: var(--fg);
+  opacity: 0;
+  pointer-events: none;
+}
+body[data-layout="phone"] #feed .post[data-action-selected]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  pointer-events: none;
+}
+body[data-layout="phone"] #feed .post[data-action-selected] > .post-more:not(.outside-feed) {
+  opacity: 1;
+  pointer-events: auto;
+}
+body[data-layout="phone"] #feed .post-more::before {
+  content: "";
+  position: absolute;
+  width: var(--ctl-h-md);
+  height: var(--ctl-h-xs);
+  border-radius: var(--control-radius);
+  background: var(--bg4);
+  box-shadow: inset 0 0 0 1px var(--line3);
+}
+body[data-layout="phone"] #feed .post-more svg { position: relative; }
+body[data-layout="phone"] #feed .post-more::before,
+body[data-layout="phone"] #feed .post-more svg { translate: 0 var(--action-shift, 0px); }
+@media (forced-colors: active) {
+  body[data-layout="phone"] #feed .post[data-action-selected]::before { border: 1px solid Highlight; }
+  body[data-layout="phone"] #feed .post-more::before { border: 1px solid ButtonText; }
+}
+/* R06–R07. A pinned preview above a separately scrolling list. */
+body[data-layout="phone"] #message-menu:popover-open {
+  position: fixed;
+  transform: none;
+  transition-property: opacity;
+  display: flex;
+  flex-direction: column;
+  inset: auto var(--safe-right) calc(100% - var(--app-top, 0px) - var(--app-h, 100dvh)) var(--safe-left);
+  margin-inline: auto;
+  width: min(100% - var(--safe-left) - var(--safe-right), var(--unsent-w));
+  max-height: calc(var(--app-h, 100dvh) - var(--safe-top) - var(--sp-4));
+  padding: var(--sp-4) var(--sp-6) calc(var(--safe-bottom) + var(--sp-4));
+  border-radius: var(--r-2xl) var(--r-2xl) 0 0;
+  overflow: hidden;
+}
+/* Auto-popovers light-dismiss on pointerup. Keep a hit surface in the
+   top layer through click, or the tap can also activate a control below. */
+body[data-layout="phone"] #message-menu:popover-open::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  touch-action: none;
+}
+body[data-layout="phone"] #message-menu::backdrop { background: var(--scrim); }
+.message-sheet-head { display: flex; flex: none; align-items: center; gap: var(--action-gap); padding-bottom: var(--sp-3); border-bottom: 1px solid var(--line2); }
+.message-sheet-head > div { flex: 1; min-width: 0; }
+.message-sheet-head :is(strong, span) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.message-sheet-head span { font-size: var(--fs-5); color: var(--fg2); }
+#message-menu .message-sheet-head button { flex: none; width: var(--tap); justify-content: center; }
+.message-sheet-list { overscroll-behavior: contain; overflow-y: auto; padding: var(--sp-2); }
+.message-shortcuts { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: var(--action-gap); margin-block: var(--sp-2) var(--sp-4); }
+#message-menu .message-shortcuts button {
+  height: auto;
+  padding: var(--sp-4) var(--sp-1);
+  flex-direction: column;
+  gap: var(--sp-2);
+  background: var(--bg4);
+  color: var(--fg);
+}
+#message-menu .message-sheet-list button { height: auto; min-height: var(--tap); overflow-wrap: anywhere; }
+body[data-layout="phone"] #feed .inline-edit-form textarea { max-height: min(8lh, calc(var(--app-h, 100dvh) * .28)); }
 /* An attachment's file name (a download link) and its Remove: a --tap
    row, the card's own padding taken back. */
 body[data-layout="phone"] .attachment-meta {
@@ -640,6 +778,7 @@ body[data-layout="phone"][data-stream-pager] .stream-pager:not([hidden]) {
 }
 .stream-pager-dots {
   display: inline-flex;
+  align-items: center;
   gap: var(--sp-2);
 }
 .stream-pager-dot {
@@ -651,6 +790,28 @@ body[data-layout="phone"][data-stream-pager] .stream-pager:not([hidden]) {
 .stream-pager-dot.is-on {
   background: var(--on-media);
 }
+.stream-pager-dot:has(svg) {
+  display: grid;
+  width: var(--icon-xs);
+  height: var(--icon-xs);
+  color: var(--on-media2);
+  background: transparent;
+}
+.stream-pager-dot.is-on:has(svg) {
+  color: var(--on-media);
+  outline: 1px solid currentColor;
+  outline-offset: var(--sp-0-5);
+}
+.stream-picture .stream-actions .stream-mic { display: none; }
+body[data-layout="phone"][data-call="on"][data-stream-fill="true"] .stream-picture .stream-actions .stream-mic:not([hidden]) {
+  display: inline-flex;
+}
+body[data-layout="phone"] .stream-picture .stream-actions .stream-mic[aria-pressed="true"] {
+  color: var(--on-media-red);
+  background: linear-gradient(var(--media-red-soft),var(--media-red-soft)),var(--glass-strong);
+  opacity: 1;
+}
+body[data-layout="phone"] .decode-state button { min-height: var(--tap); }
 
 /* The pager's previous and next: 44 px glass buttons over the picture. */
 .tile-tool {
@@ -843,3 +1004,62 @@ body[data-layout="phone"][data-call-here="true"] .stage-split.is-voice-chat:has(
   mask-image: linear-gradient(#000 calc(100% - 18px), transparent);
   padding-bottom: var(--sp-8-5);
 }
+
+/* V27–37. A single status button opens the call without toggling the mic. */
+body[data-layout="phone"] .channel-head:has(#call-chip:not([hidden])) {
+  padding-right:var(--sp-5); gap:var(--action-gap);
+}
+body[data-layout="phone"] #call-chip {
+  max-width:48%; padding:0 0 0 var(--sp-4); gap:var(--sp-2);
+}
+.hchip-room { min-width:0; text-overflow:ellipsis; overflow:hidden; }
+.hchip-mic { display:grid; place-items:center; flex:none; position:relative; width:var(--tap); height:var(--tap); }
+.hchip-mic.is-blocked::after { content:'!'; position:absolute; right:var(--sp-3); font-weight:700; color:var(--red); }
+body[data-layout="phone"] #call-pill { padding-right:0; gap:var(--action-gap); }
+body[data-layout="phone"] .call-state:is(.is-listening,.has-banner) {
+  align-self:stretch; width:auto; margin:var(--sp-4) var(--sp-5);
+}
+.listener-text { display:grid; gap:var(--sp-1); }
+.listener-text span { color:var(--fg3); }
+body[data-layout="phone"] .call-state.is-listening {
+  flex-wrap:wrap; gap:var(--action-gap); padding:var(--sp-3-5) var(--sp-4);
+}
+body[data-layout="phone"] .call-state.is-listening > svg { align-self:flex-start; margin-top:var(--sp-1); }
+body[data-layout="phone"] .call-state.is-listening button { white-space:nowrap; }
+body[data-layout="phone"] .call-state.is-listening button .i { display:none; }
+.call-state .retry-input {
+  width:100%; min-width:0; border-radius:var(--control-radius); border:1px solid var(--line2);
+  margin-top:var(--action-gap); min-height:var(--tap); background:var(--bg3); color:var(--fg);
+}
+.call-state .mic-help:not([hidden]) { margin-top:var(--action-gap); font-size:var(--fs-6); }
+.call-state [aria-busy=true] { opacity:.7; }
+.call-state [aria-busy=true]::after { content:'…'; }
+body[data-layout="phone"] .stream-toast[data-kind=mic] {
+  position:fixed; left:calc(var(--app-left, 0px) + var(--sp-5)); width:calc(var(--app-w, 100vw) - 2 * var(--sp-5));
+  gap:var(--action-gap); padding:var(--sp-2) var(--sp-4);
+}
+body[data-layout="phone"] .stream-toast[data-kind=mic] button { min-width:var(--tap); min-height:var(--tap); }
+body[data-layout="phone"] .stream-toast[data-kind=mic] small { display:none; }
+body[data-mic-recovery]:is([data-recovery-row],[data-recovery-split]) .voice-stage-grid { display:none !important; }
+body[data-mic-recovery] .recovery-people:not([hidden]) {
+  order:1; display:flex; flex:none; align-items:center; gap:var(--sp-2); height:var(--tap); margin-inline:var(--sp-5);
+}
+.recovery-person { position:relative; width:var(--tap); height:var(--tap); display:grid; place-items:center; border-radius:50%; }
+.recovery-person .avatar,.recovery-list .avatar { width:32px; height:32px; }
+.recovery-person.is-speaking { outline:2px solid var(--green); outline-offset:-3px; }
+.recovery-person.is-speaking::after { content:'▂▅▃'; position:absolute; bottom:0; right:0; background:var(--bg2); color:var(--green); font-size:var(--fs-1); }
+.recovery-list { max-height:80dvh; width:min(340px,90vw); overflow:auto; background:var(--bg2); color:var(--fg); border:1px solid var(--line2); border-radius:var(--r-xl); }
+.recovery-list p { display:flex; align-items:center; gap:var(--action-gap); }
+.recovery-list .btn,.recovery-count { min-height:var(--tap); min-width:var(--tap); }
+.recovery-count { padding:0; white-space:nowrap; color:var(--fg2); background:none; border:none; font-size:var(--fs-5); }
+body[data-recovery-split]:not([data-recovery-typing]) #stage-split.is-voice-chat {
+  display:grid; grid-template-columns:min(46%,300px) minmax(0,1fr); grid-template-rows:minmax(0,1fr) auto;
+}
+body[data-recovery-split] #stage-split .call-state { grid-area:1/1; min-height:0; overflow-y:auto; }
+body[data-recovery-split] #stage-split.is-voice-chat > .chat-panel {
+  grid-area:1/2; min-width:0; border-left:1px solid var(--line); border-top:none;
+}
+body[data-recovery-split] #stage-split .call-dock { grid-area:2/1/3/-1; }
+body[data-recovery-typing] #stage-split.is-voice-chat > .chat-panel { width:100%; border-left:0; }
+body[data-recovery-typing] #stage-split > #room-media { display:none !important; }
+body[data-recovery-split]:not([data-recovery-typing]) #stage-split.is-voice-chat > #room-media { display:contents !important; }

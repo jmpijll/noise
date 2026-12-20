@@ -104,6 +104,9 @@ try {
   };
 
   const open = async (label, vp) => {
+    // Each scenario starts with a fresh profile. Release earlier Chromium
+    // instances before starting the next one, except the paired ban check.
+    if (label !== 'ban-b') for (const previous of browsers.splice(0)) await previous.close();
     const b = await launchBrowser({ label: 'invites-' + label, disableGpu: true });
     browsers.push(b);
     await b.send('Emulation.setFocusEmulationEnabled', { enabled: true });
@@ -223,6 +226,7 @@ try {
       check(got.tone === s.tone, label + ': tone', got.tone);
       check(got.retry === !!s.retry, label + ': Try again only when unreachable', got.retry);
       check(got.vf === s.vf, label + ': trust label', got);
+      check(await b.evaluate(`${q('#inv-recover')}.hidden === ${s.vf !== 'ok'}`), label + ': recovery actions only after a matching key');
       check(got.terms && got.stats, label + ': no terms or presence for a link that cannot be used', got);
       // Privacy: a link that cannot be used shows nothing about the server.
       check(got.title2 === host && got.by, label + ': only the address is named', got);
@@ -239,6 +243,11 @@ try {
     }
   }
   check(b.pageErrors.length === 0, 'states: no page errors', b.pageErrors);
+  await visit(b, link(expired));
+  await b.evaluate(`${q('#inv-account')}.click()`);
+  check(await b.evaluate(`document.activeElement === ${q('#username')} && ${q('#entry-host')}.textContent === location.host && ${q('#entry-note')}.textContent.includes('key matches')`), 'expired invite offers verified sign-in');
+  await b.evaluate(`${q('#entry-mode')}.click(); ${q('#inv-replace')}.click()`);
+  check(await b.evaluate(`document.activeElement === ${q('#invite-link')} && !${q('#invite-link')}.value`), 'replacement opens a clean link field');
 
   h.fixtures.previewCounts = { online: 5, live_streams: 1 };
   await visit(b, link(valid));
@@ -271,6 +280,7 @@ try {
     await key(b, 'Enter');
     await waitFor(b, 'sign-in form', `!${q('#entry')}.hidden && ${q('#invite')}.hidden && !${q('#account-fields')}.hidden`);
     check(await b.evaluate(`document.activeElement === ${q('#username')} && ${q('#entry-mode')}.textContent === 'Back to the invite'`), 'Sign in to After Hours opens the account form, focused, with a way back');
+    check(await b.evaluate(`${q('#entry-name')}.textContent === 'After Hours' && ${q('#entry-host')}.textContent === location.host`), 'the account form names the verified server and its address');
     await b.evaluate(`${q('#entry-mode')}.click()`);
     await waitFor(b, 'back on the invite', `!${q('#invite')}.hidden && ${q('#entry')}.hidden`);
     check(await b.evaluate(`document.activeElement === ${q('#inv-name')}`), 'back on the invite, the name field has focus');
@@ -297,6 +307,10 @@ try {
     await b.evaluate(`${q('#inv-name')}.value = 'Slow'; ${q('#inv-name')}.dispatchEvent(new Event('input')); ${q('#inv-form')}.requestSubmit(); void 0`);
     await waitFor(b, 'used-up state after the join', `${q('#inv-card')}.dataset.state === 'exhausted'`);
     check(await b.evaluate(`${q('#inv-state-title')}.textContent === 'Invite used up' && ${q('#inv-form')}.hidden && ${q('#panes')}.hidden`), 'a refused join shows why, from a fresh preview');
+    check(await b.evaluate(`${q('#inv-state-body')}.textContent.includes('Mara')`), 'the inviter previously shown stays available for recovery');
+    await b.evaluate(`${q('#inv-replace')}.click(); ${q('#invite-link')}.value = ${JSON.stringify(link(valid))}; ${q('#login')}.requestSubmit()`);
+    await waitFor(b, 'fresh invite', `${q('#inv-card')}.dataset.state === 'valid'`);
+    check(await b.evaluate(`${q('#inv-name')}.value === 'Slow'`), 'a fresh invite on the same server preserves the entered name');
   }
 
   // A refused join rechecks the preview while the keyboard is on Join.

@@ -29,7 +29,7 @@ const { until, waitFor } = poller(60);
 async function press(b, key, { modifiers = 0 } = {}) {
   const keyCode = { Enter: 13, Escape: 27, ArrowDown: 40, ArrowUp: 38, Tab: 9 }[key] ?? key.toUpperCase().charCodeAt(0);
   const base = { key, code: key, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, modifiers };
-  await b.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...base });
+  await b.send('Input.dispatchKeyEvent', { type: 'keyDown', ...base, ...(key === 'Enter' ? { text: '\r' } : {}) });
   await b.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
 }
 const ALT = 1;
@@ -184,8 +184,9 @@ try {
     await click(J, '#role-create-form button[type=submit]');
     await waitFor(J, 'Testers selected', "document.querySelector('#role-rail .role-row[aria-selected=true] .role-name')?.textContent === 'Testers'");
     await setValue(J, '#role-name-input', 'QA team');
+    await J.evaluate("document.querySelector('#role-name-input').focus()");
+    await press(J, 'Enter');
     await setValue(J, '[data-ctl="role:color"]', '#3498db');
-    await click(J, '[data-ctl="role:save"]');
     await until('renamed on host', async () => (await api('jamie', { op: 'list_roles' })).roles.some((r) => r.name === 'QA team' && /^#3498db$/i.test(r.color || '')));
     await waitFor(J, 'rail renamed', "[...document.querySelectorAll('#role-rail .role-name')].some((x) => x.textContent === 'QA team')");
     return true;
@@ -235,24 +236,49 @@ try {
     // Drawn again from the host's answer: No colour pressed, the picker cleared.
     await until('uncoloured in the editor', async () => J.evaluate("document.querySelector('.role-swatch.is-none')?.getAttribute('aria-pressed') === 'true' && document.querySelector('[data-ctl=\"role:color\"]')?.dataset.cleared === '1'"));
     await wait(300);
+    await J.evaluate("document.querySelector('#role-name-input').focus()");
     await setValue(J, '#role-name-input', 'QA crew');
-    await click(J, '[data-ctl="role:save"]');
+    await press(J, 'Tab');
     await until('renamed', async () => (await api('jamie', { op: 'list_roles' })).roles.some((r) => r.name === 'QA crew'));
     const r = (await api('jamie', { op: 'list_roles' })).roles.find((x) => x.name === 'QA crew');
     await waitFor(J, 'rail renamed', "[...document.querySelectorAll('#role-rail .role-name')].some((x) => x.textContent === 'QA crew')");
     await wait(300);
+    await J.evaluate("document.querySelector('#role-name-input').focus()");
     await setValue(J, '#role-name-input', 'QA team');
-    await click(J, '[data-ctl="role:save"]');
+    await press(J, 'Enter');
     await until('named back', async () => (await api('jamie', { op: 'list_roles' })).roles.some((x) => x.name === 'QA team' && x.color === null));
     await waitFor(J, 'rail named back', "[...document.querySelectorAll('#role-rail .role-name')].some((x) => x.textContent === 'QA team')");
     return r.color === null || r;
   });
+  await step('a refused name survives a permission refresh and can be retried', async () => {
+    await J.evaluate("document.querySelector('#role-name-input').focus()");
+    await setValue(J, '#role-name-input', 'Moderator');
+    await press(J, 'Enter');
+    await waitFor(J, 'name refused', "!!document.querySelector('.role-detail [data-error=name]')");
+    await click(J, '[data-perm="create_invites"]');
+    await waitFor(J, 'permission saved', "!document.querySelector('.role-state').textContent.includes('Saving')");
+    const retained = await J.evaluate("document.querySelector('#role-name-input').value === 'Moderator' && !!document.querySelector('.role-detail [data-error=name]')");
+    await J.evaluate("document.querySelector('#role-name-input').focus()");
+    await setValue(J, '#role-name-input', 'QA team');
+    await press(J, 'Enter');
+    return retained && await J.evaluate("!document.querySelector('.role-detail [data-error=name]')");
+  });
+  async function cancelGrant(perm) {
+    const sw = '[data-perm="' + perm + '"]';
+    await click(J, sw);
+    await waitFor(J, 'confirmation with Cancel focused', "document.activeElement.dataset.action === 'cancel'");
+    await press(J, 'Enter');
+    await waitFor(J, 'grant cancelled', "!document.querySelector('#mgmt-dialog').open");
+    return J.evaluate('!' + q(sw) + '.checked');
+  }
+  await step('Administrator needs confirmation, Enter cancels', () => cancelGrant('administrator'));
   await step('@everyone is editable but has no Delete', async () => {
     await click(J, '#role-rail .role-row:last-child');
     await waitFor(J, 'everyone selected', "document.querySelector('#role-rail .role-row[aria-selected=true] .role-name')?.textContent === '@everyone'");
     const r = await J.evaluate("({ del: !!document.querySelector('[data-ctl=\"role:delete\"]:not(:disabled)'), sw: document.querySelectorAll('.roles-editor input.sw:not(:disabled)').length })");
     return (!r.del && r.sw > 5) || r;
   });
+  await step('moderation for @everyone needs confirmation', () => cancelGrant('kick_members'));
   await step('Send messages off for @everyone disables Theo\'s composer live, with the reason', async () => {
     await J.evaluate("document.querySelector('[data-ctl=\"perm:send_messages\"]').click()");
     await waitFor(T, 'composer blocked', "document.querySelector('#message').disabled && document.querySelector('#compose-form').dataset.blocked === 'true'", 15000);
@@ -270,7 +296,13 @@ try {
     await click(J, `#role-rail .role-row[data-role-id="${qa.role_id}"]`);
     await waitFor(J, 'QA selected', `${q('#role-rail .role-row[aria-selected=true]')}?.dataset.roleId === '${qa.role_id}'`);
     await click(J, '[data-ctl="role:delete"]');
-    await dialogAction(J, 'delete-role');
+    await waitFor(J, 'safe focus', "document.activeElement.dataset.action === 'cancel'");
+    await press(J, 'Enter');
+    await waitFor(J, 'deletion cancelled', "!document.querySelector('#mgmt-dialog').open");
+    await click(J, '[data-ctl="role:delete"]');
+    await press(J, 'Tab');
+    await waitFor(J, 'explicit delete', "document.activeElement.dataset.action === 'delete-role'");
+    await press(J, 'Enter');
     await until('role gone', async () => !(await api('jamie', { op: 'list_roles' })).roles.some((r) => r.name === 'QA team'));
     return true;
   });
@@ -375,6 +407,14 @@ try {
     await waitFor(T, 'Theo sees the new name', `${q(channelRow(night.channel_id))}?.textContent.includes('game-nights')`, 15000);
     return true;
   });
+  // A move commits before the channel-list refresh has replaced the old
+  // row. The old row still has its former section's menu and drag handlers.
+  const eventsOrder = () => hostChannels().then(channels => channels.filter(c => c.section_id === events.section_id)
+    .sort((a,b) => a.position - b.position).map(c => c.channel_id));
+  const eventsDrawn = order => waitFor(J, 'Events rows in host order ' + order, `(() => {
+    const section = document.querySelector('#channels [data-section-id="${events.section_id}"]')?.closest('.channel-section');
+    return !!section && [...section.querySelectorAll('button[data-id]')].map(b => b.dataset.id).join() === '${order.join()}';
+  })()`);
   await step('channel menu: Move to section moves #lfg into Events', async () => {
     await contextMenu(J, channelRow(lfg));
     await menuItem(J, 'move-section', '#notify-menu');
@@ -383,33 +423,35 @@ try {
     await menuItem(J, 'section:' + events.section_id);
     try { await until('moved', async () => (await hostChannels()).find((c) => c.channel_id === lfg).section_id === events.section_id, 8000); }
     catch (e) { return { status: await J.evaluate("document.querySelector('#channel-description').textContent"), menu: await menuKeys(J), c: (await hostChannels()).find((c) => c.channel_id === lfg) }; }
+    await eventsDrawn([night.channel_id, lfg]);
     const statusText = await J.evaluate("document.querySelector('#channel-description').textContent");
     if (!/moved to .*Existing channel access was kept\./.test(statusText)) return { statusText };
     return true;
   });
   await step('keyboard reorder: Move up', async () => {
-    const order0 = (await hostChannels()).filter((c) => c.section_id === events.section_id).sort((a, b) => a.position - b.position).map((c) => c.channel_id);
+    const order0 = await eventsOrder();
     const last = order0.at(-1);
     await contextMenu(J, channelRow(last));
     await menuItem(J, 'move-up', '#notify-menu');
     await until('order changed', async () => {
-      const order = (await hostChannels()).filter((c) => c.section_id === events.section_id).sort((a, b) => a.position - b.position).map((c) => c.channel_id);
+      const order = await eventsOrder();
       return order.indexOf(last) === order0.length - 2;
     });
     return true;
   });
   await step('drag a channel onto another reorders within the section', async () => {
-    const order0 = (await hostChannels()).filter((c) => c.section_id === events.section_id).sort((a, b) => a.position - b.position).map((c) => c.channel_id);
-    await waitFor(J, 'rows', `!!${q(channelRow(order0[0]))} && !!${q(channelRow(order0[1]))}`);
+    const order0 = await eventsOrder();
+    await eventsDrawn(order0);
     await drag(J, channelRow(order0[0]), channelRow(order0[1]), true);
     await until('dragged', async () => {
-      const order = (await hostChannels()).filter((c) => c.section_id === events.section_id).sort((a, b) => a.position - b.position).map((c) => c.channel_id);
+      const order = await eventsOrder();
       return order[0] === order0[1] && order[1] === order0[0];
     });
     return true;
   });
   await step('drag a channel onto another section moves it across', async () => {
     const clips = h.channels.clips;
+    await eventsDrawn(await eventsOrder());
     await drag(J, channelRow(clips), channelRow(night.channel_id), false);
     await until('clips in Events', async () => (await hostChannels()).find((c) => c.channel_id === clips).section_id === events.section_id);
     return true;
@@ -561,6 +603,11 @@ try {
     }, 40000);
     await waitFor(T, 'invite card', "!!document.querySelector('.voice-invite-card [data-action=vi-join]')", 15000);
     await click(T, '.voice-invite-card [data-action=vi-join]');
+    // V04: a fresh device must confirm the microphone choice even on an
+    // explicit invite. Accept that prompt before checking the live call.
+    const confirm = '.join-prompt .join-actions .btn-accent';
+    await waitFor(T, 'Join with mic confirmation', `${q(confirm)}?.checkVisibility() && ${q(confirm)}.textContent.includes('Join with mic')`);
+    await click(T, confirm);
     await waitFor(T, 'in voice', "!!document.querySelector('#voice-dock')?.checkVisibility() && document.querySelector('#voice-dock').textContent.includes('Voice connected')", 20000);
     return true;
   });
@@ -593,6 +640,10 @@ try {
   await step('Kick (confirm): Rik sees the removal screen', async () => {
     await memberMenu(J, 'rik');
     await menuItem(J, 'kick');
+    await waitFor(J, 'Kick starts on Cancel', "document.activeElement.dataset.action === 'cancel'");
+    await J.evaluate("document.querySelector('#mgmt-dialog textarea').focus()");
+    await press(J, 'Enter');
+    await waitFor(J, 'Enter inserts a newline in the reason', "document.querySelector('#mgmt-dialog[open] textarea')?.value === '\\n'");
     await shots(J, 'kick-confirm', async () => {
       if (!(await dialogOpen(J))) { await memberMenu(J, 'rik'); await menuItem(J, 'kick'); }
     });

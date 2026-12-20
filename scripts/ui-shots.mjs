@@ -96,7 +96,7 @@ export const STATES = [
         await new Promise((resolve,reject) => {tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);});
         db.close(); const bc = new BroadcastChannel('noise-offline-v1'); bc.postMessage(profiles.result[0].p); bc.close();
       })()`);
-      await app.waitFor('outbox rows', "document.querySelector('#feed').textContent.includes('Retry without file') && !document.querySelector('#unsent-open').hidden");
+      await app.waitFor('outbox rows', "document.querySelector('#feed').textContent.includes('Send text only') && !document.querySelector('#unsent-open').hidden");
       await app.eval("document.querySelector('#feed').scrollTop = document.querySelector('#feed').scrollHeight");
     },
   },
@@ -139,7 +139,7 @@ export const STATES = [
   {
     name: 'voice-grid', title:'Lounge call in Grid', size:[1440,900], voice:true, scene:'grid',
     mockup:{screen:'voice',pick:device,reference:'Focus drawing, same call dock and people'},
-    async setup(app) { await app.joinVoice('lounge'); await app.click('#stage-view-grid'); },
+    async setup(app) { await app.joinVoice('lounge'); },
   },
   ...['connection','stats','viewer','switch'].map(part => ({
     name:'voice-' + part, title:'Voice · ' + part, size:[1440,900], voice:true,
@@ -660,7 +660,7 @@ async function searchState(app, { show }) {
   await app.waitFor('Jules suggested', "document.querySelector('#search-suggest').textContent.includes('Jules')");
   await press('Enter');
   await type('has:code ');
-  await app.waitFor('two chips', "document.querySelectorAll('.search-box .tok').length === 2");
+  await app.waitFor('two chips', "document.querySelectorAll('#search-pane .fchip:not(.add)').length === 2");
   await type('stutter');
   await app.waitFor('results', "[...document.querySelectorAll('#search-pane .rcard')].some((c) => c.querySelector('mark'))");
   if (show) {

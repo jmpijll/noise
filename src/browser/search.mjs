@@ -603,7 +603,7 @@ export class MessageSearch {
     document.addEventListener('keydown', (e) => {
       if (!this.open || e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
       // A dialog or menu over everything takes its own Esc.
-      if (document.querySelector('dialog[open], :popover-open')) return;
+      if (document.body.dataset.cover === 'nav' || document.querySelector('dialog[open], :popover-open')) return;
       e.preventDefault();
       this.close(false);
     });
@@ -622,10 +622,9 @@ export class MessageSearch {
   }
 
   build() {
-    // The search field (in the header at wide and regular, in the pane below).
+    // Keep the same field in the pane at every width, including the phone sheet.
     this.box = el('div', 'search-box');
     this.box.setAttribute('role', 'search');
-    this.tokens = el('span', 'search-toks');
     this.input = el('input', 'search-input');
     Object.assign(this.input, { type: 'search', id: 'search-input', autocomplete: 'off', spellcheck: false, placeholder: 'Search messages' });
     this.input.setAttribute('role', 'combobox');
@@ -641,13 +640,13 @@ export class MessageSearch {
     this.list.setAttribute('role', 'listbox');
     this.list.setAttribute('aria-label', 'Filters');
     this.list.hidden = true;
-    this.box.append(icon('search', 0, 'xs'), this.tokens, this.input, this.list);
+    this.box.append(icon('search', 0, 'xs'), this.input, this.list);
     this.input.addEventListener('input', () => this.typed());
     this.input.addEventListener('keydown', (e) => this.keys(e));
     this.input.addEventListener('blur', () => setTimeout(() => {
       if (!this.box.contains(document.activeElement)) this.closeSuggest();
     }, 0));
-    this.box.addEventListener('pointerdown', (e) => { if (e.target === this.box || e.target === this.tokens) { e.preventDefault(); this.input.focus(); } });
+    this.box.addEventListener('pointerdown', (e) => { if (e.target === this.box) { e.preventDefault(); this.input.focus(); } });
 
     // The results pane, where the members pane is.
     this.pane = el('aside', 'searchpane');
@@ -667,6 +666,7 @@ export class MessageSearch {
     closeBtn.onclick = () => this.close(false);
     head.append(this.count, this.orderBtn, closeBtn);
     this.boxSlot = el('div', 'res-box');
+    this.boxSlot.append(this.box);
     this.filters = el('div', 'fchips');
     this.filters.setAttribute('role', 'group');
     this.filters.setAttribute('aria-label', 'Filters');
@@ -689,7 +689,7 @@ export class MessageSearch {
     this.note = el('p', 'res-note');
     this.note.id = 'search-hint';
     this.note.setAttribute('role', 'status');
-    const foot = el('footer', 'rfoot');
+    const foot = this.foot = el('footer', 'rfoot');
     const hint = (keys, text) => { const s = el('span'); s.append(...keys.map(kbd), document.createTextNode(text)); return s; };
     foot.append(hint(['↑', '↓'], 'next result'), hint(['Enter'], 'stay here'), hint(['Esc'], 'back'));
     this.pane.append(head, this.boxSlot, this.filters, this.note, this.body, foot);
@@ -720,20 +720,31 @@ export class MessageSearch {
     this.barText = el('span', 'cx-t');
     this.barText.setAttribute('role', 'status');
     // Its parts, built once and patched in place (a redraw never replaces
-    // the control focus is on): the phone's Results and Back, or the keys.
+    // the control focus is on): the phone's paging controls, or the keys.
     this.barIcon = icon('search', 0, 'xs');
     this.barSp = el('span', 'sp');
-    this.barResults = button('ub-btn', '', 'Results');
+    this.barResults = button('ub-btn', 'Results');
+    this.barResults.append(icon('search', 0, 's'), el('span', '', 'Results'));
     this.barResults.dataset.ctl = 'search:bar-results';
     this.barResults.onclick = () => { this.setView(false); this.input.focus({ preventScroll: true }); };
-    this.barBack = button('ub-btn is-ghost', '', 'Back');
+    this.barBack = button('ub-btn is-ghost', 'Close search');
+    this.barBack.append(icon('x', 0, 's'));
     this.barBack.dataset.ctl = 'search:bar-back';
     this.barBack.onclick = () => this.close(false);
+    const stepper = (name, glyph, delta) => {
+      const b = button('ub-btn is-ghost', name + ' result');
+      b.append(icon(glyph, 0, 's'));
+      b.dataset.ctl = 'search:bar-' + name.toLowerCase();
+      b.onclick = () => { if (b.getAttribute('aria-disabled') !== 'true') this.step(delta); };
+      return b;
+    };
+    this.prevResult = stepper('Previous', 'left', -1);
+    this.nextResult = stepper('Next', 'right', 1);
     this.barNext = el('span', 'cx-k');
-    this.barNext.append(kbd('↓'), document.createTextNode(' next result'));
+    this.barNext.append(kbd('↓'), el('span', 'cx-label', ' next result'));
     this.barDv = el('span', 'dv');
     this.barEsc = el('span', 'cx-k');
-    this.barEscText = document.createTextNode('');
+    this.barEscText = el('span', 'cx-label');
     this.barEsc.append(kbd('Esc'), this.barEscText);
     this.bar.addEventListener('keydown', (e) => {
       if (e.target !== this.bar && !['ArrowDown', 'ArrowUp', 'Escape'].includes(e.key)) return;
@@ -767,14 +778,9 @@ export class MessageSearch {
     this.layout();
   }
 
-  // The field sits in the header down to compact width (the mockup, scaled),
-  // in the sheet on narrow windows and phones.
-  // On a layout change, what covers the page follows first (the field is
-  // never moved into an inert part), then the field, then the bar is drawn
-  // for the new mode (the phone's Results and Back, or the keys), focus
-  // kept on the control it was on, by its key.
+  // Only the context bar changes controls on a layout change.
   // Into a phone's sheet: a result shown in context stays shown (the sheet
-  // stepped aside, the bar's Results and Back); otherwise the sheet opens.
+  // stepped aside, the bar's paging controls); otherwise the sheet opens.
   // Focus that the change covered or moved goes to the bar's Results, or
   // the sheet's field.
   layout() {
@@ -787,14 +793,9 @@ export class MessageSearch {
       else delete document.body.dataset.searchView;
     }
     if (this.open) this.ctx.covered?.();
-    const wide = !phone;
-    const head = document.getElementById('head-search');
-    const focused = this.box.contains(document.activeElement);
-    if (wide && head) head.after(this.box);
-    else this.boxSlot.append(this.box);
-    this.pane.classList.toggle('has-box', !wide);
-    if (focused) this.input.focus({ preventScroll: true });
+    const inBar = this.bar.contains(document.activeElement);
     if (this.open) this.drawBar();
+    if (this.open && !phone && inBar) this.input.focus({ preventScroll: true });
     if (this.open && phone) {
       const at = document.activeElement;
       if (!usable(at) || at === document.body) {
@@ -878,7 +879,7 @@ export class MessageSearch {
     // Where it was opened from, if it can still take focus (drawn, shown,
     // not inert: a More hidden at this width counts as gone), else the
     // header's Search, else the page's order's end (the composer, ...).
-    const tries = [back !== this.input ? back : null, document.getElementById('head-search')];
+    const tries = [back !== this.input ? back : null, document.getElementById('head-search'), document.getElementById('head-more')];
     if (this.ctx.focusBack) this.ctx.focusBack(tries);
     else tries.concat(document.getElementById('message')).find((t) => usable(t))?.focus({ preventScroll: true });
   }
@@ -1187,7 +1188,7 @@ export class MessageSearch {
     this.run();
   }
 
-  // Tokens in the field, chips (removable) and dashed suggestions in the pane.
+  // Removable filter chips and dashed suggestions below the field.
   // Every redraw of search's controls keeps focus where it was: on the same
   // control, else found again by its key (`data-ctl`), else on the bar or
   // the results (where it was in them), else the field. Never the page body.
@@ -1209,7 +1210,6 @@ export class MessageSearch {
   }
 
   drawTokensNow() {
-    this.tokens.replaceChildren(...this.chips.map((c) => el('span', 'tok', c.kind + ':' + c.label)));
     const chips = this.chips.map((c) => {
       const b = button('fchip', 'Remove filter ' + c.kind + ': ' + c.label);
       b.dataset.ctl = 'search:chip:' + c.kind + ':' + c.label;
@@ -1508,12 +1508,14 @@ export class MessageSearch {
     this.active = Math.min(this.active, this.results.length - 1);
     const n = this.results.length;
     const server = this.ctx.serverName();
+    this.foot.hidden = !n;
     this.count.replaceChildren();
     if (this.state === 'done' || (this.state === 'loading' && n)) {
       this.count.append(el('span', '', n + (this.cursor != null ? '+' : '') + ' result' + (n === 1 && this.cursor == null ? '' : 's') + ' '), el('small', '', 'in ' + server));
     } else this.count.textContent = 'Search';
     this.orderBtn.replaceChildren(el('span', '', this.order === 'newest' ? 'Newest' : 'Oldest'), icon(this.order === 'newest' ? 'down' : 'up', 0, 'xs'));
     this.orderBtn.title = 'Showing ' + this.order + ' first; switch order';
+    this.orderBtn.setAttribute('aria-label', this.orderBtn.title);
     this.orderBtn.hidden = this.state === 'locked' || this.state === 'offline';
     const notes = {
       idle: 'Type words to find, or add a filter.',
@@ -1759,11 +1761,15 @@ export class MessageSearch {
     const of = (this.active + 1) + ' of ' + n + (this.cursor != null ? '+' : '');
     const text = this.missing
       ? 'Result ' + (this.active + 1) + ' could not be loaded here; its channel is shown.'
-      : phone ? 'Result ' + of : 'Showing result ' + of + ' in context';
+      : phone ? of : 'Showing result ' + of + ' in context';
     if (this.barText.textContent !== text) this.barText.textContent = text;
     const esc = ' back to your place' + (back ? ' in ' + (back.kind === 'dm' ? '@' : '#') + back.name : '');
-    if (this.barEscText.data !== esc) this.barEscText.data = esc;
-    const parts = [this.barIcon, this.barText, this.barSp, ...(phone ? [this.barResults, this.barBack] : [this.barNext, this.barDv, this.barEsc])];
+    if (this.barEscText.textContent !== esc) this.barEscText.textContent = esc;
+    this.prevResult.setAttribute('aria-disabled', String(this.active === 0));
+    this.nextResult.setAttribute('aria-disabled', String(this.active >= n - 1 && this.cursor == null));
+    const parts = phone
+      ? [this.barResults, this.barSp, this.prevResult, this.barText, this.nextResult, this.barBack]
+      : [this.barIcon, this.barText, this.barSp, this.barNext, this.barDv, this.barEsc];
     // Only a change of mode changes its parts.
     const now = [...this.bar.childNodes];
     if (now.length !== parts.length || parts.some((p, i) => now[i] !== p)) this.bar.replaceChildren(...parts);

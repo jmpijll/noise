@@ -6,7 +6,7 @@
 // slash commands, the empty channel and message density; feed updates that
 // keep an open editor, menu, focus, scroll and images; spoilers without
 // previews (also with text right after the closing ||); the Unsent list and
-// Retry without file; one send per queue operation (no duplicate when an
+// Send text only; one send per queue operation (no duplicate when an
 // earlier send's sync finishes); per-channel slash drafts across /join,
 // /nick and channel switches, and refused /join and /watch keeping the
 // command; edits and reactions to old messages; the jump bar for a channel's
@@ -340,8 +340,10 @@ try {
     };
     await openDelete(false);
     await waitFor(b, 'delete question', `${q('#delete-dialog')}.open && ${q('#delete-preview')}.textContent.includes(${JSON.stringify(text)})`);
-    assert.equal(await b.evaluate('document.activeElement.id'), 'delete-confirm');
-    await click(b, '#delete-cancel');
+    assert.equal(await b.evaluate('document.activeElement.id'), 'delete-cancel');
+    for (const type of ['keyDown', 'keyUp']) await b.send('Input.dispatchKeyEvent', {
+      type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}),
+    });
     await waitFor(b, 'question closed', `!${q('#delete-dialog')}.open`);
     await wait(500);
     assert.ok(await b.evaluate(`!!${post(text)}`), 'Cancel keeps the message');
@@ -431,7 +433,13 @@ try {
   // The app settles a join within 53 s whatever happens (presence 15 s,
   // ICE gathering 8 s, the rtc offer 15 s, the media port 15 s): waited
   // for past that, so only a join that never settles times out.
+  const confirmVoice = async () => {
+    const button = '.join-prompt [data-action=confirm-voice]';
+    await waitFor(b, 'voice choice', `${q(button)}?.checkVisibility()`);
+    await click(b, button);
+  };
   const joinSettled = async (label) => {
+    await confirmVoice();
     await waitFor(b, label + ' (settled)', `${inCall} || !${q('#send')}.disabled`, 60000)
       .catch(async (e) => { throw Error(e.message + ' ' + JSON.stringify(await b.evaluate(`({ media: window.mediaLog, presenceAsked: window.presenceAsked, composer: ${q('#message')}.value, notice: document.querySelector('.media-notice')?.textContent || '', call: document.querySelector('.media-call')?.textContent || '' })`))); });
     const at = await b.evaluate(`({ connected: ${inCall}, status: ${q('#channel-description')}.textContent, notice: document.querySelector('.media-notice')?.textContent || '' })`);
@@ -486,6 +494,7 @@ try {
   await b.evaluate(`window.realGUM = navigator.mediaDevices.getUserMedia; navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('no mic for the test', 'NotFoundError')); void 0`);
   await type(b, '/join Lounge');
   await key(b, 'Enter', {}, q('#message'));
+  await confirmVoice();
   await waitFor(b, 'listen-only fallback', "document.querySelector('.media-call')?.textContent.includes('Listening only')");
   await b.evaluate("navigator.mediaDevices.getUserMedia = window.realGUM; document.querySelector('.media-call [data-action=leave-voice]').click()");
   await click(b, chan(general));
@@ -548,7 +557,7 @@ try {
   // open): nothing clears until it settles; refused, the command stays.
   await b.evaluate(`window.realGUM = navigator.mediaDevices.getUserMedia; navigator.mediaDevices.getUserMedia = () => new Promise((_, no) => { window.refuseMic = () => no(new DOMException('denied for the test', 'NotAllowedError')); }); void 0`);
   await b.evaluate(`document.querySelector('#voice-room-${h.channels.lounge} [data-action=join-voice]').click()`);
-  await click(b, '.join-actions button:last-child');
+  await confirmVoice();
   await waitFor(b, 'mic prompt pending', 'typeof window.refuseMic === "function"');
   await click(b, chan(general));
   await waitFor(b, 'general while joining', `${q('#message')}.getAttribute('aria-label') === 'Message #general'`);
@@ -1865,7 +1874,7 @@ try {
   // Someone typing shows under the feed.
   await waitFor(b, 'typing line', `${q('#typing-bar')}.classList.contains('is-active') && ${q('#typing-text')}.textContent === 'Rik is typing…'`);
 
-  // A file the host refuses: the row offers Retry without file; the shell
+  // A file the host refuses: the row offers Send text only; the shell
   // shows the Unsent notice and list (Copy text, Discard) from any channel.
   await b.evaluate(`(() => {
     const input = ${q('#attach-files')};
@@ -1880,13 +1889,19 @@ try {
   await key(b, 'Enter', {}, q('#message'));
   await waitFor(b, 'refused upload', `!!${post('caption that should survive')}?.querySelector('.sst.is-err')`, 30000);
   const acts = await b.evaluate(`[...${post('caption that should survive')}.querySelectorAll('.sst-act')].map((x) => x.textContent)`);
-  assert.deepEqual(acts, ['Retry without file', 'Retry', 'Discard']);
-  await waitFor(b, 'unsent notice', `!${q('#unsent-notice')}.hidden && ${q('#unsent-notice-text')}.textContent === '1 unsent message' && !${q('#unsent-open')}.hidden`);
+  assert.deepEqual(acts, ['Retry', 'Send text only', 'Discard']);
+  await waitFor(b, 'visible actions need no duplicate count', `${q('#unsent-notice')}.hidden && !${q('#unsent-open')}.hidden`);
+  await b.evaluate(`${q('#feed')}.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true})); ${q('#feed')}.scrollTop = 0`);
+  await waitFor(b, 'unsent notice', `!${q('#unsent-notice')}.hidden && ${q('#unsent-notice-text')}.textContent === '1 unsent' && !${q('#unsent-open')}.hidden`);
   await click(b, '#unsent-notice');
   await waitFor(b, 'unsent list', `${q('#unsent-dialog')}.open && ${q('#unsent-list')}.textContent.includes('caption that should survive')`);
   // Its spoiler is masked behind Show (owner ruling); Copy text copies what
   // was written; closing the dialog empties the list.
-  assert.deepEqual(await b.evaluate(`[...${q('#unsent-list')}.querySelectorAll('.sst-act')].map((x) => x.textContent)`), ['Show', 'Copy text', 'Discard']);
+  assert.deepEqual(await b.evaluate(`[...${q('#unsent-list')}.querySelectorAll('.sst-act')].map((x) => x.textContent)`), ['Show', 'Retry', 'Send text only', 'Copy text', 'Discard']);
+  await click(b, '#unsent-list [data-recover="discard"]');
+  await waitFor(b, 'cancel first, with local copy still available', `${q('#unsent-confirm')}.open && document.activeElement === ${q('#unsent-cancel')} && ${q('#unsent-summary .unsent-file button')}.getAttribute('aria-label').includes('name.txt')`);
+  await click(b, '#unsent-cancel');
+  await waitFor(b, 'cancel preserves item', `!${q('#unsent-confirm')}.open && ${q('#unsent-dialog')}.open`);
   const unsentText = () => b.evaluate(`${q('#unsent-list .unsent-body')}.textContent`);
   assert.equal(await unsentText(), 'caption that should survive ▒▒▒▒▒');
   assert.equal((await scan('twist')).length, 0, 'unsent spoiler in the DOM');
@@ -1899,7 +1914,10 @@ try {
   assert.equal(await b.evaluate('window.clipped[0]'), caption);
   await click(b, '#unsent-close');
   await waitFor(b, 'unsent list emptied on close', `!${q('#unsent-dialog')}.open && ${q('#unsent-list')}.childElementCount === 0`);
-  await b.evaluate(`[...${post('caption that should survive')}.querySelectorAll('.sst-act')].find((x) => x.textContent === 'Retry without file').click()`);
+  await b.evaluate(`${q('#unsent-open')}.click()`);
+  await click(b, '#unsent-list [data-recover="text"]');
+  await waitFor(b, 'confirm sending text only', `${q('#unsent-confirm')}.open && document.activeElement === ${q('#unsent-cancel')}`);
+  await click(b, '#unsent-apply');
   await until('text-only delivery', async () => (await history()).some((m) => m.body === caption && !m.attachments.length));
   await waitFor(b, 'delivered without file', `!${post('caption that should survive')}.classList.contains('is-pending') && ${q('#unsent-notice')}.hidden`);
   assert.equal((await history()).filter((m) => m.body === caption).length, 1, 'sent once');
@@ -1997,7 +2015,7 @@ try {
     await type(b, 'goodbye draft ||' + token + '||');
     await key(b, 'Enter', {}, q('#message'));
     await waitFor(b, 'refused upload', `!!${post('goodbye draft')}?.querySelector('.sst.is-err')`, 30000);
-    await click(b, '#unsent-notice');
+    await b.evaluate(`${q('#unsent-open')}.click()`);
     const unsentItem = `[...document.querySelectorAll('#unsent-list .unsent-item')].find((li) => li.textContent.includes('goodbye draft'))`;
     await waitFor(b, 'unsent list', `${q('#unsent-dialog')}.open && !!${unsentItem}`);
     await b.evaluate(`${unsentItem}.querySelector('.unsent-show').click()`);
@@ -2643,7 +2661,15 @@ try {
     await waitFor(c, 'file attached', `${q('#draft-files')}.textContent.includes('name.txt')`);
     await type(c, 'stuck ' + tok);
     await key(c, 'Enter', {}, q('#message'));
-    await waitFor(c, 'refused upload', `!!${post('stuck ' + tok)}?.querySelector('.sst.is-err') && !${q('#unsent-notice')}.hidden`, 30000);
+    await waitFor(c, 'refused upload', `!!${post('stuck ' + tok)}?.querySelector('.sst.is-err') && !${q('#unsent-open')}.hidden`, 30000);
+    await c.evaluate(`${q('#message')}.value = 'Unsent general draft'; ${q('#message')}.dispatchEvent(new Event('input'))`);
+    await c.evaluate(`(() => {
+      const dt = new DataTransfer(), input = document.getElementById('attach-files');
+      dt.items.add(new File(['map'], 'draft-map.txt', {type:'text/plain'}));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change'));
+    })()`);
+    await waitFor(c, 'staged attachment', `document.getElementById('draft-files').textContent.includes('draft-map.txt')`);
     await openLocal(c);
     await waitFor(c, 'private tile', tileOn(tok));
     const tab = await openTab(`(() => {
@@ -2679,6 +2705,7 @@ try {
     await tab.run(`window.failAuth = true; window.dispatchEvent(new Event('noise:refresh')); void 0`);
     await waitFor(c, 'lock seen', 'window.lockSeen === true', 20000).catch(() => {});
     await settle(c);
+    check('locked workspace conceals staged files', await c.evaluate("!document.getElementById('draft-files').childElementCount"));
     const stillHeld = await tab.run('window.writeHeld === true && !window.writeDone');
     await leakVerdict('another tab\'s session refused (spoiler revealed, an unsent message, a private GIF in the picker), from the refusal, the lock\'s write held', tok, 'applied', { page: c });
     check('session lock: the lock was not stored yet when this page had acted', stillHeld, JSON.stringify({ stillHeld }));
@@ -2688,7 +2715,7 @@ try {
     await waitFor(c, 'public row drawn concealed', concealedRow(lockMsg.message_id), 15000).catch(() => {});
     await c.evaluate(`document.getElementById('unsent-open').click(); ${rowFor(lockMsg.message_id)}?.querySelector('.hovbar button[aria-label="More"]')?.click(); void 0`);
     await settle(c);
-    const gated = await c.evaluate(`({ publicRow: !!${rowFor(lockMsg.message_id)}, concealed: ${concealedRow(lockMsg.message_id)}, unsentRow: !!${post('stuck ' + tok)}, notice: !document.getElementById('unsent-notice').hidden, dialog: document.getElementById('unsent-dialog').open, items: document.querySelectorAll('#unsent-list .unsent-item').length, menu: document.getElementById('message-menu').matches(':popover-open') })`);
+    const gated = await c.evaluate(`({ publicRow: !!${rowFor(lockMsg.message_id)}, concealed: ${concealedRow(lockMsg.message_id)}, unsentRow: !!${post('stuck ' + tok)}, notice: !document.getElementById('unsent-open').hidden, dialog: document.getElementById('unsent-dialog').open, items: document.querySelectorAll('#unsent-list .unsent-item').length, menu: document.getElementById('message-menu').matches(':popover-open') })`);
     check('session locked: public history readable with its spoiler concealed; the outbox locked (no unsent row, Unsent empty); More stays shut', gated.publicRow && gated.concealed && !gated.unsentRow && !gated.notice && !gated.dialog && !gated.items && !gated.menu, JSON.stringify(gated));
     await click(c, chan(pc));
     await waitFor(c, 'in the private channel, drawn locked', `${q('#message')}.getAttribute('aria-label') === 'Message #r10-secret' && document.getElementById('feed').textContent.includes('History is locked')`, 10000).catch(() => {});
@@ -2705,15 +2732,23 @@ try {
     await waitFor(c, 'the lock banner', `document.getElementById('session-banner')?.hidden === false`, 10000).catch(() => {});
     const bannerBefore = await c.evaluate(`document.getElementById('session-banner')?.hidden === false`);
     await c.evaluate(`document.getElementById('session-signin')?.click(); void 0`);
-    await waitFor(c, 'the sign-in screen', `!document.getElementById('entry').hidden && document.getElementById('panes').hidden`, 10000);
+    await waitFor(c, 'the locked conversation and password prompt', `${q('#reauth')}.open && !${q('#panes')}.hidden && document.activeElement === ${q('#reauth-password')}`, 10000);
+    check('the lock replaces stale presence and offers sign-in only once', await c.evaluate(`
+      ${q('#user-status')}.textContent === 'Signed out' && ${q('#me-strip')}.dataset.presence === 'offline' &&
+      ${q('#me-controls')}.hidden && getComputedStyle(${q('#session-banner')}).visibility === 'hidden'`));
+    await c.evaluate(`${q('#reauth-password')}.value = 'wrong-password'; ${q('#reauth-form')}.requestSubmit()`);
+    await waitFor(c, 'a failed attempt stays locked', `${q('#reauth-status')}.textContent.includes('Check your password') && ${q('#message')}.disabled`);
     await c.evaluate(`(() => {
-      document.getElementById('username').value = 'jamie';
-      document.getElementById('password').value = ${JSON.stringify(h.password)};
-      document.getElementById('login').requestSubmit();
+      document.getElementById('reauth-password').value = ${JSON.stringify(h.password)};
+      document.getElementById('reauth-form').requestSubmit();
     })()`);
+    await waitFor(c, 'back in the same private channel', `!${q('#message')}.disabled && ${q('#message')}.getAttribute('aria-label') === 'Message #r10-secret'`, 30000);
+    await click(c, chan(general));
     await waitFor(c, 'signed in again', `!document.getElementById('panes').hidden && document.querySelector('#user-name')?.textContent === 'Jamie' && ${q('#message')}.getAttribute('aria-label') === 'Message #general'`, 30000);
-    await waitFor(c, 'the unsent message back', `!!${post('stuck ' + lockTok)} && !document.getElementById('unsent-notice').hidden && document.getElementById('session-banner')?.hidden !== false && !document.getElementById('message').disabled`, 20000).catch(() => {});
-    const general13 = await c.evaluate(`({ banner: document.getElementById('session-banner')?.hidden === false, unsentRow: !!${post('stuck ' + lockTok)}, notice: !document.getElementById('unsent-notice').hidden, composer: !document.getElementById('message').disabled })`);
+    await waitFor(c, 'the unsent message back', `!!${post('stuck ' + lockTok)} && !document.getElementById('unsent-open').hidden && document.getElementById('session-banner')?.hidden !== false && !document.getElementById('message').disabled`, 20000).catch(() => {});
+    check('the other channel kept its draft through the failed and successful attempts', await c.evaluate(`${q('#message')}.value === 'Unsent general draft'`));
+    check('staged files return only after successful sign-in', await c.evaluate("document.getElementById('draft-files').textContent.includes('draft-map.txt')"));
+    const general13 = await c.evaluate(`({ banner: document.getElementById('session-banner')?.hidden === false, unsentRow: !!${post('stuck ' + lockTok)}, notice: !document.getElementById('unsent-open').hidden, composer: !document.getElementById('message').disabled })`);
     await click(c, chan(pc));
     await waitFor(c, 'the private message back', `!!${rowFor(lockPriv.message_id)}`, 20000).catch(() => {});
     const priv13 = await c.evaluate(`({ row: !!${rowFor(lockPriv.message_id)}, locked: document.getElementById('feed').textContent.includes('History is locked') })`);
@@ -2726,7 +2761,7 @@ try {
   // stays, locked: private history and its attachment go (not shown, the
   // file's object URL revoked); the public feed and its attachment stay
   // readable and downloadable; a banner offers the sign-in, and Sign in
-  // again goes to the sign-in screen. As Rik: the dev sign-in reuses each
+  // again offers a guest a fresh invite. As Rik: the dev sign-in reuses each
   // member's one session, and Jamie's was refused for this profile above.
   {
     await signInAs('rik');
@@ -2807,9 +2842,11 @@ try {
     const priv = await c.evaluate(`({ rows: document.querySelectorAll('#feed .post').length, locked: document.getElementById('feed').textContent.includes('History is locked'), text: document.body.textContent.includes(${JSON.stringify('own lock private ' + tag)}) || document.body.innerHTML.includes(${JSON.stringify(privFile)}) })`);
     check('this page\'s session refused: private history stays locked', !priv.rows && priv.locked && !priv.text, JSON.stringify(priv));
     await c.evaluate(`document.getElementById('session-signin')?.click(); void 0`);
+    check('a guest can use another invite without a password', await c.evaluate(`${q('#reauth')}.open && ${q('#reauth-field')}.hidden && ${q('#reauth-submit')}.textContent.includes('invite')`));
+    await c.evaluate(`${q('#reauth-switch')}.click()`);
     await waitFor(c, 'the sign-in screen', `!document.getElementById('entry').hidden && document.getElementById('panes').hidden && document.getElementById('session-banner')?.hidden !== false`, 10000).catch(() => {});
     const out = await c.evaluate(`({ entry: !document.getElementById('entry').hidden, panes: !document.getElementById('panes').hidden, banner: document.getElementById('session-banner')?.hidden === false, feed: document.getElementById('feed').childElementCount })`);
-    check('Sign in again leads to the sign-in screen (a full teardown)', out.entry && !out.panes && !out.banner && !out.feed, JSON.stringify(out));
+    check('switching accounts leads to the sign-in screen (a full teardown)', out.entry && !out.panes && !out.banner && !out.feed, JSON.stringify(out));
   }
   // 31. Removed while the live event wait is pending: the sign-in screen
   // with a full teardown (never the lock banner), and the profile's stored
@@ -3018,7 +3055,8 @@ try {
     const st = await c.evaluate(`({ entry: !document.getElementById('entry').hidden, panes: !document.getElementById('panes').hidden, banner: document.getElementById('session-banner')?.hidden === false, row: !!${rowFor(pub.message_id)}, composer: document.getElementById('message').disabled, channels: document.querySelectorAll('#channels button[data-id]').length })`);
     check('a locked tab reloaded: the locked public view comes back (banner, public history, composer off)', !st.entry && st.panes && st.banner && st.row && st.composer && st.channels > 0, JSON.stringify(st));
     await c.evaluate(`document.getElementById('session-signin')?.click(); void 0`);
-    await waitFor(c, 'the sign-in screen', `!document.getElementById('entry').hidden`, 10000).catch(() => {});
+    await c.evaluate(`${q('#reauth-switch')}.click()`);
+    await waitFor(c, 'the sign-in screen', `!document.getElementById('entry').hidden`, 10000);
 
     // 35. A removal found at startup (removed while the page was away): the
     // saved profile is purged like a removal seen while running, and the
@@ -3150,7 +3188,7 @@ try {
     };
   })`;
   // A file the host refuses (a control character in its name), sent with a
-  // caption: the row offers Retry without file.
+  // caption: the row offers Send text only.
   const failedFileRow = async (caption) => {
     await waitFor(c, 'attach enabled', `!${q('#attach')}.disabled`, 15000);
     await c.evaluate(`(() => {
@@ -3166,10 +3204,10 @@ try {
     // follows the session's checks after a sign-in).
     await waitFor(c, 'Send enabled', `!${q('#send')}.disabled`, 15000);
     await c.evaluate(`window.sendDone = []; document.getElementById('send').click(); void 0`);
-    await waitFor(c, 'the refused upload', `!!${post(caption)}?.querySelector('.sst.is-err') && [...${post(caption)}.querySelectorAll('.sst-act')].some((x) => x.textContent === 'Retry without file') && window.sendDone.length > 0`, 30000);
+    await waitFor(c, 'the refused upload', `!!${post(caption)}?.querySelector('.sst.is-err') && [...${post(caption)}.querySelectorAll('.sst-act')].some((x) => x.textContent === 'Send text only') && window.sendDone.length > 0`, 30000);
     await settle(c);
   };
-  const retryWithoutFile = (caption) => `[...${post(caption)}.querySelectorAll('.sst-act')].find((x) => x.textContent === 'Retry without file').click()`;
+  const retryWithoutFile = (caption) => `[...${post(caption)}.querySelectorAll('.sst-act')].find((x) => x.textContent === 'Send text only').click(); ${q('#unsent-apply')}.click()`;
   // Runs `act` (arming a hold, then the action that takes the store's
   // serial queue) in one task once the queue is idle, so the next serial
   // operation, and the requests the hold names, are the action's own.
@@ -3297,8 +3335,7 @@ try {
       };
     })()`);
     await type(c, draftB);
-    await waitFor(c, 'Send enabled', `!${q('#send')}.disabled`, 15000);
-    await c.evaluate(`window.sendDone = []; window.holdInsert = true; document.getElementById('send').click(); void 0`);
+    await whenIdle('the outbox insert started on an idle store', `window.sendDone = []; window.holdInsert = true; document.getElementById('send').click()`, { send: true });
     await waitFor(c, 'the insert made and held', 'window.insertHeld === true', 15000);
     await refuse();
     await lockBanner();
@@ -3335,7 +3372,7 @@ try {
     const d = await c.evaluate(`({ sent: ${sendOps}, refused: window.gateRefused })`);
     check('in flight (c): a delivery waiting for its receipt is refused by the gate at its upload; no upload and no send_message after the lock', !d.sent.length, JSON.stringify(d));
   }, () => c.evaluate(`({ netLog: window.netLog, refused: window.gateRefused, sendDone: window.sendDone })`));
-  // (d) Retry without file, its channel check answered after the lock: its
+  // (d) Send text only, its channel check answered after the lock: its
   // receipt check is refused by the gate (no get_receipt).
   await subcase('retry without file (first call)', async () => {
     await joinMember('rwfa', 'Retry A');
@@ -3352,7 +3389,7 @@ try {
     const r = await c.evaluate(`({ receipts: window.netLog.filter((op) => op === 'get_receipt').length, sent: ${sendOps} })`);
     check('retry without file: its receipt check after a channel check answered during the lock is refused by the gate (no get_receipt, no send)', r.receipts === 0 && !r.sent.length, JSON.stringify(r));
   }, () => c.evaluate(`({ netLog: window.netLog, refused: window.gateRefused })`));
-  // (e) Retry without file, its receipt check answered server_busy, the
+  // (e) Send text only, its receipt check answered server_busy, the
   // answer held until the lock: the retry of get_receipt is refused.
   await subcase('retry without file (busy retry)', async () => {
     await joinMember('rwfb', 'Retry B');

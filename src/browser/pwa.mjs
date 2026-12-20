@@ -28,6 +28,48 @@ const desktopApp = !!window.__noiseDesktop;
 const SCOPE = '/client/';
 const CHECK_EVERY = 60_000;
 
+// Keep the one-shot browser offer until the user chooses Install. The
+// Settings page may open long after the browser dispatched the event.
+const installPhone = document.getElementById('install-phone');
+if (!desktopApp && installPhone) {
+  const standalone = matchMedia('(display-mode: standalone)');
+  const guidance = document.getElementById('install-guidance');
+  const iphone = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  let offer, installed = false, pending = false;
+  function showInstall(note = '') {
+    const done = installed || standalone.matches || navigator.standalone;
+    document.getElementById('install-title').textContent = done ? 'Noise is installed' : 'Add Noise to your Home Screen';
+    installPhone.hidden = !!done || !offer;
+    installPhone.disabled = pending;
+    guidance.textContent = done ? 'Open Noise from your Home Screen.' : note || (iphone
+      ? 'In Safari, tap Share, then Add to Home Screen.'
+      : offer ? 'Open Noise directly from your phone.' : 'In your browser menu, look for Install app or Add to Home Screen.');
+  }
+  window.addEventListener('beforeinstallprompt', event => {
+    if (document.body.dataset.layout !== 'phone') return;
+    event.preventDefault();
+    offer = event;
+    showInstall();
+  });
+  window.addEventListener('appinstalled', () => { installed = true; offer = null; showInstall(); });
+  standalone.addEventListener('change', () => showInstall());
+  installPhone.onclick = async () => {
+    if (!offer || pending) return;
+    const request = offer;
+    pending = installPhone.disabled = true;
+    try {
+      await request.prompt();
+      const choice = await request.userChoice;
+      if (offer === request) offer = null;
+      showInstall(choice?.outcome === 'accepted' ? 'Follow the instructions on your phone to finish installing Noise.' : '');
+    } catch {
+      if (offer === request) offer = null;
+      showInstall('Could not start installation. Try Add to Home Screen in your browser menu.');
+    } finally { pending = installPhone.disabled = false; }
+  };
+  showInstall();
+}
+
 // The status bar / title bar colour follows the theme (custom themes too).
 const themeMeta = document.querySelector('meta[name="theme-color"]');
 function syncThemeColor() {
@@ -43,9 +85,14 @@ let registration = null, reloading = false, checking = false, checked = 0;
 let prompt, offeredBuild = '', serverBuild = '', workerOffer = '', skippedBuild = '', nativeVersion = '', currentVersion = '';
 // The Windows choice belongs to this server origin on this device. A shell
 // update can still be offered independently, including during a resumable call.
-const skipKey = 'noise.update.skippedWindows.v1';
-let skippedWindows = '';
-try { skippedWindows = localStorage.getItem(skipKey) || ''; } catch { /* Storage is optional. */ }
+const skipKey = 'noise.update.skippedWindows.v1', buildKey = 'noise.update.skippedBuild.v1';
+let skippedWindows = '', laterWindows = '', laterBuild = '', reviewing = false;
+try {
+  skippedWindows = localStorage.getItem(skipKey) || '';
+  skippedBuild = localStorage.getItem(buildKey) || '';
+  laterWindows = sessionStorage.getItem(skipKey) || '';
+  laterBuild = sessionStorage.getItem(buildKey) || '';
+} catch { /* Storage is optional. */ }
 let desktopBusy = false, working = false, problem = '';
 let idle = () => true, confirmIdle = async () => true;
 
@@ -108,23 +155,58 @@ function makeUpdatePrompt() {
     actions.append(control);
     return control;
   }
-  function skip() {
+  function dismiss(skip = false) {
     if (working) return;
-    if (!reload.hidden) skippedBuild = offeredBuild || workerOffer;
-    if (!install.hidden) {
-      skippedWindows = nativeVersion;
-      try { localStorage.setItem(skipKey, skippedWindows); } catch { /* Keep the in-memory choice. */ }
+    if (!reload.hidden) {
+      laterBuild = offeredBuild || workerOffer;
+      if (skip && offeredBuild) skippedBuild = offeredBuild;
+      try {
+        sessionStorage.setItem(buildKey, laterBuild);
+        if (skip && offeredBuild) localStorage.setItem(buildKey, skippedBuild);
+      } catch {}
     }
+    if (!install.hidden) {
+      laterWindows = nativeVersion;
+      if (skip) skippedWindows = nativeVersion;
+      try {
+        sessionStorage.setItem(skipKey, laterWindows);
+        if (skip) localStorage.setItem(skipKey, skippedWindows);
+      } catch {}
+    }
+    problem = '';
+    reviewing = false;
     renderUpdate();
   }
-  const later = button('update-later', 'Skip', skip);
+  const skip = button('update-skip', 'Skip this version', () => dismiss(true));
+  const later = button('update-later', 'Later', () => dismiss());
   const reload = button('update-reload', 'Reload', applyUpdate);
   const install = button('update-windows', '', () => updateWindows(nativeVersion));
   install.classList.add('primary');
-  dialog.addEventListener('cancel', event => { event.preventDefault(); skip(); });
+  dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
   document.body.append(dialog);
-  return { dialog, title, message, reload, install, later };
+  return { dialog, title, message, reload, install, later, skip };
 }
+
+// Do not take Enter or focus from a live draft. An auto-focused empty
+// composer should still allow an idle update.
+let typingUntil = 0, typingTimer;
+const textField = 'input:not([type]),input:is([type=text],[type=search],[type=email],[type=password],[type=url],[type=tel]),textarea,[contenteditable]';
+document.addEventListener('input', event => {
+  if (!event.target.matches?.(textField)) return;
+  typingUntil = Date.now() + 3000;
+  clearTimeout(typingTimer);
+  typingTimer = setTimeout(renderUpdate, 3010);
+});
+document.addEventListener('focusout', event => {
+  if (event.target.matches?.(textField)) setTimeout(renderUpdate, 0);
+});
+
+const notices = document.querySelectorAll('.update-dot, .review-update');
+for (const button of document.querySelectorAll('.review-update')) button.onclick = () => {
+  reviewing = true;
+  problem = '';
+  renderUpdate();
+};
 
 // Let an existing dialog (e.g. voice setup) finish before asking to update.
 document.addEventListener('close', event => {
@@ -133,14 +215,33 @@ document.addEventListener('close', event => {
 
 const offerId = () => (offeredBuild || workerOffer) + '/' + nativeVersion;
 export function renderUpdate() {
-  const reload = !!(workerOffer || serverBuild) && skippedBuild !== (offeredBuild || workerOffer);
+  const available = !!(workerOffer || serverBuild);
+  const windows = !!bridge && newerWindows(nativeVersion, currentVersion);
+  const id = offeredBuild || workerOffer;
+  const reload = available && (reviewing || (skippedBuild !== id && laterBuild !== id));
   const rejoin = reload && navigator.onLine !== false && !!resumeCall();
-  const install = !rejoin && !!bridge && skippedWindows !== nativeVersion && newerWindows(nativeVersion, currentVersion);
+  const install = !rejoin && windows && (reviewing || (skippedWindows !== nativeVersion && laterWindows !== nativeVersion));
+  const hideNotice = !available && !windows;
+  for (const control of notices) {
+    if (control.hidden !== hideNotice) control.hidden = hideNotice;
+    if (control.hidden) continue;
+    if (control.tagName === 'BUTTON') {
+      control.disabled = working || !(canUpdate() || (available && navigator.onLine !== false && resumeCall()));
+      const label = control.disabled && !working ? 'Review update when online and out of voice' : 'Review update';
+      if (control.textContent !== label) control.textContent = label;
+    }
+  }
   if ((!reload && !install) || (!rejoin && !canUpdate())) {
+    reviewing = false;
     if (prompt?.dialog.open) prompt.dialog.close();
+    if (!working) problem = '';
     return;
   }
-  if (!prompt?.dialog.open && document.querySelector('dialog[open]')) return;
+  if (!prompt?.dialog.open && !reviewing) {
+    const focus = document.activeElement;
+    if (document.querySelector('dialog[open]') || Date.now() < typingUntil || focus?.isContentEditable ||
+        (focus?.matches(textField) && focus.value)) return;
+  }
   prompt ??= makeUpdatePrompt();
   const title = install ? 'Windows update available' : 'Noise update available';
   const message = problem || (working ? 'Preparing update…' : [
@@ -154,8 +255,9 @@ export function renderUpdate() {
   prompt.reload.textContent = rejoin ? 'Reload and rejoin' : install ? 'Reload only' : 'Reload';
   prompt.reload.classList.toggle('primary', !install);
   prompt.install.hidden = !install;
-  prompt.install.textContent = bridge?.prepareUpdate ? 'Update Windows app' : 'Get Windows update';
-  prompt.reload.disabled = prompt.install.disabled = prompt.later.disabled = working;
+  prompt.skip.hidden = !install && !offeredBuild;
+  prompt.install.textContent = bridge?.prepareUpdate && bridge.installUpdate ? 'Update Windows app' : 'Get Windows update';
+  prompt.reload.disabled = prompt.install.disabled = prompt.later.disabled = prompt.skip.disabled = working;
   if (!prompt.dialog.open) prompt.dialog.showModal();
 }
 
@@ -165,19 +267,32 @@ async function verifiedIdle() {
   return canUpdate();
 }
 
-// Download requires a gesture. Windows independently verifies the official
-// release, asks for confirmation and rechecks every open server before exit.
-export async function updateWindows(version, status) {
-  if (working || !release(version)) return;
+// /client/version.json identifies the server's build, not a published
+// installer. Check only on request. Cache the matching release for retries
+// if the check took longer than the click's activation or focus changed.
+let checkedRelease = '';
+export async function updateWindows(version, status, checked) {
   const tell = message => {
-    problem = message;
     if (status) status.textContent = message;
+    else { problem = message; renderUpdate(); }
   };
-  if (!canUpdate()) { tell('Finish your call or share before updating.'); return; }
+  if (working) { tell('An update is already in progress.'); return; }
+  if (!release(version)) { tell('This version needs a manual download. Check for updates in Windows app settings.'); return; }
+  if (!canUpdate()) { tell(navigator.onLine === false ? 'Reconnect to update Noise.' : 'Finish your call or share before updating.'); return; }
   working = true;
   tell('Preparing the Windows update…');
-  renderUpdate();
+  if (status) renderUpdate();
   try {
+    if (checked || checkedRelease !== version) {
+      const offer = checked || await bridge?.checkUpdates?.();
+      if (offer?.error) { tell('Could not check for updates: ' + offer.error); return; }
+      if (offer?.latest !== version || offer.source !== 'github' || offer.canInstall !== true) {
+        tell('This version can’t be installed in the app. Check for downloads in Settings → Windows app.');
+        return;
+      }
+      checkedRelease = version;
+      if (!canUpdate()) { tell('Update paused. Try again when online and out of voice.'); return; }
+    }
     if (!bridge?.prepareUpdate || !bridge.installUpdate) {
       await bridge.openExternal('https://github.com/jmpijll/noise/releases/download/v' + version + '/Noise-Setup.exe');
       tell('Run Setup once to enable future in-app updates.');
@@ -188,8 +303,14 @@ export async function updateWindows(version, status) {
     const installed = await bridge.installUpdate(version);
     tell(installed ? 'Installing the update…' : 'Update cancelled.');
   } catch (e) {
-    tell(e?.message || 'Windows update unavailable. Try again in Settings.');
-  } finally { working = false; renderUpdate(); }
+    tell(e?.message === 'Update Noise from a click'
+      ? 'Update checked. Click Update Windows app again to continue.'
+      : e?.message || 'Windows update unavailable. Try again in Settings.');
+  } finally {
+    working = false;
+    if (status) problem = '';
+    renderUpdate();
+  }
 }
 
 async function reloadReady() {

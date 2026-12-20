@@ -279,7 +279,7 @@ export function clientQualityRows(samples, now) {
   });
 }
 
-function chart(video, now, admission) {
+function chart(video, now) {
   // A bucket that began moments ago has no sample yet; it is not downtime.
   const points = (video.history || []).filter((p, i, all) => !(i === all.length - 1 && p.kbps == null && now - p.start_ms < 30000));
   const values = points.map((p) => p.kbps).filter((v) => v != null);
@@ -340,15 +340,25 @@ function chart(video, now, admission) {
     tip.textContent = `${clock(p.start_ms)}–${until} · ` + (p.kbps == null ? 'no data (server down)' : rateText(p.kbps));
     tip.hidden = false;
     tip.dataset.side = x(p.start_ms) > VW * 0.6 ? 'left' : 'right';
+    // Keep even the longer missing-data label inside a narrow phone plot.
     tip.style.left = left;
+    const bounds = plot.getBoundingClientRect();
+    const label = tip.getBoundingClientRect();
+    const shift = Math.max(0, bounds.left - label.left) - Math.max(0, label.right - bounds.right);
+    if (shift) tip.style.left = 'calc(' + left + ' + ' + shift + 'px)';
   };
   const hide = () => { cross.hidden = dot.hidden = tip.hidden = true; };
-  plot.addEventListener('pointermove', (e) => {
+  const readPoint = (e) => {
     const r = plot.getBoundingClientRect();
     const t = t0 + ((e.clientX - r.left) / r.width) * span;
     let best = 0;
     for (let i = 1; i < points.length; i++) if (Math.abs(points[i].start_ms - t) < Math.abs(points[best].start_ms - t)) best = i;
     show(best);
+  };
+  plot.addEventListener('pointermove', readPoint);
+  plot.addEventListener('click', (e) => {
+    plot.focus({ preventScroll: true });
+    readPoint(e);
   });
   plot.addEventListener('pointerleave', () => { if (document.activeElement !== plot) hide(); });
   plot.addEventListener('blur', hide);
@@ -376,6 +386,26 @@ function chart(video, now, admission) {
   xLabels.append(h('span', { class: 'hl-now', style: 'left:100%', text: 'now' }));
 
   const rows = points.filter((p) => p.kbps != null).reverse();
+  const table = h('details', { class: 'hl-table', 'data-open-key': 'chart-table' },
+    h('summary', { 'data-key': 'chart-table', text: 'Show as table' }),
+    rows.length
+      ? h('div', { class: 'hl-table-scroll', 'data-keep-scroll': 'history' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', { scope: 'col', text: '15 minutes from' }), h('th', { scope: 'col', text: 'Video payload out' }))),
+        h('tbody', {}, ...rows.map((p) => h('tr', {}, h('td', { text: new Date(p.start_ms).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) }), h('td', { text: rateText(p.kbps) }))))))
+      : h('p', { class: 'hl-note', text: 'No samples in the last 24 hours.' }));
+
+  const head = peak?.kbps > 0
+    // As drawn: "peak 78 at 20:20", in the axis's whole Mbps (one decimal below 10); kbps only when the axis is in kbps.
+    ? `peak ${mbpsAxis ? nf(peak.kbps / 1000, peak.kbps >= 10000 || !(peak.kbps % 1000) ? 0 : 1) : rateText(peak.kbps)} at ${clock(peak.start_ms)}` + (budget != null ? ' · dashed = budget' : '')
+    : 'no video sent in the last 24 h';
+  return h('section', { class: 'hl-card hl-chart', 'aria-labelledby': 'hl-chart-title', 'data-part': 'chart' },
+    h('div', { class: 'hl-card-h' }, icon('chart', 16), h('h4', { id: 'hl-chart-title', text: 'Video payload, 24 h' + (mbpsAxis ? '' : ' (kbps)') }), h('small', { text: head })),
+    h('div', { class: 'hl-plot-wrap' }, yLabels, plot),
+    xLabels,
+    table);
+}
+
+function diagnostics(video, now, admission, live) {
   const m = video.metrics;
   const transportRows = m ? [
     ['Sender REMB / host target', `${m.remb_kbps ? rateText(m.remb_kbps) : '—'} / ${m.host_target_kbps ? rateText(m.host_target_kbps) : '—'}`],
@@ -396,7 +426,8 @@ function chart(video, now, admission) {
       stats.queue_full + ' full, ' + stats.queue_timeouts + ' timed out, ' +
       (stats.peak_wait_us / 1000).toFixed(1) + ' ms peak wait, ' + (stats.peak_work_us / 1000).toFixed(1) + ' ms peak work']);
   }
-  for (const sample of relayQualitySamples(video.watch_samples, now)) {
+  const legs = relayQualitySamples(video.watch_samples, now);
+  for (const sample of legs) {
     const peak = peaks.get(sample.leg + '/' + sample.track);
     transportRows.push([
       'Viewer leg ' + sample.leg + ' · track ' + sample.track + ' · last sample ' + new Date(sample.at_ms).toLocaleTimeString(),
@@ -407,31 +438,23 @@ function chart(video, now, admission) {
     ]);
   }
   const clientRows = clientQualityRows(video.client_samples, now);
-  const table = h('details', { class: 'hl-table', 'data-open-key': 'chart-table' },
-    h('summary', { 'data-key': 'chart-table', text: 'Show as table' }),
-    rows.length
-      ? h('div', { class: 'hl-table-scroll' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', { scope: 'col', text: '15 minutes from' }), h('th', { scope: 'col', text: 'Video payload out' }))),
-        h('tbody', {}, ...rows.map((p) => h('tr', {}, h('td', { text: new Date(p.start_ms).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) }), h('td', { text: rateText(p.kbps) }))))))
-      : h('p', { class: 'hl-note', text: 'No samples in the last 24 hours.' }),
-    clientRows.length ? h('div', { class: 'hl-note', 'data-part': 'stream-clients' },
-      h('strong', { text:'Client reports · last 5 minutes' }),
-      ...clientRows.map(([name, summary]) => h('p', {}, h('b',{text:name}), h('br'), summary))) : null,
-    transportRows.length
-      ? h('div', { class: 'hl-note', 'data-part': 'stream-metrics' },
-        h('strong', { text: 'Stream transport' }),
-        ...transportRows.map(([k, v]) => h('div', { text: `${k}: ${v}` })))
-      : null);
-
-  const head = peak?.kbps > 0
-    // As drawn: "peak 78 at 20:20", in the axis's whole Mbps (one decimal below 10); kbps only when the axis is in kbps.
-    ? `peak ${mbpsAxis ? nf(peak.kbps / 1000, peak.kbps >= 10000 || !(peak.kbps % 1000) ? 0 : 1) : rateText(peak.kbps)} at ${clock(peak.start_ms)}` + (budget != null ? ' · dashed = budget' : '')
-    : 'no video sent in the last 24 h';
-  return h('section', { class: 'hl-card hl-chart', 'aria-labelledby': 'hl-chart-title', 'data-part': 'chart' },
-    h('div', { class: 'hl-card-h' }, icon('chart', 16), h('h4', { id: 'hl-chart-title', text: 'Video payload, 24 h' + (mbpsAxis ? '' : ' (kbps)') }), h('small', { text: head })),
-    h('div', { class: 'hl-plot-wrap' }, yLabels, plot),
-    xLabels,
-    table);
+  const available = !!m || Array.isArray(video.watch_samples) || Array.isArray(video.client_samples);
+  const recent = live > 0 || legs.length > 0 || clientRows.length > 0;
+  const readings = (part, title, values) => h('section', { 'data-part': part },
+    h('h5', { text: title }), h('dl', {}, ...values.map(([label, value]) =>
+      h('div', {}, h('dt', { text: label }), h('dd', { text: value })))));
+  return h('section', { class: 'hl-card hl-diagnostics' },
+    h('details', { 'data-open-key': 'diagnostics' },
+      h('summary', { 'data-key': 'diagnostics', text: 'Stream diagnostics' }),
+      h('div', { class: 'hl-readings' },
+        !available ? h('p', { text: 'Stream diagnostics are unavailable on this host.' }) : [
+          h('p', { text: 'Active streams · ' + (live ?? '—') }),
+          !recent && h('p', { text: 'No recent streams in the last 5 minutes.' }),
+          clientRows.length ? readings('stream-clients', 'Client reports · last 5 minutes', clientRows)
+            : recent && h('p', { text: Array.isArray(video.client_samples) ? 'No client reports yet.' : 'Client reports are unavailable on this host.' }),
+          h('p', { class: 'hl-note', text: 'Reporting is optional. Members can turn it off.' }),
+        ],
+        transportRows.length > 0 && readings('stream-metrics', 'Stream transport', transportRows))));
 }
 
 // ------------------------------------------------------------ the view
@@ -592,7 +615,9 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
     part(view, 'checks', JSON.stringify([d.checks, d.reachability, minute, ui.ask, ui.askStatus, ui.members]), () => checksCard(d, now));
     let cols = view.querySelector(':scope > [data-slot="cols"]');
     if (!cols) view.append(cols = h('div', { class: 'hl-cols', 'data-slot': 'cols' }));
-    part(cols, 'chart', JSON.stringify([d.video.history, d.video.peak, d.video.budget_kbps, d.video.metrics, d.video.watch_samples, d.video.client_samples, d.database_admission, minute]), () => chart(d.video, now, d.database_admission));
+    part(cols, 'chart', JSON.stringify([d.video.history, d.video.peak, d.video.budget_kbps, minute]), () => chart(d.video, now));
+    part(cols, 'diagnostics', JSON.stringify([d.presence.live_streams, d.video.metrics, d.video.watch_samples, d.video.client_samples, d.database_admission, minute]),
+      () => diagnostics(d.video, now, d.database_admission, d.presence.live_streams));
     part(cols, 'backup', JSON.stringify([d.volume, d.storage, d.steps.stop, d.steps.backup, d.steps.run_from, minute, ui.backupHow]), () => backupCard(d, now));
     if (needsFocus) {
       needsFocus = false;

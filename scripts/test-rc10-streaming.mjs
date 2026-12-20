@@ -974,7 +974,7 @@ function room(t, observe = true) {
   const globals = {
     window:new EventTarget(),
     document:Object.assign(new EventTarget(), {
-      createElement: tag => new Element(tag), getElementById: () => null, hasFocus: () => false,
+      createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag), getElementById: () => null, hasFocus: () => false,
     }),
     localStorage:{ getItem: () => null },
     MutationObserver:class { observe() {} disconnect() {} },

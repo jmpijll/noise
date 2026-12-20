@@ -14,18 +14,18 @@
   <a href="#screenshots">Screenshots</a> ·
   <a href="docs/playtest.md#host-on-linux-or-unraid">Host a server</a> ·
   <a href="ROADMAP.md">Roadmap</a> ·
-  <a href="https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.15">Releases</a>
+  <a href="https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.16">Releases</a>
 </p>
 
 <p align="center"><strong>Windows x64 &nbsp; · &nbsp; Web &nbsp; · &nbsp; Docker &nbsp; · &nbsp; GPL-3.0-only</strong></p>
 
-[![Noise RC15. Fullscreen viewing, Windows sharing fixes and clearer stream diagnostics.](docs/releases/v2.0.0-rc.15.png)](docs/releases/v2.0.0-rc.15.md)
+[![Noise RC16. Two-stream playback, phone chat, voice controls and safer account recovery.](docs/releases/v2.0.0-rc.16.png)](docs/releases/v2.0.0-rc.16.md)
 
 ## Try the 2.0 public playtest
 
-[**Windows setup**](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.15/Noise-Setup.exe) &nbsp; · &nbsp; [**Run your own host**](docs/playtest.md#host-on-linux-or-unraid) &nbsp; · &nbsp; [**RC15 notes and checksums**](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.15) &nbsp; · &nbsp; [**Report a problem**](https://github.com/jmpijll/noise/issues/new)
+[**Windows setup**](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Setup.exe) &nbsp; · &nbsp; [**Run your own host**](docs/playtest.md#host-on-linux-or-unraid) &nbsp; · &nbsp; [**RC16 notes and checksums**](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.16) &nbsp; · &nbsp; [**Report a problem**](https://github.com/jmpijll/noise/issues/new)
 
-An invite is enough to join from a browser. For the Windows overlay and game capture, install the matching RC15 client. Hosting for the first time? Follow the [setup guide](docs/playtest.md) with the RC15 source tag.
+An invite is enough to join from a browser. For the Windows overlay and game capture, install the matching RC16 client. Hosting for the first time? Follow the [setup guide](docs/playtest.md) with the RC16 source tag.
 
 > [!IMPORTANT]
 > Keep 1.x servers and backups separate. Noise 2.0 requires a fresh data directory and matching 2.0 clients. Back up your existing 2.0 state before changing builds.
@@ -76,7 +76,7 @@ Ask the owner for an invite, then pick how you join.
 
 | Client | Get it | Needs |
 | --- | --- | --- |
-| Windows app | [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.15/Noise-Setup.exe), which installs the runtimes it needs; the [MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.15/Noise-Windows-x64.msi) for silent installs or the portable ZIP on [Releases](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.15) | Windows x64; setup adds the Visual C++ x64 runtime and WebView2 when missing |
+| Windows app | [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Setup.exe), which installs the runtimes it needs; the [MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.16/Noise-Windows-x64.msi) for silent installs or the portable ZIP on [Releases](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.16) | Windows x64; setup adds the Visual C++ x64 runtime and WebView2 when missing |
 | Browser | Open the web invite | A current desktop Chromium browser, such as Chrome or Edge |
 | Phone | Open the web invite, then add it to your home screen | Safari on iOS or Chrome on Android |
 
@@ -84,7 +84,7 @@ The invite page shows the server and who invited you; choose a display name to j
 
 ### Host a server
 
-From the [RC15 source](https://github.com/jmpijll/noise/tree/v2.0.0-rc.15), create the [host configuration](docs/playtest.md#host-on-linux-or-unraid) first. The server image is [`ghcr.io/jmpijll/noise:2.0.0-rc.15`](https://github.com/jmpijll/noise/pkgs/container/noise), and [`compose.yaml`](compose.yaml) starts it with a persistent volume.
+From the [RC16 source](https://github.com/jmpijll/noise/tree/v2.0.0-rc.16), create the [host configuration](docs/playtest.md#host-on-linux-or-unraid) first. The server image is [`ghcr.io/jmpijll/noise:2.0.0-rc.16`](https://github.com/jmpijll/noise/pkgs/container/noise), and [`compose.yaml`](compose.yaml) starts it with a persistent volume.
 
 ```sh
 docker compose --env-file ../host.env build server
@@ -109,7 +109,7 @@ To try a host on a Windows PC with Docker Desktop, follow [Run a host on Windows
 
 ## Know the boundaries
 
-RC15 is a playtest. The [release notes](docs/releases/v2.0.0-rc.15.md) include known limits and a quick test plan.
+RC16 is a playtest. The [release notes](docs/releases/v2.0.0-rc.16.md) include known limits and a quick test plan.
 
 | Area | Current boundary |
 | --- | --- |

@@ -212,20 +212,20 @@ try {
   check('pane opens with focus in "Reply in thread"', pane.focus === 'thread-message' && pane.placeholder === 'Reply in thread', JSON.stringify(pane));
   check('focus ring on the reply box', await ring(A));
   const wideAx = await ax(A, '#thread-pane');
-  // Measured on parts:thrp at 1440: Figtree 600 13px/18.85px, normal wrapping.
+  // The full title still names the pane. Its rich content now scrolls.
   const heading = await A.evaluate(`(() => {
     const h = document.querySelector('#thread-heading'), range = document.createRange(), style = getComputedStyle(h);
     const box = h.getBoundingClientRect();
     const text = document.createTreeWalker(h, NodeFilter.SHOW_TEXT), rects = [];
     while (text.nextNode()) {
-      if (text.currentNode.parentElement.closest('.sr-only')) continue;
+      if (text.currentNode.parentElement.closest('.sr-only, #thread-title, .thr-h-sep')) continue;
       range.selectNodeContents(text.currentNode);
       rects.push(...range.getClientRects());
     }
     return { full: rects.length > 0 && rects.every(r => r.left >= box.left - 1 && r.right <= box.right + 1 && r.bottom <= box.bottom + 1),
       text: h.textContent, font: style.fontFamily, size: style.fontSize, weight: style.fontWeight, line: style.lineHeight, wrap: style.whiteSpace };
   })()`);
-  check('1440: the full seeded title fits with the mockup heading typography', heading.full && heading.text.includes('config that fixed my stutter') &&
+  check('1440: the docked heading fits and retains its accessible title', heading.full && heading.text.includes('config that fixed my stutter') &&
     heading.font.includes('Figtree') && heading.size === '13px' && heading.weight === '600' && heading.line === '18.85px' && heading.wrap === 'normal', JSON.stringify(heading));
   check('1440: the pane is a named complementary landmark, not modal', wideAx.role === 'complementary' && wideAx.name.startsWith('Thread') && wideAx.name.includes('config that fixed my stutter') && !wideAx.modal && !(await A.evaluate(`${q('#thread-pane')}.hasAttribute('aria-modal')`)), JSON.stringify(wideAx));
   // The layout changes under the open pane: the role follows, focus stays.
@@ -237,6 +237,88 @@ try {
   await waitFor(A, 'wide again', `document.body.dataset.layout === 'wide'`);
   const backAx = await ax(A, '#thread-pane');
   check('back to 1440: complementary again, focus kept', backAx.role === 'complementary' && !backAx.modal && (await active(A)) === 'thread-message', JSON.stringify(backAx));
+  check('W11: the rich original and count precede the replies under a fixed heading', await A.evaluate(`(() => {
+    const [opening, count, first] = document.querySelector('#thread-list').children;
+    return opening.matches('.thread-opening') && !!opening.querySelector('code') &&
+      count.textContent === '3 replies' && first.matches('.post') && document.querySelector('.thr-h').offsetHeight === 52;
+  })()`));
+  const clearCode = `(() => {
+    const root = document.querySelector('.thread-opening .codew');
+    const pre = root.querySelector('pre');
+    const bar = root.querySelector('.code-bar').getBoundingClientRect();
+    const copy = root.querySelector('.cpy').getBoundingClientRect();
+    return bar.bottom <= pre.getBoundingClientRect().top + .5 &&
+      copy.right <= bar.right && copy.height >= (matchMedia('(pointer:coarse)').matches ? 44 : 24) &&
+      pre.tabIndex === 0 && pre.scrollWidth > pre.clientWidth && root.querySelector('.code-lang').textContent === 'toml';
+  })()`;
+  check('W11: the language and Copy sit above the scrollable first line at 248px', await A.evaluate(clearCode));
+  await focus(A, q('#thread-more'));
+  await press(A, 'ArrowUp');
+  check('W15: Up opens More on Slash commands', await A.evaluate("document.activeElement.matches('#context-menu [data-key=slash]')"));
+  await press(A, 'ArrowDown');
+  check('W15: arrows wrap to GIFs', await A.evaluate("document.activeElement.matches('#context-menu [data-key=gif]')"));
+  await press(A, 'Escape');
+  check('W15: Escape closes More before the thread', await settles(A, paneOpen + " && document.activeElement.id === 'thread-more'"));
+  await press(A, 'Enter');
+  await press(A, 'ArrowDown');
+  await A.evaluate("document.querySelector('#thread-pane').style.width = '420px'");
+  check('W15: the focused menu item moves to its inline tool', await settles(A,
+    "!document.querySelector('#context-menu').matches(':popover-open') && document.activeElement.id === 'thread-slash'"));
+  await A.evaluate("document.querySelector('#thread-pane').style.removeProperty('width')");
+  check('W15: a folded tool keeps keyboard focus on More', await settles(A, "document.activeElement.id === 'thread-more'"));
+  await focus(A, q('#thread-message'));
+  await A.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  check('W11: the 240px Windows pane has a visible one-line Thread heading and caption clearance', await A.evaluate(`(() => {
+    const pane = document.querySelector('#thread-pane'), h = document.querySelector('#thread-heading');
+    const prior = document.body.dataset.chrome;
+    try {
+      document.body.dataset.chrome = 'custom';
+      pane.style.width = '240px';
+      const range = document.createRange();
+      range.selectNodeContents(h.firstChild);
+      const title = range.getBoundingClientRect(), close = document.querySelector('#thread-close').getBoundingClientRect();
+      return h.firstChild.textContent === 'Thread' && getComputedStyle(h).clipPath === 'none' &&
+        range.getClientRects().length === 1 && title.width > 0 && title.left >= pane.getBoundingClientRect().left + 16 &&
+        title.right <= close.left - 5.5 && close.right <= innerWidth - 138 - 8 && h.parentElement.offsetHeight === 52;
+    } finally {
+      if (prior === undefined) delete document.body.dataset.chrome;
+      else document.body.dataset.chrome = prior;
+    }
+  })()`));
+  for (const width of [240, 279, 280, 385, 386, 420]) {
+    await A.evaluate(`document.querySelector('#thread-pane').style.width = '${width}px'`);
+    const geometry = await A.evaluate(`(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const box = s => document.querySelector(s).getBoundingClientRect();
+      const form = box('#thread-form'), send = box('#thread-send'), field = box('#thread-message');
+      const tools = [...document.querySelectorAll('.thread-tb button, #thread-send')].filter(e => e.checkVisibility()).map(e => e.getBoundingClientRect());
+      const chat = [...document.querySelectorAll('#attach, #emoji-btn, #gif-btn, #slash-btn, #send')].map(e => e.getBoundingClientRect());
+      const fit = boxes => boxes.every((r,i) => r.width >= 44 && r.height >= 44 && (!i || r.left - boxes[i-1].right >= 8) &&
+        Math.abs(innerHeight - r.top - r.height/2 - 37) <= .5);
+      return { form: form.height, bottom: innerHeight-form.bottom, left: field.left + parseFloat(getComputedStyle(document.querySelector('#thread-message')).paddingLeft) - box('#thread-pane').left - 1,
+        tools: fit(tools), chat: fit(chat), count: tools.length, neutral: document.querySelector('#thread-send').disabled,
+        contained: send.bottom < form.bottom && send.right < form.right, focus: document.activeElement.id };
+    })()`);
+    check('W12–20: touch reply and chat targets at ' + width, geometry.form === (width < 280 ? 86 : 46) &&
+      geometry.bottom === 14 && geometry.left === 16 && geometry.tools && geometry.chat && geometry.count === (width < 386 ? 3 : 4) &&
+      geometry.neutral && geometry.contained && geometry.focus === 'thread-message', JSON.stringify(geometry));
+    if (width === 240) check('W11: the 44px touch Copy leaves the first code line clear', await A.evaluate(clearCode));
+  }
+  await A.evaluate(`(() => {
+    const draft = document.querySelector('#thread-message');
+    draft.value = 'multiple lines\\nwith a selection';
+    draft.setSelectionRange(3, 10);
+    draft.dispatchEvent(new Event('input'));
+    document.querySelector('#thread-pane').style.width = '240px';
+  })()`);
+  check('W18: stacking a multiline reply keeps the selection and Send baseline', await settles(A, `(() => {
+    const input = document.querySelector('#thread-message'), send = document.querySelector('#thread-send');
+    return input.form.hasAttribute('data-stacked') && input.selectionStart === 3 && input.selectionEnd === 10 &&
+      document.activeElement === input && !send.disabled && Math.abs(innerHeight - send.getBoundingClientRect().top - 59) <= .5;
+  })()`));
+  await A.evaluate("document.querySelector('#thread-message').value = ''; document.querySelector('#thread-message').dispatchEvent(new Event('input'))");
+  await A.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await A.evaluate("document.querySelector('#thread-pane').style.removeProperty('width')");
 
   // 4. Reading the open thread: mark_thread_read to its newest reply; the dot goes.
   const last = (await repliesTo(root.seq)).at(-1).seq;
@@ -466,6 +548,8 @@ try {
   const unsent = await A.evaluate(`${q('#unsent-list')}.textContent`);
   check('a reply to a deleted thread fails: "#general · thread", "the thread’s first message was deleted"', unsent.includes('#general · thread') && unsent.includes('the thread’s first message was deleted') && unsent.includes('too late'), unsent);
   await A.evaluate(`[...document.querySelectorAll('#unsent-list button')].find((b) => /Discard/.test(b.textContent))?.click()`);
+  await waitFor(A, 'confirm discard', `${q('#unsent-confirm')}.open && document.activeElement === ${q('#unsent-cancel')}`);
+  await A.evaluate(`${q('#unsent-apply')}.click()`);
   await waitFor(A, 'discarded', `${q('#unsent-notice')}.hidden`).catch(() => {});
   await A.evaluate(`${q('#unsent-dialog')}.open && ${q('#unsent-dialog')}.close()`);
 
@@ -945,7 +1029,8 @@ try {
   await press(A, 'Enter');
   await waitFor(A, 'drawer', paneOpen);
   const drawer = await A.evaluate(`(() => { const p = ${q('#thread-pane')}, r = p.getBoundingClientRect(), s = ${q('#thread-scrim')};
-    return { pos: getComputedStyle(p).position, w: r.width, right: Math.round(r.right), scrim: s.checkVisibility(), head: ${q('#channel-head')}.inert, stage: ${q('#stage-split')}.inert, nav: ${q('#navigation')}.inert, focus: document.activeElement.id }; })()`);
+    // The conversation wrapper can make the whole stage inert.
+    return { pos: getComputedStyle(p).position, w: r.width, right: Math.round(r.right), scrim: s.checkVisibility(), head: ${q('#channel-head')}.inert, stage: !!${q('#stage-split')}.closest('[inert]'), nav: ${q('#navigation')}.inert, focus: document.activeElement.id }; })()`);
   check('820: the pane is a drawer (360 px, scrim), the rest inert, focus inside', drawer.pos === 'absolute' && drawer.w === 360 && drawer.right === 820 && drawer.scrim && drawer.head && drawer.stage && drawer.nav && drawer.focus === 'thread-message', JSON.stringify(drawer));
   const drawerTree = await ax(A, '#thread-pane');
   check('820: the drawer is a modal dialog (aria-modal) named by the pane header', drawerTree.role === 'dialog' && drawerTree.modal && drawerTree.name.includes('config that fixed my stutter'), JSON.stringify(drawerTree));
@@ -973,7 +1058,7 @@ try {
   await focus(A, q('#thread-message'));
   await press(A, 'Escape');
   await waitFor(A, 'drawer closed', '!' + paneOpen);
-  check('820: Esc closes the drawer, inert lifted, focus back on the thread row', await A.evaluate(`!${q('#channel-head')}.inert && !${q('#stage-split')}.inert && document.activeElement === ${thr(root.seq)}`), await active(A));
+  check('820: Esc closes the drawer, inert lifted, focus back on the thread row', await A.evaluate(`!${q('#channel-head')}.inert && !${q('#stage-split')}.closest('[inert]') && document.activeElement === ${thr(root.seq)}`), await active(A));
   // The lists from More (the header folds them there).
   await focus(A, q('#head-more'));
   await press(A, 'Enter');
@@ -1043,6 +1128,14 @@ try {
   await A.evaluate(`${q('#thread-message')}.value = ''; ${q('#thread-message')}.dispatchEvent(new Event('input'))`);
   await A.evaluate(`${q('#thread-close')}.click()`);
   await waitFor(A, 'sheet closed', '!' + paneOpen);
+  await A.evaluate("document.querySelector('#head-threads').click()");
+  await waitFor(A, 'phone threads list', listOpen('threads-menu'));
+  await A.evaluate(`document.querySelector('#threads-menu [data-key="t:${root.seq}"] button').click()`);
+  await waitFor(A, 'phone thread from list', paneOpen);
+  await A.evaluate("document.querySelector('#thread-close').click()");
+  check('W96: closing a phone thread returns to its row in the bottom sheet', await settles(A,
+    `document.activeElement.matches('#threads-menu [data-key="t:${root.seq}"] button') && Math.abs(document.querySelector('#threads-menu').getBoundingClientRect().bottom - innerHeight) <= 1`));
+  await A.evaluate("document.querySelector('#threads-menu .list-close').click()");
   // A pin to measure (as Jamie, through the fixture; its row syncs here).
   const pinRows = await A.evaluate(`document.querySelectorAll('#feed .ev-pin').length`);
   await h.fixture.as('jamie', 'history', { op: 'pin_message', channel_id: ch.general, message_id: root.message_id, pinned: true });
@@ -1054,6 +1147,15 @@ try {
   await waitFor(A, 'pins on the phone', listOpen('pins-menu') + ` && !!${q('#pins-menu .pin-row')} && getComputedStyle(${q('#pins-menu')}).transform === 'none'`);
   const tinyPins = await tinyTargets(A, '#pins-menu');
   check('phone: Pinned entries and Unpin are 44 px targets', tinyPins.length === 0, JSON.stringify(tinyPins));
+  check('W96: Pinned sits at the bottom of the visible phone viewport', await A.evaluate(
+    "Math.abs(document.querySelector('#pins-menu').getBoundingClientRect().bottom - innerHeight) <= 1"));
+  await A.evaluate(`document.querySelector('#pins-menu [data-key="p:${root.message_id}"] .list-act').click()`);
+  await waitFor(A, 'Undo after unpin', "!!document.querySelector('#pins-menu .pin-undo button')");
+  await until('unpin reaches host', async () => !(await isPinned(ch.general, root.message_id)));
+  await A.evaluate("document.querySelector('#pins-menu .pin-undo button').click()");
+  await until('pin restored', async () => await isPinned(ch.general, root.message_id));
+  check('W96: Undo restores the original pin', await settles(A,
+    `!!document.querySelector('#pins-menu [data-key="p:${root.message_id}"]') && !document.querySelector('#pins-menu .pin-undo')`));
   await A.evaluate(`${q('#pins-menu')}.hidePopover()`);
 
   // 17. A session lock closes the pane and empties the lists (decision 11).

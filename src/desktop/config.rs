@@ -116,6 +116,9 @@ pub struct DesktopConfig {
     pub last_server: Option<String>,
     #[serde(default)]
     pub prefs: DesktopPrefs,
+    /// Windows accepted the explanation of Close to tray on this installation.
+    #[serde(default)]
+    pub tray_notice_shown: bool,
     /// Where the window was when Noise last hid or quit (rc.3 F-15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<super::placement::Placement>,
@@ -414,6 +417,7 @@ fn salvage(bytes: &[u8]) -> Option<DesktopConfig> {
         cfg.prefs = serde_json::from_value(merged).unwrap_or_default();
     }
     cfg.window = map.get("window").and_then(|w| serde_json::from_value(w.clone()).ok());
+    cfg.tray_notice_shown = map.get("trayNoticeShown").and_then(Value::as_bool).unwrap_or_default();
     cfg.prefs.duck_percent = super::ducking::sanitize_duck_percent(cfg.prefs.duck_percent);
     Some(cfg)
 }
@@ -927,6 +931,20 @@ mod tests {
         assert!(cfg.is_allowed_navigation("about:blank"));
         assert!(cfg.is_allowed_navigation("blob:https://noise.example.com/uuid"));
         assert!(!cfg.is_allowed_navigation("blob:https://evil.example/uuid"));
+    }
+
+    #[test]
+    fn tray_notice_is_once_per_install_and_independent_of_exit_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        fs::write(&path, r#"{"prefs":{"minimizeToTray":false}}"#).unwrap();
+        let mut cfg = DesktopConfig::load_from(&path).unwrap();
+        assert!(!cfg.tray_notice_shown);
+        cfg.tray_notice_shown = true;
+        cfg.save_to(&path).unwrap();
+        let restored = DesktopConfig::load_from(&path).unwrap();
+        assert!(restored.tray_notice_shown);
+        assert!(!restored.prefs.minimize_to_tray);
     }
 
     #[test]
