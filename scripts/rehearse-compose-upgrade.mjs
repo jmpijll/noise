@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Isolated, repeatable Docker Compose RC16 -> candidate upgrade, backup,
 // conditional rollback, and full restore rehearsal on strictly synthetic
-// uniquely named loopback-only resources.
+// uniquely named resources. All ports default to loopback.
 //
 // Aligns with ROADMAP.md ("Operator upgrade, restore and rollback rehearsal")
 // and docs/playtest.md ("Rehearse upgrade, backup, restore and rollback").
@@ -14,7 +14,8 @@
 // - Checks Docker containers, volumes, networks, and rollback tag before use
 //   and validates rendered `docker compose config --format json` before any
 //   container or volume is created.
-// - Binds ALL published ports strictly to 127.0.0.1 on dynamic free ports.
+// - Uses dynamic ports. Web and native stay on 127.0.0.1. Only the RTC UDP
+//   port can bind a different local address via explicit --rtc-ip.
 // - Cleans up its own container, network, named volume, rollback tag, and
 //   disposable scratch directory explicitly on exit (never `down -v`).
 //

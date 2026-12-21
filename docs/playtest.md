@@ -107,6 +107,19 @@ Confirm `compose.yaml` (and `NOISE_IMAGE` in `../host.env`, if set) targets your
 
 ### Rehearse upgrade, backup, restore and rollback
 
+For an automated rehearsal, cache both server images and `busybox:latest` locally and install Chrome or Edge. This example tests RC16 and RC17. Replace the destination image and expected version when testing another build.
+
+```sh
+node scripts/rehearse-compose-upgrade.mjs \
+  --from ghcr.io/jmpijll/noise:2.0.0-rc.16 --expect-from 2.0.0-rc.16 \
+  --to ghcr.io/jmpijll/noise:2.0.0-rc.17 --expect-to 2.0.0-rc.17 \
+  --require-voice-rtp --report ../noise-rehearsal.json
+```
+
+The script creates a unique Compose project and disposable populated volume, verifies the upgrade, rollback and restore, then removes its resources. All ports default to loopback. If WebRTC cannot use loopback, add `--rtc-ip auto` on an isolated network to bind the temporary voice UDP port to a local network interface. Web and native control stay on loopback. Check the report for two-way audio after each restart.
+
+For a manual rehearsal, follow the steps below.
+
 Before moving a live host from an earlier 2.0 candidate (or promoting 2.0 stable), rehearse the full backup, upgrade, restore and rollback loop on isolated storage—never on your live `noise_state` volume and never using the live host's `noise:rollback` tag.
 
 1. In a separate checkout directory, create `../host-rehearsal.env` with `COMPOSE_PROJECT_NAME=noise-rehearsal`, distinct host ports (`NOISE_NATIVE_PORT=49990`, `NOISE_RTC_PORT=49991`, `NOISE_WEB_PORT=49992`), `NOISE_IMAGE=ghcr.io/jmpijll/noise:2.0.0-rc.16`, and `NOISE_DEPLOYMENT=compose:server:../host-rehearsal.env`.
