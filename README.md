@@ -14,18 +14,18 @@
   <a href="#screenshots">Screenshots</a> ·
   <a href="docs/playtest.md#host-on-linux-or-unraid">Host a server</a> ·
   <a href="ROADMAP.md">Roadmap</a> ·
-  <a href="https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.17">Releases</a>
+  <a href="https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.18">Releases</a>
 </p>
 
 <p align="center"><strong>Windows x64 &nbsp; · &nbsp; Web &nbsp; · &nbsp; Docker &nbsp; · &nbsp; GPL-3.0-only</strong></p>
 
-[![Noise RC17. High-bitrate frame deadlines, safer room moves, reduced-motion layouts, session-expiry notices and browser remember-me.](docs/releases/v2.0.0-rc.17.png)](docs/releases/v2.0.0-rc.17.md)
+[![Noise RC18. A new inbox, portable Noise ID, game audio switching, Windows alerts and clearer themes.](docs/releases/v2.0.0-rc.18.png)](docs/releases/v2.0.0-rc.18.md)
 
 ## Try the 2.0 public playtest
 
-[**Windows setup**](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Setup.exe) &nbsp; · &nbsp; [**Run your own host**](docs/playtest.md#host-on-linux-or-unraid) &nbsp; · &nbsp; [**RC17 notes and checksums**](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.17) &nbsp; · &nbsp; [**Report a problem**](https://github.com/jmpijll/noise/issues/new)
+[**Windows setup**](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.18/Noise-Setup.exe) &nbsp; · &nbsp; [**Run your own host**](docs/playtest.md#host-on-linux-or-unraid) &nbsp; · &nbsp; [**RC18 notes and checksums**](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.18) &nbsp; · &nbsp; [**Report a problem**](https://github.com/jmpijll/noise/issues/new)
 
-An invite is enough to join from a browser. For the Windows overlay and game capture, install the matching RC17 client. Hosting for the first time? Follow the [setup guide](docs/playtest.md) with the RC17 source tag.
+An invite is enough to join from a browser. For the Windows overlay and game capture, install the matching RC18 client. Hosting for the first time? Follow the [setup guide](docs/playtest.md) with the RC18 source tag.
 
 > [!IMPORTANT]
 > **Upgrading from Noise 1.x is a breaking change.** Keep pinned 1.x servers and their data separate: Noise 2.0 requires a fresh data directory and matching 2.0 clients, and a 2.0 host refuses 1.x data untouched. Do not overwrite a running 1.x `compose.yaml` in place—use an [isolated 2.0 Compose stack with distinct host ports](docs/playtest.md#run-20-alongside-a-pinned-1x-server) to run 2.0 alongside 1.x (if 2.0 was accidentally started in place, follow the [1.x server return steps](docs/playtest.md#returning-a-1x-server-after-an-accidental-in-place-20-start) to check out `v1.4.4` and restart with your untouched data). Existing 1.x Windows users should wait to install 2.0 until their server moves; the 1.x and 2.0 MSIs share an upgrade code and block downgrades, so returning to 1.x requires uninstalling Noise 2.0 in Windows Settings before reinstalling a saved 1.x installer. Back up existing 2.0 state before changing builds and [rehearse restore and rollback](docs/playtest.md#rehearse-upgrade-backup-restore-and-rollback).
@@ -78,7 +78,7 @@ Ask the owner for an invite, then pick how you join.
 
 | Client | Get it | Needs |
 | --- | --- | --- |
-| Windows app | [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Setup.exe), which installs the runtimes it needs; the [MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Windows-x64.msi) for silent installs or the portable ZIP on [Releases](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.17) | Windows x64; setup adds the Visual C++ x64 runtime and WebView2 when missing |
+| Windows app | [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.18/Noise-Setup.exe), which installs the runtimes it needs; the [MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.18/Noise-Windows-x64.msi) for silent installs or the portable ZIP on [Releases](https://github.com/jmpijll/noise/releases/tag/v2.0.0-rc.18) | Windows x64; setup adds the Visual C++ x64 runtime and WebView2 when missing |
 | Browser | Open the web invite | A current desktop Chromium browser, such as Chrome or Edge |
 | Phone | Open the web invite, then add it to your home screen | Safari on iOS or Chrome on Android |
 
@@ -86,7 +86,7 @@ The invite page shows the server and who invited you; choose a display name to j
 
 ### Host a server
 
-From the [RC17 source](https://github.com/jmpijll/noise/tree/v2.0.0-rc.17), create the [host configuration](docs/playtest.md#host-on-linux-or-unraid) first. The server image is [`ghcr.io/jmpijll/noise:2.0.0-rc.17`](https://github.com/jmpijll/noise/pkgs/container/noise), and [`compose.yaml`](compose.yaml) starts it with a persistent volume. Existing 2.x deployments keep their default `noise` project and `noise_state` volume; operators running alongside a pinned 1.x host should follow the [isolated 2.0 Compose guide](docs/playtest.md#run-20-alongside-a-pinned-1x-server).
+From the [RC18 source](https://github.com/jmpijll/noise/tree/v2.0.0-rc.18), create the [host configuration](docs/playtest.md#host-on-linux-or-unraid) first. The server image is [`ghcr.io/jmpijll/noise:2.0.0-rc.18`](https://github.com/jmpijll/noise/pkgs/container/noise), and [`compose.yaml`](compose.yaml) starts it with a persistent volume. Existing 2.x deployments keep their default `noise` project and `noise_state` volume; operators running alongside a pinned 1.x host should follow the [isolated 2.0 Compose guide](docs/playtest.md#run-20-alongside-a-pinned-1x-server).
 
 ```sh
 docker compose --env-file ../host.env build server
@@ -111,7 +111,7 @@ To try a host on a Windows PC with Docker Desktop, follow [Run a host on Windows
 
 ## Know the boundaries
 
-RC17 is a playtest. The [release notes](docs/releases/v2.0.0-rc.17.md) include known limits and a quick test plan.
+RC18 is a playtest. The [release notes](docs/releases/v2.0.0-rc.18.md) include known limits and a quick test plan.
 
 | Area | Current boundary |
 | --- | --- |

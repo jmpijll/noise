@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Isolated, repeatable Docker Compose RC16 -> candidate upgrade, backup,
+// Isolated, repeatable Docker Compose RC17 -> candidate upgrade, backup,
 // conditional rollback, and full restore rehearsal on strictly synthetic
 // uniquely named resources. All ports default to loopback.
 //
@@ -19,18 +19,18 @@
 // - Cleans up its own container, network, named volume, rollback tag, and
 //   disposable scratch directory explicitly on exit (never `down -v`).
 //
-// Dry-run example (cached RC16 -> RC17):
+// Dry-run example (cached RC17 -> RC18):
 //   node scripts/rehearse-compose-upgrade.mjs \
-//     --from ghcr.io/jmpijll/noise:2.0.0-rc.16 \
-//     --to ghcr.io/jmpijll/noise:2.0.0-rc.17 \
-//     --expect-from 2.0.0-rc.16 \
-//     --expect-to 2.0.0-rc.17
+//     --from ghcr.io/jmpijll/noise:2.0.0-rc.17 \
+//     --to ghcr.io/jmpijll/noise:2.0.0-rc.18 \
+//     --expect-from 2.0.0-rc.17 \
+//     --expect-to 2.0.0-rc.18
 //
 // Candidate rerun example (after rebuilding candidate locally):
 //   node scripts/rehearse-compose-upgrade.mjs \
-//     --from ghcr.io/jmpijll/noise:2.0.0-rc.16 \
+//     --from ghcr.io/jmpijll/noise:2.0.0-rc.17 \
 //     --to noise-relay:v2.0.0-candidate \
-//     --expect-from 2.0.0-rc.16 \
+//     --expect-from 2.0.0-rc.17 \
 //     --expect-to 2.0.0
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -66,8 +66,8 @@ const USAGE = [
   'Usage: node scripts/rehearse-compose-upgrade.mjs [options]',
   '',
   'Options:',
-  '  --from <image>               Baseline cached Docker image (default: ghcr.io/jmpijll/noise:2.0.0-rc.16)',
-  '  --to <image>                 Candidate cached Docker image (default: ghcr.io/jmpijll/noise:2.0.0-rc.17)',
+  '  --from <image>               Baseline cached Docker image (default: ghcr.io/jmpijll/noise:2.0.0-rc.17)',
+  '  --to <image>                 Candidate cached Docker image (default: ghcr.io/jmpijll/noise:2.0.0-rc.18)',
   '  --expect-from <version>      Expected /client/version.json windows version for --from (optional)',
   '  --expect-to <version>        Expected /client/version.json windows version for --to (optional)',
   '  --project <name>             Unique Compose project name (default: noise-rehearsal-<stamp>-<hex>)',
@@ -106,8 +106,8 @@ function parseArgs(argv) {
   const stamp = makeStamp();
   const suffix = randomBytes(3).toString('hex');
   const opts = {
-    from: 'ghcr.io/jmpijll/noise:2.0.0-rc.16',
-    to: 'ghcr.io/jmpijll/noise:2.0.0-rc.17',
+    from: 'ghcr.io/jmpijll/noise:2.0.0-rc.17',
+    to: 'ghcr.io/jmpijll/noise:2.0.0-rc.18',
     expectFrom: null,
     expectTo: null,
     project: `noise-rehearsal-${stamp}-${suffix}`,
@@ -1062,7 +1062,7 @@ async function main() {
   }
 
   try {
-    // --------------------------------------------------- Phase 1: RC16 baseline
+    // --------------------------------------------------- Phase 1: RC17 baseline
     host.serverRun(['init', '/data/identity']);
     const pin = host.serverRun(['fingerprint', '/data/identity']).stdout.toLowerCase();
     assert.match(pin, /^[0-9a-f]{64}$/, `Unexpected fingerprint: ${pin}`);
@@ -1153,7 +1153,7 @@ async function main() {
 
     const publicPng = await host.uploadAndSend(ownerToken, 1, {
       clientId: 'rc16-public-png',
-      body: 'RC16 baseline public message with inline chart',
+      body: 'RC17 baseline public message with inline chart',
       filename: 'baseline-chart.png',
       contentType: 'image/png',
       bytes: makeTestPng(32, 16),
@@ -1166,7 +1166,7 @@ async function main() {
 
     const privateBin = await host.uploadAndSend(crewMember.token, raidVault, {
       clientId: 'rc16-private-bin',
-      body: 'RC16 baseline secret raid note',
+      body: 'RC17 baseline secret raid note',
       filename: 'raid-plan.bin',
       contentType: 'application/octet-stream',
       bytes: makeBinaryFixture(80 * 1024, 'rc16-raid-plan-payload'),
@@ -1175,7 +1175,7 @@ async function main() {
       op: 'edit_message',
       channel_id: raidVault,
       message_id: privateBin.messageId,
-      body: 'RC16 baseline secret raid note (edited)',
+      body: 'RC17 baseline secret raid note (edited)',
     });
 
     const dmChannelId = (await host.api(ownerToken, 'account', { op: 'open_dm', member_id: crewMember.memberId })).channel_id;
@@ -1183,7 +1183,7 @@ async function main() {
       op: 'send_message',
       channel_id: dmChannelId,
       client_message_id: 'rc16-dm-1',
-      body: 'RC16 baseline direct message',
+      body: 'RC17 baseline direct message',
     });
 
     await host.api(ownerToken, 'health', { op: 'save_checkpoint' });
@@ -1202,9 +1202,9 @@ async function main() {
       roles: { raidCrew: raidCrewRole.role_id, archiveReaders: archiveReadersRole.role_id },
       channels: { general: 1, opsLog, raidVault, raidVoice, dmOwnerCrew: dmChannelId, postUpgradeChannel: null },
       messages: {
-        publicBaseline: { messageId: publicPng.messageId, body: 'RC16 baseline public message with inline chart' },
-        privateEdited: { messageId: privateBin.messageId, editedBody: 'RC16 baseline secret raid note (edited)' },
-        dmBaseline: { body: 'RC16 baseline direct message' },
+        publicBaseline: { messageId: publicPng.messageId, body: 'RC17 baseline public message with inline chart' },
+        privateEdited: { messageId: privateBin.messageId, editedBody: 'RC17 baseline secret raid note (edited)' },
+        dmBaseline: { body: 'RC17 baseline direct message' },
         postUpgrade: { body: 'Candidate post-upgrade message that rollback restore must remove' },
       },
       attachments: { publicPng, privateBin, postUpgradeBin: null },

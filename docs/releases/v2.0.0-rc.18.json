@@ -1,0 +1,12 @@
+{
+  "label": "RC18   /   PUBLIC PLAYTEST",
+  "headline": "One inbox. Switch audio mid-stream.",
+  "cards": [
+    ["GAME CAPTURE", "Switch sound, keep the picture", "Pick another app for audio while sharing. Try the League handoff and more modded Minecraft launchers."],
+    ["DIRECT MESSAGES", "Choose a home for DMs", "Open the Noise inbox. Pick a shared server for new DMs and read older chats where they began."],
+    ["NOISE ID", "Link by choice", "Keep your nicknames. Save an encrypted backup on Windows."],
+    ["CALLS", "Hear the room", "Clearer cues, Windows alerts and playback recovery on iPhone."],
+    ["APPEARANCE", "One continuous theme", "Gradients span the workspace. Stream announcements start hidden. External previews stay on unless you turn them off."],
+    ["SIGN-IN", "A week at most", "New password sessions last up to seven days. Remembering a browser stays optional."]
+  ]
+}
