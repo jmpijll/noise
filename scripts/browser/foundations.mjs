@@ -28,11 +28,12 @@ try {
             caption:el.querySelector('.caption').offsetHeight };
         });
       })()`);
-      assert.equal(frames.length,45);
+      assert.equal(frames.length,54);
       assert.deepEqual(await read(`[...document.querySelectorAll('.picked')].map(b=>{
         const a=b.closest('article');
         return a.parentElement.id+a.dataset.option;
-      })`),['W121B','W122B','W123C','W124A','W125B','W126B','W127B','W128B','W129A','W130B','W131B','W132B']);
+      })`),['W121B','W122B','W123C','W124A','W125B','W126B','W127B','W128B','W129A',
+        'W130B','W131B','W132B','W133B','W134B','W135C']);
       assert.ok(await read('document.documentElement.scrollHeight >= document.querySelector("main").offsetHeight'));
       if (layout!=='phone') {
         const sizes=await read(`[...document.querySelectorAll('#W122 .sel')].map(el=>el.offsetWidth)`);
@@ -188,9 +189,16 @@ try {
         prompt.querySelector('input').click();
         press(prompt,'check');
         if(prompt.querySelector('[role=radio]') || !prompt.textContent.includes('Listen only')) return false;
-        if(output && !prompt.textContent.includes('Desk speakers')) return false;
+        const [mic,route]=prompt.querySelectorAll('select');
+        if(route.value!==(output?'Desk speakers':'Studio headphones')) return false;
+        mic.selectedIndex=route.selectedIndex=1;
         document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
         if(document.activeElement.dataset.action!=='join' || !prompt.querySelector('input').checked) return false;
+        if(prompt.querySelector('[data-input]').textContent!=='Desk mic') return false;
+        if(letter==='B' && prompt.querySelector('[data-output]').textContent!=='Desk speakers') return false;
+        press(prompt,'check');
+        if(![...prompt.querySelectorAll('select')].every(field=>field.selectedIndex===1)) return false;
+        press(prompt,'done');
         press(prompt,'join');
         if(!status(prompt).includes('Mic off')) return false;
         const check=demo(134,letter);
@@ -219,6 +227,46 @@ try {
       }
       $('reset').click();
       return demo(133,'C').querySelector('select').selectedIndex===0;
+    })()`),true);
+    assert.equal(await read(`(()=>{
+      const demo=(n,letter)=>document.querySelector('#W'+n+' .variant-'+letter);
+      const press=(el,id)=>el.querySelector('[data-action='+id+']').click();
+      const status=el=>el.querySelector('[role=status]').textContent;
+      for (const letter of 'ABC') {
+        const keep=demo(136,letter);
+        const toggle=keep.querySelector('input');
+        if(toggle) {
+          if(toggle.checked) return false;
+          toggle.click();
+        }
+        press(keep,'done');
+        if(!status(keep).includes('Mic off') || document.activeElement.dataset.action!=='join') return false;
+        press(keep,'join');
+        if(letter==='A') {
+          if(!status(keep).includes('This call only')) return false;
+        } else {
+          if(!status(keep).includes('Defaults saved')) return false;
+          press(keep,'undo');
+          if(!status(keep).includes('Call unchanged')) return false;
+        }
+        const pair=demo(137,letter);
+        if(letter==='A') press(pair,'picker');
+        press(pair,letter==='C'?'desk':'studio');
+        if(!status(pair).includes(letter==='C'?'Desk mic':'Studio mic') || !status(pair).includes('Mic off')) return false;
+        const live=demo(138,letter);
+        if(!status(live).includes('Lounge can hear you')) return false;
+        if(letter==='C') press(live,'mute');
+        press(live,letter==='A'?'testLive':'muteTest');
+        const state=letter==='A'?'Lounge can hear you':'Muted in Lounge';
+        if(!status(live).includes(state)) return false;
+        press(live,letter==='A'?'stopLive':'stop');
+        if(!status(live).includes(state)) return false;
+      }
+      $('reset').click();
+      const change=demo(136,'B');
+      press(change,'done');
+      press(change,'cancel');
+      return status(change).includes('Defaults unchanged');
     })()`),true);
     console.log('PASS',width,layout,scale);
   }

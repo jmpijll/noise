@@ -506,6 +506,12 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 
 **W132 · Option B · Selected 21 December 2026.** In Voice &amp; audio, keep disconnected headsets in a collapsed Saved setups section. Expand it in place with Manage. Identify each device by name, offer Forget with Undo, and leave the current audio route alone. Keep W124’s active headset switch beside Output. [Compare saved setups](quickfire/foundations.html#W132).
 
+**W133 · Option B · Selected 21 December 2026.** Show the current output name under the room heading in the join prompt, above both voice modes. Update it after a device check. When the destination is unknown, describe system routing without guessing a device name. Keep the mic disclosure and room memory controls separate. [Compare output placement](quickfire/foundations.html#W133).
+
+**W134 · Option B · Selected 21 December 2026.** Inside Check devices, give Microphone and Output separate selectors beside their W122 Test buttons where selection is supported. Show the actual route and any necessary system instructions otherwise. Selecting a device never starts a test or joins a call. Done or Escape stops tests and restores the V05 prompt with the chosen devices, pending room choices and focus intact. [Compare device checks](quickfire/foundations.html#W134).
+
+**W135 · Option C · Selected 21 December 2026.** On desktop, if an explicit join would skip confirmation under V04 but the saved mic is missing, pause before joining. Offer “Join with [device name]” for the known default mic, “Listen only” and Cancel. Follow W127’s device and permission checks. If no named replacement is available, offer input selection when possible. Never silently substitute another mic. Preserve room-switch confirmation and the saved room mode. [Compare missing microphones](quickfire/foundations.html#W135).
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.
