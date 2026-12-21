@@ -27,7 +27,7 @@ try {
         {track:id+10,member_id:id,kind:'audio',audio_kind:'game',codec:'opus'}]);
       const m = Object.assign(Object.create(RoomMedia.prototype),{
         stage,tiles,notice:document.createElement('div'),nextLegSeq:0,watching:new Map(),blocked:new Set(),
-        rooms:new Map([[1,{name:'Studio',members,tracks}]]),
+        memberPipes:new Map(), rooms:new Map([[1,{name:'Studio',members,tracks}]]),
         memberBadge:() => document.createElement('span'), redraw:()=>{}, decodeState:()=>new Promise(()=>{}),
         onStreamMore:(_,entries) => { window.moreItems = entries; },
         setStageView:()=>{throw Error('Control promoted a picture')},
@@ -78,7 +78,9 @@ try {
         check(visible(a.volReadout)===(w>=246),'number '+w);
         if(w<510) {
           check(document.activeElement===a.volSlider && visible(a.chip)===(r.height>=148),'labels '+w);
+          a.volSlider.value = w % 2 ? '35' : '65';
           a.volSlider.dispatchEvent(new Event('input'));
+          check(m.game.audio.volume === Number(a.volSlider.value) / 100, 'game audio follows slider '+w);
           check(visible(a.speaker.querySelector('.stream-level'))===(w<246),'feedback '+w);
           key();
           check(document.activeElement===a.volBtn && visible(a.chip),'return '+w);
