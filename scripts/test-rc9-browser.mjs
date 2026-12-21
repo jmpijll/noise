@@ -2526,7 +2526,9 @@ test('S5: stale async completions in connectionStats, capture, setInput, and pla
     const inputMedia = Object.create(RoomMedia.prototype);
     inputMedia.setSpeaking = () => {};
     inputMedia.monitorMic = () => {};
-    inputMedia.rememberVoice = () => {};
+    inputMedia.preferences = { inputId: 'original' };
+    const savedInputs = [];
+    inputMedia.onVoiceChange = () => { savedInputs.push(inputMedia.preferences.inputId); return true; };
     let reqCount = 0;
     inputMedia.requestMic = () => new Promise((r) => {
       if (++reqCount === 1) resolveMic1 = r;
@@ -2551,6 +2553,8 @@ test('S5: stale async completions in connectionStats, capture, setInput, and pla
     await p1;
     assert.equal(mic1Stopped, true, 'stale requestMic stream must be stopped');
     assert.equal(inputCall.inputId, 'id-2', 'stale setInput must not overwrite newer inputId');
+    assert.deepEqual(savedInputs, ['id-2'], 'only the winning microphone request may save a default');
+    assert.equal(inputMedia.preferences.inputId, 'id-2');
 
     // 4. play() with null srcObject (discarded element) must not mark element blocked
     const playMedia = Object.create(RoomMedia.prototype);
