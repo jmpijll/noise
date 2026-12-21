@@ -31,6 +31,10 @@ Use these rules when the same interaction appears in another panel, menu, shortc
 
 ## Decision record
 
+**Which version do I build?** Follow the entries marked **Selected** or **Clarified**, including the scope and exceptions in [Overlapping decisions](#overlapping-decisions). A later clarification takes precedence for the case it covers. Other options in the library are comparison trials. Keep them available for review.
+
+**Which version shipped?** Check the [2.0.0 client](https://github.com/jmpijll/noise/tree/v2.0.0/src/browser) and [Windows shell](https://github.com/jmpijll/noise/tree/v2.0.0/src/desktop) for the release baseline. A selection records design intent. If a shipped surface differs, reproduce it, cite the decision in the PR and show matching before and after frames. Agree any change to the decision with the maintainer first.
+
 Keep the compact desktop layout. A conversation, voice state and active share should stay visible together. Align related controls by their centres. Use a stronger action colour to show which choice continues the task. Limit repeated messages about system state.
 
 | Join voice example | Button height | Between actions | Panel inset | Use |
@@ -41,13 +45,13 @@ Keep the compact desktop layout. A conversation, voice state and active share sh
 
 A demo density only changes the examples. The user's message density and type size remain independent preferences.
 
-### Desktop workspace decisions under review
+### Desktop workspace decisions
 
-**W01 · Option C · Selected 17 December 2026.** Use this as the starting point for subsequent comparisons. The shipped RC15 layout still uses a shared toolbar.
+**W01 · Option C · Selected 17 December 2026.** The separate pane headings replace the shared toolbar from RC15.
 
 When the member list is docked, give it its own Members heading and count. Align the server, channel and Members headers on the same `--subbar-h` row. Centre the titles and controls vertically and continue the pane dividers through that row. Keep the message search trigger in the chat toolbar so its scope is clear. The channel topic may shorten sooner.
 
-Before adopting this across the client, verify the minimum and maximum member widths, long labels and counts, the Windows `--caption-reserve` and drag region, and transitions to search results, threads, voice and a hidden roster. Keep the single-column phone header and drawer independent. Revisit this decision if a related layout loses a required action or clips content.
+When changing a pane heading, verify the minimum and maximum member widths, long labels and counts, the Windows `--caption-reserve` and drag region, and transitions to search results, threads, voice and a hidden roster. Keep the single-column phone header and drawer independent. Revisit this decision if a related layout loses a required action or clips content.
 
 **W02 · Option A · Selected 17 December 2026.** At the top of the docked member list, centre the first group label vertically with the channel jump field. In the default desktop layout both centres sit 26 px below the header divider, at y = 78 px. This keeps the first member visible without adding a spacer.
 
@@ -474,7 +478,7 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 
 **W120 · Option A · Selected 21 December 2026.** A new password sign-in expires on the server seven days after sign-in, even when the browser tab stays open with Remember off. Activity never restarts the clock. An unchecked browser sign-in stays in that tab. A remembered browser or a Windows client can restore its protected credential until the same deadline. Guest invitations and existing sessions without a deadline keep their previous behavior. [Compare the three time limits](quickfire/sign-in-duration.html#W120).
 
-### Reading and sending decisions under review
+### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.
 
@@ -558,7 +562,7 @@ Use the primary pointer type for the trial. Respect input method composition and
 
 Keep the R19 exception for editing a sent message. Return adds a line there and Save applies the edit. Respect input method composition and let open suggestion lists handle Return first. Verify both operations with shortcut hints on and off. [Try the message and thread examples](index.html#compose-variant).
 
-### Voice and device switching decisions under review
+### Voice and device switching decisions
 
 **V01 · Option B · Selected 17 December 2026.** On desktop and phone, put a radio button to the left of each voice option. Fill the selected circle and shade its row. Align the circles with the first line of each option and give labels and details a shared left edge. Keep selection visible with shortcut hints off, on hover, in forced colours and with keyboard focus on the confirmation button.
 
