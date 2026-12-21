@@ -35,6 +35,8 @@ The authenticated `online_members` account request renews presence for one open 
 
 ### Room previews and streaming v1
 
+Media tracks 240 through 254 are reserved for the host's soundboard player. Clients can listen on these tracks. To play a clip, request `soundboard.play` so the host can check permissions, mute state and rate limits. Native and browser publishers must choose other tracks for microphones, video and reserved game audio. The rendition allocator also skips the clip range.
+
 Two host features are on by default; set either variable to `0` to turn it off. Each one is a separate environment variable on the host, and the clients find out from presence whether the host has it. With a feature off the clients work as before: Go live, Watch and the join prompt still work, and the client sends no requests for the missing parts.
 
 | Variable | What it turns on |

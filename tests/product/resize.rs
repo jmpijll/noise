@@ -29,7 +29,7 @@ async fn rendition_worker(
     let operator =
         URL_SAFE_NO_PAD.encode(ring::hmac::sign(&key, b"Noise local operator v1").as_ref());
     let response=local.call(Some(owner),"media",json!({"channel":accounts::GENERAL_VOICE,
-        "role":{"kind":"video","codec":"av1","track":245,"format":{"width":160,"height":90,"fps":15,"color":"sdr"}},
+        "role":{"kind":"video","codec":"av1","track":238,"format":{"width":160,"height":90,"fps":15,"color":"sdr"}},
         "worker":{"operator":operator,"source":21,"generation":generation,"input_size":size}})).await?;
     Ok((local, response))
 }

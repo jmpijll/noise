@@ -145,6 +145,17 @@ pub(super) fn browser_accept_limits(rtc_max_sessions: usize) -> (usize, usize) {
     (pending, active)
 }
 
+fn check_track(t: &rtc::TrackMap) -> Result<()> {
+    if t.direction == rtc::Direction::Publish {
+        ensure!(
+            !super::soundboard::reserved_track(t.track)
+                && t.audio_source != Some(rtc::AudioSource::Soundboard),
+            accounts::Denied::Forbidden
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn answer(
     product: &Product,
     gateway: Option<&rtc::Gateway>,
@@ -156,11 +167,11 @@ pub(super) async fn answer(
     let token = session.clone();
     let channel = signal.channel;
     let mut required_voice_perms = accounts::PERM_CONNECT_VOICE;
-    for t in signal
-        .tracks
-        .iter()
-        .filter(|t| t.direction == rtc::Direction::Publish)
-    {
+    for t in &signal.tracks {
+        check_track(t)?;
+        if t.direction != rtc::Direction::Publish {
+            continue;
+        }
         match (t.kind, t.audio_source) {
             (rtc::Kind::Video, _) | (rtc::Kind::Audio, Some(rtc::AudioSource::Game { .. })) => {
                 required_voice_perms |= accounts::PERM_STREAM;
@@ -231,6 +242,30 @@ mod tests {
     use super::{browser_accept_limits, max_connections, room_max_peers};
     use crate::rtc::{DEFAULT_MAX_SESSIONS, MAX_SESSIONS_LIMIT, RtcConfig};
     use std::ffi::OsStr;
+
+    #[test]
+    fn clip_tracks_are_receive_only_for_browsers() {
+        use crate::rtc::{AudioSource, Direction, Kind, TrackMap};
+        let mut track = TrackMap {
+            mid: "0".into(),
+            track: 240,
+            generation: None,
+            direction: Direction::Watch,
+            kind: Kind::Audio,
+            codec: None,
+            audio_source: None,
+        };
+        assert!(super::check_track(&track).is_ok());
+        track.direction = Direction::Publish;
+        assert!(super::check_track(&track).is_err());
+        track.kind = Kind::Video;
+        assert!(super::check_track(&track).is_err());
+        track.kind = Kind::Audio;
+        track.track = 239;
+        assert!(super::check_track(&track).is_ok());
+        track.audio_source = Some(AudioSource::Soundboard);
+        assert!(super::check_track(&track).is_err());
+    }
 
     #[test]
     fn unset_or_empty_uses_the_default() {

@@ -4,6 +4,10 @@ import {launchBrowser} from './browser/cdp.mjs';
 import {allocate} from './dev-fixture-streaming.mjs';
 import {startDevUi,installCleanup,confirmBotShare} from './dev-ui.mjs';
 
+// Choose deterministic publication IDs. The soundboard owns 240–254 even
+// when no clips appear in the presence snapshot.
+const publicationIds = Array.from({length:256},(_,id)=>id).filter(id=>id<240 || id===255);
+
 test('allocation scenarios use decimal payload rates and count each subscriber',()=>{
   const source=(key,requested,...subscribers)=>({key,requested,subscribers});
   const base=source('Mara',25000,'Theo','Jules');
@@ -166,7 +170,7 @@ test(real ? 'streaming v1 conformance against the real host (NOISE_STREAMING_V1=
         // Demo peers choose their own track numbers. Reserve distinct test
         // IDs from the physical presence snapshot, including hidden lanes.
         const busy = new Set((await post('jamie','presence',{channel},h.hostBase)).body.result.tracks.map(t=>t.track));
-        const free = Array.from({length:256},(_,i)=>255-i).filter(i=>!busy.has(i));
+        const free = publicationIds.filter(i=>!busy.has(i)).reverse();
         assert.ok(free.length>=4);
         const [first, audio, second, nextAudio] = free;
         const setup=`window.bridge=window.__noiseDesktop;
@@ -212,9 +216,8 @@ test(real ? 'streaming v1 conformance against the real host (NOISE_STREAMING_V1=
     });
     if (!real) await t.test('private grant and stable generation across reconfiguration',async()=>{
       const tracks=(await post('jamie','presence',{channel})).body.result.tracks;
-      const track=Array.from({length:256},(_,id)=>id).find(id=>tracks.every(t=>t.track!==id));
-      assert.ok(Number.isInteger(track));
-      const audioTrack=Array.from({length:256},(_,id)=>id).find(id=>id!==track && tracks.every(t=>t.track!==id));
+      const [track,audioTrack,otherLane]=publicationIds.filter(id=>tracks.every(t=>t.track!==id));
+      assert.ok(Number.isInteger(otherLane));
       const sync={op:'sync',channel,track,audioTrack,startId:crypto.randomUUID(),audioMode:'app',color:'sdr',codec:'av1',title:'Code editor',kbps:15000,format:{width:2560,height:1440,fps:60}};
       const read=async who=>(await post(who,'presence',{channel})).body.result.tracks.find(t=>t.track===track);
       assert.ok((await post('jamie','fixture_stream',sync)).body.ok);
@@ -226,7 +229,7 @@ test(real ? 'streaming v1 conformance against the real host (NOISE_STREAMING_V1=
       for (const change of [{codec:'h264'},{color:'hdr'}]) assert.equal((await post('jamie','fixture_stream',{...sync,...change})).body.error,'new_publication_required');
       assert.ok((await post('jamie','fixture_stream',{...sync,audioMode:'off'})).body.ok);
       assert.equal((await read('jamie')).game_audio_track,undefined);
-      assert.equal((await post('theo','fixture_stream',{...sync,startId:'collision',track:audioTrack,audioTrack:250})).body.error,'track_busy');
+      assert.equal((await post('theo','fixture_stream',{...sync,startId:'collision',track:audioTrack,audioTrack:otherLane})).body.error,'track_busy');
       assert.ok((await post('jamie','fixture_stream',{...sync,title:'Display 1',limited:true})).body.ok);
       const updated=await read('jamie');assert.equal(updated.generation,own.generation);
       assert.deepEqual(updated.allocation,{requested_kbps:15000,effective_kbps:10000,limiting_reason:'server_upload'});

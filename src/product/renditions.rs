@@ -407,7 +407,8 @@ pub(super) async fn request(
     let track = (0..=u8::MAX)
         .rev()
         .find(|id| {
-            !occupied.contains(id)
+            !super::soundboard::reserved_track(*id)
+                && !occupied.contains(id)
                 && !jobs
                     .iter()
                     .any(|job| job.spec.channel == spec.channel && job.track == *id)

@@ -6,6 +6,7 @@ pub(super) struct MediaJoin {
     pub(super) channel: i64,
     pub(super) role: MediaRole,
     pub(super) worker: Option<WorkerJoin>,
+    soundboard_operator: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -419,6 +420,32 @@ impl Product {
     ) -> Result<()> {
         let channel = join.channel;
         let worker = join.worker.as_ref();
+        // Watchers may subscribe to the entire clip range. Only the host's
+        // playback service may publish there or label a track as a clip.
+        match &join.role {
+            MediaRole::Audio {
+                track,
+                audio_source: Some(crate::rtc::AudioSource::Soundboard),
+                codec: Some(AudioCodec::Opus),
+                ..
+            } => ensure!(
+                local_admin && worker.is_none() && soundboard::reserved_track(*track)
+                    && join.soundboard_operator.as_ref().is_some_and(|key|
+                        bool::from(key.as_bytes().ct_eq(self.admin_key.as_bytes()))),
+                accounts::Denied::Forbidden
+            ),
+            MediaRole::Audio { track, audio_source, .. } => ensure!(
+                !soundboard::reserved_track(*track)
+                    && *audio_source != Some(crate::rtc::AudioSource::Soundboard),
+                accounts::Denied::Forbidden
+            ),
+            MediaRole::Video { track, audio_track, .. } => ensure!(
+                !soundboard::reserved_track(*track)
+                    && !audio_track.flatten().is_some_and(soundboard::reserved_track),
+                accounts::Denied::Forbidden
+            ),
+            MediaRole::Watch { .. } | MediaRole::Listen { .. } => {}
+        }
         if let Some(worker) = worker {
             ensure!(
                 local_admin

@@ -33,6 +33,19 @@ impl VideoFormat {
     }
 }
 
+/// A media publisher still holds this track. Callers handing off a track can
+/// retry this denial without interpreting human-readable error messages.
+#[derive(Debug)]
+pub struct TrackBusy;
+
+impl std::fmt::Display for TrackBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("media request failed: \"track_busy\"")
+    }
+}
+
+impl std::error::Error for TrackBusy {}
+
 pub async fn member_request(
     conn: &quinn::Connection,
     session: &str,
@@ -42,6 +55,9 @@ pub async fn member_request(
     let request = json!({"session":session, "request":{"area":area, "command":command}});
     let reply: Value =
         serde_json::from_slice(&product::request(conn, &serde_json::to_vec(&request)?).await?)?;
+    if area == "media" && reply["ok"] == false && reply["error"] == "track_busy" {
+        return Err(TrackBusy.into());
+    }
     ensure!(
         reply["ok"] == true,
         "{area} request failed: {}",

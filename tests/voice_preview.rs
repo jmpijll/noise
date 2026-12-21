@@ -1546,7 +1546,7 @@ fn silent_offer(track: u8) -> Result<Value> {
 }
 
 /// Open the private, pinned local worker endpoint as the rendition service
-/// does and publish rendition track 245 of `source`.
+/// does and publish rendition track 238 of `source`.
 async fn rendition_worker(rig: &Rig, source: u8, generation: u64) -> Result<Client> {
     let port: u16 = std::fs::read_to_string(rig.dir.join("admin.port"))?
         .trim()
@@ -1566,7 +1566,7 @@ async fn rendition_worker(rig: &Rig, source: u8, generation: u64) -> Result<Clie
             Some(&rig.owner_session),
             "media",
             json!({"channel":VOICE,
-                "role":{"kind":"video","codec":"av1","track":245,"format":{"width":320,"height":180,"fps":15,"color":"sdr"}},
+                "role":{"kind":"video","codec":"av1","track":238,"format":{"width":320,"height":180,"fps":15,"color":"sdr"}},
                 "worker":{"operator":operator,"source":source,"generation":generation,"input_size":[640,360]}}),
         )
         .await?;
@@ -1591,10 +1591,10 @@ async fn viewers_count_live_receive_peers_once_per_member() -> Result<()> {
         // Two peers of one member (the source and its rendition), one of
         // another member: 2.
         let a_source = rig.media(&a, VOICE, watch(&[21])).await?;
-        let _a_rendition = rig.media(&a, VOICE, watch(&[245])).await?;
+        let _a_rendition = rig.media(&a, VOICE, watch(&[238])).await?;
         let _b_source = rig.media(&b, VOICE, watch(&[21])).await?;
         let seen = presence_until(&rig, &owner, VOICE, |p| viewers(p) == Some(2)).await?;
-        assert_eq!(track_of(&seen, 245).get("viewers"), None, "renditions count for their source");
+        assert_eq!(track_of(&seen, 238).get("viewers"), None, "renditions count for their source");
         // An accepted browser offer whose peer never connects is not counted.
         let addr = rig.http_addr().await?;
         let (status, _, answer) = http(addr, &c, "rtc", silent_offer(21)?, None).await?;

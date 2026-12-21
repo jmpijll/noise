@@ -23,6 +23,11 @@ pub(crate) const MAX_CONCURRENT_PER_CHANNEL: usize = 8;
 /// 8 concurrent clips plus recently-draining tails never collide).
 pub(crate) const SOUNDBOARD_TRACK_START: u8 = 240;
 pub(crate) const SOUNDBOARD_TRACK_END: u8 = 254;
+
+pub(super) fn reserved_track(track: u8) -> bool {
+    (SOUNDBOARD_TRACK_START..=SOUNDBOARD_TRACK_END).contains(&track)
+}
+
 /// Per-member sliding-window rate limit for soundboard plays.
 const MEMBER_RATE_WINDOW: Duration = Duration::from_secs(5);
 const MEMBER_RATE_LIMIT: usize = 10;
@@ -506,7 +511,9 @@ pub(super) async fn play(
         "codec": "opus",
         "audio_source": { "kind": "soundboard" }
     });
-    let admit = json!({"channel": channel, "role": role});
+    // This connection uses the pinned local operator endpoint, never the
+    // public or browser endpoint. Keep the member session for attribution.
+    let admit = json!({"channel": channel, "role": role, "soundboard_operator": product.admin_key});
     let mut spare = match spare {
         Some(spare) => match spare.await {
             Ok(Some((conn, started)))

@@ -213,11 +213,6 @@ const TRACK_BUSY_RETRIES: [Duration; 5] = [
 ];
 
 #[cfg(feature = "opus-audio")]
-fn is_track_busy(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("track already in use")
-}
-
-#[cfg(feature = "opus-audio")]
 async fn open_game_with_retry<T, F, Fut>(
     mut stop: std::pin::Pin<&mut impl Future<Output = ()>>,
     mut open: F,
@@ -234,7 +229,10 @@ where
         };
         match joined {
             Ok(sender) => return Ok(Some(sender)),
-            Err(err) if is_track_busy(&err) && attempt < TRACK_BUSY_RETRIES.len() => {
+            Err(err)
+                if err.is::<crate::client::publish::TrackBusy>()
+                    && attempt < TRACK_BUSY_RETRIES.len() =>
+            {
                 let delay = TRACK_BUSY_RETRIES[attempt];
                 attempt += 1;
                 tokio::select! {
@@ -818,7 +816,7 @@ mod tests {
             let n = counter.fetch_add(1, Ordering::SeqCst);
             async move {
                 if n < 2 {
-                    Err(anyhow!("track already in use"))
+                    Err(anyhow!(crate::client::publish::TrackBusy).context("open game audio"))
                 } else {
                     Ok(42usize)
                 }
@@ -854,7 +852,7 @@ mod tests {
             if let Some(tx) = tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
-            async { Err::<usize, _>(anyhow!("track already in use")) }
+            async { Err::<usize, _>(crate::client::publish::TrackBusy.into()) }
         })
         .await
         .unwrap();

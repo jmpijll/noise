@@ -659,7 +659,7 @@ fn silent_game_audio_offer(channel: i64, track: u8, video_track: u8) -> Result<V
 }
 
 /// Open the private, pinned local worker endpoint as the rendition service
-/// does and publish rendition track 245 of the 1280x720 `source`.
+/// does and publish rendition track 238 of the 1280x720 `source`.
 async fn rendition_worker(rig: &Rig, source: u8, generation: &Value) -> Result<Client> {
     rendition_worker_as(rig, &rig.owner_session, source, generation).await
 }
@@ -685,7 +685,7 @@ async fn rendition_worker_as(rig: &Rig, session: &str, source: u8, generation: &
             Some(session),
             "media",
             json!({"channel":VOICE,
-                "role":{"kind":"video","codec":"av1","track":245,"format":{"width":640,"height":360,"fps":15,"color":"sdr"}},
+                "role":{"kind":"video","codec":"av1","track":238,"format":{"width":640,"height":360,"fps":15,"color":"sdr"}},
                 "worker":{"operator":operator,"source":source,"generation":generation,"input_size":[1280,720]}}),
         )
         .await?;
@@ -2007,17 +2007,24 @@ async fn native_game_audio_binds_its_generation_and_both_sides_say_so() -> Resul
             .call(Some(&mara), "media", json!({"channel":VOICE,"role":game(Some(&generation))}))
             .await?);
         assert_eq!(bound["bound_game_video"], json!({"track":21,"generation":generation}), "{bound}");
+        // A fast rebind can arrive before the previous audio connection has
+        // closed. Exercise the same wire translation used by the game sender.
+        let next = Client::connect(rig.host()).await?;
+        let busy = noise_relay::client::publish::member_request(
+            &next.conn, &mara, "media", json!({"channel":VOICE,"role":game(Some(&generation))}),
+        ).await.unwrap_err();
+        assert!(busy.is::<noise_relay::client::publish::TrackBusy>(), "{busy:#}");
         let _rendition = rendition_worker_as(&rig, &mara, 21, &generation).await?;
         let tracks = |p: &Value| p["tracks"].as_array().cloned().unwrap_or_default();
         let presence = until(
             "the game audio and the rendition listed",
             || rig.presence(&owner, VOICE),
-            |p| tracks(p).iter().any(|t| t["track"] == 22) && tracks(p).iter().any(|t| t["track"] == 245),
+            |p| tracks(p).iter().any(|t| t["track"] == 22) && tracks(p).iter().any(|t| t["track"] == 238),
         )
         .await?;
         let by = |track: u8| tracks(&presence).into_iter().find(|t| t["track"] == track).unwrap_or_default();
         assert_eq!(by(21)["game_audio_track"], 22, "the root names its audio: {presence}");
-        assert_eq!(by(245)["game_audio_track"], 22, "its rendition too: {presence}");
+        assert_eq!(by(238)["game_audio_track"], 22, "its rendition too: {presence}");
         assert_eq!(by(22)["audio_kind"], "game", "{presence}");
         audio.close();
         // The audio ends: neither side names it any more.
@@ -2043,6 +2050,25 @@ async fn native_game_audio_binds_its_generation_and_both_sides_say_so() -> Resul
     .await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn soundboard_publications_and_lanes_are_host_only() -> Result<()> {
+    bounded(async {
+        let rig = Rig::new().await?;
+        let (member, _) = rig.member("Mara").await?;
+        for role in [
+            json!({"kind":"audio","track":21,"codec":"opus","audio_source":{"kind":"soundboard"}}),
+            json!({"kind":"audio","track":240,"codec":"opus","audio_source":{"kind":"soundboard"}}),
+            json!({"kind":"audio","track":254,"codec":"opus"}),
+            video(241),
+            json!({"kind":"video","track":21,"audio_track":253}),
+        ] {
+            denied(&rig.join(&member, VOICE, role).await?, "forbidden");
+        }
+        let _watch = rig.watch(&member, VOICE, &[240, 254]).await?;
+        rig.stop().await
+    }).await
+}
+
 /// A rendition request picks a free track, never a root's reserved audio
 /// lane, and the lane stays reserved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2062,7 +2088,7 @@ async fn renditions_skip_reserved_audio_lanes() -> Result<()> {
         let reply = ok(rig
             .call(&theo, "rendition", json!({"channel":VOICE,"source":21,"height":360,"fps":15,"kbps":1000}))
             .await?);
-        assert_eq!(reply["track"], 254, "{reply}");
+        assert_eq!(reply["track"], 239, "also skips the reserved clip range: {reply}");
         denied(
             &rig.join(&theo, VOICE, json!({"kind":"audio","track":255,"codec":"opus","audio_source":{"kind":"microphone"}}))
                 .await?,
@@ -2183,7 +2209,7 @@ async fn projection_audience_matches_presence() -> Result<()> {
         assert_eq!((status, answer["ok"].clone()), (200, json!(true)), "{answer}");
         sleep(Duration::from_millis(500)).await;
         assert_eq!(audience().await?, (json!(0), json!(0), json!(0)), "an unconnected offer");
-        let _lighter = rig.watch(&jules, VOICE, &[245]).await?;
+        let _lighter = rig.watch(&jules, VOICE, &[238]).await?;
         let deadline = Instant::now() + WAIT;
         loop {
             let now = audience().await?;
