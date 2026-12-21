@@ -518,6 +518,12 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 
 **W138 · Option B · Selected 21 December 2026.** When an existing room can hear the user during Check devices, name the room and offer “Mute &amp; test”. Explain that the call stays muted afterwards. Ensure transmission has stopped before starting the private test. If muting fails, show the error and keep the test stopped. Ending the test, leaving the tester or a test failure never unmutes the call. Keep V05 room choices and the existing call intact until the user confirms a transfer. [Compare testing while live](quickfire/foundations.html#W138).
 
+**W139 · Option B · Selected 21 December 2026.** In the Go live quality row, show Data saver above 720p30, Balanced above 1080p60 and High above 1440p60. Keep Custom, the existing targets, adaptive behaviour and selected preset unchanged. Include both lines in the accessible name. Retain the W91 dimensions and pinned actions. [Compare quality labels](quickfire/foundations.html#W139).
+
+**W140 · Option A · Selected 21 December 2026.** When All PC audio is selected in the Windows app, keep the visible warning that viewers hear all apps and notifications except Noise. Keep the existing Go live button and audience notice. No extra confirmation checkbox. Never expand app audio to all PC audio automatically. [Compare audio disclosure](quickfire/foundations.html#W140).
+
+**W141 · Option B · Selected 21 December 2026.** Add a separate, labelled “Mute stream audio” action directly below Audio in Sharing. Use the same 44 px minimum target as other W89 rows. One activation mutes outgoing stream sound while the picture, local listening and call microphone continue unchanged. Keep Audio available for source selection. A deliberate mute survives a game switch. Distinguish it from a source interruption. [Compare stream mute controls](quickfire/foundations.html#W141).
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.

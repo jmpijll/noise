@@ -91,6 +91,25 @@ body[data-layout=phone] .join-demo :is(button,select,.remember) { min-height:var
 .share-demo [role=status]:not(:empty,.share-audio-detail) { padding:var(--sp-4) var(--panel-pad); font-size:var(--fs-6); color:var(--fg2) }
 .share-demo .stream-sheet button:disabled { opacity:.55; cursor:default }
 body[data-layout=phone] .share-demo .stream-sheet :is(button,select,label) { min-height:var(--tap) }
+.recovery-demo .sharing-menu { width:min(100%,320px) }
+.recovery-demo .stream-toast { margin:auto; max-width:440px; flex-wrap:wrap; box-shadow:none }
+.recovery-demo .stream-toast div { flex:1 1 152px; min-width:0 }
+.recovery-demo .stream-toast button { min-height:var(--tap); height:auto; white-space:normal }
+.recovery-demo .stream-toast button + button { margin-left:0 }
+.recovery-demo .stream-toast .dismiss { width:var(--tap); padding:0 }
+body[data-layout=phone] .recovery-demo .stream-toast:has(.dismiss) {
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto;
+}
+body[data-layout=phone] .recovery-demo .stream-toast .dismiss { grid-column:3; grid-row:1 }
+body[data-layout=phone] .recovery-demo .stream-toast:has(.dismiss) button:first-of-type {
+  grid-column:2 / -1; margin:0; justify-self:start;
+}
+.recovery-demo .sharing-menu .audio-note { margin:var(--sp-3) var(--sp-5); color:var(--fg2); font-size:var(--fs-6); line-height:1.45 }
+.recovery-demo .sharing-menu .audio-note.warning { color:var(--amber) }
+.recovery-demo .share-row { overflow-wrap:anywhere; white-space:normal }
+.recovery-demo .share-row svg { flex:none }
+.recovery-demo .share-switch { flex-wrap:wrap }
+.recovery-demo .share-switch button { min-height:var(--tap); height:auto; white-space:normal }
 .caption { display:none }
 body[data-layout=phone] .frame { padding:var(--sp-6); max-width:390px }
 body[data-layout=phone] .frame .row { grid-template-columns:minmax(0,1fr); gap:var(--action-gap) }
@@ -109,6 +128,8 @@ svg.sprite { position:absolute;width:0;height:0 }
 </style>
 <body>
 <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
 <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
 <symbol id="i-micoff" viewBox="0 0 24 24"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
 <symbol id="i-radio" viewBox="0 0 24 24"><path d="M16.25 7.76a6 6 0 0 1 0 8.48"/><path d="M19.08 4.93a10 10 0 0 1 0 14.14"/><path d="M4.92 19.07a10 10 0 0 1 0-14.14"/><path d="M7.75 16.24a6 6 0 0 1 0-8.48"/><circle cx="12" cy="12" r="2"/></symbol>
@@ -155,6 +176,9 @@ svg.sprite { position:absolute;width:0;height:0 }
   <section id="W139"></section>
   <section id="W140"></section>
   <section id="W141"></section>
+  <section id="W142"></section>
+  <section id="W143"></section>
+  <section id="W144"></section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -203,7 +227,8 @@ function profile(letter) {
 
 const selected = {
   121:'B',122:'B',123:'C',124:'A',125:'B',126:'B',127:'B',128:'B',129:'A',
-  130:'B',131:'B',132:'B',133:'B',134:'B',135:'C',136:'B',137:'B',138:'B'
+  130:'B',131:'B',132:'B',133:'B',134:'B',135:'C',136:'B',137:'B',138:'B',
+  139:'B',140:'A',141:'B'
 };
 const action = (id, label, primary=false) =>
   '<button class="btn'+(primary?' primary':'')+'" data-action="'+id+'">'+label+'</button>';
@@ -674,6 +699,75 @@ function wireShare(frame) {
     if(e.key==='Escape' && frame.querySelector('.sharing-menu select')) restore('audio');
   };
 }
+const soundWarning='Viewers hear all apps and notifications except Noise.';
+const soundRow=(id,label,symbol='vol')=>
+  '<button class="share-row" data-action="'+id+'">'+icon(symbol)+label+'</button>';
+const reviewSound=soundRow('review','Audio<small>Muted'+icon('right')+'</small>');
+const dismissNotice='<button class="btn dismiss" aria-label="Dismiss" data-action="dismiss">'+icon('x')+'</button>';
+function gameChanged(letter) {
+  if(letter==='C') return '<aside class="stream-toast">'+icon('volx')+
+    '<div><b>Orbit Rally started</b><small>Stream audio is still muted.</small></div>'+
+    action('game','Share game audio')+dismissNotice+'</aside>';
+  return '<div class="sharing-menu"><h3>Sharing · Orbit Rally</h3>'+reviewSound+
+    (letter==='B'?soundRow('game','Share Orbit Rally audio'):'')+'</div>';
+}
+function resumePC(letter) {
+  return '<div class="sharing-menu"><h3>Sharing · Orbit Rally</h3>'+reviewSound+
+    (letter==='A'?'<p class="audio-note">Review All PC audio before resuming.</p>':
+      (letter==='C'?soundRow('game','Share Orbit Rally audio only'):'')+
+      '<p class="audio-note warning">'+soundWarning+'</p>'+soundRow('pc','Resume all PC audio'))+'</div>';
+}
+function missingSound(letter) {
+  if(letter==='C') return '<div class="share-switch failed">'+icon('alert')+
+    '<div><b>Sharing video only</b>The browser didn’t include sound.</div>'+action('source','Change source')+'</div>';
+  return '<aside class="stream-toast">'+icon('alert')+'<div><b>Sharing video only</b>'+
+    '<small>The browser didn’t include sound.</small></div>'+action('source','Change source')+
+    (letter==='B'?dismissNotice:'')+'</aside>';
+}
+function wireRecovery(frame) {
+  const pc=frame.closest('section').id==='W143';
+  const initial=frame.innerHTML;
+  const outcome=text=>{
+    frame.innerHTML='<div role="status" tabindex="-1"></div>';
+    frame.firstChild.textContent=text;
+    frame.firstChild.focus();
+  };
+  const back=()=>{
+    frame.innerHTML=initial;
+    frame.querySelector('button').focus();
+  };
+  frame.onclick=e=>{
+    const button=e.target.closest('button');
+    if(!button) return;
+    switch(button.dataset.action) {
+      case 'review': {
+        const label=pc?'All PC audio':'Orbit Rally only';
+        frame.innerHTML='<div class="sharing-menu"><h3>Stream audio</h3>'+
+          routes('Stream audio',[label,'Off'])+
+          '<p class="audio-note" role="status"></p><div class="buttons">'+
+          action('cancel','Cancel')+action('apply','Apply')+'</div></div>';
+        const field=frame.querySelector('select');
+        const note=frame.querySelector('p');
+        field.onchange=()=>{
+          note.classList.toggle('warning',pc&&field.selectedIndex===0);
+          note.textContent=field.selectedIndex?'Video only.':pc?soundWarning:'Viewers hear Orbit Rally only.';
+        };
+        field.onchange();
+        field.focus();
+        break;
+      }
+      case 'cancel': back(); break;
+      case 'apply': outcome(frame.querySelector('select').selectedIndex?'Video only':frame.querySelector('p').textContent); break;
+      case 'game': outcome('Viewers hear Orbit Rally only.'); break;
+      case 'pc': outcome(soundWarning); break;
+      case 'dismiss': outcome('Sharing video only · Sound off'); break;
+      case 'source': outcome('Change source · Select a tab and include tab audio in the browser picker.'); break;
+    }
+  };
+  frame.onkeydown=e=>{
+    if(e.key==='Escape'&&frame.querySelector('select')) back();
+  };
+}
 const cases = [
   [121,'How much help should stay visible?', 'Routine advice only. Warnings and recovery actions always stay visible.',helpRows,
    ['Full explanations · Current','Always readable, uses the most space.'],
@@ -758,7 +852,19 @@ const cases = [
   [141,'How should you mute the game while sharing?', 'Audio controls from the Sharing menu. The example shares one game. Muting the stream leaves your call mic and picture alone.',streamMute,
    ['Audio settings · Current','Open Audio, choose Off and apply. Keeps the menu short.'],
    ['Separate mute action','One tap with a text label. Adds a menu row.'],
-   ['Mute icon beside Audio','One tap and no extra row. A smaller area to aim for.']]
+   ['Mute icon beside Audio','One tap and no extra row. A smaller area to aim for.']],
+  [142,'What happens after a muted launcher switches to its game?', 'Windows follows the picture from a launcher to Orbit Rally. You deliberately muted shared app audio. All options stay muted until you act. Your call mic is unchanged.',gameChanged,
+   ['Review in Audio','Open the audio controls and apply the new source.'],
+   ['Name the game in Sharing','Restore only the identified game in one tap from the menu.'],
+   ['Offer a notice','Reach the action without opening Sharing. Interrupts play.']],
+  [143,'How should you resume muted All PC audio?', 'The Windows app is still sharing the same game. This is a separate choice from the initial Go live warning. No option restores sound on its own.',resumePC,
+   ['Review before resuming','Check the scope in Audio and press Apply.'],
+   ['Resume with a warning','One tap in Sharing. The warning stays alongside the action.'],
+   ['Offer both scopes','Choose the game alone or all PC audio. Two similar actions.']],
+  [144,'What if the browser leaves out requested audio?', 'You changed source while sharing. The picture continues. Compare the warning shown when there is no audio track. Deliberately choosing Off never triggers it. The trials freeze time.',missingSound,
+   ['Temporary notice · Current','Disappears after 12 seconds unless focused. Easy to miss.'],
+   ['Dismissible notice','Stays until you dismiss it or change source. Can cover content.'],
+   ['Inline warning','Stays in the sharing area. Costs a row and is easier to miss in chat.']]
 ];
 
 function render() {
@@ -767,7 +873,7 @@ function render() {
     options.map(([name,cost],i)=>{
       const letter = 'ABC'[i];
       const badge=selected[n]===letter?'<span class="picked">Selected for 2.1</span>':'';
-      const style=n>=139?'share-demo':n>=136?'join-demo practice':n>=133?'join-demo':n>=124?'card setup':'card';
+      const style=n>=142?'share-demo recovery-demo':n>=139?'share-demo':n>=136?'join-demo practice':n>=133?'join-demo':n>=124?'card setup':'card';
       const heading=n>=139?'Sharing':n>=133?'Lounge':'Voice &amp; audio';
       return '<article data-option="'+letter+'"><div class="bar"><strong>'+letter+' · '+name+'</strong>'+badge+cost+
         '</div><div class="frame variant-'+letter+'">'+caption.replace('Voice &amp; audio',heading)+
@@ -790,7 +896,8 @@ function render() {
   document.querySelectorAll('.setup').forEach(wireSetup);
   document.querySelectorAll('.join-demo:not(.practice)').forEach(wireJoin);
   document.querySelectorAll('.practice').forEach(wirePractice);
-  document.querySelectorAll('.share-demo').forEach(wireShare);
+  document.querySelectorAll('.share-demo:not(.recovery-demo)').forEach(wireShare);
+  document.querySelectorAll('.recovery-demo').forEach(wireRecovery);
   document.querySelectorAll('#W123 .buttons button').forEach(button=>button.onclick=()=>{
     const row=button.closest('.row');
     const status=row.querySelector('[role=status]');

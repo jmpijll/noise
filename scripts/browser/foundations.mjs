@@ -21,19 +21,20 @@ try {
           const el=a.querySelector('.frame');
           const {x,y,width,height}=el.getBoundingClientRect();
           return { id:a.parentElement.id+a.dataset.option, x:x+scrollX,y:y+scrollY,width,height,
-            clipped:[...el.querySelectorAll('.card,.row,.ctl,.btn,.seg2,.join-prompt,.route,.join-actions,.stream-sheet,.sharing-menu,.share-demo button,.share-demo footer')].some(n=>n.scrollWidth>n.clientWidth+1),
+            clipped:[...el.querySelectorAll('.card,.row,.ctl,.btn,.seg2,.join-prompt,.route,.join-actions,.stream-sheet,.sharing-menu,.stream-toast,.share-switch,.share-demo button,.share-demo footer')].some(n=>n.scrollWidth>n.clientWidth+1),
             phoneSmall:[...el.querySelectorAll('.btn,select,.join-demo button,.remember,.share-demo button,.share-demo label')].some(n=>!n.closest('[hidden]') && (n.offsetHeight<44||n.offsetWidth<44)),
             hiddenNote:[...el.querySelectorAll('.join-note')].some(n=>n.textContent &&
               (!n.checkVisibility({opacityProperty:true,visibilityProperty:true}) || !n.offsetHeight)),
             caption:el.querySelector('.caption').offsetHeight };
         });
       })()`);
-      assert.equal(frames.length,63);
+      assert.equal(frames.length,72);
       assert.deepEqual(await read(`[...document.querySelectorAll('.picked')].map(b=>{
         const a=b.closest('article');
         return a.parentElement.id+a.dataset.option;
       })`),['W121B','W122B','W123C','W124A','W125B','W126B','W127B','W128B','W129A',
-        'W130B','W131B','W132B','W133B','W134B','W135C','W136B','W137B','W138B']);
+        'W130B','W131B','W132B','W133B','W134B','W135C','W136B','W137B','W138B',
+        'W139B','W140A','W141B']);
       assert.ok(await read('document.documentElement.scrollHeight >= document.querySelector("main").offsetHeight'));
       if (layout!=='phone') {
         const sizes=await read(`[...document.querySelectorAll('#W122 .sel')].map(el=>el.offsetWidth)`);
@@ -310,6 +311,39 @@ try {
       }
       $('reset').click();
       return demo(140,'C').querySelector('.submit').disabled;
+    })()`),true);
+    assert.equal(await read(`(()=>{
+      const demo=(n,letter)=>document.querySelector('#W'+n+' .variant-'+letter);
+      const press=(el,id)=>el.querySelector('[data-action='+id+']').click();
+      for (const letter of 'ABC') {
+        const game=demo(142,letter), pc=demo(143,letter), missing=demo(144,letter);
+        if(!/muted/i.test(game.innerText)||!pc.innerText.includes('Muted')) return false;
+        if(letter==='A') {
+          for(const el of [game,pc]) {
+            press(el,'review');
+            el.querySelector('select').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+            if(document.activeElement.dataset.action!=='review' || !el.innerText.includes('Muted')) return false;
+            press(el,'review');
+          }
+          if(!pc.innerText.includes('notifications except Noise')) return false;
+          press(pc,'apply');
+          press(game,'apply');
+        } else {
+          if(!pc.innerText.includes('notifications except Noise')) return false;
+          press(pc,'pc');
+          press(game,'game');
+        }
+        if(!pc.innerText.includes('notifications except Noise') || !game.innerText.includes('Orbit Rally only')) return false;
+        if(!missing.innerText.includes('Sharing video only')) return false;
+        press(missing,letter==='B'?'dismiss':'source');
+        if(!missing.innerText.includes(letter==='B'?'Sound off':'browser picker')) return false;
+      }
+      $('reset').click();
+      press(demo(142,'C'),'dismiss');
+      press(demo(143,'C'),'game');
+      const ok=demo(142,'C').innerText.includes('Sound off') && demo(143,'C').innerText.includes('Orbit Rally only');
+      $('reset').click();
+      return ok;
     })()`),true);
     console.log('PASS',width,layout,scale);
   }
