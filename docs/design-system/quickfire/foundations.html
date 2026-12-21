@@ -40,6 +40,23 @@ article { margin-block:var(--panel-pad) }
 #settings-editor .buttons { justify-content:end }
 #settings-editor .device { display:flex;align-items:center;gap:var(--action-gap) }
 #settings-editor .device > svg { flex:none;color:var(--fg2) }
+.bar .picked { border-radius:var(--r-sm); color:var(--amber-ink); background:var(--amber); font-weight:600; padding:var(--sp-1) var(--sp-3) }
+.setup .buttons { flex-wrap:wrap }
+.setup .device > div { min-width:0; overflow-wrap:anywhere }
+.setup .device { min-width:0 }
+.setup .buttons strong { color:var(--amber);font-weight:600 }
+.setup select { background:var(--bg3); border:1px solid var(--line2); min-height:var(--ctl-h-md); padding:var(--sp-2);border-radius:var(--control-radius) }
+.setup .details { border-top:1px solid var(--line); padding:var(--panel-pad); color:var(--fg2) }
+.setup .details p { margin:0 }
+.setup .buttons:empty { display:none }
+.setup .row:has(.buttons:empty) { grid-template-columns:minmax(0,1fr) }
+@container (width < 552px) {
+  #settings-editor .setup .row { grid-template-columns:minmax(0,1fr); gap:var(--action-gap) }
+  #settings-editor .setup .buttons { justify-content:start }
+}
+@media (pointer:coarse), (max-width:650px) {
+  .setup select, .setup label { min-height:var(--tap); display:flex; align-items:center }
+}
 .caption { display:none }
 body[data-layout=phone] .frame { padding:var(--sp-6); max-width:390px }
 body[data-layout=phone] .frame .row { grid-template-columns:minmax(0,1fr); gap:var(--action-gap) }
@@ -75,7 +92,14 @@ svg.sprite { position:absolute;width:0;height:0 }
 <select aria-label="Layout" id="layout"><option value="regular">Desktop</option><option value="windows">Windows caption</option><option value="phone">Phone</option></select>
 <button id="reset">Reset comparisons</button>
 </nav>
-<div id="settings-editor"><div data-settings="media" id="trials"></div></div>
+<div id="settings-editor"><div data-settings="media" id="trials">
+  <section id="W121"></section>
+  <section id="W122"></section>
+  <section id="W123"></section>
+  <section id="W124"></section>
+  <section id="W125"></section>
+  <section id="W126"></section>
+</div></div>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -122,6 +146,89 @@ function profile(letter) {
     '<button class="btn '+(letter==='B'?'primary':'')+'">'+choice[2]+'</button></div></div>';
 }
 
+const selected = {121:'B',122:'B',123:'C'};
+const action = (id, label, primary=false) =>
+  '<button class="btn'+(primary?' primary':'')+'" data-action="'+id+'">'+label+'</button>';
+function setupRow(symbol, title, detail, actions) {
+  return '<div class="row"><div class="device">'+icon(symbol)+'<div role="status"><b>'+title+
+    '</b><small>'+detail+'</small></div></div><div class="buttons">'+actions+'</div></div>';
+}
+function optIn(letter) {
+  const toggle='<label><input class="sw" type="checkbox" role="switch" aria-label="Restore Studio headset on reconnect"></label>';
+  if(letter==='A') return setupRow('head','Restore on reconnect','Studio headset',toggle);
+  if(letter==='B') return setupRow('head','Remember Studio headset?','Restore this setup when it reconnects.',
+    action('skip','Not now')+action('remember','Remember',true));
+  return setupRow('head','Studio headset','Current setup · This device',action('save','Save setup'))+
+    '<div class="details" hidden>Restore on reconnect '+toggle+'</div>';
+}
+function scope(letter) {
+  const processing=letter!=='A';
+  const levels=letter==='C';
+  return setupRow('head','Studio headset','Headset mic + headphones',action('show','Details'))+
+    '<div class="row"><div><b>Noise suppression · Echo cancellation</b><small>Strong · Off</small></div>'+
+    '<div class="buttons">'+(processing?'<strong>Per headset</strong>':'Shared')+'</div></div>'+
+    '<div class="row"><div><b>Voice · Game audio</b><small>80% · 45%</small></div>'+
+    '<div class="buttons">'+(levels?'<strong>Per headset</strong>':'Shared')+'</div></div>'+
+    '<div class="details" hidden>Switching back restores the devices'+(processing?', mic processing':'')+
+    (levels?' and listening levels':'')+'. Your mic stays off.</div>';
+}
+function lostOutput(letter) {
+  const choose=action('choose','Choose output');
+  if(letter==='C') return setupRow('vol','Playing on desk speakers','Headset disconnected · Mic off',action('silence','Undo'));
+  return setupRow('head','Studio headset disconnected','Playback paused · Mic off',
+    choose+(letter==='B'?action('speakers','Use desk speakers',true):''));
+}
+function wireSetup(card) {
+  const status=card.querySelector('[role=status]');
+  const controls=card.querySelector('.buttons');
+  const button=card.querySelector('button');
+  const details=card.querySelector('.details');
+  if(details) {
+    details.id=card.closest('section').id+card.closest('article').dataset.option+'-details';
+    button.setAttribute('aria-controls',details.id);
+    button.setAttribute('aria-expanded','false');
+  }
+  const toggle=card.querySelector('input');
+  if(toggle) toggle.onchange=()=>{
+    status.querySelector('small').textContent='Studio headset · '+(toggle.checked?'Restore on':'Restore off');
+  };
+  function finish(title, detail, symbol) {
+    status.querySelector('b').textContent=title;
+    status.querySelector('small').textContent=detail;
+    card.querySelector('use').setAttribute('href','#i-'+symbol);
+    controls.replaceChildren();
+    status.tabIndex=-1;
+    status.focus();
+  }
+  card.onclick=e=>{
+    const target=e.target.closest('button');
+    if(!target) return;
+    switch(target.dataset.action) {
+      case 'save':
+      case 'show':
+        details.hidden=!details.hidden;
+        target.setAttribute('aria-expanded',String(!details.hidden));
+        if(toggle) {
+          target.textContent='Saved setup';
+          if(!details.hidden) toggle.focus();
+        }
+        break;
+      case 'skip': finish('Studio headset','Restore off','head'); break;
+      case 'remember': finish('Studio headset','Restore on','head'); break;
+      case 'speakers': finish('Desk speakers','Playing · Mic off','vol'); break;
+      case 'silence': finish('Studio headset disconnected','Playback paused · Mic off','head'); break;
+      case 'choose': {
+        const field=document.createElement('select');
+        field.setAttribute('aria-label','Output');
+        field.innerHTML='<option value="">Choose output</option><option>Desk speakers</option><option>USB headphones</option>';
+        field.onchange=()=>{ if(field.value) finish(field.value,'Playing · Mic off',field.selectedIndex===1?'vol':'head'); };
+        controls.replaceChildren(field);
+        field.focus();
+        break;
+      }
+    }
+  };
+}
 const cases = [
   [121,'How much help should stay visible?', 'Routine advice only. Warnings and recovery actions always stay visible.',helpRows,
    ['Full explanations · Current','Always readable, uses the most space.'],
@@ -134,17 +241,31 @@ const cases = [
   [123,'What happens when a saved headset reconnects?', 'Desk speakers are active and the mic is off. This headset has a saved setup in B and C.',profile,
    ['Manual · 2.0 behaviour','Pick the output each time. This is a summary of the existing flow.'],
    ['Offer the switch','One confirmation each time. Sound stays put until you accept.'],
-   ['Restore + Undo','Only for an opted-in headset. Playback can move unexpectedly.']]
+   ['Restore + Undo','Only for an opted-in headset. Playback can move unexpectedly.']],
+  [124,'Where should you turn on automatic restore?', 'You just chose Studio headset. Automatic restore starts off.',optIn,
+   ['Switch beside Output','Easy to change later. Adds one settings row.'],
+   ['Ask once after selection','Easy to discover. Interrupts the first switch.'],
+   ['Save a setup first','Allows manual presets. Restore takes a second step.']],
+  [125,'What travels with a headset?', 'All options remember the input and output on this device. Shared settings stay the same across setups.',scope,
+   ['Devices only','Minimal surprises, but speakers may need different echo control.'],
+   ['Devices + mic processing','Adapts the mic without changing listening levels.'],
+   ['Include listening levels','Remembers the mix. Volume can jump when switching.']],
+  [126,'What happens if the headset disconnects?', 'The mic is off and the call stays connected. Assume Noise can control the output. C requires separate opt-in for the backup speakers.',lostOutput,
+   ['Choose an output','Keep playback private until you choose a destination.'],
+   ['Offer the last speakers','Switch in one tap, or choose another output.'],
+   ['Use approved speakers','Audio continues out loud before you can undo it.']]
 ];
 
 function render() {
-  $('trials').innerHTML = cases.map(([n,title,note,make,...options]) =>
-    '<section id="W'+n+'"><h2>W'+n+' · '+title+'</h2><p>'+note+'</p>'+
+  for (const [n,title,note,make,...options] of cases) {
+    $('W'+n).innerHTML = '<h2>W'+n+' · '+title+'</h2><p>'+note+'</p>'+
     options.map(([name,cost],i)=>{
       const letter = 'ABC'[i];
-      return '<article data-option="'+letter+'"><div class="bar"><strong>'+letter+' · '+name+'</strong>'+cost+
-        '</div><div class="frame variant-'+letter+'">'+caption+'<div class="card">'+make(letter)+'</div></div></article>';
-    }).join('')+'</section>').join('');
+      const badge=selected[n]===letter?'<span class="picked">Selected for 2.1</span>':'';
+      return '<article data-option="'+letter+'"><div class="bar"><strong>'+letter+' · '+name+'</strong>'+badge+cost+
+        '</div><div class="frame variant-'+letter+'">'+caption+'<div class="card'+(n>=124?' setup':'')+'">'+make(letter)+'</div></div></article>';
+    }).join('');
+  }
   document.querySelectorAll('.info').forEach(button=>button.onclick=()=>{
     const hint = $(button.getAttribute('aria-controls'));
     hint.hidden = !hint.hidden;
@@ -158,7 +279,8 @@ function render() {
       button.innerHTML=active?icon('check')+(button.closest('.variant-C')?'':'Done'):face;
     };
   });
-  document.querySelectorAll('.buttons button').forEach(button=>button.onclick=()=>{
+  document.querySelectorAll('.setup').forEach(wireSetup);
+  document.querySelectorAll('#W123 .buttons button').forEach(button=>button.onclick=()=>{
     const row=button.closest('.row');
     const status=row.querySelector('[role=status]');
     if (button.textContent==='Choose output') {

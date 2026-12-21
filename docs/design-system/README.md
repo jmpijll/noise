@@ -31,7 +31,7 @@ Use these rules when the same interaction appears in another panel, menu, shortc
 
 ## Decision record
 
-The [2.1 Voice & audio trials](quickfire/foundations.html) compare W121–W123 with the 2.0 baseline. While a choice is open, keep the current behaviour in the app.
+The [2.1 Voice & audio trials](quickfire/foundations.html) label selected options separately from the 2.0 baseline and open questions. Selections guide implementation. They do not change the installed app.
 
 **Which version do I build?** Follow the entries marked **Selected** or **Clarified**, including the scope and exceptions in [Overlapping decisions](#overlapping-decisions). A later clarification takes precedence for the case it covers. Other options in the library are comparison trials. Keep them available for review.
 
@@ -479,6 +479,14 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 **W119 · Automatic previews · Selected 21 December 2026.** Keep linked images, GIFs and video thumbnails automatic by default. In Appearance, turning off External previews leaves the links readable and stops loading these previews in chat, threads, title thumbnails and the Seen GIF list. The setting is local to this server and browser profile. Explain that external sites can see the viewer’s IP address. Leave uploaded Noise attachments inline. [Compare the alternatives](quickfire/external-previews.html#W119).
 
 **W120 · Option A · Selected 21 December 2026.** A new password sign-in expires on the server seven days after sign-in, even when the browser tab stays open with Remember off. Activity never restarts the clock. An unchecked browser sign-in stays in that tab. A remembered browser or a Windows client can restore its protected credential until the same deadline. Guest invitations and existing sessions without a deadline keep their previous behavior. [Compare the three time limits](quickfire/sign-in-duration.html#W120).
+
+### 2.1 · Settings and device profiles
+
+**W121 · Option B · Selected 21 December 2026.** Put routine explanations behind an information button beside the setting. Keep permissions, warnings, failures and recovery steps visible. Apply the same rule across settings. Make the button usable by keyboard and touch, name the setting in its accessible label and expose the expanded state. [Compare help text](quickfire/foundations.html#W121).
+
+**W122 · Option B · Selected 21 December 2026.** Pair the waveform and play icons with “Test” for Microphone and Output respectively. Keep the two actions distinguishable by accessible name. Retain V12 alignment and stable sizing through state changes. The 2.1 desktop trial fits 256 px selectors and 80 px actions with the same 8 px gap. Allow wider actions or stacking for translations. Keep V13’s additional output chooser separate. [Compare test controls](quickfire/foundations.html#W122).
+
+**W123 · Option C · Selected 21 December 2026.** Restore a saved headset setup on reconnect only after explicit opt-in for that headset. Identify what changed and offer Undo to return to the preceding setup. Never start capture, unmute or override Listen only through restore or Undo. A profile is independent of the existing default microphone fallback preference. [Compare reconnect behaviour](quickfire/foundations.html#W123).
 
 ### Reading and sending decisions
 

@@ -26,7 +26,11 @@ try {
             caption:el.querySelector('.caption').offsetHeight };
         });
       })()`);
-      assert.equal(frames.length,9);
+      assert.equal(frames.length,18);
+      assert.deepEqual(await read(`[...document.querySelectorAll('.picked')].map(b=>{
+        const a=b.closest('article');
+        return a.parentElement.id+a.dataset.option;
+      })`),['W121B','W122B','W123C']);
       assert.ok(await read('document.documentElement.scrollHeight >= document.querySelector("main").offsetHeight'));
       if (layout!=='phone') {
         const sizes=await read(`[...document.querySelectorAll('#W122 .sel')].map(el=>el.offsetWidth)`);
@@ -47,7 +51,7 @@ try {
       const info=document.querySelector('#W121 .info');
       info.focus();info.click();
       const shown=!$(info.getAttribute('aria-controls')).hidden && document.activeElement===info;
-      const test=document.querySelector('#W122 .variant-C .sample-test');
+      const test=document.querySelector('#W122 .variant-B .sample-test');
       test.click();
       const manual=document.querySelector('#W123 .variant-A');
       manual.querySelector('button').click();
@@ -67,6 +71,36 @@ try {
       stay.querySelector('button').click();
       return ok && state(stay).includes('Desk speakers') && state(stay).includes('Mic off')
         && document.querySelectorAll('.info[aria-expanded=true]').length===0;
+    })()`),true);
+    assert.equal(await read(`(()=>{
+      const row=(n,letter)=>document.querySelector('#W'+n+' .variant-'+letter);
+      const press=(el,id)=>el.querySelector('[data-action='+id+']').click();
+      const status=el=>el.querySelector('[role=status]').textContent;
+      const inline=row(124,'A'), prompt=row(124,'B'), saved=row(124,'C');
+      if(inline.querySelector('input').checked || saved.querySelector('input').checked) return false;
+      inline.querySelector('input').click();
+      press(prompt,'remember');
+      press(saved,'save');
+      if(document.activeElement!==saved.querySelector('input')) return false;
+      saved.querySelector('input').click();
+      if(![inline,prompt,saved].every(el=>status(el).includes('Restore on'))) return false;
+      for (const [i,letter] of ['A','B','C'].entries()) {
+        const scope=row(125,letter);
+        if(scope.querySelectorAll('.buttons strong').length!==i) return false;
+        press(scope,'show');
+        if(scope.querySelector('.details').hidden) return false;
+      }
+      const pick=row(126,'A'), offer=row(126,'B'), fallback=row(126,'C');
+      press(pick,'choose');
+      const output=pick.querySelector('select');
+      output.selectedIndex=2;
+      output.dispatchEvent(new Event('change'));
+      press(offer,'speakers');
+      press(fallback,'silence');
+      const ok=status(pick).includes('USB headphones') && status(offer).includes('Desk speakers')
+        && status(fallback).includes('Playback paused') && [pick,offer,fallback].every(el=>status(el).includes('Mic off'));
+      $('reset').click();
+      return ok && !document.querySelector('.setup input:checked');
     })()`),true);
     console.log('PASS',width,layout,scale);
   }
