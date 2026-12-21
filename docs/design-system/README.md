@@ -486,13 +486,19 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 
 **W122 · Option B · Selected 21 December 2026.** Pair the waveform and play icons with “Test” for Microphone and Output respectively. Keep the two actions distinguishable by accessible name. Retain V12 alignment and stable sizing through state changes. The 2.1 desktop trial fits 256 px selectors and 80 px actions with the same 8 px gap. Allow wider actions or stacking for translations. Keep V13’s additional output chooser separate. [Compare test controls](quickfire/foundations.html#W122).
 
-**W123 · Option C · Selected 21 December 2026.** Restore a saved headset setup on reconnect only after explicit opt-in for that headset. Identify what changed and offer Undo to return to the preceding setup. Never start capture, unmute or override Listen only through restore or Undo. A profile is independent of the existing default microphone fallback preference. [Compare reconnect behaviour](quickfire/foundations.html#W123).
+**W123 · Option C · Selected 21 December 2026.** Restore a saved headset setup on reconnect only after explicit opt-in for that headset. Identify what changed and offer Undo to return to the preceding setup. Never start capture, unmute or override Listen only through restore or Undo. W127 covers a lost active mic. [Compare reconnect behaviour](quickfire/foundations.html#W123).
 
 **W124 · Option A · Selected 21 December 2026.** Place “Restore on reconnect” beside Output for the selected headset. Start off for each new headset. Identify the headset next to the switch and in its accessible name. Keep the V12 test and V13 chooser available independently. [Compare opt-in controls](quickfire/foundations.html#W124).
 
 **W125 · Option B · Selected 21 December 2026.** Save the input, output and mic processing preferences such as noise suppression and echo cancellation locally per headset. Keep listening levels shared. W123 applies to both restore and Undo. A saved input is a preference and never authorizes capture. [Compare saved settings](quickfire/foundations.html#W125).
 
 **W126 · Option B · Selected 21 December 2026.** When a headset disconnects during a call and Noise controls playback, stay connected and pause sound. Offer the last speakers by name in one tap if still available. Keep “Choose output” available when supported. Never send audio to speakers automatically. Where the operating system controls routing, describe the actual state and direct the user to its output picker. [Compare output recovery](quickfire/foundations.html#W126).
+
+**W127 · Option B · Selected 21 December 2026.** If the active desktop mic disconnects, enter Listen only. Replace automatic fallback, including previous opt-ins, with “Turn on [device name]” beside “Choose input”. Offer the shortcut only when the default mic is identifiable and available. Recheck that exact device on activation and respect permissions. If it changed, keep the mic off and refresh the choices. Selecting an input alone never starts capture. Retain V33 on phones. [Compare mic recovery](quickfire/foundations.html#W127).
+
+**W128 · Option B · Selected 21 December 2026.** When only an opted-in headset’s output returns, restore playback immediately, show the missing mic and offer Undo and “Choose input”. Keep the mic off even if it reconnects later. Preserve the saved input and processing while absent. Undo returns to the previous output or paused state. If that output disappeared, use W126. [Compare partial reconnects](quickfire/foundations.html#W128).
+
+**W129 · Option A · Selected 21 December 2026.** Save deliberate mic processing changes to the active headset’s local setup automatically, including during calls. Name the affected headset and offer Undo to restore both the active and saved value. Keep recovery, device loss and automatic fallback changes out of the saved setup. Only report success after saving. [Compare setup updates](quickfire/foundations.html#W129).
 
 ### Reading and sending decisions
 

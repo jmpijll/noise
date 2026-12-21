@@ -105,6 +105,9 @@ svg.sprite { position:absolute;width:0;height:0 }
   <section id="W127"></section>
   <section id="W128"></section>
   <section id="W129"></section>
+  <section id="W130"></section>
+  <section id="W131"></section>
+  <section id="W132"></section>
 </div></div>
 </main>
 <script>
@@ -152,7 +155,7 @@ function profile(letter) {
     '<button class="btn '+(letter==='B'?'primary':'')+'">'+choice[2]+'</button></div></div>';
 }
 
-const selected = {121:'B',122:'B',123:'C',124:'A',125:'B',126:'B'};
+const selected = {121:'B',122:'B',123:'C',124:'A',125:'B',126:'B',127:'B',128:'B',129:'A'};
 const action = (id, label, primary=false) =>
   '<button class="btn'+(primary?' primary':'')+'" data-action="'+id+'">'+label+'</button>';
 function setupRow(symbol, title, detail, actions) {
@@ -204,7 +207,40 @@ function updateSetup(letter) {
   }[letter];
   return setupRow('mic','Noise suppression · Strong',detail,buttons);
 }
+function secondHeadset(letter) {
+  if(letter==='A') return setupRow('head','Desk headset','Playing · Mic off',action('outputs','Choose output'));
+  if(letter==='B') return setupRow('head','Studio headset connected','Still using Desk headset · Mic off',
+    action('keepDesk','Stay')+action('useStudio','Switch to Studio',true));
+  return setupRow('head','Studio headset restored','Switched from Desk headset · Mic off',action('keepDesk','Undo'));
+}
+function uncertainMatch(letter) {
+  if(letter==='A') return setupRow('head','New Studio headset','Restore off · Mic off',action('newSetup','Set up'));
+  if(letter==='B') return setupRow('head','Same Studio headset?','Only the name matches. Replace the saved device?',
+    action('separate','Keep separate')+action('replace','Same headset',true));
+  return setupRow('head','New Studio headset','Copy mic settings from the saved Studio headset?',
+    action('separate','Start fresh')+action('copy','Copy settings',true));
+}
+const savedNames=['Studio headset','Travel earbuds'];
+function savedRow(name) {
+  return setupRow('head',name,'Disconnected',action('forget','Forget'));
+}
+function savedSetups(letter) {
+  const rows=savedNames.map(savedRow).join('');
+  if(letter==='A') return rows;
+  if(letter==='B') return setupRow('head','Saved setups','On this device',action('show','Manage'))+
+    '<div class="details" hidden>'+rows+'</div>';
+  return setupRow('head','Saved setups','Disconnected',
+    '<select aria-label="Saved setup">'+savedNames.map(name=>'<option>'+name+'</option>').join('')+'</select>'+
+    action('forget','Forget'));
+}
 function wireSetup(card) {
+  for(const button of card.querySelectorAll('[data-action=forget]')) {
+    const row=button.closest('.row');
+    const picker=row.querySelector('select');
+    const label=()=>button.setAttribute('aria-label','Forget '+(picker?.value||row.querySelector('b').textContent));
+    label();
+    if(picker) picker.onchange=label;
+  }
   const status=card.querySelector('[role=status]');
   const controls=card.querySelector('.buttons');
   const button=card.querySelector('button');
@@ -230,6 +266,29 @@ function wireSetup(card) {
     const target=e.target.closest('button');
     if(!target) return;
     switch(target.dataset.action) {
+      case 'outputs': finish('Choose output','Mic off','head',action('keepDesk','Desk headset')+action('useStudio','Studio headset')); break;
+      case 'keepDesk': finish('Desk headset','Playing · Mic off','head',action('outputs','Choose output')); break;
+      case 'useStudio': finish('Studio headset','Playing · Mic off','head',action('keepDesk','Undo')); break;
+      case 'newSetup':
+      case 'separate': finish('New Studio headset','Standard · Restore off · Mic off','head'); break;
+      case 'replace': finish('Studio headset linked','Saved setup restored · Mic off','head',action('separate','Undo')); break;
+      case 'copy': finish('Settings copied','Strong · Restore off · Mic off','head',action('separate','Undo')); break;
+      case 'forget': {
+        const row=target.closest('.row');
+        const picker=row.querySelector('select');
+        const name=picker?.value||row.querySelector('b').textContent;
+        const notice=document.createElement('div');
+        notice.innerHTML=setupRow('head',name+' forgotten','Current audio unchanged',action('recover','Undo'));
+        row.replaceWith(notice);
+        const undo=notice.querySelector('button');
+        undo.setAttribute('aria-label','Undo forgetting '+name);
+        undo.focus();
+        undo.onclick=()=>{
+          notice.replaceWith(row);
+          target.focus();
+        };
+        break;
+      }
       case 'input': {
         const field=document.createElement('select');
         field.setAttribute('aria-label','Microphone');
@@ -313,7 +372,19 @@ const cases = [
   [129,'How should changes update a saved headset?', 'You changed noise suppression from Standard to Strong in a call. Strong is already active.',updateSetup,
    ['Save with Undo','No extra step. Temporary changes can stick.'],
    ['Save manually','Safe to experiment. Easy to forget to save.'],
-   ['Ask each time','Explicit choice for each change. Interrupts adjustments.']]
+   ['Ask each time','Explicit choice for each change. Interrupts adjustments.']],
+  [130,'What if a second saved headset reconnects?', 'Both headsets have restore enabled. You are listening on Desk headset when Studio reconnects. Your mic stays off.',secondHeadset,
+   ['Keep the current headset','No interruption. Switch from the output picker.'],
+   ['Offer a switch','One tap to move playback. Adds a prompt when both are available.'],
+   ['Switch automatically','Immediate handoff. Sound may move to an unworn headset.']],
+  [131,'What if only the device name matches?', 'You selected a headset with a new device ID. Noise cannot tell whether you replaced it. A name alone never triggers restore.',uncertainMatch,
+   ['Start fresh','Keep the old setup. Configure the new device manually.'],
+   ['Ask if it is the same headset','Confirm once to move the saved setup and restore preference.'],
+   ['Copy mic settings only','Keep two independent setups. Enable restore again separately.']],
+  [132,'Where should disconnected setups live?', 'You have two saved devices offline. Forget removes the local setup with Undo and leaves current audio alone.',savedSetups,
+   ['Always visible','One tap to forget. Every saved device takes a row.'],
+   ['Expand Saved setups','One extra tap keeps Voice &amp; audio short.'],
+   ['Choose one at a time','Compact even with many devices. Harder to compare.']]
 ];
 
 function render() {

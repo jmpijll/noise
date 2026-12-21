@@ -22,15 +22,15 @@ try {
           const {x,y,width,height}=el.getBoundingClientRect();
           return { id:a.parentElement.id+a.dataset.option, x:x+scrollX,y:y+scrollY,width,height,
             clipped:[...el.querySelectorAll('.card,.row,.ctl,.btn,.seg2')].some(n=>n.scrollWidth>n.clientWidth+1),
-            phoneSmall:[...el.querySelectorAll('.btn,select')].some(n=>n.offsetHeight<44||n.offsetWidth<44),
+            phoneSmall:[...el.querySelectorAll('.btn,select')].some(n=>!n.closest('[hidden]') && (n.offsetHeight<44||n.offsetWidth<44)),
             caption:el.querySelector('.caption').offsetHeight };
         });
       })()`);
-      assert.equal(frames.length,27);
+      assert.equal(frames.length,36);
       assert.deepEqual(await read(`[...document.querySelectorAll('.picked')].map(b=>{
         const a=b.closest('article');
         return a.parentElement.id+a.dataset.option;
-      })`),['W121B','W122B','W123C','W124A','W125B','W126B']);
+      })`),['W121B','W122B','W123C','W124A','W125B','W126B','W127B','W128B','W129A']);
       assert.ok(await read('document.documentElement.scrollHeight >= document.querySelector("main").offsetHeight'));
       if (layout!=='phone') {
         const sizes=await read(`[...document.querySelectorAll('#W122 .sel')].map(el=>el.offsetWidth)`);
@@ -135,6 +135,43 @@ try {
       $('reset').click();
       return ok && status(row(127,'B')).includes('Mic off') &&
         status(row(128,'B')).includes('restored') && status(row(129,'A')).includes('Strong');
+    })()`),true);
+    assert.equal(await read(`(()=>{
+      const row=(n,letter)=>document.querySelector('#W'+n+' .variant-'+letter);
+      const press=(el,id)=>el.querySelector('[data-action='+id+']').click();
+      const status=el=>el.querySelector('[role=status]').textContent;
+      for (const letter of 'ABC') {
+        const pair=row(130,letter);
+        if(letter==='A') press(pair,'outputs');
+        if(letter!=='C') press(pair,'useStudio');
+        if(!status(pair).includes('Studio headset') || !status(pair).includes('Mic off')) return false;
+        press(pair,'keepDesk');
+        if(!status(pair).includes('Desk headset') || !status(pair).includes('Mic off')) return false;
+        const match=row(131,letter);
+        press(match,{A:'newSetup',B:'replace',C:'copy'}[letter]);
+        if(!status(match).includes('Mic off') || !status(match).includes({A:'Standard',B:'linked',C:'Strong'}[letter])) return false;
+        const saved=row(132,letter);
+        if(letter==='B') {
+          press(saved,'show');
+          if(saved.querySelector('.details').hidden) return false;
+          if([...saved.querySelectorAll('.row')].some(n=>n.scrollWidth>n.clientWidth+1)) return false;
+          if(document.body.dataset.layout==='phone' &&
+             [...saved.querySelectorAll('button')].some(n=>n.offsetHeight<44||n.offsetWidth<44)) return false;
+        }
+        const picker=saved.querySelector('select');
+        if(picker) {
+          picker.selectedIndex=1;
+          picker.dispatchEvent(new Event('change'));
+        }
+        const forget=saved.querySelector('[aria-label="Forget Travel earbuds"]');
+        forget.click();
+        if(!saved.textContent.includes('Travel earbuds forgotten') ||
+           document.activeElement.dataset.action!=='recover') return false;
+        press(saved,'recover');
+        if(document.activeElement!==forget || (picker && picker.value!=='Travel earbuds')) return false;
+      }
+      $('reset').click();
+      return row(132,'B').querySelector('.details').hidden && row(132,'C').querySelector('select').selectedIndex===0;
     })()`),true);
     console.log('PASS',width,layout,scale);
   }
