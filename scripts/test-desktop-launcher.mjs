@@ -391,6 +391,77 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
     assert.equal(await ev("document.getElementById('id-print').textContent"), 'No Noise ID on this PC yet.');
     assert.equal(await ev("document.getElementById('id-restore').disabled"), false);
 
+    // Damaged local ID: never claims absent, disables backup, uses existing
+    // replace confirmation flow, keeps safe choice focused, and reports copy kept.
+    await ev("state.noiseId = { present: true, damaged: true }; dispatchEvent(new CustomEvent('noise-desktop-servers'))");
+    await waitFor('damaged id', "document.getElementById('id-print').textContent.includes('damaged')");
+    assert.equal(await ev("document.getElementById('id-backup').disabled"), true);
+    assert.equal(await ev("document.getElementById('id-restore').disabled"), false);
+    assert.doesNotMatch(await ev("document.getElementById('id-print').textContent"), /No Noise ID on this PC yet/);
+    await fits();
+    await ev(`calls.length = 0;
+      replies.choose = [{ status: 'chosen', token: 'td1', fileName: 'recovery.noiseid' }, { status: 'chosen', token: 'td2', fileName: 'recovery.noiseid' }];
+      replies.restore = [
+        { status: 'replace-required', current: 'Damaged file', currentDamaged: true, incoming: '0123 4567 89AB' },
+        { status: 'replace-required', current: 'Damaged file', currentDamaged: true, incoming: '0123 4567 89AB' },
+        { status: 'restored', fingerprint: '0123 4567 89AB', preservedDamaged: true },
+      ];
+      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+    await waitFor('unlock damaged', "document.querySelector('[data-step=unlock]:not([hidden])')");
+    await type(SECRET);
+    await press('Enter', 13);
+    await waitFor('replace damaged', "document.querySelector('[data-step=replace]:not([hidden])')");
+    assert.equal(await focused(), 'id-keep', 'safe choice still focused first for damaged replace');
+    assert.match(await ev("document.getElementById('id-desc-replace').textContent"), /damaged.*copy of the damaged file will be kept/i);
+    assert.equal(await ev("document.getElementById('id-current').textContent + ' / ' + document.getElementById('id-incoming').textContent"), 'Damaged file / 0123 4567 89AB');
+    assert.equal(await ev("document.getElementById('id-current').classList.contains('id-print')"), false);
+    await fits();
+    await press('Enter', 13);
+    await waitFor('damaged keep cancelled', "!document.querySelector('.id-dialog').open && document.activeElement.id === 'id-restore'");
+    assert.deepEqual(await of('cancelNoiseIdRestore'), [['cancelNoiseIdRestore', 'td1']]);
+    // Confirming damaged replacement installs backup and restores normal state.
+    await ev("calls.length = 0; document.getElementById('id-restore').click(); document.getElementById('id-choose').click()");
+    await waitFor('unlock damaged 2', "document.querySelector('[data-step=unlock]:not([hidden])')");
+    await type(SECRET);
+    await press('Enter', 13);
+    await waitFor('replace damaged 2', "document.querySelector('[data-step=replace]:not([hidden])')");
+    await ev("calls.length = 0; state.noiseId = { present: true, fingerprint: '0123 4567 89AB' }; document.getElementById('id-replace').click()");
+    await waitFor('restored damaged', "!document.querySelector('.id-dialog').open");
+    assert.deepEqual((await of('restoreNoiseId')).map(c => c[1]), [{ token: 'td2', passphrase: SECRET, replace: true }]);
+    assert.deepEqual(await of('cancelNoiseIdRestore'), []);
+    await waitFor('recovered state', "!document.getElementById('id-backup').disabled");
+    assert.equal(await ev("document.getElementById('id-note').textContent"), 'Noise ID restored: 0123 4567 89AB. A copy of the damaged file was kept.');
+    assert.equal(await ev("document.getElementById('id-print').textContent"), 'On this PC: 0123 4567 89AB');
+    // Subsequent normal replace restores normal description and monospace styling.
+    await ev(`calls.length = 0;
+      replies.choose = [{ status: 'chosen', token: 'tn1', fileName: 'other.noiseid' }];
+      replies.restore = [{ status: 'replace-required', current: '0123 4567 89AB', incoming: 'FACE B00C 1234' }];
+      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+    await waitFor('unlock normal after damaged', "document.querySelector('[data-step=unlock]:not([hidden])')");
+    await type(SECRET);
+    await press('Enter', 13);
+    await waitFor('replace normal after damaged', "document.querySelector('[data-step=replace]:not([hidden])')");
+    assert.match(await ev("document.getElementById('id-desc-replace').textContent"), /Replacing the current Noise ID removes it from this PC/);
+    assert.equal(await ev("document.getElementById('id-current').classList.contains('id-print')"), true);
+    await press('Escape', 27);
+    await waitFor('closed normal replace', "!document.querySelector('.id-dialog').open");
+
+    // Unreadable local ID (unrelated IO error): neither absent nor damaged; restore shows error.
+    await ev("state.noiseId = { present: true, unreadable: true }; dispatchEvent(new CustomEvent('noise-desktop-servers'))");
+    await waitFor('unreadable id', "document.getElementById('id-print').textContent === 'Could not read the Noise ID on this PC.'");
+    assert.equal(await ev("document.getElementById('id-backup').disabled"), true);
+    assert.equal(await ev("document.getElementById('id-restore').disabled"), false);
+    await ev(`replies.choose = [{ status: 'chosen', token: 'tu1', fileName: 'b.noiseid' }];
+      replies.restore = [() => Promise.reject(new Error('Could not read the local Noise ID file.'))];
+      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+    await waitFor('unlock unreadable', "document.querySelector('[data-step=unlock]:not([hidden])')");
+    await type(SECRET);
+    await press('Enter', 13);
+    await waitFor('unreadable error', "document.getElementById('id-error').textContent === 'Could not read the local Noise ID file.'");
+    assert.equal(await step(), 'unlock');
+    await press('Escape', 27);
+    await waitFor('closed unreadable', "!document.querySelector('.id-dialog').open");
+
     // Escape in the dialog never switches servers, with servers open.
     await ev(`state.servers = [{ url: 'https://alpha.example/client/', name: 'Alpha' }];
       state.openServers = [{ url: 'https://alpha.example/client/' }]; dispatchEvent(new CustomEvent('noise-desktop-servers'))`);

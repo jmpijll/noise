@@ -82,6 +82,13 @@ pub const PROPOSAL_TTL_SECS: i64 = 7 * 86_400;
 pub const MAX_ORIGIN_BYTES: usize = 256;
 /// Maximum JS-safe integer accepted for `epoch` and channel IDs.
 pub const MAX_SAFE_INTEGER: i64 = (1i64 << 53) - 1;
+
+/// A new signature may catch up with independent hosts, but one request must
+/// never consume the entire revision space. This allows over 17 years of ten
+/// changes a day. Already co-signed agreements can still sync across any gap.
+pub fn plausible_route_epoch(last: i64, requested: i64) -> bool {
+    requested <= last.saturating_add(65_536)
+}
 /// Default per-member mutating `cross_dm` rate limit: 30 writes per 60 seconds.
 pub const DEFAULT_RATE_LIMIT_MAX: usize = 30;
 pub const DEFAULT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -1847,6 +1854,9 @@ pub fn propose_route_at(
     if epoch <= last_epoch {
         return deny(Denied::Conflict("stale_route_epoch"));
     }
+    if !plausible_route_epoch(last_epoch, epoch) {
+        return deny(Denied::InvalidInput("epoch"));
+    }
     verify_route_signature(
         &actor_key,
         &pair_id,
@@ -2004,6 +2014,9 @@ pub fn accept_route_at(
     let last_epoch = effective_last_epoch(&tx, channel_id, Some(&pair_id))?;
     if epoch <= last_epoch {
         return deny(Denied::Conflict("stale_route_epoch"));
+    }
+    if !plausible_route_epoch(last_epoch, epoch) {
+        return deny(Denied::InvalidInput("epoch"));
     }
 
     verify_route_signature(

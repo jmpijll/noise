@@ -62,6 +62,8 @@ const KEY_ENTROPY: &[u8] = b"noise/desktop/identity-key/v1";
 const ORIGIN_ENTROPY_PREFIX: &[u8] = b"noise/desktop/identity-origin/v1\0";
 /// Dedicated DPAPI entropy for key-wide DM route epoch anti-equivocation log.
 const ROUTE_EPOCHS_ENTROPY: &[u8] = b"noise/desktop/identity-routes/v1";
+/// Dedicated DPAPI entropy for the key-wide server pin -> origin owner log.
+const PIN_OWNERS_ENTROPY: &[u8] = b"noise/desktop/identity-pin-owners/v1";
 
 const MAX_LABEL_CHARS: usize = 80;
 const MAX_CHALLENGE_FUTURE_SECS: i64 = 3600;
@@ -303,6 +305,22 @@ struct RouteEpochLog {
     routes: Vec<SignedRouteRecord>,
 }
 
+/// Key-wide DPAPI-sealed record of which normalized origin holds the local
+/// link for each server pin. A pin is a host's identity; a second origin that
+/// presents the same pin (from its own page's session) must not borrow the
+/// link, the home identity or DM routes of the origin that holds it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PinOwnerLog {
+    #[serde(default)]
+    owners: Vec<PinOwner>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PinOwner {
+    server_pin: String,
+    origin: String,
+}
+
 /// Structured confirmation prompt rendered into the native Win32 dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfirmationPrompt {
@@ -322,6 +340,10 @@ fn key_file(dir: &Path) -> PathBuf {
 
 fn route_epochs_file(dir: &Path) -> PathBuf {
     dir.join("route_epochs.bin")
+}
+
+fn pin_owners_file(dir: &Path) -> PathBuf {
+    dir.join("pin_owners.bin")
 }
 
 fn origins_dir(dir: &Path) -> PathBuf {
@@ -619,12 +641,121 @@ pub fn ensure_local_key_for_backup_in(dir: &Path) -> Result<LocalKeyExport, Iden
     Ok(exp)
 }
 
+/// Inspection result for the local Noise ID file (`default.bin`).
+///
+/// Distinguishes a missing file (`Absent`), a valid DPAPI-sealed Ed25519 key
+/// (`Present`), and a readable regular file whose DPAPI envelope or PKCS#8
+/// payload is damaged (`Damaged`), while keeping unrelated filesystem I/O
+/// errors as `Err`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalIdentityState {
+    Absent,
+    Present(LocalIdentityInfo),
+    Damaged { digest: [u8; 32] },
+}
+
+enum LoadedKeyState {
+    Absent,
+    Present(LocalKeyExport),
+    Damaged(Vec<u8>),
+}
+
+fn load_key_state_in(dir: &Path) -> Result<LoadedKeyState, IdentityError> {
+    let path = key_file(dir);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LoadedKeyState::Absent),
+        Err(_) => {
+            return Err(IdentityError::Storage(
+                "Could not read the local Noise ID file.".to_owned(),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(IdentityError::Storage(
+            "Could not read the local Noise ID file.".to_owned(),
+        ));
+    }
+    let sealed = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LoadedKeyState::Absent),
+        Err(_) => {
+            return Err(IdentityError::Storage(
+                "Could not read the local Noise ID file.".to_owned(),
+            ));
+        }
+    };
+    match dpapi_open(KEY_ENTROPY, &sealed).and_then(parse_keypair_and_meta) {
+        Ok((_, export)) => Ok(LoadedKeyState::Present(export)),
+        Err(_) => Ok(LoadedKeyState::Damaged(sealed)),
+    }
+}
+
+/// Inspect the local Noise ID file without creating or modifying it.
+pub fn inspect_local_identity() -> Result<LocalIdentityState, IdentityError> {
+    inspect_local_identity_in(&default_identity_dir())
+}
+
+pub fn inspect_local_identity_in(dir: &Path) -> Result<LocalIdentityState, IdentityError> {
+    match load_key_state_in(dir)? {
+        LoadedKeyState::Absent => Ok(LocalIdentityState::Absent),
+        LoadedKeyState::Present(exp) => Ok(LocalIdentityState::Present(info_from_export(&exp))),
+        LoadedKeyState::Damaged(bytes) => {
+            let h = digest(&SHA256, &bytes);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(h.as_ref());
+            Ok(LocalIdentityState::Damaged { digest: out })
+        }
+    }
+}
+
+fn preserve_damaged_key_noclobber(dir: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+    fs::create_dir_all(dir)
+        .map_err(|_| IdentityError::Storage("Could not create Noise ID storage directory.".to_owned()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|_| IdentityError::Storage("Could not preserve damaged Noise ID file.".to_owned()))?;
+    temp.write_all(bytes)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|_| IdentityError::Storage("Could not write damaged Noise ID copy.".to_owned()))?;
+    let stamp = now_secs().max(0);
+    for n in 0..100u32 {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let dest = dir.join(format!("default.bin.damaged-{stamp}{suffix}"));
+        match temp.persist_noclobber(&dest) {
+            Ok(_) => {
+                if fs::read(&dest).is_ok_and(|b| b == bytes) {
+                    return Ok(());
+                }
+                return Err(IdentityError::Storage(
+                    "Could not verify damaged Noise ID copy.".to_owned(),
+                ));
+            }
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temp = e.file;
+            }
+            Err(_) => {
+                return Err(IdentityError::Storage(
+                    "Could not preserve damaged Noise ID file.".to_owned(),
+                ));
+            }
+        }
+    }
+    Err(IdentityError::Storage(
+        "Could not preserve damaged Noise ID file.".to_owned(),
+    ))
+}
+
 /// Import a validated Ed25519 PKCS#8 v2 key from a decrypted launcher backup.
 ///
-/// Never clobbers an existing different key when `mode` is
+/// Never clobbers an existing or damaged local key when `mode` is
 /// [`ImportMode::OnlyIfMissing`]. When [`ImportMode::ReplaceExisting`] replaces
-/// a different fingerprint, clears stale per-origin opt-in records so servers
-/// ask for fresh confirmation.
+/// a different fingerprint or a damaged `default.bin` (after preserving the
+/// damaged bytes via a nonclobbering copy), clears stale per-origin opt-in
+/// records and route epochs so servers ask for fresh confirmation.
 pub fn import_local_key(pkcs8: &[u8], mode: ImportMode) -> Result<LocalIdentityInfo, IdentityError> {
     import_local_key_in(&default_identity_dir(), pkcs8, mode)
 }
@@ -639,45 +770,74 @@ pub fn import_local_key_in(
     let incoming_info = info_from_export(&incoming);
     let sealed = dpapi_seal(KEY_ENTROPY, incoming.pkcs8.as_slice())?;
 
-    if let Some((_, existing)) = load_existing_key_in(dir)? {
-        if existing.fingerprint == incoming.fingerprint {
-            return Ok(incoming_info);
+    match load_key_state_in(dir)? {
+        LoadedKeyState::Present(existing) => {
+            if existing.fingerprint == incoming.fingerprint {
+                return Ok(incoming_info);
+            }
+            match mode {
+                ImportMode::OnlyIfMissing => {
+                    return Err(IdentityError::AlreadyExists {
+                        existing_fingerprint: existing.fingerprint,
+                    });
+                }
+                ImportMode::ReplaceExisting => {
+                    write_key_atomic_replace(dir, &sealed)?;
+                    clear_all_origin_bindings_in(dir);
+                    return Ok(incoming_info);
+                }
+            }
         }
-        match mode {
+        LoadedKeyState::Damaged(damaged_bytes) => match mode {
             ImportMode::OnlyIfMissing => {
-                return Err(IdentityError::AlreadyExists {
-                    existing_fingerprint: existing.fingerprint,
-                });
+                return Err(IdentityError::Storage(
+                    "The local Noise ID file is damaged and could not be read.".to_owned(),
+                ));
             }
             ImportMode::ReplaceExisting => {
+                preserve_damaged_key_noclobber(dir, &damaged_bytes)?;
                 write_key_atomic_replace(dir, &sealed)?;
                 clear_all_origin_bindings_in(dir);
                 return Ok(incoming_info);
             }
-        }
+        },
+        LoadedKeyState::Absent => {}
     }
 
     if write_key_noclobber(dir, &sealed)? {
         Ok(incoming_info)
     } else {
         // Race with concurrent creation: re-evaluate against what won.
-        let Some((_, existing)) = load_existing_key_in(dir)? else {
-            return Err(IdentityError::Storage(
-                "Noise ID could not be verified after import.".to_owned(),
-            ));
-        };
-        if existing.fingerprint == incoming.fingerprint {
-            return Ok(incoming_info);
-        }
-        match mode {
-            ImportMode::OnlyIfMissing => Err(IdentityError::AlreadyExists {
-                existing_fingerprint: existing.fingerprint,
-            }),
-            ImportMode::ReplaceExisting => {
-                write_key_atomic_replace(dir, &sealed)?;
-                clear_all_origin_bindings_in(dir);
-                Ok(incoming_info)
+        match load_key_state_in(dir)? {
+            LoadedKeyState::Present(existing) => {
+                if existing.fingerprint == incoming.fingerprint {
+                    return Ok(incoming_info);
+                }
+                match mode {
+                    ImportMode::OnlyIfMissing => Err(IdentityError::AlreadyExists {
+                        existing_fingerprint: existing.fingerprint,
+                    }),
+                    ImportMode::ReplaceExisting => {
+                        write_key_atomic_replace(dir, &sealed)?;
+                        clear_all_origin_bindings_in(dir);
+                        Ok(incoming_info)
+                    }
+                }
             }
+            LoadedKeyState::Damaged(damaged_bytes) => match mode {
+                ImportMode::OnlyIfMissing => Err(IdentityError::Storage(
+                    "The local Noise ID file is damaged and could not be read.".to_owned(),
+                )),
+                ImportMode::ReplaceExisting => {
+                    preserve_damaged_key_noclobber(dir, &damaged_bytes)?;
+                    write_key_atomic_replace(dir, &sealed)?;
+                    clear_all_origin_bindings_in(dir);
+                    Ok(incoming_info)
+                }
+            },
+            LoadedKeyState::Absent => Err(IdentityError::Storage(
+                "Noise ID could not be verified after import.".to_owned(),
+            )),
         }
     }
 }
@@ -732,6 +892,14 @@ pub fn clear_origin_binding_in(dir: &Path, normalized_origin: &str) {
     if state.binding.take().is_some() {
         let _ = save_origin_state_in(dir, normalized_origin, &state);
     }
+    release_pin_owner_in(dir, normalized_origin);
+}
+
+/// The page stored a session whose pin differs from the one it had: drop any
+/// staged (uncommitted) link for that origin. A committed link stays on disk
+/// but is inert until the person approves a relink in the native dialog.
+pub fn session_pin_changed(normalized_origin: &str) {
+    clear_pending_bind_for_origin(&default_identity_dir(), normalized_origin);
 }
 
 /// Clear all per-origin opt-in bindings and route epoch history after a key
@@ -739,6 +907,7 @@ pub fn clear_origin_binding_in(dir: &Path, normalized_origin: &str) {
 fn clear_all_origin_bindings_in(dir: &Path) {
     clear_pending_binds_in(dir);
     let _ = fs::remove_file(route_epochs_file(dir));
+    let _ = fs::remove_file(pin_owners_file(dir));
     let odir = origins_dir(dir);
     let Ok(entries) = fs::read_dir(&odir) else {
         return;
@@ -748,15 +917,17 @@ fn clear_all_origin_bindings_in(dir: &Path) {
     }
 }
 
-fn load_route_epochs_in(dir: &Path) -> RouteEpochLog {
-    let path = route_epochs_file(dir);
-    let Ok(sealed) = fs::read(&path) else {
-        return RouteEpochLog::default();
+fn load_route_epochs_in(dir: &Path) -> Result<RouteEpochLog, &'static str> {
+    // A missing log is normal at first use. Never overwrite an unreadable
+    // record with an empty history and sign a previously used revision.
+    const UNREADABLE: &str = "Could not read Noise ID route history.";
+    let sealed = match fs::read(route_epochs_file(dir)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RouteEpochLog::default()),
+        Err(_) => return Err(UNREADABLE),
     };
-    let Ok(plain) = dpapi_open(ROUTE_EPOCHS_ENTROPY, &sealed) else {
-        return RouteEpochLog::default();
-    };
-    serde_json::from_slice(plain.as_slice()).unwrap_or_default()
+    let plain = dpapi_open(ROUTE_EPOCHS_ENTROPY, &sealed).map_err(|_| UNREADABLE)?;
+    serde_json::from_slice(plain.as_slice()).map_err(|_| UNREADABLE)
 }
 
 fn save_route_epochs_in(dir: &Path, log: &RouteEpochLog) -> Result<(), IdentityError> {
@@ -775,6 +946,90 @@ fn save_route_epochs_in(dir: &Path, log: &RouteEpochLog) -> Result<(), IdentityE
     temp.persist(route_epochs_file(dir))
         .map_err(|_| IdentityError::Storage("Could not persist route epoch log.".to_owned()))?;
     Ok(())
+}
+
+// ------------------------------------------------------------------ pin owners --
+
+/// Refusal when a page's session names a pin another origin holds the link for.
+const PIN_HELD_ELSEWHERE: &str =
+    "This server's pin is linked to another server address on this PC. Remove that server first.";
+
+fn load_pin_owners_in(dir: &Path) -> Result<PinOwnerLog, &'static str> {
+    const UNREADABLE: &str = "Could not read Noise ID server links.";
+    let sealed = match fs::read(pin_owners_file(dir)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PinOwnerLog::default()),
+        Err(_) => return Err(UNREADABLE),
+    };
+    let plain = dpapi_open(PIN_OWNERS_ENTROPY, &sealed).map_err(|_| UNREADABLE)?;
+    serde_json::from_slice(plain.as_slice()).map_err(|_| UNREADABLE)
+}
+
+fn save_pin_owners_in(dir: &Path, log: &PinOwnerLog) -> Result<(), IdentityError> {
+    fs::create_dir_all(dir)
+        .map_err(|_| IdentityError::Storage("Could not create Noise ID directory.".to_owned()))?;
+    let json_bytes = SecretBytes::new(
+        serde_json::to_vec(log)
+            .map_err(|_| IdentityError::Storage("Could not serialize pin owner log.".to_owned()))?,
+    );
+    let sealed = dpapi_seal(PIN_OWNERS_ENTROPY, json_bytes.as_slice())?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|_| IdentityError::Storage("Could not stage pin owner log.".to_owned()))?;
+    temp.write_all(&sealed)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|_| IdentityError::Storage("Could not write pin owner log.".to_owned()))?;
+    temp.persist(pin_owners_file(dir))
+        .map_err(|_| IdentityError::Storage("Could not persist pin owner log.".to_owned()))?;
+    Ok(())
+}
+
+/// `Err` when `pin_hex` (canonical) is held by an origin other than `origin`.
+fn check_pin_owner_in(dir: &Path, pin_hex: &str, origin: &str) -> Result<(), &'static str> {
+    let log = load_pin_owners_in(dir)?;
+    if log
+        .owners
+        .iter()
+        .any(|o| o.server_pin == pin_hex && o.origin != origin)
+    {
+        return Err(PIN_HELD_ELSEWHERE);
+    }
+    Ok(())
+}
+
+/// Record `origin` as the holder of `pin_hex`, replacing any pin it held
+/// before. Refused (nothing written) when another origin holds `pin_hex`.
+fn claim_pin_owner_in(dir: &Path, pin_hex: &str, origin: &str) -> Result<(), &'static str> {
+    let mut log = load_pin_owners_in(dir)?;
+    if log
+        .owners
+        .iter()
+        .any(|o| o.server_pin == pin_hex && o.origin != origin)
+    {
+        return Err(PIN_HELD_ELSEWHERE);
+    }
+    if log
+        .owners
+        .iter()
+        .any(|o| o.server_pin == pin_hex && o.origin == origin)
+        && log.owners.iter().filter(|o| o.origin == origin).count() == 1
+    {
+        return Ok(());
+    }
+    log.owners.retain(|o| o.origin != origin);
+    log.owners.push(PinOwner {
+        server_pin: pin_hex.to_owned(),
+        origin: origin.to_owned(),
+    });
+    save_pin_owners_in(dir, &log).map_err(|_| "Could not save Noise ID server link.")
+}
+
+fn release_pin_owner_in(dir: &Path, origin: &str) {
+    let Ok(mut log) = load_pin_owners_in(dir) else { return };
+    let before = log.owners.len();
+    log.owners.retain(|o| o.origin != origin);
+    if log.owners.len() != before {
+        let _ = save_pin_owners_in(dir, &log);
+    }
 }
 
 // ------------------------------------------------------------------ stored session pin --
@@ -1072,6 +1327,12 @@ where
     if local.fingerprint != binding.fingerprint || local.public_key != binding.public_key {
         return Ok(unbound());
     }
+    // A pin held by another origin is not this origin's (fail closed); a
+    // link made before the owner log existed is recorded on first use.
+    let bound_pin_hex = crate::invite::format_pin(&bound_pin);
+    if claim_pin_owner_in(dir, &bound_pin_hex, &origin).is_err() {
+        return Ok(unbound());
+    }
 
     Ok(json!({
         "available": true,
@@ -1190,6 +1451,20 @@ where
         }
         replacing_member = Some(existing.member_id);
     }
+    // The session pin is the page's claim, not proof: a committed link made
+    // under another pin is never moved silently. Relinking it is allowed only
+    // through the native dialog below, which names both pins (default No).
+    let previous_pin_hex = state
+        .binding
+        .as_ref()
+        .filter(|existing| {
+            !crate::invite::parse_pin(&existing.server_pin)
+                .is_ok_and(|p| bool::from(p.ct_eq(&stored_pin)))
+        })
+        .map(|existing| existing.server_pin.clone());
+    // Another origin may not borrow a pin (and with it the home identity)
+    // that a different server address holds the link for on this PC.
+    check_pin_owner_in(dir, &canonical_pin_hex, &origin)?;
 
     // Load an existing key or generate a candidate key IN MEMORY ONLY so
     // cancelling (or navigating away during) the first link dialog never leaves
@@ -1205,7 +1480,7 @@ where
         }
     };
 
-    let prompt = build_bind_prompt(
+    let mut prompt = build_bind_prompt(
         &origin,
         ctx.server_name,
         &canonical_pin_hex,
@@ -1214,6 +1489,17 @@ where
         &export.fingerprint,
         replacing_member,
     );
+    if let Some(previous) = &previous_pin_hex {
+        prompt.title = "Server pin changed. Relink Noise ID?".to_owned();
+        prompt.body = format!(
+            "WARNING: this server's pin is not the one your Noise ID was linked to.\n\n\
+             Linked pin:\n{}\n\n\
+             Continue only if the server's owner told you its identity changed. \
+             Otherwise choose No: the old link stays inactive.\n\n{}",
+            format_fingerprint_grouped(previous),
+            prompt.body,
+        );
+    }
     if !confirm(&prompt) {
         return Err("Cancelled");
     }
@@ -1284,6 +1570,7 @@ where
         );
     } else {
         clear_pending_bind_for_origin(dir, &origin);
+        claim_pin_owner_in(dir, &canonical_pin_hex, &origin)?;
         state.binding = Some(OriginBinding {
             server_pin: canonical_pin_hex.clone(),
             member_id,
@@ -1400,6 +1687,9 @@ where
         return Err("Local Noise ID changed before link completed.");
     }
 
+    // Re-checked at commit: another origin may have linked this pin while the
+    // host was answering.
+    claim_pin_owner_in(dir, &canonical_pin_hex, &origin)?;
     let mut state = load_origin_state_in(dir, &origin);
     state.binding = Some(OriginBinding {
         server_pin: canonical_pin_hex.clone(),
@@ -1478,6 +1768,11 @@ where
     if binding.member_id != member_id {
         return Err("Wrong account for this server's Noise ID binding.");
     }
+    // Never sign a DM home for a pin whose link another origin holds (fail
+    // closed); a link made before the owner log existed is recorded here.
+    if claim_pin_owner_in(dir, &crate::invite::format_pin(&bound_pin), &origin).is_err() {
+        return Err("Noise ID is not linked to this server.");
+    }
 
     // Own server only: canonicalServerPin MUST equal this origin's stored pin.
     let canonical_pin_str = payload
@@ -1541,7 +1836,7 @@ where
     //   channel) or a lower epoch advances cleanly to `max_epoch + 1` (guarded
     //   against `MAX_SAFE_INTEGER` overflow) so cross-server switches never
     //   deadlock while never equivocating on any used epoch.
-    let mut route_log = load_route_epochs_in(dir);
+    let mut route_log = load_route_epochs_in(dir)?;
     let prev_record = route_log
         .routes
         .iter()
@@ -1549,6 +1844,10 @@ where
         .filter(|r| r.pair_id == pair_id_hex)
         .max_by_key(|r| r.max_epoch)
         .cloned();
+    let last_epoch = prev_record.as_ref().map_or(0, |prev| prev.max_epoch);
+    if !cross_dm::plausible_route_epoch(last_epoch, requested_epoch) {
+        return Err("Route epoch too far ahead");
+    }
     let effective_epoch = match prev_record {
         None => requested_epoch,
         Some(prev) => {
@@ -1742,6 +2041,184 @@ mod tests {
         let b64 = cross_dm::encode_b64(&pubkey);
         let fp = cross_dm::identity_fingerprint_hex(&pubkey);
         (pair, pubkey, b64, fp)
+    }
+
+    fn bind_req(challenge: u8, pin_byte: u8, member_id: i64) -> Value {
+        json!({
+            "challenge": cross_dm::encode_b64(&[challenge; 32]),
+            "serverPin": pin_hex(pin_byte),
+            "memberId": member_id,
+            "accountLabel": "alice",
+            "expiresAt": NOW + 300,
+        })
+    }
+
+    #[test]
+    fn a_page_saved_pin_change_never_moves_the_link_without_a_native_relink() {
+        let dir = tempfile::tempdir().unwrap();
+        // The page's session pin, as `saveSession` would change it.
+        let session_pin = std::cell::Cell::new(0xAA_u8);
+        let loader = |_: &str| Some(pin(session_pin.get()));
+
+        handle_sign_identity_bind_with(&ctx_a(), 1, &bind_req(0x51, 0xAA, 7), dir.path(), NOW, loader, |_| true, |_| true)
+            .unwrap();
+        assert_eq!(
+            handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap()["bound"],
+            true
+        );
+
+        // The page now claims another pin: the link is inert, not moved.
+        session_pin.set(0xBB);
+        let st = handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap();
+        assert_eq!(st["bound"], false);
+        assert!(st.get("publicKey").is_none());
+        let route = handle_sign_dm_route_with(
+            &ctx_a(),
+            &json!({ "action": "propose", "memberId": 7 }),
+            dir.path(),
+            loader,
+            |_| panic!("no dialog for an inert link"),
+            |_| true,
+        );
+        assert_eq!(route.unwrap_err(), "Noise ID is not linked to this server.");
+
+        // Relinking shows both pins in the native dialog; No keeps the old link.
+        let mut seen = None;
+        let declined = handle_sign_identity_bind_with(
+            &ctx_a(),
+            1,
+            &bind_req(0x52, 0xBB, 7),
+            dir.path(),
+            NOW,
+            loader,
+            |p| {
+                seen = Some(p.clone());
+                false
+            },
+            |_| true,
+        );
+        assert_eq!(declined.unwrap_err(), "Cancelled");
+        let seen = seen.expect("a pin change always asks natively");
+        assert!(seen.title.contains("Server pin changed"));
+        assert!(seen.body.contains(&format_fingerprint_grouped(&pin_hex(0xAA))), "names the linked pin");
+        assert!(seen.body.contains(&format_fingerprint_grouped(&pin_hex(0xBB))), "names the new pin");
+        assert_eq!(load_origin_state_in(dir.path(), ORIGIN_A).binding.unwrap().server_pin, pin_hex(0xAA));
+        session_pin.set(0xAA);
+        assert_eq!(
+            handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap()["bound"],
+            true,
+            "the old link still works with its own pin"
+        );
+
+        // An approved relink moves the link and its pin ownership.
+        session_pin.set(0xBB);
+        handle_sign_identity_bind_with(&ctx_a(), 1, &bind_req(0x53, 0xBB, 7), dir.path(), NOW, loader, |_| true, |_| true)
+            .unwrap();
+        let st = handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap();
+        assert_eq!(st["bound"], true);
+        assert_eq!(st["serverPin"], pin_hex(0xBB));
+        assert_eq!(
+            load_pin_owners_in(dir.path()).unwrap().owners,
+            vec![PinOwner { server_pin: pin_hex(0xBB), origin: ORIGIN_A.to_owned() }]
+        );
+    }
+
+    #[test]
+    fn another_origin_cannot_borrow_a_pin_linked_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        // Beta's page claims Alpha's (public) pin.
+        let loader = |_: &str| Some(pin(0xAA));
+        handle_sign_identity_bind_with(&ctx_a(), 1, &bind_req(0x61, 0xAA, 7), dir.path(), NOW, loader, |_| true, |_| true)
+            .unwrap();
+
+        let borrowed = handle_sign_identity_bind_with(
+            &ctx_b(),
+            1,
+            &bind_req(0x62, 0xAA, 9),
+            dir.path(),
+            NOW,
+            loader,
+            |_| panic!("refused before any dialog"),
+            |_| true,
+        );
+        assert_eq!(borrowed.unwrap_err(), PIN_HELD_ELSEWHERE);
+        let mut deferred_req = bind_req(0x63, 0xAA, 9);
+        deferred_req["deferCommit"] = json!(true);
+        let deferred = handle_sign_identity_bind_with(
+            &ctx_b(),
+            1,
+            &deferred_req,
+            dir.path(),
+            NOW,
+            loader,
+            |_| panic!("refused before any dialog"),
+            |_| true,
+        );
+        assert_eq!(deferred.unwrap_err(), PIN_HELD_ELSEWHERE);
+        assert!(load_origin_state_in(dir.path(), ORIGIN_B).binding.is_none());
+
+        // A Beta link that predates the owner log (or was copied in) is inert:
+        // no status, no DM home signature.
+        let mut legacy = load_origin_state_in(dir.path(), ORIGIN_A);
+        legacy.used_challenges.clear();
+        save_origin_state_in(dir.path(), ORIGIN_B, &legacy).unwrap();
+        let st_b = handle_get_identity_status_with(&ctx_b(), &json!({}), dir.path(), loader).unwrap();
+        assert_eq!(st_b["bound"], false);
+        assert!(st_b.get("publicKey").is_none());
+        let route = handle_sign_dm_route_with(
+            &ctx_b(),
+            &json!({ "action": "propose", "memberId": 7 }),
+            dir.path(),
+            loader,
+            |_| panic!("refused before any dialog"),
+            |_| true,
+        );
+        assert_eq!(route.unwrap_err(), "Noise ID is not linked to this server.");
+        assert_eq!(
+            handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap()["bound"],
+            true,
+            "Alpha keeps its link"
+        );
+
+        // Removing Alpha (its server, or its link) releases the pin: Beta may
+        // then link it after the usual native confirmation.
+        clear_origin_binding_in(dir.path(), ORIGIN_A);
+        clear_origin_binding_in(dir.path(), ORIGIN_B);
+        handle_sign_identity_bind_with(&ctx_b(), 1, &bind_req(0x64, 0xAA, 9), dir.path(), NOW, loader, |_| true, |_| true)
+            .unwrap();
+        assert_eq!(
+            handle_get_identity_status_with(&ctx_b(), &json!({}), dir.path(), loader).unwrap()["bound"],
+            true
+        );
+        assert_eq!(
+            handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap()["bound"],
+            false
+        );
+    }
+
+    #[test]
+    fn a_link_made_before_the_pin_owner_log_is_claimed_on_first_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = |_: &str| Some(pin(0xAA));
+        handle_sign_identity_bind_with(&ctx_a(), 1, &bind_req(0x71, 0xAA, 7), dir.path(), NOW, loader, |_| true, |_| true)
+            .unwrap();
+        // As if upgraded from a build without the owner log.
+        fs::remove_file(pin_owners_file(dir.path())).unwrap();
+        assert_eq!(
+            handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap()["bound"],
+            true
+        );
+        let borrowed = handle_sign_identity_bind_with(
+            &ctx_b(),
+            1,
+            &bind_req(0x72, 0xAA, 9),
+            dir.path(),
+            NOW,
+            loader,
+            |_| panic!("refused before any dialog"),
+            |_| true,
+        );
+        assert_eq!(borrowed.unwrap_err(), PIN_HELD_ELSEWHERE);
     }
 
     #[test]
@@ -2244,6 +2721,29 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_server_links_cannot_be_reassigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = pin_owners_file(dir.path());
+        fs::write(&path, b"damaged").unwrap();
+        assert!(check_pin_owner_in(dir.path(), &pin_hex(0xAA), ORIGIN_B).is_err());
+        assert!(claim_pin_owner_in(dir.path(), &pin_hex(0xAA), ORIGIN_B).is_err());
+        release_pin_owner_in(dir.path(), ORIGIN_A);
+        assert_eq!(fs::read(path).unwrap(), b"damaged");
+    }
+
+    #[test]
+    fn unreadable_route_history_is_not_an_empty_history() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_route_epochs_in(dir.path()).unwrap().routes.is_empty());
+        let path = route_epochs_file(dir.path());
+        fs::write(&path, b"damaged").unwrap();
+        assert!(load_route_epochs_in(dir.path()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"damaged");
+        fs::write(&path, dpapi_seal(ROUTE_EPOCHS_ENTROPY, b"{").unwrap()).unwrap();
+        assert!(load_route_epochs_in(dir.path()).is_err());
+    }
+
+    #[test]
     fn dm_route_signing_enforces_own_server_account_peer_pair_proposer_sig_and_replay() {
         let dir = tempfile::tempdir().unwrap();
         let pin_loader = |origin: &str| match origin {
@@ -2683,6 +3183,27 @@ mod tests {
             |_| true,
         );
         assert_eq!(stale_accept.unwrap_err(), "Route epoch already signed");
+
+        // A remote request cannot spend every remaining revision. The next
+        // legitimate proposal below must still advance from four to five.
+        let jump = handle_sign_dm_route_with(
+            &ctx_a(),
+            &json!({
+                "action": "propose",
+                "memberId": 10,
+                "peerPublicKey": peer_pk_b64,
+                "peerFingerprint": peer_fp,
+                "pairId": pair_id_hex,
+                "canonicalServerPin": pin_hex(0xAA),
+                "canonicalChannelId": CANONICAL_CH,
+                "epoch": MAX_SAFE_INTEGER,
+            }),
+            dir.path(),
+            pin_loader,
+            |_| panic!("unexpected confirmation for invalid revision"),
+            |_| true,
+        );
+        assert_eq!(jump.unwrap_err(), "Route epoch too far ahead");
 
         // 10b. Lower epoch `propose` (epoch 1 after epoch 4) advances to epoch 5 (never re-signs stale epoch 1).
         let advanced_from_stale = handle_sign_dm_route_with(

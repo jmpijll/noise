@@ -69,7 +69,9 @@ use windows::{
 };
 
 use crate::cross_dm::{encode_b64, identity_fingerprint, identity_fingerprint_hex};
-use crate::desktop::identity_signer::{self, IdentityError, ImportMode, SecretBytes};
+use crate::desktop::identity_signer::{
+    self, IdentityError, ImportMode, LocalIdentityState, SecretBytes,
+};
 
 /// Fixed 8-byte file magic identifying an encrypted Noise ID backup.
 pub const BACKUP_MAGIC: [u8; 8] = *b"NOISEID\0";
@@ -377,7 +379,8 @@ impl BackupError {
             }
             Self::Io(_) => "Could not access the selected backup file.".to_owned(),
             Self::Dialog(_) => "Could not open the Windows file chooser.".to_owned(),
-            Self::Storage(_) => "Could not store the restored Noise ID.".to_owned(),
+            Self::Storage(msg) if !msg.is_empty() => msg.clone(),
+            Self::Storage(_) => "Could not access the local Noise ID.".to_owned(),
         }
     }
 }
@@ -1169,18 +1172,49 @@ fn confirm_replace_identity(hwnd: isize, existing_fp: &str, backup_fp: &str) -> 
     }
 }
 
+fn confirm_replace_damaged_identity(hwnd: isize, backup_fp: &str) -> bool {
+    let backup_grouped = identity_signer::format_fingerprint_grouped(backup_fp);
+    let body = format!(
+        "The Noise ID file on this PC is damaged and cannot be read. Replace it with the selected backup?\n\n\
+         Backup Noise ID:\n{backup_grouped}\n\n\
+         Noise will keep a copy of the damaged file before installing this backup and will clear per-server links on this device.\0"
+    );
+    let wide: Vec<u16> = body.encode_utf16().collect();
+    let _modal = ModalGuard::enter();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and lives across the modal call.
+    unsafe {
+        MessageBoxW(
+            owner_hwnd(hwnd),
+            PCWSTR(wide.as_ptr()),
+            w!("Replace Damaged Noise ID"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) == IDYES
+    }
+}
+
 // -------------------------------------------------- pending restore store --
+
+const DAMAGED_CURRENT_LABEL: &str = "Damaged file";
+
+/// Target on-disk state bound to a `replace-required` prompt so `replace: true`
+/// only commits if the live on-disk Noise ID still matches what the user saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReplaceTarget {
+    Existing(String),
+    Damaged([u8; 32]),
+}
 
 struct StagedRestore {
     doc_gen: u64,
     bytes: ZeroizingVec,
     created_at: Instant,
     wrong_attempts: u32,
-    /// Exact `(current_full_fp, incoming_full_fp)` pair for which this token
-    /// already returned `{ status: "replace-required" }` to the launcher.
+    /// Exact `(target, incoming_full_fp)` pair for which this token already
+    /// returned `{ status: "replace-required" }` to the launcher.
     /// Enforces explicit user consent without a redundant double prompt and
-    /// prevents clobbering if another key races in before `replace: true`.
-    replace_offered_for: Option<(String, String)>,
+    /// prevents clobbering if another key or file state races in before
+    /// `replace: true`.
+    replace_offered_for: Option<(ReplaceTarget, String)>,
 }
 
 #[derive(Default)]
@@ -1226,34 +1260,45 @@ impl PendingRestoreStore {
         Ok(token)
     }
 
-    fn snapshot(
+    fn snapshot_bytes(
         &mut self,
         doc_gen: u64,
         token: &str,
         now: Instant,
-    ) -> Option<(ZeroizingVec, Option<(String, String)>)> {
+    ) -> Option<ZeroizingVec> {
         self.prune(now);
         let entry = self.entries.get(token)?;
         if entry.doc_gen != doc_gen {
             return None;
         }
-        Some((
-            ZeroizingVec::new(entry.bytes.as_slice().to_vec()),
-            entry.replace_offered_for.clone(),
-        ))
+        Some(ZeroizingVec::new(entry.bytes.as_slice().to_vec()))
+    }
+
+    fn verify_and_offered(
+        &mut self,
+        doc_gen: u64,
+        token: &str,
+        now: Instant,
+    ) -> Option<Option<(ReplaceTarget, String)>> {
+        self.prune(now);
+        let entry = self.entries.get(token)?;
+        if entry.doc_gen != doc_gen {
+            return None;
+        }
+        Some(entry.replace_offered_for.clone())
     }
 
     fn record_replace_offered(
         &mut self,
         doc_gen: u64,
         token: &str,
-        current_fp: String,
+        target: ReplaceTarget,
         incoming_fp: String,
     ) {
         if let Some(entry) = self.entries.get_mut(token)
             && entry.doc_gen == doc_gen
         {
-            entry.replace_offered_for = Some((current_fp, incoming_fp));
+            entry.replace_offered_for = Some((target, incoming_fp));
         }
     }
 
@@ -1355,20 +1400,29 @@ pub fn import_backup_from_path_in(
     validate_passphrase_for_import(passphrase)?;
     validate_local_read_path(source_path)?;
 
-    let existing = identity_signer::local_identity_info_in(identity_dir)
+    let existing = identity_signer::inspect_local_identity_in(identity_dir)
         .map_err(map_identity_error)?;
-    if mode == ImportMode::OnlyIfMissing
-        && let Some(info) = existing
-    {
-        return Err(BackupError::IdentityAlreadyExists {
-            existing_fingerprint: info.fingerprint,
-        });
+    if mode == ImportMode::OnlyIfMissing {
+        match &existing {
+            LocalIdentityState::Present(info) => {
+                return Err(BackupError::IdentityAlreadyExists {
+                    existing_fingerprint: info.fingerprint.clone(),
+                });
+            }
+            LocalIdentityState::Damaged { .. } => {
+                return Err(BackupError::Storage(
+                    "The local Noise ID file is damaged and could not be read.".to_owned(),
+                ));
+            }
+            LocalIdentityState::Absent => {}
+        }
     }
 
     let encrypted = read_backup_file(source_path)?;
     let restored = decrypt_backup(&encrypted, passphrase)?;
 
-    let effective_mode = if existing.is_some() {
+    let had_existing = !matches!(existing, LocalIdentityState::Absent);
+    let effective_mode = if had_existing {
         mode
     } else {
         ImportMode::OnlyIfMissing
@@ -1389,10 +1443,11 @@ pub fn import_backup_from_path_in(
     Ok(ImportedBackupInfo {
         fingerprint: info.fingerprint,
         public_key: info.public_key,
-        replaced: existing.is_some(),
+        replaced: had_existing,
     })
 }
 
+#[cfg(test)]
 fn restore_staged(
     store: &Mutex<PendingRestoreStore>,
     identity_dir: &Path,
@@ -1402,10 +1457,37 @@ fn restore_staged(
     replace: bool,
     now: Instant,
 ) -> Result<Value, String> {
-    let (encrypted, offered_pair) = {
-        let mut guard = store.lock().unwrap();
-        match guard.snapshot(doc_gen, token, now) {
-            Some(snap) => snap,
+    restore_staged_with(
+        store,
+        identity_dir,
+        doc_gen,
+        token,
+        passphrase,
+        replace,
+        || now,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_staged_with<FNow, FAfterDecrypt>(
+    store: &Mutex<PendingRestoreStore>,
+    identity_dir: &Path,
+    doc_gen: u64,
+    token: &str,
+    passphrase: &str,
+    replace: bool,
+    now_fn: FNow,
+    after_decrypt: FAfterDecrypt,
+) -> Result<Value, String>
+where
+    FNow: Fn() -> Instant,
+    FAfterDecrypt: FnOnce(),
+{
+    let encrypted = {
+        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.snapshot_bytes(doc_gen, token, now_fn()) {
+            Some(bytes) => bytes,
             None => return Ok(json!({ "status": "expired" })),
         }
     };
@@ -1417,10 +1499,18 @@ fn restore_staged(
         };
     }
 
-    let restored = match decrypt_backup(encrypted.as_slice(), passphrase) {
+    // Run Argon2id + AES-256-GCM outside the store mutex so cancel/clear never
+    // block on the KDF.
+    let decrypted = decrypt_backup(encrypted.as_slice(), passphrase);
+    after_decrypt();
+
+    let restored = match decrypted {
         Ok(r) => r,
         Err(BackupError::DecryptionFailed) => {
-            let still_valid = store.lock().unwrap().note_wrong_passphrase(doc_gen, token, now);
+            let still_valid = store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_wrong_passphrase(doc_gen, token, now_fn());
             return Ok(if still_valid {
                 json!({ "status": "wrong-passphrase" })
             } else {
@@ -1435,18 +1525,34 @@ fn restore_staged(
             | BackupError::InvalidKdfParams
             | BackupError::FileTooLarge,
         ) => {
-            store.lock().unwrap().remove(doc_gen, token);
-            return Ok(json!({ "status": "invalid-file" }));
+            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+            let still_valid = guard.verify_and_offered(doc_gen, token, now_fn()).is_some();
+            guard.remove(doc_gen, token);
+            return Ok(if still_valid {
+                json!({ "status": "invalid-file" })
+            } else {
+                json!({ "status": "expired" })
+            });
         }
         Err(other) => return Err(other.user_message()),
     };
 
+    // Recheck staged token, doc_gen, expiry, and the live offered replace
+    // target under lock after asynchronous decrypt and keep the lock held
+    // across import + token consumption so canceled/expired operations never
+    // commit to disk.
+    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(offered_target) = guard.verify_and_offered(doc_gen, token, now_fn()) else {
+        return Ok(json!({ "status": "expired" }));
+    };
+
     let incoming_fp = restored.fingerprint_hex();
-    let existing = identity_signer::local_identity_info_in(identity_dir)
+    let incoming_short = identity_signer::short_fingerprint(incoming_fp);
+    let existing = identity_signer::inspect_local_identity_in(identity_dir)
         .map_err(|e| map_identity_error(e).user_message())?;
 
     match existing {
-        None => match identity_signer::import_local_key_in(
+        LocalIdentityState::Absent => match identity_signer::import_local_key_in(
             identity_dir,
             restored.pkcs8_bytes(),
             ImportMode::OnlyIfMissing,
@@ -1457,100 +1563,80 @@ fn restore_staged(
                         BackupError::InvalidKeyMaterial("imported_id_mismatch").user_message(),
                     );
                 }
-                store.lock().unwrap().remove(doc_gen, token);
+                guard.remove(doc_gen, token);
                 Ok(json!({
                     "status": "restored",
                     "fingerprint": identity_signer::short_fingerprint(&info.fingerprint),
                 }))
             }
             Err(IdentityError::AlreadyExists { existing_fingerprint }) => {
-                // Another operation created a key in a race between check and write:
+                // Another operation created a key in a race between inspect and write:
                 // never clobber it silently.
                 if existing_fingerprint == incoming_fp {
-                    store.lock().unwrap().remove(doc_gen, token);
+                    guard.remove(doc_gen, token);
                     return Ok(json!({
                         "status": "restored",
                         "fingerprint": identity_signer::short_fingerprint(&existing_fingerprint),
                     }));
                 }
-                store.lock().unwrap().record_replace_offered(
+                guard.record_replace_offered(
                     doc_gen,
                     token,
-                    existing_fingerprint.clone(),
+                    ReplaceTarget::Existing(existing_fingerprint.clone()),
                     incoming_fp.to_owned(),
                 );
                 Ok(json!({
                     "status": "replace-required",
                     "current": identity_signer::short_fingerprint(&existing_fingerprint),
-                    "incoming": identity_signer::short_fingerprint(incoming_fp),
+                    "incoming": incoming_short,
                 }))
             }
-            Err(e) => Err(map_identity_error(e).user_message()),
+            Err(e) => {
+                if let Ok(LocalIdentityState::Damaged { digest }) =
+                    identity_signer::inspect_local_identity_in(identity_dir)
+                {
+                    guard.record_replace_offered(
+                        doc_gen,
+                        token,
+                        ReplaceTarget::Damaged(digest),
+                        incoming_fp.to_owned(),
+                    );
+                    return Ok(json!({
+                        "status": "replace-required",
+                        "current": DAMAGED_CURRENT_LABEL,
+                        "currentDamaged": true,
+                        "incoming": incoming_short,
+                    }));
+                }
+                Err(map_identity_error(e).user_message())
+            }
         },
-        Some(curr) if curr.fingerprint == incoming_fp => {
+        LocalIdentityState::Present(curr) if curr.fingerprint == incoming_fp => {
             // Same Noise ID is already present on this PC: treat as restored cleanly.
-            store.lock().unwrap().remove(doc_gen, token);
+            guard.remove(doc_gen, token);
             Ok(json!({
                 "status": "restored",
                 "fingerprint": identity_signer::short_fingerprint(&curr.fingerprint),
             }))
         }
-        Some(curr) => {
+        LocalIdentityState::Present(curr) => {
+            let expected_target = ReplaceTarget::Existing(curr.fingerprint.clone());
             let consented_exact_pair = replace
-                && offered_pair
+                && offered_target
                     .as_ref()
-                    .is_some_and(|(o_curr, o_inc)| o_curr == &curr.fingerprint && o_inc == incoming_fp);
+                    .is_some_and(|(o_target, o_inc)| o_target == &expected_target && o_inc == incoming_fp);
             if !consented_exact_pair {
-                store.lock().unwrap().record_replace_offered(
+                guard.record_replace_offered(
                     doc_gen,
                     token,
-                    curr.fingerprint.clone(),
+                    expected_target,
                     incoming_fp.to_owned(),
                 );
                 return Ok(json!({
                     "status": "replace-required",
                     "current": identity_signer::short_fingerprint(&curr.fingerprint),
-                    "incoming": identity_signer::short_fingerprint(incoming_fp),
+                    "incoming": incoming_short,
                 }));
-            }
-
-            // Re-check live identity immediately before replacing so a raced key
-            // change is never clobbered under stale consent.
-            let latest = identity_signer::local_identity_info_in(identity_dir)
-                .map_err(|e| map_identity_error(e).user_message())?;
-            match latest {
-                Some(ref latest_info) if latest_info.fingerprint != curr.fingerprint => {
-                    store.lock().unwrap().record_replace_offered(
-                        doc_gen,
-                        token,
-                        latest_info.fingerprint.clone(),
-                        incoming_fp.to_owned(),
-                    );
-                    return Ok(json!({
-                        "status": "replace-required",
-                        "current": identity_signer::short_fingerprint(&latest_info.fingerprint),
-                        "incoming": identity_signer::short_fingerprint(incoming_fp),
-                    }));
-                }
-                None => {
-                    let info = identity_signer::import_local_key_in(
-                        identity_dir,
-                        restored.pkcs8_bytes(),
-                        ImportMode::OnlyIfMissing,
-                    )
-                    .map_err(|e| map_identity_error(e).user_message())?;
-                    if info.fingerprint != incoming_fp || info.public_key != restored.public_key_b64() {
-                        return Err(
-                            BackupError::InvalidKeyMaterial("imported_id_mismatch").user_message(),
-                        );
-                    }
-                    store.lock().unwrap().remove(doc_gen, token);
-                    return Ok(json!({
-                        "status": "restored",
-                        "fingerprint": identity_signer::short_fingerprint(&info.fingerprint),
-                    }));
-                }
-                Some(_) => {}
             }
 
             let info = identity_signer::import_local_key_in(
@@ -1562,10 +1648,47 @@ fn restore_staged(
             if info.fingerprint != incoming_fp || info.public_key != restored.public_key_b64() {
                 return Err(BackupError::InvalidKeyMaterial("imported_id_mismatch").user_message());
             }
-            store.lock().unwrap().remove(doc_gen, token);
+            guard.remove(doc_gen, token);
             Ok(json!({
                 "status": "restored",
                 "fingerprint": identity_signer::short_fingerprint(&info.fingerprint),
+            }))
+        }
+        LocalIdentityState::Damaged { digest } => {
+            let expected_target = ReplaceTarget::Damaged(digest);
+            let consented_exact_pair = replace
+                && offered_target
+                    .as_ref()
+                    .is_some_and(|(o_target, o_inc)| o_target == &expected_target && o_inc == incoming_fp);
+            if !consented_exact_pair {
+                guard.record_replace_offered(
+                    doc_gen,
+                    token,
+                    expected_target,
+                    incoming_fp.to_owned(),
+                );
+                return Ok(json!({
+                    "status": "replace-required",
+                    "current": DAMAGED_CURRENT_LABEL,
+                    "currentDamaged": true,
+                    "incoming": incoming_short,
+                }));
+            }
+
+            let info = identity_signer::import_local_key_in(
+                identity_dir,
+                restored.pkcs8_bytes(),
+                ImportMode::ReplaceExisting,
+            )
+            .map_err(|e| map_identity_error(e).user_message())?;
+            if info.fingerprint != incoming_fp || info.public_key != restored.public_key_b64() {
+                return Err(BackupError::InvalidKeyMaterial("imported_id_mismatch").user_message());
+            }
+            guard.remove(doc_gen, token);
+            Ok(json!({
+                "status": "restored",
+                "fingerprint": identity_signer::short_fingerprint(&info.fingerprint),
+                "preservedDamaged": true,
             }))
         }
     }
@@ -1573,15 +1696,29 @@ fn restore_staged(
 
 // ----------------------------------------- launcher-only interactive flows --
 
-/// Launcher `getState().noiseId` summary (`{ present: true, fingerprint }` or `{ present: false }`).
-/// Never exposes private key material; returns only the shortened display fingerprint.
+/// Launcher `getState().noiseId` summary.
+/// Never exposes private key material; returns only the shortened display
+/// fingerprint, absent state, or explicit damaged/unreadable status without
+/// silently claiming a damaged or unreadable file is absent.
 pub fn launcher_noise_id_state() -> Value {
-    match identity_signer::local_identity_info() {
-        Ok(Some(info)) => json!({
+    launcher_noise_id_state_in(&identity_signer::default_identity_dir())
+}
+
+fn launcher_noise_id_state_in(dir: &Path) -> Value {
+    match identity_signer::inspect_local_identity_in(dir) {
+        Ok(LocalIdentityState::Present(info)) => json!({
             "present": true,
             "fingerprint": identity_signer::short_fingerprint(&info.fingerprint),
         }),
-        _ => json!({ "present": false }),
+        Ok(LocalIdentityState::Absent) => json!({ "present": false }),
+        Ok(LocalIdentityState::Damaged { .. }) => json!({
+            "present": true,
+            "damaged": true,
+        }),
+        Err(_) => json!({
+            "present": true,
+            "unreadable": true,
+        }),
     }
 }
 
@@ -1605,10 +1742,17 @@ pub fn backup_noise_id(hwnd: isize, passphrase: String) -> Result<Value, String>
         Err(err) => return Err(err.user_message()),
     }
 
-    let existing = identity_signer::local_identity_info()
-        .map_err(|e| map_identity_error(e).user_message())?;
-    if existing.is_none() {
-        return Ok(json!({ "status": "no-id" }));
+    match identity_signer::inspect_local_identity()
+        .map_err(|e| map_identity_error(e).user_message())?
+    {
+        LocalIdentityState::Absent => return Ok(json!({ "status": "no-id" })),
+        LocalIdentityState::Damaged { .. } => {
+            return Err(
+                "The Noise ID on this PC is damaged and cannot be backed up. Restore from a backup file to replace it."
+                    .to_owned(),
+            );
+        }
+        LocalIdentityState::Present(_) => {}
     }
 
     let Some(target_path) =
@@ -1671,7 +1815,7 @@ pub fn choose_noise_id_backup(hwnd: isize, doc_gen: u64) -> Result<Value, String
 
     let token = pending_restores()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(doc_gen, bytes, Instant::now())
         .map_err(|e| e.user_message())?;
 
@@ -1685,14 +1829,15 @@ pub fn choose_noise_id_backup(hwnd: isize, doc_gen: u64) -> Result<Value, String
 /// Launcher IPC `restoreNoiseId({ token, passphrase, replace })` (call off the UI thread).
 ///
 /// Decrypts and verifies the staged backup using Argon2id + AES-256-GCM and
-/// `Ed25519KeyPair::from_pkcs8`. If a *different* Noise ID already exists on
-/// this PC:
+/// `Ed25519KeyPair::from_pkcs8`. If a *different* or *damaged* Noise ID file
+/// already exists on this PC:
 /// - first returns `{ status: 'replace-required', current, incoming }` without
-///   writing, binding the token to that exact `(current, incoming)` pair;
+///   writing, binding the token to that exact `(target, incoming)` pair;
 /// - only once the user explicitly confirms in the trusted bundled launcher and
-///   calls again with `replace == true` for the exact same on-disk ID does it
-///   replace (avoiding a redundant double prompt and refusing to clobber if a
-///   raced key changed underneath).
+///   calls again with `replace == true` for the exact same on-disk state (with
+///   token, `doc_gen`, expiry, and offered target rechecked under lock after
+///   decrypt) does it replace (preserving damaged bytes via nonclobbering copy
+///   and clearing stale per-origin bindings).
 pub fn restore_noise_id(
     _hwnd: isize,
     doc_gen: u64,
@@ -1705,21 +1850,22 @@ pub fn restore_noise_id(
         .ok_or_else(|| BackupError::OperationInProgress.user_message())?;
 
     let identity_dir = identity_signer::default_identity_dir();
-    restore_staged(
+    restore_staged_with(
         pending_restores(),
         &identity_dir,
         doc_gen,
         &token,
         passphrase.as_str(),
         replace,
-        Instant::now(),
+        Instant::now,
+        || {},
     )
 }
 
 /// Launcher IPC `cancelNoiseIdRestore({ token })`: drop and zeroize the held
 /// encrypted backup bytes for `token` (if owned by `doc_gen`).
 pub fn cancel_noise_id_restore(doc_gen: u64, token: Option<&str>) {
-    let mut store = pending_restores().lock().unwrap();
+    let mut store = pending_restores().lock().unwrap_or_else(|e| e.into_inner());
     match token {
         Some(t) if !t.is_empty() => store.remove(doc_gen, t),
         _ => store.clear(Some(doc_gen)),
@@ -1729,7 +1875,10 @@ pub fn cancel_noise_id_restore(doc_gen: u64, token: Option<&str>) {
 /// Drop and zeroize pending restore buffers when the launcher navigates,
 /// reloads, or closes (`doc_gen = Some(old_doc_gen)` or `None` for all).
 pub fn clear_pending_restores(doc_gen: Option<u64>) {
-    pending_restores().lock().unwrap().clear(doc_gen);
+    pending_restores()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear(doc_gen);
 }
 
 /// Single-step interactive backup helper (kept aligned with `dm-signer.md` §4.2).
@@ -1744,10 +1893,19 @@ pub fn export_backup_interactive(
 
     validate_passphrase_for_export(passphrase.as_str()).map_err(|e| e.user_message())?;
 
-    let existing_info = identity_signer::local_identity_info()
-        .map_err(|e| map_identity_error(e).user_message())?;
-    if !create_if_missing && existing_info.is_none() {
-        return Err(BackupError::NoLocalIdentity.user_message());
+    match identity_signer::inspect_local_identity()
+        .map_err(|e| map_identity_error(e).user_message())?
+    {
+        LocalIdentityState::Absent if !create_if_missing => {
+            return Err(BackupError::NoLocalIdentity.user_message());
+        }
+        LocalIdentityState::Damaged { .. } => {
+            return Err(
+                "The Noise ID on this PC is damaged and cannot be backed up. Restore from a backup file to replace it."
+                    .to_owned(),
+            );
+        }
+        _ => {}
     }
 
     let Some(target_path) =
@@ -1796,15 +1954,23 @@ pub fn import_backup_interactive(
 
     validate_passphrase_for_import(passphrase.as_str()).map_err(|e| e.user_message())?;
 
-    let pre_existing = identity_signer::local_identity_info()
+    let pre_existing = identity_signer::inspect_local_identity()
         .map_err(|e| map_identity_error(e).user_message())?;
-    if mode == ImportMode::OnlyIfMissing
-        && let Some(existing) = pre_existing
-    {
-        return Err(BackupError::IdentityAlreadyExists {
-            existing_fingerprint: existing.fingerprint,
+    if mode == ImportMode::OnlyIfMissing {
+        match pre_existing {
+            LocalIdentityState::Present(existing) => {
+                return Err(BackupError::IdentityAlreadyExists {
+                    existing_fingerprint: existing.fingerprint,
+                }
+                .user_message());
+            }
+            LocalIdentityState::Damaged { .. } => {
+                return Err(
+                    "The local Noise ID file is damaged and could not be read.".to_owned(),
+                );
+            }
+            LocalIdentityState::Absent => {}
         }
-        .user_message());
     }
 
     let Some(source_path) = pick_backup_open_path(hwnd).map_err(|e| e.user_message())? else {
@@ -1814,11 +1980,11 @@ pub fn import_backup_interactive(
     let encrypted = read_backup_file(&source_path).map_err(|e| e.user_message())?;
     let restored = decrypt_backup(&encrypted, passphrase.as_str()).map_err(|e| e.user_message())?;
 
-    let current = identity_signer::local_identity_info()
+    let current = identity_signer::inspect_local_identity()
         .map_err(|e| map_identity_error(e).user_message())?;
 
     let (effective_mode, replaced) = match current {
-        Some(existing) => {
+        LocalIdentityState::Present(existing) => {
             if mode == ImportMode::OnlyIfMissing {
                 return Err(BackupError::IdentityAlreadyExists {
                     existing_fingerprint: existing.fingerprint,
@@ -1830,7 +1996,18 @@ pub fn import_backup_interactive(
             }
             (ImportMode::ReplaceExisting, true)
         }
-        None => (ImportMode::OnlyIfMissing, false),
+        LocalIdentityState::Damaged { .. } => {
+            if mode == ImportMode::OnlyIfMissing {
+                return Err(
+                    "The local Noise ID file is damaged and could not be read.".to_owned(),
+                );
+            }
+            if !confirm_replace_damaged_identity(hwnd, restored.fingerprint_hex()) {
+                return Ok(json!({ "imported": false, "cancelled": true }));
+            }
+            (ImportMode::ReplaceExisting, true)
+        }
+        LocalIdentityState::Absent => (ImportMode::OnlyIfMissing, false),
     };
 
     let info = identity_signer::import_local_key(restored.pkcs8_bytes(), effective_mode)
@@ -2403,5 +2580,380 @@ mod tests {
         let dbg = format!("{restored:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains(pass));
+    }
+
+    fn damaged_copies_in(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|n| n.starts_with("default.bin.damaged-"))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn corrupt_default_bin_state_fail_closed_and_confirmed_recovery_preserves_bytes_and_clears_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("source");
+        let target_dir = tmp.path().join("target");
+        let backup_file = tmp.path().join("valid.noiseid");
+        let pass = "corrupt-recovery-passphrase-42";
+
+        let src_key = identity_signer::ensure_local_key_for_backup_in(&src_dir).unwrap();
+        let enc_src = encrypt_backup_with_params(src_key.pkcs8.as_slice(), pass, TEST_KDF).unwrap();
+        write_backup_file_atomic(&backup_file, &enc_src, false).unwrap();
+
+        // Seed target with a valid key + stale binding/route state, then corrupt default.bin.
+        let _old_key = identity_signer::ensure_local_key_for_backup_in(&target_dir).unwrap();
+        let origins_dir = target_dir.join("origins");
+        fs::create_dir_all(&origins_dir).unwrap();
+        let stale_origin = origins_dir.join("stale-origin.bin");
+        let stale_routes = target_dir.join("route_epochs.bin");
+        fs::write(&stale_origin, b"stale-origin-binding").unwrap();
+        fs::write(&stale_routes, b"stale-route-epochs").unwrap();
+
+        let damaged_bytes_1 = b"corrupted-dpapi-envelope-bytes-v1".to_vec();
+        let key_path = target_dir.join("default.bin");
+        fs::write(&key_path, &damaged_bytes_1).unwrap();
+
+        // 1. Launcher state reports damaged (NOT absent!).
+        let state = launcher_noise_id_state_in(&target_dir);
+        assert_eq!(state["present"], true);
+        assert_eq!(state["damaged"], true);
+        assert!(state.get("fingerprint").is_none());
+
+        // 2. OnlyIfMissing fails closed on both direct signer import and path import;
+        //    damaged bytes, preserved copies, and bindings stay untouched.
+        assert!(matches!(
+            identity_signer::import_local_key_in(
+                &target_dir,
+                src_key.pkcs8.as_slice(),
+                ImportMode::OnlyIfMissing,
+            ),
+            Err(IdentityError::Storage(_))
+        ));
+        assert!(matches!(
+            import_backup_from_path_in(&target_dir, &backup_file, pass, ImportMode::OnlyIfMissing),
+            Err(BackupError::Storage(_))
+        ));
+        assert_eq!(fs::read(&key_path).unwrap(), damaged_bytes_1);
+        assert!(damaged_copies_in(&target_dir).is_empty());
+        assert!(stale_origin.exists());
+        assert!(stale_routes.exists());
+
+        // 3. Invalid incoming key or wrong passphrase in ReplaceExisting never touches damaged default.bin.
+        assert!(matches!(
+            identity_signer::import_local_key_in(
+                &target_dir,
+                b"not-a-valid-pkcs8",
+                ImportMode::ReplaceExisting,
+            ),
+            Err(IdentityError::InvalidKey(_))
+        ));
+        assert_eq!(
+            import_backup_from_path_in(
+                &target_dir,
+                &backup_file,
+                "wrong-passphrase-xxx",
+                ImportMode::ReplaceExisting,
+            )
+            .unwrap_err(),
+            BackupError::DecryptionFailed
+        );
+        assert_eq!(fs::read(&key_path).unwrap(), damaged_bytes_1);
+        assert!(damaged_copies_in(&target_dir).is_empty());
+        assert!(stale_origin.exists());
+        assert!(stale_routes.exists());
+
+        // 4. Staged launcher restore over corrupt default.bin:
+        //    - wrong passphrase keeps corrupt file untouched
+        //    - jumping straight to replace: true still requires explicit replace-required first
+        //    - explicit confirmation preserves damaged bytes via nonclobbering copy, installs
+        //      restored key atomically, clears stale bindings + route epochs, and consumes token.
+        let store = Mutex::new(PendingRestoreStore::default());
+        let t0 = Instant::now();
+        let tok = store.lock().unwrap().insert(7, enc_src.clone(), t0).unwrap();
+
+        assert_eq!(
+            restore_staged(&store, &target_dir, 7, &tok, "wrong-pass", false, t0).unwrap()["status"],
+            "wrong-passphrase"
+        );
+        assert_eq!(fs::read(&key_path).unwrap(), damaged_bytes_1);
+        assert!(damaged_copies_in(&target_dir).is_empty());
+
+        let unconfirmed = restore_staged(&store, &target_dir, 7, &tok, pass, true, t0).unwrap();
+        assert_eq!(unconfirmed["status"], "replace-required");
+        assert_eq!(unconfirmed["current"], DAMAGED_CURRENT_LABEL);
+        assert_eq!(unconfirmed["currentDamaged"], true);
+        assert_eq!(
+            unconfirmed["incoming"],
+            identity_signer::short_fingerprint(&src_key.fingerprint)
+        );
+        assert_eq!(fs::read(&key_path).unwrap(), damaged_bytes_1);
+        assert!(damaged_copies_in(&target_dir).is_empty());
+        assert!(stale_origin.exists());
+        assert!(stale_routes.exists());
+
+        let confirmed = restore_staged(&store, &target_dir, 7, &tok, pass, true, t0).unwrap();
+        assert_eq!(confirmed["status"], "restored");
+        assert_eq!(confirmed["preservedDamaged"], true);
+        assert_eq!(
+            confirmed["fingerprint"],
+            identity_signer::short_fingerprint(&src_key.fingerprint)
+        );
+        assert_eq!(
+            identity_signer::local_identity_info_in(&target_dir).unwrap().unwrap().fingerprint,
+            src_key.fingerprint
+        );
+        let copies1 = damaged_copies_in(&target_dir);
+        assert_eq!(copies1.len(), 1);
+        assert_eq!(fs::read(&copies1[0]).unwrap(), damaged_bytes_1);
+        assert!(!stale_origin.exists(), "stale per-origin bindings must be cleared");
+        assert!(!stale_routes.exists(), "stale route epochs must be cleared");
+        assert_eq!(
+            restore_staged(&store, &target_dir, 7, &tok, pass, true, t0).unwrap()["status"],
+            "expired"
+        );
+
+        // 5. Preserving a second damaged file within the same second must NOT clobber the first copy.
+        let damaged_bytes_2 = b"corrupted-dpapi-envelope-bytes-v2".to_vec();
+        fs::write(&key_path, &damaged_bytes_2).unwrap();
+        let imported2 = import_backup_from_path_in(
+            &target_dir,
+            &backup_file,
+            pass,
+            ImportMode::ReplaceExisting,
+        )
+        .unwrap();
+        assert!(imported2.replaced);
+        assert_eq!(imported2.fingerprint, src_key.fingerprint);
+        let copies2 = damaged_copies_in(&target_dir);
+        assert_eq!(copies2.len(), 2, "nonclobbering copy must keep both damaged files");
+        let preserved_contents: Vec<Vec<u8>> = copies2.iter().map(|p| fs::read(p).unwrap()).collect();
+        assert!(preserved_contents.contains(&damaged_bytes_1));
+        assert!(preserved_contents.contains(&damaged_bytes_2));
+    }
+
+    #[test]
+    fn unrelated_io_error_on_default_bin_is_never_overridden_or_treated_as_damaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("source");
+        let target_dir = tmp.path().join("target");
+        let backup_file = tmp.path().join("valid.noiseid");
+        let pass = "unrelated-io-error-passphrase";
+
+        let src_key = identity_signer::ensure_local_key_for_backup_in(&src_dir).unwrap();
+        let enc_src = encrypt_backup_with_params(src_key.pkcs8.as_slice(), pass, TEST_KDF).unwrap();
+        write_backup_file_atomic(&backup_file, &enc_src, false).unwrap();
+
+        // Put a directory at `default.bin` to trigger an unrelated I/O / non-regular-file error.
+        let key_dir = target_dir.join("default.bin");
+        fs::create_dir_all(&key_dir).unwrap();
+        let sentinel = key_dir.join("keep.txt");
+        fs::write(&sentinel, b"must-not-touch").unwrap();
+        let origins_dir = target_dir.join("origins");
+        fs::create_dir_all(&origins_dir).unwrap();
+        let stale_origin = origins_dir.join("origin.bin");
+        fs::write(&stale_origin, b"keep-binding").unwrap();
+
+        // Launcher state reports unreadable (neither absent nor damaged).
+        let state = launcher_noise_id_state_in(&target_dir);
+        assert_eq!(state["present"], true);
+        assert_eq!(state["unreadable"], true);
+        assert!(state.get("damaged").is_none());
+
+        // Direct import and path import both fail with Storage error in both modes.
+        assert!(matches!(
+            identity_signer::import_local_key_in(
+                &target_dir,
+                src_key.pkcs8.as_slice(),
+                ImportMode::OnlyIfMissing,
+            ),
+            Err(IdentityError::Storage(_))
+        ));
+        assert!(matches!(
+            identity_signer::import_local_key_in(
+                &target_dir,
+                src_key.pkcs8.as_slice(),
+                ImportMode::ReplaceExisting,
+            ),
+            Err(IdentityError::Storage(_))
+        ));
+        assert!(matches!(
+            import_backup_from_path_in(&target_dir, &backup_file, pass, ImportMode::ReplaceExisting),
+            Err(BackupError::Storage(_))
+        ));
+
+        // Staged restore also returns Err (never replace-required or restored).
+        let store = Mutex::new(PendingRestoreStore::default());
+        let t0 = Instant::now();
+        let tok = store.lock().unwrap().insert(3, enc_src, t0).unwrap();
+        assert!(restore_staged(&store, &target_dir, 3, &tok, pass, false, t0).is_err());
+        assert!(restore_staged(&store, &target_dir, 3, &tok, pass, true, t0).is_err());
+
+        // Directory, sentinel, and bindings remain completely untouched; no damaged copies created.
+        assert!(key_dir.is_dir());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"must-not-touch");
+        assert!(stale_origin.exists());
+        assert!(damaged_copies_in(&target_dir).is_empty());
+    }
+
+    #[test]
+    fn async_decrypt_rechecks_token_doc_gen_expiry_and_replace_target_under_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("id-a");
+        let dir_b = tmp.path().join("id-b");
+        let dir_c = tmp.path().join("id-c");
+        let pass = "async-recheck-passphrase-123";
+
+        let key_a = identity_signer::ensure_local_key_for_backup_in(&dir_a).unwrap();
+        let key_b = identity_signer::ensure_local_key_for_backup_in(&dir_b).unwrap();
+        let key_c = identity_signer::ensure_local_key_for_backup_in(&dir_c).unwrap();
+        let enc_a = encrypt_backup_with_params(key_a.pkcs8.as_slice(), pass, TEST_KDF).unwrap();
+        let enc_b = encrypt_backup_with_params(key_b.pkcs8.as_slice(), pass, TEST_KDF).unwrap();
+
+        let store = Mutex::new(PendingRestoreStore::default());
+        let t0 = Instant::now();
+
+        // 1. Token canceled during async decrypt MUST NOT commit to empty target dir.
+        let target_cancel = tmp.path().join("target-cancel");
+        let tok_cancel = store.lock().unwrap().insert(10, enc_a.clone(), t0).unwrap();
+        let res_cancel = restore_staged_with(
+            &store,
+            &target_cancel,
+            10,
+            &tok_cancel,
+            pass,
+            false,
+            || t0,
+            || {
+                store.lock().unwrap().remove(10, &tok_cancel);
+            },
+        )
+        .unwrap();
+        assert_eq!(res_cancel["status"], "expired");
+        assert!(identity_signer::local_identity_info_in(&target_cancel).unwrap().is_none());
+
+        // 2. Navigation / clear_pending_restores(Some(doc_gen)) during async decrypt
+        //    on a confirmed damaged replacement MUST NOT commit or create damaged copy.
+        let target_nav = tmp.path().join("target-nav");
+        fs::create_dir_all(&target_nav).unwrap();
+        let damaged = b"damaged-bytes-during-nav-cancel".to_vec();
+        fs::write(target_nav.join("default.bin"), &damaged).unwrap();
+        let tok_nav = store.lock().unwrap().insert(11, enc_a.clone(), t0).unwrap();
+        let offered = restore_staged(&store, &target_nav, 11, &tok_nav, pass, false, t0).unwrap();
+        assert_eq!(offered["status"], "replace-required");
+        assert_eq!(offered["currentDamaged"], true);
+        let res_nav = restore_staged_with(
+            &store,
+            &target_nav,
+            11,
+            &tok_nav,
+            pass,
+            true,
+            || t0,
+            || {
+                store.lock().unwrap().clear(Some(11));
+            },
+        )
+        .unwrap();
+        assert_eq!(res_nav["status"], "expired");
+        assert_eq!(fs::read(target_nav.join("default.bin")).unwrap(), damaged);
+        assert!(damaged_copies_in(&target_nav).is_empty());
+
+        // 3. Token expiring during async decrypt MUST NOT commit.
+        let target_exp = tmp.path().join("target-exp");
+        let tok_exp = store.lock().unwrap().insert(12, enc_a, t0).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let res_exp = restore_staged_with(
+            &store,
+            &target_exp,
+            12,
+            &tok_exp,
+            pass,
+            false,
+            || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    t0 + PENDING_RESTORE_TTL - Duration::from_secs(1)
+                } else {
+                    t0 + PENDING_RESTORE_TTL
+                }
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(res_exp["status"], "expired");
+        assert!(identity_signer::local_identity_info_in(&target_exp).unwrap().is_none());
+
+        // 4. Offered replace target cleared/changed during async decrypt MUST NOT commit.
+        let target_mut = tmp.path().join("target-mut");
+        identity_signer::import_local_key_in(
+            &target_mut,
+            key_a.pkcs8.as_slice(),
+            ImportMode::OnlyIfMissing,
+        )
+        .unwrap();
+        let tok_mut = store.lock().unwrap().insert(13, enc_b.clone(), t0).unwrap();
+        let offer_ab = restore_staged(&store, &target_mut, 13, &tok_mut, pass, false, t0).unwrap();
+        assert_eq!(offer_ab["status"], "replace-required");
+        // Simulate a wrong-passphrase attempt (or target change) clearing replace_offered_for
+        // while the confirmed replace: true decrypt was in flight.
+        let res_mut = restore_staged_with(
+            &store,
+            &target_mut,
+            13,
+            &tok_mut,
+            pass,
+            true,
+            || t0,
+            || {
+                store.lock().unwrap().note_wrong_passphrase(13, &tok_mut, t0);
+            },
+        )
+        .unwrap();
+        assert_eq!(res_mut["status"], "replace-required");
+        assert_eq!(
+            identity_signer::local_identity_info_in(&target_mut).unwrap().unwrap().fingerprint,
+            key_a.fingerprint
+        );
+
+        // 5. Damaged target replaced by a valid key C during async decrypt MUST NOT clobber C.
+        let target_race = tmp.path().join("target-race");
+        fs::create_dir_all(&target_race).unwrap();
+        fs::write(target_race.join("default.bin"), b"damaged-before-race").unwrap();
+        let tok_race = store.lock().unwrap().insert(14, enc_b, t0).unwrap();
+        let offer_dmg = restore_staged(&store, &target_race, 14, &tok_race, pass, false, t0).unwrap();
+        assert_eq!(offer_dmg["status"], "replace-required");
+        assert_eq!(offer_dmg["currentDamaged"], true);
+        let res_race = restore_staged_with(
+            &store,
+            &target_race,
+            14,
+            &tok_race,
+            pass,
+            true,
+            || t0,
+            || {
+                identity_signer::import_local_key_in(
+                    &target_race,
+                    key_c.pkcs8.as_slice(),
+                    ImportMode::ReplaceExisting,
+                )
+                .unwrap();
+            },
+        )
+        .unwrap();
+        assert_eq!(res_race["status"], "replace-required");
+        assert_eq!(res_race["current"], identity_signer::short_fingerprint(&key_c.fingerprint));
+        assert!(res_race.get("currentDamaged").is_none());
+        assert_eq!(
+            identity_signer::local_identity_info_in(&target_race).unwrap().unwrap().fingerprint,
+            key_c.fingerprint
+        );
     }
 }

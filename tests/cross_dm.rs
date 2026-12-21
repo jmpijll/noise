@@ -1160,6 +1160,16 @@ fn ipv6_origin_normalization_matches_rfc5952_and_proposal_retry_works_after_decl
     let alice_sig = alice_key.sign_b64(&route_bytes);
     let bob_sig = bob_key.sign_b64(&route_bytes);
 
+    // Reject even a correctly signed jump without occupying the pending slot.
+    let jump = cross_dm::MAX_SAFE_INTEGER;
+    let signed = alice_key.sign_b64(&cross_dm::route_signing_bytes(&pair_id, &host.pin, dm, jump));
+    assert_eq!(
+        denied(cross_dm::propose_route_at(
+            &mut host.db, alice, dm, &host.pin, &pin_hex, dm, jump, &signed, NOW,
+        )),
+        Denied::InvalidInput("epoch")
+    );
+
     // Propose -> Decline -> Identical retry succeeds.
     let p1 = cross_dm::propose_route_at(
         &mut host.db,

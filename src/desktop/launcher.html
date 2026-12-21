@@ -288,6 +288,8 @@
   const idSupported = Boolean(desktop && desktop.backupNoiseId && desktop.chooseNoiseIdBackup && desktop.restoreNoiseId);
   const ID_TITLES = { backup: 'Back up your Noise ID', choose: 'Restore from a backup file', unlock: 'Restore from a backup file', replace: 'Replace the Noise ID on this PC?' };
   const ID_FOCUS = { backup: pass1, choose: $('id-choose'), unlock: rpass, replace: $('id-keep') };
+  const ID_REPLACE_DESC = $('id-desc-replace').textContent;
+  const ID_REPLACE_DAMAGED_DESC = 'The current Noise ID file on this PC is damaged. A copy of the damaged file will be kept before installing this backup. Servers where you linked your ID will ask you to confirm the change.';
   const BAD_FILE = 'That file is not a Noise ID backup, or it is damaged.';
   let idStep = null, idToken = null, idOpener = null, idBusy = false;
 
@@ -295,10 +297,18 @@
     idSection.hidden = !idSupported;
     const id = state.noiseId;
     const none = Boolean(id && id.present === false);
-    idBackupBtn.disabled = none;
-    idPrint.hidden = !(none || (id && id.fingerprint));
-    idPrint.textContent = none ? 'No Noise ID on this PC yet.' : id && id.fingerprint ? 'On this PC: ' : '';
-    if (!none && id && id.fingerprint) {
+    const damaged = Boolean(id && id.damaged);
+    const unreadable = Boolean(id && id.unreadable);
+    idBackupBtn.disabled = none || damaged || unreadable;
+    idPrint.hidden = !(none || damaged || unreadable || (id && id.fingerprint));
+    idPrint.textContent = none
+      ? 'No Noise ID on this PC yet.'
+      : damaged
+        ? 'Noise ID on this PC is damaged. Restore from a backup file to replace it.'
+        : unreadable
+          ? 'Could not read the Noise ID on this PC.'
+          : id && id.fingerprint ? 'On this PC: ' : '';
+    if (!none && !damaged && !unreadable && id && id.fingerprint) {
       const print = document.createElement('span');
       print.className = 'id-print';
       print.textContent = id.fingerprint;
@@ -433,11 +443,15 @@
       const status = res.status;
       if (status === 'restored') {
         idToken = null;
-        finish('Noise ID restored' + (res.fingerprint ? ': ' + res.fingerprint : '') + '.');
+        const suffix = res.preservedDamaged ? ' A copy of the damaged file was kept.' : '';
+        finish('Noise ID restored' + (res.fingerprint ? ': ' + res.fingerprint : '') + '.' + suffix);
         return refresh();
       }
       if (status === 'replace-required') {
-        $('id-current').textContent = res.current || 'Unknown';
+        const damaged = Boolean(res.currentDamaged);
+        $('id-desc-replace').textContent = damaged ? ID_REPLACE_DAMAGED_DESC : ID_REPLACE_DESC;
+        $('id-current').classList.toggle('id-print', !damaged);
+        $('id-current').textContent = res.current || (damaged ? 'Damaged file' : 'Unknown');
         $('id-incoming').textContent = res.incoming || 'Unknown';
         return setStep('replace');
       }

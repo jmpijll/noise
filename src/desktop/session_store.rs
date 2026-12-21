@@ -8,6 +8,12 @@
 //! `%LOCALAPPDATA%\Noise\sessions`. Only that origin's own page (each open
 //! server has one, rc.8 P8-M) gets it back. Sign-out (or a session the
 //! host refused) deletes the file. Nothing is kept in plain text.
+//!
+//! The kept `pin` is what the page said; the app never treats it as proof of
+//! the host's identity. The Noise ID signer (`identity_signer`) compares it
+//! with the pin the person confirmed in a native dialog when linking, and
+//! with the pin owner log across origins; a page that saves another pin does
+//! not move that link ([`pin_changed`]).
 
 use std::path::{Path, PathBuf};
 
@@ -92,6 +98,18 @@ pub fn clear(origin: &str) {
     clear_in(&dir(), origin);
 }
 
+/// Whether `session` (the page's JSON) names a server pin other than
+/// `before`, the valid pin the origin's kept session had. A first session
+/// (`before` is `None`) is not a change; an unreadable pin after a valid one is.
+pub fn pin_changed(before: Option<&crate::identity::Fingerprint>, session: &str) -> bool {
+    let Some(before) = before else { return false };
+    let after = serde_json::from_str::<serde_json::Value>(session)
+        .ok()
+        .and_then(|v| v.get("pin").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .and_then(|pin| crate::invite::parse_pin(&pin).ok());
+    after.as_ref() != Some(before)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +131,19 @@ mod tests {
         assert_eq!(load_in(&dir, a), None);
         assert!(!save_in(&dir, a, &"x".repeat(MAX_LEN + 1)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_session_that_names_another_pin_is_a_change() {
+        let old = [0xAA; 32];
+        let same = format!(r#"{{"token":"t","pin":"{}"}}"#, "aa".repeat(32));
+        let other = format!(r#"{{"token":"t","pin":"{}"}}"#, "bb".repeat(32));
+        assert!(!pin_changed(None, &other), "first sign-in is not a change");
+        assert!(!pin_changed(Some(&old), &same));
+        let same_upper = format!(r#"{{"token":"t","pin":"{}"}}"#, "AA".repeat(32));
+        assert!(!pin_changed(Some(&old), &same_upper), "the same pin in another case");
+        assert!(pin_changed(Some(&old), &other));
+        assert!(pin_changed(Some(&old), r#"{"token":"t","pin":"not-a-pin"}"#));
+        assert!(pin_changed(Some(&old), "not json"));
     }
 }

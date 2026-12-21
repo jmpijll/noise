@@ -1911,9 +1911,18 @@ fn handle_ipc(
             match msg.cmd.as_str() {
                 "saveSession" => {
                     let session = msg.payload.get("session").and_then(Value::as_str).unwrap_or("");
+                    // The session (and its pin) is the page's content, not
+                    // native trust: a pin it changes never moves a Noise ID
+                    // link. A staged link for the old pin is dropped; the
+                    // committed one stays inert until a native relink.
+                    let before = identity_signer::load_stored_pin(&origin);
                     let ok = serde_json::from_str::<Value>(session)
                         .is_ok_and(|v| v["token"].is_string() && v["pin"].is_string())
                         && session_store::save(&origin, session);
+                    if ok && session_store::pin_changed(before.as_ref(), session) {
+                        identity_signer::session_pin_changed(&origin);
+                        log::line("identity", "a server page saved a session with a different server pin; its Noise ID link needs a native relink");
+                    }
                     resolve_ipc_for_origin(&view.webview, &origin, msg.id, doc, ok, &json!(ok));
                 }
                 "loadSession" => {
@@ -1955,6 +1964,26 @@ fn handle_ipc(
                 .get("url")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let nav_before = view.nav_epoch.load(Ordering::SeqCst);
+            let live = || view.webview.url().ok().and_then(|u| config::url_origin(&u));
+            let allowed = allow_server_removal(
+                page == servers::LAUNCHER, origin_url, &page_url, live().as_deref(), url,
+                |caller, target| {
+                    // A remote rail can request removal, but only the local user
+                    // can authorize changing another server's saved credentials.
+                    pages.servers.shown() == page && is_foreground_window(window)
+                        && confirm_server_removal(native_hwnd(window.hwnd()), caller, target)
+                        && reverify_modal_state(
+                            is_foreground_window(window), pages.servers.shown() == page,
+                            view.doc_gen == doc_gen, view.nav_epoch.load(Ordering::SeqCst),
+                            nav_before, live().as_deref(), caller,
+                        )
+                },
+            );
+            if !allowed {
+                reply(pages, false, &json!("Server kept"));
+                return Vec::new();
+            }
             // Removed only once the shorter list is saved: otherwise the
             // server stays, in memory as on disk, and the launcher says so.
             let mut cfg = shared_cfg.lock().unwrap();
@@ -2837,6 +2866,38 @@ fn update_host(cfg: &DesktopConfig, page_url: &str) -> Option<String> {
     config::url_origin(url).filter(|_| cfg.is_saved_server_origin(url) && !config::is_launcher_origin(url))
 }
 
+fn allow_server_removal(
+    launcher: bool,
+    caller_url: &str,
+    page_url: &str,
+    live: Option<&str>,
+    target_url: &str,
+    confirm: impl FnOnce(&str, &str) -> bool,
+) -> bool {
+    let (Some(caller), Some(target)) = (config::url_origin(caller_url), config::url_origin(target_url)) else {
+        return false;
+    };
+    if config::url_origin(page_url).as_ref() != Some(&caller)
+        || live != Some(caller.as_str()) || config::is_launcher_origin(&target)
+        || launcher != config::is_launcher_origin(&caller)
+    {
+        return false;
+    }
+    // The local launcher already confirms. A server may also remove its own
+    // saved shortcut after a kick or ban, including while it is in the background.
+    launcher || caller == target || confirm(&caller, &target)
+}
+
+fn confirm_server_removal(hwnd: windows::Win32::Foundation::HWND, caller: &str, target: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
+    use windows::core::{PCWSTR, w};
+    let text: Vec<u16> = format!(
+        "Remove {target} from Noise on this PC?\n\nThis closes that server and removes its saved sign-in and local Noise ID link.\n\nRequested by {caller}.\0"
+    ).encode_utf16().collect();
+    // SAFETY: the owner window and NUL-terminated prompt live through the modal call.
+    unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Remove server shortcut"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES }
+}
+
 fn confirm_windows_update(hwnd: windows::Win32::Foundation::HWND, version: &str) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
     use windows::core::{PCWSTR, w};
@@ -3712,16 +3773,11 @@ fn map_process_failed_kind(
     }
 }
 
-/// What the app grants the page without asking. Clipboard reading is the
-/// page's own Paste (its text-field menu, rc.4): WebView2 would otherwise
-/// prompt with its own dialog for every paste. Only the allowed Noise
-/// servers ever load in the webview (the navigation handler).
+/// Each saved server may be independently operated. Let WebView2 mediate
+/// microphone and clipboard access, including the text-field Paste action.
 fn desktop_permission(kind: PermissionKind) -> PermissionResponse {
     match kind {
-        PermissionKind::Microphone
-        | PermissionKind::Notifications
-        | PermissionKind::Autoplay
-        | PermissionKind::ClipboardRead => PermissionResponse::Allow,
+        PermissionKind::Notifications | PermissionKind::Autoplay => PermissionResponse::Allow,
         _ => PermissionResponse::Default,
     }
 }
@@ -4260,15 +4316,27 @@ unsafe fn image_identity(process: windows::Win32::Foundation::HANDLE) -> Option<
 mod tests {
     use super::*;
 
-    /// rc.4: the page's own Paste reads the clipboard without WebView2's
-    /// prompt; the microphone, notifications and autoplay stay granted, and
-    /// everything else keeps WebView2's default.
+    #[test]
+    fn removing_another_server_requires_local_approval() {
+        let a = "https://a.example";
+        let b = "https://b.example";
+        let launcher = "http://noise.localhost";
+        let no_prompt = |_: &str, _: &str| panic!("unexpected confirmation");
+        assert!(allow_server_removal(false, a, a, Some(a), "https://a.example:443/client/", no_prompt));
+        assert!(allow_server_removal(true, launcher, launcher, Some(launcher), b, no_prompt));
+        assert!(!allow_server_removal(false, a, a, Some(a), b, |_, _| false));
+        assert!(allow_server_removal(false, a, a, Some(a), b, |from, to| from == a && to == b));
+        assert!(!allow_server_removal(false, a, a, Some(b), b, no_prompt));
+        assert!(!allow_server_removal(false, launcher, launcher, Some(launcher), b, no_prompt));
+        assert!(!allow_server_removal(false, a, a, Some(a), "invalid", no_prompt));
+    }
+
     #[test]
     fn permissions_granted_to_the_page() {
-        for kind in [PermissionKind::Microphone, PermissionKind::Notifications, PermissionKind::Autoplay, PermissionKind::ClipboardRead] {
+        for kind in [PermissionKind::Notifications, PermissionKind::Autoplay] {
             assert!(matches!(desktop_permission(kind), PermissionResponse::Allow), "{kind:?}");
         }
-        for kind in [PermissionKind::Camera, PermissionKind::Geolocation, PermissionKind::FileSystemAccess, PermissionKind::Other] {
+        for kind in [PermissionKind::Microphone, PermissionKind::ClipboardRead, PermissionKind::Camera, PermissionKind::Geolocation, PermissionKind::FileSystemAccess, PermissionKind::Other] {
             assert!(matches!(desktop_permission(kind), PermissionResponse::Default), "{kind:?}");
         }
     }

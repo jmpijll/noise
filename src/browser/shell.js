@@ -434,8 +434,10 @@
     closeMenu();
     if (target === location.origin) $('logout').click();
     else if (desktop) {
-      Promise.resolve(desktop.removeServer?.(target + '/')).catch(() => {});
-      origins.delete(target); draw();
+      const removing = target;
+      Promise.resolve(desktop.removeServer?.(removing + '/')).then((ok) => {
+        if (ok) { origins.delete(removing); draw(); }
+      }).catch(() => {});
     } else {
       origins.delete(target);
       save(key, [...origins.keys()]);
