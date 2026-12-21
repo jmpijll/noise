@@ -68,7 +68,7 @@ const GIF = 'R0lGODlhBAADAPAAAP8AAP///yH5BAAAAAAALAAAAAAEAAMAAAIDhI9WADs=';
 // GET, or download_chunk from an older path) counted per file, and held back
 // or failed while a check asks for it.
 function intercept(b) {
-  const state = { chunks: new Map(), previews: [], mode: 'pass', delay: 1500 };
+  const state = { chunks: new Map(), previews: [], mode: 'pass', held: [] };
   b.ws.addEventListener('message', (event) => {
     let m;
     try { m = JSON.parse(typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8')); } catch { return; }
@@ -87,7 +87,7 @@ function intercept(b) {
     state.chunks.set(cmd.attachment_id, (state.chunks.get(cmd.attachment_id) || 0) + 1);
     if (state.mode === 'fail') {
       b.send('Fetch.fulfillRequest', { requestId, responseCode: 503, responseHeaders: [{ name: 'Content-Type', value: 'text/plain' }], body: Buffer.from('busy').toString('base64') }).catch(() => {});
-    } else if (state.mode === 'delay') setTimeout(() => b.send('Fetch.continueRequest', { requestId }).catch(() => {}), state.delay);
+    } else if (state.mode === 'hold') state.held.push(requestId);
     else b.send('Fetch.continueRequest', { requestId }).catch(() => {});
   });
   return b.send('Fetch.enable', { patterns: [{ urlPattern: 'https://x.test/*', requestStage: 'Request' }, { urlPattern: 'https://i.ytimg.com/*', requestStage: 'Request' }, { urlPattern: '*/api/v1/request*', requestStage: 'Request' }, { urlPattern: '*/api/v1/attachments/*', requestStage: 'Request' }] }).then(() => state);
@@ -97,7 +97,7 @@ async function open(h, label, before = null) {
   await size(b, 1440, 900);
   await b.send('Emulation.setFocusEmulationEnabled', { enabled: true });
   const net = await intercept(b);
-  before?.(net);
+  await before?.(net, b);
   // Clipboard writes land here (no permission prompt headless).
   await b.send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.copied = null; try { Object.defineProperty(navigator, "clipboard", { value: { writeText: async (t) => { window.copied = t; } } }); } catch {}' });
   await b.navigate(h.signInUrl('jamie'));
@@ -131,19 +131,35 @@ try {
   const imageFile = image.attachments[0];
 
   // ---- 3. Loading: a fresh device, the file's chunks held back.
-  const A = await open(h, 'fb-chat-a', (net) => { net.mode = 'delay'; });
+  // Windows runners can start with reduced motion. Select the initial
+  // preference before startup and hold downloads until both states are read.
+  const motion = (page, value) => page.send('Emulation.setEmulatedMedia', {
+    features: value ? [{ name: 'prefers-reduced-motion', value }] : [],
+  });
+  const A = await open(h, 'fb-chat-a', (net, page) => {
+    net.mode = 'hold';
+    return motion(page, 'no-preference');
+  });
   const b = A.b;
   browsers.push(b);
   await b.evaluate(`${q('#channels')}.querySelector('button[data-id="${ch.general}"]').click()`);
   const media = `${post("here's the frame-time graph")}?.querySelector('.attachment-media')`;
   await waitFor(b, 'placeholder', `!!${media}?.querySelector('.media-placeholder')`);
-  const ph = await b.evaluate(`(() => { const p = ${media}.querySelector('.media-placeholder'), r = p.getBoundingClientRect();
+  const placeholder = () => b.evaluate(`(() => { const p = ${media}.querySelector('.media-placeholder'), r = p.getBoundingClientRect();
     return { ratio: Math.round(r.width / r.height * 100) / 100, w: Math.round(r.width), text: ${media}.textContent, shimmer: getComputedStyle(p, '::after').animationName,
       failed: ${media}.classList.contains('is-failed'), old: document.body.textContent.includes('File is not cached') }; })()`);
-  check('3. an image on its way shows a placeholder at its shape (840×280 → 3:1), with a shimmer, not "File is not cached"',
-    Math.abs(ph.ratio - 3) < 0.05 && ph.w === 400 && ph.shimmer !== 'none' && !ph.failed && !ph.old && !ph.text.includes('Retry'), JSON.stringify(ph));
-  await waitFor(b, 'image landed', `!!${media}?.querySelector('img.post-image') && ${media}.querySelector('img.post-image').complete`, 30000);
+  const valid = ph => Math.abs(ph.ratio - 3) < 0.05 && ph.w === 400 && !ph.failed && !ph.old && !ph.text.includes('Retry');
+  const ph = await placeholder();
+  check('3. the 3:1 image placeholder shimmers while loading with motion enabled',
+    valid(ph) && ph.shimmer === 'media-shimmer', JSON.stringify(ph));
+  await motion(b, 'reduce');
+  const still = await placeholder();
+  check('3. reduced motion keeps the loading placeholder at the same size without shimmer',
+    valid(still) && still.ratio === ph.ratio && still.shimmer === 'none', JSON.stringify(still));
+  await motion(b, null);
   A.net.mode = 'pass';
+  await Promise.all(A.net.held.splice(0).map(requestId => b.send('Fetch.continueRequest', { requestId })));
+  await waitFor(b, 'image landed', `!!${media}?.querySelector('img.post-image') && ${media}.querySelector('img.post-image').complete`, 30000);
   await wait(1500);
   const chunks = A.net.chunks.get(imageFile.attachment_id);
   check('3. the file downloads once (one GET, backfill included)', chunks === 1, JSON.stringify({ chunks, size: imageFile.size_bytes }));
