@@ -137,7 +137,7 @@ function installSources(hz) {
 }
 
 const browser = process.argv.find(s => s.startsWith('--browser='))?.slice(10) ?? 'chrome';
-assert.ok(['chrome','edge'].includes(browser));
+assert.ok(['auto','chrome','edge'].includes(browser));
 const clients = [];
 installCleanup();
 const host = await startDevUi({binary:process.env.NOISE_TEST_SERVER_BINARY, port:0, seed:'demo',

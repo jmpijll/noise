@@ -617,30 +617,28 @@ async function checkRotationAnchor(b) {
   // Sign-in can finish before the demo's avatars and fonts have settled.
   await b.evaluate('Promise.all([document.fonts.ready, ...Array.from(document.querySelectorAll("#feed img"), i => i.decode().catch(() => {}))]).then(() => true)');
   await waitFor(b, 'scrollable chat', "document.querySelector('#feed').scrollHeight > document.querySelector('#feed').clientHeight + 80");
-  const positions = await b.evaluate(`(async () => {
+  const reflow = () => b.evaluate(`(async () => {
     const feed = document.querySelector('#feed');
     const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    const end = () => feed.scrollHeight - feed.clientHeight - feed.scrollTop;
-    const reflow = async () => {
-      feed.style.width = 'calc(100% - 124px)';
-      feed.scrollTop += 30;
-      feed.dispatchEvent(new Event('scroll'));
-      await settle();
-      const gap = end();
-      feed.style.removeProperty('width');
-      await settle();
-      return gap;
-    };
-    feed.scrollTop = feed.scrollHeight;
+    feed.style.width = 'calc(100% - 124px)';
+    feed.scrollTop += 30;
+    feed.dispatchEvent(new Event('scroll'));
     await settle();
-    const pinned = await reflow();
-    feed.scrollTop = 0;
+    const gap = feed.scrollHeight - feed.clientHeight - feed.scrollTop;
+    feed.style.removeProperty('width');
     await settle();
-    const reading = await reflow();
-    feed.scrollTop = feed.scrollHeight;
-    await settle();
-    return { pinned, reading };
+    return gap;
   })()`);
+  const end = "(() => {const f = document.querySelector('#feed'); return f.scrollHeight - f.clientHeight - f.scrollTop})()";
+  await waitFor(b, 'chat following the latest message', end + ' <= 1');
+  const pinned = await reflow();
+  // Only actual reader input releases an anchored position. A programmatic
+  // scroll during reflow can be treated as the browser adjusting the viewport.
+  await swipePane(b, '#feed', 1);
+  await waitFor(b, 'reader scrolled back before rotation', end + ' > 78');
+  const positions = { pinned, reading: await reflow() };
+  await b.evaluate("document.querySelector('#feed').scrollTop = document.querySelector('#feed').scrollHeight");
+  await waitFor(b, 'back at the latest message', end + ' <= 1');
   assert.ok(positions.pinned <= 1 && positions.reading > 48, 'rotation preserves the reader’s position ' + JSON.stringify(positions));
 }
 
@@ -3633,6 +3631,9 @@ SECTIONS.sort((a, b) => ORDER.indexOf(a.name) - ORDER.indexOf(b.name));
 const failures = [];
 let passed = 0;
 try {
+  for (const name of only ?? []) {
+    assert.ok(SECTIONS.some(section => section.name === name), 'Unknown mobile section: ' + name);
+  }
   for (const { name, run } of SECTIONS) {
     if (only && !only.includes(name)) continue;
     try {

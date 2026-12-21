@@ -15,6 +15,11 @@ const isPublic = process.argv[2] === '--public';
 let host;
 const browsers = [];
 const query = (s) => 'document.querySelector(' + JSON.stringify(s) + ')';
+// End-to-end observations include the UI and the polling interval. Compare
+// like-for-like runners only. Do not log the origin, account or message data.
+function milestone(name, start) {
+  if (!isPublic) console.log(`[journey] ${name} ${Math.round(performance.now() - start)} ms`);
+}
 async function until(label, fn, ms = 20000) {
   const end = Date.now() + ms;
   do {
@@ -343,6 +348,7 @@ async function exerciseMedia(a, b, c) {
     'two share offers',
     roomRoot + ".querySelectorAll('[data-action=watch-stream]').length===2",
   );
+  const watching = performance.now();
   await roomClick(c,'[data-action=watch-stream]');
   await roomClick(c, '[data-action=watch-stream][aria-pressed=false]');
   await waitFor(
@@ -350,6 +356,7 @@ async function exerciseMedia(a, b, c) {
     'two independently advancing videos',
     "[...document.querySelectorAll('.media-tile video')].filter(v=>v.videoWidth===320 && v.getVideoPlaybackQuality().totalVideoFrames>8).length===2",
   );
+  milestone('watch to two advancing pictures', watching);
   const frames = await c.evaluate(`[...document.querySelectorAll('.media-tile video')].map(v=>{
     const canvas=document.createElement('canvas');canvas.width=canvas.height=1;
     const ctx=canvas.getContext('2d');ctx.drawImage(v,100,30,1,1,0,0,1,1);
@@ -399,8 +406,18 @@ async function exerciseMedia(a, b, c) {
   await waitFor(c,'text draft and active call after leaving the room view',
     "document.getElementById('message').value==='Keep this draft' && document.getElementById('compose-form').checkVisibility() && !document.querySelector('.voice-stage').checkVisibility() && document.querySelector('[data-action=return-to-voice]').checkVisibility()");
   await workspaceScreenshot(c,'text-channel');
+  const returning = performance.now();
   await click(c,'[data-action=return-to-voice]');
   assert.ok(await c.evaluate("originalPlayers.every(v => v.isConnected && !v.paused && v.checkVisibility()) && testMedia.micRequests===1"));
+  // A frozen media element can be connected, visible and unpaused. Require
+  // fresh frames on both original players after returning from chat.
+  const displayed = 'originalPlayers.map(v => { const q = v.getVideoPlaybackQuality(); return q.totalVideoFrames - q.droppedVideoFrames; })';
+  const counts = await c.evaluate(displayed);
+  assert.equal(counts.length, 2);
+  await waitFor(c, 'both streams resume after returning from chat',
+    `originalPlayers.every(v => v.isConnected && v.checkVisibility() && !v.paused) &&
+      ${displayed}.every((n, i) => n >= ${JSON.stringify(counts)}[i] + 3)`);
+  milestone('return from chat to three more frames on each stream', returning);
   await click(c, '[data-action=dock-mute]');
   assert.equal(
     await c.evaluate(query('[data-action=dock-mute]') + ".getAttribute('aria-pressed')"),
@@ -650,6 +667,7 @@ async function runLocal() {
   const connection ={ latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
   await b.send('Network.enable');
   await b.send('Network.emulateNetworkConditions', { ...connection, offline: true });
+  let reconnecting;
   try {
     await b.evaluate(`document.querySelector('#message').value='Queued from the VM test';
       document.querySelector('#compose-form').requestSubmit()`);
@@ -660,11 +678,13 @@ async function runLocal() {
     );
     assert.equal(await b.evaluate(query('#online-members') + '.textContent'), 'Offline');
   } finally {
+    reconnecting = performance.now();
     await b.send('Network.emulateNetworkConditions', { ...connection, offline: false });
   }
   await until('queued message delivered once after reconnect', async () => {
     return c.evaluate(query('#feed') + ".textContent.split('Queued from the VM test').length===2");
   }, 30000);
+  milestone('reconnect to delivery on a second client', reconnecting);
   await c.evaluate('sessionStorage.clear()');
   const otherPin = (pin[0] === 'a' ? 'b' : 'a') + pin.slice(1);
   const mismatchedInvite = base + '/client/#' + otherPin + '.' + bootstrap.invite;
@@ -685,6 +705,10 @@ async function runLocal() {
   );
   await c.navigate(base + '/client/');
   await waitFor(c, 'remembered guest', query('#user-name') + ".textContent==='Viewer'");
+  await waitFor(c, 'reconnected message restored with chat history',
+    query('#feed') + ".textContent.includes('Queued from the VM test')");
+  assert.equal(await c.evaluate(query('#feed') + ".textContent.split('Queued from the VM test').length - 1"), 1,
+    'one queued message after closing and reopening the conversation');
   await exerciseMedia(a, b, c);
   await click(a, '#open-settings');
   await click(a, '[data-page=connection]');

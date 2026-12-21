@@ -521,13 +521,49 @@ const mediaStubScript = `(() => {
   }
 })();`;
 
+// Where the client stood, for a timeout report. CI logs are public: only
+// booleans, fixed labels and counts, never text from the page.
+const describeClient = async (b) => {
+  const view = await b.evaluate(`(() => {
+    const el = (id) => document.getElementById(id);
+    const shown = (id) => (el(id) ? !el(id).hidden : null);
+    const states = ['loading', 'valid', 'expired', 'exhausted', 'revoked', 'unknown', 'unreachable', 'mismatch'];
+    const inviteState = el('inv-card')?.dataset.state;
+    return JSON.stringify({
+      client: location.pathname === '/client/',
+      loaded: document.readyState === 'complete',
+      signIn: shown('entry'),
+      signInNotice: !!el('login-status')?.textContent,
+      invite: shown('invite'),
+      inviteState: shown('invite') ? (states.includes(inviteState) ? inviteState : 'other') : null,
+      workspace: shown('panes'),
+      named: !!el('user-name')?.textContent,
+      sessionBanner: shown('session-banner'),
+      online: navigator.onLine,
+      tabSession: !!sessionStorage.getItem('noise.web.session.v1'),
+      legacyGuest: !!localStorage.getItem('noise.web.guest.v1'),
+      serviceWorker: !!navigator.serviceWorker?.controller,
+    });
+  })()`, { timeoutMs: 3000 }).catch(() => 'unavailable');
+  // Still running: startup is waiting on storage, a lock or the host.
+  const startup = await startupDone(b, 1500).then(
+    () => 'finished',
+    (e) => (/CDP timeout/.test(e.message) ? 'still running' : 'failed'),
+  );
+  return `state ${view} startup: ${startup}, page errors: ${b.pageErrors.length}`;
+};
+
 const waitFor = async (b, desc, expr, timeout = 15000) => {
   const end = Date.now() + timeout;
+  let checkThrew = false;
   while (Date.now() < end) {
-    if (await b.evaluate(expr).catch(() => false)) return;
+    if (await b.evaluate(expr).catch(() => { checkThrew = true; return false; })) return;
     await new Promise((r) => setTimeout(r, 40));
   }
-  throw new Error('Timeout waiting for ' + desc + ' | ' + b.pageErrors.slice(-3).join(' | '));
+  throw new Error(
+    'Timeout waiting for ' + desc +
+    '\n  ' + await describeClient(b) + (checkThrew ? ', check threw: true' : ''),
+  );
 };
 
 const waitUntil = async (desc, fn, timeout = 10000) => {
@@ -538,6 +574,41 @@ const waitUntil = async (desc, fn, timeout = 10000) => {
   }
   throw new Error('Timeout waiting for ' + desc);
 };
+
+// index.html ships with the sign-in form visible and the workspace hidden, and
+// app.mjs decides what to restore across awaits (protected storage, the host)
+// in its top-level await. A wait on the sign-in or invite screen is therefore
+// true before that decision is made: "did not restore" would pass on the static
+// markup alone, and storage seeded for the NEXT page load can be consumed by
+// the page still starting up (it migrates a legacy guest out of localStorage).
+// Importing the page's own entry module returns the instance already loading:
+// it resolves once startup has finished and rejects if startup threw.
+const startupDone = (b, timeoutMs) => b.evaluate(`(() => {
+  const entry = document.querySelector('script[type="module"][src$="/app.mjs"]');
+  if (!entry) throw new Error('client entry module not found on ' + location.pathname);
+  return import(entry.src).then(() => true);
+})()`, { timeoutMs });
+const clientSettled = async (b, timeoutMs = 20000) => {
+  try {
+    await startupDone(b, timeoutMs);
+  } catch (e) {
+    if (!/CDP timeout/.test(e.message)) throw e;
+    throw new Error('Client startup did not finish within ' + timeoutMs + ' ms\n  ' + await describeClient(b));
+  }
+};
+
+// For a state the client must END UP in (signed out, invite page): wait for it,
+// let startup finish, then require that it still holds.
+const settledOn = async (b, desc, expr, timeout) => {
+  await waitFor(b, desc, expr, timeout);
+  await clientSettled(b);
+  assert.equal(!!(await b.evaluate(expr)), true, desc + ' (still true once client startup finished)');
+};
+const SIGNED_OUT = "!document.getElementById('entry').hidden && document.getElementById('panes').hidden";
+// Sign-out shows the sign-in screen when the local purge commits and finishes
+// (the button is released) once the host has answered. A sign-in submitted in
+// between is dropped when sign-out completes, so the next sign-in waits for it.
+const SIGN_OUT_DONE = SIGNED_OUT + " && !document.getElementById('logout').disabled";
 
 const readIdbRecord = (b, key = 'current') => b.evaluate(`new Promise((resolve) => {
   const req = indexedDB.open('noise-device-session-v1', 1);
@@ -616,7 +687,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       await b.evaluate(`sessionStorage.clear()`);
       await b.navigate('about:blank');
       await b.navigate(origin + '/client/');
-      await waitFor(b, 'returned to sign-in after tab close', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+      await settledOn(b, 'returned to sign-in after tab close', SIGNED_OUT);
     });
 
     await t.test('explicit Remember for 7 days sends remember_device: true, encrypts in IndexedDB, survives restart with fixed timeout, and works offline', async () => {
@@ -663,7 +734,9 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       await b.evaluate(`sessionStorage.clear()`);
       await b.navigate('about:blank');
       await b.navigate(`${origin}/client/#${OTHER_PIN}.${'A'.repeat(43)}`);
-      await waitFor(b, 'invite mismatch screen', "!document.getElementById('invite').hidden && document.getElementById('panes').hidden");
+      await settledOn(b, 'invite mismatch screen', "!document.getElementById('invite').hidden && document.getElementById('panes').hidden");
+      assert.equal(await b.evaluate(`sessionStorage.getItem('noise.web.session.v1')`), null, 'mismatched invite opens no session from the remembered sign-in');
+      assert.ok(await readIdbRecord(b), 'visiting a mismatched invite keeps the remembered sign-in');
 
       // Offline restart with valid remembered session reopens cached workspace + offline banner!
       host.setOffline(true);
@@ -727,7 +800,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       await b.evaluate(`sessionStorage.clear()`);
       await b.navigate('about:blank');
       await b.navigate(origin + '/client/');
-      await waitFor(b, 'lands on sign-in not X', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+      await settledOn(b, 'lands on sign-in not X', SIGNED_OUT);
     });
 
     await t.test('expired local record deletes immediately even offline, sends best-effort sign_out online, and startup refusal shows clear copy', async () => {
@@ -748,7 +821,8 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
         await b.navigate(origin + '/client/');
         await waitUntil('expired record deleted while offline', async () => (await readIdbRecord(b)) === null);
         await waitFor(b, 'offline expired notice', `document.getElementById('login-status').textContent === ${JSON.stringify(EXPIRED_SESSION_MESSAGE)}`);
-        assert.equal(await b.evaluate(`document.getElementById('panes').hidden`), true);
+        await clientSettled(b);
+        assert.equal(await b.evaluate(SIGNED_OUT), true, 'expired sign-in stays on the sign-in screen offline');
       } finally {
         host.setOffline(false);
       }
@@ -770,6 +844,8 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       await waitUntil('expired record deleted online', async () => (await readIdbRecord(b)) === null);
       await waitUntil('best-effort sign_out sent online', () => host.retiredTokens.includes(tokOnline));
       await waitFor(b, 'online expired notice', `document.getElementById('login-status').textContent === ${JSON.stringify(EXPIRED_SESSION_MESSAGE)}`);
+      await clientSettled(b);
+      assert.equal(await b.evaluate(SIGNED_OUT), true, 'expired sign-in stays on the sign-in screen online');
 
       // Startup refusal of a remembered token that still looks locally valid (host clock ahead or revoked):
       // never leaks raw "unauthenticated", clears local record, and shows clear sign-in guidance.
@@ -786,6 +862,8 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
         'startup refusal message shown',
         "!document.getElementById('entry').hidden && document.getElementById('login-status').textContent === 'Your saved sign-in on this browser ended. Sign in again.'",
       );
+      await clientSettled(b);
+      assert.equal(await b.evaluate(SIGNED_OUT), true, 'refused sign-in stays on the sign-in screen');
       assert.equal(await readIdbRecord(b), null, 'refused remembered record deleted on startup');
     });
 
@@ -820,7 +898,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
     await t.test('lock broadcast during delayed IndexedDB save is never missed', async () => {
       await b.navigate('about:blank');
       await b.navigate(origin + '/client/');
-      await waitFor(b, 'login ready for race test', "!document.getElementById('entry').hidden");
+      await settledOn(b, 'login ready for race test', SIGNED_OUT);
       await b.evaluate(`(() => {
         const origPut = IDBObjectStore.prototype.put;
         let hooked = false;
@@ -1007,7 +1085,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
     await t.test('open-tab expiry locks on time even offline mid-call without bypass, and cannot disable a switched valid account', async () => {
       // Sign out cleanly, then sign in as Ari with Remember checked and a short Unix-second expiry.
       await c.evaluate(`document.getElementById('logout').click()`);
-      await waitFor(c, 'back at login for expiry test', "!document.getElementById('entry').hidden");
+      await waitFor(c, 'back at login for expiry test', SIGN_OUT_DONE);
 
       host.setNextExpirySec(Math.ceil(Date.now() / 1000) + 4);
       await c.evaluate(`(() => {
@@ -1069,7 +1147,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       })()`);
       await waitFor(c, 'ari signed in briefly', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
       await c.evaluate(`document.getElementById('logout').click()`);
-      await waitFor(c, 'login for mina', "!document.getElementById('entry').hidden");
+      await waitFor(c, 'login for mina', SIGN_OUT_DONE);
       await c.evaluate(`(() => {
         document.getElementById('username').value = 'mina';
         document.getElementById('password').value = 'correct-pass-99';
@@ -1166,6 +1244,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       await w.navigate(origin + '/client/');
       await waitFor(w, 'host expiry retires the saved Windows token', "window.__discarded === 'host-expired-win' && !document.getElementById('entry').hidden");
       assert.equal(await w.evaluate('!!window.__cleared'), false);
+      await clientSettled(w);
       await w.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: skewedId });
       const winGuestScriptId = (await w.send('Page.addScriptToEvaluateOnNewDocument', {
         source: `(() => {
@@ -1247,7 +1326,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
     await p.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await p.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await p.navigate(origin + '/client/');
-    await waitFor(p, 'phone login', "!document.getElementById('entry').hidden && document.body.dataset.layout === 'phone'");
+    await settledOn(p, 'phone login', "!document.getElementById('entry').hidden && document.body.dataset.layout === 'phone'");
 
     await t.test('phone remember control has >= 44px touch target and guest persistence stays preserved', async () => {
       const box = await p.evaluate(`(() => {
@@ -1337,7 +1416,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       // Reload into a clean document so the removed IDB-blocking script is no longer active.
       await p.navigate('about:blank');
       await p.navigate(origin + '/client/');
-      await waitFor(p, 'clean login after IDB failure test', "!document.getElementById('entry').hidden");
+      await settledOn(p, 'clean login after IDB failure test', SIGNED_OUT);
 
       // Regression: remembered 7-day account with a stale legacy guest in localStorage discards the stale guest
       // (never sealing it into IDB), and when the 7-day account expires, startup shows EXPIRED_SESSION_MESSAGE
@@ -1355,6 +1434,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       await waitFor(p, 'remembered Ari restored without sealing stale guest', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
       assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null, 'stale legacy guest discarded');
       assert.equal(await readIdbRecord(p, 'guest'), null, 'stale legacy guest was NOT sealed into IDB');
+      await clientSettled(p);
 
       // Now expire the 7-day remembered account while BOTH a stale legacy guest AND a stale protected guest exist:
       // must show EXPIRED_SESSION_MESSAGE and never fall back to GuestFox (even after reloading again).
@@ -1383,25 +1463,62 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       // Subsequent reload must remain on login screen, never resurrecting the stale guest.
       await p.navigate('about:blank');
       await p.navigate(origin + '/client/');
-      await waitFor(p, 'remains on login after second reload', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+      await settledOn(p, 'remains on login after second reload', SIGNED_OUT);
+      assert.equal(await readIdbRecord(p, 'guest'), null, 'no guest record resurfaces on the second reload');
 
       // Mismatched invite pin in URL does NOT auto-sign-in or destroy a legitimate legacy guest for PIN.
+      // The guest is seeded only once this page has finished starting (settledOn above): a /client/
+      // page that is still starting would migrate it into protected storage itself, and the invite
+      // page would then find no legacy record to preserve (the RC17 CI and RC18 local failure).
       const legitGuestTok = host.mintGuest();
+      const legitGuestRaw = JSON.stringify({ token: legitGuestTok, pin: PIN, digest: 'legit-pin' });
       await p.evaluate(`(() => {
         sessionStorage.clear();
-        localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(JSON.stringify({ token: legitGuestTok, pin: PIN, digest: 'legit-pin' }))});
+        localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(legitGuestRaw)});
       })()`);
       await p.navigate('about:blank');
       await p.navigate(`${origin}/client/#${OTHER_PIN}.${'M'.repeat(43)}`);
-      await waitFor(p, 'mismatch invite shown without auto-signin', "!document.getElementById('invite').hidden && document.getElementById('panes').hidden");
-      assert.ok(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), 'mismatched invite URL preserves legitimate guest');
+      // What the guest sees: the invite is refused as being for another server, with nothing to join.
+      await settledOn(
+        p,
+        'mismatch invite shown without auto-signin',
+        "!document.getElementById('invite').hidden && document.getElementById('panes').hidden && document.getElementById('inv-card').dataset.state === 'mismatch'",
+      );
+      const mismatchView = await p.evaluate(`({
+        title: document.getElementById('inv-state-title').textContent,
+        stateShown: !document.getElementById('inv-state').hidden,
+        formHidden: document.getElementById('inv-form').hidden,
+        trust: document.getElementById('inv-vf').textContent,
+        hashRemoved: !location.hash,
+        tabAbsent: sessionStorage.getItem('noise.web.session.v1') === null,
+        guestUnchanged: localStorage.getItem('noise.web.guest.v1') === ${JSON.stringify(legitGuestRaw)},
+      })`);
+      assert.equal(mismatchView.stateShown, true, 'mismatch explanation is visible');
+      assert.match(mismatchView.title, /Not the server this invite is for/);
+      assert.match(mismatchView.trust, /Server key doesn’t match this invite/);
+      assert.equal(mismatchView.formHidden, true, 'a mismatched invite offers no join form');
+      assert.ok(mismatchView.hashRemoved, 'invite secret is removed from the address bar');
+      assert.ok(mismatchView.tabAbsent, 'mismatched invite opens no session for the saved guest');
+      assert.ok(mismatchView.guestUnchanged, 'mismatched invite URL preserves legitimate guest unchanged');
+      assert.equal(await readIdbRecord(p, 'guest'), null, 'guest for another server is not moved while its invite is refused');
+      assert.equal(host.activeTokens.has(legitGuestTok), true, 'mismatched invite does not sign the saved guest out on its own host');
       // Returning cleanly to /client/ restores and migrates the legitimate guest.
       await p.navigate('about:blank');
       await p.navigate(origin + '/client/');
       await waitFor(p, 'legitimate guest restored after mismatched invite visit', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'GuestFox'");
-      assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null);
+      await clientSettled(p);
+      assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null, 'plaintext guest removed once protected');
+      assert.ok(await p.evaluate(`JSON.parse(sessionStorage.getItem('noise.web.session.v1')).token === ${JSON.stringify(legitGuestTok)}`), 'restored as the guest that was saved');
+      const legitRec = await readIdbRecord(p, 'guest');
+      assert.ok(legitRec && legitRec.hasCiphertext && legitRec.extractable === false, 'restored guest is sealed in protected IndexedDB');
+      assert.equal(legitRec.cipherTextUtf8.includes(legitGuestTok), false, 'sealed guest holds no plaintext token');
       await p.evaluate(`document.getElementById('logout').click()`);
       await waitFor(p, 'final guest signed out', "!document.getElementById('entry').hidden");
+      await waitUntil('final guest IDB cleared on sign-out', async () => (await readIdbRecord(p, 'guest')) === null);
+      // A signed-out guest stays signed out on the next visit.
+      await p.navigate('about:blank');
+      await p.navigate(origin + '/client/');
+      await settledOn(p, 'signed-out guest is not restored on the next visit', SIGNED_OUT);
     });
     await p.close();
   } finally {
@@ -1475,7 +1592,7 @@ test(
         await b.evaluate(`sessionStorage.clear()`);
         await b.navigate('about:blank');
         await b.navigate(host.client);
-        await waitFor(b, 'opt-out returns to login after restart', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+        await settledOn(b, 'opt-out returns to login after restart', SIGNED_OUT);
       });
 
       let rememberedRecord = null;
@@ -1546,7 +1663,7 @@ test(
         await b.evaluate(`sessionStorage.clear()`);
         await b.navigate('about:blank');
         await b.navigate(host.client);
-        await waitFor(b, 'lands on sign-in after server revocation', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+        await settledOn(b, 'lands on sign-in after server revocation', SIGNED_OUT);
       });
     } finally {
       await b.close().catch(() => {});
