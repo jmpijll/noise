@@ -58,6 +58,19 @@ article { margin-block:var(--panel-pad) }
 @media (pointer:coarse), (max-width:650px) {
   .setup select, .setup label { min-height:var(--tap); display:flex; align-items:center }
 }
+.join-demo .join-prompt { box-shadow:none }
+.join-demo .route { display:flex; flex-wrap:wrap; align-items:center; gap:var(--action-gap); margin-block:var(--sp-4); color:var(--fg2) }
+.join-demo .route label { flex:1 1 144px; min-width:0 }
+.join-demo select { width:100%; min-width:0; color:var(--fg); background:var(--bg3); border:1px solid var(--line2); border-radius:var(--control-radius); padding:var(--sp-3); min-height:var(--ctl-h-md) }
+.join-demo .route > span { flex:1; min-width:0 }
+.join-demo .route > button { flex:none }
+.join-demo .primary { color:var(--amber-ink); background:var(--amber); border-color:transparent }
+.join-demo [role=status] { overflow-wrap:anywhere }
+.join-demo .join-actions { flex-wrap:wrap; justify-content:flex-end }
+.join-demo .join-note { color:var(--fg2); font-size:var(--fs-7) }
+.join-demo .join-note b { color:var(--fg) }
+body[data-layout=phone] .join-demo :is(button,select,.remember) { min-height:var(--tap) }
+@media(pointer:coarse) { .join-demo :is(button,select,.remember) { min-height:var(--tap) } }
 .caption { display:none }
 body[data-layout=phone] .frame { padding:var(--sp-6); max-width:390px }
 body[data-layout=phone] .frame .row { grid-template-columns:minmax(0,1fr); gap:var(--action-gap) }
@@ -109,6 +122,9 @@ svg.sprite { position:absolute;width:0;height:0 }
   <section id="W131"></section>
   <section id="W132"></section>
 </div></div>
+  <section id="W133"></section>
+  <section id="W134"></section>
+  <section id="W135"></section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -155,7 +171,10 @@ function profile(letter) {
     '<button class="btn '+(letter==='B'?'primary':'')+'">'+choice[2]+'</button></div></div>';
 }
 
-const selected = {121:'B',122:'B',123:'C',124:'A',125:'B',126:'B',127:'B',128:'B',129:'A'};
+const selected = {
+  121:'B',122:'B',123:'C',124:'A',125:'B',126:'B',127:'B',128:'B',129:'A',
+  130:'B',131:'B',132:'B'
+};
 const action = (id, label, primary=false) =>
   '<button class="btn'+(primary?' primary':'')+'" data-action="'+id+'">'+label+'</button>';
 function setupRow(symbol, title, detail, actions) {
@@ -336,6 +355,124 @@ function wireSetup(card) {
     }
   };
 }
+const outputs=['Studio headphones','Desk speakers'];
+const inputs=['Studio mic','Desk mic'];
+function routes(label,names) {
+  return '<label><select aria-label="'+label+'">'+names.map(name=>'<option>'+name+'</option>').join('')+'</select></label>';
+}
+function joinCard(content) {
+  return '<div class="join-prompt">'+content+'</div>';
+}
+function beforeJoin(letter) {
+  const output=letter==='A'?'':'<div class="route">'+icon('head')+'Output'+
+    (letter==='B'?'<b>Studio headphones</b>':routes('Output',outputs))+'</div>';
+  return joinCard('<div class="join-heading"><h3>'+icon('vol')+'Join Lounge</h3>'+action('check','Check devices')+'</div>'+
+    output+'<div role="radiogroup" aria-label="Join Lounge" class="join-options">'+
+    '<button role="radio" aria-checked="true"><span class="ot">Join with microphone<small>Studio mic opens · Voice activity</small></span></button>'+
+    '<button role="radio" aria-checked="false" tabindex="-1"><span class="ot">Listen only<small>Your mic stays off.</small></span></button></div>'+
+    '<div class="join-actions"><div class="join-memory"><label class="remember"><input type="checkbox">Remember my choice for Lounge</label></div>'+
+    action('cancel','Cancel')+'<button class="btn btn-accent" data-action="join">Join with mic</button></div>');
+}
+function deviceCheck(letter) {
+  const pair=letter==='C'?'<div class="route">'+icon('head')+'Setup'+routes('Setup',['Studio headset','Desk setup'])+'</div>':'';
+  return joinCard('<div class="join-heading"><h3>'+icon('vol')+'Join Lounge</h3>'+action('done','Done')+'</div>'+
+    '<div class="join-note">Join with microphone · Mic off</div>'+pair+
+    ['Microphone','Output'].map((name,i)=>{
+      const devices=i?outputs:inputs;
+      const control=letter==='B'?routes(name,devices):'<span>'+devices[0]+'</span>';
+      return '<div class="route">'+icon(i?'vol':'mic')+control+
+        '<button class="btn" aria-label="Test '+name.toLowerCase()+'" data-action="test">'+icon(i?'play':'pulse')+'Test</button></div>';
+    }).join('')+'<div class="join-note" role="status"></div>');
+}
+function missingMic(letter) {
+  const joined=letter==='A';
+  const choice=letter==='C'?action('desk','Turn on desk mic',true):action('pick','Choose input');
+  return joinCard('<div class="join-heading"><h3>'+icon('micoff')+(joined?'Lounge · Listen only':'Join Lounge')+'</h3></div>'+
+    '<div class="join-note" role="status"><b>Studio mic unavailable</b> · Mic off</div>'+
+    '<div class="join-actions">'+(joined?'':action('cancel','Cancel')+action('listen','Listen only'))+choice+'</div>');
+}
+function wireJoin(frame) {
+  const panel=frame.querySelector('.join-prompt');
+  const find=id=>panel.querySelector('[data-action='+id+']');
+  const radios=[...panel.querySelectorAll('[role=radio]')];
+  const announce=message=>{
+    panel.innerHTML='<div role="status" tabindex="-1"></div>';
+    const status=panel.firstChild;
+    status.textContent=message;
+    status.focus();
+  };
+  function select(index) {
+    radios.forEach((radio,i)=>{
+      radio.tabIndex=i===index?0:-1;
+      radio.setAttribute('aria-checked',String(i===index));
+    });
+    panel.querySelector('input').checked=false;
+    find('join').textContent=index?'Listen only':'Join with mic';
+  }
+  radios.forEach((radio,i)=>{
+    radio.onclick=()=>{ select(i); find('join').focus(); };
+    radio.onkeydown=e=>{
+      if(!['ArrowDown','ArrowUp','ArrowLeft','ArrowRight'].includes(e.key)) return;
+      e.preventDefault();
+      select(1-i);
+      radios[1-i].focus();
+    };
+  });
+  const pair=panel.querySelector('[aria-label="Setup"]');
+  if(pair) pair.onchange=()=>{
+    panel.querySelectorAll('.route span').forEach((label,i)=>label.textContent=(i?outputs:inputs)[pair.selectedIndex]);
+  };
+  let prompt;
+  function done() {
+    if(!prompt) return announce('Back to Join Lounge · Mic off');
+    panel.replaceChildren(prompt);
+    prompt=null;
+    find('join').focus();
+  }
+  panel.onkeydown=e=>{
+    if(e.key==='Escape' && find('done')) done();
+    if(e.repeat && (e.key==='Enter'||e.key===' ')) e.preventDefault();
+  };
+  panel.onclick=e=>{
+    const button=e.target.closest('button');
+    if(!button) return;
+    switch(button.dataset.action) {
+      case 'check': {
+        const output=panel.querySelector('select')?.value||outputs[0];
+        const mode=find('join').textContent;
+        prompt=document.createDocumentFragment();
+        prompt.append(...panel.childNodes);
+        const check=document.createElement('div');
+        check.innerHTML=deviceCheck('A');
+        panel.replaceChildren(...check.firstChild.childNodes);
+        panel.querySelector('.join-note').textContent=mode+' · Mic off';
+        panel.querySelectorAll('.route span')[1].textContent=output;
+        find('test').focus();
+        break;
+      }
+      case 'done': done(); break;
+      case 'test': {
+        const route=button.closest('.route');
+        const name=route.querySelector('select')?.value||route.querySelector('span').textContent;
+        panel.querySelector('[role=status]').textContent=name+' · Test complete · Mic off';
+        break;
+      }
+      case 'cancel': announce('Cancelled · Mic off'); break;
+      case 'join': announce(radios[1].tabIndex===0?'Lounge · Listen only · Mic off':'Lounge · Studio mic on'); break;
+      case 'listen': announce('Lounge · Listen only · Mic off'); break;
+      case 'pick': {
+        const row=document.createElement('div');
+        row.className='route';
+        row.innerHTML=routes('Microphone',['Desk mic','USB mic'])+action('enable','Turn on mic',true);
+        button.replaceWith(row);
+        row.querySelector('select').focus();
+        break;
+      }
+      case 'enable': announce('Lounge · '+panel.querySelector('select').value+' on'); break;
+      case 'desk': announce('Lounge · Desk mic on'); break;
+    }
+  };
+}
 const cases = [
   [121,'How much help should stay visible?', 'Routine advice only. Warnings and recovery actions always stay visible.',helpRows,
    ['Full explanations · Current','Always readable, uses the most space.'],
@@ -384,7 +521,19 @@ const cases = [
   [132,'Where should disconnected setups live?', 'You have two saved devices offline. Forget removes the local setup with Undo and leaves current audio alone.',savedSetups,
    ['Always visible','One tap to forget. Every saved device takes a row.'],
    ['Expand Saved setups','One extra tap keeps Voice &amp; audio short.'],
-   ['Choose one at a time','Compact even with many devices. Harder to compare.']]
+   ['Choose one at a time','Compact even with many devices. Harder to compare.']],
+  [133,'Where should you see the output before joining?', 'The mic and permission details stay visible. In C the device picker is available where Noise controls playback.',beforeJoin,
+   ['Inside Check devices','Smallest prompt. Takes one tap to check where sound will play.'],
+   ['Show the output','Spot an unexpected destination without opening the test.'],
+   ['Choose the output here','Change it immediately. Adds a selector to every prompt.']],
+  [134,'How should Check devices handle switching?', 'Test actions here are simulated. Done returns to the join prompt without joining.',deviceCheck,
+   ['Test only','Open Voice &amp; audio to change devices.'],
+   ['Separate selectors','Pick any mic and output together. Two fields to scan.'],
+   ['Saved setup picker','Switch both together. Custom combinations require Settings.']],
+  [135,'What if the saved mic is missing on desktop?', 'You explicitly joined Lounge with a saved mic choice that normally skips confirmation. A different mic never opens automatically.',missingMic,
+   ['Join in Listen only','Hear the room immediately. You may join before realizing your mic is missing.'],
+   ['Pause before joining','Choose another input or listen. Adds a step to joining.'],
+   ['Offer the named default','One tap joins with the desk mic. Check its name before tapping.']]
 ];
 
 function render() {
@@ -393,8 +542,10 @@ function render() {
     options.map(([name,cost],i)=>{
       const letter = 'ABC'[i];
       const badge=selected[n]===letter?'<span class="picked">Selected for 2.1</span>':'';
+      const style=n>=133?'join-demo':n>=124?'card setup':'card';
       return '<article data-option="'+letter+'"><div class="bar"><strong>'+letter+' · '+name+'</strong>'+badge+cost+
-        '</div><div class="frame variant-'+letter+'">'+caption+'<div class="card'+(n>=124?' setup':'')+'">'+make(letter)+'</div></div></article>';
+        '</div><div class="frame variant-'+letter+'">'+(n>=133?caption.replace('Voice &amp; audio','Lounge'):caption)+
+        '<div class="'+style+'">'+make(letter)+'</div></div></article>';
     }).join('');
   }
   document.querySelectorAll('.info').forEach(button=>button.onclick=()=>{
@@ -411,6 +562,7 @@ function render() {
     };
   });
   document.querySelectorAll('.setup').forEach(wireSetup);
+  document.querySelectorAll('.join-demo').forEach(wireJoin);
   document.querySelectorAll('#W123 .buttons button').forEach(button=>button.onclick=()=>{
     const row=button.closest('.row');
     const status=row.querySelector('[role=status]');

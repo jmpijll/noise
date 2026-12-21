@@ -21,28 +21,31 @@ try {
           const el=a.querySelector('.frame');
           const {x,y,width,height}=el.getBoundingClientRect();
           return { id:a.parentElement.id+a.dataset.option, x:x+scrollX,y:y+scrollY,width,height,
-            clipped:[...el.querySelectorAll('.card,.row,.ctl,.btn,.seg2')].some(n=>n.scrollWidth>n.clientWidth+1),
-            phoneSmall:[...el.querySelectorAll('.btn,select')].some(n=>!n.closest('[hidden]') && (n.offsetHeight<44||n.offsetWidth<44)),
+            clipped:[...el.querySelectorAll('.card,.row,.ctl,.btn,.seg2,.join-prompt,.route,.join-actions')].some(n=>n.scrollWidth>n.clientWidth+1),
+            phoneSmall:[...el.querySelectorAll('.btn,select,.join-demo button,.remember')].some(n=>!n.closest('[hidden]') && (n.offsetHeight<44||n.offsetWidth<44)),
+            hiddenNote:[...el.querySelectorAll('.join-note')].some(n=>n.textContent &&
+              (!n.checkVisibility({opacityProperty:true,visibilityProperty:true}) || !n.offsetHeight)),
             caption:el.querySelector('.caption').offsetHeight };
         });
       })()`);
-      assert.equal(frames.length,36);
+      assert.equal(frames.length,45);
       assert.deepEqual(await read(`[...document.querySelectorAll('.picked')].map(b=>{
         const a=b.closest('article');
         return a.parentElement.id+a.dataset.option;
-      })`),['W121B','W122B','W123C','W124A','W125B','W126B','W127B','W128B','W129A']);
+      })`),['W121B','W122B','W123C','W124A','W125B','W126B','W127B','W128B','W129A','W130B','W131B','W132B']);
       assert.ok(await read('document.documentElement.scrollHeight >= document.querySelector("main").offsetHeight'));
       if (layout!=='phone') {
         const sizes=await read(`[...document.querySelectorAll('#W122 .sel')].map(el=>el.offsetWidth)`);
         assert.deepEqual(sizes,[220,220,256,256,292,292]);
       }
-      for(const {id,x,y,width:w,height,clipped,phoneSmall,caption} of frames) {
+      for(const {id,x,y,width:w,height,clipped,phoneSmall,hiddenNote,caption} of frames) {
         if (out && theme==='dark' && scale===1) {
           const clip={x,y,width:w,height,scale:1};
           const {data}=await page.send('Page.captureScreenshot',{format:'png',clip,captureBeyondViewport:true});
           await writeFile(out+'/'+id+'-'+width+'.png',Buffer.from(data,'base64'));
         }
         assert.equal(clipped,false,id+' overflow at '+width);
+        assert.equal(hiddenNote,false,id+' hidden information at '+width);
         assert.equal(caption,layout==='windows'?52:0);
         if (layout==='phone') assert.equal(phoneSmall,false,id+' touch size at '+width);
       }
@@ -172,6 +175,50 @@ try {
       }
       $('reset').click();
       return row(132,'B').querySelector('.details').hidden && row(132,'C').querySelector('select').selectedIndex===0;
+    })()`),true);
+    assert.equal(await read(`(()=>{
+      const demo=(n,letter)=>document.querySelector('#W'+n+' .variant-'+letter);
+      const press=(el,id)=>el.querySelector('[data-action='+id+']').click();
+      const status=el=>el.querySelector('[role=status]').textContent;
+      for (const letter of 'ABC') {
+        const prompt=demo(133,letter);
+        const output=prompt.querySelector('select');
+        if(output) output.selectedIndex=1;
+        prompt.querySelectorAll('[role=radio]')[1].click();
+        prompt.querySelector('input').click();
+        press(prompt,'check');
+        if(prompt.querySelector('[role=radio]') || !prompt.textContent.includes('Listen only')) return false;
+        if(output && !prompt.textContent.includes('Desk speakers')) return false;
+        document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+        if(document.activeElement.dataset.action!=='join' || !prompt.querySelector('input').checked) return false;
+        press(prompt,'join');
+        if(!status(prompt).includes('Mic off')) return false;
+        const check=demo(134,letter);
+        for(const field of check.querySelectorAll('select')) {
+          field.selectedIndex=1;
+          field.dispatchEvent(new Event('change'));
+        }
+        for(const test of check.querySelectorAll('[data-action=test]')) {
+          test.click();
+          if(!status(check).includes(letter==='A'?'Studio':'Desk') || !status(check).includes('Mic off')) return false;
+        }
+        press(check,'done');
+        if(!status(check).includes('Mic off')) return false;
+        const lost=demo(135,letter);
+        if(!status(lost).includes('Mic off')) return false;
+        if(letter==='C') {
+          press(lost,'desk');
+          if(!status(lost).includes('Desk mic on')) return false;
+        } else {
+          press(lost,'pick');
+          if(!status(lost).includes('Mic off') || document.activeElement!==lost.querySelector('select')) return false;
+          lost.querySelector('select').selectedIndex=1;
+          press(lost,'enable');
+          if(!status(lost).includes('USB mic on')) return false;
+        }
+      }
+      $('reset').click();
+      return demo(133,'C').querySelector('select').selectedIndex===0;
     })()`),true);
     console.log('PASS',width,layout,scale);
   }

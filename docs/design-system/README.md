@@ -500,6 +500,12 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 
 **W129 · Option A · Selected 21 December 2026.** Save deliberate mic processing changes to the active headset’s local setup automatically, including during calls. Name the affected headset and offer Undo to restore both the active and saved value. Keep recovery, device loss and automatic fallback changes out of the saved setup. Only report success after saving. [Compare setup updates](quickfire/foundations.html#W129).
 
+**W130 · Option B · Selected 21 December 2026.** If another headset with restore enabled reconnects while listening on a working opted-in headset, keep the current route. Offer a one-tap switch naming the returning headset. Dismissing the offer keeps the current setup. This takes precedence over automatic playback restore in W123 and W128. [Compare two headsets](quickfire/foundations.html#W130).
+
+**W131 · Option B · Selected 21 December 2026.** If a newly selected device matches a saved headset by name alone, ask whether it is the same headset before moving the local setup and its restore preference. Keeping them separate leaves the original intact and starts the new device with restore off. Never infer identity from a name or start capture when linking. [Compare uncertain matches](quickfire/foundations.html#W131).
+
+**W132 · Option B · Selected 21 December 2026.** In Voice &amp; audio, keep disconnected headsets in a collapsed Saved setups section. Expand it in place with Manage. Identify each device by name, offer Forget with Undo, and leave the current audio route alone. Keep W124’s active headset switch beside Output. [Compare saved setups](quickfire/foundations.html#W132).
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.
