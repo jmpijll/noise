@@ -155,7 +155,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
             height:rect(sheet).height, clearance:innerWidth-138-rect(q('.dismiss')).right,
             scroll:body.scrollHeight-body.clientHeight, quality:rect(q('.share-presets')).height,
             frame:rect(q('.source-frame')).height, actions:[...sheet.querySelectorAll('button,select,label')].filter(e=>e.checkVisibility() && (rect(e).width<44 || rect(e).height<44)).map(e=>e.outerHTML),
-            labels:[...sheet.querySelectorAll('.share-presets b')].map(e=>e.textContent),
+            labels:[...sheet.querySelectorAll('.share-presets button')].map(e=>[e.innerText.split('\\n').join(' '), e.getAttribute('aria-label') || e.innerText]),
           };
           q('[data-preset=Custom]').click(); body.scrollTop=body.scrollHeight;
           state.pinned=rect(q('footer')).bottom<=innerHeight && rect(q('header')).top>=0;
@@ -165,7 +165,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
           return state;
         `);
         assert.ok(sizes.coarse && sizes.height<=520 && sizes.clearance>=8 && !sizes.scroll && sizes.pinned && sizes.stable, JSON.stringify(sizes));
-        assert.deepEqual(sizes.labels,['720p30','1080p60','1440p60','Custom']);
+        assert.deepEqual(sizes.labels,['Data saver 720p30','Balanced 1080p60','High 1440p60','Custom'].map(label=>[label,label]));
         assert.deepEqual(sizes.actions,[]);
         assert.equal(sizes.quality,46);
         assert.equal(sizes.frame,framed ? 268 : 0);
@@ -305,6 +305,113 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
       `);
       assert.deepEqual(modes,[['auto',12000,1080],['auto',25000,1080],['manual',20000,1080],
         ['manual',8000,720],['manual',12000,1080],['auto',15000,1440]].flatMap(row=>[row,row,row]));
+    });
+
+    await t.test('W141-W143 mute survives a handoff, stale actions expire and resume scopes stay separate', async () => {
+      const result = await run(`
+        const s = await make(), from = document.getElementById('from'), bridge = window.__noiseDesktop;
+        const update = bridge.updateNativeShare, sent = [], saved = [];
+        const source = {kind:'window',title:'Launcher'};
+        const a = s.active = {channel:5,live:true,nativePending:true,startId:'start',nativeId:'share',source,
+          options:{source,preset:'Auto',audioMode:'app',fps:60,bitrate:15,resolution:1440,codec:'av1'}};
+        s.bannerParent = () => document.body;
+        const status = detail => s.nativeStatus({state:'metrics',startId:'start',shareId:'share',...detail});
+        const game = revision => status({sourceChanged:true,title:'Orbit Rally',audioMode:'off',sourceRevision:revision,
+          gameAudioAvailable:true,appAudioAvailable:true});
+        const open = () => s.activate(5, from);
+        const row = label => [...s.menu.querySelectorAll('button')].find(b => b.textContent.startsWith(label));
+        const click = async button => { button.click(); await new Promise(resolve => setTimeout(resolve, 0)); };
+        bridge.updateNativeShare = async p => {
+          sent.push([p.audioMode,p.sourceRevision]);
+          const result = {title:a.title,audioMode:p.audioMode,sourceRevision:a.sourceRevision,gameAudioAvailable:a.gameAudioAvailable};
+          if (sent.length === 1) game(1); // New picture first, without a prior mute event.
+          else status(result);
+          return {...result,state:'ready'};
+        };
+        try {
+          status({audioMode:'app',sourceRevision:0,title:'Launcher'});
+          open();
+          const mute = row('Mute stream audio');
+          saved.push(mute.previousElementSibling === row('Audio'), mute.offsetHeight >= 44);
+          await click(mute);
+          const stale = s.audioToast.querySelector('button');
+          saved.push(s.audioToast.innerText.includes('Orbit Rally'), a.options.audioMode, a.appAudioPaused);
+          game(2);
+          stale.click();
+          s.audioToast.querySelector('.dismiss').click();
+          saved.push(sent.length, a.options.audioMode, s.audioToast.isConnected);
+          game(3);
+          await click(s.audioToast.querySelector('button'));
+          saved.push(a.options.audioMode, s.audioToast.isConnected);
+          await s.change(a,{...a.options,audioMode:'system'},'audio');
+          open(); await click(row('Mute stream audio'));
+          open();
+          const pc = row('Resume all PC audio');
+          saved.push(pc.nextElementSibling.textContent, pc.offsetHeight >= 44 && pc.nextElementSibling.id === pc.getAttribute('aria-describedby'));
+          await click(row('Share Orbit Rally audio only'));
+          await s.change(a,{...a.options,audioMode:'system'},'audio');
+          open(); await click(row('Mute stream audio'));
+          open(); await click(row('Resume all PC audio'));
+          saved.push(a.options.audioMode);
+          status({audioMode:'app',audioSource:'custom',audioTitle:'Music',sourceRevision:3});
+          open(); await click(row('Mute stream audio'));
+          game(4);
+          saved.push(!!s.audioToast?.isConnected, a.options.audioMode);
+          await s.change(a,{...a.options,audioMode:'app'},'audio');
+          open(); await click(row('Mute stream audio'));
+          game(5);
+          const ended = s.audioToast.querySelector('button');
+          s.stop(); ended.click();
+          return {sent,saved};
+        } finally { bridge.updateNativeShare=update; s.close(); }
+      `);
+      assert.deepEqual(result.saved, [true,true,true,'off',false,1,'off',false,'app',false,
+        'Viewers hear all apps and notifications except Noise.',true,'system',false,'off']);
+      assert.deepEqual(result.sent, [['off',0],['app',3],['system',3],['off',3],['app',3],
+        ['system',3],['off',3],['system',3],['off',3],['app',4],['off',4]]);
+    });
+
+    await t.test('ending a muted source removes the option to restore its audio', async () => {
+      assert.deepEqual(await run(`
+        const s = await make(), track = new EventTarget();
+        const a = s.active = {channel:5,live:true,options:{audioMode:'off'},mutedAudio:'source',
+          stream:{getAudioTracks:() => [track]}};
+        s.draw = () => {};
+        s.observeBrowserAudio(a, track);
+        track.dispatchEvent(new Event('ended'));
+        s.active = null;
+        s.close();
+        return [a.mutedAudio,a.options.audioMode,a.status];
+      `), [null,'off','Sharing picture · Source audio ended']);
+    });
+
+    await t.test('W142 and W144 notices wrap and keep controls reachable at phone width', async t => {
+      t.after(async () => {
+        await browser.send('Emulation.setTouchEmulationEnabled', {enabled:false});
+        await browser.send('Emulation.setDeviceMetricsOverride', {width:1280,height:900,deviceScaleFactor:1,mobile:false});
+        await run('delete document.body.dataset.layout; delete document.body.dataset.theme');
+      });
+      await browser.send('Emulation.setTouchEmulationEnabled', {enabled:true});
+      await browser.send('Emulation.setDeviceMetricsOverride', {width:320,height:560,deviceScaleFactor:1.5,mobile:false});
+      for (const theme of ['dark','light','contrast']) {
+        const result = await run(`
+          const {toast} = await import('/streaming.mjs');
+          Object.assign(document.body.dataset,{layout:'phone',theme:'${theme}'});
+          const check = (kind,title,detail,action,persistent) => {
+            const box = toast(kind,title,detail,action,()=>{}, {persistent,dismissible:true});
+            const [apply,dismiss] = box.querySelectorAll('button');
+            const r = box.getBoundingClientRect();
+            const fits = r.left>=0 && r.right<=innerWidth && r.top>=0 && r.bottom<=innerHeight &&
+              box.scrollWidth<=box.clientWidth && [apply,dismiss].every(b=>b.offsetWidth>=44 && b.offsetHeight>=44) &&
+              apply.getBoundingClientRect().top>=dismiss.getBoundingClientRect().bottom;
+            dismiss.focus(); dismiss.click();
+            return fits && !box.isConnected;
+          };
+          return [check('game-audio','A'.repeat(128)+' started','Stream audio is still muted.','Share game audio',false),
+            check('source-audio','Sharing video only','Source audio disconnected.','Change source',true)];
+        `);
+        assert.deepEqual(result,[true,true],theme);
+      }
     });
 
     await t.test('game follow keeps audio through Custom quality and allows app audio after mute', async () => {

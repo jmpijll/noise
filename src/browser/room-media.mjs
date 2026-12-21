@@ -1,4 +1,6 @@
 import { nativeCodecs, startNativeView } from './native-watch.mjs';
+import { DeviceProfiles, knownDefaultInput } from './device-profiles.mjs';
+export { knownDefaultInput };
 import { chooseReplacement, finishReplacement } from './stream-replacement.mjs';
 import { playChime, removeSurface, roomCues, cueEnabled, cueGroups, cueStyleOf } from './extras.mjs';
 import { icon, setIcon } from './icons.mjs';
@@ -613,6 +615,50 @@ export function syncRangeFill(input) {
   input.style.setProperty('--range-pct', Math.max(0, Math.min(100, pct)).toFixed(1) + '%');
 }
 
+// Test a single route without changing a call, notification cues or preferences.
+export async function playOutputTest(route, signal) {
+  signal?.throwIfAborted();
+  const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+  const ctx = new Ctx();
+  const audio = new Audio();
+  let destination;
+  const stop = () => {
+    audio.pause();
+    audio.srcObject = null;
+    stopStream(destination?.stream);
+    if (ctx.state !== 'closed') ctx.close().catch(() => {});
+  };
+  signal?.addEventListener('abort', stop, { once: true });
+  try {
+    if (route) await audio.setSinkId(route);
+    signal?.throwIfAborted();
+    await ctx.resume();
+    signal?.throwIfAborted();
+    destination = ctx.createMediaStreamDestination();
+    const gain = ctx.createGain();
+    gain.connect(destination);
+    const t = ctx.currentTime + 0.02;
+    gain.gain.setValueAtTime(0, t);
+    for (const [i, hz] of [660, 880].entries()) {
+      const osc = ctx.createOscillator();
+      osc.frequency.value = hz;
+      osc.connect(gain);
+      const at = t + i * 0.22;
+      gain.gain.setTargetAtTime(0.22, at, 0.01);
+      gain.gain.setTargetAtTime(0, at + 0.16, 0.03);
+      osc.start(at);
+      osc.stop(at + 0.2);
+    }
+    audio.srcObject = destination.stream;
+    await audio.play();
+    await new Promise(resolve => setTimeout(resolve, 560));
+    signal?.throwIfAborted();
+  } finally {
+    signal?.removeEventListener('abort', stop);
+    stop();
+  }
+}
+
 // Local opt-in microphone check. Never transmits, never routes to speakers, and
 // releases both the MediaStream and AudioContext on stop, error, close or abort.
 export function createMicTester({
@@ -623,6 +669,8 @@ export function createMicTester({
   onLevel = () => {},
   idleLabel = 'Test microphone',
   retryLabel = 'Retry mic test',
+  compact = false,
+  beforeStart = () => {},
   onTestingChange = () => {},
   onStreamReady = () => {},
   signal,
@@ -636,6 +684,12 @@ export function createMicTester({
   toggle.classList.add('mic-test-toggle');
   toggle.dataset.action = 'test-mic';
   toggle.setAttribute('aria-pressed', 'false');
+  function caption(label, short) {
+    if (!compact) { toggle.textContent = label; return; }
+    toggle.setAttribute('aria-label', label);
+    toggle.replaceChildren(svgIcon('pulse', 's'), short);
+  }
+  caption(idleLabel, 'Test');
 
   const meter = node('div', '', 'mic-meter');
   meter.setAttribute('role', 'meter');
@@ -713,7 +767,7 @@ export function createMicTester({
     resetMeter();
     toggle.disabled = !supported;
     toggle.setAttribute('aria-pressed', 'false');
-    toggle.textContent = isError ? retryLabel : idleLabel;
+    caption(isError ? retryLabel : idleLabel, isError ? 'Retry' : 'Test');
     if (message) setStatus(message, isError ? 'error' : '');
     else if (supported) setStatus('');
     if (wasRunning) { onLevel(null); onTestingChange(false); }
@@ -723,12 +777,15 @@ export function createMicTester({
     if (!supported || running || signal?.aborted) return;
     const current = ++runId;
     running = true;
-    toggle.disabled = true;
+    // Keep keyboard focus in the join panel while permission is pending.
+    // A second activation can also cancel a pending compact test.
+    toggle.disabled = !compact;
     toggle.setAttribute('aria-pressed', 'true');
-    toggle.textContent = 'Starting…';
+    caption(compact ? 'Starting microphone test' : 'Starting…', 'Wait');
     setStatus('Opening microphone…', 'quiet');
-    onTestingChange(true);
     try {
+      beforeStart();
+      onTestingChange(true);
       const id = getDeviceId();
       const proc = getProcessing();
       const acquired = await navigator.mediaDevices.getUserMedia({
@@ -764,22 +821,19 @@ export function createMicTester({
           const handle = await createVoiceNsNode(context, { enabled: true });
           if (runId !== current || signal?.aborted) {
             handle.destroy();
-            cleanupAudio();
             return;
           }
           nsHandle = handle;
           source.connect(gainNode).connect(handle.node).connect(analyser);
         } catch {
+          if (runId !== current || signal?.aborted) return;
           source.connect(gainNode).connect(analyser);
         }
       } else {
         source.connect(gainNode).connect(analyser);
       }
       await context.resume();
-      if (runId !== current || signal?.aborted) {
-        cleanupAudio();
-        return;
-      }
+      if (runId !== current || signal?.aborted) return;
       const samples = new Float32Array(analyser.fftSize);
       let peak = 0;
       let lastSignalAt = 0;
@@ -788,7 +842,7 @@ export function createMicTester({
       const startedAt = performance.now();
       meter.hidden = false;
       toggle.disabled = false;
-      toggle.textContent = 'Stop mic test';
+      caption('Stop mic test', 'Stop');
       setStatus('Quiet · speak to test (local only)', 'quiet');
 
       const tick = (now) => {
@@ -858,6 +912,192 @@ export function createMicTester({
     setGain,
     isRunning: () => running,
   };
+}
+
+// The join prompt owns these choices. Neither selectors nor test tones should
+// change the current call's route, even when switching rooms.
+function joinDeviceCheck(media, pending, signal, refresh) {
+  const panel = node('div', '', 'join-devices');
+  const input = node('select'), output = node('select');
+  const inputNote = node('span'), outputNote = node('span');
+  const warning = node('div', '', 'join-live');
+  warning.setAttribute('role', 'status');
+  const outputStatus = node('div', '', 'mic-test-status');
+  outputStatus.setAttribute('role', 'status');
+  const defaults = node('input');
+  defaults.type = 'checkbox';
+  defaults.checked = pending.save;
+  defaults.onchange = () => { pending.save = defaults.checked; };
+  const save = node('label', '', 'remember');
+  save.append(defaults, 'Use as my defaults');
+  const canSelectOutput = !!HTMLMediaElement.prototype.setSinkId;
+  const canSelectInput = supportsInputSelection();
+  let tone, testingCall, offeredMute, devices = [];
+  const canPlay = !!(globalThis.AudioContext || globalThis.webkitAudioContext);
+  const paused = () => media.outputPaused && !pending.outputChosen;
+  function showLive() {
+    const call = media.call;
+    if (testingCall) return;
+    offeredMute = call && !call.listening && !call.muted ? call : null;
+    const message = offeredMute
+      ? call.name + ' can hear you. You’ll stay muted after testing.'
+      : call?.muted ? call.name + ' is muted.' : '';
+    if (warning.textContent !== message) warning.textContent = message;
+    if (tester.isRunning()) return;
+    tester.toggle.classList.toggle('mute-test', !!offeredMute);
+    if (offeredMute && tester.toggle.getAttribute('aria-label') !== 'Mute & test microphone') {
+      tester.toggle.setAttribute('aria-label', 'Mute & test microphone');
+      tester.toggle.replaceChildren(svgIcon('pulse','s'), 'Mute & test');
+    } else if (!offeredMute && tester.toggle.getAttribute('aria-label') === 'Mute & test microphone') {
+      tester.toggle.setAttribute('aria-label', 'Test microphone');
+      tester.toggle.replaceChildren(svgIcon('pulse','s'), 'Test');
+    }
+  }
+  const tester = createMicTester({
+    compact: true, signal,
+    getDeviceId: () => pending.inputId,
+    getEchoCancellation: () => media.currentEcho(),
+    getGain: () => media.currentGain(),
+    getProcessing: () => media.processing(),
+    onStreamReady: refresh,
+    beforeStart() {
+      if (pending.inputId && !canSelectInput) throw Error('This browser can’t select the saved microphone.');
+      const call = media.call;
+      if (!call) return;
+      const error = Error('Could not mute the call. Microphone test stopped.');
+      if (call.activation) throw error;
+      if (!call.listening && !call.muted) {
+        if (call !== offeredMute) throw error;
+        try { media.setMuted(true); } catch { throw error; }
+      }
+      // Check the outgoing track itself, including when a mute failed to
+      // propagate. Hold this guard through permission prompts and shortcuts.
+      if (media.call !== call || (!call.listening && !call.muted) || call.sendTrack?.enabled) throw error;
+      testingCall = call;
+      call.joinTesting = true;
+      warning.textContent = call.name + (call.listening ? ' · Listen only' : ' will stay muted.');
+    },
+    onTestingChange(running) {
+      if (running) return;
+      if (testingCall) testingCall.joinTesting = false;
+      testingCall = null;
+      showLive();
+    },
+  });
+  const stopTone = () => {
+    tone?.abort();
+    tone = null;
+    testOutput.removeAttribute('aria-disabled');
+    testOutput.disabled = paused() || !canPlay;
+    outputStatus.textContent = '';
+  };
+  const testOutput = labelButton('Test', 'play', async () => {
+    if (tone) return;
+    const controller = tone = new AbortController();
+    testOutput.setAttribute('aria-disabled', 'true');
+    outputStatus.textContent = 'Playing test sound…';
+    try {
+      await playOutputTest(pending.outputId, controller.signal);
+      if (!controller.signal.aborted) outputStatus.textContent = 'Test sound played.';
+    } catch {
+      if (!controller.signal.aborted) outputStatus.textContent = 'Could not play the test sound. Check your output.';
+    } finally {
+      if (controller === tone) {
+        tone = null;
+        testOutput.removeAttribute('aria-disabled');
+      }
+    }
+  });
+  signal.addEventListener('abort', stopTone, {once:true});
+  testOutput.dataset.action = 'test-output';
+  testOutput.setAttribute('aria-label', 'Test output');
+  const pick = button('Choose another output', async () => {
+    stopTone();
+    try {
+      const device = await navigator.mediaDevices.selectAudioOutput();
+      if (!signal.aborted && device?.deviceId) {
+        selectOutput(device.deviceId);
+        refresh();
+      }
+    } catch (error) {
+      if (error.name !== 'AbortError') outputStatus.textContent = 'Could not choose an output.';
+    }
+  });
+  pick.hidden = !canSelectOutput || !navigator.mediaDevices?.selectAudioOutput;
+  const suggest = button('', () => {
+    if (!suggest.hidden) selectInput(suggest.dataset.id);
+    input.focus();
+  });
+  function selectInput(id) {
+    tester.stop();
+    pending.inputId = id;
+    pending.inputChosen = true;
+    render(devices);
+  }
+  function selectOutput(id) {
+    stopTone();
+    pending.outputId = id;
+    pending.outputChosen = true;
+    render(devices);
+  }
+  input.onchange = () => selectInput(input.value);
+  output.onchange = () => selectOutput(output.value);
+  function render(list) {
+    devices = list;
+    const available = kind => devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== 'default');
+    const inputs = available('audioinput'), outputs = available('audiooutput');
+    function populate(select, candidates, id, supported, note, name) {
+      select.hidden = !supported || !(id || candidates.length);
+      note.hidden = !select.hidden;
+      note.textContent = 'System default · Change ' + name.toLowerCase() + ' in system settings.';
+      select.replaceChildren(new Option('System default', ''));
+      for (const [i, device] of candidates.entries()) {
+        select.add(new Option(device.label || name + ' ' + (i + 1), device.deviceId));
+      }
+      if (id && !candidates.some(d => d.deviceId === id)) select.add(new Option('Unavailable ' + name.toLowerCase(), id));
+      select.value = id;
+    }
+    populate(input, inputs, pending.inputId, canSelectInput, inputNote, 'Microphone');
+    populate(output, outputs, pending.outputId, canSelectOutput, outputNote, 'Output');
+    if (paused()) {
+      stopTone();
+      outputStatus.textContent = 'Playback paused. Choose an output to test.';
+      outputStatus.dataset.paused = 'true';
+    } else if (outputStatus.dataset.paused) {
+      delete outputStatus.dataset.paused;
+      outputStatus.textContent = '';
+    }
+    testOutput.disabled = paused() || !canPlay;
+    const group = outputs.find(d => d.deviceId === pending.outputId)?.groupId;
+    const matches = inputs.filter(d => d.deviceId !== 'communications' && d.groupId === group);
+    const match = group && pending.outputChosen && !pending.inputChosen && !input.hidden && matches.length === 1 && matches[0];
+    suggest.hidden = !match?.label || match.deviceId === pending.inputId;
+    const suggestion = suggest.hidden ? '' : 'Use ' + match.label;
+    if (suggest.textContent !== suggestion) suggest.textContent = suggestion;
+    suggest.dataset.id = match?.deviceId || '';
+    save.hidden = input.hidden && output.hidden && pick.hidden;
+    showLive();
+  }
+  function route(name, select, note, action) {
+    const row = node('div', '', 'join-route');
+    const label = node('label', name);
+    select.setAttribute('aria-label', name);
+    label.append(select, note);
+    row.append(label, action);
+    return row;
+  }
+  const outputRow = route('Output', output, outputNote, testOutput);
+  suggest.setAttribute('aria-live','polite');
+  outputRow.append(pick);
+  panel.append(warning, route('Microphone', input, inputNote, tester.toggle),
+    tester.element, outputRow, outputStatus, suggest, save);
+  return { panel, render, showLive, focus: back =>
+    (!tester.toggle.disabled ? tester.toggle : !testOutput.disabled ? testOutput : back).focus() };
+}
+
+function supportsInputSelection() {
+  const md = navigator.mediaDevices;
+  return !!md?.getUserMedia && (!md.getSupportedConstraints || !!md.getSupportedConstraints().deviceId);
 }
 
 // Replace `parent`'s children with `nodes` without detaching nodes that are
@@ -1162,6 +1402,7 @@ export class RoomMedia {
   }
 
   play(media) {
+    if (this.outputPaused && media.tagName === 'AUDIO' && media.dataset.sinkOnly !== 'true') return;
     const stream = media.srcObject;
     if (!stream) return;
     media.play().then(() => {
@@ -1186,24 +1427,102 @@ export class RoomMedia {
     if (this.game) this.paintSpeaker(this.game.view);
   }
 
-  async setOutput(id) {
+  initDeviceProfiles() {
+    if (this.profiles) return;
+    if (!this.canRouteOutput()) this.outputId = '';
+    this.profiles = new DeviceProfiles(this);
+    this.profiles.start();
+    this.life.signal.addEventListener('abort', () => {
+      for (const kind of ['setup','saved','output']) this.clearDeviceNotice(kind);
+    }, {once:true});
+  }
+
+  canRouteOutput() { return !!HTMLMediaElement.prototype.setSinkId; }
+  chooseDevice(output) {
+    if (this.call && this.openDevicePicker && !document.getElementById('settings-editor')?.open)
+      this.openDevicePicker(this.call, output);
+    else this.openVoiceSettings?.(output);
+  }
+  placeDeviceNotices() {
+    if (!this.deviceNotices?.size) return;
+    // Settings is modal. Keep recovery and Undo in the active focus scope.
+    const host = document.querySelector('#settings-editor[open]') || document.body;
+    const stack = host.querySelector(':scope > .stream-toast-stack') || node('div', '', 'stream-toast-stack');
+    if (!stack.isConnected) host.append(stack);
+    for (const box of this.deviceNotices.values()) if (box.parentElement !== stack) stack.append(box);
+  }
+  clearDeviceNotice(kind) {
+    const box = this.deviceNotices?.get(kind);
+    if (box?.contains(document.activeElement)) {
+      const target = document.querySelector('#settings-editor[open] #audio-output') || document.getElementById('me-mute');
+      if (target?.checkVisibility()) target.focus({preventScroll:true});
+    }
+    box?.remove();
+    this.deviceNotices?.delete(kind);
+  }
+  deviceNotice(kind, title, detail, actions, persistent = false) {
+    if (this.life.signal.aborted) return;
+    this.deviceNotices ??= new Map();
+    const invoke = async fn => {
+      if (!box.isConnected || box.hasAttribute('aria-busy')) return;
+      box.setAttribute('aria-busy','true');
+      try {
+        await fn();
+        if (!persistent && this.deviceNotices.get(kind) === box) this.clearDeviceNotice(kind);
+      } catch {
+        box.querySelector('small').textContent = 'Couldn’t apply this change. Check Voice & audio.';
+      } finally { box.removeAttribute('aria-busy'); }
+    };
+    const [[label, first], ...more] = actions;
+    const box = toast('device-' + kind, title, detail, label, () => invoke(first), {persistent:true});
+    this.deviceNotices.set(kind, box);
+    this.placeDeviceNotices();
+    box.querySelector('div').setAttribute('role','status');
+    for (const [text, fn] of more) box.append(button(text, () => invoke(fn)));
+    if (!persistent) {
+      const expire = () => {
+        if (box.contains(document.activeElement)) {
+          box.addEventListener('focusout', () => queueMicrotask(expire), {once:true});
+        } else if (this.deviceNotices.get(kind) === box) this.clearDeviceNotice(kind);
+      };
+      setTimeout(expire, 12000);
+    }
+  }
+  pauseOutput() {
+    this.outputPaused = true;
+    for (const el of this.outputs.querySelectorAll('audio:not([data-sink-only="true"])')) {
+      el.muted = true;
+      el.pause();
+    }
+  }
+
+  async setOutput(id, {remember = true} = {}) {
     const gen = this.outputGen = (this.outputGen || 0) + 1;
     await document.createElement('audio').setSinkId(id);
-    if (this.outputGen !== gen || this.life?.signal?.aborted) return;
+    if (this.outputGen !== gen || this.life?.signal?.aborted) return false;
     const previous = this.outputId;
     this.outputId = id;
     const audio = Array.from(this.outputs.querySelectorAll('audio:not([data-sink-only="true"])'));
     const changes = await Promise.allSettled(audio.map((el) => el.setSinkId(id)));
-    if (this.outputGen !== gen || this.life?.signal?.aborted) return;
+    if (this.outputGen !== gen || this.life?.signal?.aborted) return false;
     const failure = changes.find((change) => change.status === 'rejected');
     if (failure) {
       this.outputId = previous;
       await Promise.allSettled(Array.from(this.outputs.querySelectorAll('audio:not([data-sink-only="true"])'), (el) => el.setSinkId(previous)));
       throw failure.reason;
     }
-    for (const el of audio) if (el.isConnected !== false && el.srcObject && el.paused) this.play(el);
+    this.outputPaused = false;
+    for (const el of this.outputs.querySelectorAll('audio:not([data-sink-only="true"])')) {
+      el.muted = !!this.deafened;
+      if (el.isConnected !== false && el.srcObject && el.paused && el.sinkId === id) this.play(el);
+    }
     if(this.call?.outputField)this.call.outputField.value=id;
-    this.rememberVoice('outputId',id);
+    if (remember) {
+      if (this.call) this.call.joinOutputId = null;
+      this.rememberVoice('outputId',id);
+    }
+    this.profiles?.routed(previous, remember);
+    return true;
   }
 
   getUserVolume(memberId) {
@@ -1346,13 +1665,7 @@ export class RoomMedia {
       pipe.limiter = limiter;
       audio.volume = 1;
       audio.srcObject = dest.stream;
-      if (this.outputId && audio.setSinkId) {
-        audio.setSinkId(this.outputId).then(() => {
-          if (audio.srcObject === dest.stream) this.play(audio);
-        }, () => {});
-      } else {
-        this.play(audio);
-      }
+      this.playRouted(audio);
     } catch {
       audio.volume = 1;
     }
@@ -1598,7 +1911,7 @@ export class RoomMedia {
   currentGain() { return this.call?.gain ?? (this.preferences?.micGain ?? 100) / 100; }
   rememberVoice(key,value) {
     if (this.preferences) this.preferences[key] = value;
-    this.onVoiceChange?.();
+    return this.onVoiceChange?.() !== false;
   }
   setTransmit(mode) {
     const call=this.call;
@@ -1617,20 +1930,50 @@ export class RoomMedia {
   // All three apply to a live call at once.
   setNoise(level) { return this.applyMicPreference('ns', level); }
   setAgc(enabled) { return this.applyMicPreference('agc', !!enabled); }
-  applyMicPreference(key, value) {
+  async applySetup(setup) {
     const call = this.call;
+    const gen = this.outputGen;
+    for (const key of ['echo','ns','agc']) {
+      if (this.life.signal.aborted || gen !== this.outputGen) return;
+      if (this.preferences[key] !== setup[key]) await this.applyMicPreference(key, setup[key], false);
+    }
+    if (this.life.signal.aborted || gen !== this.outputGen) return;
+    if (call && call === this.call && call.listening && !call.activation && !call.busy) {
+      call.inputId = call.mic.value = setup.inputId;
+      if (call.inputField) call.inputField.value = setup.inputId;
+    }
+    this.rememberVoice('inputId',setup.inputId);
+  }
+  applyMicPreference(key, value, deliberate = true) {
+    const call = this.call;
+    const id = this.outputId;
     const apply = async () => {
       if (this.call !== call) return;
       call?.popoverTester?.stop();
-      const next = { ...this.preferences, [key]: value };
-      await call?.stream?.getAudioTracks()[0]?.applyConstraints({
-        echoCancellation: !!next.echo, ...this.micConstraints(next),
-      });
+      const previous = this.preferences?.[key];
+      const updateTrack = async setting => {
+        const next = { ...this.preferences, [key]:setting };
+        await call?.stream?.getAudioTracks()[0]?.applyConstraints({
+          echoCancellation: !!next.echo, ...this.micConstraints(next),
+        });
+        if (call?.echo) call.echo.checked = !!next.echo;
+        if (call?.echoField) call.echoField.checked = !!next.echo;
+      };
+      await updateTrack(value);
       if (this.call !== call) return;
-      if (call?.echo) call.echo.checked = !!next.echo;
-      if (call?.echoField) call.echoField.checked = !!next.echo;
-      this.rememberVoice(key, value);
-      await this.shapeVoice(call);
+      try {
+        const saved = this.rememberVoice(key, value);
+        if (!saved && deliberate) throw new Error('Couldn’t save microphone settings.');
+        await this.shapeVoice(call);
+        if (deliberate && previous !== value) this.profiles?.edited(id, key, value, previous);
+      } catch (error) {
+        this.rememberVoice(key, previous);
+        if (this.call === call) {
+          await updateTrack(previous);
+          await this.shapeVoice(call);
+        }
+        throw error;
+      }
     };
     const pending = (this.micPreferenceWrite || Promise.resolve()).then(apply);
     this.micPreferenceWrite = pending.catch(() => {});
@@ -1811,17 +2154,39 @@ export class RoomMedia {
       if (this.call !== call || call.inputGen !== gen) return;
       call.mic.value=id;call.inputId=id;if(call.inputField)call.inputField.value=id;
     }
-    this.rememberVoice('inputId',id);
-    if (call?.micIssue === 'unplug') await this.capture(call);
+    const saved = this.rememberVoice('inputId',id);
+    if (call?.micIssue === 'unplug') call.recoveryInput?.(id);
+    else if (saved) {
+      try { this.profiles?.edited(this.outputId, 'inputId', id); }
+      catch { this.micFeedback('Input changed. Couldn’t update the saved headset setup.'); }
+    }
+    if (!saved) this.micFeedback('Input changed for now. Couldn’t save the default microphone.');
   }
   setExternalTesting(testing) {
     this.externalTesting = !!testing;
     if (this.call) this.setSpeaking(this.call, false);
   }
 
+  playRouted(media) {
+    const stream = media.srcObject;
+    const id = this.outputId;
+    if (this.outputPaused) {
+      if (!this.deviceNotices?.has('output')) this.profiles?.lost();
+      return;
+    }
+    if (!id || !media.setSinkId) return this.play(media);
+    media.setSinkId(id).then(() => {
+      if (media.srcObject === stream && id === this.outputId) this.play(media);
+    }, () => {
+      if (media.srcObject !== stream || id !== this.outputId || this.life?.signal.aborted) return;
+      if (this.profiles) this.profiles.lost();
+      else this.notice.textContent = 'Choose an available audio output in Settings to resume playback.';
+    });
+  }
+
   attach(media, track) {
     if (media.tagName === 'AUDIO') {
-      media.muted = !!this.deafened;
+      media.muted = !!(this.deafened || this.outputPaused);
       const memberId = Number(media.dataset.memberId);
       const soundboard = media.dataset.source === 'soundboard';
       if (soundboard || (media.dataset.source !== 'game' && Number.isInteger(memberId))) {
@@ -1840,13 +2205,8 @@ export class RoomMedia {
     }
     const stream = new MediaStream([track]);
     media.srcObject = stream;
-    if (media.tagName === 'AUDIO' && this.outputId) {
-      media.setSinkId(this.outputId).then(() => {
-        if (media.srcObject === stream) this.play(media);
-      }, () => {
-        if (media.srcObject === stream) this.notice.textContent = 'Choose an available audio output in Settings to resume playback.';
-      });
-    } else this.play(media);
+    if (media.tagName === 'AUDIO') this.playRouted(media);
+    else this.play(media);
   }
 
   discard(media) {
@@ -2989,7 +3349,7 @@ export class RoomMedia {
     if (call) this.paintStatus(call);
     if (
       this.stateBar.dataset.issue === issue &&
-      (issue !== 'listen' || this.stateBar.layout === document.body.dataset.layout) &&
+      (!['listen','unplug'].includes(issue) || this.stateBar.layout === document.body.dataset.layout) &&
       this.stateBar.call === call &&
       this.stateBar.attempt === call?.attempt &&
       this.stateBar.pendingMove === pendingMove &&
@@ -3021,7 +3381,7 @@ export class RoomMedia {
     this.stateBar.replaceChildren();
     this.stateBar.className = 'call-state';
     if (!issue) return;
-    const retry = () => issue === 'unplug' ? this.capture(call) : this.activateMic(call);
+    const retry = () => this.activateMic(call);
     const banner = (symbol, kind, title, text, ...buttons) => {
       this.stateBar.classList.add('banner', kind);
       const body = node('div', '', 't');
@@ -3101,7 +3461,7 @@ export class RoomMedia {
       const text = node('span', '', 'listener-text');
       text.append(node('b', 'Listening only'), node('span', 'Your mic is off'));
       this.stateBar.append(svgIcon('micoff', 's'), text, turnOn);
-    } else if (issue === 'denied' || issue === 'device') {
+    } else if (issue === 'denied' || issue === 'device' || issue === 'unplug' && document.body.dataset.layout === 'phone') {
       const denied = issue === 'denied';
       const box = node('div', '', 'banner err');
       const body = node('div', '', 't');
@@ -3143,7 +3503,7 @@ export class RoomMedia {
         choose.setAttribute('aria-expanded','false');
         row.prepend(choose);
         this.stateBar.append(select);
-        select.onchange = () => { call.mic.value = select.value; };
+        select.onchange = () => { call.inputId = call.mic.value = select.value; };
         navigator.mediaDevices?.enumerateDevices?.().then(devices => {
           if (!select.isConnected) return;
           const inputs = devices.filter(d => d.kind === 'audioinput' && d.deviceId && !['default','communications'].includes(d.deviceId));
@@ -3155,22 +3515,49 @@ export class RoomMedia {
         }).catch(() => {});
       }
     } else if (issue === 'unplug') {
-      banner('micoff', 'warn', call.lostDevice + ' disconnected · mic off', 'People can’t hear you until you choose an input.');
+      banner('micoff', 'warn', call.lostDevice + ' disconnected · mic off', 'Listening only. Turn on a mic to speak.');
       const row = node('div', '', 'banner-actions');
-      const use = button('', () => { call.mic.value = use.dataset.device; retry(); });
+      let chosen = null, displayed = null;
+      const current = () => row.isConnected && this.call === call && call.micIssue === issue && call.listening;
+      const lookup = devices => chosen == null ? knownDefaultInput(devices)
+        : devices.find(d => d.kind === 'audioinput' && d.deviceId === chosen && d.label);
+      const paint = devices => {
+        if (!current()) return;
+        displayed = lookup(devices);
+        use.hidden = !displayed;
+        if (displayed) use.textContent = 'Turn on ' + displayed.label;
+      };
+      const use = button('', async () => {
+        if (!current() || !displayed || call.activation || call.busy) return;
+        const target = displayed;
+        use.disabled = true;
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const found = lookup(devices);
+          if (!current() || target !== displayed) return;
+          if (found?.deviceId !== target.deviceId || found.label !== target.label) {
+            paint(devices);
+            this.micFeedback('Microphone changed. Check the input and try again.');
+            return;
+          }
+          if (this.micBlock()) return this.micFeedback(this.micBlock());
+          call.mic.value = call.inputId = target.deviceId;
+          call.replacement = chosen == null ? target : null;
+          await retry();
+        } catch { this.micFeedback('Couldn’t check your microphone. Choose an input.'); }
+        finally { use.disabled = false; }
+      });
+      use.dataset.action = 'turn-on-mic';
       use.hidden = true;
-      const choose = button('Choose…', () => this.openDevicePicker?.(call, false));
+      const choose = button('Choose input', () => this.openDevicePicker?.(call, false));
       choose.classList.add('ghost');
       row.append(use, choose);
       this.stateBar.append(row);
-      navigator.mediaDevices.enumerateDevices().then(devices => {
-        if (this.call !== call || call.micIssue !== issue) return;
-        const alt = devices.find(d => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications' && d.label !== call.lostDevice);
-        if (!alt) return;
-        use.dataset.device = alt.deviceId;
-        use.textContent = 'Use ' + (alt.label || 'another microphone');
-        use.hidden = false;
-      }).catch(() => {});
+      call.recoveryInput = id => {
+        if (id !== undefined) chosen = id || null;
+        if (current()) navigator.mediaDevices.enumerateDevices().then(paint).catch(() => { use.hidden = true; });
+      };
+      call.recoveryInput();
     } else if (issue === 'failed') {
       const body = banner('x', 'err', 'Couldn’t reconnect to ' + call.name, this.failure(call).text);
       const row = node('div', '', 'banner-actions');
@@ -3207,6 +3594,7 @@ export class RoomMedia {
 
   redraw() {
     if (this.life.signal.aborted) return;
+    this.prompt?.showLive?.();
     this.rooms.forEach((room) => this.drawRoom(room));
     this.drawStage();
     this.onStateChange?.();
@@ -3229,6 +3617,7 @@ export class RoomMedia {
   // the palette): an open prompt closes first, and a prompt for this room
   // settles with the call's outcome.
   confirmJoin(channel, mode, transfer = null, options = undefined) {
+    this.joinCheck = null;
     const prompt = this.prompt;
     if (prompt) {
       this.prompt = null;
@@ -3249,13 +3638,108 @@ export class RoomMedia {
   // Only an explicit saved mic choice and the matching general preference
   // authorize skipping the prompt. Transfers and rejoining have separate rules.
   joinExplicit(channel) {
+    this.joinCheck = null;
     if (this.call?.channel === channel) return this.call.settled.promise;
     if (this.joinBlocked?.(channel)) { this.showJoin(channel); return Promise.resolve(false); }
     const saved = this.savedJoinChoice(channel);
     const general = this.preferences?.joinMode;
     const mode = saved === 'listen' || !saved && general === 'listen' ? 'listen'
       : saved === 'mic' && general === 'mic' ? 'mic' : 'setup';
+    const id = this.preferences?.inputId;
+    if (!this.call && mode === 'mic' && id && id !== 'default' && document.body.dataset.layout !== 'phone') {
+      return this.checkSavedMic(channel, id);
+    }
     return this.join(channel, mode);
+  }
+
+  async checkSavedMic(channel, id) {
+    const check = this.joinCheck = {};
+    let devices = [];
+    try { devices = await navigator.mediaDevices.enumerateDevices(); } catch {}
+    if (this.joinCheck !== check || this.life?.signal.aborted || this.call || this.preferences?.inputId !== id ||
+        this.savedJoinChoice(channel) !== 'mic' || this.preferences.joinMode !== 'mic') return false;
+    this.joinCheck = null;
+    if (!supportsInputSelection()) devices = [];
+    if (devices.some(d => d.kind === 'audioinput' && d.deviceId === id)) return this.join(channel, 'mic');
+    // Missing or withheld device identity is never consent to a different mic.
+    const room = this.rooms.get(channel);
+    if (!room || room.unavailable || this.joinBlocked?.(channel)) return false;
+    this.dismissJoin();
+    const life = new AbortController();
+    const result = settleable();
+    const card = node('section', '', 'join-prompt');
+    const status = node('div', '', 'join-route-note');
+    status.setAttribute('role','status');
+    const cancel = button('Cancel', () => this.dismissJoin(true));
+    const listen = button('Listen only', () => this.confirmJoin(channel, 'listen'));
+    listen.dataset.action = 'listen-only';
+    const checkDevices = button('Check devices', () => {
+      if (life.signal.aborted) return;
+      this.prompt = null;
+      life.abort();
+      const next = this.showJoin(channel, true);
+      if (!next) return result.done(false);
+      next.promise.then(result.done);
+      this.joinArea.querySelector('[data-action=check-devices]')?.click();
+    });
+    const choose = node('select');
+    choose.setAttribute('aria-label','Choose input');
+    const confirm = button('', async () => {
+      const selected = replacement?.deviceId || choose.value;
+      if (!selected || confirm.disabled) return;
+      confirm.disabled = true;
+      let list = [];
+      try { list = await navigator.mediaDevices.enumerateDevices(); } catch {}
+      if (life.signal.aborted) return;
+      const current = replacement ? knownDefaultInput(list)
+        : list.find(d => d.kind === 'audioinput' && d.deviceId === selected);
+      if (current?.deviceId !== selected || (!replacement && choose.value !== selected) ||
+          (replacement && current.label !== replacement.label)) {
+        render(list, 'That microphone changed. Check your input again.');
+        (choose.hidden ? cancel : choose).focus();
+        return;
+      }
+      const blocked = this.micBlock();
+      if (blocked) {
+        confirm.disabled = false;
+        status.textContent = blocked;
+        cancel.focus();
+        return;
+      }
+      this.confirmJoin(channel, 'mic', null, {devices:{inputId:selected, replacement}});
+      this.stage.focus();
+    });
+    confirm.dataset.action = 'confirm-voice';
+    let replacement;
+    function render(list, explanation = 'Saved microphone unavailable. Your mic is off.') {
+      status.textContent = explanation;
+      replacement = knownDefaultInput(list);
+      const inputs = list.filter(d => d.kind === 'audioinput' && d.deviceId &&
+        d.deviceId !== 'default' && d.deviceId !== 'communications');
+      choose.replaceChildren(new Option('Choose input',''));
+      for (const [i, device] of inputs.entries()) choose.add(new Option(device.label || 'Microphone ' + (i+1), device.deviceId));
+      choose.hidden = !!replacement || !inputs.length;
+      confirm.hidden = !replacement && !inputs.length;
+      checkDevices.hidden = !confirm.hidden || !supportsInputSelection();
+      confirm.disabled = !replacement;
+      confirm.textContent = replacement ? 'Join with ' + replacement.label : 'Join with mic';
+      if (confirm.hidden) status.textContent += ' Connect a microphone or check site permissions.';
+    }
+    choose.onchange = () => { confirm.disabled = !choose.value; };
+    const actions = node('div', '', 'join-actions join-missing');
+    actions.append(cancel, listen, checkDevices, confirm);
+    render(devices);
+    card.append(node('h3', 'Join ' + room.name), status, choose, actions);
+    card.onkeydown = event => {
+      if (event.key !== 'Escape' || composing(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel.click();
+    };
+    this.joinArea.replaceChildren(card);
+    this.prompt = { channel, result, confirm:cancel, life };
+    this.focusJoin(cancel);
+    return result.promise;
   }
 
   savedJoinChoice(channel) {
@@ -3271,6 +3755,7 @@ export class RoomMedia {
   }
 
   dismissJoin(restore = false) {
+    this.joinCheck = null;
     const prompt = this.prompt;
     if (!prompt) return;
     this.prompt = null;
@@ -3286,17 +3771,14 @@ export class RoomMedia {
 
   // What option 1 says about the microphone: the input it will open by name
   // (once the browser shares device names) and how it transmits.
-  micDetail(target) {
+  micDetail(target, id, devices) {
     const transmit = this.preferences?.transmit === 'ptt' ? 'push to talk' + (document.body.dataset.shortcutHints === 'on' && pttKey() ? ' (' + pttKey() + ')' : '') : 'voice activity';
     const say = name => { target.textContent = 'Your mic opens: ' + name + ' · ' + transmit; };
-    say(this.preferences?.inputId ? 'your saved microphone' : 'your default microphone');
-    navigator.mediaDevices?.enumerateDevices?.().then(devices => {
-      const inputs = devices.filter(d => d.kind === 'audioinput');
-      const id = this.preferences?.inputId;
-      const device = (id && inputs.find(d => d.deviceId === id)) || inputs.find(d => d.deviceId === 'default') || inputs[0];
-      const name = device?.label?.replace(/^Default - /, '').trim();
-      if (name && target.isConnected) say(name);
-    }).catch(() => {});
+    const device = devices.find(d => d.kind === 'audioinput' && d.deviceId === (id || 'default'));
+    const name = device?.label?.replace(/^Default - /, '').trim();
+    if (id && !device && devices.some(d => d.kind === 'audioinput' && d.deviceId)) {
+      target.textContent = 'Microphone unavailable. Choose another input in Check devices.';
+    } else say(name || (id ? 'your saved microphone' : 'your default microphone'));
   }
 
   showJoin(channel, focus = false) {
@@ -3362,21 +3844,54 @@ export class RoomMedia {
     cancel.append(node('kbd', 'Esc'));
     const test = node('div', '', 'join-test');
     const actions = node('div', '', 'join-actions');
+    const route = node('div', '', 'join-output');
+    const output = node('b');
+    route.append(svgIcon('head','s'), 'Output', output);
+    const pending = {inputId:this.preferences?.inputId || '', outputId:this.outputId || '', save:false};
+    let panel, devices = [], version = 0;
+    const paint = () => {
+      // Leaving a call with a temporary output restores the local defaults.
+      if (!pending.outputChosen) pending.outputId = this.call?.joinOutputId != null
+        ? this.preferences?.outputId || '' : this.outputId || '';
+      const current = devices.find(d => d.kind === 'audiooutput' && d.deviceId === (pending.outputId || 'default'));
+      output.textContent = this.outputPaused && !pending.outputChosen ? 'Playback paused'
+        : current?.label?.replace(/^Default - /, '').trim() ||
+          (pending.outputId ? 'Selected output · Name unavailable' : 'System default');
+      this.micDetail(options[0].querySelector('small'), pending.inputId, devices);
+      check.textContent = pending.save && (pending.inputChosen || pending.outputChosen)
+        ? 'Check devices · Save defaults' : 'Check devices';
+      panel?.render(devices);
+    };
+    const refresh = async () => {
+      const request = ++version;
+      let list = [];
+      try { list = await navigator.mediaDevices.enumerateDevices(); } catch {}
+      if (request !== version || life.signal.aborted) return;
+      devices = list;
+      pending.availableInputs = devices.filter(d => d.kind === 'audioinput').map(d => d.deviceId);
+      paint();
+    };
     const check = button('Check devices', () => {
-      const tester = createMicTester({
-        getDeviceId: () => this.preferences?.inputId || '',
-        signal: life.signal,
-      });
+      this.joinCheck = null;
+      const session = new AbortController();
+      life.signal.addEventListener('abort', () => session.abort(), {signal:session.signal});
+      panel = joinDeviceCheck(this, pending, session.signal, refresh);
       const back = button('Done', () => {
-        tester.stop();
+        session.abort();
+        panel = null;
         test.replaceChildren();
-        choices.hidden = actions.hidden = check.hidden = false;
+        back.remove();
+        choices.hidden = actions.hidden = check.hidden = route.hidden = false;
+        paint();
         confirm.focus();
       });
       back.dataset.action = 'test-done';
-      test.append(node('b', labels[choice]), tester.element, button('Test speaker', () => playChime('join', true, this.outputId)), back);
-      choices.hidden = actions.hidden = check.hidden = true;
-      tester.toggle.focus();
+      header.append(back);
+      test.append(node('b', labels[choice]), panel.panel);
+      choices.hidden = actions.hidden = check.hidden = route.hidden = true;
+      panel.render(devices);
+      panel.focus(back);
+      refresh();
     });
     check.dataset.action = 'check-devices';
     const header = node('div', '', 'join-heading');
@@ -3385,6 +3900,10 @@ export class RoomMedia {
       const mode = choice === 1 ? 'listen' : 'mic';
       const reason = this.joinBlocked?.(channel);
       if (reason) { this.announce(reason); return; }
+      if (mode === 'mic' && pending.inputId && !supportsInputSelection()) {
+        storageError.textContent = 'This browser can’t select the saved microphone. Join in Listen only.';
+        return;
+      }
       if (forgetting || remember.checked) {
         try {
           if (forgetting) localStorage.removeItem(this.choiceKey(channel));
@@ -3396,7 +3915,7 @@ export class RoomMedia {
           return;
         }
       }
-      this.confirmJoin(channel, mode);
+      this.confirmJoin(channel, mode, null, {devices:pending});
       this.stage.focus();
     });
     confirm.classList.add('btn-accent');
@@ -3407,7 +3926,6 @@ export class RoomMedia {
       option.dataset.option = String(i + 1);
       const copy = node('span', text, 'ot');
       const detail = node('small', details[i]);
-      if (i === 0) this.micDetail(detail);
       copy.append(detail);
       option.setAttribute('aria-keyshortcuts', String(i + 1));
       option.append(copy);
@@ -3432,7 +3950,7 @@ export class RoomMedia {
       confirm.replaceChildren(['Join with mic', 'Listen only'][i], node('kbd', 'Enter'));
     }
     select(this.joinChoice(channel) === 'listen' ? 1 : 0);
-    form.append(header, choices, test, actions);
+    form.append(header, route, choices, test, actions);
     form.onkeydown = e => {
       if (composing(e) || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       // Moving focus from a choice to confirmation must not let a held
@@ -3444,7 +3962,7 @@ export class RoomMedia {
       }
       const option = e.target.closest?.('[role=radio]');
       if (e.key === 'Escape') {
-        if (actions.hidden) test.querySelector('[data-action=test-done]')?.click();
+        if (actions.hidden) header.querySelector('[data-action=test-done]')?.click();
         else cancel.click();
       } else if (!actions.hidden && /^[12]$/.test(e.key)) {
         select(Number(e.key) - 1);
@@ -3463,7 +3981,12 @@ export class RoomMedia {
       e.preventDefault();
     };
     this.joinArea.replaceChildren(form);
-    this.prompt = { channel, result, confirm, life };
+    this.prompt = { channel, result, confirm, life, showLive: () => panel?.showLive() };
+    paint();
+    refresh();
+    navigator.mediaDevices?.addEventListener?.('devicechange', refresh, {signal:life.signal});
+    const unsubscribe = this.profiles?.subscribe?.(refresh);
+    if (unsubscribe) life.signal.addEventListener('abort', unsubscribe, {once:true});
     if (focus) this.focusJoin(confirm);
     return result;
   }
@@ -3477,7 +4000,7 @@ export class RoomMedia {
     else this.stage.scrollTop = top;
   }
 
-  beginCall(channel, mode, transfer = null, { followingMove = false, moveFrom = null } = {}) {
+  beginCall(channel, mode, transfer = null, { followingMove = false, moveFrom = null, devices } = {}) {
     if (this.networkOffline) return Promise.resolve(false);
     const room = this.rooms.get(channel);
     if (!room || room.unavailable) return Promise.resolve(false);
@@ -3496,12 +4019,47 @@ export class RoomMedia {
     const call = this.call = {
       channel, name: room.name, listeners: new Map(), connected: false, mode: this.preferences?.transmit ?? 'vad', gain: (this.preferences?.micGain ?? 100)/100,
       transfer, muted: !!this.premuted || transfer?.mode === 'muted', pressed: false, life: new AbortController(), settled: settleable(),
-      mic: { value: this.preferences?.inputId || '' }, echo: { checked: !!this.preferences?.echo },
+      mic: { value: devices?.inputId ?? this.preferences?.inputId ?? '' }, echo: { checked: !!this.preferences?.echo },
+      replacement: devices?.replacement,
       net: '', micIssue: '', attempt: 0, since: null, followingMove: !!followingMove, moveFrom,
     };
-    if (mode === 'listen') this.listen(call);
-    else this.capture(call);
-    this.redraw();
+    call.inputId = call.mic.value;
+    const start = () => {
+      if (this.call !== call) return;
+      if (mode === 'listen') this.listen(call);
+      else this.capture(call);
+      this.redraw();
+    };
+    if (devices?.outputChosen) {
+      call.joinOutputId = devices.outputId;
+      const fail = () => {
+        if (this.call !== call) return;
+        this.endCall();
+        this.announce('Could not use that output. Check your devices and join again.');
+      };
+      this.setOutput(devices.outputId, {remember:false}).then(ok => {
+        if (ok === false || this.outputPaused || this.outputId !== devices.outputId) fail();
+        else start();
+      }, fail);
+    } else start();
+    if (devices?.save) call.settled.promise.then(joined => {
+      if (!joined || this.call !== call || call.micIssue || (mode === 'mic' && call.listening)) return;
+      const input = devices.inputChosen && call.mic.value === devices.inputId &&
+        (mode === 'mic' || !devices.inputId || devices.availableInputs?.includes(devices.inputId));
+      const output = devices.outputChosen && !this.outputPaused && this.outputId === devices.outputId;
+      if ((!input && !output) || !this.preferences) return;
+      // The settings writer persists one local record. Save the pair together
+      // and leave both previous defaults intact when storage is full.
+      const previous = {inputId:this.preferences.inputId, outputId:this.preferences.outputId};
+      if (input) this.preferences.inputId = devices.inputId;
+      if (output) this.preferences.outputId = devices.outputId;
+      if (this.onVoiceChange?.() === false) {
+        Object.assign(this.preferences, previous);
+        this.micFeedback('Could not save your device defaults. These choices apply to this call only.');
+      } else if (output) {
+        call.joinOutputId = null;
+      }
+    });
     return call.settled.promise;
   }
 
@@ -3947,10 +4505,8 @@ export class RoomMedia {
       // The publisher is gone on purpose: nothing to reconnect.
       if (call.net === 'connecting' || call.net === 'retry') { clearTimeout(call.retry); this.setNet(call, ''); }
       this.syncAudioSession();
+      call.problem = call.lostDevice + ' disconnected · mic off';
       this.listen(call, 'unplug');
-      // A page in the background (a phone's locked or switched-away app)
-      // never opens a microphone by itself: the person turns it on again.
-      if (this.preferences?.autoFallback && !document.hidden) { call.mic.value = ''; this.capture(call); }
     };
     const devicesChanged = async () => {
       if (!original.deviceId) return;
@@ -4013,7 +4569,7 @@ export class RoomMedia {
   // clears it, once, after the publisher connects. Automatic device changes
   // and ordinary mic joins never enter this path.
   activateMic(call) {
-    if (!call || call !== this.call || !call.connected || !call.listening || call.busy || call.activation) return false;
+    if (!call || call !== this.call || !call.connected || !call.listening || call.busy || call.activation || call.joinTesting) return false;
     const blocked = this.micBlock();
     if (blocked) {
       this.micFeedback(blocked);
@@ -4047,12 +4603,22 @@ export class RoomMedia {
     try {
       if (!call.stream) {
         this.syncAudioSession('play-and-record');
+        const replacement = call.replacement;
+        call.replacement = null;
         const stream = await this.requestMic(call,call.mic.value);
         if (this.call !== call) { stopStream(stream); return; }
         call.stream = stream;
         if (activation && this.micBlock()) throw Error(this.micBlock());
         const mic = stream.getAudioTracks()[0];
         if (!mic) throw Error('The microphone produced no audio track.');
+        if (replacement) {
+          const current = knownDefaultInput(await navigator.mediaDevices.enumerateDevices());
+          if (this.call !== call) { stopStream(stream); return; }
+          if (this.micBlock()) throw Error(this.micBlock());
+          const actual = mic.getSettings().deviceId;
+          if (current?.deviceId !== replacement.deviceId || current.label !== replacement.label ||
+              (actual && actual !== replacement.deviceId)) throw Error('Microphone changed. Choose an input and try again.');
+        }
         this.monitorMic(call, stream);
       }
       const context = call.transmit = new AudioContext({ sampleRate: 48000 });
@@ -4087,8 +4653,6 @@ export class RoomMedia {
       await this.shapeVoice(call);
       if (this.call !== call || call.transmit !== context || !call.sendTrack) return;
       if (activation && this.micBlock()) throw Error(this.micBlock());
-      this.rememberVoice('inputId',call.mic.value);
-      this.rememberVoice('echo',call.echo.checked);
       if (!activation) call.micIssue = '';
       call.listening = false;
       this.drawCall(call);
@@ -4437,6 +5001,7 @@ export class RoomMedia {
 
   setMuted(next) {
     const call = this.call;
+    if (call?.joinTesting && !next) return false;
     if (call?.activation) return false;
     if (call?.listening) return !next && this.activateMic(call);
     if (call) call.muted = next;
@@ -4455,7 +5020,7 @@ export class RoomMedia {
     if (this.deafened) this.setRemoteSpeech(false);
     this.cue(this.deafened ? 'deafen' : 'undeafen');
     for (const audio of this.outputs.querySelectorAll('audio')) {
-      audio.muted = audio.dataset.sinkOnly === 'true' || this.deafened;
+      audio.muted = audio.dataset.sinkOnly === 'true' || !!(this.deafened || this.outputPaused);
     }
     this.afterVoiceToggle();
   }
@@ -4465,6 +5030,7 @@ export class RoomMedia {
   // and the Windows app.
   afterVoiceToggle() {
     const call = this.call;
+    this.prompt?.showLive?.();
     if (call) {
       this.setSpeaking(call, false);
       this.paintControls();
@@ -4944,7 +5510,7 @@ export class RoomMedia {
   applyTransmit(call) {
     const ptt = this.isPtt(call);
     const held = !!call.pressed || (this.desktopPttEnabled && !!call.desktopPressed);
-    const enabled = !call.activation && call.net !== 'failed' && !this.deafened && !call.muted && !call.testing && !this.externalTesting && (!ptt || held);
+    const enabled = !call.activation && call.net !== 'failed' && !this.deafened && !call.muted && !call.testing && !call.joinTesting && !this.externalTesting && (!ptt || held);
     if (call.sendTrack) {
       const talking = !!(call.connected && !call.listening && ptt && enabled && held);
       if (talking !== !!call.pttAudible) {
@@ -5751,6 +6317,7 @@ export class RoomMedia {
     this.finishActivation(call, false);
     this.micToast?.remove();
     this.call = null;
+    this.restoreCallOutput(call);
     this.updateGameOverlay?.();
     // Out of the room as this page draws it now, not when the host's next
     // presence says so (app.mjs keeps replies it sent before it heard of
@@ -5790,7 +6357,7 @@ export class RoomMedia {
     // over to the next call (the me strip shows and changes them anywhere).
     this.premuted = !!call.muted;
     for (const audio of this.outputs.querySelectorAll('audio')) {
-      audio.muted = audio.dataset.sinkOnly === 'true' || !!this.deafened;
+      audio.muted = audio.dataset.sinkOnly === 'true' || !!(this.deafened || this.outputPaused);
     }
     if (this.boostCtx && !this.memberPipes.size) {
       this.boostCtx.close().catch(() => {});
@@ -6506,6 +7073,21 @@ export class RoomMedia {
     view.paintSwitch?.(on);
   }
 
+  restoreCallOutput(call) {
+    if (call.joinOutputId == null || this.life.signal.aborted) return;
+    this.outputGen = (this.outputGen || 0) + 1;
+    if (this.outputId !== call.joinOutputId) return;
+    const id = this.preferences?.outputId || '';
+    // Ending a call is not permission to send another stream to speakers.
+    if (this.outputPaused) {
+      this.outputId = id;
+      this.clearDeviceNotice('output');
+      this.profiles?.lost();
+      return;
+    }
+    this.setOutput(id, {remember:false}).catch(() => this.profiles?.lost());
+  }
+
   toggleGame(view) {
     const already = this.game?.view === view;
     this.stopGame();
@@ -6513,7 +7095,7 @@ export class RoomMedia {
     if (already || this.networkOffline || view.stopping || !view.gameTrack || !this.watching.has(view.key)) return;
     const audio = node('audio');
     audio.dataset.source = 'game';
-    audio.muted = !!this.deafened;
+    audio.muted = !!(this.deafened || this.outputPaused);
     this.outputs.append(audio);
     const peer = new Peer(this.store, view.channel, (error) => {
       if (this.game?.peer !== peer) return;

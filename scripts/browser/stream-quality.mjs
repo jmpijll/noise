@@ -323,7 +323,7 @@ async function exercise() {
   }
   if (motion) {
     const preset=await until('active preset',()=>pub.evaluate(query(sheet+' .share-presets [aria-pressed=true] b')+'?.textContent'));
-    assert.equal(preset,motion.customMbps || motion.senderFps===30 || motion.fixed ? 'Custom':'1440p60');
+    assert.equal(preset,motion.customMbps || motion.senderFps===30 || motion.fixed ? 'Custom':'High');
     console.log('Applied preset',preset);
   }
   await click(pub, sheet+' .submit');

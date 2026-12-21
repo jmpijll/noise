@@ -288,22 +288,44 @@ export function jpegUrl(base64) {
   try { return URL.createObjectURL(new Blob([Uint8Array.from(atob(base64), c => c.charCodeAt(0))], {type:'image/jpeg'})); }
   catch { return ''; }
 }
-export function toast(kind, title, detail, action, invoke) {
+export function toast(kind, title, detail, action, invoke, { persistent = false, dismissible = false } = {}) {
   document.querySelector('.stream-toast[data-kind="' + kind + '"]')?.remove();
   const box = el('aside', '', 'stream-toast');
+  box.setAttribute('aria-label', title);
+  const previous = document.activeElement;
+  const dismissToast = () => {
+    const focused = box.contains(document.activeElement);
+    box.remove();
+    if (focused && previous?.isConnected && previous.checkVisibility()) previous.focus({preventScroll:true});
+  };
   box.dataset.kind = kind;
   const copy = el('div');
   copy.append(el('b', title), el('small', detail));
-  const b = btn(action, () => { box.remove(); invoke(); });
-  box.append(icon(kind === 'mic' ? 'micoff' : 'alert'), copy, b);
-  let stack = document.querySelector('.stream-toast-stack');
+  const b = btn(action, () => {
+    if (!box.isConnected) return;
+    if (!persistent) box.remove();
+    invoke(b);
+  });
+  box.append(icon(kind === 'mic' ? 'micoff' : kind === 'game-audio' ? 'volx' : 'alert'), copy, b);
+  if (dismissible) {
+    const dismiss = btn('', dismissToast, 'dismiss');
+    dismiss.setAttribute('aria-label', 'Dismiss');
+    dismiss.append(icon('x', 16));
+    box.append(dismiss);
+  }
+  let stack = document.querySelector('body > .stream-toast-stack');
   if (!stack) {
     stack = el('div', '', 'stream-toast-stack');
     document.body.append(stack);
   }
   if (kind === 'grant') stack.prepend(box);
   else stack.append(box);
-  setTimeout(() => { if (!box.contains(document.activeElement)) box.remove(); }, 12000);
+  if (!persistent) setTimeout(() => {
+    if (!box.contains(document.activeElement)) box.remove();
+    else box.addEventListener('focusout', e => {
+      if (!box.contains(e.relatedTarget)) box.remove();
+    });
+  }, 12000);
   return box;
 }
 
@@ -338,6 +360,8 @@ export function senderHealth(active) {
   ].filter(Boolean);
   return { details, readings, reason, idle, warn:!waiting && (!!reason || (!idle && m.hw === false)) };
 }
+
+const pcAudioWarning = 'Viewers hear all apps and notifications except Noise.';
 
 export function sharingMenu(share, from, grantFocus = false) {
   const active = share.active;
@@ -386,7 +410,7 @@ export function sharingMenu(share, from, grantFocus = false) {
   if (share.networkOffline) change.title = quality.title = 'Reconnect before changing your stream';
   const sound = browserAudio(active);
   const browserSound = !active.nativePending && !!sound.track;
-  const audioLabel = active.nativePending
+  const audioLabel = active.mutedAudio ? 'Muted' : active.nativePending
     ? (active.appAudioPaused ? 'App audio paused'
       : active.audioSource === 'custom' && options?.audioMode === 'app' ? (active.audioTitle ? active.audioTitle + ' only' : 'Another app only')
       : {app:'Shared app only',system:'All PC audio except Noise'}[options?.audioMode] || 'Off')
@@ -400,6 +424,32 @@ export function sharingMenu(share, from, grantFocus = false) {
     audio.querySelector('small').append(el('span',' · Can resume when Noise follows a game'));
   } else if (active.audioNotice) audio.querySelector('small').append(el('span',' · '+active.audioNotice));
   audio.querySelector('small').append(icon('right',14));
+  const { sourceRevision, stream, mutedAudio } = active;
+  const soundAction = (label, mode) => {
+    const item = row(mode === 'off' ? 'volx' : 'vol', label, '', () => {
+      if (!menu.matches(':popover-open') || share.active !== active || active.switching ||
+          active.sourceRevision !== sourceRevision || active.stream !== stream ||
+          active.mutedAudio !== mutedAudio || active.options !== options) return;
+      close();
+      share.setStreamAudio(active, mode);
+    });
+    item.disabled = !supported || !!active.switching;
+    return item;
+  };
+  if (mutedAudio === 'system') {
+    if (active.gameAudioAvailable) soundAction('Share ' + active.title + ' audio only', 'app');
+    const note = el('p', pcAudioWarning, 'audio-note');
+    note.id = 'resume-pc-warning';
+    soundAction('Resume all PC audio', 'system').setAttribute('aria-describedby', note.id);
+    menu.append(note);
+  } else if (mutedAudio === 'app' && (active.appAudioAvailable || active.source)) {
+    soundAction('Restore app audio', 'app');
+  } else if (mutedAudio === 'source' && browserSound) {
+    soundAction('Restore stream audio', 'source');
+  } else if (!mutedAudio && (active.appAudioPaused || (active.nativePending
+      ? ['app','system'].includes(options?.audioMode) : browserSound && sound.track.enabled))) {
+    soundAction('Mute stream audio', 'off');
+  }
   if (!supported) change.title = quality.title = audio.title = 'This capture helper requires stopping and starting a new share';
   const preview = row('eye',active.preview === false ? 'Show preview' : 'Hide preview','', () => {
     active.preview = active.preview === false;
@@ -482,6 +532,8 @@ export function picker(share, channel, from, mode, confirm) {
   if (native && !live && share.preferences?.audio === false) opts.audioMode = 'off';
   // Keep the user's choice across catalogue refreshes. A display has
   // no app of its own. Never widen app capture to system loopback.
+  if (!native && mode === 'source' && share.audioToast?.isConnected && !active?.mutedAudio)
+    opts.audioMode = 'source';
   let audioChoice = native && active?.appAudioPaused && mode === 'audio' ? 'app' : opts.audioMode;
   if (audioPick && active?.audioSource === 'custom' && opts.audioMode === 'app') audioChoice = 'custom';
   // Only the catalogue's own choice confirms: it is hidden for every other audio choice.
@@ -651,7 +703,13 @@ export function picker(share, channel, from, mode, confirm) {
       b.disabled = true; b.title = 'Start a new share to change the host bitrate target';
     }
     b.dataset.preset = name;
-    b.append(el('b',name === 'Auto' ? '1440p60' : name));
+    const label = {'720p30':'Data saver', '1080p60':'Balanced', Auto:'High'}[name];
+    b.append(el('b', label || name));
+    if (label) {
+      const target = resolution + 'p' + fps;
+      b.append(el('small', target));
+      b.setAttribute('aria-label', label + ' ' + target);
+    }
     presetsBox.append(b);
   }
   const custom = q('.share-custom');
@@ -706,7 +764,7 @@ export function picker(share, channel, from, mode, confirm) {
     audio.disabled = unavailable;
     const detail = unavailable ? 'No audio was included. Choose a tab with audio in the browser picker.'
       : audioChoice === 'custom' ? 'Viewers hear only the app you choose. The picture stays the same.'
-      : opts.audioMode === 'system' ? 'Viewers hear all apps and notifications except Noise.'
+      : opts.audioMode === 'system' ? pcAudioWarning
       : opts.audioMode === 'app' && mode === 'audio' && active?.appAudioPaused
         ? 'App audio stopped. It can resume when Noise follows a game. Choose Off to keep it muted.'
       : opts.audioMode === 'app' ? (framed

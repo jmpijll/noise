@@ -83,6 +83,10 @@ try {
     }
     if ($Suite -ne 'Unit') {
         Invoke-NoiseNodeCheck @('scripts/browser/design-system.mjs')
+        Invoke-NoiseNodeCheck @('scripts/browser/foundations.mjs') 'Compare settings, join and sharing layouts'
+        Invoke-NoiseNodeCheck @('scripts/browser/settings-profiles.mjs',$server) 'Save, relink and forget a headset'
+        Invoke-NoiseNodeCheck @('scripts/browser/join-devices.mjs') 'Check devices privately before switching rooms'
+        Invoke-NoiseNodeCheck @('scripts/browser/voice.mjs','--binary',$server,'--only','W126-output,E45-choose,B5-phone-mic-focus,R5-phone-banners','--sizes','1440,390') 'Recover after losing an audio device'
         Invoke-NoiseNodeCheck @('scripts/browser/workspace-wash.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/app-shell.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/chat-feedback.mjs','--binary',$server)

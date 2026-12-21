@@ -226,7 +226,7 @@ async function desktop(b) {
       const rect = sel => $(sel).getBoundingClientRect();
       const center = sel => rect(sel).left + rect(sel).width/2;
       return {
-        cards: [...document.querySelectorAll('[data-settings=media] .card')].map(e=>e.id),
+        cards: [...document.querySelectorAll('[data-settings=media] .card:not([hidden])')].map(e=>e.id),
         playback: [...document.querySelectorAll('#prefs-playback .row')].map(e=>e.dataset.row),
         join: [...document.querySelectorAll('#join-mode input')].filter(e => e.checkVisibility()).map(e=>e.value),
         collapsed: $('#prefs-more').hidden, count: $('#advanced-count').textContent,
@@ -870,14 +870,68 @@ async function desktop(b) {
     await b.evaluate("import(new URL('room-media.mjs', document.querySelector('script[src*=app]').src).href).then(({ Peer }) => { Peer.prototype.start = window.peerStart; })");
     await leave(b);
   });
-  if (W === 1440) await check('E45-choose', 'unplugged: Choose… opens the input picker with the microphone field focused', W, async () => {
+  if (W === 1440) await check('W126-output', 'a listener loses a saved headset, chooses speakers, restores headphones and undoes', W, async () => {
+    await fresh(b);
+    await b.evaluate(`(() => {
+      window.routed = [];
+      window.attached = true;
+      navigator.mediaDevices.enumerateDevices = async () => [
+        {kind:'audiooutput',deviceId:'desk',label:'Desk speakers'},
+        ...(attached ? [{kind:'audiooutput',deviceId:'studio',label:'Studio headset'}] : [])
+      ];
+      HTMLMediaElement.prototype.setSinkId = async function(id) {
+        Object.defineProperty(this,'sinkId',{value:id,configurable:true});
+        routed.push(id);
+      };
+      navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+    })()`);
+    await click(b, '#open-settings');
+    await click(b, '[data-page=media]');
+    await until(b, "!!document.querySelector('#audio-output option[value=studio]')");
+    const select = async id => {
+      await b.evaluate(`(() => {
+        const field = document.querySelector('#audio-output');
+        field.value = '${id}';
+        field.dispatchEvent(new Event('change'));
+      })()`);
+      await until(b, "routed.at(-1) === '" + id + "' && !document.querySelector('#audio-output').disabled");
+    };
+    await select('desk');
+    await select('studio');
+    await click(b, '#restore-output');
+    await until(b, q('#restore-output') + '.checked');
+    await key(b, 'Escape');
+    await until(b, '!' + q('#settings-editor') + '.open');
+    await joinWith(b, 2);
+    await until(b, listening);
+    const event = on => b.evaluate("attached = " + on + ";navigator.mediaDevices.dispatchEvent(new Event('devicechange'))");
+    const output = '.stream-toast[data-kind=device-output]';
+    const setup = '.stream-toast[data-kind=device-setup]';
+    await event(false);
+    await until(b, q(output) + "?.textContent.includes('Use Desk speakers')");
+    assert.equal(await b.evaluate("routed.at(-1)"), 'studio');
+    await click(b, output + ' button');
+    await until(b, "routed.at(-1) === 'desk' && !" + q(output));
+    await event(true);
+    await until(b, q(setup) + "?.textContent.includes('Studio headset restored')");
+    assert.equal(await b.evaluate("routed.at(-1)"), 'studio');
+    await click(b, setup + ' button');
+    await until(b, "routed.at(-1) === 'desk' && !" + q(setup));
+    assert.equal(await b.evaluate('captures'), 0);
+    assert.equal(await b.evaluate(listening), true);
+    await leave(b);
+    await b.evaluate("localStorage.removeItem('noise.web.headsets.v1');localStorage.removeItem('noise.web.media.v1')");
+  });
+  if (W === 1440) await check('E45-choose', 'unplugged: Choose input opens the input picker without capturing', W, async () => {
     await fresh(b);
     await joinWith(b, 1);
     await until(b, connected);
     await b.evaluate("lastInput.getAudioTracks()[0].dispatchEvent(new Event('ended'))");
     await until(b, q('.call-state') + '?.dataset.issue === "unplug"');
-    await b.evaluate("[...document.querySelectorAll('.call-state button')].find(x => x.textContent === 'Choose…').click()");
+    await b.evaluate("[...document.querySelectorAll('.call-state button')].find(x => x.textContent === 'Choose input').click()");
     await until(b, "!!document.querySelector('.voice-popover:popover-open') && document.activeElement?.tagName === 'SELECT' && document.activeElement.checkVisibility()", 3000);
+    await b.evaluate("const picker = document.activeElement; picker.selectedIndex = 0; picker.dispatchEvent(new Event('change'))");
+    assert.equal(await b.evaluate(q('.call-state') + '?.dataset.issue'), 'unplug');
     await key(b, 'Escape');
     await leave(b);
   });
@@ -1299,14 +1353,14 @@ async function phone(b) {
     const f = await focusAlive(b);
     assert.ok(!f.body && f.visible, JSON.stringify(f));
   });
-  await check('B5-phone-mic-focus', 'phone, watching while in the call: using the offered replacement microphone keeps focus on the new dock control', W, async () => {
+  await check('B5-phone-mic-focus', 'phone, watching while in the call: Try again keeps focus on the new dock control', W, async () => {
     await fresh(b);
     await joinWith(b, 1);
     await until(b, connected);
     await watchMara(b);
     await b.evaluate("lastInput.getAudioTracks()[0].dispatchEvent(new Event('ended'))");
-    await until(b, "[...document.querySelectorAll('.call-state button')].some(x => /^Use /.test(x.textContent) && x.checkVisibility())", 5000);
-    await b.evaluate("[...document.querySelectorAll('.call-state button')].find(x => /^Use /.test(x.textContent)).focus()");
+    await until(b, "document.querySelector('.call-state [data-action=retry-mic]')?.checkVisibility()", 5000);
+    await b.evaluate("document.querySelector('.call-state [data-action=retry-mic]').focus()");
     await key(b, 'Enter');
     await until(b, "lastInput.getAudioTracks()[0].readyState === 'live' && " + q('.call-state') + '?.dataset.issue !== "unplug"', 8000);
     await sleep(300);
@@ -1374,15 +1428,15 @@ async function phone(b) {
     } finally { await b.send('Emulation.setDeviceMetricsOverride', { width:W, height:b.size[1], deviceScaleFactor:1, mobile:false }); }
     await leave(b);
   });
-  await check('R5-phone-banners', 'phone: unplug offers the named replacement first, and banner actions are 44 px', W, async () => {
+  await check('R5-phone-banners', 'phone: unplug requires Try again and banner actions are at least 44 px', W, async () => {
     await fresh(b);
     await joinWith(b, 1);
     await until(b, connected);
     await b.evaluate("lastInput.getAudioTracks()[0].dispatchEvent(new Event('ended'))");
     await until(b, q('.call-state') + '?.dataset.issue === "unplug"');
-    await until(b, "[...document.querySelectorAll('.call-state button')].some(x => /^Use /.test(x.textContent) && x.checkVisibility())", 5000);
+    await until(b, "document.querySelector('.call-state [data-action=retry-mic]')?.checkVisibility()", 5000);
     const t = await b.evaluate(`[...document.querySelectorAll('.call-state button')].filter(e => e.checkVisibility()).map(e => [e.textContent, Math.round(e.getBoundingClientRect().height)])`);
-    assert.match(t[0][0], /^Use /, JSON.stringify(t));
+    assert.equal(t.at(-1)[0], 'Try again', JSON.stringify(t));
     assert.ok(t.every(([, hh]) => hh >= 44), JSON.stringify(t));
     await leave(b);
   });

@@ -283,11 +283,11 @@ test('a microphone lost in the background is never reopened by itself', (t) => {
   assert.equal(audioSession.type, 'auto', 'session returns to playback default');
 });
 
-test('a microphone lost while visible still follows the opt-in default fallback', (t) => {
+test('a microphone lost while visible stays off even after a legacy fallback opt-in', (t) => {
   const { media } = setup(t, { hidden: false });
   const { captures, call } = lostMic(media, true);
-  assert.equal(captures.length, 1);
-  assert.equal(call.mic.value, '');
+  assert.equal(captures.length, 0);
+  assert.equal(call.mic.value, 'x');
   const off = setup(t, { hidden: false });
   assert.equal(lostMic(off.media, false).captures.length, 0);
 });

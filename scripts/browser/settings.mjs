@@ -164,8 +164,8 @@ try {
   const linkH = mock.nav[0].h;
   for (const link of [...mock.nav.slice(7), mock.navh[2]]) link.y += 2 * linkH;
   mock.nav.splice(7, 0, ...[1,2].map(n => ({...mock.nav[6], y: mock.nav[6].y + linkH * n})));
-  // V08 gives both device action buttons a shared 116 px column and an 8 px gap.
-  for (const label of [mock.rowb[0],mock.rows[0]]) label.w = mock.row[0].w - 2 * (label.x - mock.row[0].x) - 20 - 220 - 8 - 116;
+  // W122 gives both device action buttons a shared 80 px column and an 8 px gap.
+  for (const label of [mock.rowb[0],mock.rows[0]]) label.w = mock.row[0].w - 2 * (label.x - mock.row[0].x) - 20 - 256 - 8 - 80;
   for (const [name, key, opts] of [
     ['nav links (18, with the Windows app): positions, sizes, colours', 'nav', {}],
     ['nav group headings', 'navh', {}],
@@ -173,10 +173,10 @@ try {
     ['page title 22 px with its scope chip', 'h2', {}],
     ['scope chip: 11.5 px, same box and colour', 'scope', {}],
     ['subtitle 14 px', 'sub', {}],
-    // V08–15 change geometry below the input mode row.
-    ['first two row positions and sizes', 'row', { count: 2 }],
-    ['first two row titles', 'rowb', { count: 2 }],
-    ['first two helpers', 'rows', { count: 2 }],
+    // W121 shortens routine advice below the microphone safety note.
+    ['first row position and size', 'row', { count: 1 }],
+    ['first row title', 'rowb', { count: 1 }],
+    ['microphone warning', 'rows', { count: 1 }],
     ['ESC chip: 36 px ring at right 28, top 28', 'esc', {}],
     ['toast: 227x42 at right 24, bottom 42, the mockup\'s colours', 'toast', {}],
   ]) await step(name, async () => compare(key, opts));
@@ -190,8 +190,8 @@ try {
     assert.equal(mine.segs.length,10);
     assert.ok(mine.segs.every(r=>r.fs==='13px'));
     assert.equal(mine.sel.length,2);
-    assert.ok(mine.sel.every((r,i)=> near(r.w,220) && near(r.h,34) && near(r.x,mine.sel[0].x,.5)
-      && near(mine.btn[i].x-r.x-r.w,8,.5) && near(mine.btn[i].w,116,.5) && near(mine.btn[i].h,28,.5)
+    assert.ok(mine.sel.every((r,i)=> near(r.w,256) && near(r.h,34) && near(r.x,mine.sel[0].x,.5)
+      && near(mine.btn[i].x-r.x-r.w,8,.5) && near(mine.btn[i].w,80,.5) && near(mine.btn[i].h,28,.5)
       && near(mine.btn[i].y+mine.btn[i].h/2, r.y+r.h/2,.5)),JSON.stringify([mine.sel,mine.btn]));
     assert.ok(near(mine.sw[0].w,36) && near(mine.sw[0].h,20));
     assert.ok(near(mine.meter[0].h,28) && near(mine.meterl[0].h,14));
@@ -257,6 +257,7 @@ try {
   });
   await step('Keybinds mounts (WP9) and the Voice page\'s link opens it', async () => {
     await click(J, '.settings-pages [data-page=media]');
+    await click(J, '[aria-controls=sd-mode]');
     await click(J, '#mode-keybinds');
     await waitFor(J, 'keybinds', `!${q('[data-settings=keybinds]')}.hidden && ${q('#keybinds-page')}.children.length > 0`);
     return true;
@@ -267,7 +268,7 @@ try {
     const WHERE = {
       profile: ['profile-name', 'profile-bio', 'profile-choose', 'profile-default'],
       connection: ['connection-alias', 'create-account', 'logout'].filter(Boolean),
-      media: ['prefs-input', 'settings-mic-test-btn', 'prefs-transmit', 'prefs-gain', 'prefs-echo', 'audio-output', 'choose-output', 'join-mode', 'auto-fallback', 'allow-previews', 'voice-volume', 'soundboard-volume'],
+      media: ['prefs-input', 'settings-mic-test-btn', 'prefs-transmit', 'prefs-gain', 'prefs-echo', 'audio-output', 'choose-output', 'join-mode', 'restore-output', 'manage-setups', 'allow-previews', 'voice-volume', 'soundboard-volume'],
       notif: ['prefs-chimes'],
       stream: ['share-resolution', 'share-fps', 'share-codec', 'share-bitrate', 'share-audio', 'game-volume'],
       appearance: ['theme-library'],
@@ -538,10 +539,10 @@ try {
     }
     return true;
   });
-  await step('Advanced counts six settings plus stream previews when available', async () => {
+  await step('Advanced counts five settings plus stream previews when available', async () => {
     const r = await J.evaluate(`({ head: ${q('#advanced-count')}.textContent, rows: [...${q('#advanced-count')}.closest('.card').querySelectorAll('.row b')].map((b) => b.textContent).join() })`);
     const count = await J.evaluate("document.querySelectorAll('#prefs-more .row:not([hidden])').length");
-    return ([6,7].includes(count) && r.head === count + ' settings' && r.rows.startsWith('Automatic gain control,Lower other apps while people talk,')) || JSON.stringify(r);
+    return ([5,6].includes(count) && r.head === count + ' settings' && r.rows.startsWith('Automatic gain control,Lower other apps while people talk,')) || JSON.stringify(r);
   });
   await step('Lower stream audio while people talk (rc.8): in Advanced, Off by default, A little / A lot saved with the voice settings', async () => {
     const before = await J.evaluate(`({ card: ${q('#prefs-stream-duck')}.closest('.card').id, checked: ${q('#prefs-stream-duck input:checked')}?.value, enabled: [...document.querySelectorAll('#prefs-stream-duck input')].every((i) => !i.disabled) })`);
@@ -582,9 +583,13 @@ try {
     const problems = await J.evaluate(desktopConformanceSource);
     return !problems.length || problems.join('; ');
   });
-  await step('Microphone: the row\'s own copy; Test mic sits beside the device list; the fallback opt-in is off until chosen', async () => {
-    const r = await J.evaluate(`({ help: ${q('#sd-mic')}.textContent, btn: ${q('#settings-mic-test-btn button')}.textContent, fb: ${q('#auto-fallback')}.checked, role: ${q('#auto-fallback')}.getAttribute('role') })`);
-    return (r.help === 'If it disconnects, your mic turns off until you choose another.' && r.btn === 'Test mic' && r.fb === false && r.role === 'switch') || JSON.stringify(r);
+  await step('W122 and W127 Test actions are named and a missing mic stays off', async () => {
+    const r = await J.evaluate(`(() => {
+      const mic = document.querySelector('#settings-mic-test-btn button'), output = document.querySelector('#play-test-sound');
+      return [document.querySelector('#sd-mic').innerText, mic.textContent, mic.ariaLabel, output.textContent, output.ariaLabel, !!document.querySelector('#auto-fallback')];
+    })()`);
+    assert.deepEqual(r, ['If it disconnects, your mic stays off until you turn it on.', 'Test', 'Test microphone', 'Test', 'Test output', false]);
+    return true;
   });
 
   // ---------------------------------------------------------------- device settings elsewhere toast too
@@ -891,6 +896,15 @@ try {
   await step('B7 every available index entry opens its visible enabled target, including picker, GPU and channel notifications', async () => {
     const P = await open('index', 'jamie', { init: `
       navigator.mediaDevices.selectAudioOutput ||= async () => ({ deviceId: 'picked', label: 'Picked' });
+      // Restore needs a named output and Saved setups needs a disconnected one.
+      navigator.mediaDevices.enumerateDevices = async () => [
+        {kind:'audiooutput', deviceId:'studio', label:'Studio headset', groupId:'studio'}
+      ];
+      HTMLMediaElement.prototype.setSinkId = async () => {};
+      localStorage.setItem('noise.web.media.v1', JSON.stringify({outputId:'studio'}));
+      localStorage.setItem('noise.web.headsets.v1', JSON.stringify({rows:[
+        {id:'travel', label:'Travel headset', enabled:true, inputId:'', ns:'standard', echo:true, agc:true}
+      ]}));
       const state = window.__noiseDesktop.getState;
       window.__noiseDesktop.getState = async () => ({ ...await state(), gameOverlay: 'off' });
       window.__noiseDesktop.reportGameOverlay = () => {};

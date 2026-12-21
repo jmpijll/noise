@@ -326,9 +326,16 @@ impl Streaming {
             hwnd: target.hwnd,
             pid: target.pid,
         };
-        let Some(fresh) = share_sources::revalidate(&key) else {
+        let Some(mut fresh) = share_sources::revalidate(&key) else {
             follower.defer();
             return;
+        };
+        // The catalogue can group a launcher with games. A return to the
+        // launcher must never produce a "Share game audio" action.
+        fresh.kind = if kind_label == "game" {
+            share_bridge::SourceKind::Game
+        } else {
+            share_bridge::SourceKind::Window
         };
         let Some(plan) = self.bridge.auto_switch_source(token, fresh) else {
             // A user-initiated update is already in flight; retry on next tick.
@@ -573,7 +580,19 @@ impl Streaming {
                         Some(share_bridge::PickerPurpose::Audio) => {
                             share_sources::revalidate_audio(&listed.key, exclude_pid)
                         }
-                        _ => share_sources::revalidate(&listed.key),
+                        _ => {
+                            let mut source = share_sources::revalidate(&listed.key)?;
+                            // A launcher can appear in the Games tab alongside
+                            // the actual game. Do not offer it as game-only sound.
+                            if source.kind == share_bridge::SourceKind::Game
+                                && let SourceKey::Window { hwnd, pid } = source.key
+                                && share_sources::window_info(hwnd, pid, &source.title)
+                                    .is_none_or(|w| game_follow::is_known_launcher_window(&w))
+                            {
+                                source.kind = share_bridge::SourceKind::Window;
+                            }
+                            Some(source)
+                        }
                     });
                 let result = self.bridge.select_source(doc, &picker, now, fresh);
                 if result.is_ok() {
@@ -609,7 +628,9 @@ impl Streaming {
                 self.apply(ctx, effects);
                 reply(Ok(json!(true)));
             }
-            "updateNativeShare" => match self.bridge.update(doc, payload, id) {
+            "updateNativeShare" => match self.bridge.update_checked(doc, payload, id, |key| {
+                share_sources::revalidate_audio(key, native_share::audio_exclude_pid(ctx.webview)).is_some()
+            }) {
                 Ok(plan) => {
                     self.pending_reply = Some((id, msg.doc.clone()));
                     let token = plan.token;

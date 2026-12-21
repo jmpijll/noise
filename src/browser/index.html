@@ -116,6 +116,7 @@
 <symbol id="i-pad" viewBox="0 0 24 24"><line x1="6" x2="10" y1="12" y2="12"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="15" x2="15.01" y1="13" y2="13"/><line x1="18" x2="18.01" y1="11" y2="11"/><rect width="20" height="12" x="2" y="6" rx="2"/></symbol>
 <symbol id="i-win" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 9h20"/><path d="M6 6.5h.01M9 6.5h.01"/></symbol>
 <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+<symbol id="i-details" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
 <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
 <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
 <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.06 12.35a1 1 0 0 1 0-.7 10.75 10.75 0 0 1 19.88 0 1 1 0 0 1 0 .7 10.75 10.75 0 0 1-19.88 0"/><circle cx="12" cy="12" r="3"/></symbol>
@@ -541,7 +542,7 @@
       <h2 class="set-title" id="set-t-connection">Account &amp; devices <span class="scope" data-scope="account" id="scope-connection"><svg class="i" aria-hidden="true"><use href="#i-user"/></svg>Your account</span></h2>
       <p class="set-sub">Your membership on this server, and what this device calls it.</p>
       <div class="card pad">
-        <label><span class="label-line">Server name on this device <span class="scope sm" data-scope="device"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>This device</span></span><input id="connection-alias" maxlength="40" autocomplete="off" aria-describedby="connection-alias-hint"></label><p class="media-hint" id="connection-alias-hint">Only on this device. Leave empty to use the name the owner set for everyone.</p><span id="connection-host"></span><div class="settings-session"><button id="create-account" data-ctl="settings:create-account" aria-haspopup="dialog" type="button" hidden>Create an account</button><button id="logout" type="button">Sign out of this server</button></div>
+        <div class="label-line"><label for="connection-alias">Server name on this device</label> <span class="scope sm" data-scope="device"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>This device</span></div><input id="connection-alias" maxlength="40" autocomplete="off" aria-describedby="connection-alias-hint"><p class="media-hint" id="connection-alias-hint" data-setting-help="label[for=connection-alias]">Only on this device. Leave empty to use the name the owner set for everyone.</p><span id="connection-host"></span><div class="settings-session"><button id="create-account" data-ctl="settings:create-account" aria-haspopup="dialog" type="button" hidden>Create an account</button><button id="logout" type="button">Sign out of this server</button></div>
       </div>
       <div class="card pad" id="change-password-card" hidden>
         <h3 class="card-t">Change password</h3>
@@ -555,23 +556,23 @@
       </div>
     </section>
 
-    <section data-settings="media" hidden aria-labelledby="set-t-media">
+    <section data-settings="media" class="profile-settings" hidden aria-labelledby="set-t-media">
       <h2 class="set-title" id="set-t-media">Voice &amp; audio <span class="scope" data-scope="device" id="scope-media"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>This device</span></h2>
       <p class="set-sub">Changes apply right away. Server settings carry a server icon.</p>
       <div class="card" id="prefs-microphone">
         <div class="row" data-row="mic">
-          <div><b id="sr-mic">Microphone</b><small id="sd-mic">If it disconnects, your mic turns off until you choose another.</small><div id="settings-mic-test" class="mic-slot"></div></div>
+          <div><b id="sr-mic">Microphone</b><small id="sd-mic">If it disconnects, your mic stays off until you turn it on.</small><div id="settings-mic-test" class="mic-slot"></div></div>
           <span class="ctl"><label class="sel"><select id="prefs-input" aria-labelledby="sr-mic" aria-describedby="sd-mic scope-media"><option value="">System default</option></select><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></label><span id="settings-mic-test-btn"></span></span>
         </div>
         <div class="row" data-row="mode">
-          <div><b id="sr-mode">Input mode</b><small id="sd-mode">Set the push-to-talk key<span class="ptt-hint"> (<span class="kbd" id="mode-ptt-key">V</span>)</span> in <button type="button" class="link-btn" id="mode-keybinds">Keybinds</button>.</small></div>
-          <div class="seg2" role="radiogroup" aria-labelledby="sr-mode" aria-describedby="scope-media" id="prefs-transmit">
+          <div><b id="sr-mode">Input mode</b><small id="sd-mode" data-setting-help>Set the push-to-talk key<span class="ptt-hint"> (<span class="kbd" id="mode-ptt-key">V</span>)</span> in <button type="button" class="link-btn" id="mode-keybinds">Keybinds</button>.</small></div>
+          <div class="seg2" role="radiogroup" aria-labelledby="sr-mode" aria-describedby="sd-mode scope-media" id="prefs-transmit">
             <label><input type="radio" name="prefs-transmit" value="vad"><span>Voice activity</span></label><label><input type="radio" name="prefs-transmit" value="ptt"><span>Push to talk</span></label>
           </div>
         </div>
         <div class="row row-meter" data-row="sens">
-          <div><b id="sr-sens">Sensitivity</b><small id="sd-sens">Set the threshold above background noise and below your speaking level. Arrow keys move it 1 dB.</small></div>
-          <div class="seg2" role="radiogroup" aria-labelledby="sr-sens" aria-describedby="scope-media" id="prefs-sens">
+          <div><b id="sr-sens">Sensitivity</b><small id="sd-sens" data-setting-help>Set the threshold above background noise and below your speaking level. Arrow keys move it 1 dB.</small></div>
+          <div class="seg2" role="radiogroup" aria-labelledby="sr-sens" aria-describedby="sd-sens scope-media" id="prefs-sens">
             <label><input type="radio" name="prefs-sens" value="auto"><span>Auto</span></label><label><input type="radio" name="prefs-sens" value="manual"><span>Manual</span></label>
           </div>
           <div class="meter" id="prefs-meter" role="slider" tabindex="0" aria-orientation="horizontal" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="-40" aria-valuetext="Threshold −40 dB" aria-labelledby="sr-sens" aria-describedby="sd-sens scope-media"><div class="meter-track"><div class="lv"></div><div class="below"></div><div class="tk"></div></div><div class="gate"></div><span class="ml-thr" aria-hidden="true">−40 dB</span></div>
@@ -579,27 +580,35 @@
           <p id="meter-live" class="sr-only" role="status"></p>
         </div>
         <div class="row" data-row="ns">
-          <div><b id="sr-ns">Noise suppression</b><small id="sd-ns">Runs locally. Strong uses a neural model to isolate voice.</small></div>
+          <div><b id="sr-ns">Noise suppression</b><small id="sd-ns" data-setting-help>Runs locally. Strong uses a neural model to isolate voice.</small></div>
           <div class="seg2" role="radiogroup" aria-labelledby="sr-ns" aria-describedby="sd-ns scope-media" id="prefs-ns">
             <label><input type="radio" name="prefs-ns" value="off"><span>Off</span></label><label><input type="radio" name="prefs-ns" value="standard"><span>Standard</span></label><label><input type="radio" name="prefs-ns" value="strong"><span>Strong</span></label>
           </div>
         </div>
         <div class="row" data-row="echo">
-          <div><b id="sr-echo">Echo cancellation</b><small id="sd-echo">Turn on if you use speakers instead of a headset.</small></div>
+          <div><b id="sr-echo">Echo cancellation</b><small id="sd-echo" data-setting-help>Turn on if you use speakers instead of a headset.</small></div>
           <input id="prefs-echo" type="checkbox" role="switch" class="sw" aria-labelledby="sr-echo" aria-describedby="sd-echo scope-media">
         </div>
       </div>
       <div class="card" id="prefs-playback">
         <div class="row" data-row="out" id="output-field">
           <div><b id="sr-out">Output</b><small id="sd-out">System default</small></div>
-          <span class="ctl"><label class="sel"><select id="audio-output" aria-labelledby="sr-out" aria-describedby="sd-out scope-media"><option value="">System default</option></select><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></label><button type="button" class="btn" id="play-test-sound">Play test sound</button><button type="button" class="btn" id="choose-output" hidden>Choose another output</button></span>
+          <span class="ctl"><label class="sel"><select id="audio-output" aria-labelledby="sr-out" aria-describedby="sd-out scope-media"><option value="">System default</option></select><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></label><button type="button" class="btn" id="play-test-sound" aria-label="Test output" title="Test output"><svg class="i s" aria-hidden="true"><use href="#i-play"/></svg>Test</button><button type="button" class="btn" id="choose-output" hidden>Choose another output</button></span>
+          <div class="setup-line" id="restore-row" hidden>
+            <div><b id="restore-title">Restore on reconnect</b><small id="restore-name"></small><small id="restore-help" data-setting-help="#restore-title">Restore this output, microphone choice and mic processing on this device. Your mic never turns on automatically.</small></div>
+            <input id="restore-output" type="checkbox" class="sw" role="switch" aria-labelledby="restore-title restore-name" aria-describedby="restore-help scope-media">
+          </div>
+          <div class="setup-line" id="match-output" hidden>
+            <div role="status"><b id="match-name"></b><small>Only the name matches. Move the saved setup and restore preference to this device?</small></div>
+            <div class="setup-actions"><button type="button" class="btn" id="separate-output">Keep separate</button><button type="button" class="btn primary" id="link-output">Same headset</button></div>
+          </div>
         </div>
         <div class="row" data-row="voicevol">
-          <div><b id="sr-vv">Voice volume</b><small id="sd-vv">How loud other people are to you.</small></div>
+          <div><b id="sr-vv">Voice volume</b><small id="sd-vv" data-setting-help>How loud other people are to you.</small></div>
           <label class="range-field"><span id="voice-volume-label" class="sr-only">Voice volume · 100%</span><input id="voice-volume" type="range" min="0" max="100" value="100" aria-labelledby="sr-vv" aria-describedby="sd-vv scope-media"><output id="voice-volume-value" class="tabular">100%</output></label>
         </div>
         <div class="row" data-row="quality">
-          <div><b id="sr-q">Voice quality</b><small id="sd-q">High: Opus 64 kbps. Game and stream audio are set under Streaming.</small></div>
+          <div><b id="sr-q">Voice quality</b><small id="sd-q" data-setting-help>High: Opus 64 kbps. Game and stream audio are set under Streaming.</small></div>
           <div class="seg2" role="radiogroup" aria-labelledby="sr-q" aria-describedby="sd-q scope-media" id="prefs-quality">
             <label><input type="radio" name="prefs-quality" value="saver"><span>Data saver</span></label><label><input type="radio" name="prefs-quality" value="high"><span>High</span></label><label><input type="radio" name="prefs-quality" value="studio"><span>Studio</span></label>
           </div>
@@ -615,11 +624,17 @@
           </div>
         </div>
       </div>
+      <div class="card" id="prefs-setups" hidden>
+        <div class="row"><div><b>Saved setups</b><small id="saved-count"></small></div>
+          <button type="button" class="btn" id="manage-setups" aria-label="Manage saved setups" aria-expanded="false" aria-controls="saved-setups">Manage</button>
+        </div>
+        <div id="saved-setups" hidden></div>
+      </div>
       <div class="card" id="prefs-advanced">
-        <button type="button" class="card-h" id="more-voice" aria-controls="prefs-more" aria-expanded="false">Advanced<small id="advanced-count">6 settings</small><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></button>
+        <button type="button" class="card-h" id="more-voice" aria-controls="prefs-more" aria-expanded="false">Advanced<small id="advanced-count">5 settings</small><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></button>
         <div id="prefs-more" hidden>
         <div class="row" data-row="agc">
-          <div><b id="sr-agc">Automatic gain control</b><small id="sd-agc">Keeps your level steady if you lean back from the mic.</small></div>
+          <div><b id="sr-agc">Automatic gain control</b><small id="sd-agc" data-setting-help>Keeps your level steady if you lean back from the mic.</small></div>
           <input id="prefs-agc" type="checkbox" role="switch" class="sw" aria-labelledby="sr-agc" aria-describedby="sd-agc scope-media">
         </div>
         <div class="row" data-row="duck">
@@ -629,22 +644,18 @@
           </div>
         </div>
         <div class="row" data-row="gain">
-          <div><b id="sr-gain">Microphone volume</b><small id="sd-gain">How loud you are before the gate and noise suppression.</small></div>
+          <div><b id="sr-gain">Microphone volume</b><small id="sd-gain" data-setting-help>How loud you are before the gate and noise suppression.</small></div>
           <label class="range-field"><span id="prefs-gain-label" class="sr-only">Microphone gain · 100%</span><input id="prefs-gain" type="range" min="0" max="200" step="5" value="100" aria-labelledby="sr-gain" aria-describedby="sd-gain scope-media"><output id="prefs-gain-value" class="tabular">100%</output></label>
         </div>
         <div class="row" data-row="sbvol">
-          <div><b id="sr-sv">Soundboard volume</b><small id="sd-sv">Clips played by you and everyone else.</small></div>
+          <div><b id="sr-sv">Soundboard volume</b><small id="sd-sv" data-setting-help>Clips played by you and everyone else.</small></div>
           <label class="range-field"><span id="soundboard-volume-label" class="sr-only">Soundboard volume · 100%</span><input id="soundboard-volume" type="range" min="0" max="200" step="5" value="100" aria-labelledby="sr-sv" aria-describedby="sd-sv scope-media"><output id="soundboard-volume-value" class="tabular">100%</output></label>
         </div>
         <div class="row" data-row="streamduck">
-          <div><b id="sr-sduck">Lower stream audio while people talk</b><small id="sd-sduck">The sound of a stream you watch drops while someone in your call speaks.</small></div>
+          <div><b id="sr-sduck">Lower stream audio while people talk</b><small id="sd-sduck" data-setting-help>The sound of a stream you watch drops while someone in your call speaks.</small></div>
           <div class="seg2" role="radiogroup" aria-labelledby="sr-sduck" aria-describedby="sd-sduck scope-media" id="prefs-stream-duck">
             <label><input type="radio" name="prefs-stream-duck" value="0"><span>Off</span></label><label><input type="radio" name="prefs-stream-duck" value="40"><span>A little</span></label><label><input type="radio" name="prefs-stream-duck" value="75"><span>A lot</span></label>
           </div>
-        </div>
-        <div class="row" data-row="fallback">
-          <div><b id="sr-fb">Use the default microphone if mine disconnects</b><small id="sd-fb">Off by default, so a lost mic never switches to an input that might pick up the room.</small></div>
-          <input id="auto-fallback" type="checkbox" role="switch" class="sw" aria-labelledby="sr-fb" aria-describedby="sd-fb scope-media">
         </div>
         <div class="row" data-row="previews" id="preview-pref" hidden>
           <div><b id="sr-pv">Still previews of my streams</b><small id="sd-pv">Let people who are not in the call see a still picture of your stream in this room. <span class="scope sm" data-scope="server"><svg class="i" aria-hidden="true"><use href="#i-server"/></svg>Server</span></small></div>
@@ -659,7 +670,7 @@
       <p class="set-sub">Defaults for your next share. You can change them again when you go live.</p>
       <div class="card">
         <div class="row" data-row="res">
-          <div><b id="sr-res">Resolution</b><small id="sd-res">The largest picture size to send.</small></div>
+          <div><b id="sr-res">Resolution</b><small id="sd-res" data-setting-help>The largest picture size to send.</small></div>
           <div class="seg2 wrap-segments" role="radiogroup" id="share-resolution" aria-labelledby="sr-res" aria-describedby="sd-res scope-stream">
             <label><input type="radio" name="share-resolution" value="2160"><span>4K</span></label>
             <label><input type="radio" name="share-resolution" value="1440"><span>1440p</span></label>
@@ -668,7 +679,7 @@
           </div>
         </div>
         <div class="row" data-row="fps">
-          <div><b id="sr-fps">Frame rate</b><small id="sd-fps">Higher is smoother for games and uses more bandwidth.</small></div>
+          <div><b id="sr-fps">Frame rate</b><small id="sd-fps" data-setting-help>Higher is smoother for games and uses more bandwidth.</small></div>
           <div class="seg2 wrap-segments" role="radiogroup" id="share-fps" aria-labelledby="sr-fps" aria-describedby="sd-fps scope-stream">
             <label><input type="radio" name="share-fps" value="30"><span>30 fps</span></label>
             <label><input type="radio" name="share-fps" value="60"><span>60 fps</span></label>
@@ -676,7 +687,7 @@
           </div>
         </div>
         <div class="row" data-row="codec">
-          <div><b id="sr-codec">Video codec</b><small id="sd-codec">Automatic checks your encoder and the room’s decoder reports when you start sharing.</small></div>
+          <div><b id="sr-codec">Video codec</b><small id="sd-codec" data-setting-help>Automatic checks your encoder and the room’s decoder reports when you start sharing.</small></div>
           <div class="seg2 wrap-segments" role="radiogroup" id="share-codec" aria-labelledby="sr-codec" aria-describedby="sd-codec scope-stream">
             <label><input type="radio" name="share-codec" value="auto"><span>Automatic</span></label>
             <label><input type="radio" name="share-codec" value="av1"><span>AV1</span></label>
@@ -687,7 +698,7 @@
           </div>
         </div>
         <div class="row" data-row="bitrate">
-          <div><b id="sr-br">Maximum bitrate</b><small id="sd-br">Caps how much a share can send.</small></div>
+          <div><b id="sr-br">Maximum bitrate</b><small id="sd-br" data-setting-help>Caps how much a share can send.</small></div>
           <div class="seg2 wrap-segments" role="radiogroup" id="share-bitrate" aria-labelledby="sr-br" aria-describedby="sd-br scope-stream">
             <label><input type="radio" name="share-bitrate" value="0"><span>Automatic</span></label>
             <label><input type="radio" name="share-bitrate" value="5"><span>5 Mbps</span></label>
@@ -706,7 +717,7 @@
           <input id="stream-reports" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-reports" aria-describedby="sd-reports scope-stream">
         </div>
         <div class="row" data-row="gamevol">
-          <div><b id="sr-gv">Game audio volume</b><small id="sd-gv">How loud other people's shared game and stream audio is to you.</small></div>
+          <div><b id="sr-gv">Game audio volume</b><small id="sd-gv" data-setting-help>How loud other people's shared game and stream audio is to you.</small></div>
           <label class="range-field"><span id="game-volume-label" class="sr-only">Game audio volume · 100%</span><input id="game-volume" type="range" min="0" max="100" value="100" aria-labelledby="sr-gv" aria-describedby="sd-gv scope-stream"><output id="game-volume-value" class="tabular">100%</output></label>
         </div>
       </div>
@@ -727,27 +738,27 @@
           <input id="notif-desktop" type="checkbox" role="switch" class="sw" aria-labelledby="sr-dn" aria-describedby="sd-dn scope-notif">
         </div>
         <div class="row" data-row="sounds">
-          <div><b id="sr-sounds">Notification sounds</b><small id="sd-sounds">Control all local cues on this device. Calls and soundboard audio have separate volume controls.</small></div>
+          <div><b id="sr-sounds">Notification sounds</b><small id="sd-sounds" data-setting-help>Control all local cues on this device. Calls and soundboard audio have separate volume controls.</small></div>
           <input id="prefs-sounds" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-sounds" aria-describedby="sd-sounds scope-notif">
         </div>
         <div class="row" data-row="cue-volume">
-          <div><b id="sr-cv">Sound volume</b><small id="sd-cv">Previews use this volume and your selected speaker.</small></div>
+          <div><b id="sr-cv">Sound volume</b><small id="sd-cv" data-setting-help>Previews use this volume and your selected speaker.</small></div>
           <label class="range-field"><span id="cue-volume-label" class="sr-only">Sound volume</span><input id="cue-volume" type="range" min="0" max="100" value="100" aria-labelledby="sr-cv" aria-describedby="sd-cv scope-notif"><output id="cue-volume-value" class="tabular">100%</output></label>
         </div>
         <div class="row" data-row="cue-style">
-          <div><b id="sr-cs">Sound style</b><small id="sd-cs">Longer, fuller tones that stand out over voices.</small></div>
+          <div><b id="sr-cs">Sound style</b><small id="sd-cs" data-setting-help>Longer, fuller tones that stand out over voices.</small></div>
           <div class="ctl">
             <select id="cue-style" aria-labelledby="sr-cs" aria-describedby="sd-cs scope-notif"><option value="clear">Clear</option><option value="bell">Bell</option><option value="classic">Classic</option></select>
             <button type="button" class="btn" id="cue-style-play" aria-label="Preview sound style" aria-describedby="sd-cv">Play</button>
           </div>
         </div>
         <div class="row" data-row="chimes">
-          <div><b id="sr-ch">Voice sounds</b><small id="sd-ch">People joining or leaving your call, microphone controls and connection changes.</small></div>
+          <div><b id="sr-ch">Voice sounds</b><small id="sd-ch" data-setting-help>People joining or leaving your call, microphone controls and connection changes.</small></div>
           <input id="prefs-chimes" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-ch" aria-describedby="sd-ch scope-notif">
         </div>
         <details class="cue-list"><summary>Choose voice sounds</summary><div id="voice-cues"></div></details>
         <div class="row" data-row="interaction-sounds">
-          <div><b id="sr-cues">Interaction sounds</b><small id="sd-cues">Streams, viewers, voice invites, eligible messages and links.</small></div>
+          <div><b id="sr-cues">Interaction sounds</b><small id="sd-cues" data-setting-help>Streams, viewers, voice invites, eligible messages and links.</small></div>
           <input id="interaction-sounds" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-cues" aria-describedby="sd-cues scope-notif">
         </div>
         <details class="cue-list"><summary>Choose interaction sounds</summary><div id="interaction-cues"></div></details>
@@ -756,7 +767,7 @@
           <select id="entrance-sound" aria-labelledby="sr-entrance" aria-describedby="sd-entrance scope-notif"><option value="">Off</option></select>
         </div>
         <div class="row" data-row="channel-notify">
-          <div><b id="sr-cn">Channel notifications</b><small id="sd-cn">All messages, only @mentions, nothing, or a timed mute is set per channel from the bell in the channel header. <span class="scope sm" data-scope="account"><svg class="i" aria-hidden="true"><use href="#i-user"/></svg>Your account</span></small></div>
+          <div><b id="sr-cn">Channel notifications</b><small id="sd-cn" data-setting-help>All messages, only @mentions, nothing, or a timed mute is set per channel from the bell in the channel header.</small><span class="scope sm" data-scope="account"><svg class="i" aria-hidden="true"><use href="#i-user"/></svg>Your account</span></div>
           <button type="button" class="btn" id="channel-notifications">Open channel notifications</button>
         </div>
       </div>
@@ -772,13 +783,13 @@
       </div>
       <div class="card">
         <div class="row" data-row="density">
-          <div><b id="density-heading">Message density</b><small id="sd-density">Compact fits more messages; Comfy gives each more room.</small></div>
+          <div><b id="density-heading">Message density</b><small id="sd-density" data-setting-help>Compact fits more messages; Comfy gives each more room.</small></div>
           <div id="density-options" class="density-choice seg2" role="radiogroup" aria-labelledby="density-heading" aria-describedby="sd-density scope-appearance">
             <label><input type="radio" name="noise-density" value="compact"><span>Compact</span></label><label><input type="radio" name="noise-density" value="default" checked><span>Default</span></label><label><input type="radio" name="noise-density" value="comfy"><span>Comfy</span></label>
           </div>
         </div>
         <div class="row">
-          <div><b id="motion-name">Animations</b><small id="motion-hint">Subtle theme movement, transitions and animated avatars. Your device’s reduced motion setting takes priority.</small></div>
+          <div><b id="motion-name">Animations</b><small id="motion-hint" data-setting-help>Subtle theme movement, transitions and animated avatars. Your device’s reduced motion setting takes priority.</small></div>
           <input id="motion-on" type="checkbox" class="sw" role="switch" aria-labelledby="motion-name" aria-describedby="motion-hint scope-appearance">
         </div>
         <div class="row" data-row="external-previews">
@@ -786,7 +797,7 @@
           <input id="chat-external-previews" type="checkbox" class="sw" role="switch" checked aria-labelledby="sr-external-previews" aria-describedby="sd-external-previews scope-appearance">
         </div>
         <div class="row" data-row="stream-activity">
-          <div><b id="sr-live-rows">Stream activity in chat</b><small id="sd-live-rows">Show “went live” and “was live” lines for voice channel streams. Messages always show.</small></div>
+          <div><b id="sr-live-rows">Stream activity in chat</b><small id="sd-live-rows" data-setting-help>Show “went live” and “was live” lines for voice channel streams. Messages always show.</small></div>
           <input id="chat-live-rows" type="checkbox" class="sw" role="switch" aria-labelledby="sr-live-rows" aria-describedby="sd-live-rows scope-appearance">
         </div>
       </div>
@@ -796,11 +807,11 @@
       <h2 class="set-title" id="set-t-accessibility">Accessibility <span class="scope" data-scope="device"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>This device</span></h2>
       <div class="card">
         <div class="row">
-          <div><b id="hints-name">Show keyboard shortcuts</b><small id="hints-help">Display key hints beside controls. Shortcuts always work and are listed in Keybinds.</small></div>
+          <div><b id="hints-name">Show keyboard shortcuts</b><small id="hints-help" data-setting-help>Display key hints beside controls. Shortcuts always work and are listed in Keybinds.</small></div>
           <input type="checkbox" id="shortcut-hints" role="switch" class="sw" aria-labelledby="hints-name" aria-describedby="hints-help">
         </div>
         <div class="row">
-          <div><b id="reduce-name">Reduce motion</b><small id="reduce-help">Keep themes and avatars still and skip interface animations.</small></div>
+          <div><b id="reduce-name">Reduce motion</b><small id="reduce-help" data-setting-help>Keep themes and avatars still and skip interface animations.</small></div>
           <input type="checkbox" id="reduce-motion" role="switch" class="sw" aria-labelledby="reduce-name" aria-describedby="reduce-help">
         </div>
       </div>
@@ -810,11 +821,11 @@
       <h2 class="set-title" id="set-t-developer">Developer <span class="scope" data-scope="device" id="scope-developer"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg>This device</span></h2>
       <div class="card">
         <div class="row" data-row="statusline">
-          <div><b id="statusline-heading">Show connection stats</b><small id="statusline-hint">Add a bottom bar with call status, ping and stream details.</small></div>
+          <div><b id="statusline-heading">Show connection stats</b><small id="statusline-hint" data-setting-help>Add a bottom bar with call status, ping and stream details.</small></div>
           <input type="checkbox" id="statusline-on" role="switch" class="sw" aria-labelledby="statusline-heading" aria-describedby="statusline-hint scope-developer">
         </div>
         <div class="row" data-row="share-details">
-          <div><b id="share-details-heading">Show sharing diagnostics</b><small id="share-details-hint">See capture, codec, bandwidth and viewer details before going live.</small></div>
+          <div><b id="share-details-heading">Show sharing diagnostics</b><small id="share-details-hint" data-setting-help>See capture, codec, bandwidth and viewer details before going live.</small></div>
           <input type="checkbox" id="share-details-on" role="switch" class="sw" aria-labelledby="share-details-heading" aria-describedby="share-details-hint scope-developer">
         </div>
       </div>
@@ -853,9 +864,9 @@
             <option value="top-left">Top left</option><option value="top-right">Top right</option>
             <option value="bottom-left">Bottom left</option><option value="bottom-right">Bottom right</option>
           </select>
-          <small class="media-hint" id="desktop-overlay-hint">Show up to 8 people in your call. A green ring and sound bars show who’s speaking. Works in borderless fullscreen and supported windowed games.</small>
+          <small class="media-hint" id="desktop-overlay-hint" data-setting-help="label[for=desktop-overlay]">Show up to 8 people in your call. A green ring and sound bars show who’s speaking. Works in borderless fullscreen and supported windowed games.</small>
         </div>
-        <div class="desktop-ptt-key"><span class="field-label" id="desktop-ptt-key-label">Push-to-Talk key</span><button type="button" id="desktop-ptt-key" aria-describedby="desktop-ptt-key-label desktop-ptt-key-hint">Not set</button><small class="media-hint" id="desktop-ptt-key-hint">Click, then press a key or Mouse 4 / Mouse 5.</small></div>
+        <div class="desktop-ptt-key"><span class="field-label" id="desktop-ptt-key-label">Push-to-Talk key</span><button type="button" id="desktop-ptt-key" aria-describedby="desktop-ptt-key-label desktop-ptt-key-hint">Not set</button><small class="media-hint" id="desktop-ptt-key-hint" data-setting-help="#desktop-ptt-key-label">Click, then press a key or Mouse 4 / Mouse 5.</small></div>
         <div class="desktop-updates"><button type="button" id="desktop-check-updates">Check for updates</button><p id="desktop-update-status" role="status"></p></div>
       </div>
     </section>

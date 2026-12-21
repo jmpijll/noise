@@ -1,6 +1,6 @@
 import { renderInviteManagement } from './invite-management.mjs';
 import { icon } from './icons.mjs';
-import { createMicTester, syncRangeFill, NoiseFloor } from './room-media.mjs';
+import { createMicTester, playOutputTest, syncRangeFill, NoiseFloor } from './room-media.mjs';
 import { searchSettings } from './settings-search.mjs';
 import { DESKTOP_GLOBAL, label as shortcutLabel } from './shortcuts.mjs';
 import { cueGroups, cueStyleHelp, cueStyleOf, playChime, uploadSoundboardClip, formatDuration, unconfirmedWrite } from './extras.mjs';
@@ -109,7 +109,6 @@ function loadPrefs() {
     if (choice == null && !result.streamReports) localStorage.setItem(reportsKey, 'off');
   } catch { result.streamReports = false; }
   if (typeof prefs?.audio === 'boolean') result.audio = prefs.audio;
-  result.autoFallback = prefs?.autoFallback === true;
   result.joinMode = ['mic','listen','setup'].includes(prefs?.joinMode) ? prefs.joinMode : 'mic';
   result.inputId = typeof prefs?.inputId === 'string' ? prefs.inputId : '';
   result.outputId = typeof prefs?.outputId === 'string' ? prefs.outputId : '';
@@ -628,6 +627,15 @@ export class Settings {
     media.outputId = this.prefs.outputId;
     this.bindVoice(on, media);
     this.bindPrefs(on, media);
+    media.openVoiceSettings = output => {
+      this.open('media');
+      $(output ? 'audio-output' : 'prefs-input').focus();
+    };
+    on('settings-editor', 'close', () => media.placeDeviceNotices?.());
+    this.life.signal.addEventListener('abort', () => { media.openVoiceSettings = null; }, { once: true });
+    media.initDeviceProfiles?.();
+    this.bindProfiles(on, media);
+    this.bindSettingHelp();
     this.bindChrome(on);
     save('emoji-upload-form', async () => {
       const name = $('emoji-upload-name').value.trim();
@@ -959,6 +967,186 @@ export class Settings {
     return sync;
   }
 
+  // Only explicitly marked routine advice collapses. Status, permissions,
+  // warnings and recovery links remain visible when the page loads.
+  bindSettingHelp() {
+    const { signal } = this.life;
+    for (const help of $('settings-editor').querySelectorAll('[data-setting-help]')) {
+      const title = help.dataset.settingHelp ? document.querySelector(help.dataset.settingHelp) : help.previousElementSibling;
+      const name = document.createElement('span');
+      name.className = 'setting-name';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'setting-info';
+      button.setAttribute('aria-label', 'About ' + title.textContent.trim());
+      button.setAttribute('aria-controls', help.id);
+      button.append(icon('details', 16));
+      title.before(name);
+      name.append(title, button);
+      const expand = (value) => {
+        help.hidden = !value;
+        button.setAttribute('aria-expanded', String(value));
+        if (value) button.setAttribute('aria-describedby', help.id);
+        else button.removeAttribute('aria-describedby');
+      };
+      expand(false);
+      if (help.id === 'sd-mode') {
+        this.showPushToTalk = active => {
+          if (active || button.hidden) expand(active);
+          $('mode-ptt-key').classList.toggle('kbd', !active);
+          $('mode-ptt-key').parentElement.classList.toggle('ptt-hint', !active);
+          button.hidden = active;
+        };
+        this.showPushToTalk(this.prefs.transmit === 'ptt');
+        signal.addEventListener('abort', () => { this.showPushToTalk = null; }, {once:true});
+      }
+      button.addEventListener('click', () => expand(help.hidden), { signal });
+      signal.addEventListener('abort', () => name.replaceWith(title), { once: true });
+    }
+  }
+
+  bindProfiles(on, media) {
+    const profiles = media.profiles;
+    if (!profiles) return;
+    const { signal } = this.life;
+    const output = $('audio-output'), restore = $('restore-output');
+    const manage = $('manage-setups'), saved = $('saved-setups');
+    const separate = $('separate-output'), link = $('link-output');
+    const error = (e) => {
+      const storage = ['QuotaExceededError', 'SecurityError'].includes(e?.name);
+      if (!signal.aborted) this.toast(storage ? 'Could not save this setup. Check local storage and try again.' : e?.message || 'Could not save this setup. Try again.', 'err');
+    };
+    const offerUndo = (text, undo, opener) => {
+      this.toast(text, '', async () => {
+        const action = $('settings-undo');
+        action.onclick = null;
+        if (document.activeElement === action) opener?.focus();
+        try {
+          await undo();
+          if (!signal.aborted) this.toast('Change undone');
+        } catch (e) { error(e); }
+      });
+    };
+    media.onProfileSaved = (label, undo) => {
+      if (signal.aborted || !$('settings-editor').open) return false;
+      this.lastProfileSave = undo;
+      offerUndo('Saved to ' + label, undo, document.activeElement);
+      return true;
+    };
+
+    // Key rows by device ID so a refresh keeps the user's focus and a tap
+    // can't forget the next headset when a disconnected device comes back.
+    const rows = new Map();
+    const makeRow = ({id, label}) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const name = document.createElement('b');
+      name.textContent = label;
+      const forget = document.createElement('button');
+      forget.type = 'button';
+      forget.className = 'btn';
+      forget.textContent = 'Forget';
+      forget.setAttribute('aria-label', 'Forget ' + label);
+      forget.onclick = () => {
+        if (!profiles.list().some(p => p.id === id && !p.connected && p.label === label)) return;
+        try {
+          const undo = profiles.forget(id);
+          manage.focus({ preventScroll: true });
+          offerUndo('Forgot ' + label, undo, manage);
+        } catch (e) { error(e); }
+      };
+      row.append(name, forget);
+      return row;
+    };
+    let match, pending = false;
+    const render = this.renderProfiles = () => {
+      if (signal.aborted) return;
+      const all = profiles.list();
+      const offline = all.filter(p => !p.connected && !this.outputNames?.has(p.id));
+      const id = media.outputId, label = this.outputNames?.get(id);
+      const active = all.find(p => p.id === id);
+      const candidates = label && !active && this.selectedOutput === id
+        ? all.filter(p => p.label === label) : [];
+      // Multiple identical names cannot identify which setup to move.
+      match = candidates.length === 1 && offline.includes(candidates[0]) ? { id, label, oldId: candidates[0].id } : null;
+      const focused = document.activeElement;
+      $('restore-row').hidden = !label || !!match;
+      $('restore-name').textContent = label || '';
+      restore.checked = !!active?.enabled;
+      $('match-output').hidden = !match;
+      $('match-name').textContent = match ? 'Same ' + label + '?' : '';
+      restore.disabled = separate.disabled = link.disabled = pending || output.disabled;
+      if ((!match && (focused === link || focused === separate)) || (focused === restore && !label))
+        output.focus({ preventScroll: true });
+
+      for (const [key, row] of rows) {
+        if (offline.some(p => p.id === key && p.label === row.firstChild.textContent)) continue;
+        if (row.contains(focused)) manage.focus({ preventScroll: true });
+        rows.delete(key);
+        row.remove();
+      }
+      for (const p of offline) {
+        if (rows.has(p.id)) continue;
+        const row = makeRow(p);
+        saved.append(row);
+        rows.set(p.id, row);
+      }
+      $('prefs-setups').hidden = !offline.length && saved.hidden && document.activeElement !== manage;
+      $('saved-count').textContent = offline.length ? offline.length + ' disconnected' : 'No disconnected headsets';
+    };
+    const update = async (choice) => {
+      if (pending || output.disabled) return;
+      const id = media.outputId, label = this.outputNames?.get(id);
+      if (!label || output.value !== id) return;
+      const current = match;
+      const enable = restore.checked;
+      if (choice !== 'restore') {
+        render();
+        if (!current || match?.oldId !== current.oldId || current.id !== id || current.label !== label) return;
+      }
+      pending = true;
+      restore.disabled = separate.disabled = link.disabled = true;
+      try {
+        if (choice === 'link') {
+          const undo = await profiles.relink(current.oldId, id, label);
+          if (!signal.aborted) offerUndo('Moved the setup for ' + label, undo, output);
+        } else {
+          const enabled = choice === 'restore' && enable;
+          await profiles.enable(id, label, enabled);
+          if (!signal.aborted) this.toast('Restore on reconnect for ' + label + (enabled ? ' on' : ' off'));
+        }
+      } catch (e) { error(e); }
+      finally {
+        pending = false;
+        render();
+        if (!signal.aborted && media.outputId === id && !output.disabled)
+          (match ? separate : restore).focus({ preventScroll: true });
+      }
+    };
+    on('restore-output', 'change', () => update('restore'));
+    on('separate-output', 'click', () => update('separate'));
+    on('link-output', 'click', () => update('link'));
+    saved.hidden = true;
+    manage.setAttribute('aria-expanded', 'false');
+    on('manage-setups', 'click', () => {
+      saved.hidden = !saved.hidden;
+      manage.setAttribute('aria-expanded', String(!saved.hidden));
+    });
+    const dispose = profiles.subscribe(render);
+    signal.addEventListener('abort', () => {
+      dispose();
+      saved.replaceChildren();
+      media.onProfileSaved = null;
+    }, { once: true });
+    navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+      if ($('settings-editor').open && this.activePage === 'media') {
+        this.listInputs();
+        this.listOutputs();
+      }
+    }, { signal });
+    render();
+  }
+
   bindVoice(on, media) {
     const prefs = this.prefs;
     const signal = this.life.signal;
@@ -970,13 +1158,13 @@ export class Settings {
     this.testLast = 0;
     const reflectVoice = () => {
       for (const f of syncs) f();
+      this.showPushToTalk?.(prefs.transmit === 'ptt');
       $('prefs-gain').value = prefs.micGain;
       $('prefs-gain-label').textContent = 'Microphone gain · ' + prefs.micGain + '%';
       $('prefs-gain-value').textContent = prefs.micGain + '%';
       syncRangeFill($('prefs-gain'));
       $('prefs-echo').checked = prefs.echo;
       $('prefs-agc').checked = prefs.agc;
-      $('auto-fallback').checked = !!prefs.autoFallback;
       $('prefs-input').value = prefs.inputId;
       $('sd-q').textContent = QUALITY_HELP[prefs.quality] || QUALITY_HELP.high;
       this.micTester?.setGain(prefs.micGain / 100);
@@ -986,10 +1174,7 @@ export class Settings {
     this.reflectVoice = reflectVoice;
     seg('prefs-transmit', () => prefs.transmit, (v, label) => { media.setTransmit(v); this.toast('Input mode: ' + label); });
     seg('prefs-sens', () => prefs.sens, (v, label) => { media.setSensitivity(v); this.toast('Sensitivity: ' + label); });
-    seg('prefs-ns', () => prefs.ns, async (v, label) => {
-      try { await media.setNoise(v); this.toast('Noise suppression: ' + label); }
-      catch (e) { if (!signal.aborted) { reflectVoice(); this.toast(e.message || 'Could not change noise suppression.', 'err'); } }
-    });
+    seg('prefs-ns', () => prefs.ns, (v, label) => withMic([], () => media.setNoise(v), () => this.toast('Noise suppression: ' + label)));
     seg('prefs-quality', () => prefs.quality, (v, label) => { media.setQuality(v); this.toast('Voice quality: ' + label); });
     seg('prefs-stream-duck', () => prefs.streamDuck, (v, label) => { media.setStreamDuck(Number(v)); this.toast('Lower stream audio: ' + label); });
     seg('prefs-duck', () => prefs.duck, async (v, label) => {
@@ -1007,8 +1192,14 @@ export class Settings {
       }
     });
     media.onVoiceChange = () => {
-      try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); } catch {}
       reflectVoice();
+      if ($('audio-output').value !== media.outputId && !$('audio-output').disabled) {
+        $('audio-output').value = media.outputId;
+        if (this.activePage === 'media') this.describeOutput();
+        this.renderProfiles?.();
+      }
+      try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); return true; }
+      catch { return false; }
     };
     reflectVoice();
     this.syncDuck();
@@ -1017,7 +1208,9 @@ export class Settings {
     const withMic = async (disable, change, done) => {
       this.micTester.stop();
       for (const id of disable) $(id).disabled = true;
-      try { await change(); if (!signal.aborted) done?.(); }
+      // A successful profile update already supplied a named Undo.
+      const saved = this.lastProfileSave;
+      try { await change(); if (!signal.aborted && saved === this.lastProfileSave) done?.(); }
       catch (e) { if (!signal.aborted) { reflectVoice(); this.toast(e.message || 'Could not change the microphone setting.', 'err'); } }
       finally { if (!signal.aborted) for (const id of disable) $(id).disabled = false; }
     };
@@ -1027,7 +1220,6 @@ export class Settings {
     on('prefs-agc', 'change', () => withMic(mic, () => media.setAgc($('prefs-agc').checked), () => this.toast('Automatic gain control: ' + onOff($('prefs-agc').checked))));
     on('prefs-gain', 'input', () => media.setGain(Number($('prefs-gain').value)));
     on('prefs-gain', 'change', () => this.toast('Microphone volume: ' + $('prefs-gain').value + '%'));
-    on('auto-fallback', 'change', () => { media.rememberVoice('autoFallback', $('auto-fallback').checked); this.toast('Use the default microphone if mine disconnects: ' + onOff($('auto-fallback').checked)); });
     seg('join-mode', () => prefs.joinMode, (value, label) => {
       media.rememberVoice('joinMode', value);
       this.toast('When joining voice: ' + label);
@@ -1078,7 +1270,7 @@ export class Settings {
       getEchoCancellation: () => this.media?.currentEcho?.() || false,
       getGain: () => this.media?.currentGain?.() ?? 1,
       getProcessing: () => this.media?.processing?.() || {},
-      idleLabel: 'Test mic',
+      compact: true,
       onLevel: (db) => {
         if (db === null) { this.testDb = null; this.testLast = 0; this.nf = new NoiseFloor(); return; }
         const now = performance.now();
@@ -1101,12 +1293,26 @@ export class Settings {
     const chooseOutput = async (prompt) => {
       const field = $('audio-output'), choose = $('choose-output');
       field.disabled = choose.disabled = true;
+      this.renderProfiles?.();
       try {
         const device = prompt ? await navigator.mediaDevices.selectAudioOutput() : null;
         const id = device?.deviceId ?? field.value;
         await media.setOutput(id);
-        if (signal.aborted) return;
+        if (signal.aborted || media.outputId !== id) return;
+        this.selectedOutput = id;
         await this.listOutputs(device);
+        if (signal.aborted || media.outputId !== id) return;
+        // A named selection creates a local setup, never a restore opt-in.
+        // Leave familiar names for the explicit Same headset decision.
+        const label = this.outputNames?.get(id);
+        if (media.profiles && label && !/\bspeakers?\b/i.test(label)
+          && !media.profiles.list().some(p => p.id === id || p.label === label)) {
+          try { media.profiles.enable(id, label, false); }
+          catch {
+            this.toast('Using ' + label + '. Could not save its setup. Check local storage and try again.', 'err');
+            return;
+          }
+        }
         this.toast('Output: ' + (field.selectedOptions[0]?.textContent || 'System default'));
       } catch (e) {
         if (!signal.aborted) {
@@ -1116,6 +1322,7 @@ export class Settings {
       } finally {
         if (!signal.aborted) {
           field.disabled = choose.disabled = false;
+          this.renderProfiles?.();
           if (prompt && choose.checkVisibility()) choose.focus({ preventScroll:true });
         }
       }
@@ -1250,7 +1457,8 @@ export class Settings {
         } finally { await ctx.close(); }
       }
     } catch {}
-    if (!this.life.signal.aborted && this.media.outputId === id) $('sd-out').textContent = label + format;
+    if (!this.life.signal.aborted && this.media.outputId === id)
+      $('sd-out').textContent = this.media.outputPaused ? 'Playback paused. Choose another output.' : label + format;
   }
 
   outputError(error, fallback) {
@@ -1263,36 +1471,11 @@ export class Settings {
   // Two short notes through the chosen output device.
   async playTestSound() {
     const button = $('play-test-sound');
-    const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
-    if (!Ctx || button.disabled) return;
+    if (button.disabled) return;
     button.disabled = true;
-    let ctx;
     try {
-      ctx = new Ctx();
-      const route = this.media.outputId;
       const label = $('audio-output').selectedOptions[0]?.textContent || 'System default';
-      const audio = new Audio();
-      if (route) await audio.setSinkId(route);
-      await ctx.resume();
-      const dest = ctx.createMediaStreamDestination();
-      const gain = ctx.createGain();
-      gain.connect(dest);
-      const t = ctx.currentTime + 0.02;
-      gain.gain.setValueAtTime(0, t);
-      for (const [i, hz] of [660, 880].entries()) {
-        const osc = ctx.createOscillator();
-        osc.frequency.value = hz;
-        osc.connect(gain);
-        const at = t + i * 0.22;
-        gain.gain.setTargetAtTime(0.22, at, 0.01);
-        gain.gain.setTargetAtTime(0, at + 0.16, 0.03);
-        osc.start(at);
-        osc.stop(at + 0.2);
-      }
-      audio.srcObject = dest.stream;
-      await audio.play();
-      await new Promise((r) => setTimeout(r, 560));
-      audio.pause();
+      await playOutputTest(this.media.outputId, this.life.signal);
       this.toast('Test sound played on ' + label);
     } catch (e) {
       if (!this.life.signal.aborted) {
@@ -1300,7 +1483,6 @@ export class Settings {
         else this.toast(e.name === 'NotAllowedError' ? 'The browser blocked the test sound.' : 'Could not play the test sound.', 'err');
       }
     } finally {
-      try { ctx?.close(); } catch {}
       button.disabled = false;
     }
   }
@@ -1968,20 +2150,29 @@ export class Settings {
     $('prefs-input').value = id;
   }
   async listOutputs(chosen) {
-    if (!this.outputsSupported) return;
+    if (!this.outputsSupported) {
+      $('sd-out').textContent = 'Your system controls playback. Choose an output in system sound settings.';
+      return;
+    }
+    const request = this.outputRequest = Symbol();
     let devices = [];
     try { devices = await navigator.mediaDevices.enumerateDevices(); } catch {}
-    if (this.life.signal.aborted) return;
+    if (this.life.signal.aborted || this.outputRequest !== request) return;
     const options = new Map([['', 'System default']]);
+    // Never use a placeholder, OS alias or unavailable device as an identity.
+    this.outputNames = new Map();
+    if (chosen) devices = [...devices, { kind: 'audiooutput', deviceId: chosen.deviceId, label: chosen.label }];
     for (const device of devices) {
-      if (device.kind === 'audiooutput' && device.deviceId)
-        options.set(device.deviceId, device.label || 'Output ' + options.size);
+      if (device.kind !== 'audiooutput' || !device.deviceId) continue;
+      if (!['default', 'communications'].includes(device.deviceId) && device.label?.trim())
+        this.outputNames.set(device.deviceId, device.label.trim());
+      options.set(device.deviceId, device.label || 'Output ' + options.size);
     }
-    if (chosen) options.set(chosen.deviceId, chosen.label || 'Selected output');
     if (!options.has(this.media.outputId)) options.set(this.media.outputId, 'Previous output');
     const select = $('audio-output');
     select.replaceChildren(...Array.from(options, ([value, label]) => new Option(label, value)));
     select.value = this.media.outputId;
+    this.renderProfiles?.();
     this.describeOutput();
   }
 
@@ -1998,6 +2189,7 @@ export class Settings {
     }
     this.options(); this.profileFields(); this.createChannelPreview(); this.page(page);
     if (!$('settings-editor').open) { this.refreshHealthDot(); $('settings-editor').showModal(); }
+    this.media?.placeDeviceNotices?.();
     this.keepSelectedTabInView();
     if (page !== 'health') document.querySelector('.settings-pages [aria-pressed=true]')?.focus();
   }

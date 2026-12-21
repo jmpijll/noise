@@ -597,7 +597,43 @@ body[data-layout="phone"] .quiet-actions > button { height:var(--tap); }
 .join-actions button.ghost { background:none; }
 .join-actions button.btn-accent { background:var(--amber); color:var(--amber-ink); border-color:transparent; }
 .join-actions button.btn-accent kbd { background:var(--kbd-on-accent-bg); border-color:var(--kbd-on-accent-line); color:var(--amber-ink); }
-.join-test:not(:empty) { display:flex; flex-wrap:wrap; gap:var(--action-gap); align-items:center; }
+.join-output, .join-route-note { margin:0 0 var(--action-gap); font-size:var(--fs-5); color:var(--fg2); overflow-wrap:anywhere; }
+.join-output { display:flex; align-items:center; gap:var(--action-gap); }
+.join-output b { margin-left:auto; color:var(--fg); text-align:right; }
+.join-test:not(:empty), .join-devices { display:grid; gap:var(--action-gap); min-width:0; font-size:var(--fs-5); }
+.join-test { container-type:inline-size; }
+.join-devices { --test-width:80px; overflow-wrap:anywhere; }
+.join-devices:has(.mute-test) { --test-width:124px; }
+.join-live:not(:empty) { color:var(--fg2); }
+.join-devices:has(.mute-test) .join-live { color:var(--amber); }
+.join-live:empty, .join-devices .mic-test:has(.mic-meter[hidden]):has(.mic-test-status:empty) { display:none; }
+.join-devices .mic-test { margin:0; }
+.join-devices .mic-test-row:has(.mic-meter[hidden]) { display:none; }
+.join-route { display:grid; grid-template-columns:minmax(0,1fr) var(--test-width); align-items:center; gap:var(--action-gap); }
+.join-route label { display:grid; gap:var(--sp-2); min-width:0; line-height:var(--sp-8); color:var(--fg2); margin:0; }
+.join-prompt select {
+  min-width:0; width:100%; min-height:34px; padding:var(--sp-2-5) var(--sp-5);
+  color:var(--fg); background:var(--bg1); border:1px solid var(--line2); border-radius:var(--control-radius);
+  font:inherit; text-overflow:ellipsis;
+}
+.join-devices button, .join-actions.join-missing button {
+  white-space:normal; overflow-wrap:anywhere; height:auto; min-height:var(--ctl-h); padding-inline:var(--sp-4);
+}
+.join-devices button, .join-actions.join-missing button { padding-block:var(--sp-1-5); }
+.join-route button { width:100%; padding-inline:var(--sp-2); }
+.join-route button[aria-disabled=true] { opacity:.6; cursor:wait; }
+.join-route label:has(select:not([hidden])) + button { margin-top:calc(var(--sp-8) + var(--sp-2)); }
+.join-devices .remember { display:flex; align-items:center; gap:var(--action-gap); width:fit-content; margin:0; }
+.join-devices .remember input { width:var(--sp-8); height:var(--sp-8); accent-color:var(--amber); margin:0; }
+.join-actions.join-missing { flex-wrap:wrap; justify-content:flex-end; }
+@container (max-width:310px) {
+  .join-route { grid-template-columns:minmax(0,1fr); }
+  .join-route label:has(select:not([hidden])) + button { margin-top:0; }
+}
+body[data-layout="phone"] .join-prompt :is(button,select,.remember) { min-height:var(--tap); }
+@media (pointer:coarse) {
+  .join-prompt :is(button,select,.remember) { min-height:var(--tap); }
+}
 
 /* Focus: the picture (.focus, .vid) and its overlays (streamOv) */
 .voice-stage.is-stream-focus { padding:var(--sp-7) var(--sp-8) 0; gap:var(--sp-5); }
@@ -660,6 +696,14 @@ body .voice-stage .media-tile.native-playback .stream-picture .stream-actions { 
 .stream-replacement .quality-reason { color:var(--fg); font-weight:600; }
 .stream-toast[data-kind="replacement"] { overflow-wrap:anywhere; }
 .stream-toast[data-kind="replacement"] button { min-height:var(--tap); }
+.stream-toast[data-kind^="device-"] { flex-wrap:wrap; gap:var(--action-gap); overflow-wrap:anywhere; }
+.stream-toast[data-kind^="device-"] > div { flex:1 1 78%; min-width:0; }
+.stream-toast[data-kind^="device-"] button { height:auto; min-height:var(--ctl-h-lg); max-width:100%; white-space:normal; }
+.stream-toast[data-kind^="device-"] button + button { margin-left:0; }
+body[data-layout="phone"] .stream-toast[data-kind^="device-"] button { min-height:var(--tap); }
+@media (pointer:coarse) {
+  .stream-toast[data-kind^="device-"] button, .call-state[data-issue="unplug"] .banner-actions button { min-height:var(--tap); }
+}
 /* As tall as its rows, never past the bottom controls. */
 .stream-stats-overlay.panel { position:absolute; z-index:3; left:10px; top:48px; bottom:auto; max-height:calc(100% - 100px); box-sizing:border-box; width:340px; max-width:calc(100% - 20px); padding:var(--sp-5) var(--sp-6); overflow-y:auto; overscroll-behavior:contain; border-radius:var(--r-mark); background:var(--glass-strong); backdrop-filter:blur(8px); border:1px solid var(--glass-line); color:var(--on-media); }
 .stream-stats-overlay.panel:focus-visible { outline:2px solid var(--media-focus); outline-offset:-2px; }

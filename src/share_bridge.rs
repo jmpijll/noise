@@ -738,7 +738,26 @@ struct Chosen<K> {
     issued: u64,
 }
 
-struct PendingUpdate {
+/// A local identity for the committed picture. Window keys and process IDs
+/// never cross IPC. Even a switch back to the same window gets a new revision.
+struct AudioTarget<K> {
+    window: Option<(K, u32)>,
+    game: bool,
+}
+
+impl<K: Clone> AudioTarget<K> {
+    fn new(source: &SourcePlan<K>) -> Self {
+        match (source, proven_pid(source)) {
+            (SourcePlan::Chosen(s), Some(pid)) => Self {
+                window: Some((s.key.clone(), pid)),
+                game: s.kind == SourceKind::Game && s.title != FALLBACK_TITLE,
+            },
+            _ => Self { window: None, game: false },
+        }
+    }
+}
+
+struct PendingUpdate<K> {
     seq: u64,
     request_id: String,
     /// `Some(id)` for a page-initiated `updateNativeShare`, `None` for an
@@ -758,7 +777,7 @@ struct PendingUpdate {
     custom_audio: Option<String>,
     notice: Option<&'static str>,
     /// For a source change, the new source's proven process.
-    source_pid: Option<Option<u32>>,
+    target: Option<AudioTarget<K>>,
 }
 
 /// The host writes of one share, in order: one in flight at a time. When
@@ -779,7 +798,7 @@ struct PreviewFrame {
     visible: bool,
 }
 
-struct Share {
+struct Share<K> {
     token: u64,
     start_id: String,
     share_id: String,
@@ -803,7 +822,8 @@ struct Share {
     notice: Option<&'static str>,
     /// The committed source's proven process (a catalogue window), kept
     /// apart from the audio plan: app audio can come back after Off.
-    source_pid: Option<u32>,
+    target: AudioTarget<K>,
+    source_revision: u64,
     /// The helper reported the audio binding (always true for Off): ready
     /// waits for it.
     audio_settled: bool,
@@ -818,14 +838,14 @@ struct Share {
     ready_sent: bool,
     jpeg: Option<String>,
     metrics: Option<Metrics>,
-    update: Option<PendingUpdate>,
+    update: Option<PendingUpdate<K>>,
     /// Bundled preview frames of the owning document, with their visibility.
     previews: Vec<PreviewFrame>,
     /// Last `HelperCommand::Preview { enabled }` state sent to the helper.
     preview_enabled: bool,
 }
 
-impl Share {
+impl<K> Share<K> {
     fn committed(&self) -> bool {
         self.reply.is_none()
     }
@@ -850,7 +870,7 @@ impl Share {
 
     /// Ready once the host committed the publication, the first picture
     /// exists and the audio binding settled (or was downgraded to Off).
-    fn maybe_ready<K>(&mut self, epoch: u64) -> Vec<Effect<K>> {
+    fn maybe_ready(&mut self, epoch: u64) -> Vec<Effect<K>> {
         if !self.committed() || !self.picture || !self.audio_settled || self.ready_sent {
             return Vec::new();
         }
@@ -873,6 +893,10 @@ impl Share {
     // They must agree on whether a muted binding can resume automatically.
     fn describe_audio(&self, detail: &mut Map<String, Value>) {
         detail.insert("audioMode".into(), json!(self.audio.mode().as_str()));
+        detail.insert("sourceRevision".into(), json!(self.source_revision));
+        if self.target.game {
+            detail.insert("gameAudioAvailable".into(), json!(true));
+        }
         if self.audio == AudioPlan::Off && self.follow_app_audio {
             detail.insert("appAudioPaused".into(), json!(true));
         }
@@ -937,6 +961,8 @@ struct UpdateRequest {
     source_handle: Option<String>,
     #[serde(default)]
     audio_source_handle: Option<String>,
+    #[serde(default)]
+    source_revision: Option<u64>,
     resolution: u16,
     codec: String,
     fps: u16,
@@ -1010,7 +1036,7 @@ pub struct Bridge<K> {
     handles: HashMap<String, Chosen<K>>,
     /// Handles issued so far.
     issued: u64,
-    share: Option<Share>,
+    share: Option<Share<K>>,
     /// Host writes per share token, kept past the share's end until its
     /// fence completed.
     writes: HashMap<u64, WriteQueue>,
@@ -1828,7 +1854,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             SourcePlan::Chosen(s) => s.title.clone(),
             SourcePlan::SystemPicker => FALLBACK_TITLE.to_owned(),
         };
-        let source_pid = proven_pid(&source);
+        let target = AudioTarget::new(&source);
         self.next_token += 1;
         let token = self.next_token;
         let share_id = nonce();
@@ -1848,7 +1874,8 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             custom_audio: None,
             failed_follow_audio_pid: None,
             notice,
-            source_pid,
+            target,
+            source_revision: 0,
             audio_settled: audio == AudioPlan::Off,
             title,
             publication: None,
@@ -1876,7 +1903,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         })
     }
 
-    fn share_mut(&mut self, token: u64) -> Option<&mut Share> {
+    fn share_mut(&mut self, token: u64) -> Option<&mut Share<K>> {
         self.share.as_mut().filter(|s| s.token == token)
     }
 
@@ -2215,14 +2242,20 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
 
     // ---- Updates ----
 
+    #[cfg(test)]
+    fn update(&mut self, doc: Document, payload: &Value, reply: u64) -> Result<UpdatePlan<K>, &'static str> {
+        self.update_checked(doc, payload, reply, |_| true)
+    }
+
     /// `updateNativeShare(...)`: one change per share at a time. Identity
     /// (pin, session, member, room, tracks, generation) comes from the
     /// committed share; the codec and HDR are fixed for its publication.
-    pub fn update(
+    pub fn update_checked(
         &mut self,
         doc: Document,
         payload: &Value,
         reply: u64,
+        window_is_current: impl FnOnce(&K) -> bool,
     ) -> Result<UpdatePlan<K>, &'static str> {
         if !self.current(doc) {
             return Err("Document retired");
@@ -2254,6 +2287,18 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             });
         }
         let requested_audio = AudioMode::parse(&request.audio_mode).ok_or("Invalid audio mode")?;
+        if request.source_revision.is_some_and(|revision| revision != share.source_revision) {
+            return Err("The shared source changed");
+        }
+        // Automatic follow and this admission are serialized. Check HWND
+        // ownership again before resuming the kept picture's app audio.
+        if change == Change::Audio && requested_audio == AudioMode::App
+            && request.audio_source_handle.is_none()
+            && let Some((key, _)) = &share.target.window
+            && !window_is_current(key)
+        {
+            return Err("The shared window is no longer available");
+        }
         let next = settings(
             &caps,
             request.resolution,
@@ -2328,15 +2373,15 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
                     share.custom_audio.clone(),
                 ),
                 None => {
-                    let (audio, notice) = match (requested_audio, share.source_pid) {
-                        (AudioMode::App, Some(pid)) => (AudioPlan::App(pid), None),
+                    let (audio, notice) = match (requested_audio, &share.target.window) {
+                        (AudioMode::App, Some((_, pid))) => (AudioPlan::App(*pid), None),
                         (mode, _) => resolve_audio::<K>(mode, None),
                     };
                     (audio, notice, matches!(audio, AudioPlan::App(_)), None)
                 }
             }
         };
-        let source_pid = source.as_ref().map(proven_pid);
+        let target = source.as_ref().map(AudioTarget::new);
         let title = match &source {
             Some(SourcePlan::Chosen(s)) => s.title.clone(),
             Some(SourcePlan::SystemPicker) => FALLBACK_TITLE.to_owned(),
@@ -2357,7 +2402,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             follow_app_audio,
             custom_audio,
             notice,
-            source_pid,
+            target,
         });
         let token = share.token;
         let plan = UpdatePlan {
@@ -2409,7 +2454,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             (audio, notice, None)
         };
         let source_plan = SourcePlan::Chosen(source.clone());
-        let source_pid = Some(proven_pid(&source_plan));
+        let target = Some(AudioTarget::new(&source_plan));
         let title = source.title;
         self.next_seq += 1;
         let seq = self.next_seq;
@@ -2428,7 +2473,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             follow_app_audio: share.follow_app_audio,
             custom_audio,
             notice,
-            source_pid,
+            target,
         });
         Some(UpdatePlan {
             token,
@@ -2440,7 +2485,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         })
     }
 
-    fn pending(&mut self, token: u64, seq: u64) -> Option<&mut PendingUpdate> {
+    fn pending(&mut self, token: u64, seq: u64) -> Option<&mut PendingUpdate<K>> {
         self.share_mut(token)?
             .update
             .as_mut()
@@ -2582,8 +2627,9 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         share.custom_audio = update.custom_audio;
         share.failed_follow_audio_pid = None;
         share.notice = update.notice;
-        if let Some(pid) = update.source_pid {
-            share.source_pid = pid;
+        if let Some(target) = update.target {
+            share.target = target;
+            share.source_revision = update.seq;
         }
         if update.landed == Some(false) && share.audio != AudioPlan::Off {
             // An explicit downgrade, never a silent success.
@@ -2607,9 +2653,9 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             });
         }
         let mut event = share.picture_event("metrics");
-        if update.reply.is_none() && update.source_pid.is_some() {
+        if update.reply.is_none() {
             event["sourceChanged"] = json!(true);
-            event["appAudioAvailable"] = json!(share.source_pid.is_some());
+            event["appAudioAvailable"] = json!(share.target.window.is_some());
         }
         effects.push(Effect::Event(event));
         effects
@@ -3767,7 +3813,7 @@ mod tests {
         assert_eq!(write.title, "Source 11");
         let effects = b.write_done(token, Some(plan.seq), WriteOutcome::Written);
         let Effect::Reply { id: 20, ok: true, value } = &effects[0] else { panic!("{effects:?}") };
-        assert_eq!(value, &json!({"state": "ready", "title": "Source 11", "audioMode": "app"}));
+        assert_eq!(value, &json!({"state": "ready", "title": "Source 11", "audioMode": "app", "sourceRevision": 0, "gameAudioAvailable": true}));
         // The next update may start now.
         assert!(b.update(doc, &update_payload(&share_id, "r2", "quality"), 21).is_ok());
     }
@@ -4067,14 +4113,14 @@ mod review_fixes {
         let effects = line(&mut b, token, &format!(r#"{{"event":"committed","seq":{},"audio":true}}"#, plan.seq));
         assert!(replies(&effects).is_empty(), "ready before the host write: {effects:?}");
         let effects = b.write_done(token, Some(plan.seq), WriteOutcome::Written);
-        assert_eq!(replies(&effects), vec![json!({"state": "ready", "title": "Window 12", "audioMode": "app"})]);
+        assert_eq!(replies(&effects), vec![json!({"state": "ready", "title": "Window 12", "audioMode": "app", "sourceRevision": plan.seq})]);
         // The next source's audio cannot start: Off with a notice.
         let handle = pick(&mut b, 3, window(13, 60));
         let plan = b.update(host(&b), &change(&share_id, "r2", "source", "app", Some(&handle)), 21).unwrap();
         let replied = land(&mut b, token, plan.seq, false);
         assert_eq!(
             replied,
-            vec![json!({"state": "ready", "title": "Window 13", "audioMode": "off", "appAudioPaused": true,
+            vec![json!({"state": "ready", "title": "Window 13", "audioMode": "off", "appAudioPaused": true, "sourceRevision": plan.seq,
                 "audioNotice": "Audio unavailable for this source"})]
         );
     }
@@ -4349,7 +4395,7 @@ mod final_fixes {
         assert_eq!((written[0].title.as_str(), written[0].update), ("Window 12", Some(plan.seq)));
         assert!(replies(&effects).is_empty());
         let effects = b.write_done(token, Some(plan.seq), WriteOutcome::Written);
-        assert_eq!(replies(&effects), vec![json!({"state": "ready", "title": "Window 12", "audioMode": "app"})]);
+        assert_eq!(replies(&effects), vec![json!({"state": "ready", "title": "Window 12", "audioMode": "app", "sourceRevision": plan.seq})]);
     }
 
     /// Blocker 4: audio lost after the landing and before the host's
@@ -4366,7 +4412,7 @@ mod final_fixes {
         let effects = b.write_done(token, Some(plan.seq), WriteOutcome::Written);
         assert_eq!(
             replies(&effects),
-            vec![json!({"state": "ready", "title": "Window 11", "audioMode": "off", "appAudioPaused": true,
+            vec![json!({"state": "ready", "title": "Window 11", "audioMode": "off", "appAudioPaused": true, "sourceRevision": 0,
                 "audioNotice": "Audio unavailable for this source"})]
         );
         let shown = events(&b.helper_metrics(token, Metrics::default(), None));
@@ -4452,6 +4498,39 @@ mod final_fixes {
         b.helper_published(plan.token, 7, 3);
         let done = b.write_done(plan.token, None, WriteOutcome::Written);
         assert_eq!(replies(&done), vec![json!({"shareId":plan.share_id})]);
+    }
+
+    #[test]
+    fn muted_game_resume_rechecks_the_committed_picture_and_window() {
+        let mut b = bridge();
+        let (token, id) = live(&mut b, window(11, 40), "app");
+        let off = b.update(host(&b), &change(&id, "mute", "audio", "off", None), 21).unwrap();
+        land(&mut b, token, off.seq, true);
+        let mut game = window(21, 99);
+        game.kind = SourceKind::Game;
+        let first = b.auto_switch_source(token, game.clone()).unwrap();
+        assert_eq!(first.audio, AudioPlan::Off);
+        land(&mut b, token, first.seq, true);
+        let status = events(&b.helper_metrics(token, Metrics::default(), None));
+        assert_eq!(status[0]["gameAudioAvailable"], true);
+        assert_eq!(status[0]["sourceRevision"], first.seq);
+        assert!(status[0].get("appAudioPaused").is_none());
+        let mut request = change(&id, "game", "audio", "app", None);
+        request["sourceRevision"] = json!(first.seq);
+        assert!(b.update_checked(host(&b), &request, 22, |_| false).is_err());
+        // The very same title, HWND and PID can be followed again. An old
+        // action must still expire, including while the new switch lands.
+        let next = b.auto_switch_source(token, game).unwrap();
+        assert_eq!(next.audio, AudioPlan::Off);
+        assert!(b.update(host(&b), &request, 23).is_err());
+        land(&mut b, token, next.seq, true);
+        assert_eq!(b.update(host(&b), &request, 24).unwrap_err(), "The shared source changed");
+        request["sourceRevision"] = json!(next.seq);
+        let app = b.update_checked(host(&b), &request, 25, |key| *key == 21).unwrap();
+        assert_eq!(app.audio, AudioPlan::App(99));
+        let result = land(&mut b, token, app.seq, false);
+        assert_eq!(result[0]["audioMode"], "off");
+        assert!(result[0]["audioNotice"].is_string());
     }
 
     #[test]
@@ -4767,6 +4846,7 @@ mod final_fixes {
                 "title": "Window 11",
                 "audioMode": "app",
                 "audioSource": "custom",
+                "sourceRevision": 0,
                 "audioTitle": "Music Player"
             })]
         );

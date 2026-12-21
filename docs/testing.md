@@ -29,6 +29,21 @@ The runner uses disposable data, isolated browser profiles and generated media. 
 - For the room journey alone, run `node scripts/test-web-rooms.mjs --binary target/release/noise-server.exe`. Its `[journey]` lines measure reconnect to delivery, Watch to two advancing pictures, and return from chat to three fresh frames on each player. These include browser automation and polling. Compare repeated runs on the same hardware, browser, profile and load. For capture-to-display latency use the [media benchmark](media-benchmark.md).
 - Keep the concurrency scenarios, runtime tests and [upgrade rehearsal](playtest.md#rehearse-upgrade-backup-restore-and-rollback) alongside browser checks. Require actual audio packets with `--require-voice-rtp`. If Chromium excludes loopback, use `--rtc-ip auto` only on a trusted network. This exposes the temporary RTC UDP port on the chosen adapter.
 
+### Device and sharing checks for 2.1
+
+The browser suite runs the 72 design trials, the hosted Settings and recovery flows, and a two-client private microphone test. For a focused run after rebuilding the embedded client, use
+
+```powershell
+$env:NOISE_TEST_SERVER_BINARY = (Resolve-Path target/debug/noise-server.exe).Path
+node --test scripts/test-device-profiles.mjs scripts/test-phone-voice.mjs
+node scripts/browser/settings-profiles.mjs
+node scripts/browser/join-devices.mjs
+node scripts/browser/voice.mjs --only W126-output,E45-choose,B5-phone-mic-focus,R5-phone-banners --sizes 1440,390
+node scripts/browser/audio-switch.mjs --browser=auto --check-game-stats
+```
+
+Use synthetic labels in reports. Keep actual hardware identifiers, device labels and local setup records private. The old automatic mic fallback must remain inactive even when a previous installation saved it. Verify that a missing saved mic stays selected as unavailable so a future join cannot silently substitute a different microphone.
+
 ## What CI runs
 
 The Linux job runs all Cargo targets in two complementary passes. The large-frame `high_bitrate_` tests run one at a time so other tests cannot consume their real-time delivery budget. Frame and keyframe-request limits stay in force. The concurrency job separately repeats chat and media admission together three times. Each randomized channel-access test keeps the same 300 ordered edits on private databases, so independent seeds can run together.
@@ -53,6 +68,8 @@ Record the commit, OS, browser or WebView version, device, steps and outcome. Ke
 | --- | --- |
 | iPhone home-screen app | Start a call, change speaker and headset routes, lock the screen, return, then reopen the app. Check actual loudness, call recovery and the chosen sign-in lifetime. |
 | Windows with a game running | Start sharing in a match, return to the launcher, change game audio and verify the remote picture and sound. Check a modded Minecraft launcher, game focus, tray invites and DMs. |
+| Windows with a second viewer | Mute the launcher, follow into the game and confirm silence. Try the old action after the source changes again. Compare game-only capture with All PC audio using a harmless tone in another app. Voice and video should continue throughout. |
+| Headsets and speakers | Unplug the active headset mid-call. Check for sound leakage to speakers, then restore headphones before the mic. Try Undo, two opted-in headsets and leaving the call with a stream still playing. Repeat on an OS-controlled route and record where audio actually plays. |
 | Two people on separate networks | Verify bidirectional speech, a second stream and audio recovery after disruption. Test linked DMs on two consenting servers, including one unavailable server. |
 
 Keep emulation results separate from device results. The [release requirements](playtest.md) still apply.

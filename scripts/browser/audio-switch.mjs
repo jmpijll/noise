@@ -35,6 +35,10 @@ function installSources(hz) {
   };
   window.nextTone = 1200;
   navigator.mediaDevices.getDisplayMedia = async options => {
+    if (window.cancelSource) {
+      window.cancelSource = false;
+      throw new DOMException('Cancelled', 'NotAllowedError');
+    }
     if (options.systemAudio !== 'exclude' || options.selfBrowserSurface !== 'exclude') throw Error('Bad capture scope');
     const canvas = document.createElement('canvas');
     canvas.width = 640; canvas.height = 360;
@@ -278,6 +282,16 @@ try {
   await until(viewer,'restored presence','!'+q('.stream-volume')+'.hidden');
   await listen(viewer,'Same game publication returned',1200);
   await pub.evaluate('window.before=writes; window.refuse=true');
+  for (const [label,hz] of [['Mute stream audio',0],['Restore stream audio',1200]]) {
+    await click(pub,liveButton);
+    const button = menu+' button:nth-child(6)';
+    assert.equal(await pub.evaluate(q(button)+'.textContent'),label);
+    await click(pub,button);
+    await listen(viewer,label,hz);
+    await checkPublication(first,true);
+    assert.equal(await viewer.evaluate('videoMark()'),'green');
+    assert.equal(await pub.evaluate('!!'+q('.stream-toast[data-kind=source-audio]')),false);
+  }
   await change(pub,'audio','off');
   await listen(viewer,'Mute with host edits refused',0);
   await change(pub,'audio','source');
@@ -318,6 +332,22 @@ try {
   await listen(viewer,'Picker supplied video without requested sound',0);
   assert.match(await pub.evaluate(q('.stream-toast[data-kind=source-audio]')+'?.textContent || ""'),/video only/i);
   assert.match(await pub.evaluate(q('.voice-announcer')+'.textContent'),/without audio/i);
+  const notice = '.stream-toast[data-kind=source-audio]';
+  await pub.evaluate('window.warning='+q(notice)+'; window.cancelSource=true');
+  await click(pub,notice+' button');
+  assert.equal(await pub.evaluate(q(sheet+' .share-audio select')+'.value'),'source');
+  await click(pub,sheet+' .cancel');
+  assert.ok(await pub.evaluate('warning.isConnected'));
+  await change(pub,'source','source',true);
+  await until(pub,'cancelled system picker','!window.cancelSource && !document.querySelector(".share-switch")');
+  assert.ok(await pub.evaluate('warning.isConnected'));
+  await change(pub,'source','source',true);
+  await until(pub,'replacement without sound','!warning.isConnected && !!'+q(notice));
+  await click(pub,notice+' .dismiss');
+  assert.equal(await pub.evaluate('!!'+q(notice)),false);
+  await listen(viewer,'Dismissed notice',0);
+  await change(pub,'source','source');
+  await until(pub,'new warning','!!'+q(notice));
   await pub.evaluate('window.nextTone=1200');
   await change(pub,'source','source',true);
   await listen(viewer,'Tab C',1200);

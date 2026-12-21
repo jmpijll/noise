@@ -4,6 +4,10 @@ Read [the design spec](docs/design-system/README.md) before changing the interfa
 
 Show the user a visual comparison with synthetic data when proposing or changing a visible design. Use matching frames for before and after, label trials clearly and give the trade-off for each choice. Keep unselected alternatives in the examples. Include phone and Windows caption states when affected. Run the relevant checks in the spec and report what was verified on real devices, in emulation or by inspection.
 
+# Agent review
+
+Have a different model review each implementation before handing it back. Include Gemini and Claude when available and choose the model and effort to fit the task. Use smaller models for focused checks and reserve deeper reasoning for complex work. Verify findings against the code, test the fixes and report any remaining gaps.
+
 # Noise releases
 
 Every release, including a patch, hotfix or prerelease, includes a new bento-grid PNG with all user-facing changes and improvements. Keep it free of private names, screenshots, invite links and host data.

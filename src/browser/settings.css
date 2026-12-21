@@ -186,8 +186,8 @@
    full width under "Server name on this device"). */
 .scope { justify-self: start; align-self: center; width: max-content; max-width: 100%; }
 .scope svg { width: 12px; height: 12px; flex: none; }
-#settings-editor label > .label-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); min-width: 0; }
-#settings-editor label > .label-line .scope.sm { margin-left: 0; }
+#settings-editor .label-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); min-width: 0; }
+#settings-editor .label-line .scope.sm { margin-left: 0; }
 .scope.sm { margin-left: var(--sp-3); font-size: var(--fs-2); padding: 0 var(--sp-3); vertical-align: 1px; }
 .set-sub { margin: 0 0 var(--sp-9-5); color: var(--fg3); font-size: var(--fs-8); }
 #settings-editor .set-sub { color: var(--fg3); }
@@ -218,6 +218,21 @@
 .row > div:first-child { min-width: 0; }
 .row b { display: block; font-weight: 600; font-size: var(--fs-8); }
 .row small { display: block; color: var(--fg3); font-size: var(--fs-5); margin-top: var(--sp-0-5); }
+.setting-name { display: flex; align-items: center; gap: var(--control-gap); min-width: 0; overflow-wrap: anywhere; }
+#settings-editor [data-settings] .setting-info {
+  flex: none; display: inline-grid; place-items: center; padding: 0; width: var(--ctl-h-xs); height: var(--ctl-h-xs); min-height: var(--ctl-h-xs);
+  color: var(--fg2); background: transparent; border: 0; border-radius: var(--control-radius);
+}
+#settings-editor [data-settings] .setting-info:hover { background: var(--bg4); }
+#settings-editor [data-settings] .setting-info[aria-expanded=true] { color: var(--amber); background: var(--amber-soft); }
+#settings-editor [data-settings] .setting-info:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+#settings-editor .setup-line, .setup-actions { display: flex; gap: var(--action-gap); align-items: center; flex-wrap: wrap; }
+#settings-editor .setup-line { grid-column: 1 / -1; justify-content: space-between; }
+.setup-line > div:first-child { flex: 1 1 12em; min-width: 0; }
+#prefs-setups, #output-field { overflow-wrap: anywhere; }
+#prefs-setups .row { grid-template-columns: minmax(0, 1fr) auto; gap: var(--action-gap); }
+#saved-setups .row:first-child { border-top: 1px solid var(--line); }
+#settings-editor #link-output { color: var(--amber-ink); background: var(--amber); }
 .row .ctl { display: flex; align-items: center; gap: var(--action-gap); min-width: 0; }
 #settings-editor .row #cue-style { flex: 1; min-width: 0; width: auto; }
 #settings-mic-test-btn { display: flex; }
@@ -619,11 +634,19 @@ body[data-layout="phone"] #desktop-hint { display: none; }
 /* The input and playback selectors keep the same columns across cards. */
 #settings-editor [data-settings=media] .card { container-type:inline-size; }
 #settings-editor :is([data-row=mic],[data-row=out]) .ctl {
-  display:grid; grid-template-columns:220px 116px; gap:var(--action-gap);
+  display:grid; grid-template-columns:var(--selector-width,220px) var(--test-width,116px); gap:var(--action-gap);
 }
 #settings-editor :is([data-row=mic],[data-row=out]) .ctl .btn { width:100%; min-width:0; padding-inline:var(--sp-2); }
 #settings-editor :is([data-row=mic],[data-row=out]) .sel { min-width:0; width:100%; }
 #choose-output { grid-column:1; }
+.profile-settings { --selector-width: 256px; --test-width: 80px; }
+.profile-settings:not(:lang(en)) { --selector-width: 220px; --test-width: 116px; }
+#settings-editor .profile-settings .ctl .btn { height: auto; min-height: var(--ctl-h); padding-block:var(--sp-1-5); white-space: normal; overflow-wrap: anywhere; }
+body[data-layout=phone] #settings-editor [data-settings] .setting-info { min-height: var(--tap); min-width: var(--tap); }
+@media (pointer:coarse) {
+  #settings-editor [data-settings] .setting-info { min-width: var(--tap); min-height: var(--tap); }
+  #settings-editor .profile-settings .ctl .btn { min-height: var(--tap); }
+}
 #settings-editor #more-voice {
   padding:var(--sp-5) var(--panel-pad); min-height:var(--tap); height:auto; width:100%; display:flex;
   border:0; background:none; color:inherit; font-weight:600; font-size:var(--fs-8);
@@ -647,7 +670,7 @@ body[data-layout="phone"] #desktop-hint { display: none; }
   #settings-editor :is([data-row=mic],[data-row=out],[data-row=joinmode]) { grid-template-columns:minmax(0,1fr); gap:var(--action-gap); }
   #settings-editor :is([data-row=mic],[data-row=out]) .ctl { grid-template-columns:minmax(0,1fr); }
   #settings-editor #join-mode { width:100%; }
-  #settings-editor #settings-mic-test-btn, #settings-editor #play-test-sound { width:116px; }
+  #settings-editor #settings-mic-test-btn, #settings-editor #play-test-sound { width:var(--test-width,116px); max-width:100%; }
 }
 @media (pointer:coarse) {
   body:not([data-layout=phone]) #settings-editor .row .range-field input[type=range] { height:var(--tap); margin-block:calc(-1 * var(--sp-4)); }

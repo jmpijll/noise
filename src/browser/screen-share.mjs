@@ -553,7 +553,15 @@ export class ScreenShare {
     picker(this,channel,from,mode,chosen.done);
     if (mode !== 'start') {
       const active = this.active;
-      chosen.promise.then(opts => { if (opts && active === this.active) this.change(active,opts,mode); });
+      const revision = active?.sourceRevision;
+      chosen.promise.then(opts => {
+        if (!opts || active !== this.active) return;
+        if (mode === 'audio' && revision !== active.sourceRevision) {
+          this.announce?.('The shared source changed. Choose Audio again.');
+          return;
+        }
+        this.change(active,opts,mode);
+      });
     }
     return chosen.promise;
   }
@@ -697,6 +705,33 @@ export class ScreenShare {
     active.audioTitle = custom && typeof detail.audioTitle === 'string' ? [...detail.audioTitle].slice(0, 128).join('') : '';
   }
 
+  noteAudioTarget(active, detail) {
+    // Source titles are not identities. Only a helper which can check a
+    // committed revision can safely offer a one-tap game binding.
+    active.sourceRevision = detail.sourceRevision;
+    active.gameAudioAvailable = Number.isSafeInteger(detail.sourceRevision) &&
+      detail.gameAudioAvailable === true && !!detail.title;
+  }
+
+  setStreamAudio(active, audioMode) {
+    const mute = audioMode === 'off';
+    const scope = active.audioSource === 'custom' ? 'custom'
+      : active.appAudioPaused ? 'app' : active.options.audioMode;
+    return this.change(active, {...active.options, audioMode}, 'audio', mute ? scope : null);
+  }
+
+  offerGameAudio(active) {
+    const revision = active.sourceRevision;
+    const title = active.title + ' started';
+    const detail = 'Stream audio is still muted.';
+    this.audioToast = toast('game-audio', title, detail, 'Share game audio', () => {
+      if (this.active !== active || active.switching || revision !== active.sourceRevision ||
+          !active.gameAudioAvailable || active.mutedAudio !== 'app' || active.options.audioMode !== 'off') return;
+      this.setStreamAudio(active, 'app');
+    }, {dismissible:true});
+    this.announce?.(title + '. ' + detail);
+  }
+
   nativeOptions(o) {
     return {sourceHandle:o.sourceHandle ?? null, resolution:o.resolution, codec:o.codec, audioMode:o.audioMode,
       cursor:o.cursor, maintainFps:o.maintainFps};
@@ -742,6 +777,8 @@ export class ScreenShare {
     }
     if (detail.shareId !== active.nativeId) return;
     if (detail.state === 'metrics' || detail.state === 'ready') {
+      if (detail.sourceRevision < active.sourceRevision) return;
+      if (detail.sourceRevision != null || detail.sourceChanged) this.noteAudioTarget(active, detail);
       if (detail.audioMode) {
         if (active.options) active.options.audioMode = detail.audioMode;
         active.appAudioPaused = detail.audioMode === 'off' && detail.appAudioPaused === true;
@@ -751,15 +788,15 @@ export class ScreenShare {
       if (detail.sourceChanged) {
         // A game-follow switch did not come from this page's old picker.
         // Its process and dimensions cannot be inferred from that source.
-        if (!active.switching) {
-          active.source = null;
-          if (active.options) active.options.source = null;
-          // Older helpers only tell us whether app audio is currently bound.
-          active.appAudioAvailable = detail.appAudioAvailable ?? (detail.audioMode === 'app');
-        }
+        active.source = null;
+        if (active.options) active.options.source = null;
+        active.appAudioAvailable = detail.appAudioAvailable ?? (detail.audioMode === 'app');
         active.metrics = null;
+        removeSurface(this.audioToast, this.menu);
       }
       if (detail.title) active.title = detail.title;
+      if (detail.sourceChanged && active.mutedAudio === 'app' && active.gameAudioAvailable &&
+          detail.audioMode === 'off' && !active.appAudioPaused) this.offerGameAudio(active);
       if (detail.metrics) active.metrics = detail.metrics;
       if (detail.jpeg && !active.previewFrame && active.preview !== false) {
         const url = jpegUrl(detail.jpeg);
@@ -984,6 +1021,7 @@ export class ScreenShare {
         peer.close();
       }
       active.options.audioMode = 'off';
+      active.mutedAudio = null;
       active.status = 'Sharing picture · Source audio ended';
       this.draw();
     };
@@ -1840,6 +1878,7 @@ export class ScreenShare {
             active.audioPeer = null;
             active.audioSender = null;
             active.options.audioMode = 'off';
+            active.mutedAudio = null;
             active.status = 'Sharing picture · Source audio disconnected';
             this.draw();
           }
@@ -1964,6 +2003,7 @@ export class ScreenShare {
               active.audioPeer = active.audioSender = null;
               previousAudioPeer.close();
               active.options.audioMode = 'off';
+              active.mutedAudio = null;
             }
           }
         } else if (!rateOnly) {
@@ -1996,8 +2036,10 @@ export class ScreenShare {
     }
   }
 
-  async change(active, opts, mode) {
-    if (!active || active.switching) return;
+  async change(active, opts, mode, muteScope = null) {
+    if (!active || active !== this.active || active.switching) return;
+    const revision = active.sourceRevision;
+    const requestedMode = opts.audioMode;
     const askedForSound = mode === 'source' && !active.nativePending && opts.audioMode === 'source';
     const id = crypto.randomUUID();
     const op = active.switching = {id};
@@ -2025,11 +2067,26 @@ export class ScreenShare {
         // returns the sound to the shared window. Older apps never see it.
         const audioSource = mode === 'audio' && this.caps?.audioSourceSwitch === true
           ? {audioSourceHandle: typeof opts.audioSourceHandle === 'string' ? opts.audioSourceHandle : null} : {};
+        if (mode === 'audio' && revision != null) audioSource.sourceRevision = revision;
         const result = await bridge.updateNativeShare({shareId:active.nativeId,requestId:id,change:mode,
           ...this.nativeOptions(opts),...audioSource,fps:opts.fps,kbps:opts.bitrate*1000,color:opts.hdr?'hdr':'sdr',mode:nativeRateMode(opts)});
         if (this.active !== active || active.switching !== op) return;
         if (result.state === 'cancelled') { banner.remove(); this.announce?.('Stream update cancelled'); return; }
         if (result.state !== 'ready') throw Error('Capture update failed');
+        if (result.sourceRevision < active.sourceRevision) {
+          // Game follow can commit before the mute acknowledgement arrives.
+          // Retain the mute intent only. Never copy the old source or scope
+          // into the new picture or turn sound back on from a stale reply.
+          banner.remove();
+          if (mode === 'audio' && muteScope && requestedMode === 'off' && result.audioMode === 'off' &&
+              active.options.audioMode === 'off' && !active.appAudioPaused) {
+            active.mutedAudio = muteScope;
+            if (muteScope === 'app' && active.gameAudioAvailable) this.offerGameAudio(active);
+            this.draw();
+          }
+          return;
+        }
+        if (result.sourceRevision != null || mode === 'source') this.noteAudioTarget(active, result);
         if (result.audioMode) opts.audioMode = result.audioMode;
         active.audioNotice = result.audioNotice;
         if (result.audioMode) active.appAudioPaused = result.audioMode === 'off' && result.appAudioPaused === true;
@@ -2052,28 +2109,46 @@ export class ScreenShare {
       delete opts.audioSourceHandle;
       delete opts.audioSource;
       active.options = opts;
+      if (mode === 'audio' || mode === 'source') {
+        this.audioToast?.remove();
+        active.mutedAudio = opts.audioMode === 'off' && requestedMode === 'off' ? muteScope : null;
+      }
       if (!active.nativePending) active.status = this.sharingStatus(active);
       banner.remove();
       if (mode === 'source') {
-        this.audioToast?.remove();
         const missing = askedForSound && opts.audioMode === 'off';
         const reason = op.audioLost ? 'Source audio disconnected.' : 'The browser didn’t include audio.';
         if (missing) {
-          this.audioToast = toast('source-audio','Sharing video only',reason,'Change source',() => {
-            if (this.active === active && !active.switching && !this.networkOffline)
-              this.configure(active.channel,active.from,'source');
-          });
+          const stream = active.stream;
+          this.audioToast = toast('source-audio','Sharing video only',reason,'Change source',button => {
+            if (this.active === active && active.stream === stream && !active.switching && !this.networkOffline)
+              this.configure(active.channel,button,'source');
+          }, {persistent:true, dismissible:true});
         }
         this.announce?.('Now sharing ' + active.title + (missing ? ' without audio. ' + reason : ''));
+      } else if (mode === 'audio') {
+        this.announce?.(active.mutedAudio ? 'Stream audio muted' : active.audioNotice || 'Stream audio updated');
       } else this.announce?.('Stream settings updated');
       this.draw();
     } catch (e) {
       if (this.active !== active || active.switching !== op) return;
+      if (!active.nativePending && mode === 'source' && !op.committing &&
+          ['NotAllowedError','AbortError'].includes(e.name)) {
+        banner.remove();
+        this.announce?.('Source selection cancelled or denied. Sharing is unchanged.');
+        return;
+      }
       const title = mode === 'source' ? 'Couldn’t switch to ' + name : 'Couldn’t update stream';
       const copy = document.createElement('div'), head = document.createElement('b'); head.textContent = title;
       copy.append(head,'Viewers still see ' + active.title + '. ' + (active.nativePending ? '' : e.message));
       banner.replaceChildren(icon('x',16),copy,action);
       action.disabled = false; action.textContent = 'Try again'; action.onclick = async () => {
+        if (this.active !== active || !action.isConnected || active.switching) return;
+        if (mode === 'audio' && revision !== active.sourceRevision) {
+          banner.remove();
+          this.announce?.('The shared source changed. Choose Audio again.');
+          return;
+        }
         if (active.nativePending && mode==='source' && this.caps?.pickerFrame) { this.configure(active.channel,action,mode); return; }
         // Another app's handle was spent: choose the app again.
         if (active.nativePending && mode==='audio' && typeof opts.audioSourceHandle === 'string') { this.configure(active.channel,action,mode); return; }
@@ -2085,7 +2160,7 @@ export class ScreenShare {
           } catch { if (this.active === active) this.configure(active.channel, action, mode); return; }
           finally { if (session != null) Promise.resolve(bridge.closeSharePicker(session)).catch(() => {}); }
         }
-        if (this.active===active) this.change(active,opts,mode);
+        if (this.active===active) this.change(active,opts,mode,muteScope);
       };
       banner.classList.add('failed'); this.announce?.(title);
     } finally { if (active.switching === op) active.switching = null; }

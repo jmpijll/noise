@@ -17,13 +17,13 @@ Maximum performance, highest audio/video quality, and lowest possible latency �
 
 The [design spec](docs/design-system/README.md#21--settings-and-device-profiles) records all 24 decisions. The [comparisons](docs/design-system/quickfire/foundations.html) retain the alternatives. Check each item after verifying it in the product.
 
-- [ ] **Settings and tests (W121–W122).** Move routine help behind accessible information buttons. Retain visible permissions, failure messages and recovery actions. Verify the two Test buttons by keyboard, touch and accessible name.
-- [ ] **Local profiles (W123–W125, W129–W132).** Share device discovery and routing interfaces across platforms. Exercise opt-in, restart, Undo, Forget, failed saves, two connected headsets and a new device with a familiar name. Confirm that shared listening levels stay unchanged.
+- [x] **Settings and tests (W121–W122).** Move routine help behind accessible information buttons. Retain visible permissions, failure messages and recovery actions. Verify the two Test buttons by keyboard, touch and accessible name.
+- [x] **Local profiles (W123–W125, W129–W132).** Share device discovery and routing interfaces across platforms. Exercise opt-in, restart, Undo, Forget, failed saves, two connected headsets and a new device with a familiar name. Confirm that shared listening levels stay unchanged.
 - [ ] **Loss and recovery (W126–W128).** Unplug a headset mid-call, including with the old automatic mic fallback enabled. Confirm that playback under Noise's control pauses and the mic stays off. Reconnect headphones before the mic, undo the switch and return to system defaults. Test OS-controlled routing separately.
-- [ ] **Joining and switching rooms (W133–W138).** Check the displayed output against the actual route. Test missing inputs, denied permission, cancellation and a failed join. Save device defaults only on opt-in after joining. Verify from a second client that a private mic test is inaudible in the original room and that the caller stays muted.
+- [x] **Joining and switching rooms (W133–W138).** Check the displayed output against the actual route. Test missing inputs, denied permission, cancellation and a failed join. Save device defaults only on opt-in after joining. Verify from a second client that a private mic test is inaudible in the original room and that the caller stays muted.
 - [ ] **Sharing (W139–W144).** Check preset labels and the Windows audio warning. With a viewer, follow a muted launcher into a game, switch again while the notice is open, and verify that stale actions cannot start audio. Verify game-only and all-PC sound separately. Test browser audio omission, cancellation, dismissal and source replacement.
 
-Run the [review and release checks](#required-at-every-step) throughout. Cover Windows, supported browsers and phones where applicable. Record real-device results separately from the simulated examples.
+All 24 decisions are implemented. The checks above cover synthetic devices, Chromium clients exchanging generated audio over WebRTC and a simulated Windows bridge. The two open items need [hardware checks](docs/testing.md) for headset routing and game capture. Run the [review and release checks](#required-at-every-step) throughout.
 
 ### Planned minors
 
