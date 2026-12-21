@@ -482,6 +482,8 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 
 ### 2.1 · Settings and device profiles
 
+W121–W144 are the selected designs for 2.1. The [interactive examples](quickfire/foundations.html) simulate these choices with synthetic data. Track implementation and product verification in the [2.1 checklist](../../ROADMAP.md#21-implementation-checklist).
+
 **W121 · Option B · Selected 21 December 2026.** Put routine explanations behind an information button beside the setting. Keep permissions, warnings, failures and recovery steps visible. Apply the same rule across settings. Make the button usable by keyboard and touch, name the setting in its accessible label and expose the expanded state. [Compare help text](quickfire/foundations.html#W121).
 
 **W122 · Option B · Selected 21 December 2026.** Pair the waveform and play icons with “Test” for Microphone and Output respectively. Keep the two actions distinguishable by accessible name. Retain V12 alignment and stable sizing through state changes. The 2.1 desktop trial fits 256 px selectors and 80 px actions with the same 8 px gap. Allow wider actions or stacking for translations. Keep V13’s additional output chooser separate. [Compare test controls](quickfire/foundations.html#W122).
@@ -523,6 +525,12 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 **W140 · Option A · Selected 21 December 2026.** When All PC audio is selected in the Windows app, keep the visible warning that viewers hear all apps and notifications except Noise. Keep the existing Go live button and audience notice. No extra confirmation checkbox. Never expand app audio to all PC audio automatically. [Compare audio disclosure](quickfire/foundations.html#W140).
 
 **W141 · Option B · Selected 21 December 2026.** Add a separate, labelled “Mute stream audio” action directly below Audio in Sharing. Use the same 44 px minimum target as other W89 rows. One activation mutes outgoing stream sound while the picture, local listening and call microphone continue unchanged. Keep Audio available for source selection. A deliberate mute survives a game switch. Distinguish it from a source interruption. [Compare stream mute controls](quickfire/foundations.html#W141).
+
+**W142 · Option C · Selected 21 December 2026.** If the Windows app follows a muted launcher's picture into a game, keep shared app audio muted and show a temporary notice naming the game. “Share game audio” starts only that game's sound in one tap. Dismissing or missing the notice leaves sound off and Audio available in Sharing. Retire the action if the source changes or the share ends. Recheck the target before sharing. Leave separately selected audio sources alone. [Compare game handoffs](quickfire/foundations.html#W142).
+
+**W143 · Option C · Selected 21 December 2026.** After muting All PC audio while still sharing the same game on Windows, offer “Share [game] audio only” and “Resume all PC audio” separately in Sharing. Show the W140 warning next to the all-PC action. Offer game-only sound only when the current game can be identified and captured. Never substitute all PC audio if game capture fails. [Compare resume controls](quickfire/foundations.html#W143).
+
+**W144 · Option B · Selected 21 December 2026.** When a browser source change omits requested audio, keep the picture running and show “Sharing video only” with the reason, Change source and Dismiss. Keep the notice until dismissed, the source changes or the share ends. Cancelling the picker leaves the original warning in place. Recheck the replacement source and report any new failure. Never warn for a deliberate mute or Off. [Compare missing sound notices](quickfire/foundations.html#W144).
 
 ### Reading and sending decisions
 

@@ -1,8 +1,22 @@
 // Offline comparison only. No account, microphone or playback needed.
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { launchBrowser } from './cdp.mjs';
 
+const decisions = [
+  'W121B','W122B','W123C','W124A','W125B','W126B','W127B','W128B','W129A',
+  'W130B','W131B','W132B','W133B','W134B','W135C','W136B','W137B','W138B',
+  'W139B','W140A','W141B','W142C','W143C','W144B'
+];
+const spec = await readFile(new URL('../../docs/design-system/README.md', import.meta.url), 'utf8');
+for (const choice of decisions) {
+  const id = choice.slice(0,-1);
+  const entries = spec.split('\n').filter(line => line.startsWith('**'+id+' · '));
+  assert.equal(entries.length,1,id+' should have one decision');
+  assert.ok(entries[0].includes('Option '+choice.at(-1)+' · Selected'),id+' selection');
+  assert.ok(entries[0].includes('(quickfire/foundations.html#'+id+')'),id+' comparison link');
+}
+const variants = decisions.flatMap(choice => ['A','B','C'].map(letter => choice.slice(0,-1)+letter));
 const page = await launchBrowser({ label: 'foundations', disableGpu: true });
 const out = process.env.NOISE_DESIGN_SHOTS;
 const read = code => page.evaluate(code);
@@ -28,13 +42,11 @@ try {
             caption:el.querySelector('.caption').offsetHeight };
         });
       })()`);
-      assert.equal(frames.length,72);
+      assert.deepEqual(frames.map(frame=>frame.id),variants);
       assert.deepEqual(await read(`[...document.querySelectorAll('.picked')].map(b=>{
         const a=b.closest('article');
         return a.parentElement.id+a.dataset.option;
-      })`),['W121B','W122B','W123C','W124A','W125B','W126B','W127B','W128B','W129A',
-        'W130B','W131B','W132B','W133B','W134B','W135C','W136B','W137B','W138B',
-        'W139B','W140A','W141B']);
+      })`),decisions);
       assert.ok(await read('document.documentElement.scrollHeight >= document.querySelector("main").offsetHeight'));
       if (layout!=='phone') {
         const sizes=await read(`[...document.querySelectorAll('#W122 .sel')].map(el=>el.offsetWidth)`);
@@ -341,7 +353,9 @@ try {
       $('reset').click();
       press(demo(142,'C'),'dismiss');
       press(demo(143,'C'),'game');
-      const ok=demo(142,'C').innerText.includes('Sound off') && demo(143,'C').innerText.includes('Orbit Rally only');
+      press(demo(144,'B'),'source');
+      const ok=demo(142,'C').innerText.includes('Sound off') && demo(143,'C').innerText.includes('Orbit Rally only')
+        && demo(144,'B').innerText.includes('browser picker');
       $('reset').click();
       return ok;
     })()`),true);

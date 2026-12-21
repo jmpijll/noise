@@ -228,7 +228,7 @@ function profile(letter) {
 const selected = {
   121:'B',122:'B',123:'C',124:'A',125:'B',126:'B',127:'B',128:'B',129:'A',
   130:'B',131:'B',132:'B',133:'B',134:'B',135:'C',136:'B',137:'B',138:'B',
-  139:'B',140:'A',141:'B'
+  139:'B',140:'A',141:'B',142:'C',143:'C',144:'B'
 };
 const action = (id, label, primary=false) =>
   '<button class="btn'+(primary?' primary':'')+'" data-action="'+id+'">'+label+'</button>';
@@ -856,7 +856,7 @@ const cases = [
   [142,'What happens after a muted launcher switches to its game?', 'Windows follows the picture from a launcher to Orbit Rally. You deliberately muted shared app audio. All options stay muted until you act. Your call mic is unchanged.',gameChanged,
    ['Review in Audio','Open the audio controls and apply the new source.'],
    ['Name the game in Sharing','Restore only the identified game in one tap from the menu.'],
-   ['Offer a notice','Reach the action without opening Sharing. Interrupts play.']],
+   ['Offer a temporary notice','Share just this game in one tap. Dismissing it or letting it expire keeps sound off.']],
   [143,'How should you resume muted All PC audio?', 'The Windows app is still sharing the same game. This is a separate choice from the initial Go live warning. No option restores sound on its own.',resumePC,
    ['Review before resuming','Check the scope in Audio and press Apply.'],
    ['Resume with a warning','One tap in Sharing. The warning stays alongside the action.'],

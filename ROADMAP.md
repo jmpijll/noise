@@ -10,12 +10,20 @@ Maximum performance, highest audio/video quality, and lowest possible latency �
 
 ### 2.1.0 · Foundations
 
-1. **Simpler controls.** Start in Voice & audio. Compare shorter labels, contextual help and common actions within reach. Apply successful patterns to joining a call and sharing a game. Keep warnings, permissions and recovery actions visible. Measure steps, mistakes and keyboard access against [2.0.0](https://github.com/jmpijll/noise/tree/v2.0.0).
+1. **Simpler controls.** Make everyday actions easier to find in Voice & audio, joining a call and sharing a game. Keep warnings, permissions and recovery actions visible. Measure steps, mistakes and keyboard access against [2.0.0](https://github.com/jmpijll/noise/tree/v2.0.0).
 2. **Smart device profiles.** Remember a working input, output and processing preferences locally. Make switching between a headset and desk speakers predictable. Handle missing devices, denied permission, renamed hardware and reconnects. A device change must never unmute someone, start capture or override Listen only. Prepare for camera preferences when camera support ships.
 
-Start with [the 2.1 comparisons](docs/design-system/quickfire/foundations.html). Record selections in the [design spec](docs/design-system/README.md) before applying them across the app. Keep device discovery and platform-specific controls behind shared interfaces so macOS can reuse the same preferences.
+#### 2.1 implementation checklist
 
-**Release check.** Join muted, change outputs mid-call, unplug the mic, reconnect the headset and restart Noise. Verify the intended setup returns, the mic stays off until explicitly enabled, and a user can always get back to system defaults. Exercise Windows, supported browsers and phones with both available and unavailable device selection.
+The [design spec](docs/design-system/README.md#21--settings-and-device-profiles) records all 24 decisions. The [comparisons](docs/design-system/quickfire/foundations.html) retain the alternatives. Check each item after verifying it in the product.
+
+- [ ] **Settings and tests (W121–W122).** Move routine help behind accessible information buttons. Retain visible permissions, failure messages and recovery actions. Verify the two Test buttons by keyboard, touch and accessible name.
+- [ ] **Local profiles (W123–W125, W129–W132).** Share device discovery and routing interfaces across platforms. Exercise opt-in, restart, Undo, Forget, failed saves, two connected headsets and a new device with a familiar name. Confirm that shared listening levels stay unchanged.
+- [ ] **Loss and recovery (W126–W128).** Unplug a headset mid-call, including with the old automatic mic fallback enabled. Confirm that playback under Noise's control pauses and the mic stays off. Reconnect headphones before the mic, undo the switch and return to system defaults. Test OS-controlled routing separately.
+- [ ] **Joining and switching rooms (W133–W138).** Check the displayed output against the actual route. Test missing inputs, denied permission, cancellation and a failed join. Save device defaults only on opt-in after joining. Verify from a second client that a private mic test is inaudible in the original room and that the caller stays muted.
+- [ ] **Sharing (W139–W144).** Check preset labels and the Windows audio warning. With a viewer, follow a muted launcher into a game, switch again while the notice is open, and verify that stale actions cannot start audio. Verify game-only and all-PC sound separately. Test browser audio omission, cancellation, dismissal and source replacement.
+
+Run the [review and release checks](#required-at-every-step) throughout. Cover Windows, supported browsers and phones where applicable. Record real-device results separately from the simulated examples.
 
 ### Planned minors
 
