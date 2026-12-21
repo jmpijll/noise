@@ -158,6 +158,7 @@ The client is plain JavaScript modules and CSS in `src/browser/`, with no build 
 | [v1 design](docs/v1-design.md) | Goals, offline history and the launch performance requirements |
 | [Relay calibration](docs/relay-performance.md) | Transport measurements and how to reproduce them |
 | [Media benchmark](docs/media-benchmark.md) | Capture-to-display timing |
+| [Testing Noise](docs/testing.md) | Run the main user journeys, interpret timing results and check real devices |
 | [Release notices](docs/release-notices/README.md) | Building the third-party notices for a release |
 
 ## License

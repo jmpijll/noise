@@ -525,18 +525,35 @@ fn equivalence_run(seed_value: u64, closed: bool, steps: usize) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn randomized_edits_match_rc4_triggers_and_the_resolver() -> Result<()> {
-    for (seed_value, closed) in [
-        (0x9E37_79B9_7F4A_7C15, false),
-        (0xD1B5_4A32_D192_ED03, true),
-        (0x5851_F42D_4C95_7F2D, false),
-        (0x2545_F491_4F6C_DD1D, true),
-        (42, true),
-    ] {
-        equivalence_run(seed_value, closed, 300)?;
+// Each seed owns its temporary stores. Let the test runner schedule them
+// independently while preserving the ordered edit history within each one.
+mod randomized_edits_match_rc4_triggers_and_the_resolver {
+    use super::{Result, equivalence_run};
+
+    #[test]
+    fn open_9e37() -> Result<()> {
+        equivalence_run(0x9E37_79B9_7F4A_7C15, false, 300)
     }
-    Ok(())
+
+    #[test]
+    fn open_5851() -> Result<()> {
+        equivalence_run(0x5851_F42D_4C95_7F2D, false, 300)
+    }
+
+    #[test]
+    fn closed_d1b5() -> Result<()> {
+        equivalence_run(0xD1B5_4A32_D192_ED03, true, 300)
+    }
+
+    #[test]
+    fn closed_2545() -> Result<()> {
+        equivalence_run(0x2545_F491_4F6C_DD1D, true, 300)
+    }
+
+    #[test]
+    fn closed_42() -> Result<()> {
+        equivalence_run(42, true, 300)
+    }
 }
 
 fn secret(label: &str) -> String {

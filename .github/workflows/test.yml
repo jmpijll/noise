@@ -2,20 +2,45 @@ name: Tests
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: docker build --target test .
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build release server and run Linux test suite
+        run: docker build --target test .
+      - name: Smoke-test hardened scratch relay container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --target relay -t noise-server:ci .
+          bash scripts/ci-relay-smoke.sh noise-server:ci
   windows:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: rustup toolchain install 1.94.0 --profile minimal
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.0 --profile minimal --no-self-update
       - run: rustup override set 1.94.0
+      - name: Cache Cargo dependencies
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-1.94.0
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
+          cache-on-failure: false
       - run: ./desktop/build.ps1 -Configuration release -Test
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -28,9 +53,23 @@ jobs:
   concurrency:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - run: rustup toolchain install 1.94.0 --profile minimal
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.94.0 --profile minimal --no-self-update
+      - run: rustup override set 1.94.0
+      - name: Cache Cargo dependencies
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: concurrency-1.94.0
+          cache-bin: false
+          cache-workspace-crates: false
+          save-if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
+          cache-on-failure: false
       - name: Repeat chat and media admission together
         run: |
           for trial in 1 2 3; do

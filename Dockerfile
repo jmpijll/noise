@@ -1,24 +1,28 @@
 FROM rust:1.94-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs LICENSE ./
-COPY src ./src
 COPY assets/icon.svg assets/wordmark.svg assets/portraits.svg ./assets/
 COPY assets/fonts/figtree ./assets/fonts/figtree/
 COPY assets/fonts/jetbrains-mono ./assets/fonts/jetbrains-mono/
 COPY assets/pwa ./assets/pwa/
 COPY assets/voice-ns ./assets/voice-ns/
+COPY src ./src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --locked --release --bin noise-server --bin noise-probe && \
     cp target/release/noise-server target/release/noise-probe /usr/local/bin/
 
 FROM build AS test
+ARG CARGO_INCREMENTAL=0
 COPY tests ./tests
 COPY examples ./examples
 COPY Dockerfile .dockerignore ./
+# Keep every target in both passes. The large-frame tests measure delivery
+# under load and need the runner to themselves, especially in debug builds.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo test --locked --all-targets
+    cargo test --locked --all-targets -- --skip high_bitrate_ && \
+    cargo test --locked --all-targets -- high_bitrate_ --test-threads=1
 
 FROM debian:bookworm-slim AS probe
 COPY --from=build /usr/local/bin/noise-probe /usr/local/bin/noise-probe
