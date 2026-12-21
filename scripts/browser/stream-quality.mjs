@@ -606,7 +606,8 @@ async function exercise() {
   const summary=await pub.evaluate(query(reports)+'.innerText');
   const expectedCodec=codec==='auto'?actualCodec:codec;
   assert.match(summary,new RegExp((bridge?"NVENC sender .*":"Browser sender .*")+expectedCodec.toUpperCase()));
-  assert.match(summary,new RegExp("Viewer .*"+expectedCodec.toUpperCase()));
+  // The bridge changes only the publisher. The receiving browser still uses WebRTC.
+  assert.match(summary,new RegExp("WebRTC viewer .*"+expectedCodec.toUpperCase()));
   assert.match(summary,bridge?/encoded 60 fps/:/capture [0-9]+ fps/);
   if(audit) {
     assert.match(summary,/longest callback gap \d+ ms/);
