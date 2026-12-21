@@ -4,6 +4,45 @@
 
 Maximum performance, highest audio/video quality, and lowest possible latency — with dynamic adaptive defaults.
 
+## Noise 2.x release plan
+
+**Next up is 2.1.0, with simpler controls and smart device profiles.** Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
+
+### 2.1.0 · Foundations
+
+1. **Simpler controls.** Start in Voice & audio. Compare shorter labels, contextual help and common actions within reach. Apply successful patterns to joining a call and sharing a game. Keep warnings, permissions and recovery actions visible. Measure steps, mistakes and keyboard access against [2.0.0](https://github.com/jmpijll/noise/tree/v2.0.0).
+2. **Smart device profiles.** Remember a working input, output and processing preferences locally. Make switching between a headset and desk speakers predictable. Handle missing devices, denied permission, renamed hardware and reconnects. A device change must never unmute someone, start capture or override Listen only. Prepare for camera preferences when camera support ships.
+
+Start with [the 2.1 comparisons](docs/design-system/quickfire/foundations.html). Record selections in the [design spec](docs/design-system/README.md) before applying them across the app. Keep device discovery and platform-specific controls behind shared interfaces so macOS can reuse the same preferences.
+
+**Release check.** Join muted, change outputs mid-call, unplug the mic, reconnect the headset and restart Noise. Verify the intended setup returns, the mic stays off until explicitly enabled, and a user can always get back to system defaults. Exercise Windows, supported browsers and phones with both available and unavailable device selection.
+
+### Planned minors
+
+| Release | First feature | Second feature |
+| --- | --- | --- |
+| 2.2 · Voice | Compare local suppression, echo cancellation, gain and clipping protection on the same recordings. | Bring participant, stream, game, notification and soundboard levels into a personal mixer with ducking. |
+| 2.3 · macOS | Ship a native Apple Silicon desktop client alongside Windows, with menu bar controls, notifications, shortcuts, protected credentials, packaging and updates. | Add native screen and app audio capture, hardware codecs and device handling. Verify permissions, game performance and recovery on real Macs. |
+| 2.4 · Cameras | Add camera calls with preview, device selection, mirroring, quality and explicit privacy controls. | Support grids, active speaker, pinned people and cameras alongside game streams. |
+| 2.5 · Streaming | Position, resize and style webcam overlays. Let viewers move or hide a camera independently of game video. | Remember per-game capture and audio choices, follow supported launcher transitions and start sharing with a deliberate shortcut. |
+| 2.6 · Watch Together | Coordinate playback, queue, permissions, late joining, resync and personal volume. | Integrate official YouTube and Twitch players. Respect ads and account restrictions. Treat live sync as best effort. |
+| 2.7 · Personalisation | Support animated backgrounds, video, effects and sound packs with motion and resource limits. | Let hosts offer defaults and exclusive themes. Users retain control. Validate assets and keep theme files free of executable code. |
+| 2.8 · Voice intelligence | Offer optional local speaker isolation if evaluation supports it. Allow deletion of the voice profile. | Diagnose devices, echo, connectivity, bandwidth and codec support with guided recovery. |
+| 2.9 · Mobile | Build native iPhone calling with background audio, routing, notifications and App Store distribution. | Continue a call, stream, shared activity or chat on another device with explicit handoff. |
+| 2.10 · Sharing | Add opt-in replay, trimming and sharing with clear recording permissions. | Evaluate Jellyfin, PeerTube, Vimeo and supported local or direct video sources. |
+| 2.11 · Self-hosting | Guide operators through verified backups, restore and host migration. | Share channel, role, permission and theme templates without private data. |
+| 2.12 · Platforms | Bring native background calls, routing and notifications to Android. | Add a native Linux desktop client with PipeWire capture and supported hardware acceleration. |
+
+Keep the browser client supported throughout. Share the Rust core, interface components and design rules where practical. Put capture, hardware codecs, OS permissions, credentials, notifications and lifecycle integration behind platform adapters. Start benchmarking personalised suppression during 2.2 and test iPhone audio recovery early. Keep experimental work out of stable builds until it meets the same review criteria.
+
+### Required at every step
+
+- **Before coding** — define the user journey, baseline, acceptance checks, permission and data boundaries, likely failures and rollback. Review the design and threat model before adding a capability.
+- **During implementation** — reuse shared components and tokens. For a new pattern or spec change, compare at least three labelled options in matching synthetic frames, get a maintainer decision and retain alternatives. Include affected phone and Windows caption states. Test keyboard, touch, scaling, contrast and reduced motion.
+- **Before merge** — require independent code, security and visual review. Check dependencies and licences, protect local data, validate untrusted input and add regression coverage. Follow [CONTRIBUTING](CONTRIBUTING.md) and [the testing guide](docs/testing.md).
+- **Before release** — compare voice and video latency, frame times during gaming, bandwidth, idle CPU and memory, server load, startup and package size against stable. Investigate regressions and record trade-offs. No unresolved critical or high security findings. Separate automation, emulation and real-device evidence.
+- **Distribution** — use alpha builds for experiments and public release candidates for feature-complete validation. Verify upgrade, backup and rollback, tag CI, downloads, release artwork and [protected promotion](docs/playtest.md#stable-latest-promotion-gate). Ship fixes in the current patch line, starting with 2.0.x. Reserve breaking changes for a major release.
+
 ## Noise 2.0.0
 
 See the [release notes](docs/releases/v2.0.0.md) for what changed, the [design spec](docs/design-system/README.md) for the interface decisions and the [contribution guide](CONTRIBUTING.md) to propose an improvement.
@@ -60,9 +99,9 @@ Track field results after launch and ship fixes in 2.0.x. Include device and ver
 - [ ] **Shaped-network media and Linux image pass**: exercise a Windows sender to native and browser viewers over shaped RTT links (20, 50, 80 and 120 ms) with periodic large keyframes and simultaneous voice, and run the full browser rooms suite against the rebuilt candidate Linux image
 - [ ] **Returning to 1.x** — test uninstalling and reinstalling the Windows app and restarting a separate pinned 1.x server with its original state.
 
-## Features for 2.1 and later
+### Field research and maintenance
 
-These ideas have no fixed delivery order.
+Use these cases to inform upcoming features and independent fixes.
 
 - **Native iPhone calling and App Store distribution.** Test two-way speech in the installed web app on speaker, receiver and Bluetooth at 100% and 200%. Repeat with screen lock, app switching, Siri, incoming calls and route changes. Check for silent playback, clipping and microphone recovery after returning. Keep mute and Listen only intact. If background speech or routing remains unreliable, prototype a native call engine with [AVAudioSession](https://developer.apple.com/documentation/avfaudio/avaudiosession/category-swift.struct/playandrecord), audio background mode and [CallKit](https://developer.apple.com/documentation/CallKit). A web view alone still depends on WebKit audio lifecycle behaviour. [WebKit issue 291892](https://bugs.webkit.org/show_bug.cgi?id=291892) describes a resumption failure in installed web apps. Verify each supported iOS version on real hardware before promising background calls.
 

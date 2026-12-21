@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noise 2.1 · Voice &amp; audio trials</title>
+<link rel="stylesheet" href="../../../src/browser/tokens.css">
+<link rel="stylesheet" href="../../../src/browser/client.css">
+<link rel="stylesheet" href="../../../src/browser/live.css">
+<link rel="stylesheet" href="../../../src/browser/room-media.css">
+<link rel="stylesheet" href="../../../src/browser/streaming.css">
+<link rel="stylesheet" href="../../../src/browser/settings.css">
+<link rel="stylesheet" href="../../../src/browser/health.css">
+<link rel="stylesheet" href="../../../src/browser/management.css">
+<link rel="stylesheet" href="../../../src/browser/search.css">
+<link rel="stylesheet" href="../../../src/browser/cross-dm.css">
+<link rel="stylesheet" href="../../../src/browser/mobile.css">
+<style>
+@font-face { font-family:Figtree; src:url(../../../assets/fonts/figtree/Figtree-Variable.woff2); font-weight:300 900 }
+html, body, html:has(body[data-layout="phone"]), body[data-layout="phone"] { height:auto; overflow:visible; position:static }
+main { margin:auto; max-width:760px; padding:var(--panel-pad) }
+h1,h2 { font-size:var(--fs-12); margin:var(--panel-pad) 0 var(--sp-4) }
+p { color:var(--fg2); margin:var(--sp-4) 0 }
+nav, .bar, .buttons, .name { display:flex; flex-wrap:wrap; align-items:center; gap:var(--action-gap) }
+nav { margin-block:var(--panel-pad) }
+nav button,nav select { padding:var(--sp-4); background:var(--bg3); color:var(--fg); border-radius:var(--control-radius); border:1px solid var(--line2); min-height:var(--tap) }
+#settings-editor [data-settings] { padding:0; overflow:visible }
+section { margin-block:var(--sp-10) }
+article { margin-block:var(--panel-pad) }
+.bar { font-size:var(--fs-6); color:var(--fg2); margin-bottom:var(--sp-4) }
+.bar strong { color:var(--amber) }
+.frame { background:var(--bg2); border-radius:var(--r-2xl); padding:var(--panel-pad); width:100%; margin:auto }
+.frame .card { margin:0 }
+.name { gap:var(--sp-2) }
+#settings-editor .name .info { width:var(--ctl-h-xs);height:var(--ctl-h-xs);min-height:0;padding:0;background:transparent;border:none;color:var(--fg2) }
+#settings-editor .name .info[aria-expanded=true] { color:var(--amber);background:var(--amber-soft) }
+#settings-editor .variant-B .row .ctl { grid-template-columns:minmax(0,1fr) 80px }
+#settings-editor .variant-C .row .ctl { grid-template-columns:minmax(0,1fr) var(--tap) }
+#settings-editor .variant-B .row .ctl, #settings-editor .variant-C .row .ctl { width:344px; max-width:100% }
+#settings-editor .buttons .primary { color:var(--amber-ink);background:var(--amber);border-color:transparent }
+#settings-editor .buttons { justify-content:end }
+#settings-editor .device { display:flex;align-items:center;gap:var(--action-gap) }
+#settings-editor .device > svg { flex:none;color:var(--fg2) }
+.caption { display:none }
+body[data-layout=phone] .frame { padding:var(--sp-6); max-width:390px }
+body[data-layout=phone] .frame .row { grid-template-columns:minmax(0,1fr); gap:var(--action-gap) }
+body[data-layout=phone] .buttons { justify-content:start !important }
+body[data-layout=phone] #settings-editor .frame .btn, body[data-layout=phone] #settings-editor .seg2 label span { min-height:var(--tap);min-width:var(--tap) }
+body[data-layout=phone] #settings-editor .frame .ctl { width:100% }
+body[data-layout=phone] #settings-editor .variant-A .ctl .btn { width:116px }
+body[data-layout=windows] .caption { display:flex; height:var(--subbar-h);align-items:center;justify-content:space-between;color:var(--fg2) }
+.caption span { width:138px;display:flex;justify-content:space-around }
+.caption span svg { width:12px; height:12px; stroke:currentColor;fill:none }
+svg.sprite { position:absolute;width:0;height:0 }
+@media (pointer:coarse) {
+  #settings-editor .frame .btn, #settings-editor .frame .seg2 label span { min-height:var(--tap); min-width:var(--tap) }
+}
+@media (forced-colors:active) { #settings-editor .seg2 input:checked + span { outline:2px solid Highlight;outline-offset:-2px } }
+</style>
+<body>
+<svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5Z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/></symbol>
+<symbol id="i-head" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol id="i-pulse" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></symbol>
+<symbol id="i-details" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
+</svg>
+<main>
+<a href="../index.html">← Component library</a>
+<h1>2.1 · Voice &amp; audio</h1>
+<p>Try the controls in each frame. Everything is simulated. No device, sound, network connection or saved preference is used.</p>
+<nav aria-label="Example controls">
+<select aria-label="Theme" id="theme"><option value="dark">Dark</option><option value="light">Paper</option><option value="contrast">Contrast</option></select>
+<select aria-label="Layout" id="layout"><option value="regular">Desktop</option><option value="windows">Windows caption</option><option value="phone">Phone</option></select>
+<button id="reset">Reset comparisons</button>
+</nav>
+<div id="settings-editor"><div data-settings="media" id="trials"></div></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const icon = name => '<svg class="i s" aria-hidden="true"><use href="#i-'+name+'"/></svg>';
+const caption = '<div aria-hidden="true" class="caption">Voice &amp; audio<span><svg viewBox="0 0 12 12"><path d="M1 6h10"/></svg><svg viewBox="0 0 12 12"><rect x="1" y="1" width="10" height="10"/></svg><svg viewBox="0 0 12 12"><path d="m1 1 10 10M1 11 11 1"/></svg></span></div>';
+
+function helpRows(letter) {
+  const hint = (name, full, short, key) => {
+    const id = key+'-'+letter;
+    const info = '<button class="btn info" aria-label="About '+name+'" aria-controls="'+id+'" aria-expanded="false">'+icon('details')+'</button>';
+    return '<div><div class="name"><b>'+name+'</b>'+(letter==='A'?'':info)+'</div>'+
+      (letter==='C'?'<small>'+short+'</small>':'')+'<small id="'+id+'" '+(letter==='A'?'':'hidden')+'>'+full+'</small></div>';
+  };
+  return '<div class="row" data-row="ns">'+
+    hint('Noise suppression','Runs locally. Strong uses a neural model to isolate voice.','Filters background noise on this device.','noise')+
+    '<div class="seg2" role="radiogroup" aria-label="Noise suppression">'+
+    ['Off','Standard','Strong'].map(n=>'<label><input type="radio" name="ns-'+letter+'" '+(n==='Standard'?'checked':'')+'><span>'+n+'</span></label>').join('')+
+    '</div></div><div class="row" data-row="echo">'+
+    hint('Echo cancellation','Turn on if you use speakers instead of a headset.','Use with speakers.','echo')+
+    '<input aria-label="Echo cancellation" type="checkbox" class="sw" role="switch" checked></div>';
+}
+
+function tests(letter) {
+  return ['Microphone','Output'].map((name,i)=>{
+    const label = i?'Play test sound':'Test mic';
+    const face = letter==='A'?label:icon(i?'play':'pulse')+(letter==='B'?'Test':'');
+    const choices = i?['Studio headphones','Desk speakers']:['Studio headset mic','Desk microphone'];
+    return '<div class="row" data-row="'+(i?'out':'mic')+'"><div><b>'+name+'</b></div>'+
+      '<span class="ctl"><label class="sel"><select aria-label="'+name+'">'+
+      choices.map(d=>'<option>'+d+'</option>').join('')+'</select>'+icon('down')+
+      '</label><button class="btn sample-test" aria-label="'+label+'" title="'+label+'" aria-pressed="false">'+face+'</button></span></div>';
+  }).join('');
+}
+
+function profile(letter) {
+  const choice = {
+    A:['Desk speakers','Output unchanged · Mic off','Choose output'],
+    B:['Studio headset connected','Use the saved headset setup? Mic stays off.','Switch'],
+    C:['Studio headset restored','Saved setup applied · Mic off','Undo']
+  }[letter];
+  return '<div class="row"><div class="device">'+icon(letter==='A'?'vol':'head')+
+    '<div role="status"><b>'+choice[0]+'</b><small>'+choice[1]+'</small></div></div><div class="buttons">'+
+    (letter==='B'?'<button class="btn">Stay</button>':'')+
+    '<button class="btn '+(letter==='B'?'primary':'')+'">'+choice[2]+'</button></div></div>';
+}
+
+const cases = [
+  [121,'How much help should stay visible?', 'Routine advice only. Warnings and recovery actions always stay visible.',helpRows,
+   ['Full explanations · Current','Always readable, uses the most space.'],
+   ['Info on demand','Quietest layout. Open each hint separately.'],
+   ['Short hint + info','Keeps the practical advice. More text than B.']],
+  [122,'How should device tests look?', 'Compare the two test actions. These rows come from separate settings cards.',tests,
+   ['Full labels · Current','Clear wording leaves less room for device names.'],
+   ['Icon + Test','Shorter labels keep the action explicit.'],
+   ['Icons only','Widest device fields. The waveform needs recognition.']],
+  [123,'What happens when a saved headset reconnects?', 'Desk speakers are active and the mic is off. This headset has a saved setup in B and C.',profile,
+   ['Manual · 2.0 behaviour','Pick the output each time. This is a summary of the existing flow.'],
+   ['Offer the switch','One confirmation each time. Sound stays put until you accept.'],
+   ['Restore + Undo','Only for an opted-in headset. Playback can move unexpectedly.']]
+];
+
+function render() {
+  $('trials').innerHTML = cases.map(([n,title,note,make,...options]) =>
+    '<section id="W'+n+'"><h2>W'+n+' · '+title+'</h2><p>'+note+'</p>'+
+    options.map(([name,cost],i)=>{
+      const letter = 'ABC'[i];
+      return '<article data-option="'+letter+'"><div class="bar"><strong>'+letter+' · '+name+'</strong>'+cost+
+        '</div><div class="frame variant-'+letter+'">'+caption+'<div class="card">'+make(letter)+'</div></div></article>';
+    }).join('')+'</section>').join('');
+  document.querySelectorAll('.info').forEach(button=>button.onclick=()=>{
+    const hint = $(button.getAttribute('aria-controls'));
+    hint.hidden = !hint.hidden;
+    button.setAttribute('aria-expanded',String(!hint.hidden));
+  });
+  document.querySelectorAll('.sample-test').forEach(button=>{
+    const face=button.innerHTML;
+    button.onclick=()=>{
+      const active=button.getAttribute('aria-pressed')==='false';
+      button.setAttribute('aria-pressed',String(active));
+      button.innerHTML=active?icon('check')+(button.closest('.variant-C')?'':'Done'):face;
+    };
+  });
+  document.querySelectorAll('.buttons button').forEach(button=>button.onclick=()=>{
+    const row=button.closest('.row');
+    const status=row.querySelector('[role=status]');
+    if (button.textContent==='Choose output') {
+      const field=document.createElement('select');
+      field.setAttribute('aria-label','Output');
+      field.innerHTML='<option>Desk speakers</option><option>Studio headset</option>';
+      field.onchange=()=>{
+        status.querySelector('b').textContent=field.value;
+        status.querySelector('small').textContent='Mic off';
+        row.querySelector('use').setAttribute('href',field.selectedIndex?'#i-head':'#i-vol');
+      };
+      button.replaceWith(field);
+      field.focus();
+      return;
+    }
+    const switched=button.textContent==='Switch';
+    status.innerHTML='<b>'+(switched?'Studio headset':'Desk speakers')+'</b><small>Mic off</small>';
+    row.querySelector('use').setAttribute('href',switched?'#i-head':'#i-vol');
+    status.tabIndex=-1;
+    status.focus();
+    row.querySelector('.buttons').hidden=true;
+  });
+}
+$('theme').onchange=()=>document.documentElement.dataset.theme=$('theme').value;
+const narrow=matchMedia('(max-width:650px)');
+function resize() { document.body.dataset.layout=narrow.matches?'phone':$('layout').value; }
+narrow.onchange=resize;
+$('layout').onchange=resize;
+$('reset').onclick=render;
+resize();
+render();
+</script>
+</body></html>

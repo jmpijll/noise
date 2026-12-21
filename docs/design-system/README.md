@@ -31,6 +31,8 @@ Use these rules when the same interaction appears in another panel, menu, shortc
 
 ## Decision record
 
+The [2.1 Voice & audio trials](quickfire/foundations.html) compare W121–W123 with the 2.0 baseline. While a choice is open, keep the current behaviour in the app.
+
 **Which version do I build?** Follow the entries marked **Selected** or **Clarified**, including the scope and exceptions in [Overlapping decisions](#overlapping-decisions). A later clarification takes precedence for the case it covers. Other options in the library are comparison trials. Keep them available for review.
 
 **Which version shipped?** Check the [2.0.0 client](https://github.com/jmpijll/noise/tree/v2.0.0/src/browser) and [Windows shell](https://github.com/jmpijll/noise/tree/v2.0.0/src/desktop) for the release baseline. A selection records design intent. If a shipped surface differs, reproduce it, cite the decision in the PR and show matching before and after frames. Agree any change to the decision with the maintainer first.
@@ -792,6 +794,7 @@ Run from the checkout root. The library uses the app styles in production order 
 node --test scripts/test-design-system.mjs
 node scripts/check-theme-contrast.mjs
 node scripts/browser/design-system.mjs
+node scripts/browser/foundations.mjs
 cargo build --offline --locked --bin noise-server -j 2
 $bin = (Resolve-Path target/debug/noise-server.exe).Path
 $env:NOISE_TEST_BROWSER_SOFTWARE = '1'
