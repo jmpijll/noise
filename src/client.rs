@@ -51,6 +51,28 @@ pub async fn connect_video_publisher(
     connect_pinned(address, pin, mode, true).await
 }
 
+pub(crate) const HELPER_ORIGIN: &str = "NOISE_DESKTOP_HELPER_ORIGIN";
+
+fn permitted_destination(addr: std::net::SocketAddr, origin: Option<&std::ffi::OsStr>) -> bool {
+    // Standalone CLI callers supply their own destination. Desktop helpers
+    // receive a relay host from the server, so check every resolved address.
+    origin.is_none_or(|value| crate::health::probe::unsafe_target(addr, value == "local").is_none())
+}
+
+#[test]
+fn desktop_relay_policy_follows_the_origin_for_each_resolved_address() {
+    for raw in ["127.0.0.1:5000", "[::1]:5000", "[::ffff:127.0.0.1]:5000"] {
+        let addr = raw.parse().unwrap();
+        assert!(permitted_destination(addr, None));
+        assert!(permitted_destination(addr, Some("local".as_ref())));
+        assert!(!permitted_destination(addr, Some("remote".as_ref())));
+    }
+    for scope in ["local", "remote"] {
+        assert!(!permitted_destination("0.0.0.0:5000".parse().unwrap(), Some(scope.as_ref())));
+        assert!(permitted_destination("192.0.2.1:5000".parse().unwrap(), Some(scope.as_ref())));
+    }
+}
+
 async fn connect_pinned(
     address: &str,
     pin: identity::Fingerprint,
@@ -58,7 +80,11 @@ async fn connect_pinned(
     ordered_video: bool,
 ) -> Result<(Endpoint, Connection)> {
     let config = identity::pinned_config(pin, mode, ordered_video)?;
+    let origin = std::env::var_os(HELPER_ORIGIN);
     for addr in tokio::net::lookup_host(address).await? {
+        if !permitted_destination(addr, origin.as_deref()) {
+            continue;
+        }
         let endpoint = mode.client(addr, config.clone())?;
         let handshake = endpoint.connect(addr, identity::SERVER_NAME)?;
         match tokio::time::timeout(Duration::from_secs(5), handshake).await {

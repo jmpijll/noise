@@ -163,6 +163,7 @@ fn run(
         return Ok(());
     }
     let (_process, output) = helper::Process::spawn(
+        &origin,
         &["watch-native".into()],
         &[request],
         None,

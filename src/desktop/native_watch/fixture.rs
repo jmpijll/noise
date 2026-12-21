@@ -114,7 +114,7 @@ async fn setup(dir: std::path::PathBuf) -> Result<(String, Value)> {
     tokio::spawn(server.run_with_peer(
         Some(login.pin.parse()?),
         std::sync::Arc::default(),
-        move |_, _, _| async move {
+        move |_, _, _, _| async move {
             web::Reply::bytes(
                 json!({"ok":true,"result":{"native_port":address.port()}})
                     .to_string()

@@ -156,12 +156,18 @@ impl Process {
     /// `failed` hears of a failed write (once). Its diagnostics go to the
     /// desktop log with `secrets` (the login it was given) redacted.
     pub(super) fn spawn(
+        origin: &str,
         args: &[String],
         lines: &[Vec<u8>],
         failed: Option<WriteFailed>,
         secrets: Vec<String>,
     ) -> Result<(Self, ChildStdout)> {
+        // The helper must check the actual DNS answers before connecting.
+        // Only the trusted page origin can grant the loopback exception.
+        let uri = origin.parse::<wry::http::Uri>()?;
+        let local = crate::health::loopback_host(uri.host().context("Missing active host")?);
         let mut child = Command::new(helper().context("Native capture helper is missing")?)
+            .env(crate::client::HELPER_ORIGIN, if local { "local" } else { "remote" })
             .args(args)
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())
@@ -378,7 +384,7 @@ impl Helper {
             }
         });
         let secrets = vec![plan.pin.clone(), plan.session.clone()];
-        let (process, stdout) = Process::spawn(&args, &[login, config], Some(failed), secrets)?;
+        let (process, stdout) = Process::spawn(active, &args, &[login, config], Some(failed), secrets)?;
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let Some(line) = share_bridge::parse_helper_line(&line) else {

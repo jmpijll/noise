@@ -358,18 +358,22 @@ fn rule_matches_candidate(rule: &LauncherRule, origin: &WindowInfo, candidate: &
     if is_java_ui_class(&candidate.window_class) || is_java_launcher_title(&candidate.title) {
         return false;
     }
+    // A title alone is fine for a picker suggestion, never for silently
+    // switching both the picture and process audio to another Java window.
+    if !is_lwjgl_class(&candidate.window_class) {
+        return false;
+    }
     if is_minecraft_title(&candidate.title) {
         return true;
     }
     // Custom-titled modded Minecraft: require BOTH an LWJGL/GLFW 3D surface
     // AND proven launcher lineage (either our shared launcher PID or a known
     // Minecraft launcher ancestor). Never guess from GLFW alone.
-    is_lwjgl_class(&candidate.window_class)
-        && (candidate.ancestors.iter().any(|(pid, _)| *pid == origin.pid)
-            || candidate
-                .ancestors
-                .iter()
-                .any(|(_, exe)| is_minecraft_launcher_exe(exe)))
+    candidate.ancestors.iter().any(|(pid, _)| *pid == origin.pid)
+        || candidate
+            .ancestors
+            .iter()
+            .any(|(_, exe)| is_minecraft_launcher_exe(exe))
 }
 
 /// Whether `candidate` matches a known launcher->game pair for `origin`.
@@ -905,7 +909,12 @@ mod tests {
     #[test]
     fn minecraft_launcher_requires_minecraft_title_for_javaw() {
         let launcher = win(1, 10, "PrismLauncher.exe", "Prism Launcher");
-        let mc = win(2, 20, "javaw.exe", "Minecraft* 1.21.4");
+        let mut mc = win(2, 20, "javaw.exe", "Minecraft* 1.21.4");
+        assert!(!matches_known_pair(&launcher, &mc));
+        mc.window_class = "GLFW30".into();
+        let mut tool = win(4, 40, "javaw.exe", "Minecraft profile editor");
+        tool.window_class = "UtilityWindow".into();
+        assert!(!matches_known_pair(&launcher, &tool));
         let other_java = win(3, 30, "javaw.exe", "IntelliJ IDEA");
         assert!(is_known_launcher("prismlauncher.exe"));
         assert!(matches_known_pair(&launcher, &mc));

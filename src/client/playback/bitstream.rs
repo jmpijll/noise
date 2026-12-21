@@ -179,7 +179,9 @@ fn h264_scaling_list(bits: &mut Bits, size: usize) -> Result<()> {
     let (mut last, mut next) = (8i32, 8i32);
     for _ in 0..size {
         if next != 0 {
-            next = (last + bits.se()?).rem_euclid(256);
+            let delta = bits.se()?;
+            ensure!((-128..=127).contains(&delta), "invalid H.264 scaling delta");
+            next = (last + delta).rem_euclid(256);
         }
         if next != 0 {
             last = next;
@@ -555,6 +557,18 @@ pub(super) fn vp9_key_format(data: &[u8]) -> Result<Option<Format>> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn scaling_list_checks_delta_before_addition() {
+        for delta in [-129, -128, 127, 128, i32::MAX] {
+            let mut writer = Writer::default();
+            writer.se(delta);
+            assert_eq!(
+                h264_scaling_list(&mut Bits::new(&writer.bytes), 1).is_ok(),
+                (-128..=127).contains(&delta)
+            );
+        }
+    }
 
     /// Minimal MSB-first bit writer for building parameter sets.
     #[derive(Default)]
