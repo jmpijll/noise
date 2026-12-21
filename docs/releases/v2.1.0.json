@@ -1,0 +1,36 @@
+{
+  "label": "PUBLIC PLAYTEST   /   2.1.0",
+  "headline": "Your headset, your call",
+  "cards": [
+    [
+      "HEADSETS",
+      "Pick up where you left off",
+      "Save a mic, output and voice processing for each headset. Opt in to restore on reconnect, with Undo. Restoring never turns your mic on."
+    ],
+    [
+      "BEFORE YOU JOIN",
+      "Check both devices",
+      "Pick and test a mic and output separately. A private mic test mutes your current call and leaves it muted."
+    ],
+    [
+      "DISCONNECTS",
+      "Stay in control",
+      "If your mic drops, choose a replacement before anyone can hear you again."
+    ],
+    [
+      "SETTINGS",
+      "Less to scan",
+      "Open the info button for everyday tips. Warnings and recovery steps stay in view."
+    ],
+    [
+      "STREAM AUDIO",
+      "Mute stream sound, keep talking",
+      "Mute stream sound without stopping the picture. When a launcher gives way to a game, choose when to bring sound back."
+    ],
+    [
+      "GO LIVE",
+      "See what you share",
+      "Compare quality presets by name and numbers. Get a warning for all PC audio or a browser share missing sound."
+    ]
+  ]
+}

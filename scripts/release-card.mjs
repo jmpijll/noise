@@ -28,6 +28,13 @@ if (tag === 'v2.0.0-rc.15') {
   art[2] = '<path d="M7 49L22 34L32 44L57 16 M39 16H57V34"/>';
   art[3] = '<path d="M8 32H20L28 10L38 53L46 32H58"/>';
 }
+if (tag === 'v2.1.0') {
+  art[0] = '<path d="M7 39V30a25 25 0 0 1 50 0v9"/><rect x="7" y="30" width="13" height="24" rx="5"/><rect x="44" y="30" width="13" height="24" rx="5"/>';
+  art[1] = '<rect x="23" y="5" width="18" height="34" rx="9"/><path d="M13 30a19 19 0 0 0 38 0M32 49v10M22 59h20"/>';
+  art[2] = '<path d="M6 22H17L32 10V54L17 42H6Z M44 24L59 40M59 24L44 40"/>';
+  art[3] = '<circle cx="32" cy="32" r="26"/><path d="M32 29v15M32 19v1"/>';
+  art[4] = '<rect x="5" y="9" width="54" height="38" rx="6"/><path d="M23 56H41M32 47V56M27 20L40 28L27 36Z"/>';
+}
 if (compact) {
   art[0] = '<rect x="4" y="8" width="56" height="46" rx="8"/><rect x="17" y="19" width="30" height="24" rx="4"/><path d="M25 35H39"/>';
   art[1] = '<path d="M32 6V40M18 27L32 41L46 27M8 40V50Q8 56 14 56H50Q56 56 56 50V40"/>';
