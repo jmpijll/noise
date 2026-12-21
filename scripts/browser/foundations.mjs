@@ -21,19 +21,19 @@ try {
           const el=a.querySelector('.frame');
           const {x,y,width,height}=el.getBoundingClientRect();
           return { id:a.parentElement.id+a.dataset.option, x:x+scrollX,y:y+scrollY,width,height,
-            clipped:[...el.querySelectorAll('.card,.row,.ctl,.btn,.seg2,.join-prompt,.route,.join-actions')].some(n=>n.scrollWidth>n.clientWidth+1),
-            phoneSmall:[...el.querySelectorAll('.btn,select,.join-demo button,.remember')].some(n=>!n.closest('[hidden]') && (n.offsetHeight<44||n.offsetWidth<44)),
+            clipped:[...el.querySelectorAll('.card,.row,.ctl,.btn,.seg2,.join-prompt,.route,.join-actions,.stream-sheet,.sharing-menu,.share-demo button,.share-demo footer')].some(n=>n.scrollWidth>n.clientWidth+1),
+            phoneSmall:[...el.querySelectorAll('.btn,select,.join-demo button,.remember,.share-demo button,.share-demo label')].some(n=>!n.closest('[hidden]') && (n.offsetHeight<44||n.offsetWidth<44)),
             hiddenNote:[...el.querySelectorAll('.join-note')].some(n=>n.textContent &&
               (!n.checkVisibility({opacityProperty:true,visibilityProperty:true}) || !n.offsetHeight)),
             caption:el.querySelector('.caption').offsetHeight };
         });
       })()`);
-      assert.equal(frames.length,54);
+      assert.equal(frames.length,63);
       assert.deepEqual(await read(`[...document.querySelectorAll('.picked')].map(b=>{
         const a=b.closest('article');
         return a.parentElement.id+a.dataset.option;
       })`),['W121B','W122B','W123C','W124A','W125B','W126B','W127B','W128B','W129A',
-        'W130B','W131B','W132B','W133B','W134B','W135C']);
+        'W130B','W131B','W132B','W133B','W134B','W135C','W136B','W137B','W138B']);
       assert.ok(await read('document.documentElement.scrollHeight >= document.querySelector("main").offsetHeight'));
       if (layout!=='phone') {
         const sizes=await read(`[...document.querySelectorAll('#W122 .sel')].map(el=>el.offsetWidth)`);
@@ -267,6 +267,49 @@ try {
       press(change,'done');
       press(change,'cancel');
       return status(change).includes('Defaults unchanged');
+    })()`),true);
+    assert.equal(await read(`(()=>{
+      const demo=(n,letter)=>document.querySelector('#W'+n+' .variant-'+letter);
+      const press=(el,id)=>el.querySelector('[data-action='+id+']').click();
+      for (const letter of 'ABC') {
+        const presets=demo(139,letter);
+        for(const button of presets.querySelectorAll('[data-tier]')) {
+          button.click();
+          if(presets.querySelectorAll('[aria-pressed=true]').length!==1 ||
+             button.getAttribute('aria-pressed')!=='true') return false;
+        }
+        const share=demo(140,letter);
+        const source=share.querySelector('select');
+        const submit=share.querySelector('.submit');
+        if(!share.innerText.includes('notifications except Noise') || submit.disabled!==(letter==='C')) return false;
+        if(letter==='C') share.querySelector('input').click();
+        if(submit.disabled) return false;
+        source.selectedIndex=0;
+        source.dispatchEvent(new Event('change'));
+        if(submit.disabled || submit.textContent.includes('PC audio') || !share.innerText.includes('Video only')) return false;
+        source.selectedIndex=2;
+        source.dispatchEvent(new Event('change'));
+        if(submit.disabled!==(letter==='C') || submit.textContent.includes('PC audio')!==(letter==='B')) return false;
+        share.querySelector('.cancel').click();
+        if(!share.innerText.includes('Nothing shared')) return false;
+        const menu=demo(141,letter);
+        if(letter==='A') {
+          press(menu,'audio');
+          menu.querySelector('select').selectedIndex=0;
+          press(menu,'apply');
+        } else press(menu,'mute');
+        if(!menu.innerText.includes('Off')) return false;
+        if(letter!=='A') {
+          if(document.activeElement.dataset.action!=='mute') return false;
+          press(menu,'mute');
+          if(!menu.innerText.includes('Shared app only')) return false;
+        }
+        press(menu,'audio');
+        menu.querySelector('select').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+        if(document.activeElement.dataset.action!=='audio') return false;
+      }
+      $('reset').click();
+      return demo(140,'C').querySelector('.submit').disabled;
     })()`),true);
     console.log('PASS',width,layout,scale);
   }

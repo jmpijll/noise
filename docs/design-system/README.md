@@ -512,6 +512,12 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 
 **W135 · Option C · Selected 21 December 2026.** On desktop, if an explicit join would skip confirmation under V04 but the saved mic is missing, pause before joining. Offer “Join with [device name]” for the known default mic, “Listen only” and Cancel. Follow W127’s device and permission checks. If no named replacement is available, offer input selection when possible. Never silently substitute another mic. Preserve room-switch confirmation and the saved room mode. [Compare missing microphones](quickfire/foundations.html#W135).
 
+**W136 · Option B · Selected 21 December 2026.** Changes in Check devices apply to this call only unless the user ticks “Use as my defaults”. Start unchecked and save the selected devices locally only after a successful join. Cancel and failed joins leave defaults alone. Keep this choice separate from remembering the room mode, W124 reconnect opt-in and W129 processing changes. [Compare device defaults](quickfire/foundations.html#W136).
+
+**W137 · Option B · Selected 21 December 2026.** When a newly selected output has a known matching mic, keep the preselected input and offer one tap to select the matching mic by name. Respect an explicit input choice. Omit the suggestion when the match is uncertain or already selected. Never start a test or capture through device selection. [Compare paired devices](quickfire/foundations.html#W137).
+
+**W138 · Option B · Selected 21 December 2026.** When an existing room can hear the user during Check devices, name the room and offer “Mute &amp; test”. Explain that the call stays muted afterwards. Ensure transmission has stopped before starting the private test. If muting fails, show the error and keep the test stopped. Ending the test, leaving the tester or a test failure never unmutes the call. Keep V05 room choices and the existing call intact until the user confirms a transfer. [Compare testing while live](quickfire/foundations.html#W138).
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.
