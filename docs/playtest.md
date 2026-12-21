@@ -1,8 +1,8 @@
-# Join a Noise playtest
+# Join or host Noise
 
-The host owner sends each tester a private web invite. It opens the host's `/client/` page. Keep the whole link, including the part after the `#`.
+Ask the person running your server for a private invite. It opens the host's `/client/` page. Keep the whole link, including the part after the `#`.
 
-**Windows.** Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.18/Noise-Setup.exe) from the RC18 GitHub prerelease and run it. Setup installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing, then Noise for the current Windows user; only the Visual C++ step asks for administrator rights. Setup is unsigned, so SmartScreen may stop it: choose **More info**, then **Run anyway**, after comparing its SHA-256 with `SHA256SUMS.txt` on the release page. For silent installs use the [x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.18/Noise-Windows-x64.msi), which needs both runtimes already installed. Open **Noise** from Start, paste the web invite under **Connect to Server** and choose a display name. Noise keeps the server in **Saved Servers** for the next launch. You can uninstall the app in Windows Settings. [Windows client guide](native-client.md)
+**Windows.** Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0/Noise-Setup.exe) from the 2.0.0 GitHub release and run it. Setup installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing, then Noise for the current Windows user; only the Visual C++ step asks for administrator rights. Setup is unsigned, so SmartScreen may stop it: choose **More info**, then **Run anyway**, after comparing its SHA-256 with `SHA256SUMS.txt` on the release page. For silent installs use the [x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0/Noise-Windows-x64.msi), which needs both runtimes already installed. Open **Noise** from Start, paste the web invite under **Connect to Server** and choose a display name. Noise keeps the server in **Saved Servers** for the next launch. You can uninstall the app in Windows Settings. [Windows client guide](native-client.md)
 
 > [!IMPORTANT]
 > **Still on a 1.x server?** Do not install Noise 2.0 until your host moves to 2.0—even if the 1.4.4 update check offers a newer GitHub release. 2.0 clients cannot connect to 1.x servers, and the 1.x and 2.0 MSIs share an upgrade code so Windows Installer blocks downgrades. To return to 1.x on Windows, close Noise, optionally back up `%LOCALAPPDATA%\Noise\desktop.json`, uninstall Noise 2.0 in **Windows Settings › Apps › Installed apps**, and reinstall your saved 1.x installer (such as `v1.4.4`).
@@ -27,7 +27,7 @@ The packaging command writes `target/Noise-Setup.exe`, the MSI, the portable ZIP
 
 ## Host on Linux or Unraid
 
-The Compose file starts one server with persistent identity, chat and membership. Use the [RC18 source tag](https://github.com/jmpijll/noise/tree/v2.0.0-rc.18) with a fresh volume for 2.0. Existing 2.x playtest hosts keep the default `noise` project, `noise_state` volume and `47990`/`47991`/`47992` ports unchanged. On Unraid this recipe requires the Docker Compose plugin. For a first installation on a clean host, write a private `host.env` outside the checkout with the following settings, replacing the example values.
+The Compose file starts one server with persistent identity, chat and membership. Use the [2.0.0 source tag](https://github.com/jmpijll/noise/tree/v2.0.0) with a fresh volume for 2.0. Existing 2.x playtest hosts keep the default `noise` project, `noise_state` volume and `47990`/`47991`/`47992` ports unchanged. On Unraid this recipe requires the Docker Compose plugin. For a first installation on a clean host, write a private `host.env` outside the checkout with the following settings, replacing the example values.
 
 ```dotenv
 NOISE_PUBLIC_ORIGIN=https://noise.example.org
@@ -107,12 +107,12 @@ Confirm `compose.yaml` (and `NOISE_IMAGE` in `../host.env`, if set) targets your
 
 ### Rehearse upgrade, backup, restore and rollback
 
-For an automated rehearsal, cache both server images and `busybox:latest` locally and install Chrome or Edge. This example tests RC17 and RC18. Replace the destination image and expected version when testing another build.
+For an automated rehearsal, cache both server images and `busybox:latest` locally and install Chrome or Edge. This example tests RC18 and 2.0.0. Replace the destination image and expected version when testing another build.
 
 ```sh
 node scripts/rehearse-compose-upgrade.mjs \
-  --from ghcr.io/jmpijll/noise:2.0.0-rc.17 --expect-from 2.0.0-rc.17 \
-  --to ghcr.io/jmpijll/noise:2.0.0-rc.18 --expect-to 2.0.0-rc.18 \
+  --from ghcr.io/jmpijll/noise:2.0.0-rc.18 --expect-from 2.0.0-rc.18 \
+  --to ghcr.io/jmpijll/noise:2.0.0 --expect-to 2.0.0 \
   --require-voice-rtp --report ../noise-rehearsal.json
 ```
 
@@ -122,7 +122,7 @@ For a manual rehearsal, follow the steps below.
 
 Before moving a live host from an earlier 2.0 candidate (or promoting 2.0 stable), rehearse the full backup, upgrade, restore and rollback loop on isolated storage—never on your live `noise_state` volume and never using the live host's `noise:rollback` tag.
 
-1. In a separate checkout directory, create `../host-rehearsal.env` with `COMPOSE_PROJECT_NAME=noise-rehearsal`, distinct host ports (`NOISE_NATIVE_PORT=49990`, `NOISE_RTC_PORT=49991`, `NOISE_WEB_PORT=49992`), `NOISE_IMAGE=ghcr.io/jmpijll/noise:2.0.0-rc.17`, and `NOISE_DEPLOYMENT=compose:server:../host-rehearsal.env`.
+1. In a separate checkout directory, create `../host-rehearsal.env` with `COMPOSE_PROJECT_NAME=noise-rehearsal`, distinct host ports (`NOISE_NATIVE_PORT=49990`, `NOISE_RTC_PORT=49991`, `NOISE_WEB_PORT=49992`), `NOISE_IMAGE=ghcr.io/jmpijll/noise:2.0.0-rc.18`, and `NOISE_DEPLOYMENT=compose:server:../host-rehearsal.env`.
 2. **Verify isolation before running any container or volume command** (pass `-p noise-rehearsal` explicitly on every rehearsal command):
 
 ```sh
@@ -130,14 +130,14 @@ docker compose -p noise-rehearsal --env-file ../host-rehearsal.env config | grep
 ```
 
    Confirm the rendered project is `noise-rehearsal`, the volume is `noise-rehearsal_state` (**not** `noise_state`), and the published ports are `49990`, `49991` and `49992`. Do not proceed if `noise` or `noise_state` appears.
-3. Initialize, bootstrap, start and populate realistic state on RC17 (`docker compose -p noise-rehearsal --env-file ../host-rehearsal.env ...`): redeem the owner invite, create a custom role and a private channel restricted to that role, join a second member, post chat messages, upload and download a file attachment, and verify two-client voice. Save a checkpoint on **Settings › Overview & health**.
+3. Initialize, bootstrap, start and populate realistic state on RC18 (`docker compose -p noise-rehearsal --env-file ../host-rehearsal.env ...`): redeem the owner invite, create a custom role and a private channel restricted to that role, join a second member, post chat messages, upload and download a file attachment, and verify two-client voice. Save a checkpoint on **Settings › Overview & health**.
 4. Pin the running rehearsal image under a dedicated per-project tag **`noise-rehearsal:rollback`** (never `noise:rollback`, which Owner Health uses on the live Docker host), stop the rehearsal container, create an archive matching Owner Health's exclusions, and verify it with `noise-server restore --check`:
 
 ```sh
 docker tag "$(docker inspect -f '{{.Image}}' "$(docker compose -p noise-rehearsal --env-file ../host-rehearsal.env ps -aq server)")" noise-rehearsal:rollback
 docker compose -p noise-rehearsal --env-file ../host-rehearsal.env stop server
 docker run --rm --volumes-from "$(docker compose -p noise-rehearsal --env-file ../host-rehearsal.env ps -aq server)" \
-  -v "$PWD:/backup" busybox tar czf /backup/noise-data-2.0.0-rc.17.tgz -C /data \
+  -v "$PWD:/backup" busybox tar czf /backup/noise-data-2.0.0-rc.18.tgz -C /data \
   --exclude 'identity/host.lock' --exclude 'identity/admin.port' \
   --exclude 'identity/launcher.lock' --exclude 'identity/host.log' \
   --exclude 'identity/.pre-restore-*' --exclude 'identity/.restore-*' \
@@ -145,10 +145,10 @@ docker run --rm --volumes-from "$(docker compose -p noise-rehearsal --env-file .
   identity
 NOISE_IMAGE=noise-rehearsal:rollback docker compose -p noise-rehearsal --env-file ../host-rehearsal.env \
   run --rm --no-deps -v "$PWD:/backup:ro" server \
-  restore /data/identity /backup/noise-data-2.0.0-rc.17.tgz --check
+  restore /data/identity /backup/noise-data-2.0.0-rc.18.tgz --check
 ```
 
-5. Upgrade the rehearsal stack by setting `NOISE_IMAGE=ghcr.io/jmpijll/noise:2.0.0-rc.18` in `../host-rehearsal.env` and running:
+5. Upgrade the rehearsal stack by setting `NOISE_IMAGE=ghcr.io/jmpijll/noise:2.0.0` in `../host-rehearsal.env` and running:
 
 ```sh
 docker compose -p noise-rehearsal --env-file ../host-rehearsal.env up -d --pull always server
@@ -160,16 +160,16 @@ docker compose -p noise-rehearsal --env-file ../host-rehearsal.env up -d --pull 
 ```sh
 NOISE_IMAGE=noise-rehearsal:rollback docker compose -p noise-rehearsal --env-file ../host-rehearsal.env \
   run --rm --no-deps -v "$PWD:/backup:ro" server \
-  restore /data/identity /backup/noise-data-2.0.0-rc.17.tgz --check \
+  restore /data/identity /backup/noise-data-2.0.0-rc.18.tgz --check \
   && docker compose -p noise-rehearsal --env-file ../host-rehearsal.env stop server \
   && NOISE_IMAGE=noise-rehearsal:rollback docker compose -p noise-rehearsal --env-file ../host-rehearsal.env \
     run --rm --no-deps -v "$PWD:/backup:ro" server \
-    restore /data/identity /backup/noise-data-2.0.0-rc.17.tgz \
+    restore /data/identity /backup/noise-data-2.0.0-rc.18.tgz \
   && NOISE_IMAGE=noise-rehearsal:rollback docker compose -p noise-rehearsal --env-file ../host-rehearsal.env \
     up -d --wait --pull never --no-build server
 ```
 
-   To keep RC17 across later restarts (so a future `up` does not silently re-upgrade), reset `NOISE_IMAGE=ghcr.io/jmpijll/noise:2.0.0-rc.17` in `../host-rehearsal.env`. Re-verify owner login, role visibility, chat history, attachments and voice after rollback, and confirm `restore` preserved the replaced state under `/data/identity/.pre-restore-*` rather than deleting it.
+   To keep RC18 across later restarts (so a future `up` does not silently re-upgrade), reset `NOISE_IMAGE=ghcr.io/jmpijll/noise:2.0.0-rc.18` in `../host-rehearsal.env`. Re-verify owner login, role visibility, chat history, attachments and voice after rollback, and confirm `restore` preserved the replaced state under `/data/identity/.pre-restore-*` rather than deleting it.
 7. Clean up the rehearsal container, named rehearsal volume, and rollback tag explicitly (avoid `down -v`):
 
 ```sh

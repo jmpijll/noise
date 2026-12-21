@@ -4,12 +4,9 @@
 
 Maximum performance, highest audio/video quality, and lowest possible latency — with dynamic adaptive defaults.
 
-## v2.0.0 — The UX redesign (release candidate)
+## Noise 2.0.0
 
-The redesign rebuilt the client around one design: chat that reads like Discord, a call stage that never crops a stream, and the owner tools a self-hosted server needs. The hillclimb planned it as three releases (v1.5 first impression, v1.6 Discord parity, v1.7 differentiators); all three ship together. The full plan and the record of each package live in two places:
-
-- [The UX hillclimb report](docs/ux-hillclimb/index.html#roadmap): findings, the roadmap with a "done when" check per item, and the feasibility gates.
-- [The work packages](docs/ux-hillclimb/IMPLEMENTATION.md#work-packages): what each package built, its reviews, and the owner's decisions that override the mockup.
+See the [release notes](docs/releases/v2.0.0.md) for what changed, the [design spec](docs/design-system/README.md) for the interface decisions and the [contribution guide](CONTRIBUTING.md) to propose an improvement.
 
 Status is per work package (WP). A ticked item is built and has passed review.
 
@@ -48,22 +45,24 @@ Status is per work package (WP). A ticked item is built and has passed review.
 - [x] Room previews and streaming v1 on by default on every host; set `NOISE_VOICE_PREVIEW=0` or `NOISE_STREAMING_V1=0` to turn one off
 - [x] Lower other apps while people talk, in the Windows app
 
-### Pre-stable release gate (RC18 → v2.0.0)
+### Stable release and 2.0.x follow-up
 
-Checks brought forward from post-2.0 and required before promoting stable `v2.0.0`:
+Every stable release requires [tag checks and gated promotion](docs/playtest.md#stable-latest-promotion-gate) of the verified image and downloads.
 
-- [ ] **Windows real-hardware pass**: install and upgrade RC17 to RC18 on Windows, verify tray-close and microphone state during an active call, switch game capture and audio sources mid-stream, exercise two remote streams plus self-share, and verify HDR and multi-monitor fullscreen where advertised
+- [x] Configure the protected GitHub production environment with the maintainer as required reviewer and deployments restricted to version tags.
+- [x] Rehearse RC18 → 2.0.0 → RC18 backup, restore and rollback on an isolated Compose stack. Verify owner login, role visibility, chat, attachments and two-way voice.
+
+Track field results after launch and ship fixes in 2.0.x. Include device and version details in [reports](docs/testing.md).
+
+- [ ] **Windows real-hardware pass**: install 2.0.0 and upgrade from RC18 on Windows, verify tray-close and microphone state during an active call, switch game capture and audio sources mid-stream, exercise two remote streams plus self-share, and verify HDR and multi-monitor fullscreen where advertised
 - [ ] **Phone real-device pass**: test the real on-screen keyboard, rotation, blocked microphone state and recovery on iPhone and Android
 - [ ] **Screen-reader verification**: have NVDA and VoiceOver users check channel chat logs (`role="log"` / `aria-live="polite"`) so changing channels or signing in does not repeat history
 - [ ] **Shaped-network media and Linux image pass**: exercise a Windows sender to native and browser viewers over shaped RTT links (20, 50, 80 and 120 ms) with periodic large keyframes and simultaneous voice, and run the full browser rooms suite against the rebuilt candidate Linux image
-- [ ] **Operator upgrade, restore and rollback rehearsal**: run an isolated 2.0 Compose stack alongside a pinned 1.x server, rehearse a populated RC17 → candidate backup, restore and rollback using `-p noise-rehearsal` and `noise-rehearsal:rollback` verifying owner login, role visibility, chat, attachments and voice after restart, and verify both the Windows 2.0 → 1.x uninstall/reinstall return path and the 1.x server checkout/restart return path
-- [x] Configure the GitHub `production` environment with the maintainer as required reviewer, self-approval allowed for a sole maintainer, deployment tags restricted to `v*` and `NOISE_PRODUCTION_GATE=enabled`.
-- [ ] Verify `.github/workflows/server-image.yml` tag immutability and `.github/workflows/promote-latest.yml` fail-closed behavior in GitHub Actions.
-- [ ] **Stable v2.0.0 artifacts and gated cutover**: generate and inspect `docs/releases/v2.0.0.json` and `docs/releases/v2.0.0.png`, align tag, image, setup links, MSI version, update manifest and package versions, confirm tag-push CI jobs pass on the exact tagged revision, publish the GitHub release with `--latest=false`, and obtain explicit operator approval via **Promote stable server image** before moving `ghcr.io/jmpijll/noise:latest` and GitHub `/releases/latest`
+- [ ] **Returning to 1.x** — test uninstalling and reinstalling the Windows app and restarting a separate pinned 1.x server with its original state.
 
-## Next
+## Features for 2.1 and later
 
-After v2.0.0, in no fixed order:
+These ideas have no fixed delivery order.
 
 - **Native iPhone calling and App Store distribution.** Test two-way speech in the installed web app on speaker, receiver and Bluetooth at 100% and 200%. Repeat with screen lock, app switching, Siri, incoming calls and route changes. Check for silent playback, clipping and microphone recovery after returning. Keep mute and Listen only intact. If background speech or routing remains unreliable, prototype a native call engine with [AVAudioSession](https://developer.apple.com/documentation/avfaudio/avaudiosession/category-swift.struct/playandrecord), audio background mode and [CallKit](https://developer.apple.com/documentation/CallKit). A web view alone still depends on WebKit audio lifecycle behaviour. [WebKit issue 291892](https://bugs.webkit.org/show_bug.cgi?id=291892) describes a resumption failure in installed web apps. Verify each supported iOS version on real hardware before promising background calls.
 

@@ -43,7 +43,9 @@ bash scripts/ci-relay-smoke.sh noise-server:ci
 
 The Windows job builds the release binaries, tests the native bridge and runs the full client suite. Pull request updates cancel superseded runs. Only successful branch pushes can save Rust dependency caches. Tags bypass them, and publishing builds the relay from the tagged checkout.
 
-## Before promoting a build
+## Release checks and field testing
+
+Before promotion, verify tag CI, the release downloads, server image digest and the [upgrade and rollback rehearsal](playtest.md#rehearse-upgrade-backup-restore-and-rollback). For 2.0.0, the following field checks continue after launch. Track fixes in 2.0.x.
 
 Record the commit, OS, browser or WebView version, device, steps and outcome. Keep invitations, tokens, private messages, addresses and identity backups out of reports. The separate public smoke workflow requires a dedicated test host and short-lived invite. Keep its credentials out of ordinary CI.
 

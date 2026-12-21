@@ -1,36 +1,12 @@
 {
-  "label": "VERSION   /   2.0.0",
-  "headline": "Your server. Your calls. Your Noise.",
+  "label": "STABLE   /   2.0.0",
+  "headline": "Game night on your own server",
   "cards": [
-    [
-      "GO LIVE",
-      "Change audio live",
-      "On Windows, switch app audio midstream, follow League back to the lobby and find more modded Minecraft games."
-    ],
-    [
-      "DIRECT MESSAGES",
-      "One inbox",
-      "Open the Noise mark for DMs. Agree on a shared server for new messages and keep both histories."
-    ],
-    [
-      "IDENTITY",
-      "Your Noise ID",
-      "Link servers by choice. Keep local nicknames and an encrypted ID backup."
-    ],
-    [
-      "VOICE",
-      "Hear the room",
-      "Pick from three cue styles. Get Windows alerts for invites and DMs."
-    ],
-    [
-      "WORKSPACE",
-      "One continuous theme",
-      "Colour flows across the workspace. Search messages, follow threads and hide stream activity in chat."
-    ],
-    [
-      "ON THE GO",
-      "Pick up the call",
-      "Remember a browser for seven days. Resume interrupted voice playback in the iPhone web app."
-    ]
+    ["STREAMING", "Two games, one call", "Watch two friends side by side. Pick the game you hear. Switch picture or sound while sharing."],
+    ["CHAT", "Find the conversation", "Follow a thread, search in context or open your inbox from the Noise mark."],
+    ["NOISE ID", "Link by choice", "Choose a shared server for DMs. Keep a nickname on each host."],
+    ["VOICE", "Listen or join in", "Preview a room, set each voice level and get Windows invites."],
+    ["APPEARANCE", "One continuous theme", "Choose from 13 themes or make your own. Motion pauses for video. Pick the sounds you hear over a game."],
+    ["PHONE", "Take the call with you", "Watch while you chat. Remember a browser for up to seven days and resume interrupted playback."]
   ]
 }

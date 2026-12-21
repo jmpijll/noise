@@ -60,7 +60,7 @@ async function open(label, who, { size = [1440, 900], scale = 1, desktop = null,
   await b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile: width < 500 });
   if (width < 500) await b.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
   await b.send('Page.addScriptToEvaluateOnNewDocument', { source: fakeClipboard });
-  if (desktop) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: desktopBridgeSource({ version: '2.0.0-rc.18', ...desktop }) });
+  if (desktop) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: desktopBridgeSource({ version: '2.0.0', ...desktop }) });
   if (notification) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: notification });
   if (init) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: init });
   await b.navigate(h.signInUrl(who));

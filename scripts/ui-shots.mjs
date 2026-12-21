@@ -60,7 +60,7 @@ async function chatInCall(app, { draft = '', hover = true } = {}) {
 }
 
 // Built-in themes from src/browser/themes.js, minus System (it resolves to one of these).
-export const THEMES = ['dark', 'light', 'nord', 'midnight', 'ember', 'lagoon', 'rose', 'contrast', 'paper'];
+export const THEMES = ['dark', 'light', 'nord', 'midnight', 'ember', 'lagoon', 'rose', 'contrast', 'paper', 'dusk', 'ocean', 'aurora', 'afterglow'];
 const APPEARANCE_KEY = 'noise.mockup.appearance.v1';
 
 export const STATES = [
