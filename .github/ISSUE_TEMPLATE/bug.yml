@@ -1,0 +1,37 @@
+name: Bug report
+description: Something went wrong while using Noise
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic examples. Remove invite links, account details, addresses and private messages. Report security issues privately.
+  - type: input
+    id: versions
+    attributes:
+      label: Client and server versions
+      placeholder: Windows 2.0.0, Docker host 2.0.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Device, OS and browser or app
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include how often this happens and whether it worked in an earlier version.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted screenshots or diagnostics
+      description: For calls and streams, add the number of people, codec and network conditions if known.

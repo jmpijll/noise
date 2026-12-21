@@ -1,0 +1,29 @@
+name: Contribution review
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: contribution-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  contribution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Run the target branch's policy. Never execute submitted code in this job.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/check-contribution.mjs
+          sparse-checkout-cone-mode: false
+      - name: Check release and design evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/${{ github.event.pull_request.number }}/files?per_page=100" > "$RUNNER_TEMP/files.json"
+          node scripts/check-contribution.mjs "$GITHUB_EVENT_PATH" "$RUNNER_TEMP/files.json"

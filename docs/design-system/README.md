@@ -2,7 +2,7 @@
 
 [Open the component library](index.html) directly in a browser. It loads the [client stylesheets](../../src/browser/index.html) in app order, with local fonts and synthetic examples. Change theme, use arrow keys to select a voice mode, try the example mic button or open the dialog and press Escape. Nothing connects to a server, requests a microphone or saves a preference.
 
-This is the working specification for shared web, installed web and Windows WebView2 surfaces. [Design tokens](../../src/browser/tokens.css) define the values. [Earlier mockups](../ux-hillclimb/spec-notes.md) document layout intent. When a deliberate decision changes, update the token, its examples and the applicable check together.
+This is the working specification for shared web, installed web and Windows WebView2 surfaces. [Design tokens](../../src/browser/tokens.css) define the values. Follow the [design review requirements](../../CONTRIBUTING.md#design-is-part-of-review) for every visible change. When a deliberate decision changes, update the token, its examples and the applicable check together.
 
 ## Rules across the client
 

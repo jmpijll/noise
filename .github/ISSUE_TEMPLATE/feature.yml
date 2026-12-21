@@ -1,0 +1,22 @@
+name: Feature idea
+description: Suggest an improvement for a future 2.x release
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Tell us who this helps and where the current experience gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would success look like?
+      description: Give one example we can test.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and design considerations
+      description: Mention existing controls, accessibility and phone support. Use synthetic data for visuals.
