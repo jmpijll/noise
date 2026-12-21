@@ -162,16 +162,10 @@ try {
 
   // ---- the valid card and every state at the three sizes
   const b = await open('states', 'desktop');
-  const referenceRows = {};
+  // The retired mockup is not distributed in the public checkout. Keep its
+  // measured first-arrival geometry here (13px type with a 1.45 line height).
+  const referenceRow = { height: 27, padding: '4px 0px', lineHeight: '18.85px' };
   const rowBox = `row => ({ height: row.offsetHeight, padding: getComputedStyle(row).padding, lineHeight: getComputedStyle(row).lineHeight })`;
-  await b.navigate(new URL('../../docs/ux-hillclimb/mockup.html?bare#invite', import.meta.url).href);
-  await b.evaluate("show('invite'); document.fonts.ready.then(() => true)");
-  for (const vp of Object.keys(VIEWPORTS)) {
-    await viewport(b, vp);
-    referenceRows[vp] = await b.evaluate(`(${rowBox})(document.querySelector('.ifirst .ev'))`);
-    // rc.8: an unboxed line (owner feedback), 4 px above and below.
-    check(referenceRows[vp].height === 27 && referenceRows[vp].padding === '4px 0px', vp + ': mockup row height and padding', referenceRows[vp]);
-  }
   await visit(b, link(valid));
   for (const vp of Object.keys(VIEWPORTS)) {
     await viewport(b, vp);
@@ -416,10 +410,14 @@ try {
       window.releaseJoin(); navigator.locks.request('noise-guest-join', () => true)`);
     const retained = await b.evaluate(`(async () => {
       const { hasPendingJoin } = await import('/client/invites.mjs');
-      return passwordSession === sessionStorage.getItem('noise.web.session.v1') && ${q('#user-name')}.textContent === 'Jamie'
-        && !localStorage.getItem('noise.web.guest.v1') && await hasPendingJoin(${JSON.stringify({ pin: h.pin, invite: invite.invite })});
+      return {
+        sameSession: passwordSession === sessionStorage.getItem('noise.web.session.v1'),
+        passwordAccount: ${q('#user-name')}.textContent === 'Jamie',
+        noPlaintext: !localStorage.getItem('noise.web.guest.v1'),
+        pending: await hasPendingJoin(${JSON.stringify({ pin: h.pin, invite: invite.invite })}),
+      };
     })()`);
-    check(retained, 'late guest answer keeps the password session and its guest secret remains pending');
+    check(Object.values(retained).every(Boolean), 'late guest answer keeps the password session and its guest secret remains pending', retained);
     await b.evaluate(`${q('#logout')}.click(); void 0`);
     await waitFor(b, 'password session signed out', `!${q('#entry')}.hidden && ${q('#panes')}.hidden`);
     await visit(b, link(invite.invite));
@@ -549,7 +547,7 @@ try {
     for (const vp of Object.keys(VIEWPORTS)) {
       await viewport(b, vp);
       const box = await b.evaluate(`(${rowBox})([...document.querySelectorAll('#feed .ev[data-kind=join]')].at(-1))`);
-      check(JSON.stringify(box) === JSON.stringify(referenceRows[vp]), vp + ': first-arrival row matches the mockup', { box, reference: referenceRows[vp] });
+      check(JSON.stringify(box) === JSON.stringify(referenceRow), vp + ': first-arrival row matches the mockup', { box, reference: referenceRow });
       if (vp !== 'phone') await capture(b, 'first-arrival', vp);
     }
     await viewport(b, 'desktop');

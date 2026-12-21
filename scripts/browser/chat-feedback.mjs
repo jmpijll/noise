@@ -45,10 +45,14 @@ async function rightClick(b, x, y) {
 }
 // Measured once the scroll has settled (the feed may draw rows above it and
 // shift it).
-const center = (b, js) => b.evaluate(`(async () => { const find = () => ${js}; find().scrollIntoView({ block: 'center' });
+const center = (b, js) => b.evaluate(`(async () => { const find = () => ${js}; find().scrollIntoView({ block: 'center', behavior: 'instant' });
   const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
   let last = '';
   for (let i = 0; i < 20; i++) { await frame(); const r = find().getBoundingClientRect(); const now = r.left + ',' + r.top; if (now === last) break; last = now; }
+  const target = find();
+  await target.decode?.().catch(() => {});
+  target.scrollIntoView({ block: 'center', behavior: 'instant' });
+  await frame();
   const r = find().getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
 const post = (text, where = '#feed') => `[...document.querySelectorAll(${JSON.stringify(where + ' .post')})].find((p) => p.textContent.includes(${JSON.stringify(text)}))`;
 const isOpen = (id) => `${q('#' + id)}.matches(':popover-open')`;
@@ -64,13 +68,14 @@ const GIF = 'R0lGODlhBAADAPAAAP8AAP///yH5BAAAAAAALAAAAAAEAAMAAAIDhI9WADs=';
 // GET, or download_chunk from an older path) counted per file, and held back
 // or failed while a check asks for it.
 function intercept(b) {
-  const state = { chunks: new Map(), mode: 'pass', delay: 1500 };
+  const state = { chunks: new Map(), previews: [], mode: 'pass', delay: 1500 };
   b.ws.addEventListener('message', (event) => {
     let m;
     try { m = JSON.parse(typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8')); } catch { return; }
     if (m.method !== 'Fetch.requestPaused') return;
     const { requestId, request } = m.params;
-    if (request.url.startsWith('https://x.test/')) {
+    if (request.url.startsWith('https://x.test/') || request.url.startsWith('https://i.ytimg.com/')) {
+      state.previews.push({ url: request.url, referer: request.headers.Referer });
       b.send('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'image/gif' }], body: GIF }).catch(() => {});
       return;
     }
@@ -85,7 +90,7 @@ function intercept(b) {
     } else if (state.mode === 'delay') setTimeout(() => b.send('Fetch.continueRequest', { requestId }).catch(() => {}), state.delay);
     else b.send('Fetch.continueRequest', { requestId }).catch(() => {});
   });
-  return b.send('Fetch.enable', { patterns: [{ urlPattern: 'https://x.test/*', requestStage: 'Request' }, { urlPattern: '*/api/v1/request*', requestStage: 'Request' }, { urlPattern: '*/api/v1/attachments/*', requestStage: 'Request' }] }).then(() => state);
+  return b.send('Fetch.enable', { patterns: [{ urlPattern: 'https://x.test/*', requestStage: 'Request' }, { urlPattern: 'https://i.ytimg.com/*', requestStage: 'Request' }, { urlPattern: '*/api/v1/request*', requestStage: 'Request' }, { urlPattern: '*/api/v1/attachments/*', requestStage: 'Request' }] }).then(() => state);
 }
 async function open(h, label, before = null) {
   const b = await launchBrowser({ label, disableGpu: true });
@@ -217,6 +222,26 @@ try {
   await waitFor(b, 'GIF thread pane', `!${q('#thread-pane')}.hidden && ${q('#thread-list')}.querySelectorAll('.post').length === 1`);
   await waitFor(b, 'reply embed', `!!${q('#thread-list')}.querySelector('.post img.inline-media-preview')`);
   const gifPane = await b.evaluate(`({ title: ${q('#thread-title')}.textContent, thumb: !!${q('#thread-title')}.querySelector('img.title-thumb'), raw: ${q('#thread-pane')}.textContent.includes('https://x.test/reply.gif') })`);
+  const previews = q('#chat-external-previews');
+  check('W119. previews start on without a prompt', await b.evaluate(`${previews}.checked && !!document.querySelector('#feed img.inline-media-preview')`));
+  await b.evaluate(`${previews}.click()`);
+  await waitFor(b, 'links in place of external images', `!!document.querySelector('#thread-list a[href="https://x.test/reply.gif"]') && !!document.querySelector('#feed a[href="https://x.test/party.gif"]')`);
+  check('W119. disabling previews preserves uploads and removes external thumbnails', await b.evaluate(`
+    !document.querySelector('#thread-title img.title-thumb, #thread-pane img.inline-media-preview, #feed img.inline-media-preview') &&
+    !!${media}?.querySelector('img.post-image') && localStorage.getItem('noise.chat.external-previews.v1') === 'off'`));
+  const probeLinks = 'https://x.test/opt-out.png https://youtu.be/abcd1234XYZ';
+  await send('theo', probeLinks);
+  const linked = post('opt-out.png');
+  await waitFor(b, 'new links while off', `${linked}?.querySelectorAll('a[href]').length === 2`);
+  await b.evaluate(`${linked}.scrollIntoView({ block: 'center', behavior: 'instant' })`);
+  await wait(250);
+  const probes = () => A.net.previews.filter(({ url }) => /opt-out\.png|abcd1234XYZ/.test(url));
+  check('W119. new external links cause no preview requests while disabled', !probes().length && await b.evaluate(`!${linked}.querySelector('img.inline-media-preview, .link-embed-card')`));
+  await b.evaluate(`${previews}.click()`);
+  await waitFor(b, 'automatic previews restored', `!!document.querySelector('#thread-title img.title-thumb') && !!document.querySelector('#thread-list img.inline-media-preview') && !!${linked}?.querySelector('.link-embed-card img')`);
+  await b.evaluate(`${linked}.scrollIntoView({ block: 'center', behavior: 'instant' })`);
+  await waitFor(b, 'both previews loaded', `[...${linked}.querySelectorAll('img.inline-media-preview, .link-embed-card img')].filter(i => i.naturalWidth).length === 2`);
+  check('W119. automatic image and video previews send no referrer', new Set(probes().map(p => p.url)).size === 2 && probes().every(p => !p.referer));
   check('4. a GIF thread: the pane says "GIF" with a thumbnail; the GIF reply shows as an image, not a link', gifPane.title === 'GIF' && gifPane.thumb && !gifPane.raw, JSON.stringify(gifPane));
   await b.evaluate(`${q('#feed')}.querySelector('.thr[data-root="${linkRoot.seq}"]').click()`);
   await waitFor(b, 'link thread pane', `${q('#thread-title')}.textContent === 'Link to x.test'`).then(() => check('4. a link thread: "Link to x.test"', true), (e) => check('4. a link thread: "Link to x.test"', false, e.message));
@@ -479,6 +504,8 @@ try {
   const inGeneral = `${q('#channels')}.querySelector('button[data-id="${ch.general}"]').getAttribute('aria-current') === 'page'`;
   const connected = "document.querySelector('#voice-dock')?.textContent.includes('Voice connected')";
   await slashRun('/join Squad up');
+  await waitFor(b, 'join choice', "!!document.querySelector('.join-prompt [data-action=confirm-voice]')");
+  await b.evaluate("document.querySelector('.join-prompt [data-action=confirm-voice]').click()");
   const joined = await settles(b, connected, 30000);
   check('8. /join from a text channel joins the room', joined, await said());
   if (joined) {

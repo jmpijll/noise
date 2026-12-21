@@ -386,7 +386,7 @@ const YOUTUBE_RE = /^https:\/\/(?:www\.|m\.)?(?:youtube\.com\/watch\?[^\s]*v=([A
  * are the links outside spoilers, the only ones anything may index.
  * `revealed` ({ has(g), add(g) }) remembers which spoilers were revealed.
  */
-export function renderRichBody(text, { emojiCache, myName, names = [], onFavoriteGif, onPreviewImage, onCopy, icon, revealed = null } = {}) {
+export function renderRichBody(text, { emojiCache, myName, names = [], onFavoriteGif, onPreviewImage, onCopy, icon, revealed = null, previewsEnabled = true } = {}) {
   const fragment = document.createDocumentFragment();
   const blocks = parseMarkdown(text, { names: myName && !names.includes(myName) ? [...names, myName] : names });
   const me = (myName || '').toLowerCase();
@@ -408,7 +408,7 @@ export function renderRichBody(text, { emojiCache, myName, names = [], onFavorit
   const previews = [];
   const seen = new Set();
   const shown = visibleLinks(blocks);
-  for (const url of shown) {
+  for (const url of previewsEnabled ? shown : []) {
     if (previews.length >= 3 || seen.has(url) || !url.startsWith('https://')) continue;
     seen.add(url);
     if (IMAGE_URL_RE.test(new URL(url).pathname)) previews.push(imagePreview(url, { onFavoriteGif, onPreviewImage }));
@@ -433,10 +433,10 @@ function imagePreview(url, { onFavoriteGif, onPreviewImage }) {
   const wrap = document.createElement('div');
   wrap.className = 'inline-media-wrap';
   const img = document.createElement('img');
-  img.src = url;
   img.alt = 'Embedded media';
   img.loading = 'lazy';
   img.referrerPolicy = 'no-referrer';
+  img.src = url;
   img.className = 'inline-media-preview' + (onPreviewImage ? ' is-zoomable' : '');
   img.onerror = () => (wrap.fallback ? wrap.replaceWith(wrap.fallback()) : wrap.remove());
   if (onPreviewImage) {
@@ -474,10 +474,10 @@ function youtubeCard(url, vid) {
   card.rel = 'noopener noreferrer nofollow';
   card.className = 'link-embed-card';
   const thumb = document.createElement('img');
-  thumb.src = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
   thumb.alt = 'YouTube preview';
   thumb.loading = 'lazy';
   thumb.referrerPolicy = 'no-referrer';
+  thumb.src = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
   thumb.onerror = () => thumb.remove();
   const meta = document.createElement('div');
   meta.className = 'link-embed-meta';

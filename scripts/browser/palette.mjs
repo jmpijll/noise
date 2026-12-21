@@ -147,7 +147,9 @@ try {
   assert.ok(list.some((r) => r.type === 'action' && r.name === 'Deafen' && r.group === 'Actions'), 'actions are matched apart');
   await search(b, 'xqzv');
   assert.equal(await b.evaluate(q('#palette-empty') + '.textContent'), 'Nothing matches “xqzv” on this server.');
-  assert.equal(await enterText(b), 'nothing to open');
+  assert.equal(await b.evaluate("document.querySelector('#palette-enter') === null"), true, 'no Enter action when nothing matches');
+  await press(b, 'Enter');
+  assert.equal(await b.evaluate("document.querySelector('#palette').open"), true, 'empty Enter leaves search open');
   ok('fuzzy ranking: prefix, subsequence, channels before actions, no match');
 
   // ------------------------------------------------ duplicate names

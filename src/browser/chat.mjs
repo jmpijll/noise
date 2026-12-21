@@ -1287,6 +1287,25 @@ export function emojiSearch(rows, terms) {
 // these helpers order them and say what the sidebar and rail show.
 
 export const READ_COUNTERS = ['version', 'latest_seq', 'change_seq'];
+const READ_COUNT_CAP = 100;
+
+/** Event kinds excluded from unread counts, read markers, and NEW dividers
+ *  (matching the host's `counted_kind!` in src/history/read_state.rs):
+ *  member arrivals, legacy voice join/leave rows, and stream activity rows
+ *  (`live` / `stream_end`) even when stream activity is shown in chat. */
+export const ACTIVITY_ROW_KINDS = new Set(['join', 'voice_join', 'voice_leave', 'live', 'stream_end']);
+
+/** True when `m` is an activity/system row that never carries unread counts
+ *  or the NEW divider. */
+export function isActivityRow(m) {
+  return !!m?.kind && ACTIVITY_ROW_KINDS.has(m.kind);
+}
+
+/** True when `m` is a row from someone else that can count as unread and
+ *  carry the NEW divider. */
+export function isUnreadRow(m, me) {
+  return !!m && m.author_id !== me && !isActivityRow(m);
+}
 
 /** A well-formed read state from the host, or null. */
 export function readState(s) {
@@ -1331,14 +1350,39 @@ export function arrival(held, next, notified = null) {
   // reply's seq can sit below a feed read past it.
   const threadMention = seqOf(next, 'last_thread_mention_seq');
   const mark = Math.max(seen, other, mention, threadMention);
-  const past = Math.max(seen, next?.last_read_seq ?? 0);
+  const readSeq = seqOf(next, 'last_read_seq');
+  const past = Math.max(seen, readSeq);
   const view = unreadView(next);
   if (view.muted) return { kind: null, notified: mark };
   if (view.level !== 'nothing' && (mention > past || threadMention > seen)) return { kind: 'mention', notified: mark };
-  // The invite itself rings. Advance only through its actual DM sequence so
-  // a reply sent immediately afterwards can still notify.
-  if (next?.last_other_is_voice_invite === true) return { kind: null, notified: mark };
-  if (view.level === 'all' && other > past) return { kind: 'message', notified: mark };
+  if (view.level === 'all' && other > past) {
+    // The invite itself rings via voice_invite. Stay quiet only when this
+    // arrival is solely that invite row — if another unread message arrived
+    // alongside it before the invite, notify instead of advancing silently
+    // past both.
+    if (next?.last_other_is_voice_invite === true) {
+      const nextUnread = Number.isSafeInteger(next.unread) ? next.unread : null;
+      const heldUnread = Number.isSafeInteger(held?.unread) ? held.unread : null;
+      let inviteOnly = other - past === 1;
+      if (!inviteOnly && nextUnread != null) {
+        if (nextUnread <= 1) {
+          inviteOnly = true;
+        } else if (seen <= readSeq) {
+          inviteOnly = false;
+        } else if (
+          heldUnread != null &&
+          seqOf(held, 'last_read_seq') === readSeq &&
+          heldUnread < READ_COUNT_CAP &&
+          nextUnread < READ_COUNT_CAP &&
+          seen >= seqOf(held, 'last_other_seq')
+        ) {
+          inviteOnly = nextUnread - heldUnread <= 1;
+        }
+      }
+      if (inviteOnly) return { kind: null, notified: mark };
+    }
+    return { kind: 'message', notified: mark };
+  }
   return { kind: null, notified: mark };
 }
 

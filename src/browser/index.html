@@ -781,6 +781,10 @@
           <div><b id="motion-name">Animations</b><small id="motion-hint">Subtle theme movement, transitions and animated avatars. Your device’s reduced motion setting takes priority.</small></div>
           <input id="motion-on" type="checkbox" class="sw" role="switch" aria-labelledby="motion-name" aria-describedby="motion-hint scope-appearance">
         </div>
+        <div class="row" data-row="external-previews">
+          <div><b id="sr-external-previews">External previews</b><small id="sd-external-previews">Load linked images, GIFs and video thumbnails automatically. Other sites can see your IP address. Uploaded files still appear when this is off.</small></div>
+          <input id="chat-external-previews" type="checkbox" class="sw" role="switch" checked aria-labelledby="sr-external-previews" aria-describedby="sd-external-previews scope-appearance">
+        </div>
         <div class="row" data-row="stream-activity">
           <div><b id="sr-live-rows">Stream activity in chat</b><small id="sd-live-rows">Show “went live” and “was live” lines for voice channel streams. Messages always show.</small></div>
           <input id="chat-live-rows" type="checkbox" class="sw" role="switch" aria-labelledby="sr-live-rows" aria-describedby="sd-live-rows scope-appearance">
@@ -1018,7 +1022,7 @@
   <dialog id="invite-editor" aria-labelledby="invite-heading"><h2 id="invite-heading">Invite a friend</h2>
     <form id="invite-form">
       <label>Expires on<input type="datetime-local" id="invite-expiry" required></label>
-      <label>Number of uses<input type="number" id="invite-uses" min="1" step="1" placeholder="Unlimited" value="1"></label>
+      <label>Number of uses<input type="number" id="invite-uses" min="1" max="10000" step="1" placeholder="Unlimited" value="1"></label>
       <label id="share-link-field" hidden>Invitation link<input id="share-link" readonly></label>
       <p id="invite-status" role="status"></p>
       <div class="dialog-actions"><button type="button" id="close-invite">Close</button><button id="make-invite">Create link</button><button type="button" hidden id="copy-invite">Copy link</button></div>

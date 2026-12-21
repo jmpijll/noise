@@ -187,13 +187,16 @@ class FakeNode {
   showModal() { this.open = true; }
   close() { this.open = false; const l = this.listeners.close || []; this.listeners.close = []; for (const f of l) f(); }
   all() { return [this, ...this.children.flatMap((c) => c.all())]; }
+  contains(n) { return this.all().includes(n); }
+  querySelectorAll(sel) { const tags = sel.split(',').map((t) => t.trim().toUpperCase()); return this.all().filter((n) => n !== this && tags.includes(n.tagName)); }
 }
 function dom() {
   const byId = new Map();
   for (const id of ['dm-route', 'noise-id-card']) byId.set(id, Object.assign(new FakeNode('div'), { id, hidden: true }));
   const body = new FakeNode('body');
   body.append = (...n) => { for (const x of n) if (x.id) byId.set(x.id, x); };
-  globalThis.document = { createElement: (t) => new FakeNode(t), createTextNode: (t) => Object.assign(new FakeNode('#text'), { _text: t }), body, get activeElement() { return FakeNode.focused || null; } };
+  FakeNode.focused = null;
+  globalThis.document = { createElement: (t) => new FakeNode(t), createTextNode: (t) => Object.assign(new FakeNode('#text'), { _text: t }), body, get activeElement() { return FakeNode.focused?.isConnected === false ? body : FakeNode.focused || body; } };
   globalThis.Option = class extends FakeNode { constructor(text, value) { super('option'); this._text = text; this.value = value; } };
   return { $: (id) => byId.get(id) || null, element: (tag, text, cls) => Object.assign(new FakeNode(tag), { _text: text ?? '', className: cls || '' }) };
 }
@@ -207,7 +210,7 @@ const press = async (root, label) => {
 const settle = () => new Promise((r) => setTimeout(r, 5));
 
 // One page: a person on one server, in the browser or in Noise for Windows.
-function page(host, who, { signer = null, servers = [], answers = [] } = {}) {
+function page(host, who, { signer = null, servers = [], answers = [], dms = null, failing = null } = {}) {
   const store = new Map();
   globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
   const clipboard = [];
@@ -217,17 +220,21 @@ function page(host, who, { signer = null, servers = [], answers = [] } = {}) {
   globalThis.location = { origin: host.origin };
   const { $, element } = dom();
   const said = [];
-  let changes = 0, selected = null, inbox = 0;
+  let changes = 0, selected = null, inbox = 0, cards = 0;
   const dm = { channel_id: host.channel, isDm: true, name: 'Pat', peer_id: host.peer === who ? host.me : host.peer };
+  const composer = Object.assign(new FakeNode('textarea'), { id: 'message' });
+  const call = host.as(who);
   const x = createCrossDm({
-    $, element, host: host.as(who), me: () => ({ member_id: who, display_name: 'Sam' }), features: () => ['cross_server_dms'],
+    $, element, host: (cmd) => failing?.has(cmd.op) ? Promise.reject(new Error(failing.get?.(cmd.op) || 'offline')) : call(cmd), restFocus: () => composer, me: () => ({ member_id: who, display_name: 'Sam' }), features: () => ['cross_server_dms'],
     serverName: () => host.name || 'Alpha', status: (t) => said.push(t), changed: () => changes++, locked: () => false,
     select: (id) => { if (id !== host.channel) return false; selected = id; return true; }, openInbox: () => inbox++,
+    dmWith: (memberId) => (dms || [dm]).find((d) => d.peer_id === memberId) || null, profileChanged: () => cards++,
   });
   // Dialog answers, in order (a pasted route, or true to confirm).
   const realAsk = $;
   void realAsk;
-  return { x, $, dm, said, clipboard, opened, store, get changes() { return changes; }, get selected() { return selected; }, get inbox() { return inbox; },
+  return { x, $, dm, said, composer, clipboard, opened, store, get changes() { return changes; }, get selected() { return selected; }, get inbox() { return inbox; }, get cards() { return cards; },
+    question() { const d = $('dm-route-dialog'); return d?.open ? d.textContent : null; },
     async answer(value) {
       await settle();
       const d = $('dm-route-dialog');
@@ -372,6 +379,12 @@ test('two servers: link on both, agree on Alpha as home, copy the route to Bravo
   assert.equal(buttons(b.$('dm-route')).some((n) => n.textContent === 'Make this home…'), false, 'no signing without the signer');
   const pasting = press(b.$('dm-route'), 'Paste route…');
   await b.answer(copied);
+  // Where it leads and whose agreement it is, before anything changes.
+  assert.match(b.question(), /Continue on another server\?/);
+  assert.match(b.question(), new RegExp(shortPin(alpha.pin)));
+  assert.match(b.question(), new RegExp(shortNoiseId(sam.fp) + '.*' + shortNoiseId(pat.fp)));
+  assert.equal(bravo.calls.filter((c) => c.op === 'apply_route').length, 0, 'nothing applied before the second answer');
+  await b.answer(true);
   await pasting;
   assert.equal(bravo.route.canonical_server_pin, alpha.pin);
   assert.match(b.$('dm-route').textContent, /Earlier conversation/);
@@ -382,9 +395,43 @@ test('two servers: link on both, agree on Alpha as home, copy the route to Bravo
   // Which server is home: only from this device's own list, and only on a click.
   assert.equal(b.opened.length, 0);
   const pick = b.$('dm-route').all().find((n) => n.tagName === 'SELECT');
-  pick.value = 'https://alpha.example';
+  // Picking asks first, naming the key; cancelled, nothing is kept.
+  const use = () => buttons(b.$('dm-route')).find((n) => n.textContent === 'Use server…');
+  assert.equal(use().disabled, true, 'nothing chosen yet');
+  // Arrow keys on a closed select commit each step: a change asks nothing.
+  pick.value = 'https://other.example';
   pick.onchange();
+  await settle();
+  assert.equal(b.question(), null, 'a change alone opens no question');
+  assert.equal(use().disabled, false);
+  const picking = use().onclick(use());
+  await settle();
+  assert.match(b.question(), /Open Other as home\?/);
+  assert.match(b.question(), new RegExp(shortPin(alpha.pin)));
+  assert.equal(b.store.get('noise.dmHomes.v1'), undefined, 'not remembered before confirming');
+  await b.answer(false);
+  await picking;
+  assert.equal(b.store.get('noise.dmHomes.v1'), undefined);
+  assert.equal(b.opened.length, 0);
+  // A wrong choice can be corrected: confirm Other, then Change server….
+  pick.value = 'https://other.example';
+  pick.onchange();
+  const wrong = use().onclick(use());
+  await b.answer(true);
+  await wrong;
+  assert.equal(b.x.inboxContext(b.dm, 'Bravo'), 'Earlier · continues on Other');
+  assert.equal(b.opened.length, 1, 'confirming opens it, where the key is checked');
+  await press(b.$('dm-route'), 'Change server…');
+  assert.equal(b.x.inboxContext(b.dm, 'Bravo'), 'Earlier · read-only');
+  const again = b.$('dm-route').all().find((n) => n.tagName === 'SELECT');
+  assert.equal(document.activeElement, again, 'focus moves to the server choice');
+  again.value = 'https://alpha.example';
+  again.onchange();
+  const right = use().onclick(use());
+  await b.answer(true);
+  await right;
   assert.equal(b.x.inboxContext(b.dm, 'Bravo'), 'Earlier · continues on Alpha');
+  b.opened.length = 0;
   await press(b.$('dm-route'), 'Open home');
   const digest = await homeDigest(alpha.route);
   assert.deepEqual(b.opened, [['https://alpha.example', '#dm-home=' + alpha.pin + '.10.' + digest]]);
@@ -435,11 +482,19 @@ test('the home opens only for the agreement the earlier conversation named', asy
   assert.equal(alpha.route.epoch, 2);
   const stale = page(alpha, 2);
   stale.x.arrive(alpha.pin, 10, first);
-  await stale.x.load(); await settle();
+  // load starts an asynchronous route read and digest. Wait for navigation
+  // to finish so a slow machine cannot make a rejected address pass early.
+  async function resolve(page) {
+    await page.x.load();
+    const deadline = Date.now() + 2000;
+    while (page.selected === null && !page.inbox && Date.now() < deadline) await settle();
+  }
+  await resolve(stale);
+  assert.equal(stale.inbox, 1);
   assert.equal(stale.selected, null);
   const fresh = page(alpha, 2);
   fresh.x.arrive(alpha.pin, 10, await homeDigest(alpha.route));
-  await fresh.x.load(); await settle();
+  await resolve(fresh);
   assert.equal(fresh.selected, 10);
   // Malformed addresses are ignored outright.
   const bad = page(alpha, 2);
@@ -678,6 +733,8 @@ test('a redirected send is read again, and a cancelled signature says nothing', 
   await a.x.load();
   await press(a.$('noise-id-card'), 'Link Noise ID…');
   assert.equal(a.said.length, 0, 'Cancelled is silent');
+  assert.equal(buttons(a.$('noise-id-card')).find(n => n.textContent === 'Link Noise ID…').disabled,
+    false, 'a cancelled signature can be retried without reopening the card');
   assert.equal(alpha.ids.has(2), false);
   assert.equal(a.x.sendRefused(10, new HostError('forbidden')), false);
   assert.equal(a.x.sendRefused(10, new HostError('conflict:dm_redirected')), true);
@@ -799,4 +856,128 @@ test('propose guards safe integer overflow and rejects out-of-range signer epoch
   await press(a.$('dm-route'), 'Make this home…');
   assert.equal(alpha.proposal, null);
   assert.match(a.said.at(-1), /cannot create another home route/);
+});
+
+// ------------------------------------------------------------ review fixes (medium DM findings)
+test('a refresh keeps keyboard focus on the same control, and a finished action keeps it in the bar', async () => {
+  const { sam, pat, alpha } = world();
+  await patLinks(alpha, pat);
+  const a = page(alpha, 2, { signer: fakeSigner(sam, alpha) });
+  await a.x.load();
+  await press(a.$('noise-id-card'), 'Link Noise ID…');
+  await a.x.show(a.dm);
+  const before = buttons(a.$('dm-route')).find((n) => n.textContent === 'Paste route…');
+  before.focus();
+  // Unchanged: nothing is drawn again.
+  a.x.render();
+  await a.x.load({ force: true });
+  assert.equal(buttons(a.$('dm-route')).find((n) => n.textContent === 'Paste route…'), before, 'the same node stays');
+  assert.equal(document.activeElement, before);
+  // Changed under focus (Pat suggests): focus stays in the bar.
+  await patProposes(alpha, pat);
+  a.x.event({ kind: 'dm_route', channel_id: 10 });
+  await settle(); await settle();
+  assert.match(a.$('dm-route').textContent, /suggests/);
+  assert.ok(a.$('dm-route').contains(document.activeElement), 'focus moved to a control in the bar, not the page');
+  // An action that replaces its own button: focus lands in the bar again.
+  const agree = buttons(a.$('dm-route')).find((n) => n.textContent === 'Agree…');
+  agree.focus();
+  await agree.onclick(agree);
+  await settle();
+  assert.match(a.$('dm-route').textContent, /Home conversation/);
+  assert.ok(a.$('dm-route').contains(document.activeElement));
+  // The Settings card too.
+  const unlink = buttons(a.$('noise-id-card')).find((n) => n.textContent === 'Unlink');
+  unlink.focus();
+  await a.x.load({ force: true });
+  assert.equal(document.activeElement, unlink, 'the card is not redrawn when nothing changed');
+});
+
+test('a contact’s Noise ID shows on their card without opening the DM this session', async () => {
+  const { sam, pat, alpha } = world();
+  await patLinks(alpha, pat);
+  const a = page(alpha, 2, { signer: fakeSigner(sam, alpha) });
+  await a.x.load();
+  assert.equal(a.x.memberSection(3), null, 'not known yet: asked for');
+  await settle();
+  assert.equal(a.cards, 1, 'the open card is told');
+  assert.match(a.x.memberSection(3).textContent, new RegExp(shortNoiseId(pat.fp)));
+  assert.equal(alpha.calls.filter((c) => c.op === 'peer_identity').length, 1, 'asked once');
+  a.x.memberSection(3);
+  assert.equal(alpha.calls.filter((c) => c.op === 'peer_identity').length, 1);
+  // Someone without a DM here: nothing asked.
+  assert.equal(a.x.memberSection(99), null);
+  await settle();
+  assert.equal(alpha.calls.filter((c) => c.op === 'peer_identity').length, 1);
+  // Not qualified (W118): asked, nothing shown, not asked again.
+  const { alpha: other } = world();
+  other.exchanged = false;
+  await patLinks(other, pat);
+  const o = page(other, 2);
+  await o.x.load();
+  o.x.memberSection(3);
+  await settle();
+  assert.equal(o.x.memberSection(3), null);
+  assert.equal(o.cards, 0);
+  assert.equal(other.calls.filter((c) => c.op === 'peer_identity').length, 1);
+});
+
+test('a route whose keys are not these two people’s is refused before it is shown', () => {
+  const route = { pair_id: 'd'.repeat(64), key_lo: 'A'.repeat(43), key_hi: 'B'.repeat(43), canonical_server_pin: 'a'.repeat(64), canonical_channel_id: 10, epoch: 1, sig_lo: 'C'.repeat(86), sig_hi: 'D'.repeat(86) };
+  const ctx = { pairId: 'd'.repeat(64), ownPin: 'b'.repeat(64), channelId: 42, lastEpoch: 0 };
+  assert.equal(checkRoute(route, { ...ctx, keys: ['B'.repeat(43), 'A'.repeat(43)] }), null);
+  assert.match(checkRoute(route, { ...ctx, keys: ['A'.repeat(43), 'E'.repeat(43)] }), /different conversation/);
+});
+
+test('a failed read keeps the bar but offers nothing that writes and shows no held ID; a reply drops it', async () => {
+  const { sam, pat, alpha } = world();
+  await patLinks(alpha, pat);
+  const failing = new Set();
+  const a = page(alpha, 2, { signer: fakeSigner(sam, alpha), failing });
+  await a.x.load();
+  await press(a.$('noise-id-card'), 'Link Noise ID…');
+  await a.x.show(a.dm);
+  assert.match(a.x.memberSection(3).textContent, new RegExp(shortNoiseId(pat.fp)));
+  const paste = buttons(a.$('dm-route')).find((n) => n.textContent === 'Paste route…');
+  paste.focus();
+  // Offline for a moment: same bar and focus, actions off, no ID shown.
+  failing.add('get_route'); failing.add('peer_identity');
+  await a.x.show(a.dm);
+  await settle();
+  assert.equal(a.$('dm-route').hidden, false, 'the bar stays');
+  assert.match(a.$('dm-route').textContent, /Choose one home conversation/);
+  assert.match(a.$('dm-route').textContent, /Couldn’t check/);
+  assert.ok(buttons(a.$('dm-route')).every((n) => n.disabled), 'nothing that signs or writes');
+  assert.equal(a.x.memberSection(3), null, 'no held Noise ID while unsure');
+  assert.equal(a.x.memberSig(3), '');
+  const before = alpha.calls.length;
+  await buttons(a.$('dm-route')).find((n) => n.textContent === 'Make this home…').onclick();
+  assert.equal(alpha.calls.length, before, 'refused without asking the host');
+  assert.equal(document.activeElement, a.composer, 'focus on a surviving control, not the page');
+  // Back, and Pat has unlinked meanwhile: the reply replaces the held ID.
+  failing.clear();
+  await alpha.as(3)({ op: 'unbind_identity' });
+  await a.x.show(a.dm);
+  await settle();
+  assert.equal(a.x.memberSection(3), null);
+  assert.equal(a.x.memberSig(3), '');
+  assert.equal(a.$('dm-route').hidden, true, 'nothing left to offer');
+});
+
+test('a removed DM (the host answers not_found) drops what was held', async () => {
+  const { sam, pat, alpha } = world();
+  await patLinks(alpha, pat);
+  const failing = new Map();
+  const a = page(alpha, 2, { signer: fakeSigner(sam, alpha), failing });
+  await a.x.load();
+  await press(a.$('noise-id-card'), 'Link Noise ID…');
+  await a.x.show(a.dm);
+  assert.ok(a.x.memberSection(3));
+  buttons(a.$('dm-route'))[0].focus();
+  failing.set('get_route', 'not_found').set('peer_identity', 'not_found');
+  await a.x.show(a.dm);
+  await settle();
+  assert.equal(a.x.memberSection(3), null);
+  assert.equal(a.$('dm-route').hidden, true);
+  assert.equal(document.activeElement, a.composer, 'focus moved to the composer when the bar went');
 });

@@ -11,13 +11,19 @@
 // offline so they are never retained on disk.
 
 export const REMEMBER_SESSION_MS = 7 * 24 * 60 * 60 * 1000;
-export const EXPIRED_SESSION_MESSAGE = 'Your 7-day sign-in on this browser ended. Sign in again.';
+const expiredLead = globalThis.window?.__noiseDesktop
+  ? 'Your 7-day sign-in on this PC ended'
+  : 'Your 7-day sign-in on this browser ended';
+export const EXPIRED_SESSION_MESSAGE = `${expiredLead}. Sign in again.`;
 
 const DEVICE_SESSION_DB = 'noise-device-session-v1';
 const DEVICE_SESSION_STORE = 'session';
 const DEVICE_SESSION_KEY = 'current';
+const GUEST_SESSION_KEY = 'guest';
+const PENDING_JOIN_PREFIX = 'pending-join:';
 const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000;
 const PIN_HEX = /^[a-f0-9]{64}$/i;
+const GUEST_KINDS = new Set(['guest', 'pending-join']);
 
 export function isRememberedWindowValid(
   createdAt,
@@ -254,9 +260,216 @@ export async function forgetRememberedSession(token = null, { cryptoApi = global
   }, idb);
 }
 
+function guestCredentialAad(kind, origin, pin, digest) {
+  return new TextEncoder().encode(JSON.stringify({ v: 1, kind, origin, pin, digest }));
+}
+
+function pendingJoinKey(pin, digest) {
+  return `${PENDING_JOIN_PREFIX}${pin.toLowerCase()}:${digest}`;
+}
+
+export async function sealGuestCredential(
+  {
+    token,
+    pin,
+    digest = '',
+    kind = 'guest',
+    origin = globalThis.location?.origin || '',
+  },
+  cryptoApi = globalThis.crypto,
+) {
+  if (typeof token !== 'string' || !token) throw Error('Invalid guest token.');
+  if (typeof pin !== 'string' || !PIN_HEX.test(pin)) throw Error('Invalid server pin.');
+  if (typeof digest !== 'string') throw Error('Invalid invite digest.');
+  if (!GUEST_KINDS.has(kind)) throw Error('Invalid guest credential kind.');
+  if (!origin || !cryptoApi?.subtle) throw Error('Secure session storage is unavailable.');
+  const normPin = pin.toLowerCase();
+  const key = await cryptoApi.subtle.generateKey(
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+  const iv = cryptoApi.getRandomValues(new Uint8Array(12));
+  const plaintext = new TextEncoder().encode(
+    JSON.stringify({ token, pin: normPin, digest }),
+  );
+  const encrypted = await cryptoApi.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: guestCredentialAad(kind, origin, normPin, digest) },
+    key,
+    plaintext,
+  );
+  return {
+    v: 1,
+    kind,
+    key,
+    iv,
+    ciphertext: new Uint8Array(encrypted),
+    tokenHash: await tokenDigestHex(token, cryptoApi),
+    pin: normPin,
+    digest,
+  };
+}
+
+export async function openGuestCredentialRecord(
+  record,
+  {
+    kind = 'guest',
+    origin = globalThis.location?.origin || '',
+    cryptoApi = globalThis.crypto,
+  } = {},
+) {
+  if (
+    !record ||
+    record.v !== 1 ||
+    record.kind !== kind ||
+    !GUEST_KINDS.has(kind) ||
+    !record.key ||
+    !(record.iv instanceof Uint8Array) ||
+    record.iv.byteLength !== 12 ||
+    !(record.ciphertext instanceof Uint8Array) ||
+    typeof record.pin !== 'string' ||
+    !PIN_HEX.test(record.pin) ||
+    typeof record.digest !== 'string' ||
+    !origin ||
+    !cryptoApi?.subtle
+  ) {
+    return { status: 'invalid' };
+  }
+  const normPin = record.pin.toLowerCase();
+  let parsed;
+  try {
+    const plain = await cryptoApi.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: record.iv,
+        additionalData: guestCredentialAad(kind, origin, normPin, record.digest),
+      },
+      record.key,
+      record.ciphertext,
+    );
+    parsed = JSON.parse(new TextDecoder().decode(plain));
+  } catch {
+    return { status: 'invalid' };
+  }
+  const token = typeof parsed?.token === 'string' ? parsed.token : '';
+  const pin = typeof parsed?.pin === 'string' && PIN_HEX.test(parsed.pin) ? parsed.pin.toLowerCase() : '';
+  const digest = typeof parsed?.digest === 'string' ? parsed.digest : null;
+  if (!token || pin !== normPin || digest !== record.digest) {
+    return { status: 'invalid' };
+  }
+  return {
+    status: 'valid',
+    identity: { token, pin: normPin, digest },
+  };
+}
+
+export async function saveProtectedGuest({ token, pin, digest = '', origin, cryptoApi, idb } = {}) {
+  const record = await sealGuestCredential(
+    { token, pin, digest, kind: 'guest', origin },
+    cryptoApi,
+  );
+  const stored = await withDeviceSessionStore(
+    'readwrite',
+    (store) => idbReq(store.put(record, GUEST_SESSION_KEY)).then(() => true),
+    idb,
+  );
+  if (!stored) throw Error('Secure session storage is unavailable.');
+  return { token, pin: record.pin, digest: record.digest };
+}
+
+export async function loadProtectedGuest({ origin, cryptoApi, idb } = {}) {
+  const record = await withDeviceSessionStore(
+    'readonly',
+    (store) => idbReq(store.get(GUEST_SESSION_KEY)),
+    idb,
+  );
+  if (!record) return { status: 'none' };
+  const opened = await openGuestCredentialRecord(record, { kind: 'guest', origin, cryptoApi });
+  if (opened.status !== 'valid') {
+    await withDeviceSessionStore(
+      'readwrite',
+      (store) => idbReq(store.delete(GUEST_SESSION_KEY)),
+      idb,
+    ).catch(() => {});
+  }
+  return opened;
+}
+
+export async function forgetProtectedGuest(token = null, { cryptoApi = globalThis.crypto, idb } = {}) {
+  const targetHash = token && cryptoApi?.subtle ? await tokenDigestHex(token, cryptoApi) : null;
+  await withDeviceSessionStore('readwrite', async (store) => {
+    if (!targetHash) {
+      await idbReq(store.delete(GUEST_SESSION_KEY));
+      return;
+    }
+    const existing = await idbReq(store.get(GUEST_SESSION_KEY));
+    if (existing && existing.tokenHash === targetHash) {
+      await idbReq(store.delete(GUEST_SESSION_KEY));
+    }
+  }, idb);
+}
+
+export async function saveProtectedPendingJoin({ token, pin, digest, origin, cryptoApi, idb } = {}) {
+  if (typeof digest !== 'string' || !digest) throw Error('Invalid invite digest.');
+  const record = await sealGuestCredential(
+    { token, pin, digest, kind: 'pending-join', origin },
+    cryptoApi,
+  );
+  const key = pendingJoinKey(record.pin, record.digest);
+  const stored = await withDeviceSessionStore(
+    'readwrite',
+    (store) => idbReq(store.put(record, key)).then(() => true),
+    idb,
+  );
+  if (!stored) throw Error('Secure session storage is unavailable.');
+  return { token, pin: record.pin, digest: record.digest };
+}
+
+export async function loadProtectedPendingJoin(pin, digest, { origin, cryptoApi, idb } = {}) {
+  if (typeof pin !== 'string' || !PIN_HEX.test(pin) || typeof digest !== 'string' || !digest) {
+    return { status: 'none' };
+  }
+  const key = pendingJoinKey(pin, digest);
+  const record = await withDeviceSessionStore(
+    'readonly',
+    (store) => idbReq(store.get(key)),
+    idb,
+  );
+  if (!record) return { status: 'none' };
+  const opened = await openGuestCredentialRecord(record, { kind: 'pending-join', origin, cryptoApi });
+  if (opened.status !== 'valid' || opened.identity.pin !== pin.toLowerCase() || opened.identity.digest !== digest) {
+    await withDeviceSessionStore(
+      'readwrite',
+      (store) => idbReq(store.delete(key)),
+      idb,
+    ).catch(() => {});
+    return { status: 'invalid' };
+  }
+  return opened;
+}
+
+export async function forgetProtectedPendingJoin(
+  { pin, digest, token = null } = {},
+  { cryptoApi = globalThis.crypto, idb } = {},
+) {
+  if (typeof pin !== 'string' || !PIN_HEX.test(pin) || typeof digest !== 'string' || !digest) return;
+  const key = pendingJoinKey(pin, digest);
+  const targetHash = token && cryptoApi?.subtle ? await tokenDigestHex(token, cryptoApi) : null;
+  await withDeviceSessionStore('readwrite', async (store) => {
+    if (!targetHash) {
+      await idbReq(store.delete(key));
+      return;
+    }
+    const existing = await idbReq(store.get(key));
+    if (existing && existing.tokenHash === targetHash) {
+      await idbReq(store.delete(key));
+    }
+  }, idb);
+}
+
 export function sessionLockCopy({ call = false, share = false, listenOnly = false, expired = false } = {}) {
-  const lead = expired ? 'Your 7-day sign-in on this browser ended' : 'Your session ended';
-  const expiredPrefix = expired ? 'Your 7-day sign-in on this browser ended. ' : '';
+  const lead = expired ? expiredLead : 'Your session ended';
+  const expiredPrefix = expired ? `${lead}. ` : '';
   if (call && share) {
     return {
       banner: `${lead}, disconnected your voice call, and stopped your screen share. Saved public messages are read only.`,
@@ -283,7 +496,7 @@ export function sessionLockCopy({ call = false, share = false, listenOnly = fals
   if (expired) {
     return {
       banner: `${lead}. Saved public messages are read only.`,
-      reauthNote: 'Your 7-day sign-in on this browser ended. Sign in again to continue.',
+      reauthNote: `${lead}. Sign in again to continue.`,
       resumedStatus: '',
     };
   }

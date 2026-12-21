@@ -15,7 +15,7 @@ import { AttachmentList, fileSize, readChatClipboard } from './attachments.mjs';
 import { canCompress, compressClip } from './chat-video.mjs';
 import { MessageSearch, termSpans } from './search.mjs';
 import { ContextWindow, FeedWindow } from './context-window.mjs';
-import { rememberedGuest, rememberJoinedGuest, forgetGuest, inviteParts, redeemInvite, makeInvite, serverInitials } from './invites.mjs';
+import { rememberedGuest, rememberJoinedGuest, forgetGuest, migrateLegacyGuest, inviteParts, redeemInvite, makeInvite, serverInitials } from './invites.mjs';
 import {
   REMEMBER_SESSION_MS,
   EXPIRED_SESSION_MESSAGE,
@@ -39,7 +39,7 @@ import {
   formatDuration,
   askConfirm,
 } from './extras.mjs';
-import { parseMarkdown, excerpt, visibleLinks, visibleText, hasSpoiler, continuesGroup, slashMatches, parseSlash, mentionQuery, mentionMatches, emojiSearch, readState, newerReadState, READ_COUNTERS, withLocalRead, unreadView, badgeCount, railCounts, arrival, inboxEntries, inboxAgo } from './chat.mjs';
+import { parseMarkdown, excerpt, visibleLinks, visibleText, hasSpoiler, continuesGroup, slashMatches, parseSlash, mentionQuery, mentionMatches, emojiSearch, readState, newerReadState, READ_COUNTERS, isActivityRow, isUnreadRow, withLocalRead, unreadView, badgeCount, railCounts, arrival, inboxEntries, inboxAgo } from './chat.mjs';
 import { MAX_PINS, isThreadReply, canHaveThread, canPinMessage, canPin, splitThreads, threadSummary, threadUnread, withThreadReads, firstNewReply, threadList, pinnedList, replyCount, ago, threadTitle, messageGist } from './threads.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -643,6 +643,7 @@ function checkSessionExpiry(expectedStore = store) {
   clearSessionExpiry();
   lockedByExpiry = true;
   lockSession(true);
+  window.__noiseDesktop?.discardExpiredSession?.(token).catch(() => {});
   try { sessionStorage.removeItem(sessionKey); } catch {}
   forgetRememberedSession(token).catch(() => {});
   if (navigator.onLine) retireUnusedSession(token, pin);
@@ -698,7 +699,10 @@ function enterLock() {
   const endedShare = hasActiveShare();
   lockedMedia = { call: endedCall, share: endedShare, listenOnly: endedListenOnly, expired: expiredNow };
   syncSessionBanner();
-  if (store?.token) forgetRememberedSession(store.token).catch(() => {});
+  if (store?.token) {
+    forgetGuest(store.token).catch(() => {});
+    forgetRememberedSession(store.token).catch(() => {});
+  }
   $('me-controls').hidden = true;
   $('user-status').textContent = 'Signed out';
   $('me-strip').dataset.presence = 'offline';
@@ -753,9 +757,10 @@ function authServer(prefix, name) {
 function passwordSignIn(username, password, pin, { remember = false } = {}) {
   // The host spends an attempt even when busy. Retry at most twice,
   // always with the same credentials and the verified key when available.
-  // Send `remember_device: true` only when opted in; omit otherwise.
+  // Windows already persists sign-ins in its protected store. Request the
+  // same fixed deadline there so a restart or offline launch respects it.
   const command = { op: 'sign_in', username, password };
-  if (remember) command.remember_device = true;
+  if (remember || window.__noiseDesktop) command.remember_device = true;
   return retryBusy(() => NoiseOffline.request('account', command, { pin }), 3);
 }
 function signInAgain() {
@@ -806,7 +811,7 @@ $('reauth-form').onsubmit = async event => {
     }
     await connect(signedIn.token, locked.pin, attempt, active, null, locked, {
       remember: remember ? 'save' : 'clear',
-      expiresAt: remember ? serverExpiryMs(signedIn) : null,
+      expiresAt: remember || window.__noiseDesktop ? serverExpiryMs(signedIn) : null,
     });
   } catch (error) {
     if (!active() || attempt !== sessionAttempt) return;
@@ -827,15 +832,26 @@ function lockSession(banner = true) {
   if (banner) { syncSessionBanner(); $('session-banner').hidden = false; offerPrimary(); }
   if (entered) renderFeed().catch(() => {});
 }
-function dropSession(token = store?.token, { clearRemembered = false } = {}) {
-  if (token) forgetGuest(token);
-  if (clearRemembered) forgetRememberedSession(null).catch(() => {});
-  else if (token) forgetRememberedSession(token).catch(() => {});
+function dropSession(token = store?.token, { clearRemembered = false, keepIdentity = false } = {}) {
+  if (clearRemembered) {
+    forgetGuest(null).catch(() => {});
+    forgetRememberedSession(null).catch(() => {});
+  } else if (token) {
+    forgetGuest(token).catch(() => {});
+    forgetRememberedSession(token).catch(() => {});
+  }
   try {
     sessionStorage.removeItem(sessionKey);
   } catch {}
-  // Noise for Windows keeps the sign-in across restarts (rc.3 F-11).
-  window.__noiseDesktop?.clearSession?.().catch(() => {});
+  // The host can expire a saved login before the local clock does. Retire
+  // only that credential, just as on local expiry. An explicit sign-out
+  // or membership removal still clears the server's local identity link.
+  const desktop = window.__noiseDesktop;
+  if (keepIdentity && token && desktop?.discardExpiredSession) {
+    desktop.discardExpiredSession(token).catch(() => {});
+  } else {
+    desktop?.clearSession?.().catch(() => {});
+  }
 }
 function errorMessage(error) {
   if (isBusy(error)) return 'The host is busy. Try again shortly.';
@@ -1798,14 +1814,14 @@ function mentionInComposer(name) {
 // Marks the channel read to its newest message (as reading it does).
 function markChannelRead(c) {
   const s = stateOf(c.channel_id);
-  if (!s || !store || s.latest_seq <= (readMarker(c.channel_id) ?? 0)) return;
+  if (!s || !store || !channelHasUnread(c) || s.latest_seq <= (readMarker(c.channel_id) ?? 0)) return;
   pendingRead.set(c.channel_id, s.latest_seq);
   paintUnread();
   publishUnread();
   sendMarks(store, c.channel_id);
   redrawNotifyMenu();
 }
-const channelHasUnread = (c) => { const s = stateOf(c.channel_id); return !!s && s.latest_seq > (readMarker(c.channel_id) ?? 0); };
+const channelHasUnread = (c) => { const s = stateOf(c.channel_id); return !!s && (s.unread > 0 || s.mentions > 0); };
 // A person (a member row, a voice room's occupant, a message's author).
 function openMemberMenu(memberId, anchor, e) {
   const name = memberMenuName(memberId);
@@ -1989,6 +2005,7 @@ const NOTIFY_KEY = 'noise.notify.desktop.v1';
 // notifies again, a DM included.
 const notifiedThrough = new Map();
 const notifiedBefore = new Map();
+const notifiedBaseline = new Map();
 const arrivalsUnlisted = new Set();
 let listedDms = new Set();
 function noteArrivals(s, fromEvent = false) {
@@ -2000,6 +2017,7 @@ function noteArrivals(s, fromEvent = false) {
     notifiedBefore.delete(id);
     if (!readNotifyReady || !(fromEvent || listedDms.has(id))) {
       notifiedThrough.set(id, Math.max(before, arrival(null, s).notified));
+      notifiedBaseline.set(id, s);
       return;
     }
     through = before;
@@ -2010,8 +2028,9 @@ function noteArrivals(s, fromEvent = false) {
   arrivalsUnlisted.delete(id);
   // As shown now: this device's reads applied, a mute that ran out ended;
   // its level and mute decide (chat.mjs arrival).
-  const { kind, notified } = arrival(null, stateOf(id), through);
+  const { kind, notified } = arrival(notifiedBaseline.get(id) ?? null, stateOf(id), through);
   notifiedThrough.set(id, notified);
+  notifiedBaseline.set(id, s);
   if (kind && readNotifyReady) notifyArrival(c, kind);
 }
 let lastMessageCue = -Infinity, lastWasMention = false;
@@ -2590,6 +2609,11 @@ const crossDm = createCrossDm({
     return true;
   },
   openInbox: () => openInbox({ drawer: true }),
+  // A member card reads a contact's Noise ID from your DM with them.
+  dmWith: (memberId) => dmList.find((d) => d.peer_id === memberId) || null,
+  profileChanged: () => refreshMemberCard(),
+  // The bar went away under keyboard focus: the composer, or the DM's row.
+  restFocus: () => (!$('message').disabled && $('message').checkVisibility?.() !== false ? $('message') : sidebarRow(channel?.channel_id)),
 });
 function sendBlocked(c = channel) {
   if (c?.isDm) return crossDm.sendBlocked(c);
@@ -4824,6 +4848,7 @@ async function recheckGifs(current) {
 }
 // url -> label, each URL once, in the order they were seen.
 function seenGifList() {
+  if (!externalPreviews) return [];
   const list = new Map();
   for (const e of [...seenGifs.values()].sort((a, b) => a.at - b.at)) {
     for (const u of e.urls) if (!list.has(u)) list.set(u, (new URL(u).pathname.split('/').pop() || '').replace(GIF_PATH, '') || 'GIF');
@@ -5595,6 +5620,7 @@ function clearReadStates() {
   arrivalsUnlisted.clear();
   notifiedThrough.clear();
   notifiedBefore.clear();
+  notifiedBaseline.clear();
   lapsedChannels.clear();
   readNotifyReady = false;
   readHeld = false;
@@ -5739,6 +5765,7 @@ function dropReadState(id) {
   const through = notifiedThrough.get(id);
   if (through != null) notifiedBefore.set(id, Math.max(notifiedBefore.get(id) ?? 0, through));
   notifiedThrough.delete(id);
+  notifiedBaseline.delete(id);
   if ($('notify-menu').channelId === id) closeNotifyMenu();
   if (!readStates.delete(id)) return;
   scheduleMuteEnd();
@@ -5768,7 +5795,8 @@ function paintUnread() {
     if (view.muted && !label) {
       label = element('span', 'muted', 'channel-muted');
       label.setAttribute('aria-hidden', 'true');
-      button.querySelector(':scope > .channel-name')?.after(label);
+      // An inbox row's name sits in its two-line text; the label follows that.
+      button.querySelector(':scope > .inbox-text, :scope > .channel-name')?.after(label);
     } else if (!view.muted) label?.remove();
     let badge = button.querySelector(':scope > .channel-badge');
     if (view.mentions && !badge) {
@@ -5784,7 +5812,7 @@ function paintUnread() {
     else if (view.bold) parts.push('unread');
     const said = parts.length ? ', ' + parts.join(', ') : '';
     let sr = button.querySelector('.channel-state');
-    if (said && !sr) button.querySelector(':scope > .channel-name')?.append(sr = element('span', '', 'sr-only channel-state'));
+    if (said && !sr) button.querySelector('.channel-name')?.append(sr = element('span', '', 'sr-only channel-state'));
     else if (!said) sr?.remove();
     if (sr && sr.textContent !== said) sr.textContent = said;
   }
@@ -7223,6 +7251,7 @@ function messageRow(msg, { cont = false, item = null, bySeq = new Map(), gifs = 
   // Row actions find the message again by this id when used (currentMessage).
   if (cid) row.dataset.cid = cid;
   const rich = renderRichBody(body, {
+    previewsEnabled: externalPreviews,
     emojiCache,
     myName: myName(),
     names: memberNames(),
@@ -7291,6 +7320,30 @@ const fileKey = (file, item = null) => item ? 'o:' + item.id + ':' + file.id : '
 // Go-live and "was live" rows are hidden too unless Settings › Appearance ›
 // Stream activity in chat is on (rc.11, this device). Messages always show;
 // a hidden row is read with the rest and never carries the NEW divider.
+const PREVIEWS_KEY = 'noise.chat.external-previews.v1';
+let externalPreviews = true;
+try { externalPreviews = localStorage.getItem(PREVIEWS_KEY) !== 'off'; } catch {}
+{
+  const box = $('chat-external-previews');
+  const apply = (enabled) => {
+    if (box) box.checked = enabled;
+    if (enabled === externalPreviews) return;
+    externalPreviews = enabled;
+    gifsChanged();
+    if (store && channelSupportsChat(channel)) renderFeed({ reuse: true }).catch(() => {});
+  };
+  if (box) {
+    box.checked = externalPreviews;
+    box.addEventListener('change', () => {
+      try { localStorage.setItem(PREVIEWS_KEY, box.checked ? 'on' : 'off'); } catch {}
+      apply(box.checked);
+      settings?.toast('External previews: ' + (box.checked ? 'On' : 'Off'));
+    });
+  }
+  window.addEventListener('storage', (e) => {
+    if (e.key === PREVIEWS_KEY || e.key === null) apply(e.newValue !== 'off');
+  });
+}
 const LIVE_ROWS_KEY = 'noise.chat.stream-activity.v1';
 let liveRowsShown = false;
 try { liveRowsShown = localStorage.getItem(LIVE_ROWS_KEY) === 'on'; } catch {}
@@ -7895,6 +7948,7 @@ function dayStamp(ms) {
 // roles, avatars and custom emoji. A change here rebuilds every row.
 function feedContext() {
   return JSON.stringify([
+    externalPreviews,
     settings?.me?.member_id, myName(), settings?.me?.rank, [...members], [...profiles],
     emojiCache?.list?.map((e) => [e.name, e.hash]) || [], !!store,
   ]);
@@ -8123,7 +8177,7 @@ function rootTitle(root) {
 function gistThumb(m) {
   const gist = gistOf(m);
   let src = null;
-  if ((gist.kind === 'gif' || gist.kind === 'image') && gist.link) src = gist.link;
+  if (externalPreviews && (gist.kind === 'gif' || gist.kind === 'image') && gist.link) src = gist.link;
   else if (gist.kind === 'image' && gist.file) {
     const key = fileKey(gist.file);
     const blob = gist.file.blob ?? historyFiles.held(key);
@@ -8133,9 +8187,9 @@ function gistThumb(m) {
   const img = document.createElement('img');
   img.className = 'title-thumb';
   img.alt = '';
-  img.src = src;
   img.loading = 'lazy';
   img.referrerPolicy = 'no-referrer';
+  img.src = src;
   img.onerror = () => img.remove();
   return img;
 }
@@ -9198,9 +9252,10 @@ async function renderFeed({ reuse = false } = {}) {
   const split = splitThreads(history.locked ? [] : history.messages);
   const messages = split.feed;
   const me = settings.me.member_id;
-  // A hidden row (quietRow) is read with the rest; it never carries the
-  // NEW divider or counts as new.
-  const unreadAfter = (m, seq) => m.seq > seq && m.author_id !== me && m.kind !== 'join' && !quietRow(m);
+  // Activity rows (arrivals, legacy voice join/leave, and go-live/stream-end
+  // even when shown) and hidden rows are read with the rest; they never carry
+  // the NEW divider or count as new.
+  const unreadAfter = (m, seq) => m.seq > seq && isUnreadRow(m, me) && !quietRow(m);
   const latest = messages.length ? messages[messages.length - 1].seq : 0;
   const fresh = feedView.channel !== selected.channel_id;
   // Require a completed server sync for this channel on the current store so
@@ -9274,7 +9329,7 @@ async function renderFeed({ reuse = false } = {}) {
     const key = (window ? 'w:' : '') + rowKey(m);
     const mark = (row) => { if (window) row.dataset.window = ''; return row; };
     const own = (m.kind && m.kind !== 'pin' && Number.isSafeInteger(m.event?.member_id) ? m.event.member_id : m.author_id) === me;
-    const about = { seq: m.seq, at: m.created_at_ms, window, other: !own && m.kind !== 'join' };
+    const about = { seq: m.seq, at: m.created_at_ms, window, other: !own && !isActivityRow(m) };
     if (m.kind) return { key, ...about, get sig() { return JSON.stringify([ctx, window, m.seq, m.kind, m.body, m.event, m.created_at_ms, m.kind === 'join' ? serverName() : null]); }, get content() { return contentSig(m); }, build: () => mark(eventRow(m)) };
     // A kept root's thread row (work package 6); a window row has none.
     let info;
@@ -10497,10 +10552,9 @@ async function connect(
     place.caret = [$('message').selectionStart, $('message').selectionEnd];
     keepChannelDraft();
     resumePlace.set(current, place);
-    forgetGuest(locked.token);
+    forgetGuest(locked.token).catch(() => {});
     loginScreen('', true);
   }
-  if (guest) rememberJoinedGuest(guest);
   voiceStatusKnown = false;
   store = current;
   current.onDmRedirected = (channelId, err) => { if (store === current) crossDm.sendRefused(channelId, err); };
@@ -10776,9 +10830,30 @@ async function connect(
   if (current.lockedNow && !current.view) lockSession();
   let sessionMeta = null;
   let rememberSaveFailed = false;
+  let guestSaveFailed = false;
   if (current.view || sessionLocked) {
+    forgetGuest(token).catch(() => {});
     forgetRememberedSession(token).catch(() => {});
-  } else if (!window.__noiseDesktop && !guest) {
+  } else if (guest) {
+    if (remember === 'clear') {
+      await forgetRememberedSession().catch(() => {});
+      if (store !== current) {
+        current.close();
+        return;
+      }
+    }
+    const guestSaved = await rememberJoinedGuest(guest);
+    if (store !== current) {
+      if (guestSaved) forgetGuest(token).catch(() => {});
+      current.close();
+      return;
+    }
+    if (sessionLocked) {
+      if (guestSaved) forgetGuest(token).catch(() => {});
+    } else if (!guestSaved && !window.__noiseDesktop) {
+      guestSaveFailed = true;
+    }
+  } else if (!window.__noiseDesktop) {
     if (remember === 'save') {
       try {
         sessionMeta = await saveRememberedSession({ token, pin: current.pin, expiresAt });
@@ -10798,11 +10873,18 @@ async function connect(
         current.close();
         return;
       }
+      await forgetGuest(null).catch(() => {});
+      if (store !== current) {
+        if (!rememberSaveFailed && sessionMeta) forgetRememberedSession(token).catch(() => {});
+        current.close();
+        return;
+      }
       if (sessionLocked) {
         if (!rememberSaveFailed && sessionMeta) forgetRememberedSession(token).catch(() => {});
         sessionMeta = null;
       }
     } else if (remember === 'clear') {
+      await forgetGuest(null).catch(() => {});
       await forgetRememberedSession().catch(() => {});
       if (store !== current) {
         current.close();
@@ -10811,20 +10893,27 @@ async function connect(
     } else if (expiresAt != null) {
       sessionMeta = { createdAt, expiresAt };
     }
-  } else if (remember === 'clear') {
-    await forgetRememberedSession().catch(() => {});
-    if (store !== current) {
-      current.close();
-      return;
+  } else {
+    if (Number.isFinite(expiresAt)) {
+      const start = createdAt ?? Date.now();
+      sessionMeta = { createdAt: start, expiresAt: Math.min(expiresAt, start + REMEMBER_SESSION_MS) };
+    }
+    if (remember === 'clear' || remember === 'save') {
+      await forgetGuest(null).catch(() => {});
+      await forgetRememberedSession().catch(() => {});
+      if (store !== current) {
+        current.close();
+        return;
+      }
     }
   }
+  const tabPayload = sessionMeta?.expiresAt != null
+    ? { token, pin: current.pin, createdAt: sessionMeta.createdAt, expiresAt: sessionMeta.expiresAt }
+    : { token, pin: current.pin };
   try {
-    const tabPayload = sessionMeta?.expiresAt != null
-      ? { token, pin: current.pin, createdAt: sessionMeta.createdAt, expiresAt: sessionMeta.expiresAt }
-      : { token, pin: current.pin };
     sessionStorage.setItem(sessionKey, JSON.stringify(tabPayload));
   } catch {}
-  window.__noiseDesktop?.saveSession?.({ token, pin: current.pin }).catch(() => {});
+  window.__noiseDesktop?.saveSession?.(tabPayload).catch(() => {});
   if (sessionMeta?.expiresAt != null && !sessionLocked) {
     scheduleSessionExpiry(current, sessionMeta.expiresAt);
   }
@@ -10850,13 +10939,23 @@ async function connect(
       if (document.body.dataset.layout !== 'phone') $('message').focus({ preventScroll: true });
     }
     const resumedNotice = endedMedia ? sessionLockCopy(endedMedia).resumedStatus : '';
-    if (rememberSaveFailed) {
-      status('Couldn’t remember this browser. You’ll need to sign in next time.', { kept: true });
+    const saveFailedNotice = rememberSaveFailed
+      ? 'Couldn’t remember this browser. You’ll need to sign in next time.'
+      : guestSaveFailed
+        ? 'Couldn’t save your guest sign-in in this browser. Set a password or rejoin next time.'
+        : '';
+    if (saveFailedNotice) {
+      status(saveFailedNotice, { kept: true });
     } else if (resumedNotice && store === current && !sessionLocked) {
       status(resumedNotice, { kept: true });
     }
-  } else if (rememberSaveFailed && store === current && !sessionLocked) {
-    status('Couldn’t remember this browser. You’ll need to sign in next time.', { kept: true });
+  } else if ((rememberSaveFailed || guestSaveFailed) && store === current && !sessionLocked) {
+    status(
+      rememberSaveFailed
+        ? 'Couldn’t remember this browser. You’ll need to sign in next time.'
+        : 'Couldn’t save your guest sign-in in this browser. Set a password or rejoin next time.',
+      { kept: true },
+    );
   }
 }
 // What whoami says of this member and the host: at start, and again when a
@@ -11165,7 +11264,7 @@ async function joinFromInvite({ link, name, avatar, isCurrent }) {
     await connect(joined.token, joined.pin, attempt, isCurrent, joined, null, { remember: 'clear' });
   } catch (e) {
     if (attempt !== sessionAttempt || !isCurrent()) { forget(); return; }
-    rememberJoinedGuest(joined);
+    await rememberJoinedGuest(joined);
     // The membership is saved in this browser: Join again (or a reload)
     // only opens it.
     e.friendly = isBusy(e)
@@ -11224,7 +11323,7 @@ $('login').onsubmit = async (e) => {
     }
     await connect(signedIn.token, pin || signedIn.server_pin, attempt, () => true, null, null, {
       remember: remember ? 'save' : 'clear',
-      expiresAt: remember ? serverExpiryMs(signedIn) : null,
+      expiresAt: remember || window.__noiseDesktop ? serverExpiryMs(signedIn) : null,
     });
   } catch (err) {
     if (attempt !== sessionAttempt || inviteKeyChanged(err)) return;
@@ -11248,9 +11347,10 @@ function openInvite(room = null) {
 }
 $('invite-friend').onclick = (keep) => {
   if (keep !== true) { inviteRoom = null; $('invite-heading').textContent = 'Invite a friend'; }
-  const date = new Date(Date.now() + 86400000);
-  date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
-  $('invite-expiry').value = date.toISOString().slice(0, 16);
+  const now = Date.now();
+  const localMinute = (ms) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  $('invite-expiry').max = localMinute(now + 365 * 86400000);
+  $('invite-expiry').value = localMinute(now + 86400000);
   $('invite-uses').value = '1';
   $('share-link').value = $('invite-status').textContent = '';
   $('share-link-field').hidden = $('copy-invite').hidden = true;
@@ -12072,11 +12172,19 @@ function sidebarPlaces({ collapsed = true } = {}) {
   const known = new Map([...(settings?.channels || []), ...dmList].map((c) => [c.channel_id, c]));
   const out = [], seen = new Set();
   for (const button of sidebarRows()) {
+    if (button.closest('#inbox-list')) continue;
     const c = known.get(Number(button.dataset.id));
     if (!c || seen.has(c.channel_id)) continue;
     if (!collapsed && button.closest('.is-collapsed') && c.channel_id !== channel?.channel_id) continue;
     seen.add(c.channel_id);
     out.push({ c, button, section: button.closest('.channel-section')?.querySelector('.sec-toggle span')?.textContent || (c.isDm ? 'Direct Messages' : '') });
+  }
+  // Every conversation in inbox order: the inbox's find box narrows its
+  // rows, not the palette or Alt ↑ ↓ and next unread.
+  for (const c of inboxEntries(dmList)) {
+    if (seen.has(c.channel_id)) continue;
+    seen.add(c.channel_id);
+    out.push({ c, button: sidebarRow(c.channel_id), section: 'Direct Messages' });
   }
   return out;
 }
@@ -12193,13 +12301,22 @@ function paletteActivate(item) {
     if (!media?.call) media.showJoin(c.channel_id, true);
     return;
   }
+  revealInboxRow(c);
   selectChannel(c);
   if (!$('message').disabled) $('message').focus({ preventScroll: true });
+}
+// A conversation the inbox's find box hides: the box is cleared so its row
+// shows as the current one.
+function revealInboxRow(c) {
+  if (!c?.isDm || !inboxQuery || sidebarRow(c.channel_id)) return;
+  inboxQuery = $('inbox-find').value = '';
+  renderInbox();
 }
 // Alt ↑ / ↓ and Alt Shift ↓: through the sidebar's order (collapsed
 // sections skipped). A voice room is shown, never joined.
 function goPlace(c) {
   const focusedRow = document.activeElement?.closest?.('#channels, #inbox-list');
+  revealInboxRow(c);
   selectChannel(c);
   if (focusedRow) sidebarRow(c.channel_id)?.focus({ preventScroll: true });
 }
@@ -12572,6 +12689,7 @@ if (entryBlocked) {
 } else {
   let saved = null;
   let expiredSession = null;
+  let desktopLoaded = false;
   try {
     const rawTab = JSON.parse(sessionStorage.getItem(sessionKey));
     const tab = normalizeTabSession(rawTab);
@@ -12584,7 +12702,13 @@ if (entryBlocked) {
   } catch {}
   if (!saved) {
     // Noise for Windows: the sign-in it kept for this server (rc.3 F-11).
-    saved = await window.__noiseDesktop?.loadSession?.().catch(() => null);
+    const stored = normalizeTabSession(await window.__noiseDesktop?.loadSession?.().catch(() => null));
+    if (stored.status === 'valid') saved = stored.session;
+    else if (stored.status === 'expired') {
+      expiredSession = stored;
+      await window.__noiseDesktop?.discardExpiredSession?.(stored.token).catch(() => {});
+    }
+    desktopLoaded = !!saved;
   }
   if (!saved && !window.__noiseDesktop) {
     const remembered = await loadRememberedSession().catch(() => ({ status: 'none' }));
@@ -12594,8 +12718,29 @@ if (entryBlocked) {
   if (expiredSession && navigator.onLine) {
     retireUnusedSession(expiredSession.token, expiredSession.pin);
   }
-  if (!saved) {
-    try { saved = rememberedGuest(); } catch {}
+  if (sessionAttempt > 1 || store) {
+    saved = null;
+    expiredSession = null;
+  } else if (!saved && !expiredSession) {
+    if (invitePin !== null) {
+      try { saved = await rememberedGuest({ expectedPin: invitePin }); } catch {}
+      if (sessionAttempt > 1 || store) saved = null;
+    }
+  } else if (expiredSession && !saved) {
+    // Never fall back to a stale guest account when the active session expired.
+    await forgetGuest(null).catch(() => {});
+    if (sessionAttempt > 1 || store) expiredSession = null;
+  } else if (saved) {
+    // Migrate a legacy plaintext guest record only when it belongs to this
+    // restored session; discard any stale guest for a different account without
+    // overwriting protected storage or Windows DPAPI.
+    await migrateLegacyGuest({
+      activeToken: saved.token,
+      activePin: saved.pin,
+      alreadyProtectedToken: desktopLoaded ? saved.token : null,
+      discardOtherProtected: desktopLoaded || !!saved.remembered,
+    }).catch(() => {});
+    if (sessionAttempt > 1 || store) saved = null;
   }
   if (!saved && expiredSession) {
     $('login-status').textContent = EXPIRED_SESSION_MESSAGE;
@@ -12613,14 +12758,15 @@ if (entryBlocked) {
     } catch (e) {
       if (attempt === sessionAttempt) {
         if (['unauthenticated', 'member_removed', 'session revoked'].includes(e.message)) {
-          dropSession(saved.token);
+          dropSession(saved.token, { keepIdentity: e.message === 'unauthenticated' });
         }
         const startupMsg = e.message === 'member_removed'
           ? REMOVED
           : saved.remembered && e.message === 'unauthenticated'
             ? (Number.isFinite(saved.expiresAt) && Date.now() >= saved.expiresAt
               ? EXPIRED_SESSION_MESSAGE
-              : 'Your saved sign-in on this browser ended. Sign in again.')
+              : window.__noiseDesktop ? 'Your saved sign-in on this PC ended. Sign in again.'
+                : 'Your saved sign-in on this browser ended. Sign in again.')
             : errorMessage(e);
         loginScreen(startupMsg);
         if (invitePage.link) invitePage.resume();

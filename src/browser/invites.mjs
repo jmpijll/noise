@@ -1,22 +1,147 @@
+import {
+  saveProtectedGuest,
+  loadProtectedGuest,
+  forgetProtectedGuest,
+  saveProtectedPendingJoin,
+  loadProtectedPendingJoin,
+  forgetProtectedPendingJoin,
+} from './device-session.mjs';
+
 // A browser invite keeps both the host fingerprint and the admission token in the URL fragment.
 const guestKey = 'noise.web.guest.v1';
 const pendingKey = 'noise.web.join.v1';
+const PIN_HEX = /^[a-f0-9]{64}$/i;
 // An invite to a voice room adds `~<channel id>`: after joining, the client
 // opens that room (WP7). The host only sees the admission token.
 const inviteFragment = /^#([a-f0-9]{64})\.([A-Za-z0-9_-]{43,128})(?:~([1-9][0-9]{0,15}))?$/i;
 
-function read(key) {
+let memoryGuest = null;
+const memoryPending = new Map();
+
+function readLegacy(key) {
   try {
-    return JSON.parse(localStorage.getItem(key));
+    return JSON.parse(globalThis.localStorage?.getItem(key));
   } catch {
     return null;
   }
 }
-export function rememberedGuest() {
-  return read(guestKey);
+function removeLegacy(key) {
+  try {
+    globalThis.localStorage?.removeItem(key);
+  } catch {}
 }
-export function forgetGuest(token) {
-  if (read(guestKey)?.token === token) localStorage.removeItem(guestKey);
+function normalizeGuestIdentity(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const token = typeof raw.token === 'string' && raw.token.length > 0 ? raw.token : '';
+  const pin = typeof raw.pin === 'string' && PIN_HEX.test(raw.pin) ? raw.pin.toLowerCase() : '';
+  if (!token || !pin) return null;
+  const digest = typeof raw.digest === 'string' ? raw.digest : '';
+  return { token, pin, digest };
+}
+// Migrate a legacy plaintext guest credential from localStorage into the
+// protected IndexedDB/WebCrypto store (or Windows protected storage).
+// - When `activeToken` is given (an existing session was already restored),
+//   migrate ONLY if the legacy record matches that session; discard any
+//   stale legacy record for another account without calling `saveProtectedGuest`
+//   or `desktop.saveSession`.
+// - When `discardOtherProtected` is true, also drop any stale protected guest
+//   record in IndexedDB that does not match `activeToken` so it cannot resurface
+//   after the active session later expires.
+// - Only remove a matching legacy plaintext record after a protected copy is
+//   confirmed, so a storage failure never locks an existing guest out.
+export async function migrateLegacyGuest({
+  activeToken = null,
+  activePin = null,
+  alreadyProtectedToken = null,
+  discardOtherProtected = false,
+  expectedPin = null,
+  expectedDigest = null,
+  origin,
+  cryptoApi,
+  idb,
+  desktop = globalThis.window?.__noiseDesktop,
+} = {}) {
+  const normActivePin = typeof activePin === 'string' && PIN_HEX.test(activePin) ? activePin.toLowerCase() : null;
+  let discarded = false;
+  if (activeToken != null && discardOtherProtected) {
+    if (memoryGuest && (memoryGuest.token !== activeToken || (normActivePin && memoryGuest.pin !== normActivePin))) {
+      memoryGuest = null;
+    }
+    try {
+      const loaded = await loadProtectedGuest({ origin, cryptoApi, idb });
+      if (
+        loaded.status === 'valid' &&
+        (loaded.identity.token !== activeToken || (normActivePin && loaded.identity.pin !== normActivePin))
+      ) {
+        await forgetProtectedGuest(loaded.identity.token, { cryptoApi, idb }).catch(() => {});
+        discarded = true;
+      }
+    } catch {}
+  }
+
+  const legacy = normalizeGuestIdentity(readLegacy(guestKey));
+  if (!legacy) {
+    return discarded
+      ? { identity: null, discarded: true, migrated: false, protectedSaved: false, desktopSaved: false }
+      : null;
+  }
+  if (activeToken != null) {
+    const matchesActive = legacy.token === activeToken && (!normActivePin || legacy.pin === normActivePin);
+    if (!matchesActive) {
+      removeLegacy(guestKey);
+      return { identity: null, discarded: true, migrated: false, protectedSaved: false, desktopSaved: false };
+    }
+  } else {
+    if (expectedPin != null) {
+      const normExpectedPin = typeof expectedPin === 'string' && PIN_HEX.test(expectedPin) ? expectedPin.toLowerCase() : null;
+      if (!normExpectedPin || legacy.pin !== normExpectedPin) return null;
+    }
+    if (expectedDigest != null && legacy.digest !== expectedDigest) return null;
+  }
+
+  let protectedSaved = false;
+  try {
+    await saveProtectedGuest({ ...legacy, origin, cryptoApi, idb });
+    protectedSaved = true;
+  } catch {}
+  let desktopSaved = alreadyProtectedToken != null && alreadyProtectedToken === legacy.token;
+  if (!desktopSaved && desktop?.saveSession) {
+    try {
+      await desktop.saveSession({ token: legacy.token, pin: legacy.pin });
+      desktopSaved = true;
+    } catch {}
+  }
+  if (protectedSaved || desktopSaved) removeLegacy(guestKey);
+  return { identity: legacy, discarded: false, migrated: protectedSaved || desktopSaved, protectedSaved, desktopSaved };
+}
+export async function rememberedGuest(opts = {}) {
+  const hasExpectedPin = opts.expectedPin != null;
+  const normExpectedPin = typeof opts.expectedPin === 'string' && PIN_HEX.test(opts.expectedPin)
+    ? opts.expectedPin.toLowerCase()
+    : null;
+  if (hasExpectedPin && !normExpectedPin) return null;
+  const matches = (id) => !!id
+    && (!normExpectedPin || id.pin === normExpectedPin)
+    && (opts.expectedDigest == null || id.digest === opts.expectedDigest);
+  const migrated = await migrateLegacyGuest(opts).catch(() => null);
+  if (migrated?.identity && matches(migrated.identity)) {
+    memoryGuest = migrated.identity;
+    return migrated.identity;
+  }
+  try {
+    const loaded = await loadProtectedGuest(opts);
+    if (loaded.status === 'valid') {
+      if (!hasExpectedPin && opts.expectedDigest == null) memoryGuest = loaded.identity;
+      return matches(loaded.identity) ? loaded.identity : null;
+    }
+  } catch {}
+  return matches(memoryGuest) ? memoryGuest : null;
+}
+export function forgetGuest(token = null, opts = {}) {
+  if (!token || memoryGuest?.token === token) memoryGuest = null;
+  const legacy = normalizeGuestIdentity(readLegacy(guestKey));
+  if (!token || legacy?.token === token) removeLegacy(guestKey);
+  return forgetProtectedGuest(token, opts).catch(() => {});
 }
 export function inviteParts(value) {
   let link;
@@ -45,22 +170,95 @@ async function inviteDigest(invite) {
 // A join of this invite sent from this browser whose answer never arrived:
 // the host may have spent the invite's last use on it, and retrying with the
 // stored secret returns that membership.
-const pendingSlot = ({ pin, digest }) => pendingKey + '.' + pin + '.' + digest;
-function pendingJoin(pin, digest) {
-  const pending = read(pendingSlot({ pin, digest })) || read(pendingKey);
-  return pending?.pin === pin && pending.digest === digest ? pending : null;
+const pendingSlot = ({ pin, digest }) => pendingKey + '.' + pin.toLowerCase() + '.' + digest;
+async function pendingJoin(pin, digest, opts = {}) {
+  const normPin = typeof pin === 'string' && PIN_HEX.test(pin) ? pin.toLowerCase() : '';
+  if (!normPin || typeof digest !== 'string' || !digest) return null;
+  const slot = pendingSlot({ pin: normPin, digest });
+  const inMem = memoryPending.get(slot);
+  if (inMem?.pin === normPin && inMem.digest === digest) return inMem;
+  try {
+    const loaded = await loadProtectedPendingJoin(normPin, digest, opts);
+    if (loaded.status === 'valid') {
+      memoryPending.set(slot, loaded.identity);
+      for (const key of [slot, pendingKey]) {
+        const raw = normalizeGuestIdentity(readLegacy(key));
+        if (raw && raw.pin === normPin && raw.digest === digest && raw.token === loaded.identity.token) {
+          removeLegacy(key);
+        }
+      }
+      return loaded.identity;
+    }
+  } catch {}
+  for (const key of [slot, pendingKey]) {
+    const raw = normalizeGuestIdentity(readLegacy(key));
+    if (raw && raw.pin === normPin && raw.digest === digest) {
+      memoryPending.set(slot, raw);
+      try {
+        await saveProtectedPendingJoin({ ...raw, ...opts });
+        removeLegacy(key);
+      } catch {}
+      return raw;
+    }
+  }
+  return null;
 }
-function clearPending(identity) {
-  for (const key of [pendingSlot(identity), pendingKey]) {
-    if (read(key)?.token === identity.token) localStorage.removeItem(key);
+async function savePending(identity, opts = {}) {
+  const norm = normalizeGuestIdentity(identity);
+  if (!norm || !norm.digest) return false;
+  const slot = pendingSlot(norm);
+  memoryPending.set(slot, norm);
+  try {
+    await saveProtectedPendingJoin({ ...norm, ...opts });
+    removeLegacy(slot);
+    if (normalizeGuestIdentity(readLegacy(pendingKey))?.token === norm.token) removeLegacy(pendingKey);
+    return true;
+  } catch {
+    return false;
   }
 }
-export async function hasPendingJoin({ pin, invite }) {
-  return !!pendingJoin(pin, await inviteDigest(invite));
+function clearPending(identity, opts = {}) {
+  const norm = normalizeGuestIdentity(identity);
+  if (!norm) return Promise.resolve();
+  const slot = norm.digest ? pendingSlot(norm) : null;
+  if (slot && memoryPending.get(slot)?.token === norm.token) memoryPending.delete(slot);
+  for (const key of slot ? [slot, pendingKey] : [pendingKey]) {
+    if (normalizeGuestIdentity(readLegacy(key))?.token === norm.token) removeLegacy(key);
+  }
+  if (!norm.digest) return Promise.resolve();
+  return forgetProtectedPendingJoin(norm, opts).catch(() => {});
 }
-export function rememberJoinedGuest(identity) {
-  localStorage.setItem(guestKey, JSON.stringify(identity));
-  clearPending(identity);
+export async function hasPendingJoin({ pin, invite }, opts = {}) {
+  return !!(await pendingJoin(pin, await inviteDigest(invite), opts));
+}
+export async function rememberJoinedGuest(identity, opts = {}) {
+  const norm = normalizeGuestIdentity(identity);
+  if (!norm) return false;
+  memoryGuest = norm;
+  let protectedSaved = false;
+  try {
+    await saveProtectedGuest({ ...norm, ...opts });
+    protectedSaved = true;
+  } catch {
+    // Clear any stale protected record for an older guest so it cannot resurface.
+    await forgetProtectedGuest(null, opts).catch(() => {});
+  }
+  let desktopSaved = false;
+  const desktop = opts.desktop === undefined ? globalThis.window?.__noiseDesktop : opts.desktop;
+  if (desktop?.saveSession) {
+    try {
+      await desktop.saveSession({ token: norm.token, pin: norm.pin });
+      desktopSaved = true;
+    } catch {}
+  }
+  if (protectedSaved || desktopSaved) {
+    removeLegacy(guestKey);
+  } else {
+    const legacy = normalizeGuestIdentity(readLegacy(guestKey));
+    if (legacy && legacy.token !== norm.token) removeLegacy(guestKey);
+  }
+  await clearPending(norm, opts);
+  return protectedSaved || desktopSaved;
 }
 // A random per-browser-profile token (32 bytes, base64url, 43 chars). It is not
 // derived from hardware or the person; the host only stores its hash, so a ban
@@ -92,9 +290,9 @@ export async function redeemInvite(value, displayName) {
   // can retry even after the host has consumed the last use of the invite.
   const digest = await inviteDigest(invite);
   return navigator.locks.request('noise-guest-join', async () => {
-    const existing = rememberedGuest();
+    const existing = await rememberedGuest({ expectedPin: pin, expectedDigest: digest, desktop: null });
     if (existing?.digest === digest && existing.pin === pin) return existing;
-    let identity = pendingJoin(pin, digest);
+    let identity = await pendingJoin(pin, digest);
     if (!identity) {
       const bytes = crypto.getRandomValues(new Uint8Array(32));
       const token = btoa(String.fromCharCode(...bytes))
@@ -102,7 +300,7 @@ export async function redeemInvite(value, displayName) {
         .replaceAll('/', '_')
         .replaceAll('=', '');
       identity = { digest, pin, token };
-      localStorage.setItem(pendingSlot(identity), JSON.stringify(identity));
+      await savePending(identity);
     }
     const response = await fetch('/api/v1/request', {
       method: 'POST',
@@ -128,7 +326,7 @@ export async function redeemInvite(value, displayName) {
     // A refused invite, or a refused banned device, never admitted this
     // secret (a retry of an admitted one is answered with its membership),
     // so there is no join left to finish.
-    if (data?.error === 'invite_unavailable' || data?.error === 'banned') clearPending(identity);
+    if (data?.error === 'invite_unavailable' || data?.error === 'banned') await clearPending(identity);
     if (!response.ok || !data.ok) throw Error(data.error || 'Could not join this host.');
     return identity;
   });
@@ -292,6 +490,10 @@ export async function makeInvite(current, expiry, uses, room = null) {
   const end = Math.floor(new Date(expiry).getTime() / 1000);
   if (!Number.isSafeInteger(end) || end <= Date.now() / 1000)
     throw Error('Choose a future expiry.');
+  if (end > Date.now() / 1000 + 365 * 86400)
+    throw Error('Choose an expiry within 365 days.');
+  if (uses && (!Number.isInteger(Number(uses)) || Number(uses) < 1 || Number(uses) > 10000))
+    throw Error('Choose 1 to 10,000 uses or leave blank for unlimited uses.');
   const result = await current.host('account', {
     op: 'create_invite',
     expires_at: end,

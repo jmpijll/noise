@@ -82,9 +82,12 @@ export function parseRoute(text) {
 // people, name another server's conversation (or exactly this one), and be
 // newer than what this conversation already knows. The host verifies both
 // signatures; a mismatch here sends nothing.
-export function checkRoute(route, { pairId, ownPin, channelId, lastEpoch = 0 }) {
+// `keys`: both linked keys here (yours and theirs), when known: the route's
+// two keys must be exactly these.
+export function checkRoute(route, { pairId, ownPin, channelId, lastEpoch = 0, keys = null }) {
   if (!pairId) return 'Both of you need a linked Noise ID on this server first.';
   if (route.pair_id !== pairId) return 'That route is for a different conversation.';
+  if (keys && (keys.length !== 2 || !keys.includes(route.key_lo) || !keys.includes(route.key_hi))) return 'That route is for a different conversation.';
   if (route.canonical_server_pin === ownPin && route.canonical_channel_id !== channelId) return 'That route names another conversation on this server.';
   if (route.epoch <= lastEpoch) return 'This conversation already has that route or a newer one.';
   return null;
@@ -137,10 +140,18 @@ function writeHomes(map) {
 const errorCode = (e) => String(e?.message || e || '');
 // Not until both have messaged here (W118).
 const notYet = (e) => errorCode(e) === 'conflict:reciprocal_contact_required';
+// The host answered (the DM or its peer is gone, or access changed): what
+// was held for it is dropped. Anything else (offline, busy) is transient.
+const answered = (e) => /^(not_found|forbidden|conflict:|invalid_)/.test(errorCode(e));
 // A host without this feature answers its unknown area this way.
 const unsupported = (e) => /^(unknown_area|unknown_op|invalid_request|bad_request|not_supported|unsupported)/.test(errorCode(e));
 
-export function createCrossDm({ $, element, host, me, features, serverName, status, changed, locked, select, openInbox }) {
+// `dmWith(memberId)`: this server's DM with that member, if any (the member
+// card reads their Noise ID without the DM being opened first).
+// `profileChanged()`: a contact's Noise ID arrived (redraw an open card).
+// `restFocus()`: where keyboard focus goes when the bar it was in goes away
+// (the composer, or another control that survives).
+export function createCrossDm({ $, element, host, me, features, serverName, status, changed, locked, select, openInbox, dmWith = () => null, profileChanged = () => {}, restFocus = () => null }) {
   let supported = null;
   let identity = null; // identity_status reply
   let signerLocal = null; // getIdentityStatus reply (Windows only)
@@ -150,6 +161,13 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
   let busy = false;
   let arrival = null; // { pin, channel }
   let generation = 0;
+  const looked = new Set(); // DM channels whose peer_identity a member card asked for
+  // DMs whose route or peer could not be read just now (offline, busy):
+  // the bar keeps what it showed, but nothing that signs or writes is
+  // offered and no Noise ID is shown from the held reply until the host
+  // answers again.
+  const unsure = new Set();
+  let refocus = null; // the control an action started from (its data-key)
 
   const signer = () => {
     const d = window.__noiseDesktop;
@@ -164,7 +182,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
   function reset() {
     generation++;
     supported = null; identity = null; signerLocal = null; current = null; busy = false; loadedAt = 0;
-    routes.clear(); peers.clear();
+    routes.clear(); peers.clear(); looked.clear(); unsure.clear();
     render();
   }
 
@@ -183,8 +201,14 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
       if (gen !== generation) return;
       supported = true;
       identity = who;
+      // The DM on screen keeps what show() read until it is read again
+      // below: list_routes leaves out a conversation with no route, and the
+      // bar must not vanish (and take focus with it) on every refresh.
+      const open = current && routes.get(current.channel_id);
       routes.clear();
+      looked.clear();
       for (const r of Array.isArray(list?.routes) ? list.routes : []) if (safeId(r?.channel_id)) routes.set(r.channel_id, r);
+      if (open && !routes.has(current.channel_id)) routes.set(current.channel_id, open);
     } catch (e) {
       if (gen !== generation) return;
       if (unsupported(e)) supported = false;
@@ -195,6 +219,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     render();
     changed();
     resolveArrival();
+    if (current) show(current);
   }
 
   async function readSigner(gen = generation) {
@@ -212,19 +237,24 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     render();
     if (!current || !supported) return;
     const id = current.channel_id, gen = generation;
-    try {
-      const [route, peer] = await Promise.all([
-        call({ op: 'get_route', channel_id: id }),
-        call({ op: 'peer_identity', channel_id: id }).catch(() => null),
-      ]);
-      if (gen !== generation) return;
-      const before = JSON.stringify(routes.get(id) || null);
-      routes.set(id, route);
-      if (peer) peers.set(id, peer); else peers.delete(id);
-      if (before !== JSON.stringify(route)) changed();
-    } catch (e) {
-      if (unsupported(e)) supported = false;
-    }
+    const [route, peer] = await Promise.allSettled([
+      call({ op: 'get_route', channel_id: id }),
+      call({ op: 'peer_identity', channel_id: id }),
+    ]);
+    if (gen !== generation) return;
+    if ([route, peer].some((r) => r.status === 'rejected' && unsupported(r.reason))) { supported = false; render(); return; }
+    const before = JSON.stringify(routes.get(id) || null);
+    let transient = false;
+    if (route.status === 'fulfilled') routes.set(id, route.value);
+    else if (answered(route.reason)) routes.delete(id);
+    else transient = true;
+    // A reply replaces what was held, so an unlinked or changed ID never
+    // lingers; only a failed read keeps it, and then marked unsure.
+    if (peer.status === 'fulfilled' && peer.value) peers.set(id, peer.value);
+    else if (peer.status === 'fulfilled' || answered(peer.reason)) peers.delete(id);
+    else transient = true;
+    if (transient) unsure.add(id); else unsure.delete(id);
+    if (before !== JSON.stringify(routes.get(id) || null)) changed();
     if (current?.channel_id === id) render();
   }
 
@@ -243,6 +273,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
           changed();
         }).catch(() => {});
         peers.delete(ev.channel_id);
+        looked.delete(ev.channel_id);
       }
       // Your own link may have changed on another device: read at the next refresh.
       loadedAt = 0;
@@ -307,6 +338,30 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     if (origin) map[pin] = origin; else delete map[pin];
     writeHomes(map);
   }
+  // A server picked as home is remembered only once the person has
+  // confirmed it against the key the route names; it is opened then, and
+  // the page there shows the conversation only if it has that key (arrive).
+  // A matching name proves nothing (W113).
+  async function confirmHome(route, c, origin) {
+    const server = (shell().otherServers?.() || []).find((s) => s.origin === origin);
+    if (!server) return false;
+    if (!(await ask({
+      title: 'Open ' + server.name + ' as home?',
+      text: 'New messages with ' + c.name + ' continue on a server with key ' + shortPin(route.canonical_server_pin) + '. '
+        + server.name + ' shows the conversation only if it has that key. You can change the server here later.',
+      confirm: 'Open ' + server.name,
+    }))) return false;
+    rememberHome(route.canonical_server_pin, origin);
+    changed();
+    render();
+    await openHome(route);
+    return true;
+  }
+  function changeHome(route) {
+    rememberHome(route.canonical_server_pin, null);
+    changed();
+    render();
+  }
   async function openHome(route) {
     const origin = homeOrigin(route.canonical_server_pin);
     if (!origin || !safeId(route.canonical_channel_id)) return;
@@ -325,7 +380,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     if (!arrival || !supported || !identity) return;
     const { pin, channel, digest } = arrival;
     arrival = null;
-    if (pin !== ownPin()) { status('This server isn’t the home for that conversation.'); openInbox(); return; }
+    if (pin !== ownPin()) { status('This server isn’t the home for that conversation. Choose another server in the earlier conversation.'); openInbox(); return; }
     try {
       const r = await call({ op: 'get_route', channel_id: channel });
       routes.set(channel, r);
@@ -343,10 +398,19 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
   async function act(button, work) {
     if (busy) return;
     busy = true;
+    const key = button?.dataset?.key;
+    const origin = button?.closest?.('#dm-route, #noise-id-card');
     if (button) button.disabled = true;
     try { await work(); }
     catch (e) { const why = errorCode(e); if (why !== 'Cancelled') status(messageFor(why)); }
-    finally { busy = false; render(); }
+    finally {
+      busy = false;
+      // Cancellation can leave the model unchanged. In that case render()
+      // keeps this very button, including any temporary disabled state.
+      if (button) button.disabled = false;
+      refocus = key ? { origin, key } : null;
+      try { render(); } finally { refocus = null; }
+    }
   }
   function messageFor(code) {
     if (notYet(code)) return 'Available once you’ve both messaged.';
@@ -438,6 +502,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
   }
 
   async function propose(button, c) {
+    if (unsure.has(c.channel_id)) return;
     const d = signer(), peer = peers.get(c.channel_id), r = routes.get(c.channel_id);
     if (!d || !peer?.identity || !peer.pair_id || !identity?.bound) return;
     const baseEpoch = Math.max(r?.last_epoch || 0, r?.pending_proposal?.epoch || 0);
@@ -459,6 +524,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     });
   }
   async function accept(button, c) {
+    if (unsure.has(c.channel_id)) return;
     const d = signer(), peer = peers.get(c.channel_id), r = routes.get(c.channel_id), p = r?.pending_proposal;
     const problem = checkProposal(p, { ownPin: ownPin(), channelId: c.channel_id, peerKey: peer?.identity?.public_key, pairId: peer?.pair_id, myId: myId() });
     if (problem) { status(problem); return; }
@@ -476,6 +542,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     });
   }
   async function decline(button, c, mine) {
+    if (unsure.has(c.channel_id)) return;
     await act(button, async () => {
       await call({ op: 'decline_route', channel_id: c.channel_id });
       await show(c);
@@ -484,6 +551,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     });
   }
   async function stop(button, c, home) {
+    if (unsure.has(c.channel_id)) return;
     if (!(await ask({
       title: home ? 'Stop using this as home?' : 'Write here again?',
       text: home
@@ -507,17 +575,34 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     catch { status('Couldn’t copy. Check clipboard permission and try again.'); }
   }
   async function applyRoute(button, c) {
+    if (unsure.has(c.channel_id)) return;
     const text = await ask({
       title: 'Use a home route',
-      text: 'Paste the route copied from your home conversation with ' + c.name + '. This conversation then becomes read-only here. Nothing moves.',
-      confirm: 'Use route', input: true,
+      text: 'Paste the route copied from your home conversation with ' + c.name + '. You’ll see where it leads before anything changes.',
+      confirm: 'Continue', input: true,
     });
     if (text == null) return;
     const parsed = parseRoute(text);
     if (parsed.error) { status(parsed.error); return; }
     const r = routes.get(c.channel_id), peer = peers.get(c.channel_id);
-    const problem = checkRoute(parsed.route, { pairId: peer?.pair_id, ownPin: ownPin(), channelId: c.channel_id, lastEpoch: r?.last_epoch || 0 });
+    const mine = identity?.bound ? identity.identity : null;
+    const keys = mine?.public_key && peer?.identity?.public_key ? [mine.public_key, peer.identity.public_key] : null;
+    const problem = checkRoute(parsed.route, { pairId: peer?.pair_id, ownPin: ownPin(), channelId: c.channel_id, lastEpoch: r?.last_epoch || 0, keys });
     if (problem) { status(problem); return; }
+    // Where new messages go and whose agreement it is, before it applies.
+    const route = parsed.route, here = route.canonical_server_pin === ownPin();
+    const name = here ? serverName() : homeName(route.canonical_server_pin);
+    const where = here ? 'this conversation on ' + serverName()
+      : name ? name + ', a server with key ' + shortPin(route.canonical_server_pin)
+      : 'a server with key ' + shortPin(route.canonical_server_pin);
+    const ids = mine?.fingerprint && peer?.identity?.fingerprint
+      ? ' Agreed by your Noise ID ' + shortNoiseId(mine.fingerprint) + ' and ' + c.name + '’s ' + shortNoiseId(peer.identity.fingerprint) + '.' : '';
+    if (!(await ask({
+      title: here ? 'Keep new messages here?' : 'Continue on ' + (name || 'another server') + '?',
+      text: 'New messages with ' + c.name + ' continue in ' + where + '.' + ids
+        + (here ? '' : ' This conversation on ' + serverName() + ' becomes read-only. Nothing moves.'),
+      confirm: 'Use route',
+    }))) return;
     await act(button, async () => {
       routes.set(c.channel_id, await call({ op: 'apply_route', channel_id: c.channel_id, route: parsed.route }));
       changed();
@@ -560,38 +645,74 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
   }
 
   // ---------------------------------------------------------- drawing
-  const button = (label, onclick, primary = false) => {
+  // `write`: signs or changes something on the host (off while unsure).
+  const button = (label, onclick, primary = false, write = true) => {
     const b = element('button', label, primary ? 'btn pri' : 'chrome-btn');
     b.type = 'button';
-    b.disabled = busy;
+    b.disabled = busy || (write && !!current && unsure.has(current.channel_id));
+    b.dataset.key = label;
     b.onclick = () => onclick(b);
     return b;
   };
+  // Draws `box` again only when what it shows changed, and keeps keyboard
+  // focus on the same control (its data-key), or the first control left
+  // when that one went, so a refresh or a finished action never drops
+  // focus to the page.
+  const drawn = new WeakMap(); // box → what it shows (sig)
+  function redraw(box, sig, nodes) {
+    if (!box.hidden && drawn.get(box) === sig) return;
+    const active = document.activeElement;
+    const inside = !!active && active !== box && !!box.contains?.(active);
+    const returning = refocus && (!refocus.origin || refocus.origin === box) && (!active || active === document.body);
+    const key = inside ? active.dataset?.key || null : (returning ? refocus.key : null);
+    box.replaceChildren(...nodes());
+    drawn.set(box, sig);
+    box.hidden = false;
+    if (!inside && !key) return;
+    const controls = [...(box.querySelectorAll?.('button, select') || [])].filter((n) => !n.disabled);
+    const next = controls.find((n) => n.dataset.key === key) || controls[0];
+    if (next) next.focus({ preventScroll: true });
+    else if (inside && !busy) restFocus()?.focus({ preventScroll: true });
+  }
+  function clear(box) {
+    const active = document.activeElement;
+    const inside = !!active && !box.hidden && !!box.contains?.(active);
+    box.hidden = true;
+    box.replaceChildren();
+    drawn.delete(box);
+    if (inside) restFocus()?.focus({ preventScroll: true });
+  }
   const signNote = (what) => element('small', what + ' needs Noise for Windows, which keeps your Noise ID on your PC. You can still read and send here.', 'dm-route-note');
 
   function banner() {
     const box = $('dm-route');
     if (!box) return;
     const c = current;
-    if (!c || locked() || !supported) { box.hidden = true; box.replaceChildren(); return; }
+    if (!c || locked() || !supported) { clear(box); return; }
     const v = viewOf(c);
     const can = !!signer();
+    if (v.kind === 'off' || v.kind === 'none') { clear(box); return; }
+    const servers = v.kind === 'earlier' ? (shell().otherServers?.() || []).map((s) => [s.origin, s.name]) : [];
+    const sig = JSON.stringify([c.channel_id, c.name, serverName(), v, can, busy, unsure.has(c.channel_id), servers, v.route ? homeOrigin(v.route.canonical_server_pin) : null]);
+    box.dataset.kind = v.kind;
+    redraw(box, sig, () => bannerNodes(c, v, can));
+  }
+  function bannerNodes(c, v, can) {
     const text = element('p', '', 'dm-route-text');
     const actions = element('div', '', 'dm-route-actions');
     let note = null;
-    box.dataset.kind = v.kind;
     switch (v.kind) {
       case 'home':
         text.append(element('strong', 'Home conversation'), document.createTextNode(' New messages from both of you continue here.'));
-        actions.append(button('Copy route', (b) => copyRoute(b, v.route)), button('Stop', (b) => stop(b, c, true)));
+        actions.append(button('Copy route', (b) => copyRoute(b, v.route), false, false), button('Stop', (b) => stop(b, c, true)));
         break;
       case 'earlier': {
         const name = homeName(v.route.canonical_server_pin);
         text.append(element('strong', 'Earlier conversation'), document.createTextNode(' Read-only. ' + (name
           ? 'New messages continue on ' + name + '.'
           : 'New messages continue on a server with key ' + shortPin(v.route.canonical_server_pin) + '.')));
-        if (name) actions.append(button('Open home', () => openHome(v.route), true));
-        else actions.append(chooseHome(v.route));
+        if (name) actions.append(button('Open home', () => openHome(v.route), true, false), button('Change server…', () => changeHome(v.route), false, false));
+        else actions.append(chooseHome(v.route, c));
         actions.append(button('Write here', (b) => stop(b, c, false)));
         break;
       }
@@ -618,16 +739,14 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
           if (!can) note = signNote('Choosing a home');
         }
         break;
-      default:
-        box.hidden = true; box.replaceChildren(); return;
     }
-    box.replaceChildren(text, actions, ...(note ? [note] : []));
-    box.hidden = false;
+    if (unsure.has(c.channel_id)) note = element('small', 'Couldn’t check this conversation with ' + serverName() + ' just now. Its actions return when the server answers.', 'dm-route-note');
+    return [text, actions, ...(note ? [note] : [])];
   }
 
   // Which of this device's servers is home: the person's choice, kept on
   // this device. The page there checks the key before showing anything.
-  function chooseHome(route) {
+  function chooseHome(route, c) {
     const servers = shell().otherServers?.() || [];
     if (!servers.length) {
       const hint = element('small', 'Add that server to Noise to open it from here.', 'dm-route-note');
@@ -635,23 +754,34 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     }
     const pick = document.createElement('select');
     pick.className = 'dm-route-pick';
+    pick.dataset.key = 'home-pick';
+    pick.disabled = busy;
     pick.setAttribute('aria-label', 'Which of your servers is home');
     pick.append(new Option('Which server is home?', ''), ...servers.map((s) => new Option(s.name, s.origin)));
-    pick.onchange = () => {
-      if (!pick.value) return;
-      rememberHome(route.canonical_server_pin, pick.value);
-      changed();
-      render();
-    };
-    return pick;
+    // Choosing acts only on the button: arrow keys on a closed select commit
+    // each step (Windows), so a change alone must not open a question.
+    const go = button('Use server…', async () => {
+      if (!pick.value || busy) return;
+      // Asked first; cancelled, nothing is kept and the choice stays offered.
+      if (!(await confirmHome(route, c, pick.value))) pick.focus({ preventScroll: true });
+    }, false, false);
+    go.dataset.key = 'home-use';
+    go.disabled = busy || !pick.value;
+    pick.onchange = () => { go.disabled = busy || !pick.value; };
+    const group = element('span', '', 'dm-route-actions');
+    group.append(pick, go);
+    return group;
   }
 
   // Settings › Profile: your Noise ID on this server.
   function card() {
     const box = $('noise-id-card');
     if (!box) return;
-    if (!supported || locked() || !identity) { box.hidden = true; return; }
+    if (!supported || locked() || !identity) { box.hidden = true; drawn.delete(box); return; }
     const d = signer();
+    redraw(box, JSON.stringify([identity, signerLocal, !!d, busy, serverName()]), () => cardNodes(d));
+  }
+  function cardNodes(d) {
     const parts = [element('h3', 'Noise ID', 'card-t')];
     const proof = identity.bound ? identity.identity : null;
     if (proof) {
@@ -680,16 +810,16 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
         parts.push(element('p', 'Linking needs Noise for Windows, which keeps your Noise ID on your PC and asks you to confirm. On this device you can still read, switch and send in home conversations.', 'media-hint'));
       }
     }
-    box.replaceChildren(...parts);
-    box.hidden = false;
+    return parts;
   }
 
   // The member card of someone you have a DM with: their Noise ID, if they
   // linked it here.
   function memberSection(memberId) {
     if (!supported || locked()) return null;
-    for (const [, peer] of peers) {
-      if (peer?.peer_id !== memberId || !peer.identity?.fingerprint) continue;
+    if (![...peers.values()].some((peer) => peer?.peer_id === memberId)) lookPeer(memberId);
+    for (const [id, peer] of peers) {
+      if (peer?.peer_id !== memberId || !peer.identity?.fingerprint || unsure.has(id)) continue;
       const box = element('div', '', 'member-card-section noise-id-member');
       const row = element('div', '', 'noise-id-row');
       const code = element('span', shortNoiseId(peer.identity.fingerprint), 'noise-id-short mono');
@@ -703,8 +833,23 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     }
     return null;
   }
+  // A contact's Noise ID for their member card, read once from your DM with
+  // them here (the host answers only for a qualifying DM, W118), whether or
+  // not that DM was opened this session.
+  function lookPeer(memberId) {
+    const dm = dmWith(memberId);
+    const id = dm?.channel_id;
+    if (!safeId(id) || looked.has(id) || peers.has(id)) return;
+    looked.add(id);
+    const gen = generation;
+    call({ op: 'peer_identity', channel_id: id }).then((peer) => {
+      if (gen !== generation || !peer || peers.has(id)) return;
+      peers.set(id, peer);
+      if (peer.identity?.fingerprint) profileChanged();
+    }).catch(() => {});
+  }
   const memberSig = (memberId) => {
-    for (const [, peer] of peers) if (peer?.peer_id === memberId) return peer.identity?.fingerprint || '';
+    for (const [id, peer] of peers) if (peer?.peer_id === memberId) return unsure.has(id) ? '' : peer.identity?.fingerprint || '';
     return '';
   };
 

@@ -81,6 +81,7 @@ const ENTRIES = [
   ['accessibility', 'shortcut-hints', 'Show keyboard shortcuts', 'hints keycaps labels'],
   ['accessibility', 'reduce-motion', 'Reduce motion', 'animations gradients animated avatars'],
   ['appearance', 'motion-on', 'Animations', 'motion gradient themes'],
+  ['appearance', 'chat-external-previews', 'External previews', 'automatic linked images GIFs video thumbnails chat links privacy IP address'],
   ['appearance', 'chat-live-rows', 'Stream activity in chat', 'went live was live stream announcements voice channel messages hide show'],
   ['notif', 'interaction-sounds', 'Interaction sounds', 'chime mute share invite copy link viewer live message mention'],
   ['desktop', 'desktop-overlay', 'In-game voice overlay', 'avatar speaking corner'],

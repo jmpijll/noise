@@ -269,6 +269,10 @@
     menu.surfaceSource = from;
     const current = origin === location.origin;
     $('menu-server-name').textContent = name(origin);
+    // The menu is named for its server; the visible name inside it is not a
+    // menu item, so assistive technology reads it once, as the menu's name.
+    menu.setAttribute('aria-label', name(origin));
+    $('menu-server-name').setAttribute('aria-hidden', 'true');
     for (const id of ['server-settings', 'menu-refresh', 'server-notifications']) $(id).hidden = !current;
     // Name & icon: whoever may open it in Settings (manage_server, rc.4).
     const profileLinks = [...document.querySelectorAll('#settings-editor [data-page="overview"]')];
@@ -318,7 +322,8 @@
       mark.append(svg);
       tile.append(mark);
     }
-    tile.setAttribute('aria-label', label + (count ? ', ' + count + (current ? ' mentions' : ' unread') : '') + (status?.voice ? ', in voice' : '') + (status?.sharing ? ', sharing screen' : ''));
+    tile.dataset.label = label + (count ? ', ' + count + (current ? ' mentions' : ' unread') : '') + (status?.voice ? ', in voice' : '') + (status?.sharing ? ', sharing screen' : '');
+    tile.setAttribute('aria-label', tile.dataset.label);
     tile.title = status?.sharing ? label + ' · Sharing screen · Stop from the Noise tray menu' : status?.voice ? label + ' · In voice' : label;
     // Every tile opens the server menu (this server's by click too, any by
     // its context menu).
@@ -335,6 +340,7 @@
         if (body.dataset.inbox === 'open') { window.dispatchEvent(new Event('noise:inbox-close')); return; }
         const r = tile.getBoundingClientRect(); actions(origin, r.right + 8, r.top, tile);
       };
+      syncLocalTile(tile);
     } else if (desktop) {
       tile.type = 'button';
       tile.onclick = () => { Promise.resolve(desktop.openServer?.(origin + '/', origins.get(origin) || undefined)).catch(() => {}); };
@@ -344,6 +350,21 @@
     tile.oncontextmenu = e => { e.preventDefault(); const r = tile.getBoundingClientRect(); actions(origin, e.clientX || r.right, e.clientY || r.top, tile); };
     return tile;
   }
+  // This server's tile says what a click does: with the inbox open it goes
+  // back to the channels and opens no menu (its context menu still does).
+  function syncLocalTile(tile = $('server-list').querySelector('[data-local-server]')) {
+    if (!tile) return;
+    const inbox = body.dataset.inbox === 'open';
+    if (inbox) {
+      if (!menu.matches(':popover-open') || menu.surfaceSource !== tile) { tile.removeAttribute('aria-haspopup'); tile.removeAttribute('aria-expanded'); }
+      tile.setAttribute('aria-label', tile.dataset.label + ', back to channels');
+    } else {
+      tile.setAttribute('aria-haspopup', 'menu');
+      if (!tile.hasAttribute('aria-expanded')) tile.setAttribute('aria-expanded', 'false');
+      tile.setAttribute('aria-label', tile.dataset.label);
+    }
+  }
+  new MutationObserver(() => syncLocalTile()).observe(body, { attributes: true, attributeFilter: ['data-inbox'] });
   function draw() {
     $('server-list').replaceChildren(...Array.from(origins.keys(), tileFor));
     const label = currentName();

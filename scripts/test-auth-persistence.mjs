@@ -324,6 +324,12 @@ function createMockHost() {
       if (area === 'account' && cmd.op === 'preview_invite') {
         return ok({ status: 'valid', server: SERVER_INFO, remaining_uses: 3 });
       }
+      if (area === 'account' && cmd.op === 'join') {
+        if (!cmd.join_secret) return fail('invalid_input:join_secret');
+        const guestWho = { ...WHO_GUEST, display_name: cmd.display_name || WHO_GUEST.display_name };
+        activeTokens.set(cmd.join_secret, guestWho);
+        return ok({ member_id: guestWho.member_id, display_name: guestWho.display_name });
+      }
       const who = body.session ? activeTokens.get(body.session) : null;
       if (!who) {
         return fail('unauthenticated');
@@ -333,7 +339,12 @@ function createMockHost() {
       if (area === 'account' && cmd.op === 'check_channel') {
         return ok({ member_id: who.member_id, channel_id: cmd.channel_id, private: false });
       }
-      if (area === 'account' && cmd.op === 'list_members') return ok(MEMBERS);
+      if (area === 'account' && cmd.op === 'list_members') {
+        // The fixture reuses one guest member ID. A roster refresh must agree
+        // with whoami even when the new invite chose a different display name.
+        return ok({ members: MEMBERS.members.map(member => member.member_id === who.member_id
+          ? { ...member, display_name: who.display_name } : member) });
+      }
       if (area === 'account' && cmd.op === 'my_permissions') {
         const perms = ['view_channels', 'send_messages', 'connect_voice', 'speak', 'stream'];
         return ok({ is_owner: who.rank === 'owner', highest_role_position: 1, server: perms, channels: { '1': perms, '2': perms } });
@@ -528,19 +539,20 @@ const waitUntil = async (desc, fn, timeout = 10000) => {
   throw new Error('Timeout waiting for ' + desc);
 };
 
-const readIdbRecord = (b) => b.evaluate(`new Promise((resolve) => {
+const readIdbRecord = (b, key = 'current') => b.evaluate(`new Promise((resolve) => {
   const req = indexedDB.open('noise-device-session-v1', 1);
   req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('session')) req.result.createObjectStore('session'); };
   req.onsuccess = () => {
     const db = req.result;
     const tx = db.transaction('session', 'readonly');
-    const g = tx.objectStore('session').get('current');
+    const g = tx.objectStore('session').get(${JSON.stringify(key)});
     g.onsuccess = () => {
       const r = g.result;
       db.close();
       if (!r) return resolve(null);
       resolve({
         v: r.v,
+        kind: r.kind,
         extractable: r.key?.extractable,
         createdAt: r.createdAt,
         expiresAt: r.expiresAt,
@@ -1080,7 +1092,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
     browsers.push(w);
     await w.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     const preDesktopToken = host.mintUser('ari');
-    await w.send('Page.addScriptToEvaluateOnNewDocument', {
+    const winScriptId = (await w.send('Page.addScriptToEvaluateOnNewDocument', {
       source: `(() => {
         window.__desktopCalls = [];
         window.__desktopStored = ${JSON.stringify({ token: preDesktopToken, pin: PIN })};
@@ -1091,7 +1103,7 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
           clearSession: async () => { window.__desktopCalls.push(['clear']); window.__desktopStored = null; return true; },
         };
       })()`,
-    });
+    })).identifier;
     await w.navigate(origin + '/client/');
     await t.test('Windows protected storage restores session, hides browser 7-day checkbox, and clears on logout', async () => {
       await waitFor(w, 'windows session restored', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
@@ -1108,6 +1120,124 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
         cleared: window.__desktopCalls.some((c) => c[0] === 'clear'),
       })`);
       assert.deepEqual(hiddenOnWin, { loginHidden: true, loginDisabled: true, cleared: true });
+
+      // The desktop bridge stores the fixed server deadline with the token.
+      // Restoring a legacy token above must not silently extend a new one.
+      const expiry = Math.floor(Date.now() / 1000) + 3600;
+      host.setNextExpirySec(expiry);
+      await w.evaluate(`(() => {
+        document.getElementById('username').value = 'ari';
+        document.getElementById('password').value = 'correct-pass-99';
+        document.getElementById('login').requestSubmit();
+      })()`);
+      await waitFor(w, 'Windows session has the host deadline', `window.__desktopStored?.expiresAt === ${expiry * 1000}`);
+      assert.equal(host.signInRequests.at(-1).remember_device, true);
+      assert.equal(await readIdbRecord(w), null);
+      await w.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(w, 'windows sign-in cleared', "!document.getElementById('entry').hidden && !window.__desktopStored");
+
+      // Legacy guest credential on Windows migrates cleanly out of plaintext localStorage.
+      const winGuestTok = host.mintGuest();
+      await w.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: winScriptId });
+      const expiredWinId = (await w.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `window.__noiseDesktop = {
+          platform: 'windows',
+          loadSession: async () => ({ token: 'expired-win', pin: ${JSON.stringify(PIN)}, expiresAt: Date.now() - 1000 }),
+          discardExpiredSession: async token => { window.__discarded = token; return true; },
+          clearSession: async () => { window.__cleared = true; }
+        }`,
+      })).identifier;
+      await w.navigate('about:blank');
+      await w.navigate(origin + '/client/');
+      await waitFor(w, 'expired Windows session is retired without unlinking', `window.__discarded === 'expired-win' && document.getElementById('login-status').textContent.includes('on this PC ended')`);
+      assert.equal(await w.evaluate('!!window.__cleared'), false);
+      await w.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: expiredWinId });
+      // The server can reject an expired token even if this PC is behind
+      // its clock. A failed restore must still preserve the Noise ID link.
+      const skewedId = (await w.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `window.__noiseDesktop = {
+          platform: 'windows',
+          loadSession: async () => ({ token: 'host-expired-win', pin: ${JSON.stringify(PIN)}, expiresAt: Date.now() + 60000 }),
+          discardExpiredSession: async token => { window.__discarded = token; return true; },
+          clearSession: async () => { window.__cleared = true; }
+        }`,
+      })).identifier;
+      await w.navigate('about:blank');
+      await w.navigate(origin + '/client/');
+      await waitFor(w, 'host expiry retires the saved Windows token', "window.__discarded === 'host-expired-win' && !document.getElementById('entry').hidden");
+      assert.equal(await w.evaluate('!!window.__cleared'), false);
+      await w.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: skewedId });
+      const winGuestScriptId = (await w.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          window.__desktopCalls = [];
+          window.__desktopStored = null;
+          window.__noiseDesktop = {
+            platform: 'windows',
+            saveSession: async (s) => { window.__desktopCalls.push(['save', s]); window.__desktopStored = s; return true; },
+            loadSession: async () => { window.__desktopCalls.push(['load']); return window.__desktopStored; },
+            clearSession: async () => { window.__desktopCalls.push(['clear']); window.__desktopStored = null; return true; },
+          };
+        })()`,
+      })).identifier;
+      await w.evaluate(`(() => {
+        sessionStorage.clear();
+        localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(JSON.stringify({ token: winGuestTok, pin: PIN, digest: 'win-g1' }))});
+      })()`);
+      await w.navigate('about:blank');
+      await w.navigate(origin + '/client/');
+      await waitFor(w, 'windows legacy guest restored', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'GuestFox'");
+      assert.equal(await w.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null, 'Windows removes legacy plaintext guest after protected migration');
+      assert.equal(await w.evaluate(`window.__desktopStored?.token`), winGuestTok, 'Windows persists migrated guest via desktop bridge');
+      await w.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(w, 'windows guest logged out', "!document.getElementById('entry').hidden");
+      await waitUntil('windows guest IDB cleared', async () => (await readIdbRecord(w, 'guest')) === null);
+
+      // Regression: active Windows DPAPI session MUST NOT be overwritten by a stale legacy guest in localStorage
+      // (even with a different pin and when connect() fails offline).
+      const activeWinTok = host.mintUser('ari');
+      const staleGuestTok = host.mintGuest();
+      await w.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: winGuestScriptId });
+      await w.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          window.__desktopCalls = [];
+          window.__desktopStored = ${JSON.stringify({ token: activeWinTok, pin: PIN })};
+          window.__noiseDesktop = {
+            platform: 'windows',
+            saveSession: async (s) => { window.__desktopCalls.push(['save', s]); window.__desktopStored = s; return true; },
+            loadSession: async () => { window.__desktopCalls.push(['load']); return window.__desktopStored; },
+            clearSession: async () => { window.__desktopCalls.push(['clear']); window.__desktopStored = null; return true; },
+          };
+        })()`,
+      });
+      await w.evaluate(`(() => {
+        sessionStorage.clear();
+        localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(JSON.stringify({ token: staleGuestTok, pin: OTHER_PIN, digest: 'stale-win' }))});
+      })()`);
+      host.setOffline(true);
+      try {
+        await w.navigate('about:blank');
+        await w.navigate(origin + '/client/');
+        await waitUntil(
+          'stale legacy guest discarded without touching DPAPI while offline',
+          async () => (await w.evaluate(`localStorage.getItem('noise.web.guest.v1')`)) === null,
+        );
+        const winGuard = await w.evaluate(`({
+          stored: window.__desktopStored,
+          staleSaves: window.__desktopCalls.filter((c) => c[0] === 'save' && c[1]?.token !== ${JSON.stringify(activeWinTok)}),
+        })`);
+        assert.equal(winGuard.stored?.token, activeWinTok, 'DPAPI keeps active user token');
+        assert.equal(winGuard.stored?.pin, PIN, 'DPAPI keeps active user pin');
+        assert.deepEqual(winGuard.staleSaves, [], 'desktop.saveSession was never called with stale guest');
+        assert.equal(await readIdbRecord(w, 'guest'), null, 'stale guest was never sealed into IndexedDB');
+      } finally {
+        host.setOffline(false);
+      }
+      // Once back online, active Windows session connects as Ari.
+      await w.navigate('about:blank');
+      await w.navigate(origin + '/client/');
+      await waitFor(w, 'windows active Ari still restores cleanly', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
+      await w.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(w, 'windows final logout', "!document.getElementById('entry').hidden");
     });
     await w.close();
 
@@ -1129,17 +1259,149 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       assert.equal(box.cbW, 16, 'checkbox face stays compact 16px');
       assert.equal(box.cbH, 16, 'checkbox face stays compact 16px');
 
-      // Guest persisted in noise.web.guest.v1 still auto-restores across restarts.
+      // Legacy guest persisted in noise.web.guest.v1 migrates safely into protected IndexedDB,
+      // deletes plaintext localStorage, and still auto-restores across PWA/browser restarts.
       const gTok = host.mintGuest();
       await p.evaluate(`localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(JSON.stringify({ token: gTok, pin: PIN, digest: 'g1' }))})`);
       await p.navigate('about:blank');
       await p.navigate(origin + '/client/');
       await waitFor(p, 'guest restored', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'GuestFox'");
+      assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null, 'plaintext guest removed from localStorage after migration');
+      const guestRec = await readIdbRecord(p, 'guest');
+      assert.ok(guestRec && guestRec.hasCiphertext && guestRec.kind === 'guest', 'guest sealed in protected IndexedDB');
+      assert.equal(guestRec.extractable, false, 'guest key must be non-extractable');
+      assert.equal(guestRec.cipherTextUtf8.includes(gTok), false, 'guest ciphertext contains no plaintext token');
+      assert.equal(guestRec.keys.includes('token'), false, 'guest record has no plaintext token property');
 
-      // Signing out as guest forgets noise.web.guest.v1.
+      // Simulate PWA / browser restart (clear sessionStorage, reload) -> restores from protected IndexedDB.
+      await p.evaluate(`sessionStorage.clear()`);
+      await p.navigate('about:blank');
+      await p.navigate(origin + '/client/');
+      await waitFor(p, 'guest restored after restart', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'GuestFox'");
+
+      // Signing out as guest forgets both legacy localStorage and protected IndexedDB record.
       await p.evaluate(`document.getElementById('logout').click()`);
       await waitFor(p, 'guest signed out', "!document.getElementById('entry').hidden");
       assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null);
+      await waitUntil('guest IDB cleared on sign-out', async () => (await readIdbRecord(p, 'guest')) === null);
+
+      // Fresh guest invite join persists only in protected IndexedDB (never plaintext localStorage) and survives restart.
+      await p.navigate('about:blank');
+      await p.navigate(`${origin}/client/#${PIN}.${'G'.repeat(43)}`);
+      await waitFor(p, 'invite form ready', "!document.getElementById('invite').hidden && document.getElementById('inv-card').dataset.state === 'valid'");
+      await p.evaluate(`(() => {
+        document.getElementById('inv-name').value = 'FreshGuest';
+        document.getElementById('inv-name').dispatchEvent(new Event('input', { bubbles: true }));
+        document.getElementById('inv-form').requestSubmit();
+      })()`);
+      await waitFor(p, 'fresh guest joined', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'FreshGuest' && !!sessionStorage.getItem('noise.web.session.v1')");
+      const freshLocalDump = await p.evaluate(`JSON.stringify(Object.entries(localStorage))`);
+      assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null, 'fresh guest writes no plaintext guest key');
+      const freshTab = await p.evaluate(`JSON.parse(sessionStorage.getItem('noise.web.session.v1'))`);
+      assert.equal(freshLocalDump.includes(freshTab.token), false, 'fresh guest token never reaches localStorage');
+      const freshGuestRec = await readIdbRecord(p, 'guest');
+      assert.ok(freshGuestRec && freshGuestRec.hasCiphertext && freshGuestRec.extractable === false);
+
+      // Restart after fresh join -> still signed in as FreshGuest.
+      await p.evaluate(`sessionStorage.clear()`);
+      await p.navigate('about:blank');
+      await p.navigate(origin + '/client/');
+      await waitFor(p, 'fresh guest restored after restart', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'FreshGuest'");
+      await p.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(p, 'fresh guest signed out', "!document.getElementById('entry').hidden");
+      await waitUntil('fresh guest IDB cleared', async () => (await readIdbRecord(p, 'guest')) === null);
+
+      // Storage failure during legacy migration never locks the guest out and preserves legacy localStorage.
+      const gTokFail = host.mintGuest();
+      await p.evaluate(`localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(JSON.stringify({ token: gTokFail, pin: PIN, digest: 'g-fail' }))})`);
+      const failScriptId = (await p.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(() => {
+          const origOpen = indexedDB.open.bind(indexedDB);
+          indexedDB.open = function(name, version) {
+            if (name === 'noise-device-session-v1') throw new DOMException('Blocked', 'SecurityError');
+            return origOpen(name, version);
+          };
+        })();`,
+      })).identifier;
+      try {
+        await p.navigate('about:blank');
+        await p.navigate(origin + '/client/');
+        await waitFor(p, 'guest still signed in despite IDB failure', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'GuestFox'");
+        assert.ok(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), 'legacy guest preserved when protected storage fails');
+      } finally {
+        await p.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: failScriptId });
+      }
+      await p.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(p, 'failed-storage guest signed out', "!document.getElementById('entry').hidden");
+      assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null);
+      // Reload into a clean document so the removed IDB-blocking script is no longer active.
+      await p.navigate('about:blank');
+      await p.navigate(origin + '/client/');
+      await waitFor(p, 'clean login after IDB failure test', "!document.getElementById('entry').hidden");
+
+      // Regression: remembered 7-day account with a stale legacy guest in localStorage discards the stale guest
+      // (never sealing it into IDB), and when the 7-day account expires, startup shows EXPIRED_SESSION_MESSAGE
+      // instead of falling back to any stale legacy or protected guest (including on subsequent reloads).
+      const remTok = host.mintUser('ari');
+      const staleBrowserGuestTok = host.mintGuest();
+      await p.evaluate(`(async () => {
+        const { saveRememberedSession } = await import('/client/device-session.mjs');
+        await saveRememberedSession({ token: ${JSON.stringify(remTok)}, pin: ${JSON.stringify(PIN)} });
+        localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(JSON.stringify({ token: staleBrowserGuestTok, pin: PIN, digest: 'stale-b1' }))});
+        sessionStorage.clear();
+      })()`);
+      await p.navigate('about:blank');
+      await p.navigate(origin + '/client/');
+      await waitFor(p, 'remembered Ari restored without sealing stale guest', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
+      assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null, 'stale legacy guest discarded');
+      assert.equal(await readIdbRecord(p, 'guest'), null, 'stale legacy guest was NOT sealed into IDB');
+
+      // Now expire the 7-day remembered account while BOTH a stale legacy guest AND a stale protected guest exist:
+      // must show EXPIRED_SESSION_MESSAGE and never fall back to GuestFox (even after reloading again).
+      const expTok = host.mintUser('ari');
+      const staleGuest2 = host.mintGuest();
+      await p.evaluate(`(async () => {
+        const { saveRememberedSession, saveProtectedGuest, REMEMBER_SESSION_MS } = await import('/client/device-session.mjs');
+        await saveRememberedSession({
+          token: ${JSON.stringify(expTok)},
+          pin: ${JSON.stringify(PIN)},
+          nowMs: Date.now() - REMEMBER_SESSION_MS - 5000,
+        });
+        await saveProtectedGuest({ token: ${JSON.stringify(staleGuest2)}, pin: ${JSON.stringify(PIN)}, digest: 'stale-idb-exp' });
+        localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(JSON.stringify({ token: staleGuest2, pin: PIN, digest: 'stale-ls-exp' }))});
+        sessionStorage.clear();
+      })()`);
+      await p.navigate('about:blank');
+      await p.navigate(origin + '/client/');
+      await waitFor(
+        p,
+        'expired remembered session shows expiry message instead of guest fallback',
+        `!document.getElementById('entry').hidden && document.getElementById('panes').hidden && document.getElementById('login-status').textContent === ${JSON.stringify(EXPIRED_SESSION_MESSAGE)}`,
+      );
+      assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null);
+      await waitUntil('stale IDB guest cleared after expired session', async () => (await readIdbRecord(p, 'guest')) === null);
+      // Subsequent reload must remain on login screen, never resurrecting the stale guest.
+      await p.navigate('about:blank');
+      await p.navigate(origin + '/client/');
+      await waitFor(p, 'remains on login after second reload', "!document.getElementById('entry').hidden && document.getElementById('panes').hidden");
+
+      // Mismatched invite pin in URL does NOT auto-sign-in or destroy a legitimate legacy guest for PIN.
+      const legitGuestTok = host.mintGuest();
+      await p.evaluate(`(() => {
+        sessionStorage.clear();
+        localStorage.setItem('noise.web.guest.v1', ${JSON.stringify(JSON.stringify({ token: legitGuestTok, pin: PIN, digest: 'legit-pin' }))});
+      })()`);
+      await p.navigate('about:blank');
+      await p.navigate(`${origin}/client/#${OTHER_PIN}.${'M'.repeat(43)}`);
+      await waitFor(p, 'mismatch invite shown without auto-signin', "!document.getElementById('invite').hidden && document.getElementById('panes').hidden");
+      assert.ok(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), 'mismatched invite URL preserves legitimate guest');
+      // Returning cleanly to /client/ restores and migrates the legitimate guest.
+      await p.navigate('about:blank');
+      await p.navigate(origin + '/client/');
+      await waitFor(p, 'legitimate guest restored after mismatched invite visit', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'GuestFox'");
+      assert.equal(await p.evaluate(`localStorage.getItem('noise.web.guest.v1')`), null);
+      await p.evaluate(`document.getElementById('logout').click()`);
+      await waitFor(p, 'final guest signed out', "!document.getElementById('entry').hidden");
     });
     await p.close();
   } finally {
