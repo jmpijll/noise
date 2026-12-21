@@ -69,10 +69,10 @@ pub(super) fn members_command(
                 return deny(Denied::Forbidden);
             }
             let now = now();
-            if expires_at <= now {
+            if expires_at <= now || expires_at > now.saturating_add(MAX_INVITE_TTL) {
                 return deny(Denied::InvalidInput("expires_at"));
             }
-            if max_uses == Some(0) {
+            if max_uses.is_some_and(|n| n == 0 || n > MAX_INVITE_USES) {
                 return deny(Denied::InvalidInput("max_uses"));
             }
             // Opportunistically prune old unreferenced expired/revoked/exhausted invites.

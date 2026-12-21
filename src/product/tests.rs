@@ -567,3 +567,18 @@ fn env_parsing_defaults_on_unless_exactly_zero() {
     assert!(env_enabled_for_value(Some(OsStr::new("00"))));
     assert!(env_enabled_for_value(Some(OsStr::new(" 0 "))));
 }
+
+#[test]
+fn accounts_rate_limited_maps_directly_to_retry_after_and_wire_payload() {
+    let err: anyhow::Error = accounts::RateLimited {
+        retry_after_ms: 4_250,
+    }
+    .into();
+    assert_eq!(rate_limited_retry_after_ms(&err), Some(4_250));
+    assert_eq!(
+        reply(err),
+        json!({"ok": false, "error": "rate_limited", "retry_after_ms": 4_250})
+    );
+    let cred_err: anyhow::Error = accounts::Denied::InvalidCredentials.into();
+    assert_eq!(rate_limited_retry_after_ms(&cred_err), None);
+}

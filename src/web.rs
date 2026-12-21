@@ -609,6 +609,15 @@ where
                 None => {
                     let client_ip =
                         resolve_client_ip(policy.peer_ip, &parts.headers, &policy.trusted_proxies);
+                    if client_ip == policy.peer_ip
+                        && let Some(tasks) = policy.tasks.upgrade()
+                    {
+                        tasks.observe_forwarding(
+                            policy.peer_ip,
+                            &parts.headers,
+                            &policy.trusted_proxies,
+                        );
+                    }
                     let approved_origin = validated_origin(&parts.headers, &policy)
                         .ok()
                         .flatten();

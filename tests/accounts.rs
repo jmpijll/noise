@@ -2849,7 +2849,8 @@ fn remembered_device_sign_in_enforces_fixed_server_expiry_and_preserves_other_se
     )
     .unwrap();
 
-    // Omitting `remember_device` or passing `false` keeps existing non-expiring behavior.
+    // Omitting `remember_device` or passing `false` keeps `expires_at` omitted from the
+    // wire response (tab-only on browser clients) while enforcing the 7-day host bound.
     let default_signed = run(
         &mut db,
         None,
@@ -2900,7 +2901,10 @@ fn remembered_device_sign_in_enforces_fixed_server_expiry_and_preserves_other_se
     let expiry_count: i64 = db
         .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(expiry_count, 1, "only remember_device:true gets an expiry row");
+    assert_eq!(
+        expiry_count, 3,
+        "all password sign-in sessions (ordinary and remembered) get a host expiry row while guest sessions do not"
+    );
     let stored_exp: i64 = db
         .query_row(
             "SELECT expires_at FROM session_expiries WHERE token_hash = ?1",
@@ -3003,7 +3007,10 @@ fn remembered_device_sign_in_enforces_fixed_server_expiry_and_preserves_other_se
     let exp_after_pw: i64 = db
         .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(exp_after_pw, 0);
+    assert_eq!(
+        exp_after_pw, 1,
+        "caller default_tok expiry row remains while others cascade"
+    );
 
     // Explicit sign_out deletes both sessions and session_expiries via FK cascade.
     let rem3 = run(
@@ -3024,7 +3031,10 @@ fn remembered_device_sign_in_enforces_fixed_server_expiry_and_preserves_other_se
     let exp_after_signout: i64 = db
         .query_row("SELECT COUNT(*) FROM session_expiries", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(exp_after_signout, 0);
+    assert_eq!(
+        exp_after_signout, 1,
+        "only caller default_tok remains after rem3 signs out"
+    );
     assert_eq!(
         denied(accounts::authenticate(&db, &rem3).map(Value::from)),
         Denied::Unauthenticated
@@ -3233,4 +3243,302 @@ fn rc16_store_upgrade_and_rollback_compatibility_with_session_expiries() {
 
     let scratch_rc17 = temp.path().join("scratch-rc17");
     noise_relay::product::preflight(&dir, &scratch_rc17).unwrap();
+}
+
+#[test]
+fn ordinary_non_remembered_sign_in_is_host_bounded_and_cannot_authorize_after_expiry() {
+    let mut db = open();
+    let host = owner(&mut db);
+    let (ava_id, ava_guest) = guest(&mut db, &host, "Ava");
+    run(
+        &mut db,
+        Some(&ava_guest),
+        json!({"op": "upgrade", "username": "ava", "password": "correct horse"}),
+    )
+    .unwrap();
+
+    let before = now_secs_for_test();
+    let signed = run(
+        &mut db,
+        None,
+        json!({"op": "sign_in", "username": "ava", "password": "correct horse"}),
+    )
+    .unwrap();
+    let after = now_secs_for_test();
+    assert!(
+        signed.get("expires_at").is_none(),
+        "ordinary non-remembered sign-in omits expires_at to keep clients tab-only"
+    );
+    let token = signed["token"].as_str().unwrap().to_owned();
+    let token_hash = session_hash_for_test(&token);
+    let stored_exp: i64 = db
+        .query_row(
+            "SELECT expires_at FROM session_expiries WHERE token_hash = ?1",
+            [&token_hash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        (before + accounts::ACCOUNT_SESSION_TTL..=after + accounts::ACCOUNT_SESSION_TTL)
+            .contains(&stored_exp),
+        "ordinary session expiry {stored_exp} outside expected 7-day window"
+    );
+
+    // Authenticates while unexpired; guest session has no expiry row.
+    assert_eq!(
+        run(&mut db, Some(&token), json!({"op": "whoami"})).unwrap()["member_id"],
+        ava_id
+    );
+    let guest_has_exp: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_expiries WHERE token_hash = ?1)",
+            [session_hash_for_test(&ava_guest)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!guest_has_exp, "guest/initial session stays unbounded");
+
+    // Once expired, ordinary session cannot authorize any command and is pruned cleanly.
+    db.execute(
+        "UPDATE session_expiries SET expires_at = ?1 WHERE token_hash = ?2",
+        rusqlite::params![now_secs_for_test() - 1, &token_hash],
+    )
+    .unwrap();
+    assert_eq!(
+        denied(accounts::authenticate(&db, &token).map(Value::from)),
+        Denied::Unauthenticated
+    );
+    assert_eq!(
+        denied(run(&mut db, Some(&token), json!({"op": "whoami"}))),
+        Denied::Unauthenticated
+    );
+    assert_eq!(accounts::prune_expired_sessions(&mut db).unwrap(), 1);
+    assert_eq!(
+        run(&mut db, Some(&ava_guest), json!({"op": "whoami"})).unwrap()["member_id"],
+        ava_id
+    );
+}
+
+#[test]
+fn sign_in_caps_sessions_per_account_gracefully_preserving_active_sessions() {
+    let mut db = open();
+    let host = owner(&mut db);
+    let (ava_id, ava_active_voice) = guest(&mut db, &host, "Ava");
+    run(
+        &mut db,
+        Some(&ava_active_voice),
+        json!({"op": "upgrade", "username": "ava", "password": "correct horse"}),
+    )
+    .unwrap();
+
+    // Put the oldest session into an active voice room so it must be preserved.
+    run(
+        &mut db,
+        Some(&ava_active_voice),
+        json!({
+            "op": "online_members",
+            "client_id": "voice-client",
+            "voice_channel": GENERAL_VOICE,
+            "voice": {"mode": "mic"},
+        }),
+    )
+    .unwrap();
+
+    // Seed an active non-voice workspace session and idle sessions up to MAX_SESSIONS_PER_ACCOUNT.
+    let active_tab = secret("active-tab");
+    let now_ts = now_secs_for_test();
+    db.execute(
+        "INSERT INTO sessions(token_hash, member_id, created_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![session_hash_for_test(&active_tab), ava_id, now_ts - 500],
+    )
+    .unwrap();
+    run(
+        &mut db,
+        Some(&active_tab),
+        json!({
+            "op": "online_members",
+            "client_id": "tab-client",
+            "voice_channel": null,
+        }),
+    )
+    .unwrap();
+
+    let idle_count = accounts::MAX_SESSIONS_PER_ACCOUNT - 2;
+    let mut idle_tokens = Vec::with_capacity(idle_count);
+    for i in 0..idle_count {
+        let tok = secret(&format!("idle{i:02}"));
+        let h = session_hash_for_test(&tok);
+        let created = now_ts - 400 + i as i64;
+        db.execute(
+            "INSERT INTO sessions(token_hash, member_id, created_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![&h, ava_id, created],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_expiries(token_hash, expires_at) VALUES (?1, ?2)",
+            rusqlite::params![&h, created + accounts::ACCOUNT_SESSION_TTL],
+        )
+        .unwrap();
+        idle_tokens.push(tok);
+    }
+
+    // One more sign-in must enforce the cap by evicting the oldest idle session (`idle_tokens[0]`),
+    // preserving active voice, active tab, newer idle sessions, and the new session.
+    let fresh = run(
+        &mut db,
+        None,
+        json!({"op": "sign_in", "username": "ava", "password": "correct horse"}),
+    )
+    .unwrap();
+    let fresh_tok = fresh["token"].as_str().unwrap();
+
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE member_id = ?1",
+            [ava_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count as usize, accounts::MAX_SESSIONS_PER_ACCOUNT);
+    assert_eq!(
+        denied(accounts::authenticate(&db, &idle_tokens[0]).map(Value::from)),
+        Denied::Unauthenticated
+    );
+    for kept in [
+        ava_active_voice.as_str(),
+        active_tab.as_str(),
+        idle_tokens[1].as_str(),
+        fresh_tok,
+    ] {
+        assert_eq!(accounts::authenticate(&db, kept).unwrap(), ava_id);
+    }
+}
+
+#[test]
+fn create_invite_defensively_bounds_expiry_and_max_uses_while_preserving_unlimited() {
+    let mut db = open();
+    let host = owner(&mut db);
+    let now_ts = now_secs_for_test();
+
+    // Past or excessively distant expiry is rejected.
+    assert_eq!(
+        denied(run(
+            &mut db,
+            Some(&host),
+            json!({"op": "create_invite", "expires_at": now_ts - 1}),
+        )),
+        Denied::InvalidInput("expires_at")
+    );
+    assert_eq!(
+        denied(run(
+            &mut db,
+            Some(&host),
+            json!({"op": "create_invite", "expires_at": now_ts + accounts::MAX_INVITE_TTL + 60}),
+        )),
+        Denied::InvalidInput("expires_at")
+    );
+    assert_eq!(
+        denied(run(
+            &mut db,
+            Some(&host),
+            json!({"op": "create_invite", "expires_at": i64::MAX}),
+        )),
+        Denied::InvalidInput("expires_at")
+    );
+
+    // Zero or excessive bounded max_uses is rejected.
+    assert_eq!(
+        denied(run(
+            &mut db,
+            Some(&host),
+            json!({"op": "create_invite", "expires_at": now_ts + 3600, "max_uses": 0}),
+        )),
+        Denied::InvalidInput("max_uses")
+    );
+    assert_eq!(
+        denied(run(
+            &mut db,
+            Some(&host),
+            json!({
+                "op": "create_invite",
+                "expires_at": now_ts + 3600,
+                "max_uses": accounts::MAX_INVITE_USES + 1,
+            }),
+        )),
+        Denied::InvalidInput("max_uses")
+    );
+
+    // Intentional unlimited uses (`max_uses: null` / omitted) and upper-bound valid values succeed.
+    let unlimited = run(
+        &mut db,
+        Some(&host),
+        json!({"op": "create_invite", "expires_at": now_ts + accounts::MAX_INVITE_TTL, "max_uses": null}),
+    )
+    .unwrap();
+    assert!(unlimited["max_uses"].is_null());
+
+    let max_bounded = run(
+        &mut db,
+        Some(&host),
+        json!({
+            "op": "create_invite",
+            "expires_at": now_ts + 3600,
+            "max_uses": accounts::MAX_INVITE_USES,
+        }),
+    )
+    .unwrap();
+    assert_eq!(max_bounded["max_uses"], accounts::MAX_INVITE_USES);
+}
+
+#[test]
+fn sign_in_throttle_public_api_matches_non_enumerating_bounded_contract() {
+    let throttle = accounts::SignInThrottle::new();
+    let t0 = std::time::Instant::now();
+    let attacker: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+    let other_ip: std::net::IpAddr = "203.0.113.20".parse().unwrap();
+    for _ in 0..accounts::SIGN_IN_THROTTLE_GRACE_FAILURES {
+        throttle.check("RealUser", attacker, t0).unwrap();
+        throttle.record_failure("realuser", attacker, t0);
+        throttle.check("NoSuchUser", attacker, t0).unwrap();
+        throttle.record_failure("nosuchuser", attacker, t0);
+    }
+    let real_err = throttle.check("REALUSER", attacker, t0).unwrap_err();
+    let ghost_err = throttle.check("NOSUCHUSER", attacker, t0).unwrap_err();
+    assert_eq!(
+        real_err.downcast_ref::<accounts::RateLimited>(),
+        ghost_err.downcast_ref::<accounts::RateLimited>()
+    );
+    // Scoped cooldown isolates another IP from the attacker's failures.
+    throttle.check("REALUSER", other_ip, t0).unwrap();
+    let wait = std::time::Duration::from_millis(
+        real_err
+            .downcast_ref::<accounts::RateLimited>()
+            .unwrap()
+            .retry_after_ms,
+    );
+    assert!(wait <= accounts::SIGN_IN_THROTTLE_MAX_BACKOFF);
+    throttle.check("realuser", attacker, t0 + wait).unwrap();
+    throttle.record_success("realuser", attacker);
+    throttle.record_failure("realuser", attacker, t0 + wait);
+    throttle.check("realuser", attacker, t0 + wait).unwrap();
+
+    // Distributed retries across distinct origins arm the shorter username-wide bound.
+    for i in 0..accounts::SIGN_IN_THROTTLE_DISTRIBUTED_GRACE_FAILURES {
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 50 + i as u8));
+        throttle.check("DistributedUser", ip, t0).unwrap();
+        throttle.record_failure("distributeduser", ip, t0);
+    }
+    let dist_err = throttle
+        .check("DISTRIBUTEDUSER", other_ip, t0)
+        .expect_err("distributed threshold should arm username-wide cooldown");
+    let dist_wait = std::time::Duration::from_millis(
+        dist_err
+            .downcast_ref::<accounts::RateLimited>()
+            .unwrap()
+            .retry_after_ms,
+    );
+    assert!(dist_wait <= accounts::SIGN_IN_THROTTLE_DISTRIBUTED_MAX_BACKOFF);
+    throttle
+        .check("distributeduser", other_ip, t0 + dist_wait)
+        .unwrap();
 }

@@ -117,6 +117,21 @@ const OWNER_INVITE_TTL: i64 = 24 * 3600;
 const RESET_TTL: i64 = 24 * 3600;
 /// Fixed lifetime for explicit "remember this device" password sign-ins (7 days).
 pub const REMEMBERED_SESSION_TTL: i64 = 7 * 24 * 3600;
+/// Host-enforced non-sliding maximum lifetime for ordinary (non-remembered)
+/// account sign-in and recovery sessions (7 days, matching remembered sessions).
+/// Non-remembered browser sign-ins remain tab-only on the client and omit
+/// `expires_at` from the wire response; guests and pre-upgrade sessions without
+/// a `session_expiries` row are preserved.
+pub const ACCOUNT_SESSION_TTL: i64 = REMEMBERED_SESSION_TTL;
+/// Maximum number of concurrent live sessions kept per account on `sign_in`.
+/// When exceeded after pruning expired sessions, idle oldest sessions are
+/// evicted first so active voice and live presence sessions are preserved.
+pub const MAX_SESSIONS_PER_ACCOUNT: usize = 20;
+/// Maximum lifetime for newly created invites (365 days). Existing stored
+/// invites continue to work until their recorded `expires_at` or revocation.
+pub const MAX_INVITE_TTL: i64 = 365 * 24 * 3600;
+/// Maximum explicit `max_uses` for a bounded invite (`None` stays unlimited).
+pub const MAX_INVITE_USES: u32 = 10_000;
 
 // Hash domains keep one kind of secret from being accepted as another.
 const SESSION: &[u8] = b"noise/session";

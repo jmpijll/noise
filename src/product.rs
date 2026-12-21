@@ -559,6 +559,7 @@ tokio::task_local! {
 
 struct Product {
     listeners: HostListeners,
+    ignored_forwarding: Arc<AtomicBool>,
     requests: Arc<RequestGate>,
     commit_gate: Arc<CommitGate>,
     /// All host-owned background tasks (`presence_expiry`, `presence_sweep`,

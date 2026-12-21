@@ -120,11 +120,26 @@ pub(super) struct TaskGroup {
 /// such as Klipy and releasing any captured `Arc<Product>` references).
 #[derive(Default)]
 pub(crate) struct HttpTasks {
+    pub(crate) ignored_forwarding: Arc<std::sync::atomic::AtomicBool>,
     connections: tokio::sync::Mutex<TaskGroup>,
     handlers: tokio::sync::Mutex<TaskGroup>,
 }
 
 impl HttpTasks {
+    // Diagnostic only. A LAN client can also set these headers. Never infer
+    // proxy trust, log the supplied address or change the rate-limit key.
+    pub(super) fn observe_forwarding(&self, peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) {
+        if (headers.contains_key("x-forwarded-for") || headers.contains_key("x-real-ip"))
+            && is_loopback_or_private(peer)
+            && !trusted.iter().any(|net| net.contains(peer))
+            && !self.ignored_forwarding.swap(true, Ordering::Relaxed)
+        {
+            eprintln!(
+                "Ignored forwarding headers from a private peer. If using a reverse proxy, check {ENV_TRUSTED_PROXIES}. Clients may share a rate limit."
+            );
+        }
+    }
+
     pub(super) async fn spawn_connection(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
         let mut group = self.connections.lock().await;
         if group.closed {

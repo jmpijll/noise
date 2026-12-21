@@ -975,6 +975,13 @@ fn checks(product: &Product, reports: &[Report], now: i64) -> Vec<Check> {
     rows.push(native);
 
     // Optional configuration.
+    if product
+        .ignored_forwarding
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        rows.push(check("forwarding", "Forwarded client IP ignored", "—", "warn", "config",
+            "A private peer sent forwarding headers. This may be a direct client. If you run a proxy, check NOISE_WEB_TRUSTED_PROXIES or clients may share a rate limit. Clears on restart."));
+    }
     if !product.klipy.is_enabled() {
         rows.push(check("gifs", "GIF search is off", "—", "warn", "config", "optional · set NOISE_KLIPY_API_KEY"));
     }

@@ -138,7 +138,7 @@ async fn results_belong_to_their_endpoint_and_an_invalid_one_never_stops_the_hos
         let host = Host::start(&dir, "native-a.example:0").await?;
         let owner = secret();
         host.call("", json!({"op": "join", "invite": invite, "join_secret": owner, "display_name": "Jamie"})).await?;
-        let created = host.call(&owner, json!({"op": "create_invite", "expires_at": 4_000_000_000i64, "max_uses": 1})).await?;
+        let created = host.call(&owner, json!({"op": "create_invite", "expires_at": now_ms() / 1000 + 3600, "max_uses": 1})).await?;
         let mara = secret();
         let joined = host
             .call("", json!({"op": "join", "invite": created["invite"], "join_secret": mara, "display_name": "Mara"}))
@@ -594,7 +594,7 @@ async fn overview_does_not_block_on_slow_update_feed() -> Result<()> {
         }
         drop(db);
         let host = Host::start(&dir, "native-a.example:47990").await?;
-        let created = host.call(&owner, json!({"op": "create_invite", "expires_at": 4_000_000_000i64, "max_uses": 1})).await?;
+        let created = host.call(&owner, json!({"op": "create_invite", "expires_at": now_ms() / 1000 + 3600, "max_uses": 1})).await?;
         let mara = secret();
         let joined = host
             .call("", json!({"op": "join", "invite": created["invite"], "join_secret": mara, "display_name": "Mara"}))

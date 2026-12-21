@@ -591,11 +591,16 @@ fn account_edits_drop_rows_exactly_when_view_access_goes() -> Result<()> {
     let boot = accounts::bootstrap(&mut db)?;
     let (owner_id, owner) = join(&mut db, boot["invite"].as_str().unwrap(), "Owner")?;
     let mut members = Vec::new();
+    let invite_expiry = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3600;
     for name in ["Ada", "Bo", "Cy"] {
         let invite = run(
             &mut db,
             &owner,
-            json!({"op":"create_invite","expires_at": 4_000_000_000i64,"max_uses":1}),
+            json!({"op":"create_invite","expires_at": invite_expiry,"max_uses":1}),
         )?["invite"]
             .as_str()
             .unwrap()
@@ -903,11 +908,16 @@ impl Host {
         let boot = accounts::bootstrap(&mut db)?;
         let (owner_id, owner) = join(&mut db, boot["invite"].as_str().unwrap(), "Owner")?;
         let mut members = Vec::new();
+        let invite_expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 3600;
         for name in names {
             let invite = run(
                 &mut db,
                 &owner,
-                json!({"op":"create_invite","expires_at": 4_000_000_000i64,"max_uses":1}),
+                json!({"op":"create_invite","expires_at": invite_expiry,"max_uses":1}),
             )?["invite"]
                 .as_str()
                 .unwrap()

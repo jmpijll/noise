@@ -92,6 +92,7 @@ impl IpRateLimit {
 pub(super) struct PasswordWork {
     slots: Arc<Semaphore>,
     limits: IpRateLimit,
+    account_throttle: crate::accounts::SignInThrottle,
 }
 
 impl PasswordWork {
@@ -99,6 +100,7 @@ impl PasswordWork {
         Self {
             slots: Arc::new(Semaphore::new(2)),
             limits: IpRateLimit::new(REFILL, BURST, "authentication rate limited"),
+            account_throttle: crate::accounts::SignInThrottle::new(),
         }
     }
 
@@ -111,6 +113,20 @@ impl PasswordWork {
             .context("server busy")?;
         self.limits.admit(origin, now)?;
         Ok(permit)
+    }
+
+    pub(super) fn check_sign_in(&self, username: &str, origin: IpAddr, now: Instant) -> Result<()> {
+        self.account_throttle
+            .check(username, origin, now.into_std())
+    }
+
+    pub(super) fn record_sign_in_failure(&self, username: &str, origin: IpAddr, now: Instant) {
+        self.account_throttle
+            .record_failure(username, origin, now.into_std());
+    }
+
+    pub(super) fn record_sign_in_success(&self, username: &str, origin: IpAddr) {
+        self.account_throttle.record_success(username, origin);
     }
 }
 
@@ -216,5 +232,68 @@ mod tests {
             "join rate limited"
         );
         assert!(joins.admit(ip, now + JOIN_REFILL).is_ok());
+    }
+
+    #[test]
+    fn account_sign_in_throttle_scopes_by_origin_and_bounds_distributed_retries() {
+        let work = PasswordWork::new();
+        let now = Instant::now();
+        let attacker: IpAddr = "198.51.100.1".parse().unwrap();
+        let attacker_mapped: IpAddr = "::ffff:198.51.100.1".parse().unwrap();
+        let legit: IpAddr = "203.0.113.55".parse().unwrap();
+
+        // Single IP (including its IPv4-mapped form) arms scoped cooldown for `(alice, attacker)`
+        // without blocking `legit` or affecting another username from `attacker`.
+        for i in 0..crate::accounts::SIGN_IN_THROTTLE_GRACE_FAILURES {
+            let ip = if i % 2 == 0 {
+                attacker
+            } else {
+                attacker_mapped
+            };
+            let _permit = work.admit(ip, now).unwrap();
+            work.check_sign_in("Alice", ip, now).unwrap();
+            work.record_sign_in_failure("alice", ip, now);
+        }
+        let scoped_err = work
+            .check_sign_in("ALICE", attacker, now)
+            .expect_err("attacker IP must hit scoped cooldown");
+        assert!(
+            scoped_err
+                .downcast_ref::<crate::accounts::RateLimited>()
+                .is_some()
+        );
+        work.check_sign_in("bob", attacker, now).unwrap();
+        work.check_sign_in("alice", legit, now).unwrap();
+
+        // Distributed failures across many distinct IPs each pass the per-IP limit, yet
+        // still arm the permissive username-wide cooldown with bounded retry_after_ms.
+        for i in 0..crate::accounts::SIGN_IN_THROTTLE_DISTRIBUTED_GRACE_FAILURES {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 10 + i as u8));
+            let _permit = work.admit(ip, now).unwrap();
+            work.check_sign_in("MalloryTarget", ip, now).unwrap();
+            work.record_sign_in_failure("mallorytarget", ip, now);
+        }
+        let fresh_ip: IpAddr = "203.0.113.88".parse().unwrap();
+        let _permit = work.admit(fresh_ip, now).unwrap();
+        let dist_err = work
+            .check_sign_in("MALLORYTARGET", fresh_ip, now)
+            .expect_err("fresh IP must hit username-wide distributed cooldown");
+        let rl = dist_err
+            .downcast_ref::<crate::accounts::RateLimited>()
+            .expect("accounts::RateLimited");
+        assert!(
+            rl.retry_after_ms
+                <= crate::accounts::SIGN_IN_THROTTLE_DISTRIBUTED_MAX_BACKOFF.as_millis() as u64
+        );
+        // Another username from the same IP is unaffected.
+        work.check_sign_in("bob", fresh_ip, now).unwrap();
+        // Cooldown expires cleanly without prolonged lockout and clears on success.
+        let after_cooldown = now + crate::accounts::SIGN_IN_THROTTLE_DISTRIBUTED_BASE_BACKOFF;
+        work.check_sign_in("mallorytarget", fresh_ip, after_cooldown)
+            .unwrap();
+        work.record_sign_in_success("mallorytarget", fresh_ip);
+        work.record_sign_in_failure("mallorytarget", fresh_ip, after_cooldown);
+        work.check_sign_in("mallorytarget", fresh_ip, after_cooldown)
+            .unwrap();
     }
 }

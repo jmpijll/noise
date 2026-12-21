@@ -1010,6 +1010,18 @@ fn resolve_client_ip_only_trusts_forwarded_headers_from_configured_proxies() {
         HeaderValue::from_static("1.2.3.4, 203.0.113.50, 172.18.0.5"),
     );
 
+    let tasks = HttpTasks::default();
+    tasks.observe_forwarding(proxy, &HeaderMap::new(), &[]);
+    tasks.observe_forwarding(other_peer, &headers, &[]);
+    tasks.observe_forwarding(proxy, &headers, &trusted);
+    assert!(!tasks.ignored_forwarding.load(Ordering::Relaxed));
+    tasks.observe_forwarding(proxy, &headers, &[]);
+    assert!(tasks.ignored_forwarding.load(Ordering::Relaxed));
+    assert!(
+        !HttpTasks::default()
+            .ignored_forwarding
+            .load(Ordering::Relaxed)
+    );
     // Without trusted_proxies configured, forwarded headers are ignored even from private peers.
     assert_eq!(resolve_client_ip(proxy, &headers, &[]), proxy);
     // Untrusted peer cannot spoof X-Forwarded-For even when trusted_proxies is set.

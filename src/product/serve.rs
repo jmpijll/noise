@@ -249,7 +249,9 @@ pub(super) async fn serve_until_with_hooks(
     let mut bandwidth = Bandwidth::new(budget);
     bandwidth.gateway = gateway.as_ref().map(Arc::downgrade).unwrap_or_default();
     let server_pin_bytes = crate::identity::fingerprint(&directory.join("client"))?;
+    let http_tasks = Arc::new(crate::web::HttpTasks::default());
     let product = Arc::new(Product {
+        ignored_forwarding: http_tasks.ignored_forwarding.clone(),
         listeners,
         requests: Arc::new(RequestGate::new(commit_gate.clone())),
         commit_gate,
@@ -337,7 +339,6 @@ pub(super) async fn serve_until_with_hooks(
         hook("admin_port", directory);
     }
     write_admin_port(directory, local.local_addr()?.port())?;
-    let http_tasks = Arc::new(crate::web::HttpTasks::default());
     let mut web_task = match web {
         Some(server) => {
             let web_product = product.clone();
@@ -407,21 +408,8 @@ pub(super) async fn serve_until_with_hooks(
                                 if authenticated.load(Ordering::Acquire) {
                                     auth.mark_authenticated();
                                 }
-                                let retry_after_ms = result.as_ref().err().and_then(|error| {
-                                    error
-                                        .downcast_ref::<voice_preview::RateLimited>()
-                                        .map(|limited| limited.retry_after_ms)
-                                        .or_else(|| {
-                                            error
-                                                .downcast_ref::<crate::klipy::RateLimited>()
-                                                .map(|limited| limited.retry_after_ms)
-                                        })
-                                        .or_else(|| {
-                                            error
-                                                .downcast_ref::<crate::cross_dm::RateLimited>()
-                                                .map(|limited| limited.retry_after_ms)
-                                        })
-                                });
+                                let retry_after_ms =
+                                    result.as_ref().err().and_then(rate_limited_retry_after_ms);
                                 let bytes = response_bytes(result, &data);
                                 // Keep `in_flight` alive inside the HTTP
                                 // response until Hyper writes and flushes the

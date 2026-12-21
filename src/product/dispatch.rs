@@ -40,22 +40,36 @@ pub(super) fn log_failure(label: &str, error: &anyhow::Error) {
     eprintln!("request failed: {label}{sqlite}: {kind}");
 }
 
+pub(super) fn rate_limited_retry_after_ms(error: &anyhow::Error) -> Option<u64> {
+    error
+        .downcast_ref::<accounts::RateLimited>()
+        .map(|limited| limited.retry_after_ms)
+        .or_else(|| {
+            error
+                .downcast_ref::<voice_preview::RateLimited>()
+                .map(|limited| limited.retry_after_ms)
+        })
+        .or_else(|| {
+            error
+                .downcast_ref::<crate::klipy::RateLimited>()
+                .map(|limited| limited.retry_after_ms)
+        })
+        .or_else(|| {
+            error
+                .downcast_ref::<crate::cross_dm::RateLimited>()
+                .map(|limited| limited.retry_after_ms)
+        })
+}
+
 pub(super) fn response_bytes(response: Result<Value>, request: &[u8]) -> Vec<u8> {
     let value = match response {
         Ok(value) => json!({"ok":true,"result":value}),
         Err(error) => {
             // Domain errors contain user-readable policy reasons. Keep storage,
             // serialization and transport internals out of network responses.
-            if let Some(limited) = error.downcast_ref::<voice_preview::RateLimited>() {
-                let value = json!({"ok":false,"error":"rate_limited","retry_after_ms":limited.retry_after_ms});
-                return serde_json::to_vec(&value).expect("JSON value is serializable");
-            }
-            if let Some(limited) = error.downcast_ref::<crate::klipy::RateLimited>() {
-                let value = json!({"ok":false,"error":"rate_limited","retry_after_ms":limited.retry_after_ms});
-                return serde_json::to_vec(&value).expect("JSON value is serializable");
-            }
-            if let Some(limited) = error.downcast_ref::<crate::cross_dm::RateLimited>() {
-                let value = json!({"ok":false,"error":"rate_limited","retry_after_ms":limited.retry_after_ms});
+            if let Some(retry_after_ms) = rate_limited_retry_after_ms(&error) {
+                let value =
+                    json!({"ok":false,"error":"rate_limited","retry_after_ms":retry_after_ms});
                 return serde_json::to_vec(&value).expect("JSON value is serializable");
             }
             if let Some(crate::cross_dm::Denied::DmRedirected {
@@ -754,6 +768,11 @@ pub(super) async fn dispatch(
             // B-09 & A1: decode/resize avatars & server icons and run Argon2
             // password hashing/verification outside the SQLite write slot so
             // concurrent chat writes never wait on CPU-heavy work.
+            let sign_in_username = if let SignIn { ref username, .. } = command {
+                Some(username.clone())
+            } else {
+                None
+            };
             let prepared_account = match command {
                 SignIn {
                     username,
@@ -761,6 +780,9 @@ pub(super) async fn dispatch(
                     remember_device,
                 } => {
                     let _permit = password_slot;
+                    product
+                        .passwords
+                        .check_sign_in(&username, origin, Instant::now())?;
                     let lookup_user = username.clone();
                     let lookup_pwd = password.clone();
                     let lookup = product
@@ -768,10 +790,28 @@ pub(super) async fn dispatch(
                             accounts::lookup_sign_in(db, &lookup_user, lookup_pwd.expose())
                         })
                         .await?;
-                    let (member, expected_hash) = tokio::task::spawn_blocking(move || {
+                    let verified = tokio::task::spawn_blocking(move || {
                         accounts::verify_sign_in_lookup(lookup, password.expose())
                     })
-                    .await??;
+                    .await?;
+                    let (member, expected_hash) = match verified {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            if matches!(
+                                err.downcast_ref::<accounts::Denied>(),
+                                Some(
+                                    accounts::Denied::InvalidCredentials | accounts::Denied::Banned
+                                )
+                            ) {
+                                product.passwords.record_sign_in_failure(
+                                    &username,
+                                    origin,
+                                    Instant::now(),
+                                );
+                            }
+                            return Err(err);
+                        }
+                    };
                     PreparedAccount::SignIn {
                         member,
                         expected_hash,
@@ -901,6 +941,9 @@ pub(super) async fn dispatch(
             };
             let cleared_dm_routes: Arc<Mutex<Vec<i64>>> = Arc::default();
             let cleared_dm_routes_exec = cleared_dm_routes.clone();
+            let evicted_sessions = Arc::new(AtomicBool::new(false));
+            let evicted_sessions_exec = evicted_sessions.clone();
+            let sign_in_evict_prod = product.clone();
             let execute = move |db: &mut Db| {
                 if let Some((role, rooms)) = &deleted_role {
                     // Its grants, before the delete removes them.
@@ -911,7 +954,19 @@ pub(super) async fn dispatch(
                         member,
                         expected_hash,
                         remember_device,
-                    } => accounts::finish_sign_in(db, member, &expected_hash, remember_device)?,
+                    } => {
+                        let (reply, evicted) = accounts::finish_sign_in_with_eviction(
+                            db,
+                            member,
+                            &expected_hash,
+                            remember_device,
+                        )?;
+                        if evicted > 0 {
+                            sign_in_evict_prod.close_unauthorized_live_peers(db);
+                            evicted_sessions_exec.store(true, Ordering::Release);
+                        }
+                        reply
+                    }
                     PreparedAccount::Upgrade(prepared) => {
                         let token = session
                             .as_deref()
@@ -1049,13 +1104,27 @@ pub(super) async fn dispatch(
                 }
                 Ok(result)
             };
-            let reply = if effects.revokes {
+            let reply_result = if effects.revokes {
                 product.change(execute).await
             } else if read_only {
                 product.with_read_db(execute).await
             } else {
                 product.with_write_db(execute).await
-            }?;
+            };
+            // Only genuine credential failures in `verify_sign_in_lookup` count
+            // toward sign-in backoff; a post-verify password-change/reset race
+            // in `finish_sign_in_with_eviction` still returns generic
+            // `invalid_credentials` without penalizing the user.
+            if let Some(username) = sign_in_username.as_deref()
+                && reply_result.is_ok()
+            {
+                product.passwords.record_sign_in_success(username, origin);
+            }
+            let reply = reply_result?;
+            let sign_in_evicted = evicted_sessions.load(Ordering::Acquire);
+            if sign_in_evicted && let Some(state) = &product.preview {
+                state.access_changed();
+            }
             // A replayed join (the same join secret, `retried: true`) changes
             // no membership: no roster event and no preview revision, as for
             // any read (only a first join publishes).
@@ -1140,7 +1209,7 @@ pub(super) async fn dispatch(
             if effects.member_mut {
                 product.emit(ServerEvent::Members);
             }
-            if roster_mut {
+            if roster_mut || sign_in_evicted {
                 product.sync_presence_all().await;
             }
             Ok(reply)

@@ -406,7 +406,8 @@ pub(super) async fn visible_events(
                                     && (entry.latest_seq, entry.change_seq)
                                         == (snapshot.latest_seq, snapshot.change_seq)
                                 {
-                                    entry.prev_other_seq = snapshot.prev_other_seq;
+                                    // Keep the previous sequence and its invite classification together.
+                                    *entry = snapshot;
                                 }
                             }
                             states.insert(channel_id, state.clone());
