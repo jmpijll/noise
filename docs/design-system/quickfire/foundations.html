@@ -17,6 +17,7 @@
 <style>
 @font-face { font-family:Figtree; src:url(../../../assets/fonts/figtree/Figtree-Variable.woff2); font-weight:300 900 }
 html, body, html:has(body[data-layout="phone"]), body[data-layout="phone"] { height:auto; overflow:visible; position:static }
+html { scrollbar-gutter:stable }
 main { margin:auto; max-width:760px; padding:var(--panel-pad) }
 h1,h2 { font-size:var(--fs-12); margin:var(--panel-pad) 0 var(--sp-4) }
 p { color:var(--fg2); margin:var(--sp-4) 0 }
@@ -75,6 +76,8 @@ svg.sprite { position:absolute;width:0;height:0 }
 </style>
 <body>
 <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+<symbol id="i-micoff" viewBox="0 0 24 24"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
 <symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5Z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/></symbol>
 <symbol id="i-head" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
 <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
@@ -99,6 +102,9 @@ svg.sprite { position:absolute;width:0;height:0 }
   <section id="W124"></section>
   <section id="W125"></section>
   <section id="W126"></section>
+  <section id="W127"></section>
+  <section id="W128"></section>
+  <section id="W129"></section>
 </div></div>
 </main>
 <script>
@@ -146,7 +152,7 @@ function profile(letter) {
     '<button class="btn '+(letter==='B'?'primary':'')+'">'+choice[2]+'</button></div></div>';
 }
 
-const selected = {121:'B',122:'B',123:'C'};
+const selected = {121:'B',122:'B',123:'C',124:'A',125:'B',126:'B'};
 const action = (id, label, primary=false) =>
   '<button class="btn'+(primary?' primary':'')+'" data-action="'+id+'">'+label+'</button>';
 function setupRow(symbol, title, detail, actions) {
@@ -178,6 +184,26 @@ function lostOutput(letter) {
   return setupRow('head','Studio headset disconnected','Playback paused · Mic off',
     choose+(letter==='B'?action('speakers','Use desk speakers',true):''));
 }
+function lostInput(letter) {
+  const choose=action('input','Choose input');
+  const quick=letter==='B'?action('start','Turn on desk mic',true):
+    letter==='C'?action('test','Test desk mic',true):'';
+  return setupRow('micoff','Headset mic disconnected','Listen only · Mic off',choose+quick);
+}
+function partialSetup(letter) {
+  const missing='Headset mic unavailable · Mic off';
+  if(letter==='A') return setupRow('vol','Still using desk speakers',missing,action('choose','Choose output'));
+  if(letter==='B') return setupRow('head','Studio headphones restored',missing,action('input','Choose input')+action('revert','Undo'));
+  return setupRow('head','Studio headphones available',missing,action('stay','Stay')+action('switch','Use headphones',true));
+}
+function updateSetup(letter) {
+  const [detail,buttons]={
+    A:['Saved to Studio headset',action('undo','Undo')],
+    B:['This call only',action('saveChange','Save to headset')],
+    C:['Keep Strong for future calls?',action('once','Just this call')+action('saveChange','Always',true)]
+  }[letter];
+  return setupRow('mic','Noise suppression · Strong',detail,buttons);
+}
 function wireSetup(card) {
   const status=card.querySelector('[role=status]');
   const controls=card.querySelector('.buttons');
@@ -192,11 +218,11 @@ function wireSetup(card) {
   if(toggle) toggle.onchange=()=>{
     status.querySelector('small').textContent='Studio headset · '+(toggle.checked?'Restore on':'Restore off');
   };
-  function finish(title, detail, symbol) {
+  function finish(title, detail, symbol, actions='') {
     status.querySelector('b').textContent=title;
     status.querySelector('small').textContent=detail;
     card.querySelector('use').setAttribute('href','#i-'+symbol);
-    controls.replaceChildren();
+    controls.innerHTML=actions;
     status.tabIndex=-1;
     status.focus();
   }
@@ -204,6 +230,28 @@ function wireSetup(card) {
     const target=e.target.closest('button');
     if(!target) return;
     switch(target.dataset.action) {
+      case 'input': {
+        const field=document.createElement('select');
+        field.setAttribute('aria-label','Microphone');
+        field.innerHTML='<option value="">Choose input</option><option>Desk mic</option><option>USB mic</option>';
+        field.onchange=()=>{
+          if(!field.value) return;
+          card.dataset.mic=field.value;
+          finish(field.value,'Listen only · Mic off','micoff',action('start','Turn on mic',true));
+        };
+        target.replaceWith(field);
+        field.focus();
+        break;
+      }
+      case 'start': finish(card.dataset.mic||'Desk mic','Mic on · In call','mic'); break;
+      case 'test': finish('Desk mic test','Test finished · Nobody heard you','mic',
+        action('input','Choose input')+action('start','Turn on desk mic',true)); break;
+      case 'revert':
+      case 'stay': finish('Desk speakers','Playing · Mic off','vol'); break;
+      case 'switch': finish('Studio headphones','Playing · Mic off','head',action('revert','Undo')); break;
+      case 'saveChange': finish('Noise suppression · Strong','Saved to Studio headset','mic',action('undo','Undo')); break;
+      case 'undo': finish('Noise suppression · Standard','Studio headset · Previous setting restored','mic'); break;
+      case 'once': finish('Noise suppression · Strong','This call only · Standard next time','mic'); break;
       case 'save':
       case 'show':
         details.hidden=!details.hidden;
@@ -253,7 +301,19 @@ const cases = [
   [126,'What happens if the headset disconnects?', 'The mic is off and the call stays connected. Assume Noise can control the output. C requires separate opt-in for the backup speakers.',lostOutput,
    ['Choose an output','Keep playback private until you choose a destination.'],
    ['Offer the last speakers','Switch in one tap, or choose another output.'],
-   ['Use approved speakers','Audio continues out loud before you can undo it.']]
+   ['Use approved speakers','Audio continues out loud before you can undo it.']],
+  [127,'How should you resume speaking on desktop?', 'Your active mic disconnected. These trials replace automatic fallback with an explicit action. Choosing an input alone leaves the mic off. Phone recovery follows V33.',lostInput,
+   ['Choose first','Select a mic, then turn it on. More steps each time.'],
+   ['Offer a named mic','One tap starts the available default mic. Check the name before tapping.'],
+   ['Offer a private test','Check the sound before anyone hears you. Adds a step.']],
+  [128,'What if only the headphones reconnect?', 'You opted in to restore and are listening on desk speakers. The headset mic is missing. No option opens a mic on reconnect.',partialSetup,
+   ['Wait for both devices','Keeps the setup together. Sound stays on speakers.'],
+   ['Restore headphones now','Sound moves immediately. Choose another mic separately if needed.'],
+   ['Ask before switching','Keeps playback where it is until you confirm.']],
+  [129,'How should changes update a saved headset?', 'You changed noise suppression from Standard to Strong in a call. Strong is already active.',updateSetup,
+   ['Save with Undo','No extra step. Temporary changes can stick.'],
+   ['Save manually','Safe to experiment. Easy to forget to save.'],
+   ['Ask each time','Explicit choice for each change. Interrupts adjustments.']]
 ];
 
 function render() {

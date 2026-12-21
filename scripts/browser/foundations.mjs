@@ -26,11 +26,11 @@ try {
             caption:el.querySelector('.caption').offsetHeight };
         });
       })()`);
-      assert.equal(frames.length,18);
+      assert.equal(frames.length,27);
       assert.deepEqual(await read(`[...document.querySelectorAll('.picked')].map(b=>{
         const a=b.closest('article');
         return a.parentElement.id+a.dataset.option;
-      })`),['W121B','W122B','W123C']);
+      })`),['W121B','W122B','W123C','W124A','W125B','W126B']);
       assert.ok(await read('document.documentElement.scrollHeight >= document.querySelector("main").offsetHeight'));
       if (layout!=='phone') {
         const sizes=await read(`[...document.querySelectorAll('#W122 .sel')].map(el=>el.offsetWidth)`);
@@ -101,6 +101,40 @@ try {
         && status(fallback).includes('Playback paused') && [pick,offer,fallback].every(el=>status(el).includes('Mic off'));
       $('reset').click();
       return ok && !document.querySelector('.setup input:checked');
+    })()`),true);
+    assert.equal(await read(`(()=>{
+      const row=(n,letter)=>document.querySelector('#W'+n+' .variant-'+letter);
+      const press=(el,id)=>el.querySelector('[data-action='+id+']').click();
+      const status=el=>el.querySelector('[role=status]').textContent;
+      const pick=row(127,'A'), named=row(127,'B'), test=row(127,'C');
+      if(![pick,named,test].every(el=>status(el).includes('Mic off'))) return false;
+      press(pick,'input');
+      const input=pick.querySelector('select');
+      if(document.activeElement!==input) return false;
+      input.selectedIndex=2;
+      input.dispatchEvent(new Event('change'));
+      if(!status(pick).includes('Mic off')) return false;
+      press(pick,'start');
+      press(named,'start');
+      press(test,'test');
+      if(!status(pick).includes('USB mic') || !status(named).includes('Desk mic') ||
+        !status(test).includes('Test finished') || status(test).includes('Mic on')) return false;
+      press(test,'start');
+      if(![pick,named,test].every(el=>status(el).includes('Mic on'))) return false;
+      const wait=row(128,'A'), restored=row(128,'B'), ask=row(128,'C');
+      press(restored,'revert');
+      press(ask,'switch');
+      if(!status(restored).includes('Desk speakers') || !status(ask).includes('Studio headphones') ||
+        ![wait,restored,ask].every(el=>status(el).includes('Mic off'))) return false;
+      const auto=row(129,'A'), manual=row(129,'B'), prompt=row(129,'C');
+      press(auto,'undo');
+      press(manual,'saveChange');
+      press(prompt,'once');
+      const ok=status(auto).includes('Standard') && status(manual).includes('Saved') &&
+        status(prompt).includes('Standard next time');
+      $('reset').click();
+      return ok && status(row(127,'B')).includes('Mic off') &&
+        status(row(128,'B')).includes('restored') && status(row(129,'A')).includes('Strong');
     })()`),true);
     console.log('PASS',width,layout,scale);
   }

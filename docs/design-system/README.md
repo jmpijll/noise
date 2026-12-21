@@ -488,6 +488,12 @@ Keep “Sign in again” (`.chrome-btn.is-active`) beside the banner text, hide 
 
 **W123 · Option C · Selected 21 December 2026.** Restore a saved headset setup on reconnect only after explicit opt-in for that headset. Identify what changed and offer Undo to return to the preceding setup. Never start capture, unmute or override Listen only through restore or Undo. A profile is independent of the existing default microphone fallback preference. [Compare reconnect behaviour](quickfire/foundations.html#W123).
 
+**W124 · Option A · Selected 21 December 2026.** Place “Restore on reconnect” beside Output for the selected headset. Start off for each new headset. Identify the headset next to the switch and in its accessible name. Keep the V12 test and V13 chooser available independently. [Compare opt-in controls](quickfire/foundations.html#W124).
+
+**W125 · Option B · Selected 21 December 2026.** Save the input, output and mic processing preferences such as noise suppression and echo cancellation locally per headset. Keep listening levels shared. W123 applies to both restore and Undo. A saved input is a preference and never authorizes capture. [Compare saved settings](quickfire/foundations.html#W125).
+
+**W126 · Option B · Selected 21 December 2026.** When a headset disconnects during a call and Noise controls playback, stay connected and pause sound. Offer the last speakers by name in one tap if still available. Keep “Choose output” available when supported. Never send audio to speakers automatically. Where the operating system controls routing, describe the actual state and direct the user to its output picker. [Compare output recovery](quickfire/foundations.html#W126).
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.
