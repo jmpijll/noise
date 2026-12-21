@@ -22,6 +22,10 @@ strong{margin-bottom:10px}
 em{font-style:normal;margin-left:auto}
 footer{padding:10px;border-radius:6px;background:var(--bg3)}
 button,select{background:var(--bg3);color:var(--fg);border:1px solid var(--line2);border-radius:8px;min-height:44px;font:inherit;padding-inline:12px}
+#home-frames label{display:grid;gap:var(--sp-2);min-width:0}
+#home-frames select{width:100%;min-width:0}
+#home-frames figure{margin:0}
+#home-frames figcaption{color:var(--fg2)}
 @media(max-width:600px){section{grid-template-columns:1fr}}
 </style>
 <body data-theme="dusk">
@@ -31,6 +35,7 @@ button,select{background:var(--bg3);color:var(--fg);border:1px solid var(--line2
 <label>Theme <select onchange="document.body.dataset.theme=this.value"><option value="dusk">Dusk</option><option value="paper">Paper</option><option value="contrast">Contrast</option></select></label>
 <button type="button" aria-pressed="false" onclick="this.setAttribute('aria-pressed',String(this.getAttribute('aria-pressed')!=='true'));document.querySelectorAll('article section:nth-of-type(n+3)').forEach(el=>el.hidden=this.getAttribute('aria-pressed')==='true')">Hide unselected alternatives</button>
 <article id="W113"><h2>W113 · Two shared servers</h2>
+<a href="#home-frames">Compare the home server controls on desktop and phone</a>
 <section><div><b>Today · Separate histories</b><p>Two independent servers can both have someone called Mara. Names and local account numbers can match by accident.</p></div><div class="mock"><strong>After Hours · Direct messages</strong><div class="row"><i>M</i><div>Mara<small>After Hours</small></div><em>1 unread</em></div><footer>Switch servers to look for other messages.</footer></div></section>
 <section><div><b>A · Selected · Agree on one conversation</b><p>Both people link their accounts for this conversation and agree where new messages go. Past messages stay readable on each server. If the chosen server is offline, sending waits.</p></div><div class="mock"><strong>Direct messages</strong><div class="row"><i>M</i><div>Mara<small>After Hours · Linked with Studio</small></div><em>1 unread</em></div><footer>Open earlier messages on Studio ↗</footer></div></section>
 <section><div><b>B · Keep both conversations</b><p>Show the server on each row. Each history has its own unread count, and you choose where to write. No linking, but two places to check.</p></div><div class="mock"><strong>Direct messages</strong><div class="row"><i>M</i><div>Mara<small>After Hours</small></div><em>1 unread</em></div><div class="row"><i>M</i><div>Mara<small>Studio</small></div><em>2 unread</em></div><footer>Messages stay on the selected server.</footer></div></section>
@@ -86,8 +91,94 @@ button,select{background:var(--bg3);color:var(--fg);border:1px solid var(--line2
 <details><summary>Home · Read and reply</summary>
 <img loading="lazy" src="workspace/w113-home.png" alt="Home · Read and reply on desktop">
 <img loading="lazy" src="workspace/w113-home-phone.png" alt="Home · Read and reply on phone"></details>
-<details><summary>Earlier server · Read and open home</summary>
-<img loading="lazy" src="workspace/w113-earlier-open.png" alt="Earlier server · Read and open home on desktop">
-<img loading="lazy" src="workspace/w113-earlier-open-phone.png" alt="Earlier server · Read and open home on phone"></details>
+</article>
+<article id="home-frames">
+<h2>W113 A · Open home from an earlier conversation</h2>
+<p>Both people have already agreed where new messages go. Choose which server on this device opens that conversation. The earlier messages stay on Studio.</p>
+<div class="row">
+  <label>Screen
+    <select id="home-screen">
+      <option value="desktop">Desktop · 1240 × 760</option>
+      <option value="phone">Phone · 390 × 780</option>
+    </select>
+  </label>
+  <label>Compare controls
+    <select id="home-step">
+      <option>Before · Choose a server</option>
+      <option selected>A · Choose a server</option>
+      <option>A · Review the selection</option>
+      <option>Before · Open home</option>
+      <option>A · Open or change server</option>
+    </select>
+  </label>
+</div>
+<div aria-live="polite">
+  <figure hidden>
+    <img loading="lazy" src="workspace/w113-earlier-choose.png" alt="Desktop before · Which server is home? and Write here">
+    <img loading="lazy" src="workspace/w113-earlier-choose-phone.png" alt="Phone before · Server list and Write here on one row">
+    <figcaption>Before · Choosing an item immediately asked for confirmation. This saved a click, but an arrow key could interrupt browsing.</figcaption>
+  </figure>
+  <figure>
+    <img loading="lazy" src="workspace/w113-home-choose.png" alt="Desktop · Which server is home? with Use server… disabled and Write here">
+    <img loading="lazy" src="workspace/w113-home-choose-phone.png" alt="Phone · Server list and Use server… above Write here">
+    <figcaption>A · Selected · Browse the list with the arrow keys. Use server… stays disabled until you choose a server. At 390 px, Write here moves to a second row to keep each target 44 px tall.</figcaption>
+  </figure>
+  <figure hidden>
+    <img loading="lazy" src="workspace/w113-home-selected.png" alt="Desktop · A server is selected and Use server… is available">
+    <img loading="lazy" src="workspace/w113-home-selected-phone.png" alt="Phone · The selected server and Use server… share a row">
+    <figcaption>A · Selected · Use server… adds a step so you can review the server and key before confirming. Cancel returns to the list without saving a shortcut.</figcaption>
+  </figure>
+  <figure hidden>
+    <img loading="lazy" src="workspace/w113-earlier-open.png" alt="Desktop before · Open home and Write here">
+    <img loading="lazy" src="workspace/w113-earlier-open-phone.png" alt="Phone before · Open home and Write here">
+    <figcaption>Before · Two buttons left more room for the server name. There was no way here to correct a saved shortcut.</figcaption>
+  </figure>
+  <figure hidden>
+    <img loading="lazy" src="workspace/w113-home-open.png" alt="Desktop · Open home, Change server… and Write here">
+    <img loading="lazy" src="workspace/w113-home-open-phone.png" alt="Phone · Open home, Change server… and Write here on one row">
+    <figcaption>A · Selected · Open home uses the saved shortcut. Change server… clears it on this device and returns to the list. All three actions fit on one row at 390 px.</figcaption>
+  </figure>
+</div>
+<p>Write here asks to reopen this conversation for replies. The home stays active, so new messages could end up in two places.</p>
+<script>
+const screenChoice = document.getElementById('home-screen');
+const stepChoice = document.getElementById('home-step');
+if (matchMedia('(max-width: 600px)').matches) screenChoice.value = 'phone';
+function showHomeFrame() {
+  document.querySelectorAll('#home-frames figure').forEach((frame, step) => {
+    frame.hidden = step !== stepChoice.selectedIndex;
+    frame.querySelectorAll('img').forEach((image, screen) => {
+      image.hidden = screen !== screenChoice.selectedIndex;
+    });
+  });
+}
+screenChoice.onchange = stepChoice.onchange = showHomeFrame;
+showHomeFrame();
+</script>
+</article>
+<article id="identity-recovery">
+<h2>Windows · Noise ID recovery</h2>
+<p>Compare the same sample servers in an 820 px window with a simulated Windows caption and a narrow 390 px window. The notices explain what is paused and which data you can restore. Multiple notices can push saved servers below the fold.</p>
+<details><summary>Before · Saved servers and Noise ID</summary>
+<img loading="lazy" src="workspace/id-recovery-before.png" alt="Before · Saved servers and Noise ID · desktop">
+<img loading="lazy" src="workspace/id-recovery-before-narrow.png" alt="Before · Saved servers and Noise ID · narrow window"></details>
+<details><summary>One server saved under two addresses</summary>
+<img loading="lazy" src="workspace/id-recovery-alias.png" alt="One server saved under two addresses · desktop">
+<img loading="lazy" src="workspace/id-recovery-alias-narrow.png" alt="One server saved under two addresses · narrow window"></details>
+<details><summary>Restored from a readable copy</summary>
+<img loading="lazy" src="workspace/id-recovery-repair.png" alt="Restored from a readable copy · desktop">
+<img loading="lazy" src="workspace/id-recovery-repair-narrow.png" alt="Restored from a readable copy · narrow window"></details>
+<details><summary>Windows blocked access to records</summary>
+<img loading="lazy" src="workspace/id-recovery-blocked.png" alt="Windows blocked access to records · desktop">
+<img loading="lazy" src="workspace/id-recovery-blocked-narrow.png" alt="Windows blocked access to records · narrow window"></details>
+<details><summary>Unreadable ownership records</summary>
+<img loading="lazy" src="workspace/id-recovery-damaged.png" alt="Unreadable ownership records · desktop">
+<img loading="lazy" src="workspace/id-recovery-damaged-narrow.png" alt="Unreadable ownership records · narrow window"></details>
+<details><summary>Unavailable home history</summary>
+<img loading="lazy" src="workspace/id-recovery-history.png" alt="Unavailable home history · desktop">
+<img loading="lazy" src="workspace/id-recovery-history-narrow.png" alt="Unavailable home history · narrow window"></details>
+<details><summary>Two notices in one window</summary>
+<img loading="lazy" src="workspace/id-recovery-conflict.png" alt="Two notices in one window · desktop">
+<img loading="lazy" src="workspace/id-recovery-conflict-narrow.png" alt="Two notices in one window · narrow window"></details>
 </article>
 </body></html>

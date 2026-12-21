@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noise · External previews</title>
+<link rel="stylesheet" href="../../../src/browser/tokens.css">
+<link rel="stylesheet" href="../../../src/browser/settings.css">
+<style>
+*{box-sizing:border-box}
+body{max-width:900px;margin:auto;padding:16px;background:var(--bg1);color:var(--fg);font:14px/1.45 var(--ui)}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:18px 14px}
+article{display:flex;flex-direction:column;gap:6px;min-width:0}
+section{display:flex;align-items:flex-start;gap:12px;padding:16px;border:1px solid var(--line2);border-radius:var(--radius,12px);background:var(--bg2);color:var(--fg);min-height:180px;font:15px/1.4 var(--ui)}
+i{display:grid;place-items:center;flex:none;width:36px;height:36px;border-radius:50%;background:var(--amber);color:var(--amber-ink);font:700 14px var(--ui)}
+time{font-size:11px;color:var(--fg2);margin-left:6px}
+aside{min-width:0;overflow-wrap:anywhere}
+.url{color:var(--blue);font-size:14px}
+button{color:var(--fg);background:var(--bg3);border:1px solid var(--line2);border-radius:8px;min-height:28px;padding:4px 12px;font:600 12.5px var(--ui);cursor:pointer;margin-top:8px}
+button:hover{border-color:var(--amber)}
+button:focus-visible{outline:2px solid var(--focus)}
+small{font-size:13px;color:var(--muted-foreground,var(--fg2))}
+svg{display:block;width:182px;max-width:100%;margin-top:6px;border-radius:8px}
+@media(pointer:coarse),(max-width:500px){button{min-height:44px}}
+</style>
+<h2 id="W119">External previews · W119</h2>
+<p>Automatic previews stay on by default. Try the Appearance setting below. All examples use local artwork.</p>
+<div id="settings-editor"><label class="row"><b>External previews</b><input class="sw" id="previews" type="checkbox" checked role="switch"></label></div>
+<p><small>Load linked images, GIFs and video thumbnails automatically. Other sites can see your IP address. Uploaded files still appear when this is off.</small></p>
+<main></main>
+<template><svg viewBox="0 0 200 94" role="img" aria-label="Sample sunset"><rect width="200" height="94" fill="#604979"/><circle cx="142" cy="39" r="22" fill="#ffd392"/><path d="M0 65L40 34 88 60 119 43 171 70 200 44V94H0" fill="#ae6878"/><path d="M0 80L64 52 114 77 176 50 200 66V94H0" fill="#26223d"/></svg></template>
+<script>
+const choices = [
+  ['Selected · Automatic preview','The image site learns when the picture loads.'],
+  ['A · Load this image','One tap per picture. Other links stay private.','Load image'],
+  ['B · Allow this site for this session','Fewer taps. New images from that site load automatically until you leave.','Allow art.example for now'],
+  ['C · Links only when switched off','Least clutter. Open the link to see the picture outside chat.']
+];
+for (const [label,detail,action] of choices) {
+  const card = document.createElement('article');
+  card.innerHTML = '<strong></strong><section><i>M</i><aside><b>Mara</b><time>14:35</time><div>Found the wallpaper!</div><div class="url">https://art.example/sunset.jpg</div></aside></section><small></small>';
+  card.querySelector('strong').textContent = label;
+  card.querySelector('small').textContent = detail;
+  const aside = card.querySelector('aside');
+  const show = () => aside.append(document.querySelector('template').content.cloneNode(true));
+  if (action) {
+    const button = document.createElement('button');
+    button.textContent = action;
+    button.onclick = () => {button.remove();show()};
+    aside.append(button);
+  } else if (label.startsWith('Selected')) show();
+  if (label.startsWith('Selected')) {
+    document.querySelector('#previews').onchange = (e) => {
+      if (e.target.checked) show();
+      else aside.querySelector('svg')?.remove();
+    };
+  }
+  document.querySelector('main').append(card);
+}
+</script>
+</html>
