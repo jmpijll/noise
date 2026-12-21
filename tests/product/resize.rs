@@ -203,11 +203,17 @@ async fn check_source_resize() -> Result<()> {
     host.stop().await
 }
 
+// The first rendition keyframe waits for the host's background capability
+// probe (cold `scale_cuda` PTX JIT takes ~12-14 s on an RTX 5090 before
+// NVIDIA warms ComputeCache) as well as initial encoder startup.
+const RENDITION_STARTUP_WAIT: Duration = Duration::from_secs(65);
+
 async fn next_key_at_size(
     receiver: &mut Av1Receiver,
     size: (u32, u32),
+    limit: Duration,
 ) -> Result<noise_relay::av1::order::Unit> {
-    timeout(WAIT, async {
+    timeout(limit, async {
         loop {
             let unit = receiver.next_unit().await?;
             if unit.keyframe
@@ -286,7 +292,7 @@ async fn check_rendition_resize() -> Result<()> {
     let (phase, input) = tokio::sync::watch::channel(false);
     let send = async {
         let mut clock = tokio::time::interval(Duration::from_millis(33));
-        for seq in 0..600u32 {
+        for seq in 0..3000u32 {
             clock.tick().await;
             let sample = if *input.borrow() {
                 &include_bytes!("../../src/native_video/decoder/resize/sdr-256x192.ivf")[44..]
@@ -300,7 +306,7 @@ async fn check_rendition_resize() -> Result<()> {
         anyhow::bail!("timed out sending generated source frames")
     };
     let verify = async {
-        let first = next_key_at_size(&mut lower, (256, 144)).await?;
+        let first = next_key_at_size(&mut lower, (256, 144), RENDITION_STARTUP_WAIT).await?;
         publisher.update_format(resized).await?;
         let starting = ok(client
             .call(Some(&friend), "rendition", spec.clone())
@@ -310,7 +316,7 @@ async fn check_rendition_resize() -> Result<()> {
         // Old frames already in flight must not break the retained viewer.
         tokio::time::sleep(Duration::from_millis(100)).await;
         phase.send_replace(true);
-        let second = next_key_at_size(&mut lower, (192, 144)).await?;
+        let second = next_key_at_size(&mut lower, (192, 144), WAIT).await?;
         assert!(second.rtp_time > first.rtp_time);
         assert_ne!(first.sequence, second.sequence);
         let after = presence().await?;
@@ -318,7 +324,7 @@ async fn check_rendition_resize() -> Result<()> {
         assert_eq!(after["format"]["width"], 192);
         let mut late = Av1Receiver::watch(&viewer, channel, track).await?;
         assert_eq!((late.format.width, late.format.height), (192, 144));
-        let third = next_key_at_size(&mut late, (192, 144)).await?;
+        let third = next_key_at_size(&mut late, (192, 144), WAIT).await?;
         assert!(third.rtp_time > second.rtp_time);
         let again = ok(client
             .call(Some(&friend), "rendition", spec.clone())
@@ -330,7 +336,11 @@ async fn check_rendition_resize() -> Result<()> {
         publisher.update_format(initial).await?;
         publisher.update_format(resized).await?;
         loop {
-            if next_key_at_size(&mut lower, (192, 144)).await?.rtp_time > third.rtp_time {
+            if next_key_at_size(&mut lower, (192, 144), WAIT)
+                .await?
+                .rtp_time
+                > third.rtp_time
+            {
                 break;
             }
         }

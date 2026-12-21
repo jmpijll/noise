@@ -11,7 +11,15 @@ use tokio::{
 use super::{Backend, Output};
 use crate::av1::SequenceHeader;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total budget across all candidate probe pipelines.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Cold `scale_cuda` loads FFmpeg's embedded PTX and JIT-compiles it for newer
+/// GPU architectures (measured at 12-14 s on an RTX 5090) before NVIDIA
+/// populates ComputeCache. Give the GPU-scale attempt room to finish and warm
+/// the cache instead of killing it mid-JIT and falling back to CPU scaling.
+const GPU_SCALE_PROBE_ATTEMPT: Duration = Duration::from_secs(35);
+/// Non-`scale_cuda` attempts have no PTX JIT; bound cold NVDEC/NVENC startup.
+const FALLBACK_PROBE_ATTEMPT: Duration = Duration::from_secs(12);
 
 /// Colour properties forwarded verbatim; unspecified stays unspecified.
 fn setparams(h: &SequenceHeader) -> String {
@@ -183,23 +191,30 @@ async fn run(backend: &Backend, output: &Output, source: &SequenceHeader) -> Res
     super::check_output(&header, source, *output)
 }
 
-/// Run a complete miniature rendition using the same arguments as the worker.
-/// Try the GPU path first, then the supported software scaling/decoding fallbacks.
-pub async fn probe(ffmpeg: PathBuf) -> Result<Backend> {
-    let mut sample = PROBE_IVF;
-    crate::av1::IvfHeader::read(&mut sample)?;
-    let frame = crate::av1::IvfFrame::read_next(&mut sample, crate::frame::MAX_FRAME)?
-        .context("missing probe frame")?;
-    let source =
-        SequenceHeader::find(&frame.payload).context("missing probe sequence header")??;
-    let output = Output {
-        track: 1,
-        width: 256,
-        height: 144,
-        fps: 30,
-        kbps: 600,
-    };
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+fn attempt_timeout(
+    gpu_scale: bool,
+    gpu_scale_attempt: Duration,
+    fallback_attempt: Duration,
+) -> Duration {
+    if gpu_scale {
+        gpu_scale_attempt
+    } else {
+        fallback_attempt
+    }
+}
+
+async fn probe_candidates<F, Fut>(
+    ffmpeg: PathBuf,
+    probe_timeout: Duration,
+    gpu_scale_attempt: Duration,
+    fallback_attempt: Duration,
+    mut run_attempt: F,
+) -> Result<Backend>
+where
+    F: FnMut(Backend) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let deadline = Instant::now() + probe_timeout;
     let mut failures = Vec::new();
     for (gpu_decode, gpu_scale) in [(true, true), (true, false), (false, false)] {
         let backend = Backend {
@@ -207,8 +222,9 @@ pub async fn probe(ffmpeg: PathBuf) -> Result<Backend> {
             gpu_decode,
             gpu_scale,
         };
-        let attempt = deadline.min(Instant::now() + Duration::from_secs(12));
-        let error = match timeout_at(attempt, run(&backend, &output, &source)).await {
+        let budget = attempt_timeout(gpu_scale, gpu_scale_attempt, fallback_attempt);
+        let attempt = deadline.min(Instant::now() + budget);
+        let error = match timeout_at(attempt, run_attempt(backend.clone())).await {
             Ok(Ok(())) => {
                 if !failures.is_empty() {
                     eprintln!("rendition fallback after {}", failures.join("; "));
@@ -237,6 +253,32 @@ pub async fn probe(ffmpeg: PathBuf) -> Result<Backend> {
     )
 }
 
+/// Run a complete miniature rendition using the same arguments as the worker.
+/// Try the GPU path first, then the supported software scaling/decoding fallbacks.
+pub async fn probe(ffmpeg: PathBuf) -> Result<Backend> {
+    let mut sample = PROBE_IVF;
+    crate::av1::IvfHeader::read(&mut sample)?;
+    let frame = crate::av1::IvfFrame::read_next(&mut sample, crate::frame::MAX_FRAME)?
+        .context("missing probe frame")?;
+    let source =
+        SequenceHeader::find(&frame.payload).context("missing probe sequence header")??;
+    let output = Output {
+        track: 1,
+        width: 256,
+        height: 144,
+        fps: 30,
+        kbps: 600,
+    };
+    probe_candidates(
+        ffmpeg,
+        PROBE_TIMEOUT,
+        GPU_SCALE_PROBE_ATTEMPT,
+        FALLBACK_PROBE_ATTEMPT,
+        |backend| async move { run(&backend, &output, &source).await },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +301,62 @@ mod tests {
             ),
             (8, 1, 1, 1)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn probe_budgets_allow_cold_cuda_jit_without_starving_fallbacks() {
+        assert!(GPU_SCALE_PROBE_ATTEMPT > FALLBACK_PROBE_ATTEMPT);
+        assert!(GPU_SCALE_PROBE_ATTEMPT >= Duration::from_secs(30));
+        assert!(GPU_SCALE_PROBE_ATTEMPT + FALLBACK_PROBE_ATTEMPT * 2 <= PROBE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn probe_allows_slow_gpu_scale_cold_start_and_still_bounds_stalls() -> Result<()> {
+        let fallback = Duration::from_millis(40);
+        let gpu_scale = Duration::from_millis(200);
+        let total = Duration::from_millis(400);
+
+        let mut attempts = Vec::new();
+        let selected = probe_candidates(
+            PathBuf::from("ffmpeg"),
+            total,
+            gpu_scale,
+            fallback,
+            |backend| {
+                attempts.push((backend.gpu_decode, backend.gpu_scale));
+                async move {
+                    if backend.gpu_scale {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await?;
+        assert_eq!(attempts, [(true, true)]);
+        assert!(selected.gpu_decode && selected.gpu_scale);
+
+        let mut attempts = Vec::new();
+        let selected = probe_candidates(
+            PathBuf::from("ffmpeg"),
+            total,
+            Duration::from_millis(60),
+            fallback,
+            |backend| {
+                attempts.push((backend.gpu_decode, backend.gpu_scale));
+                async move {
+                    if backend.gpu_scale {
+                        std::future::pending::<Result<()>>().await
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await?;
+        assert_eq!(attempts, [(true, true), (true, false)]);
+        assert!(selected.gpu_decode && !selected.gpu_scale);
         Ok(())
     }
 }

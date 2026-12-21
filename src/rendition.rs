@@ -49,8 +49,9 @@ const READ_DEADLINE: Duration = Duration::from_secs(1);
 const SEND_DEADLINE: Duration = Duration::from_millis(250);
 const WRITE_DEADLINE: Duration = Duration::from_secs(2);
 /// Before FFmpeg's first output (CUDA/NVENC cold start measured at 4.6 s on
-/// WSL) stdin is not drained; allow a longer bounded write.
-const STARTUP_WRITE_DEADLINE: Duration = Duration::from_secs(15);
+/// WSL; uncached `scale_cuda` PTX JIT measured at 12-14 s on an RTX 5090)
+/// stdin is not drained; allow a longer bounded write.
+const STARTUP_WRITE_DEADLINE: Duration = Duration::from_secs(30);
 /// Source time an encoder may queue before its first output (cold start).
 const STARTUP_BACKLOG: Duration = Duration::from_secs(8);
 /// Compressed bytes one encoder may queue (8 s at 64 Mbps). Peak per worker:
