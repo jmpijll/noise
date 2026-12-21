@@ -1,6 +1,6 @@
 import { nativeCodecs, startNativeView } from './native-watch.mjs';
 import { chooseReplacement, finishReplacement } from './stream-replacement.mjs';
-import { playChime, removeSurface, roomCues, cueEnabled, cueGroups } from './extras.mjs';
+import { playChime, removeSurface, roomCues, cueEnabled, cueGroups, cueStyleOf } from './extras.mjs';
 import { icon, setIcon } from './icons.mjs';
 import { textElIf as node, placePopup, followViewport } from './dom.mjs';
 import { composing, desktopDedupe, inAppKey, isDesktopPttKey, label as shortcutLabel, matches as shortcutMatches, paintHints } from './shortcuts.mjs';
@@ -27,6 +27,22 @@ export function streamTitle(title, owner = '', surface = '') {
   if (t && !RAW_SOURCE.test(t)) return t;
   const kind = surface === 'window' || /^window:/i.test(t) ? 'window' : surface === 'browser' || /^(tab|web-contents)/i.test(t) ? 'tab' : 'screen';
   return owner ? owner + '’s ' + kind : kind[0].toUpperCase() + kind.slice(1);
+}
+
+// iPhone and iPad browsers ignore HTMLMediaElement.volume: it reads back 1.
+// There every voice level other than 100 % goes through Web Audio.
+export function elementVolumeFixed(doc = globalThis.document) {
+  try {
+    const probe = doc.createElement('audio');
+    probe.volume = 0.5;
+    return Math.abs(Number(probe.volume) - 0.5) > 0.01;
+  } catch { return false; }
+}
+
+// The page's audio session (WebKit's navigator.audioSession): play and
+// record only while this page holds a microphone, else the default.
+export function audioSessionType(call) {
+  return call?.stream && !call.listening ? 'play-and-record' : 'auto';
 }
 
 export function settleable() {
@@ -948,9 +964,7 @@ export class RoomMedia {
     this.announcer = node('p', '', 'sr-only voice-announcer');
     this.announcer.setAttribute('role', 'status');
     this.announcer.setAttribute('aria-live', 'polite');
-    this.playButton = button('Enable playback', () => {
-      for (const media of this.blocked) this.play(media);
-    });
+    this.playButton = button('Enable playback', () => this.enablePlayback());
     this.playButton.hidden = true;
     this.blocked = new Set();
     this.externalTesting = false;
@@ -965,7 +979,7 @@ export class RoomMedia {
     window.addEventListener('blur', () => { this.previewBlurred = true; refreshPreview(); }, previewEvents);
     window.addEventListener('focus', () => { this.previewBlurred = false; refreshPreview(); }, previewEvents);
     // WebKit can interrupt the Web Audio graph while the RTC peer stays connected.
-    const resumeMic = () => { if (!document.hidden) this.resumeMic(); };
+    const resumeMic = () => { if (!document.hidden) { this.resumeMic(); this.resumePlayback(); } };
     document.addEventListener('resume', resumeMic, previewEvents);
     window.addEventListener('pageshow', resumeMic, previewEvents);
     window.addEventListener('focus', resumeMic, previewEvents);
@@ -1137,12 +1151,26 @@ export class RoomMedia {
     this.notice.textContent = mediaError(error);
   }
 
+  // Enable playback: inside the tap, since WebKit resumes a held context
+  // only from a gesture.
+  // `only`: one output (a stream's Click for sound), else every blocked one.
+  enablePlayback(only = null) {
+    const ctx = this.boostCtx;
+    if (ctx && ctx.state !== 'running' && ctx.state !== 'closed')
+      ctx.resume().then(() => this.paintBoostState(ctx), () => this.paintBoostState(ctx));
+    for (const media of only ? [only] : [...this.blocked]) this.play(media);
+  }
+
   play(media) {
     const stream = media.srcObject;
     if (!stream) return;
     media.play().then(() => {
       if (media.srcObject !== stream) return;
-      this.blocked.delete(media);
+      // Playing a held receive context's output is still silence: the
+      // element stays blocked (Enable playback) until the context runs.
+      const ctx = this.memberPipes?.get(media)?.ctx;
+      if (ctx && ctx.state !== 'running' && ctx.state !== 'closed') this.blocked.add(media);
+      else this.blocked.delete(media);
       this.paintBlocked();
     }).catch((err) => {
       if (media.srcObject !== stream || err.name === 'AbortError') return;
@@ -1210,7 +1238,7 @@ export class RoomMedia {
         continue;
       }
       if (audio.dataset.source === 'game') {
-        audio.volume = this.duckedGameVolume();
+        this.applyGain(audio, this.memberPipes.get(audio), this.duckedGameVolume());
         continue;
       }
       if (audio.dataset.source === 'soundboard') {
@@ -1228,7 +1256,7 @@ export class RoomMedia {
     if (pipe?.gainNode && pipe.ctx?.state !== 'closed') {
       audio.volume = 1;
       pipe.gainNode.gain.setTargetAtTime(gain, pipe.ctx.currentTime, 0.01);
-    } else if (gain > 1 && pipe?.rawTrack && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
+    } else if ((gain > 1 || (gain !== 1 && this.volumeFixed())) && pipe?.rawTrack && (globalThis.AudioContext || globalThis.webkitAudioContext)) {
       this.enableAudioBoost(audio, pipe, gain);
       return true;
     } else {
@@ -1237,11 +1265,59 @@ export class RoomMedia {
     return false;
   }
 
+  volumeFixed() {
+    return this.elementVolumeFixed ??= elementVolumeFixed();
+  }
+
+  // The shared receive context. A held context (autoplay, or WebKit's
+  // interruption by a phone call, Siri or the lock screen) is silent:
+  // its outputs count as blocked until it runs again.
+  receiveContext() {
+    const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (!this.boostCtx || this.boostCtx.state === 'closed') this.boostCtx = new Ctx();
+    const ctx = this.boostCtx;
+    if (!ctx.noiseWatched && ctx.addEventListener) {
+      ctx.noiseWatched = true;
+      ctx.addEventListener('statechange', () => this.paintBoostState(ctx));
+    }
+    return ctx;
+  }
+
+  paintBoostState(ctx = this.boostCtx) {
+    if (!ctx || ctx !== this.boostCtx || !this.memberPipes) return;
+    const held = ctx.state !== 'running' && ctx.state !== 'closed';
+    let changed = false;
+    for (const [audio, pipe] of this.memberPipes) {
+      if (pipe.ctx !== ctx) continue;
+      if (held && !this.blocked.has(audio)) { this.blocked.add(audio); changed = true; }
+      else if (!held && this.blocked.has(audio) && !audio.paused) { this.blocked.delete(audio); changed = true; }
+    }
+    if (changed) this.paintBlocked();
+  }
+
+  // Back from the background or an interruption: the receive context runs
+  // again and outputs WebKit paused play again. Capture is never touched.
+  resumePlayback() {
+    if (document.hidden || this.life?.signal?.aborted) return;
+    const ctx = this.boostCtx;
+    if (ctx && (ctx.state === 'suspended' || ctx.state === 'interrupted'))
+      ctx.resume().then(() => this.paintBoostState(ctx), () => this.paintBoostState(ctx));
+    // A lifecycle listener: never let this stop the others that follow.
+    try {
+      for (const el of this.outputs.querySelectorAll('audio'))
+        if (el.srcObject && el.paused && !this.blocked.has(el)) this.play(el);
+    } catch {}
+  }
+
+  syncAudioSession(type = audioSessionType(this.call)) {
+    const session = globalThis.navigator?.audioSession;
+    if (!session || !('type' in session)) return;
+    try { if (session.type !== type) session.type = type; } catch {}
+  }
+
   enableAudioBoost(audio, pipe, gain) {
     try {
-      const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
-      if (!this.boostCtx || this.boostCtx.state === 'closed') this.boostCtx = new Ctx();
-      const ctx = this.boostCtx;
+      const ctx = this.receiveContext();
       const rawStream = new MediaStream([pipe.rawTrack]);
       // Chrome requires remote WebRTC tracks to stay attached to a muted <audio> sink for Web Audio to pull samples.
       const sink = node('audio');
@@ -1253,13 +1329,21 @@ export class RoomMedia {
       const source = ctx.createMediaStreamSource(rawStream);
       const gainNode = ctx.createGain();
       gainNode.gain.value = gain;
+      // A limiter just under full scale: up to 200 % without hard clipping.
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1;
+      limiter.knee.value = 0;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.002;
+      limiter.release.value = 0.1;
       const dest = ctx.createMediaStreamDestination();
-      source.connect(gainNode).connect(dest);
-      ctx.resume().catch(() => {});
+      source.connect(gainNode).connect(limiter).connect(dest);
+      ctx.resume().then(() => this.paintBoostState(ctx), () => this.paintBoostState(ctx));
       pipe.ctx = ctx;
       pipe.sink = sink;
       pipe.source = source;
       pipe.gainNode = gainNode;
+      pipe.limiter = limiter;
       audio.volume = 1;
       audio.srcObject = dest.stream;
       if (this.outputId && audio.setSinkId) {
@@ -1280,6 +1364,7 @@ export class RoomMedia {
     this.memberPipes.delete(audio);
     try { pipe.source?.disconnect(); } catch {}
     try { pipe.gainNode?.disconnect(); } catch {}
+    try { pipe.limiter?.disconnect(); } catch {}
     if (pipe.sink) detach(pipe.sink);
   }
 
@@ -1355,7 +1440,13 @@ export class RoomMedia {
     const ducked = !!this.call && now - (this.speechAt ?? -Infinity) < 600;
     if (this.streamDucked === ducked) return;
     this.streamDucked = ducked;
-    if (this.game) this.game.audio.volume = this.duckedGameVolume();
+    this.setGameVolume(this.duckedGameVolume());
+  }
+  // Stream audio's volume: the element's own, or where that is fixed
+  // (iPhone, iPad) the same gain path as voice.
+  setGameVolume(value) {
+    const audio = this.game?.audio;
+    if (audio) this.applyGain(audio, this.memberPipes.get(audio), value);
   }
   duckedGameVolume(view = this.game?.view) {
     const base = view?.volume ?? this.gameVolume ?? 1;
@@ -1364,7 +1455,7 @@ export class RoomMedia {
   }
   setStreamDuck(level) {
     this.rememberVoice('streamDuck', level);
-    if (this.game) this.game.audio.volume = this.duckedGameVolume();
+    this.setGameVolume(this.duckedGameVolume());
   }
 
   stopSpeakingMonitor() {
@@ -1392,8 +1483,7 @@ export class RoomMedia {
     const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
     if (!Ctx || !track) return;
     try {
-      if (!this.boostCtx || this.boostCtx.state === 'closed') this.boostCtx = new Ctx();
-      const ctx = this.boostCtx;
+      const ctx = this.receiveContext();
       if (ctx.state === 'suspended') ctx.resume().catch(() => {});
       const source = ctx.createMediaStreamSource(new MediaStream([track]));
       const analyser = ctx.createAnalyser();
@@ -1739,6 +1829,11 @@ export class RoomMedia {
         const pipe = { rawTrack: track };
         this.memberPipes.set(media, pipe);
         if (this.applyGain(media, pipe, soundboard ? Math.max(0, Math.min(2, this.soundboardVolume ?? 1)) : this.effectiveVoiceGain(memberId))) return;
+      } else if (media.dataset.source === 'game' && this.volumeFixed()) {
+        // Only where element volume is fixed: elsewhere unchanged.
+        const pipe = { rawTrack: track };
+        this.memberPipes.set(media, pipe);
+        if (this.applyGain(media, pipe, this.duckedGameVolume())) return;
       } else {
         media.volume = media.dataset.source === 'game' ? this.duckedGameVolume() : this.voiceVolume ?? 1;
       }
@@ -1889,26 +1984,37 @@ export class RoomMedia {
   }
 
   cue(kind) {
-    if (this.deafened && kind !== 'deafen') return;
-    if (this.life?.signal.aborted || this.silenceCues?.() || !cueEnabled(this.preferences, kind)) return;
-    if (Object.hasOwn(cueGroups.chimes, kind) && this.chimesEnabled === false) return;
-    playChime(kind, true, this.outputId, this.preferences?.cueVolume);
+    if (this.deafened && kind !== 'deafen') return false;
+    if (this.life?.signal.aborted || this.silenceCues?.() || !cueEnabled(this.preferences, kind)) return false;
+    if (Object.hasOwn(cueGroups.chimes, kind) && this.chimesEnabled === false) return false;
+    playChime(kind, true, this.outputId, this.preferences?.cueVolume, cueStyleOf(this.preferences));
+    return true;
   }
 
+  // While the call first connects the roster is still followed, silently:
+  // the presence that lists this member often comes before the media path
+  // is up, and with nothing after it the first person to join would only
+  // set the baseline (rc.11: no sound when someone joined your channel).
   observeSounds(channel, presence) {
     const call = this.call;
-    if (call?.channel !== channel || !call.connected) return;
+    if (call?.channel !== channel) return;
     if (this.networkOffline || this.hostDown || call.net === 'retry' || call.net === 'failed') {
       call.cueRoster = null;
       return;
     }
+    if (!call.connected && call.joinedOnce) return;
     const events = roomCues(call, presence, this.memberId, this.screenShare?.active);
-    for (const kind of events) this.cue(kind);
+    if (call.connected) for (const kind of events) this.cue(kind);
   }
 
   connectedSound(call) {
     if (call.joinedOnce) return;
     call.joinedOnce = true;
+    // The room as last drawn is the baseline when no presence came while
+    // connecting (it may not list this member yet: then the next one does).
+    const room = this.rooms?.get(call.channel);
+    if (!call.cueRoster && room && Array.isArray(room.occupants))
+      roomCues(call, { voice_members: room.occupants, tracks: room.tracks || [] }, this.memberId, this.screenShare?.active);
     if (call.transfer || call.followingMove) return;
     if (call.fromInterruption) { this.cue('restored'); return; }
     this.cue('join');
@@ -3840,8 +3946,11 @@ export class RoomMedia {
       call.lostDevice = track.label || 'Microphone';
       // The publisher is gone on purpose: nothing to reconnect.
       if (call.net === 'connecting' || call.net === 'retry') { clearTimeout(call.retry); this.setNet(call, ''); }
+      this.syncAudioSession();
       this.listen(call, 'unplug');
-      if (this.preferences?.autoFallback) { call.mic.value = ''; this.capture(call); }
+      // A page in the background (a phone's locked or switched-away app)
+      // never opens a microphone by itself: the person turns it on again.
+      if (this.preferences?.autoFallback && !document.hidden) { call.mic.value = ''; this.capture(call); }
     };
     const devicesChanged = async () => {
       if (!original.deviceId) return;
@@ -3937,6 +4046,7 @@ export class RoomMedia {
     this.stopPreview(call);
     try {
       if (!call.stream) {
+        this.syncAudioSession('play-and-record');
         const stream = await this.requestMic(call,call.mic.value);
         if (this.call !== call) { stopStream(stream); return; }
         call.stream = stream;
@@ -4001,6 +4111,7 @@ export class RoomMedia {
       call.sendTrack = null;
       call.gainNode = null;
       call.stream = null;
+      this.syncAudioSession();
       this.finishActivation(call, false);
       if (activation && this.micBlock()) {
         this.micFeedback(this.micBlock());
@@ -4048,6 +4159,7 @@ export class RoomMedia {
     call.transmit?.close().catch(() => {});
     call.sendTrack?.stop();
     call.transmit = call.stream = call.sendTrack = call.gainNode = null;
+    this.syncAudioSession();
     clearTimeout(call.retry);
     clearTimeout(call.deadline);
     call.net = '';
@@ -5684,6 +5796,7 @@ export class RoomMedia {
       this.boostCtx.close().catch(() => {});
       this.boostCtx = null;
     }
+    this.syncAudioSession();
     this.replaceVoiceBar();
     this.redraw();
     if (!(moved && quiet)) this.announce(preserveInterrupted ? 'Offline. Voice paused in ' + call.name : 'Left ' + call.name);
@@ -5792,7 +5905,7 @@ export class RoomMedia {
       volSlider.setAttribute('aria-valuetext', pct + '%');
       view.volume = pct / 100;
       view.autoSound = false;
-      if (this.game?.view === view) this.game.audio.volume = this.duckedGameVolume(view);
+      if (this.game?.view === view) this.setGameVolume(this.duckedGameVolume(view));
       else if (pct > 0 && view.gameTrack) this.toggleGame(view);
     };
     volSlider.onchange = () => this.rememberStreamVolume(track.member_id, Number(volSlider.value));
@@ -5904,7 +6017,7 @@ export class RoomMedia {
       state.append(cancel);
     }
     // The browser held the stream's sound back (autoplay): one clear way on.
-    const soundBtn = button('', () => { if (this.game?.view === view) this.play(this.game.audio); });
+    const soundBtn = button('', () => { if (this.game?.view === view) this.enablePlayback(this.game.audio); });
     soundBtn.className = 'glass stream-sound';
     soundBtn.dataset.action = 'stream-sound';
     soundBtn.append(svgIcon('vol', 'xs'), node('span', 'Click for sound'));

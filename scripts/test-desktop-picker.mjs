@@ -79,7 +79,7 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
     const theme = new URLSearchParams({ fg: '#18181b', fg3: '#5c5c66', bg1: '#ededf0', bg2: '#f6f6f7', bg4:'#dfdfe0', amber: '#8a4b00', 'amber-ink':'#ffffff', 'amber-soft': 'rgba(255, 181, 98, 0.22)' });
     await browser.evaluate(`document.getElementById('f').src = 'http://127.0.0.1:${framePort}/picker.html#${theme}'`);
     await until((m) => m.op === 'hello', 'hello');
-    await browser.evaluate(`send({op:'bound'})`);
+    await browser.evaluate(`send({op:'bound',purpose:'video'})`);
     await until((m) => m.op === 'list', 'list after bound');
     await browser.evaluate(`send(${JSON.stringify({ op: 'sources', sources })})`);
 
@@ -207,16 +207,16 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
       assert.deepEqual((await quiet(300)).filter((m) => m.op === 'confirm'), []);
       // The frame's Go live, clicked: the selection on show.
       await click(await centre('.confirm'));
-      assert.deepEqual(await until((m) => m.op === 'confirm', 'clicked confirm'), { op: 'confirm', selected: '4' });
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'clicked confirm'), { op: 'confirm', selected: '4', purpose: 'video' });
       // Enter after choosing a tile with the mouse.
       await frameEval(`document.querySelector('.source-tabs button').click()`);
       await click(await centre('.capture-source[data-id="2"]'));
       await until((m) => m.op === 'state' && m.selected === '2', 'clicked tile');
       for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-      assert.deepEqual(await until((m) => m.op === 'confirm', 'Enter confirm'), { op: 'confirm', selected: '2' });
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'Enter confirm'), { op: 'confirm', selected: '2', purpose: 'video' });
       // A double click on a tile.
       await click(await centre('.capture-source[data-id="2"]'), 2);
-      assert.deepEqual(await until((m) => m.op === 'confirm', 'double click confirm'), { op: 'confirm', selected: '2' });
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'double click confirm'), { op: 'confirm', selected: '2', purpose: 'video' });
       // The app refused it (not shown long enough): the frame says why.
       await browser.evaluate(`send({op:'unconfirmed'})`);
       await new Promise((r) => setTimeout(r, 100));
@@ -253,6 +253,127 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
       await until((m) => m.op === 'hello', 'hello after reload');
       assert.equal(await frameEval(`getComputedStyle(document.documentElement).getPropertyValue('--fg').trim()`), '#ececef');
       assert.equal(await frameEval(`document.querySelector('.confirm').textContent`), 'Apply');
+    });
+
+    await t.test('an audio app: only a trusted press of the frame’s own Apply authorizes; never replaced; focus kept', async () => {
+      const url = (armed) => `http://127.0.0.1:${framePort}/picker.html#${new URLSearchParams({ action: 'apply', purpose: 'audio', armed })}`;
+      await browser.evaluate(`document.getElementById('f').src = 'about:blank'`);
+      await browser.evaluate(`document.getElementById('f').src = '${url(1)}'`);
+      queue.length = 0;
+      await until((m) => m.op === 'hello', 'audio hello');
+      await browser.evaluate(`send({op:'bound',purpose:'audio'})`);
+      await until((m) => m.op === 'list', 'audio list');
+      const apps = sources.filter((s) => s.kind !== 'screen');
+      await browser.evaluate(`send(${JSON.stringify({ op: 'sources', sources: apps })})`);
+      const shown = () => frameEval(`({tabs:[...document.querySelectorAll('.source-tabs button')].map(b => b.textContent),
+        pressed:[...document.querySelectorAll('.capture-source')].filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.id),
+        cards:[...document.querySelectorAll('.capture-source')].map(b => b.dataset.id),
+        actions:[...document.querySelectorAll('.source-actions button')].map(b => [b.textContent, getComputedStyle(b).visibility, Math.round(b.getBoundingClientRect().left)]),
+        bottom:Math.round(document.querySelector('.confirm').getBoundingClientRect().bottom), height:innerHeight,
+        apply:!document.querySelector('.confirm').disabled, focus:document.activeElement?.dataset?.id || document.activeElement?.textContent || ''})`);
+      for (let i = 0; i < 50 && (await shown()).cards.length < 3; i++) await new Promise((r) => setTimeout(r, 50));
+      const first = await shown();
+      assert.deepEqual(first.tabs, ['All3', 'Games1', 'Windows3'], 'no Screens and no Windows picker');
+      assert.deepEqual(first.pressed, [], 'nothing selected on first display');
+      assert.deepEqual(first.actions.map(([t, v]) => [t, v]), [['Cancel', 'visible'], ['Apply', 'visible']], 'Cancel then Apply');
+      assert.ok(first.actions[0][2] < first.actions[1][2] && first.height - first.bottom <= 12, 'on the bottom edge');
+      assert.equal(first.apply, false, 'Apply unavailable until an app is chosen');
+      // The person picks Spotify with a real click, then double-clicks it and
+      // presses Enter on it: a selection, never an authorization.
+      await click(await centre('.capture-source[data-id="3"]'));
+      await until((m) => m.op === 'state' && m.selected === '3', 'chosen app');
+      assert.equal((await shown()).apply, true);
+      await click(await centre('.capture-source[data-id="3"]'), 2);
+      for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', { type, key:'Enter', code:'Enter', text:type === 'keyDown' ? '\r' : '', windowsVirtualKeyCode:13 });
+      await frameEval(`document.querySelector('.capture-source[data-id="3"]').dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowLeft', bubbles:true}))`);
+      await until((m) => m.op === 'state' && m.selected === '2', 'arrow selection');
+      await click(await centre('.capture-source[data-id="3"]'));
+      await until((m) => m.op === 'state' && m.selected === '3', 'back to Spotify');
+      // A script press of Apply, and an app refusal: still nothing, no retry.
+      await frameEval(`document.querySelector('.confirm').click()`);
+      await browser.evaluate(`send({op:'unconfirmed'})`);
+      assert.deepEqual((await quiet(900)).filter((m) => m.op === 'confirm'), [], 'no confirm without a real Apply');
+      // Disarmed by the sheet (another Audio choice): the pair keeps its place, unusable.
+      const at = await centre('.confirm');
+      await browser.evaluate(`document.getElementById('f').src = '${url(0)}'`);
+      await new Promise((r) => setTimeout(r, 200));
+      const disarmed = await shown();
+      assert.deepEqual(disarmed.actions.map(([t, v, x]) => [t, v, x]), first.actions.map(([t, , x]) => [t, 'hidden', x]));
+      assert.deepEqual(disarmed.pressed, ['3'], 'the same document keeps the choice');
+      await click(at);
+      assert.deepEqual((await quiet(300)).filter((m) => m.op === 'confirm'), []);
+      // Armed again, a real press of Apply authorizes exactly the chosen app.
+      await browser.evaluate(`document.getElementById('f').src = '${url(1)}'`);
+      await new Promise((r) => setTimeout(r, 200));
+      await click(await centre('.confirm'));
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'Apply'), { op: 'confirm', selected: '3', purpose: 'audio' });
+      await click(await centre('.cancel'));
+      await until((m) => m.op === 'cancel', 'frame Cancel');
+      // Spotify quits: no replacement, Apply unavailable, focus on a neighbour.
+      await frameEval(`document.querySelector('.capture-source[data-id="3"]').focus()`);
+      await browser.evaluate(`send(${JSON.stringify({ op: 'sources', sources: apps.filter((s) => s.id !== '3') })})`);
+      await until((m) => m.op === 'state' && m.selected === null, 'cleared selection');
+      const gone = await shown();
+      assert.deepEqual(gone.pressed, []);
+      assert.equal(gone.apply, false);
+      assert.equal(gone.focus, '2', 'focus moves to the neighbouring card without selecting it');
+      await click(await centre('.confirm'));
+      assert.ok((await quiet(300)).every((m) => (m.op !== 'state' || m.selected === null) && m.op !== 'confirm'), 'no confirm for a vanished app');
+    });
+
+    await t.test('trusted bound.purpose overrides untrusted or stale URL fragments in both directions', async () => {
+      // Attack: host omits `purpose=audio` (and `armed=1`) from the fragment on an audio-bound picker.
+      const spoofedAudio = `http://127.0.0.1:${framePort}/picker.html#action=apply`;
+      await browser.evaluate(`document.getElementById('f').src = 'about:blank'`);
+      await browser.evaluate(`document.getElementById('f').src = '${spoofedAudio}'`);
+      queue.length = 0;
+      await until((m) => m.op === 'hello', 'spoofed audio hello');
+      await browser.evaluate(`send({op:'bound',purpose:'audio'})`);
+      await until((m) => m.op === 'list', 'spoofed audio list');
+      const apps = sources.filter((s) => s.kind !== 'screen');
+      await browser.evaluate(`send(${JSON.stringify({ op: 'sources', sources: apps })})`);
+      const state = () => frameEval(`({
+        tabs:[...document.querySelectorAll('.source-tabs button')].map(b => b.textContent),
+        pressed:[...document.querySelectorAll('.capture-source[aria-pressed=true]')].map(b => b.dataset.id),
+        actions:[...document.querySelectorAll('.source-actions button')].map(b => [b.textContent, getComputedStyle(b).visibility]),
+        apply:!document.querySelector('.confirm').disabled,
+        cards:document.querySelectorAll('.capture-source').length,
+      })`);
+      for (let i = 0; i < 50 && (await state()).cards < 3; i++) await new Promise((r) => setTimeout(r, 50));
+      const disarmed = await state();
+      assert.deepEqual(disarmed.tabs, ['All3', 'Games1', 'Windows3'], 'Screens and Windows picker removed by bound.purpose');
+      assert.deepEqual(disarmed.pressed, [], 'no auto-selection despite missing #purpose=audio');
+      assert.deepEqual(disarmed.actions, [['Cancel', 'hidden'], ['Apply', 'hidden']], 'disarmed when armed=1 absent');
+      assert.equal(disarmed.apply, false);
+
+      // Even after arming without `#purpose=audio`, audio guards still hold:
+      // double-click and Enter on a card never confirm; only trusted Apply does.
+      await browser.evaluate(`document.getElementById('f').src = '${spoofedAudio}&armed=1'`);
+      await new Promise((r) => setTimeout(r, 200));
+      await click(await centre('.capture-source[data-id="2"]'));
+      await until((m) => m.op === 'state' && m.selected === '2', 'selected app under spoofed hash');
+      await click(await centre('.capture-source[data-id="2"]'), 2);
+      for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+      assert.deepEqual((await quiet(300)).filter((m) => m.op === 'confirm'), [], 'card dblclick/Enter blocked');
+      await click(await centre('.confirm'));
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'trusted Apply'), { op: 'confirm', selected: '2', purpose: 'audio' });
+
+      // Stale `#purpose=audio&armed=0` fragment on a video-bound picker is overridden to video.
+      const staleVideo = `http://127.0.0.1:${framePort}/picker.html#purpose=audio&armed=0`;
+      await browser.evaluate(`document.getElementById('f').src = 'about:blank'`);
+      await browser.evaluate(`document.getElementById('f').src = '${staleVideo}'`);
+      queue.length = 0;
+      await until((m) => m.op === 'hello', 'stale video hello');
+      await browser.evaluate(`send({op:'bound',purpose:'video'})`);
+      await until((m) => m.op === 'list', 'stale video list');
+      await browser.evaluate(`send(${JSON.stringify({ op: 'sources', sources })})`);
+      await until((m) => m.op === 'state' && m.selected === '1', 'video auto-selected despite stale audio hash');
+      const vid = await state();
+      assert.deepEqual(vid.tabs, ['All4', 'Games1', 'Windows3', 'Screens1', 'Use the Windows picker']);
+      assert.deepEqual(vid.actions, [['Go live', 'visible']]);
+      assert.equal(vid.apply, true);
+      await click(await centre('.confirm'));
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'video confirm'), { op: 'confirm', selected: '1', purpose: 'video' });
     });
   } finally {
     await browser.close();

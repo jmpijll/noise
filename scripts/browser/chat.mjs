@@ -75,6 +75,8 @@ try {
   const b = await launchBrowser({ label: 'chat', disableGpu: true });
   browsers.push(b);
   await size(b, 1440, 900);
+  // rc.11: go-live rows show only with Stream activity in chat on.
+  await b.send('Page.addScriptToEvaluateOnNewDocument', { source: "try { localStorage.setItem('noise.chat.stream-activity.v1', 'on'); } catch {}" });
   await b.navigate(h.signInUrl('jamie'));
   await waitFor(b, 'signed in', "!document.querySelector('#panes').hidden && document.querySelector('#feed').textContent.includes('joining after Mara')", 30000);
 

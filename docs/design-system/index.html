@@ -12,6 +12,7 @@
 <link rel="stylesheet" href="../../src/browser/health.css">
 <link rel="stylesheet" href="../../src/browser/management.css">
 <link rel="stylesheet" href="../../src/browser/search.css">
+<link rel="stylesheet" href="../../src/browser/cross-dm.css">
 <link rel="stylesheet" href="../../src/browser/mobile.css">
 <style>
 @font-face{font-family:Figtree;src:url(../../assets/fonts/figtree/Figtree-Variable.woff2);font-weight:300 900}
@@ -7752,6 +7753,10 @@ body.w92-guides :is(button,textarea,input[type=range],.media-tile[data-fill] .st
 <p><a href="quickfire/settings-entry.html">W98–W101 · Preferences, invites and sign-in</a></p>
 <p><a href="quickfire/session-roles.html">W102–W104 · Sessions, roles and deletion</a></p>
 <p><a href="quickfire/health-install.html">W105–W107 · Health, Windows tray and phone installation</a></p>
+<p><a href="quickfire/workspace.html">W110–W112 · Workspace themes, Noise mark and direct messages</a></p>
+<p><a href="quickfire/noise-id.html">W113–W115 and W118 · Shared conversations, profile identity, DM contacts and recovery</a></p>
+<p><a href="quickfire/alerts.html#app-sound">W91 · Change the sound during a Windows share</a></p>
+<p><a href="quickfire/alerts.html">W116–W117 · Play notification sounds and compare active views</a></p>
 </section>
 <style id="session-remember-lock-styles">
 #session-remember-lock .tools { align-items: flex-end; margin-bottom: var(--sp-6); }
@@ -8257,14 +8262,16 @@ body[data-layout="phone"] #session-remember-lock :is(.srl-secondary, .chrome-btn
   display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-end; margin-bottom: var(--sp-4);
 }
 #moderator-move-states .mm-controls label {
+  min-width: 0; max-width: 100%;
   display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-6); color: var(--fg2);
 }
 #moderator-move-states .mm-controls select {
+  min-width: 0; max-width: 100%; text-overflow: ellipsis;
   background: var(--bg2); color: var(--fg1); border: 1px solid var(--line2); border-radius: var(--r-sm);
   padding: var(--sp-2) var(--sp-3); font: inherit; min-height: 36px;
 }
 #moderator-move-states .mm-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: var(--sp-4);
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); gap: var(--sp-4);
 }
 #moderator-move-states .mm-card {
   background: var(--bg1); border: 1px solid var(--line); border-radius: var(--r-md); padding: var(--sp-4);

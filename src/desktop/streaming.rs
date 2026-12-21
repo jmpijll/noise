@@ -54,6 +54,7 @@ pub(super) struct Context<'a> {
 struct FollowScanRequest {
     token: u64,
     watching_game: Option<(isize, u32, String)>,
+    source_closed: bool,
 }
 
 struct Starting {
@@ -162,8 +163,13 @@ impl Streaming {
         let SourcePlan::Chosen(s) = source else { return None };
         let SourceKey::Window { hwnd, pid } = s.key else { return None };
         let info = share_sources::window_info(hwnd, pid, &s.title)?;
-        game_follow::is_known_launcher(&info.exe_name)
-            .then(|| GameFollower::new(info, share_sources::all_top_level_windows()))
+        if game_follow::is_known_launcher_window(&info) {
+            Some(GameFollower::new(info, share_sources::all_top_level_windows()))
+        } else if game_follow::is_followable_game(&info.exe_name) {
+            GameFollower::from_game(info, share_sources::all_top_level_windows())
+        } else {
+            None
+        }
     }
 
     fn install_follow(&mut self, token: u64, follower: Option<GameFollower>, ctx: &Context) {
@@ -230,6 +236,7 @@ impl Streaming {
         let watching_game = follower
             .watching_game()
             .map(|(h, p, e)| (h, p, e.to_owned()));
+        let source_closed = follower.is_source_closed();
         let tx = self.follow_scanner.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel::<FollowScanRequest>();
             let proxy = ctx.proxy.clone();
@@ -239,7 +246,7 @@ impl Streaming {
                     while let Ok(req) = rx.recv() {
                         let (game_alive, windows) = match req.watching_game {
                             Some((hwnd, pid, ref exe_name)) => {
-                                if share_sources::game_window_exists(hwnd, pid) {
+                                if !req.source_closed && share_sources::game_window_exists(hwnd, pid) {
                                     (true, Vec::new())
                                 } else {
                                     let alive = share_sources::process_alive(pid, exe_name);
@@ -263,7 +270,11 @@ impl Streaming {
             tx
         });
         if tx
-            .send(FollowScanRequest { token, watching_game })
+            .send(FollowScanRequest {
+                token,
+                watching_game,
+                source_closed,
+            })
             .is_ok()
         {
             self.follow_scanning = true;
@@ -523,7 +534,13 @@ impl Streaming {
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
         match cmd {
             "openSharePicker" => {
-                let result = self.bridge.open_picker(doc);
+                let purpose = match payload.get("purpose") {
+                    None | Some(Value::Null) => Ok(share_bridge::PickerPurpose::Video),
+                    Some(Value::String(s)) if s == "video" => Ok(share_bridge::PickerPurpose::Video),
+                    Some(Value::String(s)) if s == "audio" => Ok(share_bridge::PickerPurpose::Audio),
+                    Some(_) => Err("Invalid picker purpose"),
+                };
+                let result = purpose.and_then(|p| self.bridge.open_picker_for(doc, p));
                 reply(result.map(Value::from));
             }
             // The catalogue goes to the bundled picker frame only.
@@ -531,11 +548,18 @@ impl Streaming {
             "selectShareSource" => {
                 let picker = text("pickerId");
                 let now = self.now_ms();
+                let purpose = self.bridge.open_picker_purpose(doc, &picker);
+                let exclude_pid = native_share::audio_exclude_pid(ctx.webview);
                 let fresh = self
                     .bridge
                     .picker_choice(doc, &picker, now)
                     .ok()
-                    .and_then(|listed| share_sources::revalidate(&listed.key));
+                    .and_then(|listed| match purpose {
+                        Some(share_bridge::PickerPurpose::Audio) => {
+                            share_sources::revalidate_audio(&listed.key, exclude_pid)
+                        }
+                        _ => share_sources::revalidate(&listed.key),
+                    });
                 let result = self.bridge.select_source(doc, &picker, now, fresh);
                 if result.is_ok() {
                     share_sources::release_cache();
@@ -643,9 +667,16 @@ impl Streaming {
         match self.bridge.frame_message(frame, page, &message, self.now_ms()) {
             FrameStep::Effects(effects) => self.apply(ctx, effects),
             FrameStep::Enumerate => {
+                let purpose = self.bridge.picker_purpose(frame);
+                let exclude_pid = native_share::audio_exclude_pid(ctx.webview);
                 let proxy = ctx.proxy.clone();
                 std::thread::spawn(move || {
-                    let sources = share_sources::list();
+                    let sources = match purpose {
+                        Some(share_bridge::PickerPurpose::Audio) => {
+                            share_sources::list_audio(exclude_pid)
+                        }
+                        _ => share_sources::list(),
+                    };
                     let _ = proxy.send_event(UserEvent::ShareSources { doc: frame, sources });
                 });
             }
@@ -737,7 +768,7 @@ impl Streaming {
             if let Some((t, f)) = self.follower.as_mut()
                 && *t == token
             {
-                f.clear_origin_cooldown();
+                f.mark_source_closed();
             }
             self.poll_follow(ctx);
         }
@@ -816,6 +847,7 @@ mod tests {
         assert_eq!(
             s.state(Some(DocumentClass::Host)).unwrap(),
             Some(json!({"version": 1, "codecs": ["av1"], "encoder": "NVENC", "hdr": false,
+                "audioSourceSwitch": true,
                 "pickerFrame": "https://picker.noise.invalid/picker.html",
                 "previewFrame": "https://picker.noise.invalid/preview.html"}))
         );

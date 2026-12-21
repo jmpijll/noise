@@ -435,29 +435,39 @@ fn seqs(replay: Replay) -> Option<Vec<u64>> {
 #[test]
 fn event_bus_replay_o1_slice_exactness() {
     let bus = EventBus::new(8);
+    assert_eq!(bus.latest(), INITIAL_EVENT_SEQ);
+    assert!(bus.latest() > 0, "fresh bus must start at a non-zero cursor");
     assert_eq!(seqs(bus.replay(0)), Some(vec![]));
-    assert_eq!(bus.emit_batch((0..5).map(|_| ServerEvent::Channels)), 5);
-    for after in 0..=7 {
-        let want: Vec<u64> = (after + 1..=5).collect();
+    assert_eq!(seqs(bus.replay(INITIAL_EVENT_SEQ)), Some(vec![]));
+    let (head, replay) = bus.replay_with_head(0);
+    assert_eq!(head, INITIAL_EVENT_SEQ);
+    assert_eq!(seqs(replay), Some(vec![]));
+    // First 5 published events occupy seqs 2..=6.
+    assert_eq!(bus.emit_batch((0..5).map(|_| ServerEvent::Channels)), 6);
+    for after in 0..=8 {
+        let from = if after == 0 { 2 } else { after + 1 };
+        let want: Vec<u64> = (from..=6).collect();
         assert_eq!(seqs(bus.replay(after)), Some(want), "after {after}");
     }
     // A cursor past the head (another run's, or `u64::MAX`) has nothing.
-    assert_eq!(seqs(bus.replay(u64::MAX)), Some(vec![]));
+    let (head, replay) = bus.replay_with_head(u64::MAX);
+    assert_eq!(head, 6);
+    assert_eq!(seqs(replay), Some(vec![]));
     assert_eq!(bus.probe(u64::MAX, |_| true), Probe::Quiet(u64::MAX));
-    // 20 published, 8 kept: seqs 13..=20.
-    assert_eq!(bus.emit_batch((0..15).map(|_| ServerEvent::Members)), 20);
-    for after in 0..=24 {
+    // 20 published (seqs 2..=21), 8 kept: seqs 14..=21.
+    assert_eq!(bus.emit_batch((0..15).map(|_| ServerEvent::Members)), 21);
+    for after in 0..=25 {
         let got = seqs(bus.replay(after));
-        if after == 0 || after >= 12 {
-            let from = if after == 0 { 13 } else { after + 1 };
-            assert_eq!(got, Some((from..=20).collect()), "after {after}");
+        if after == 0 || after >= 13 {
+            let from = if after == 0 { 14 } else { after + 1 };
+            assert_eq!(got, Some((from..=21).collect()), "after {after}");
         } else {
             assert_eq!(got, None, "after {after} must be a gap");
         }
     }
     // Every event is the one published at its seq.
-    let Replay::Events(events) = bus.replay(12) else {
-        panic!("no gap at 12");
+    let Replay::Events(events) = bus.replay(13) else {
+        panic!("no gap at 13");
     };
     assert!(events.iter().all(|(_, e)| matches!(**e, ServerEvent::Members)));
 }
@@ -468,19 +478,21 @@ fn event_bus_replay_o1_slice_exactness() {
 fn event_bus_probe_judges_only_new_events() {
     let bus = EventBus::new(4);
     let mine = |e: &ServerEvent| e.may_concern(7, false);
-    assert_eq!(bus.probe(0, mine), Probe::Quiet(0));
-    bus.emit(read_event(8));
-    bus.emit(read_event(9));
-    assert_eq!(bus.probe(0, mine), Probe::Quiet(2));
-    bus.emit(read_event(7));
-    assert_eq!(bus.probe(2, mine), Probe::Relevant);
-    assert_eq!(bus.probe(3, mine), Probe::Quiet(3));
+    assert_eq!(bus.probe(0, mine), Probe::Quiet(INITIAL_EVENT_SEQ));
+    assert_eq!(bus.probe(INITIAL_EVENT_SEQ, mine), Probe::Quiet(INITIAL_EVENT_SEQ));
+    bus.emit(read_event(8)); // seq 2
+    bus.emit(read_event(9)); // seq 3
+    assert_eq!(bus.probe(0, mine), Probe::Quiet(3));
+    assert_eq!(bus.probe(INITIAL_EVENT_SEQ, mine), Probe::Quiet(3));
+    bus.emit(read_event(7)); // seq 4
+    assert_eq!(bus.probe(3, mine), Probe::Relevant);
+    assert_eq!(bus.probe(4, mine), Probe::Quiet(4));
     for _ in 0..4 {
-        bus.emit(read_event(8));
+        bus.emit(read_event(8)); // seqs 5..=8
     }
-    // Seqs 4..=7 kept: a waiter that judged up to 2 lost seq 3.
-    assert_eq!(bus.probe(2, mine), Probe::Gap);
-    assert_eq!(bus.probe(3, mine), Probe::Quiet(7));
+    // Seqs 5..=8 kept: a waiter that judged up to 3 lost seq 4.
+    assert_eq!(bus.probe(3, mine), Probe::Gap);
+    assert_eq!(bus.probe(4, mine), Probe::Quiet(8));
 }
 
 #[test]

@@ -200,6 +200,53 @@ pub enum Feed<C = Capture> {
     Hold,
 }
 
+/// Transient backoff when re-binding a share's reserved audio track right
+/// after a previous audio connection closed (e.g. a rapid app switch or
+/// game -> client handover before the host finishes processing CONNECTION_CLOSE).
+#[cfg(feature = "opus-audio")]
+const TRACK_BUSY_RETRIES: [Duration; 5] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(150),
+    Duration::from_millis(250),
+    Duration::from_millis(350),
+];
+
+#[cfg(feature = "opus-audio")]
+fn is_track_busy(err: &anyhow::Error) -> bool {
+    format!("{err:#}").contains("track already in use")
+}
+
+#[cfg(feature = "opus-audio")]
+async fn open_game_with_retry<T, F, Fut>(
+    mut stop: std::pin::Pin<&mut impl Future<Output = ()>>,
+    mut open: F,
+) -> Result<Option<T>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut attempt = 0;
+    loop {
+        let joined = tokio::select! {
+            _ = &mut stop => return Ok(None),
+            joined = open() => joined,
+        };
+        match joined {
+            Ok(sender) => return Ok(Some(sender)),
+            Err(err) if is_track_busy(&err) && attempt < TRACK_BUSY_RETRIES.len() => {
+                let delay = TRACK_BUSY_RETRIES[attempt];
+                attempt += 1;
+                tokio::select! {
+                    _ = &mut stop => return Ok(None),
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// [`publish_game_bound`] whose audio can change while the binding (the
 /// lane joined for `video`) stays: it starts with `first`, and each
 /// [`Feed`] received on `feeds` replaces what it sends. The timestamps
@@ -217,9 +264,12 @@ pub async fn publish_game_live(
     feeds: mpsc::Receiver<Feed>,
 ) -> Result<u64> {
     tokio::pin!(stop);
-    let sender = tokio::select! {
-        _ = &mut stop => return Ok(0),
-        joined = crate::client::audio::Publisher::open_game(login, channel, track, video) => joined?,
+    let Some(sender) = open_game_with_retry(stop.as_mut(), || {
+        crate::client::audio::Publisher::open_game(login, channel, track, video)
+    })
+    .await?
+    else {
+        return Ok(0);
     };
     drive_game_lane(sender, first, stop, bound, feeds, Capture::open_until).await
 }
@@ -755,6 +805,60 @@ mod tests {
             });
         }
         assert_eq!(frames, [(0, false), (480, false), (5280, true)]);
+    }
+
+    #[cfg(feature = "opus-audio")]
+    #[tokio::test]
+    async fn open_game_with_retry_recovers_transient_track_busy_and_honors_stop() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let stop = std::future::pending::<()>();
+        tokio::pin!(stop);
+        let value = open_game_with_retry(stop, move || {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    Err(anyhow!("track already in use"))
+                } else {
+                    Ok(42usize)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(value, Some(42));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // Non-busy error fails immediately without retry.
+        let attempts2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter2 = attempts2.clone();
+        let stop2 = std::future::pending::<()>();
+        tokio::pin!(stop2);
+        let err = open_game_with_retry(stop2, move || {
+            counter2.fetch_add(1, Ordering::SeqCst);
+            async { Err::<usize, _>(anyhow!("forbidden")) }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("forbidden"));
+        assert_eq!(attempts2.load(Ordering::SeqCst), 1);
+
+        // Stop cancels backoff immediately.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop3 = async move {
+            let _ = rx.await;
+        };
+        tokio::pin!(stop3);
+        let tx = std::sync::Mutex::new(Some(tx));
+        let cancelled = open_game_with_retry(stop3, || {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            async { Err::<usize, _>(anyhow!("track already in use")) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(cancelled, None);
     }
 }
 

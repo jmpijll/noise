@@ -689,6 +689,14 @@ export class ScreenShare {
     await this.startBrowser(active);
   }
 
+  // Sound from another app than the shared window (Windows app,
+  // streaming.audioSourceSwitch): only its title is kept, for the menu.
+  noteAudioSource(active, detail) {
+    const custom = detail.audioSource === 'custom' && detail.audioMode === 'app';
+    active.audioSource = custom ? 'custom' : null;
+    active.audioTitle = custom && typeof detail.audioTitle === 'string' ? [...detail.audioTitle].slice(0, 128).join('') : '';
+  }
+
   nativeOptions(o) {
     return {sourceHandle:o.sourceHandle ?? null, resolution:o.resolution, codec:o.codec, audioMode:o.audioMode,
       cursor:o.cursor, maintainFps:o.maintainFps};
@@ -737,6 +745,7 @@ export class ScreenShare {
       if (detail.audioMode) {
         if (active.options) active.options.audioMode = detail.audioMode;
         active.appAudioPaused = detail.audioMode === 'off' && detail.appAudioPaused === true;
+        this.noteAudioSource(active, detail);
       }
       if (detail.audioMode || detail.audioNotice) active.audioNotice = detail.audioNotice;
       if (detail.sourceChanged) {
@@ -2012,14 +2021,19 @@ export class ScreenShare {
     try {
       if (active.nativePending) {
         if (this.networkOffline && mode !== 'audio') throw Error('Reconnect before changing your stream.');
+        // The chosen app's handle goes with this audio change only; no handle
+        // returns the sound to the shared window. Older apps never see it.
+        const audioSource = mode === 'audio' && this.caps?.audioSourceSwitch === true
+          ? {audioSourceHandle: typeof opts.audioSourceHandle === 'string' ? opts.audioSourceHandle : null} : {};
         const result = await bridge.updateNativeShare({shareId:active.nativeId,requestId:id,change:mode,
-          ...this.nativeOptions(opts),fps:opts.fps,kbps:opts.bitrate*1000,color:opts.hdr?'hdr':'sdr',mode:nativeRateMode(opts)});
+          ...this.nativeOptions(opts),...audioSource,fps:opts.fps,kbps:opts.bitrate*1000,color:opts.hdr?'hdr':'sdr',mode:nativeRateMode(opts)});
         if (this.active !== active || active.switching !== op) return;
         if (result.state === 'cancelled') { banner.remove(); this.announce?.('Stream update cancelled'); return; }
         if (result.state !== 'ready') throw Error('Capture update failed');
         if (result.audioMode) opts.audioMode = result.audioMode;
         active.audioNotice = result.audioNotice;
         if (result.audioMode) active.appAudioPaused = result.audioMode === 'off' && result.appAudioPaused === true;
+        if (result.audioMode) this.noteAudioSource(active, result);
         if (mode === 'source') {
           active.source = opts.source;
           active.appAudioAvailable = false;
@@ -2034,6 +2048,9 @@ export class ScreenShare {
         if (op.cancel) return;
       }
       if (this.active !== active || active.switching !== op) return;
+      // A picker handle is good for one change: never kept for the next.
+      delete opts.audioSourceHandle;
+      delete opts.audioSource;
       active.options = opts;
       if (!active.nativePending) active.status = this.sharingStatus(active);
       banner.remove();
@@ -2058,6 +2075,8 @@ export class ScreenShare {
       banner.replaceChildren(icon('x',16),copy,action);
       action.disabled = false; action.textContent = 'Try again'; action.onclick = async () => {
         if (active.nativePending && mode==='source' && this.caps?.pickerFrame) { this.configure(active.channel,action,mode); return; }
+        // Another app's handle was spent: choose the app again.
+        if (active.nativePending && mode==='audio' && typeof opts.audioSourceHandle === 'string') { this.configure(active.channel,action,mode); return; }
         if (active.nativePending && mode==='source' && opts.source) {
           let session;
           try {

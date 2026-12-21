@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use noise_relay::health::hex as hex_lower;
+use noise_relay::{cross_dm, health::hex as hex_lower, identity};
 use ring::digest::{SHA256, digest};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -7187,5 +7187,351 @@ fn stale_upload_check_uses_the_staging_indexes() -> Result<()> {
         "SELECT size_bytes FROM history_uploads WHERE state = 'staging' AND member_id IS NULL AND expires_at_ms > ?1",
     )?;
     assert!(orphans.contains("USING INDEX idx_history_uploads_staging"), "{orphans}");
+    Ok(())
+}
+
+/// rc.11: stream-activity system rows (`live` and `stream_end`) are hidden by
+/// default on clients, so host read state never counts them towards `unread`
+/// or `last_other_seq` (fast path, slow path, and offline/unmarked baseline),
+/// while real messages, real mentions, and watchable history in `sync` remain.
+#[test]
+fn live_and_stream_end_rows_never_raise_unread_or_last_other_while_preserving_history() -> Result<()> {
+    let mut db = setup_db()?;
+    history::voice_activity_schema(&db)?;
+    let t0 = 1_700_000_000_000_i64;
+    let start = history::LiveStart {
+        track: Some(1),
+        generation: Some(11),
+        codec: Some("av1".into()),
+        width: Some(1920),
+        height: Some(1080),
+        fps: Some(60),
+    };
+
+    // Offline / no history_read_state row: Alice goes live in public room 2
+    // (posts `live` in #general channel 1 with author_id = Some(10)), and
+    // voice room 2 records authorless `live` + `stream_end` rows (including
+    // one closed by close_open_voice_activity).
+    assert_eq!(history::announce_live(&mut db, 10, 2, &start, t0)?, Some(1));
+    let voice_live = |gen_id: u64, at: i64| history::VoiceRow {
+        room_id: 2,
+        member_id: 10,
+        occupancy: format!("1:{gen_id}"),
+        kind: "live",
+        event: json!({"member_id": 10, "room_id": 2, "track": 1, "generation": gen_id}),
+        started_at_ms: at,
+        now_ms: at,
+    };
+    let voice_end = |gen_id: u64, started: i64, ended: i64| history::VoiceRow {
+        room_id: 2,
+        member_id: 10,
+        occupancy: format!("1:{gen_id}"),
+        kind: "stream_end",
+        event: json!({
+            "member_id": 10, "track": 1, "generation": gen_id,
+            "started_at_ms": started, "ended_at_ms": ended, "duration_ms": ended - started,
+        }),
+        started_at_ms: started,
+        now_ms: ended,
+    };
+    assert!(history::write_voice_row(&mut db, &voice_live(11, t0))?);
+    assert!(history::write_voice_row(&mut db, &voice_end(11, t0, t0 + 5_000))?);
+    assert!(history::write_voice_row(&mut db, &voice_live(12, t0 + 6_000))?);
+    assert_eq!(history::close_open_voice_activity(&mut db, t0 + 10_000)?, vec![2]);
+
+    // Neither Bob nor Alice has any unread badge or last_other_seq on either channel.
+    for (token, channel) in [("tok-bob", 1), ("tok-bob", 2), ("tok-alice", 1), ("tok-alice", 2)] {
+        let state = read_of(&mut db, token, channel)?;
+        assert_eq!(
+            (
+                state["unread"].as_i64(),
+                state["mentions"].as_i64(),
+                state["last_other_seq"].as_i64(),
+            ),
+            (Some(0), Some(0), Some(0)),
+            "stream activity must not raise unread or last_other_seq ({token} ch {channel}): {state}"
+        );
+        assert!(state["latest_seq"].as_i64().unwrap() > 0, "{state}");
+        assert!(state["latest_main_seq"].as_i64().unwrap() > 0, "{state}");
+        assert!(
+            state.get("last_other_is_voice_invite").is_none(),
+            "flag must be omitted: {state}"
+        );
+    }
+
+    // Opted-in watchable history remains intact through `sync`.
+    let ch1_sync = run(&mut db, Some("tok-bob"), json!({"op": "sync", "channel_id": 1}))?;
+    let ch1_msgs = ch1_sync["messages"].as_array().unwrap();
+    assert_eq!(ch1_msgs.len(), 1);
+    assert_eq!(ch1_msgs[0]["kind"], "live");
+    assert_eq!(ch1_msgs[0]["event"]["generation"], 11);
+
+    let ch2_sync = run(&mut db, Some("tok-bob"), json!({"op": "sync", "channel_id": 2}))?;
+    let ch2_kinds: Vec<&str> = ch2_sync["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(ch2_kinds, ["live", "stream_end", "live", "stream_end"]);
+
+    // Real message + mark_read, followed by another live announcement & quiet-window
+    // update (plus a removed-member author_id = NULL live row) still leave unread = 0.
+    let m1 = send(&mut db, "tok-alice", 1, "real-1", "hello")?;
+    let m1_seq = m1["seq"].as_i64().unwrap();
+    run(&mut db, Some("tok-bob"), json!({"op": "mark_read", "channel_id": 1, "seq": m1_seq}))?;
+
+    let t1 = t0 + history::LIVE_EVENT_QUIET_MS + 10;
+    let start2 = history::LiveStart { generation: Some(13), ..start.clone() };
+    let replaced2 = history::LiveStart { generation: Some(14), ..start.clone() };
+    assert_eq!(history::announce_live(&mut db, 10, 2, &start2, t1)?, Some(1));
+    assert_eq!(history::announce_live(&mut db, 10, 2, &replaced2, t1 + 1_000)?, Some(1));
+    // Simulate removed streamer on the latest live row.
+    db.execute(
+        "UPDATE history_messages SET author_id = NULL WHERE channel_id = 1 AND kind = 'live'",
+        [],
+    )?;
+    let after_live = read_of(&mut db, "tok-bob", 1)?;
+    assert_eq!(
+        (
+            after_live["unread"].as_i64(),
+            after_live["mentions"].as_i64(),
+            after_live["last_other_seq"].as_i64(),
+        ),
+        (Some(0), Some(0), Some(m1_seq)),
+        "post-mark live rows must keep unread 0 and last_other_seq at m1: {after_live}"
+    );
+    assert!(after_live["latest_seq"].as_i64().unwrap() > m1_seq);
+
+    // Real mention after live rows counts normally, and further live/stream_end
+    // rows after the real message do not bump unread or overwrite last_other_seq.
+    let mention = send(&mut db, "tok-alice", 1, "real-2", "ping @Bob")?;
+    let mention_seq = mention["seq"].as_i64().unwrap();
+    let t2 = t1 + history::LIVE_EVENT_QUIET_MS + 10;
+    assert_eq!(history::announce_live(&mut db, 30, 2, &start2, t2)?, Some(1));
+    let with_mention = read_of(&mut db, "tok-bob", 1)?;
+    assert_eq!(
+        (
+            with_mention["unread"].as_i64(),
+            with_mention["mentions"].as_i64(),
+            with_mention["last_other_seq"].as_i64(),
+            with_mention["last_mention_seq"].as_i64(),
+        ),
+        (Some(1), Some(1), Some(mention_seq), Some(mention_seq)),
+        "real message & mention remain intact: {with_mention}"
+    );
+
+    // Voice room: real message from Alice followed by live/stream_end rows and
+    // a 130-message own-message tail from Bob (slow author-stepping path).
+    let v_real = send(&mut db, "tok-alice", 2, "v-real", "in voice chat")?;
+    let v_real_seq = v_real["seq"].as_i64().unwrap();
+    assert!(history::write_voice_row(&mut db, &voice_live(20, t2))?);
+    assert!(history::write_voice_row(&mut db, &voice_end(20, t2, t2 + 2_000))?);
+    for i in 0..130 {
+        send(&mut db, "tok-bob", 2, &format!("bob-tail-{i}"), "mine")?;
+    }
+    let slow_bob = read_of(&mut db, "tok-bob", 2)?;
+    assert_eq!(
+        (slow_bob["unread"].as_i64(), slow_bob["last_other_seq"].as_i64()),
+        (Some(1), Some(v_real_seq)),
+        "slow path must ignore live/stream_end rows: {slow_bob}"
+    );
+    assert!(slow_bob.get("last_other_is_voice_invite").is_none());
+
+    // Snapshot matches a fresh load at identical cursors.
+    let mut snap = history::ChannelReadSnapshot::load(&db, 2)?;
+    let via_snap = history::read_state_with_snapshot(&db, 20, 2, now_ms(), &mut snap)?;
+    assert_eq!(
+        (via_snap["unread"].as_i64(), via_snap["last_other_seq"].as_i64()),
+        (Some(1), Some(v_real_seq))
+    );
+    assert!(snap.matches_fresh(&history::ChannelReadSnapshot::load(&db, 2)?));
+    Ok(())
+}
+
+/// rc.11: DM read state exposes true-only `last_other_is_voice_invite` when
+/// `last_other_seq` is a `voice_invite` row, preserves invite unread badge and
+/// read-marker semantics, handles mixed invite/real-DM sequences on both the
+/// fast snapshot path (zero extra DB lookups per reader) and the slow
+/// own-message-tail path, and omits the field whenever false.
+#[test]
+fn voice_invite_read_state_marks_last_other_on_fast_and_slow_paths() -> Result<()> {
+    let mut db = setup_db()?;
+    let dm = 50_i64;
+    accounts::add_dm(&db, dm, 10, 20)?;
+    let t0 = 1_700_000_000_000_i64;
+
+    let post_invite = |db: &mut Connection, inviter: i64, invite_id: u64, at: i64| -> Result<i64> {
+        let tx = db.transaction()?;
+        history::announce_voice_invite_in_tx(&tx, dm, inviter, 2, invite_id, at, at + 60_000)?;
+        let seq: i64 = tx.query_row(
+            "SELECT MAX(seq) FROM history_messages WHERE channel_id = ?1",
+            [dm],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(seq)
+    };
+    let flag = |s: &Value| s.get("last_other_is_voice_invite").and_then(Value::as_bool);
+
+    // 1. Empty DM: flag is absent.
+    for token in ["tok-alice", "tok-bob"] {
+        let s = read_of(&mut db, token, dm)?;
+        assert_eq!((s["unread"].as_i64(), s["last_other_seq"].as_i64()), (Some(0), Some(0)));
+        assert_eq!(flag(&s), None, "empty DM must omit flag: {s}");
+    }
+
+    // 2. Voice invite from Alice: counts towards Bob's unread badge, sets flag for Bob only.
+    let inv1 = post_invite(&mut db, 10, 1001, t0)?;
+    let bob1 = read_of(&mut db, "tok-bob", dm)?;
+    assert_eq!(
+        (bob1["unread"].as_i64(), bob1["last_other_seq"].as_i64(), flag(&bob1)),
+        (Some(1), Some(inv1), Some(true)),
+        "{bob1}"
+    );
+    let alice1 = read_of(&mut db, "tok-alice", dm)?;
+    assert_eq!(
+        (alice1["unread"].as_i64(), alice1["last_other_seq"].as_i64(), flag(&alice1)),
+        (Some(0), Some(0), None),
+        "{alice1}"
+    );
+
+    // Marking read clears unread badge while keeping last_other_seq/flag accurate.
+    let marked = run(&mut db, Some("tok-bob"), json!({"op": "mark_read", "channel_id": dm, "seq": inv1}))?;
+    assert_eq!(
+        (
+            marked["read"]["unread"].as_i64(),
+            marked["read"]["last_read_seq"].as_i64(),
+            marked["read"]["last_other_seq"].as_i64(),
+            flag(&marked["read"]),
+        ),
+        (Some(0), Some(inv1), Some(inv1), Some(true)),
+        "{marked}"
+    );
+
+    // 3. Invite followed by real DM: both count as unread, flag omitted because newest is real DM.
+    let inv2 = post_invite(&mut db, 10, 1002, t0 + 1_000)?;
+    let real1 = send(&mut db, "tok-alice", dm, "dm-1", "hop in!")?;
+    let real1_seq = real1["seq"].as_i64().unwrap();
+    let real1_id = real1["message_id"].as_i64().unwrap();
+    let bob_after_real = read_of(&mut db, "tok-bob", dm)?;
+    assert_eq!(
+        (
+            bob_after_real["unread"].as_i64(),
+            bob_after_real["last_other_seq"].as_i64(),
+            flag(&bob_after_real),
+        ),
+        (Some(2), Some(real1_seq), None),
+        "real DM after invite must omit flag while counting both: {bob_after_real}"
+    );
+
+    // Deleting the real DM exposes the invite again as last_other_seq -> flag returns true.
+    run(&mut db, Some("tok-alice"), json!({"op": "delete_message", "channel_id": dm, "message_id": real1_id}))?;
+    let bob_after_del = read_of(&mut db, "tok-bob", dm)?;
+    assert_eq!(
+        (
+            bob_after_del["unread"].as_i64(),
+            bob_after_del["last_other_seq"].as_i64(),
+            flag(&bob_after_del),
+        ),
+        (Some(1), Some(inv2), Some(true)),
+        "deleting real DM exposes earlier invite: {bob_after_del}"
+    );
+
+    // 4. Real DM followed by voice invite, then Bob replies without marking read:
+    //    - Bob's newest from other is inv3 (`voice_invite`) via snapshot `prev_other`
+    //    - Alice's newest from other is Bob's real reply (flag absent).
+    let _real2 = send(&mut db, "tok-alice", dm, "dm-2", "are you around?")?;
+    let inv3 = post_invite(&mut db, 10, 1003, t0 + 2_000)?;
+    let bob_reply = send(&mut db, "tok-bob", dm, "dm-3", "one sec")?;
+    let bob_reply_seq = bob_reply["seq"].as_i64().unwrap();
+
+    // Hot path: preload one snapshot once, verify `prev_other_seq` is already
+    // populated in memory, and serve both readers with zero extra DB scans.
+    let mut snap = history::ChannelReadSnapshot::load(&db, dm)?;
+    assert_eq!(snap.prev_other_seq, Some(inv3), "hot path resolves prev_other in load()");
+    // Prove zero per-reader `history_messages` lookups on the hot path by
+    // hiding all rows in `history_messages` inside a rolled-back savepoint:
+    // Bob (who has a read row) still gets exact unread, last_other_seq, and
+    // last_other_is_voice_invite purely from the cached snapshot.
+    db.execute_batch("SAVEPOINT hot_path_no_msg_query; DELETE FROM history_messages WHERE channel_id = 50;")?;
+    let bob_hot = history::read_state_with_snapshot(&db, 20, dm, t0 + 3_000, &mut snap)?;
+    db.execute_batch("ROLLBACK TO hot_path_no_msg_query; RELEASE hot_path_no_msg_query;")?;
+    let alice_hot = history::read_state_with_snapshot(&db, 10, dm, t0 + 3_000, &mut snap)?;
+    assert_eq!(
+        (bob_hot["unread"].as_i64(), bob_hot["last_other_seq"].as_i64(), flag(&bob_hot)),
+        (Some(3), Some(inv3), Some(true)),
+        "Bob hot path via prev_other: {bob_hot}"
+    );
+    assert_eq!(
+        (alice_hot["unread"].as_i64(), alice_hot["last_other_seq"].as_i64(), flag(&alice_hot)),
+        (Some(1), Some(bob_reply_seq), None),
+        "Alice hot path sees Bob's real DM: {alice_hot}"
+    );
+    assert!(snap.matches_fresh(&history::ChannelReadSnapshot::load(&db, dm)?));
+
+    // 5. Slow path (> 128 own-message tail by Bob after Alice's voice_invite):
+    //    `prev_other_seq` starts None and falls back to `main_prev_other_by_author`.
+    for i in 0..130 {
+        send(&mut db, "tok-bob", dm, &format!("bob-own-{i}"), "chatting")?;
+    }
+    let mut slow_snap = history::ChannelReadSnapshot::load(&db, dm)?;
+    assert_eq!(slow_snap.prev_other_seq, None, "130 own messages push other past cache");
+    let bob_slow = history::read_state_with_snapshot(&db, 20, dm, t0 + 4_000, &mut slow_snap)?;
+    assert_eq!(
+        (bob_slow["unread"].as_i64(), bob_slow["last_other_seq"].as_i64(), flag(&bob_slow)),
+        (Some(3), Some(inv3), Some(true)),
+        "slow path preserves last_other_is_voice_invite: {bob_slow}"
+    );
+    assert_eq!(slow_snap.prev_other_seq, Some(inv3));
+
+    // 6. Slow path in the opposite order: real DM newest from Alice, pushed
+    //    past cache by 130 more messages from Bob -> flag omitted.
+    let real3 = send(&mut db, "tok-alice", dm, "dm-4", "actually nvm")?;
+    let real3_seq = real3["seq"].as_i64().unwrap();
+    for i in 0..130 {
+        send(&mut db, "tok-bob", dm, &format!("bob-own-2-{i}"), "ok")?;
+    }
+    let bob_slow_real = read_of(&mut db, "tok-bob", dm)?;
+    assert_eq!(
+        (
+            bob_slow_real["unread"].as_i64(),
+            bob_slow_real["last_other_seq"].as_i64(),
+            flag(&bob_slow_real),
+        ),
+        (Some(4), Some(real3_seq), None),
+        "slow path omits flag when newest from other is real DM: {bob_slow_real}"
+    );
+
+    // 7. Removed inviter (author_id = NULL) on a voice_invite row still counts
+    //    and sets last_other_is_voice_invite = true (both fast and slow paths).
+    let inv4 = post_invite(&mut db, 10, 1004, t0 + 5_000)?;
+    db.execute(
+        "UPDATE history_messages SET author_id = NULL WHERE channel_id = ?1 AND seq = ?2",
+        params![dm, inv4],
+    )?;
+    let bob_null_fast = read_of(&mut db, "tok-bob", dm)?;
+    assert_eq!(
+        (
+            bob_null_fast["unread"].as_i64(),
+            bob_null_fast["last_other_seq"].as_i64(),
+            flag(&bob_null_fast),
+        ),
+        (Some(5), Some(inv4), Some(true)),
+        "authorless invite on fast path: {bob_null_fast}"
+    );
+    for i in 0..130 {
+        send(&mut db, "tok-bob", dm, &format!("bob-own-3-{i}"), "after removal")?;
+    }
+    let bob_null_slow = read_of(&mut db, "tok-bob", dm)?;
+    assert_eq!(
+        (
+            bob_null_slow["unread"].as_i64(),
+            bob_null_slow["last_other_seq"].as_i64(),
+            flag(&bob_null_slow),
+        ),
+        (Some(5), Some(inv4), Some(true)),
+        "authorless invite on slow path: {bob_null_slow}"
+    );
     Ok(())
 }

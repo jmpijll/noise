@@ -218,7 +218,7 @@
   function openStatus(list) {
     open.clear();
     for (const server of Array.isArray(list) ? list.slice(0, 40) : []) {
-      try { open.set(new URL(server.url).origin, { voice: server.voice === true, sharing: server.sharing === true, unread: (Number(server.dms) || 0) + (Number(server.mentions) || 0) }); } catch {}
+      try { open.set(new URL(server.url).origin, { voice: server.voice === true, sharing: server.sharing === true, dms: Number(server.dms) || 0, unread: (Number(server.dms) || 0) + (Number(server.mentions) || 0) }); } catch {}
     }
     // The voice keys pressed here go to that server (room-media, app.mjs).
     const elsewhere = [...open].some(([origin, s]) => s.voice && origin !== location.origin);
@@ -327,8 +327,14 @@
     tile.setAttribute('aria-expanded', 'false');
     if (current) {
       tile.type = 'button';
-      tile.setAttribute('aria-current', 'page');
-      tile.onclick = () => { const r = tile.getBoundingClientRect(); actions(origin, r.right + 8, r.top, tile); };
+      tile.dataset.localServer = '';
+      if (body.dataset.inbox !== 'open') tile.setAttribute('aria-current', 'page');
+      // With the direct messages inbox open, this server's tile goes back
+      // to its channels (app.mjs); otherwise it opens the server menu.
+      tile.onclick = () => {
+        if (body.dataset.inbox === 'open') { window.dispatchEvent(new Event('noise:inbox-close')); return; }
+        const r = tile.getBoundingClientRect(); actions(origin, r.right + 8, r.top, tile);
+      };
     } else if (desktop) {
       tile.type = 'button';
       tile.onclick = () => { Promise.resolve(desktop.openServer?.(origin + '/', origins.get(origin) || undefined)).catch(() => {}); };
@@ -354,7 +360,28 @@
     $('rail-dms').setAttribute('aria-label', 'Direct messages' + (unread.dms ? ', ' + unread.dms + ' unread' : ''));
     document.title = label === location.host ? 'Noise' : label + ' · Noise';
     window.dispatchEvent(new CustomEvent('noise:server-name', { detail: label }));
+    window.dispatchEvent(new Event('noise:servers'));
   }
+  // The other servers on the rail, for the direct messages inbox (app.mjs):
+  // names and, in Noise for Windows, each open server's unread DM count.
+  // Nothing of this server's own conversations goes to them.
+  function otherServers() {
+    return [...origins.keys()].filter((origin) => origin !== location.origin)
+      .map((origin) => ({ origin, name: name(origin), dms: open.has(origin) ? open.get(origin).dms : null }));
+  }
+  // Opens another server on its own inbox (#dms, app.mjs): in Noise for
+  // Windows its page, shown and moved to #dms in place when it is already
+  // open (a same-document fragment change: its call keeps running); on the
+  // web a new tab.
+  // `at`: #dms, or #dm-home=<pin>.<channel>.<agreement> from an earlier linked
+  // conversation (cross-dm.mjs), which that page checks before showing.
+  function openServerInbox(origin, at = '#dms') {
+    if (!origins.has(origin) || origin === location.origin) return;
+    if (at !== '#dms' && !/^#dm-home=[0-9a-f]{64}\.\d{1,15}\.[0-9a-f]{64}$/.test(at)) return;
+    if (desktop) Promise.resolve(desktop.openServer?.(origin + '/client/' + at, origins.get(origin) || undefined)).catch(() => {});
+    else window.open(origin + '/client/' + at, '_blank', 'noopener,noreferrer');
+  }
+  Object.assign(window.NoiseShell, { otherServers, openServerInbox });
   window.addEventListener('noise:server-profile', (e) => {
     const next = { name: typeof e.detail?.name === 'string' ? e.detail.name : '', iconUrl: e.detail?.iconUrl || '' };
     if (next.name === profile.name && next.iconUrl === profile.iconUrl) return;

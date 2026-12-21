@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import {
   parseMarkdown, visibleText, excerpt, mentions, visibleLinks, safeHref, highlight, continuesGroup, GROUP_GAP_MS,
   slashMatches, parseSlash, SLASH_COMMANDS, mentionQuery, mentionMatches, emojiRank, emojiSearch,
-  readState, newerReadState, withLocalRead, unreadView, railCounts, badgeCount, arrival,
+  readState, newerReadState, withLocalRead, unreadView, railCounts, badgeCount, arrival, inboxEntries, inboxAgo,
 } from '../src/browser/chat.mjs';
 
 const inline = (text, opts) => {
@@ -864,6 +864,34 @@ test('mention autocomplete: the "@" being typed, and members best first (W2)', (
   assert.equal(mentionMatches(people, '').length, 5);
   assert.equal(mentionMatches(people, '', 2).length, 2);
   assert.deepEqual(mentionMatches(people, 'zz'), []);
+});
+
+test('the direct messages inbox orders by activity and finds by name (inbox option A)', () => {
+  const dms = [
+    { channel_id: 9, name: 'Noor' },
+    { channel_id: 8, name: 'Théo', last_activity_ms: 2_000 },
+    { channel_id: 7, name: 'Mara', last_activity_ms: 5_000 },
+    { channel_id: 6, name: 'Jules', last_activity_ms: 2_000 },
+  ];
+  // Newest activity first; equal times keep the host's order; no time last.
+  assert.deepEqual(inboxEntries(dms).map((d) => d.channel_id), [7, 8, 6, 9]);
+  // Without times the host's order stands (newest conversation first).
+  assert.deepEqual(inboxEntries(dms.map(({ channel_id, name }) => ({ channel_id, name }))).map((d) => d.channel_id), [9, 8, 7, 6]);
+  // Find: case and accents ignored, anywhere in the name.
+  assert.deepEqual(inboxEntries(dms, 'theo').map((d) => d.name), ['Théo']);
+  assert.deepEqual(inboxEntries(dms, ' AR ').map((d) => d.name), ['Mara']);
+  assert.deepEqual(inboxEntries(dms, 'zz'), []);
+  assert.deepEqual(inboxEntries(null), []);
+  // The input is left as it was.
+  assert.equal(dms[0].channel_id, 9);
+  const now = 10 * 86_400_000;
+  assert.equal(inboxAgo(undefined, now), '');
+  assert.equal(inboxAgo(now - 30_000, now), 'now');
+  assert.equal(inboxAgo(now + 5_000, now), 'now');
+  assert.equal(inboxAgo(now - 8 * 60_000, now), '8m');
+  assert.equal(inboxAgo(now - 2 * 3_600_000, now), '2h');
+  assert.equal(inboxAgo(now - 86_400_000, now), '1d');
+  assert.equal(inboxAgo(now - 15 * 86_400_000, now + 0), '2w');
 });
 
 test('emoji search ranks the obvious pick first (W8)', async () => {

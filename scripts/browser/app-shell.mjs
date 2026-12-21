@@ -260,7 +260,7 @@ try {
     hostApi('rik', 'account', { op: 'online_members', client_id: 'app-shell-burst' }),
     hostApi('rik', 'history', { op: 'send_message', channel_id: dm, client_message_id: 'app-shell-dm-' + rik, body: 'ping from the badge test' }),
   ]);
-  await waitFor(owner, 'Rik’s DM unread', `!!${q('#channels')}.querySelector('button[data-id="${dm}"].has-unread')`, 25000);
+  await waitFor(owner, 'Rik’s DM unread', `!!${q('#inbox-list')}.querySelector('button[data-id="${dm}"].has-unread')`, 25000);
   await waitFor(owner, 'DM badge', q('#rail-dm-badge') + '.checkVisibility() && ' + q('#rail-dm-badge') + `.textContent === '${baseline + 1}'`, 25000);
 
   // Me strip: mute and deafen work outside a call.
@@ -282,9 +282,41 @@ try {
   await click(owner, '#palette .pal-close');
   assert.equal(await owner.evaluate(q('#palette') + '.open'), false);
 
-  // Rail: direct messages open the newest DM.
+  // Rail: the Noise mark swaps the channel list for the direct messages
+  // inbox and keeps the chat on screen (inbox option A). A row opens the
+  // DM; this server's tile goes back to its channels and its last channel.
+  await click(owner, `#channels button[data-id="${h.channels.general}"]`);
+  assert.equal(await owner.evaluate(q('#channels') + `.querySelector('button[data-id="${dm}"]')`), null, 'no DM section under the channels');
   await click(owner, '#rail-dms');
-  await waitFor(owner, 'DM open', q('#channel-symbol') + ".getAttribute('href') === '#i-at'");
+  await waitFor(owner, 'inbox open', `${q('#inbox')}.checkVisibility() && !${q('#channels')}.checkVisibility() && !${q('#jump')}.checkVisibility()`);
+  assert.equal(await owner.evaluate(q('#rail-dms') + ".getAttribute('aria-current')"), 'page');
+  assert.equal(await owner.evaluate(q('#channel-symbol') + ".getAttribute('href')"), '#i-hash', 'the chat stays on #general');
+  assert.equal(await owner.evaluate(q('#me-strip') + '.checkVisibility() && ' + q('#voice-dock') + '.isConnected'), true, 'call and me controls stay');
+  assert.equal(await owner.evaluate(q('#inbox-title') + '.textContent'), 'Direct messages');
+  assert.ok(await owner.evaluate(q(`#inbox-list button[data-id="${dm}"] .inbox-context`) + '.textContent.length > 0'), 'a DM row names its server');
+  // Find: filters by name; Escape clears it.
+  await owner.evaluate(`(() => { const f = ${q('#inbox-find')}; f.value = 'zzzz'; f.dispatchEvent(new Event('input')); })()`);
+  assert.equal(await owner.evaluate(q('#inbox-list') + '.querySelectorAll("button[data-id]").length'), 0);
+  assert.ok(await owner.evaluate(q('#inbox-list .inbox-empty') + '.textContent.includes("zzzz")'));
+  await owner.evaluate(`${q('#inbox-find')}.focus(); ${q('#inbox-find')}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); void 0`);
+  assert.equal(await owner.evaluate(q('#inbox-find') + '.value'), '');
+  assert.ok(await owner.evaluate(q(`#inbox-list button[data-id="${dm}"]`) + ' !== null'));
+  await click(owner, `#inbox-list button[data-id="${dm}"]`);
+  await waitFor(owner, 'DM open', q('#channel-symbol') + ".getAttribute('href') === '#i-at' && " + q(`#inbox-list button[data-id="${dm}"]`) + ".getAttribute('aria-current') === 'page'");
+  assert.equal(await owner.evaluate(q('#inbox') + '.checkVisibility()'), true, 'the inbox stays open on a DM');
+  assert.equal(await owner.evaluate("document.querySelectorAll('.server-rail [aria-current]').length"), 1);
+  assert.equal(await owner.evaluate("getComputedStyle(document.querySelector('[data-local-server]'), '::before').height"), '0px');
+  await click(owner, '#server-list [data-local-server]');
+  await waitFor(owner, 'server is current again', q('#server-list [data-local-server][aria-current=page]'));
+  await waitFor(owner, 'back to the channels', `${q('#inbox')}.hidden && ${q('#channels')}.checkVisibility() && ${q('#channel-symbol')}.getAttribute('href') === '#i-hash'`);
+  assert.equal(await owner.evaluate(q('#server-menu') + ".matches(':popover-open')"), false, 'the tile went back instead of opening the menu');
+  assert.equal(await owner.evaluate(q(`#channels button[data-id="${h.channels.general}"]`) + ".getAttribute('aria-current')"), 'page');
+  // Opening a DM from elsewhere (the palette, a notification, Message)
+  // shows it in the inbox.
+  await owner.evaluate(`window.dispatchEvent(new CustomEvent('noise-desktop-notification', { detail: { channelId: ${dm} } })); void 0`);
+  await waitFor(owner, 'notified DM in the inbox', `${q('#inbox')}.checkVisibility() && ${q('#channel-symbol')}.getAttribute('href') === '#i-at'`);
+  await click(owner, '#rail-dms');
+  await waitFor(owner, 'the mark closes the inbox', `${q('#inbox')}.hidden && ${q('#channels')}.checkVisibility()`);
   await click(owner, `#channels button[data-id="${h.channels.general}"]`);
 
   // Named layouts.
@@ -391,6 +423,7 @@ try {
         getState: async () => ({ servers: [{ url: 'https://bravo.example/client/', name: 'Bravo', lastUsed: 0 }], openServers: [] }),
         reportUnread: (counts) => window.desktopCalls.push({ cmd: 'reportUnread', payload: counts }),
         voiceKey: (key) => window.desktopCalls.push({ cmd: 'voiceKey', payload: key }),
+        openServer: async (url, name) => { window.desktopCalls.push({ cmd: 'openServer', payload: { url, name } }); return true; },
         invoke: async (cmd, payload) => {
           window.desktopCalls.push({ cmd, payload: JSON.parse(JSON.stringify(payload ?? {})) });
           if (cmd === 'captionStyle' && window.refuseChrome) throw new Error('Unknown desktop command');
@@ -439,7 +472,8 @@ try {
     await win.send('Input.dispatchKeyEvent', { type, modifiers: 1, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32 });
   }
   await wait(100);
-  assert.deepEqual(await win.evaluate('window.desktopCalls.map(c => c.cmd)'), []);
+  // An unrelated asynchronous unread sync may arrive during these input events.
+  assert.deepEqual(await win.evaluate("window.desktopCalls.map(c => c.cmd).filter(cmd => cmd !== 'reportUnread')"), []);
   // A theme change resends the colours.
   await win.evaluate("document.body.dataset.theme = 'light'");
   await waitFor(win, 'light caption colours', `${lastStyle}?.colors.hoverBg === '#e6e6ea'`);
@@ -464,6 +498,24 @@ try {
   assert.equal(await win.evaluate(`${bravo}.title`), 'Bravo · In voice');
   assert.equal(await win.evaluate(`${bravo}.classList.contains('unread')`), true);
   assert.equal(await win.evaluate('document.body.dataset.voiceElsewhere'), 'true');
+  // The inbox lists Bravo by name with the unread DM count the app relays;
+  // its row opens Bravo on its own inbox (#dms), in place when it is open.
+  await click(win, '#rail-dms');
+  const bravoRow = q('#inbox-list .inbox-server[data-origin="https://bravo.example"]');
+  await waitFor(win, 'Bravo in the inbox', `${q('#inbox')}.checkVisibility() && ${bravoRow}?.querySelector('.inbox-context')?.textContent === '1 unread conversation'`);
+  assert.equal(await win.evaluate(`${bravoRow}.querySelector('.channel-name').textContent`), 'Bravo');
+  assert.equal(await win.evaluate(`${bravoRow}.hasAttribute('data-id')`), false, 'another server lends no conversation of its own');
+  await win.evaluate('window.desktopCalls.length = 0');
+  await click(win, '#inbox-list .inbox-server[data-origin="https://bravo.example"]');
+  await waitFor(win, 'Bravo opened on its inbox', "window.desktopCalls.some(c => c.cmd === 'openServer' && c.payload.url === 'https://bravo.example/client/#dms')");
+  await click(win, '#rail-dms');
+  await waitFor(win, 'inbox closed', q('#inbox') + '.hidden');
+  // Arriving with #dms (the app moving an open page there) opens the inbox
+  // and leaves the address clean.
+  await win.evaluate("location.hash = '#dms'");
+  await waitFor(win, '#dms opens the inbox', `${q('#inbox')}.checkVisibility() && location.hash === ''`);
+  await click(win, '#rail-dms');
+  await waitFor(win, 'inbox closed again', q('#inbox') + '.hidden');
   const mark = await win.evaluate(`(() => { const r = ${bravo}.querySelector('.in-voice').getBoundingClientRect(), t = ${bravo}.getBoundingClientRect(); return { w: r.width, top: r.top - t.top, right: r.right - t.right }; })()`);
   assert.deepEqual(mark, { w: 18, top: -4, right: 4 }, 'voice mark sits on the tile corner');
   // The mute key (Ctrl Shift M) with no call here goes to Bravo's call.

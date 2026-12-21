@@ -1335,6 +1335,9 @@ export function arrival(held, next, notified = null) {
   const view = unreadView(next);
   if (view.muted) return { kind: null, notified: mark };
   if (view.level !== 'nothing' && (mention > past || threadMention > seen)) return { kind: 'mention', notified: mark };
+  // The invite itself rings. Advance only through its actual DM sequence so
+  // a reply sent immediately afterwards can still notify.
+  if (next?.last_other_is_voice_invite === true) return { kind: null, notified: mark };
   if (view.level === 'all' && other > past) return { kind: 'message', notified: mark };
   return { kind: null, notified: mark };
 }
@@ -1394,4 +1397,43 @@ export function railCounts(states, dmIds, open = null) {
     else mentions += view.mentions;
   }
   return { dms, mentions };
+}
+
+// ------------------------------------------------- direct messages inbox
+//
+// The rail's Noise mark swaps the channel list for the inbox (inbox option A).
+// These helpers order and filter its rows; app.mjs draws them.
+
+/** A name folded for matching: case and accents ignored. */
+const fold = (text) => String(text || '').normalize('NFKD').replace(/\p{M}/gu, '').toLocaleLowerCase();
+
+/** The conversations in inbox order: the most recent activity first where
+ * the host reports it (`last_activity_ms`), otherwise the host's order,
+ * which lists the newest conversation first. Rows never move because they
+ * were read. `query`: only names containing it (case and accents ignored). */
+export function inboxEntries(dms, query = '') {
+  const want = fold(query).trim();
+  const listed = (Array.isArray(dms) ? dms : []).map((d, at) => ({ d, at }))
+    .filter(({ d }) => !want || fold(d?.name).includes(want));
+  const when = (d) => (Number.isSafeInteger(d?.last_activity_ms) ? d.last_activity_ms : null);
+  listed.sort((a, b) => {
+    const x = when(a.d), y = when(b.d);
+    if (x != null && y != null && x !== y) return y - x;
+    if ((x == null) !== (y == null)) return x == null ? 1 : -1;
+    return a.at - b.at;
+  });
+  return listed.map(({ d }) => d);
+}
+
+/** How long ago, as an inbox row shows it: "now", "8m", "2h", "1d", "3w";
+ * '' without a time. */
+export function inboxAgo(ms, now = Date.now()) {
+  if (!Number.isSafeInteger(ms)) return '';
+  const min = Math.floor(Math.max(0, now - ms) / 60_000);
+  if (min < 1) return 'now';
+  if (min < 60) return min + 'm';
+  const h = Math.floor(min / 60);
+  if (h < 24) return h + 'h';
+  const d = Math.floor(h / 24);
+  return d < 7 ? d + 'd' : Math.floor(d / 7) + 'w';
 }

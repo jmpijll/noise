@@ -1337,9 +1337,11 @@ fn produce(mut w: Worker) -> Result<Rates> {
                         return Ok(rates);
                     };
                     let _ = link.events.send(live::Event::SourceClosed);
-                    // Keep the publication for up to 15 s across either side
-                    // of a lobby/match handover, including a recreated HWND.
-                    let grace_until = std::time::Instant::now() + Duration::from_secs(15);
+                    // Keep the publication for up to 30 s across either side
+                    // of a lobby/match handover, including a recreated HWND or
+                    // slow "Close client during game" relaunch.
+                    const FOLLOW_CLOSE_GRACE: Duration = Duration::from_secs(30);
+                    let grace_until = std::time::Instant::now() + FOLLOW_CLOSE_GRACE;
                     let mut switched_back = None;
                     while !w.tx.is_closed() && std::time::Instant::now() < grace_until {
                         let now = std::time::Instant::now();

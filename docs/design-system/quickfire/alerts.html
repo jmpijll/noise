@@ -1,0 +1,48 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Noise · Alerts and inbox navigation</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="../../../src/browser/tokens.css">
+<style>
+body{padding:16px;max-width:1180px;background:var(--bg1)}
+a{color:var(--amber)}
+img{max-width:100%;margin-block:10px;display:block}
+.items{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(328px,100%),1fr));gap:16px}
+.phone,.mobile .desktop{display:none}
+.mobile .phone{display:block}
+h2{margin-block:24px 12px}
+body{margin:auto;color:var(--fg);font:14px/1.45 system-ui}.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:10px 0;padding:16px;background:var(--bg2);border:1px solid var(--line2);border-radius:var(--r-md)}.name{flex:1 1 260px}p{color:var(--fg2);margin:3px 0}.btns{display:flex;gap:6px;flex-wrap:wrap}button,select{min-height:44px;background:var(--bg3);border:1px solid var(--line2);color:var(--fg);border-radius:9px;padding:0 12px;font:inherit}button:active{color:var(--amber);transform:translateY(1px)}label{display:flex;gap:8px;align-items:center}input{accent-color:var(--amber)}</style>
+<body data-theme="dark">
+<a href="../index.html#quickfire">All comparisons</a>
+<h2>W116 · Notification sounds</h2>
+<p>Choose a preview button to hear a synthetic cue. The preview has its own level. Invite and DM notifications in the client still respect mute preferences.</p>
+<label>Preview volume <input type="range" min="1" max="100" value="60" oninput="this.nextElementSibling.value=this.value+'%'"><output>60%</output></label>
+<div class="row"><div class="name"><b>A · Clear · Selected</b><p>Longer tones with a brighter upper note. Voice invites ring twice.</p></div><div class="btns"><button onclick="playChime('memberJoin',true,'',Number(document.querySelector('input').value),'clear')">▷ Join</button><button onclick="playChime('invite',true,'',Number(document.querySelector('input').value),'clear')">▷ Invite</button><button onclick="playChime('message',true,'',Number(document.querySelector('input').value),'clear')">▷ DM</button></div></div>
+<div class="row"><div class="name"><b>B · Bell</b><p>A longer ringing tail stands out in a game but can overlap speech.</p></div><div class="btns"><button onclick="playChime('memberJoin',true,'',Number(document.querySelector('input').value),'bell')">▷ Join</button><button onclick="playChime('invite',true,'',Number(document.querySelector('input').value),'bell')">▷ Invite</button><button onclick="playChime('message',true,'',Number(document.querySelector('input').value),'bell')">▷ DM</button></div></div>
+<div class="row"><div class="name"><b>C · Classic · RC17</b><p>Short, quiet notes. Least interruption, easiest to miss.</p></div><div class="btns"><button onclick="playChime('memberJoin',true,'',Number(document.querySelector('input').value),'classic')">▷ Join</button><button onclick="playChime('invite',true,'',Number(document.querySelector('input').value),'classic')">▷ Invite</button><button onclick="playChime('message',true,'',Number(document.querySelector('input').value),'classic')">▷ DM</button></div></div><script src="sounds.js"></script>
+<h2>W117 · Current conversation</h2>
+
+<label><input type=checkbox onchange="document.body.classList.toggle('mobile',this.checked)">Phone drawer</label>
+<div class="items"><div><b>A · Selected · Highlight the inbox only</b><img alt="Desktop inbox" class="desktop" src="workspace/rail-a.png"><img alt="Phone inbox" class="phone" src="workspace/rail-a-phone.png"><p>One active place in the rail. The chat header names the open channel.</p></div><div><b>B · Add a short mark beside the server</b><img alt="Desktop inbox" class="desktop" src="workspace/rail-b.png"><img alt="Phone inbox" class="phone" src="workspace/rail-b-phone.png"><p>Find the server quickly, but a second mark can look like an unread indicator.</p></div><div><b>C · Keep the open channel in the list</b><img alt="Desktop inbox" class="desktop" src="workspace/rail-c.png"><img alt="Phone inbox" class="phone" src="workspace/rail-c-phone.png"><p>See the exact channel and server, at the cost of one conversation row.</p></div></div>
+<h2>Settings in the same frame</h2>
+<p>Compare RC17 with the new default controls. The phone drawer switch above also changes these frames. On a phone the desktop notification setting stays hidden.</p>
+<h3>Notifications · Sound style</h3><b>RC17</b>
+<img alt="old notif with a simulated Windows caption" class="desktop" src="workspace/old-notif.png">
+<img alt="old notif on phone" class="phone" src="workspace/old-notif-phone.png">
+<b>2.0 candidate</b>
+<img alt="new notif with a simulated Windows caption" class="desktop" src="workspace/new-notif.png">
+<img alt="new notif on phone" class="phone" src="workspace/new-notif-phone.png">
+<h3>Appearance · Stream activity is off by default</h3><b>RC17</b>
+<img alt="old appearance with a simulated Windows caption" class="desktop" src="workspace/old-appearance.png">
+<img alt="old appearance on phone" class="phone" src="workspace/old-appearance-phone.png">
+<b>2.0 candidate</b>
+<img alt="new appearance with a simulated Windows caption" class="desktop" src="workspace/new-appearance.png">
+<img alt="new appearance on phone" class="phone" src="workspace/new-appearance-phone.png">
+<section id="app-sound">
+<h2>W91 · Change the sound during a Windows share</h2>
+<p>Keep the current picture. Choose Another app and select its window. Only Apply changes the audio source. Cancel keeps the current sound.</p>
+<div class="items">
+<div><h3>Before · Shared app only</h3><a href="workspace/audio-before-820x560.png"><img alt="The current app supplies both the picture and sound" src="workspace/audio-before-820x560.png"></a></div>
+<div><h3>After · Another app selected</h3><a href="workspace/audio-after-selected-820x560.png"><img alt="Music player selected for sound with Cancel and Apply in the picker" src="workspace/audio-after-selected-820x560.png"></a></div>
+</div>
+<p>Both examples use synthetic Windows sources at 820 × 560. Choosing a different app adds a confirmation step so a selection alone never shares its sound.</p>
+</section>
+</body></html>

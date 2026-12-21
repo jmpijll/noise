@@ -611,6 +611,8 @@ body[data-statusline="off"] .panes {
 }
 
 /* 1. Server rail */
+/* The Noise glyph and the divider stay put: the divider continues the side
+   header's bottom border (--subbar-h) while the server list scrolls. */
 .server-rail {
   grid-column: 1;
   grid-row: 1;
@@ -618,10 +620,8 @@ body[data-statusline="off"] .panes {
   flex-direction: column;
   align-items: center;
   gap: var(--sp-4);
-  padding: var(--sp-6) 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  scrollbar-width: none;
+  padding: 0 0 var(--sp-6);
+  overflow: hidden;
   background: var(--bg0);
   min-height: 0;
 }
@@ -631,12 +631,20 @@ body[data-statusline="off"] .panes {
   align-items: center;
   gap: var(--sp-4);
   width: 100%;
+  flex: 0 1 auto;
+  min-height: 0;
+  /* Room for badges and focus rings at the scroll edges. */
+  padding-block: var(--sp-2);
+  margin-block: calc(-1 * var(--sp-2));
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
 }
 .rail-divider {
-  width: var(--rail-sep-w);
+  width: 100%;
   height: 1px;
-  background: var(--line2);
-  margin: var(--sp-1) 0;
+  background: var(--line);
+  margin: calc(-1 * var(--sp-4)) 0 var(--sp-1);
   flex: none;
 }
 .server-mark {
@@ -674,7 +682,7 @@ body[data-statusline="off"] .panes {
 .server-mark.unread::before {
   height: var(--rail-pill-unread);
 }
-.server-mark.current::before,
+body:not([data-inbox="open"]) .server-mark.current::before,
 .server-mark[aria-current]::before {
   height: var(--rail-pill-on);
 }
@@ -697,13 +705,37 @@ body[data-statusline="off"] .panes {
   min-height: 0;
   display: block;
 }
+/* Direct messages: the Noise glyph in the theme accent, no tile. Centred in
+   the --subbar-h row above the divider. */
 .server-mark.home {
+  width: var(--rail-home-h);
   height: var(--rail-home-h);
-  color: var(--fg2);
+  /* 3 px above and 4 below on whole pixels; the divider below lands on the
+     side header's border (--subbar-h less its 1 px). */
+  margin-block: var(--sp-1-5) calc(var(--subbar-h) - var(--sp-0-5) - var(--rail-home-h) - var(--sp-1-5));
+  color: var(--amber);
+  background: none;
 }
-.server-mark.home:hover,
-.server-mark.home.unread {
-  color: var(--fg);
+.server-mark.home:hover {
+  background: var(--bg3);
+}
+.server-mark.home[aria-current] {
+  background: none;
+  box-shadow: none;
+}
+.server-mark.home::before {
+  left: calc((var(--rail-home-h) - var(--rail-w)) / 2);
+}
+.server-mark.home > .noise-glyph {
+  width: 28px;
+  height: 28px;
+  fill: currentColor;
+}
+/* W111: the count sits on the target's bottom-right corner, clear of the
+   glyph's lower stroke from 1 to 99+; its cut-out ring may cross the divider. */
+.server-mark.home .badge {
+  right: calc(-1 * var(--sp-2-5));
+  bottom: calc(-1 * var(--sp-2-5));
 }
 .server-mark .badge {
   position: absolute;
@@ -976,11 +1008,13 @@ body[data-statusline="off"] .panes {
   flex: none;
 }
 /* Unread: bold with a short pill at the sidebar's edge. Muted: labelled. */
-#channels button.has-unread {
+#channels button.has-unread,
+#inbox-list button.has-unread {
   color: var(--fg);
   font-weight: 600;
 }
-#channels button.has-unread::before {
+#channels button.has-unread::before,
+#inbox-list button.has-unread::before {
   content: "";
   position: absolute;
   left: calc(var(--sp-4) * -1);
@@ -993,19 +1027,23 @@ body[data-statusline="off"] .panes {
 }
 /* Muted: dimmed and labelled; bold again only for a mention its level
    allows. Mentions: a red count at the end of the row. */
-#channels button.is-muted {
+#channels button.is-muted,
+#inbox-list button.is-muted {
   color: var(--fg3);
 }
-#channels button.is-muted.has-unread {
+#channels button.is-muted.has-unread,
+#inbox-list button.is-muted.has-unread {
   color: var(--fg);
 }
-#channels .channel-muted {
+#channels .channel-muted,
+#inbox-list .channel-muted {
   margin-left: auto;
   flex: none;
   font: 500 var(--fs-2) var(--mono);
   color: var(--fg3);
 }
-#channels .channel-badge {
+#channels .channel-badge,
+#inbox-list .channel-badge {
   margin-left: auto;
   flex: none;
   box-shadow: none;
@@ -1017,6 +1055,192 @@ body[data-statusline="off"] .panes {
   width: 20px;
   height: 20px;
   font-size: var(--fs-0);
+}
+
+/* Direct messages inbox (inbox option A): the Noise mark on the rail swaps the
+   channel list for this server's conversations. Chat, the call panel and
+   the me strip stay where they are. */
+#navigation.is-inbox > :is(.side-h:not(.inbox-head), #jump, #channels) {
+  display: none;
+}
+.inbox {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.inbox[hidden] {
+  display: none;
+}
+.inbox-head h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--fs-9);
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inbox-find {
+  cursor: text;
+}
+.inbox-find:focus-within {
+  border-color: var(--line3);
+  color: var(--fg2);
+}
+.inbox-find input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+}
+.inbox-find input::placeholder {
+  color: var(--fg3);
+}
+.inbox-find input::-webkit-search-cancel-button {
+  display: none;
+}
+.inbox-list .sec {
+  margin: 0;
+  padding: var(--sp-5) var(--sp-4) var(--sp-3);
+  color: var(--fg3);
+  font-size: var(--fs-4);
+  font-weight: 600;
+}
+.inbox-list button.inbox-row {
+  position: relative;
+  width: 100%;
+  height: auto;
+  min-height: calc(var(--row-h) + var(--sp-7));
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  padding: var(--sp-3) var(--sp-4);
+  border-radius: var(--r-lg);
+  color: var(--fg2);
+  font-size: var(--fs-8);
+  font-weight: 400;
+  text-align: left;
+}
+.inbox-list button.inbox-row:hover {
+  background: var(--bg3);
+  color: var(--fg);
+}
+.inbox-list button.inbox-row[aria-current="page"] {
+  background: var(--bg4);
+  color: var(--fg);
+}
+.inbox-row .avatar {
+  width: 32px;
+  height: 32px;
+}
+.inbox-row .server-initials {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  border-radius: var(--r-lg);
+  background: var(--bg3);
+  color: var(--fg2);
+  font-size: var(--fs-4);
+  font-weight: 600;
+}
+.inbox-row .inbox-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.inbox-row .channel-name {
+  flex: none;
+}
+.inbox-row .inbox-context {
+  min-width: 0;
+  color: var(--fg3);
+  font-size: var(--fs-4);
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.inbox-row .inbox-when {
+  margin-left: auto;
+  flex: none;
+  color: var(--fg3);
+  font: 500 var(--fs-3) var(--mono);
+}
+.inbox-row .inbox-when ~ .channel-badge {
+  margin-left: var(--sp-2);
+}
+.inbox-empty {
+  margin: 0;
+  padding: var(--sp-5) var(--sp-4);
+  color: var(--fg3);
+  font-size: var(--fs-6);
+}
+.inbox-empty button {
+  display: block;
+  margin-top: var(--sp-4);
+}
+body[data-layout="phone"] .inbox-list button.inbox-row {
+  min-height: max(var(--tap), calc(var(--row-h) + var(--sp-7)));
+}
+/* Insets: the heading starts with the server title (W04, 16 px docked) and
+   Recent with the avatars, on the phone too (its list is inset 6 px). */
+[data-docked] .inbox-head h2 {
+  padding-left: calc(var(--panel-pad) - var(--sp-4));
+}
+body[data-layout="phone"] .channels.inbox-list .channel-section .sec {
+  padding: var(--sp-5) var(--sp-4) var(--sp-3);
+}
+/* Desktop touch: New message and Find get the --tap hit box the server
+   title, Invite and Jump have, drawn at their usual size. */
+@media (pointer:coarse) {
+  [data-docked] .inbox-head { gap:0; padding-right:var(--sp-2); }
+  [data-docked] #inbox-new {
+    position:relative;
+    isolation:isolate;
+    width:var(--tap);
+    height:var(--tap);
+    background:transparent;
+  }
+  [data-docked] #inbox-new::before {
+    content:"";
+    position:absolute;
+    inset:var(--sp-3-5) var(--sp-3) var(--sp-3-5) var(--sp-4);
+    border-radius:var(--r-md);
+    z-index:-1;
+  }
+  [data-docked] #inbox-new:is(:hover,:active)::before { background:var(--bg3); }
+  [data-docked] .inbox-find {
+    position:relative;
+    isolation:isolate;
+    margin-block:var(--sp-1) 0;
+    height:var(--tap);
+    padding-block:var(--sp-4) var(--sp-2);
+    padding-inline:var(--sp-4) var(--sp-3-5);
+    border:0;
+    background:transparent;
+  }
+  [data-docked] .inbox-find::before {
+    content:"";
+    position:absolute;
+    inset:var(--sp-4) 0 var(--sp-2);
+    background:var(--bg2);
+    border:1px solid var(--line);
+    border-radius:var(--r-lg);
+    z-index:-1;
+  }
+  [data-docked] .inbox-find:hover::before { border-color:var(--line2); }
+  [data-docked] .inbox-find:focus-within::before { border-color:var(--line3); }
 }
 
 /* Voice rooms: who is inside, LIVE and mute before you join. */
@@ -1215,8 +1439,9 @@ button.occupant-live-tag { display: inline-grid; justify-items: center; cursor: 
 [data-docked] .sec-toggle { padding-left:var(--sp-4); }
 [data-docked] .channel-section { flex:none; }
 [data-docked] .channels .live-room > small { padding-left:var(--occupant-indent); }
-#channels .current-mark { display:none; }
-#channels button[data-id][aria-current="page"] > .current-mark {
+#channels .current-mark, #inbox-list .current-mark { display:none; }
+#channels button[data-id][aria-current="page"] > .current-mark,
+#inbox-list button[data-id][aria-current="page"] > .current-mark {
   display:block;
   pointer-events:none;
   position:absolute;
@@ -1227,7 +1452,8 @@ button.occupant-live-tag { display: inline-grid; justify-items: center; cursor: 
   border-left:var(--rail-pill-w) solid var(--amber);
   border-radius:0 var(--r-tick) var(--r-tick) 0;
 }
-#channels button[data-id][aria-current="page"].has-unread > .current-mark {
+#channels button[data-id][aria-current="page"].has-unread > .current-mark,
+#inbox-list button[data-id][aria-current="page"].has-unread > .current-mark {
   left:0;
   height:var(--sp-9-5);
   border-width:var(--sp-1-5);
@@ -1323,8 +1549,8 @@ button.occupant-live-tag { display: inline-grid; justify-items: center; cursor: 
   }
 }
 @media (forced-colors:active) {
-  #channels button.has-unread::before { background:CanvasText; forced-color-adjust:none; }
-  #channels button[data-id][aria-current="page"] > .current-mark { border-color:Highlight; }
+  :is(#channels, #inbox-list) button.has-unread::before { background:CanvasText; forced-color-adjust:none; }
+  :is(#channels, #inbox-list) button[data-id][aria-current="page"] > .current-mark { border-color:Highlight; }
   [data-docked] #channels .occupant-live-tag { outline:1px solid ButtonText; }
   [data-docked] #channels .occupant-live-tag:focus-visible { outline:2px solid Highlight; }
   [data-docked] #channels .room-member .sm-shield { background:Canvas; }
@@ -6116,34 +6342,103 @@ html[data-motion="off"] :is(
 .ev-voice-invite .ev-invite-state { color: var(--fg3); font-size: var(--fs-3); }
 .ev-voice-invite .ev-join[hidden] { display: none; }
 
-/* Confine colour and motion to the chrome, away from video and messages. */
-[data-theme="dusk"] { --wash-a: #aa7bff; --wash-b: #f06297; }
-[data-theme="ocean"] { --wash-a: #338fff; --wash-b: #31c7cc; }
-[data-theme="aurora"] { --wash-a: #41ddb4; --wash-b: #8c82ff; }
-[data-theme="afterglow"] { --wash-a: #ff9a54; --wash-b: #cb65b3; }
-body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) :is(.navpane,.peoplepane,.channel-head,.settings-pages) {
-  background-image: radial-gradient(ellipse at 8% 0%, color-mix(in srgb, var(--wash-a) 12%, transparent), transparent 68%),
-    radial-gradient(ellipse at 90% 96%, color-mix(in srgb, var(--wash-b) 11%, transparent), transparent 72%);
+/* Gradient themes: one wash behind the whole workspace (#panes). Rail,
+   panes, headers, me strip and fields are tints over it, so the gradient
+   runs continuously from the rail to Members. Drawers and sheets that cover
+   the conversation are opaque copies of the same wash, aligned to the
+   workspace, so nothing shows through them. Settings, menus and pickers use
+   the same colours at the same strength. Aurora and Afterglow drift by
+   cross-fading two placements (opacity only, never text); reduced motion,
+   Animations off or a playing video stop it. Strengths are tokens; see
+   scripts/check-theme-contrast.mjs. */
+:is(body, .theme-sample):is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) {
+  --wash-a-peak: color-mix(in srgb, var(--wash-a) var(--wash-a-mix), transparent);
+  --wash-b-peak: color-mix(in srgb, var(--wash-b) var(--wash-b-mix), transparent);
+  --wash-image: radial-gradient(ellipse at 2% -10%, var(--wash-a-peak), transparent 70%),
+    radial-gradient(ellipse at 100% 105%, var(--wash-b-peak), transparent 66%);
+  --wash-image-2: radial-gradient(ellipse at 38% -16%, var(--wash-a-peak), transparent 66%),
+    radial-gradient(ellipse at 64% 112%, var(--wash-b-peak), transparent 64%);
+  --wash-rail: color-mix(in srgb, var(--bg0) var(--wash-rail-mix), transparent);
+  --wash-pane: color-mix(in srgb, var(--bg0) var(--wash-pane-mix), transparent);
+  --wash-chat: color-mix(in srgb, var(--bg0) var(--wash-chat-mix), transparent);
+  --wash-field: color-mix(in srgb, var(--fg) var(--wash-field-mix), transparent);
+  --wash-hover: color-mix(in srgb, var(--fg) var(--wash-hover-mix), transparent);
+  --wash-select: color-mix(in srgb, var(--fg) var(--wash-select-mix), transparent);
+  --wash-float: linear-gradient(150deg, color-mix(in srgb, var(--wash-a) var(--wash-float-mix), transparent), transparent 55%, color-mix(in srgb, var(--wash-b) var(--wash-float-mix), transparent));
+}
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) .panes {
+  background-color: var(--bg2);
+  isolation: isolate;
+}
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) .panes::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--wash-image);
+}
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) :is(.server-rail, .statusline) { background: var(--wash-rail); }
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) :is(.navpane, .peoplepane, .threadpane, .searchpane, .identity) { background: var(--wash-pane); }
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) :is(.conversation, .channel-head) { background: transparent; }
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) .conversation-main { background: var(--wash-chat); }
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) :is(.jump, .channel-head .search, .channel-head .search:hover, .comp) { background-color: var(--wash-field); }
+@media (pointer:coarse) {
+  body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) [data-docked] #jump::before { background: var(--wash-field); }
+}
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) #channel-head[data-touch] #head-search::before { background: var(--wash-field); }
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) :is(.channels .channel-section > button:hover, .channels .voice-channel:hover:not(:disabled), .member-group .member:hover) {
+  background: var(--wash-hover);
+}
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) :is(.channels .channel-section > [aria-current="page"], .channels .voice-channel[aria-current="page"], .channels .channel-section > button[aria-current="page"]:hover, .channels .voice-channel[aria-current="page"]:hover) {
+  background: var(--wash-select);
+}
+/* Drawers and sheets: opaque, the wash placed where the workspace has it. */
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]):is([data-layout="narrow"], [data-layout="phone"], [data-search-drawer][data-search="open"]) .navpane {
+  --wash-at: calc(-1 * var(--rail-w)) 0;
+}
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"])[data-layout="phone"] .server-rail { --wash-tint: var(--wash-rail); }
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]):is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) .peoplepane,
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]):is([data-layout="compact"], [data-layout="narrow"]) .threadpane,
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]):is([data-layout="narrow"], [data-layout="phone"]) .searchpane {
+  --wash-at: right 0 bottom 0;
+  --wash-size: 100vw calc(100% + var(--subbar-h));
+}
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]):is([data-layout="narrow"], [data-layout="phone"], [data-search-drawer][data-search="open"]) .navpane,
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"])[data-layout="phone"] .server-rail,
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]):is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) .peoplepane,
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]):is([data-layout="compact"], [data-layout="narrow"], [data-layout="phone"]) .threadpane,
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]):is([data-layout="narrow"], [data-layout="phone"]) .searchpane {
+  background-color: var(--bg2);
+  background-image: linear-gradient(var(--wash-tint, var(--wash-pane)), var(--wash-tint, var(--wash-pane))), var(--wash-image);
+  background-size: 100% 100%, var(--wash-size, 100vw 100%), var(--wash-size, 100vw 100%);
+  background-position: 0 0, var(--wash-at, 0 0), var(--wash-at, 0 0);
+  background-repeat: no-repeat;
+}
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) #settings-editor[open], body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) #settings-editor::backdrop { background: var(--wash-image), var(--bg2); }
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) :is(.settings-pages, #settings-editor .card) { background: var(--wash-pane); }
+body:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) :is(.menu-popover, .voice-popover, .picker-popover, #member-card, .slash-pop, dialog.palette) {
+  background-image: var(--wash-float);
 }
 .theme-sample:is([data-theme="dusk"],[data-theme="ocean"],[data-theme="aurora"],[data-theme="afterglow"]) {
-  background: linear-gradient(118deg, color-mix(in srgb,var(--wash-a) 35%,var(--bg1)), var(--bg2) 53%, color-mix(in srgb,var(--wash-b) 30%,var(--bg1)));
+  background: linear-gradient(to right, var(--wash-rail) 14%, var(--wash-pane) 14% 38%, transparent 38%), var(--wash-image), var(--bg2);
 }
-@keyframes noise-light { from { opacity: .14; } to { opacity: .85; } }
+@keyframes noise-drift { from { opacity: 0; } to { opacity: 1; } }
 @media (prefers-reduced-motion: no-preference) {
-  :where(html[data-motion="on"] body:is([data-theme="aurora"],[data-theme="afterglow"])) :is(.navpane, .channel-head) {
-    position: relative;
-    isolation: isolate;
+  html[data-motion="on"] body:is([data-theme="aurora"],[data-theme="afterglow"]) .panes::before {
+    will-change: opacity;
+    animation: noise-drift 16s ease-in-out infinite alternate-reverse;
   }
-  html[data-motion="on"] body:is([data-theme="aurora"],[data-theme="afterglow"]) :is(.navpane, .channel-head)::before {
+  html[data-motion="on"] body:is([data-theme="aurora"],[data-theme="afterglow"]) .panes::after {
     content: "";
     position: absolute;
     inset: 0;
-    pointer-events: none;
     z-index: -1;
-    border-radius: inherit;
-    background: linear-gradient(142deg, color-mix(in srgb, var(--wash-b) 14%, transparent), transparent 52%, color-mix(in srgb, var(--wash-a) 13%, transparent));
-    animation: noise-light 12s ease-in-out infinite alternate;
+    pointer-events: none;
+    background: var(--wash-image-2);
+    will-change: opacity;
+    animation: noise-drift 16s ease-in-out infinite alternate;
   }
-  html[data-motion="on"] body:is([data-theme="aurora"],[data-theme="afterglow"]) .channel-head::before { animation-delay: -8s; }
-  body:has(.stream-picture video:not([hidden])) :is(.navpane, .channel-head)::before { animation-play-state: paused !important; }
+  body:is([data-theme="aurora"],[data-theme="afterglow"]):has(#panes video:not([hidden])) .panes::before,
+  body:is([data-theme="aurora"],[data-theme="afterglow"]):has(#panes video:not([hidden])) .panes::after { animation-play-state: paused !important; }
 }

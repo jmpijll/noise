@@ -256,6 +256,7 @@ pub(crate) fn announce_live_outside_with_commit(
                     channel_id: channel,
                     change_seq,
                     clear_typing_author: None,
+                    dm_route_qualified: false,
                 }),
             },
         )?;
@@ -303,6 +304,7 @@ pub(crate) fn announce_live_outside_with_commit(
                 channel_id: target,
                 change_seq,
                 clear_typing_author: None,
+                dm_route_qualified: false,
             }),
         },
     )?;

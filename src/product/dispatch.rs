@@ -54,11 +54,34 @@ pub(super) fn response_bytes(response: Result<Value>, request: &[u8]) -> Vec<u8>
                 let value = json!({"ok":false,"error":"rate_limited","retry_after_ms":limited.retry_after_ms});
                 return serde_json::to_vec(&value).expect("JSON value is serializable");
             }
+            if let Some(limited) = error.downcast_ref::<crate::cross_dm::RateLimited>() {
+                let value = json!({"ok":false,"error":"rate_limited","retry_after_ms":limited.retry_after_ms});
+                return serde_json::to_vec(&value).expect("JSON value is serializable");
+            }
+            if let Some(crate::cross_dm::Denied::DmRedirected {
+                canonical_server_pin,
+                canonical_channel_id,
+                epoch,
+                pair_id,
+            }) = error.downcast_ref::<crate::cross_dm::Denied>()
+            {
+                let value = json!({
+                    "ok": false,
+                    "error": "conflict:dm_redirected",
+                    "canonical_server_pin": canonical_server_pin,
+                    "canonical_channel_id": canonical_channel_id,
+                    "epoch": epoch,
+                    "pair_id": pair_id,
+                });
+                return serde_json::to_vec(&value).expect("JSON value is serializable");
+            }
             let mut detail: Option<&'static str> = None;
             let message = if let Some(code) = error.downcast_ref::<accounts::Denied>() {
                 code.to_string()
             } else if let Some(code) = error.downcast_ref::<history::Denied>() {
                 detail = code.detail();
+                code.to_string()
+            } else if let Some(code) = error.downcast_ref::<crate::cross_dm::Denied>() {
                 code.to_string()
             } else if let Some(code) = error.downcast_ref::<crate::rtc::Error>() {
                 match code {
@@ -201,7 +224,14 @@ pub(super) async fn peer(
             waits.0.spawn(async move {
                 let work = CURRENT_REQUEST_COMMITS.scope(
                     in_flight.commit_token(),
-                    dispatch(&product, Envelope { session, request }, local_admin, origin, None),
+                    dispatch(
+                        &product,
+                        Envelope { session, request },
+                        local_admin,
+                        origin,
+                        None,
+                        None,
+                    ),
                 );
                 let result = tokio::select! {
                     result = work => result,
@@ -271,6 +301,7 @@ pub(super) async fn peer(
                         local_admin,
                         conn.remote_address().ip(),
                         None,
+                        None,
                     ),
                 )
                 .await
@@ -306,6 +337,7 @@ pub(super) async fn dispatch(
     local_admin: bool,
     origin: std::net::IpAddr,
     auth: Option<&crate::web::ConnectionAuth>,
+    approved_origin: Option<String>,
 ) -> Result<Value> {
     match request {
         Request::Account(accounts::Command::OnlineMembers {
@@ -867,6 +899,8 @@ pub(super) async fn dispatch(
                 }
                 other => PreparedAccount::Raw(other),
             };
+            let cleared_dm_routes: Arc<Mutex<Vec<i64>>> = Arc::default();
+            let cleared_dm_routes_exec = cleared_dm_routes.clone();
             let execute = move |db: &mut Db| {
                 if let Some((role, rooms)) = &deleted_role {
                     // Its grants, before the delete removes them.
@@ -961,7 +995,12 @@ pub(super) async fn dispatch(
                         reply
                     }
                     PreparedAccount::Raw(command) => {
-                        accounts::execute(db, session.as_deref(), command)?
+                        let (reply, cleared) =
+                            accounts::execute_with_dm_routes(db, session.as_deref(), command)?;
+                        if !cleared.is_empty() {
+                            cleared_dm_routes_exec.lock().unwrap().extend(cleared);
+                        }
+                        reply
                     }
                 };
                 if list_channels {
@@ -1004,7 +1043,8 @@ pub(super) async fn dispatch(
                         "voice_invites",
                         "channel_management",
                         "password_self_service",
-                        "offline_voice_invites"
+                        "offline_voice_invites",
+                        "cross_server_dms"
                     ]);
                 }
                 Ok(result)
@@ -1084,6 +1124,15 @@ pub(super) async fn dispatch(
                 product.emit(ServerEvent::Permissions {
                     member_id: target_member,
                 });
+            }
+            let dm_route_cleared: Vec<i64> =
+                std::mem::take(&mut *cleared_dm_routes.lock().unwrap());
+            if !dm_route_cleared.is_empty() {
+                product.events.emit_batch(
+                    dm_route_cleared
+                        .into_iter()
+                        .map(|channel_id| ServerEvent::DmRoute { channel_id }),
+                );
             }
             if effects.channel_mut {
                 product.emit(ServerEvent::Channels);
@@ -1389,13 +1438,15 @@ pub(super) async fn dispatch(
             let mut value = match pending_write {
                 Ok(value) => value,
                 Err((command, session)) => {
+                    let pin = product.server_pin_bytes;
                     let mut publish = product.commit_publisher();
                     product
                         .with_write_db(move |db| {
-                            history::execute_with_commit(
+                            history::execute_with_commit_and_pin(
                                 db,
                                 session.as_deref(),
                                 command,
+                                Some(&pin),
                                 hook.as_deref(),
                                 &mut publish,
                             )
@@ -1610,16 +1661,20 @@ pub(super) async fn dispatch(
                 }
                 product.events.replay(judged)
             };
-            let missed = match product.events.replay(since) {
-                Replay::Gap => return resync_page(product, token, preview_since).await,
-                Replay::Events(missed) => missed,
+            let (current, missed) = match product.events.replay_with_head(since) {
+                (_, Replay::Gap) => return resync_page(product, token, preview_since).await,
+                (head, Replay::Events(missed)) => (head, missed),
             };
             let (latest, batch) = if !missed.is_empty() {
                 let latest = missed.last().map_or(since, |(s, _)| *s);
                 (latest, missed)
             } else {
-                let current = product.events.latest();
-                if since == 0 || since > current {
+                if (since == 0 && current > 0) || since > current {
+                    // `since == 0` bootstraps a new client immediately to the
+                    // current head (`>= INITIAL_EVENT_SEQ`, always non-zero so
+                    // the client's next wait parks cleanly); `since > current`
+                    // resets a cursor from a prior run or `u64::MAX` to the
+                    // current head without spinning at 0.
                     if preview.is_none() {
                         return Ok(json!({"seq": current, "events": []}));
                     }
@@ -1753,6 +1808,55 @@ pub(super) async fn dispatch(
             Some(state) => state.request(product, session, command).await,
             None => Err(anyhow!("invalid request")),
         },
+        Request::CrossDm(command) => {
+            let pin = product.server_pin_bytes;
+            if crate::cross_dm::is_read_only(&command) {
+                let outcome = product
+                    .with_read_db(move |db| {
+                        crate::cross_dm::execute(
+                            db,
+                            session.as_deref(),
+                            &pin,
+                            approved_origin.as_deref(),
+                            command,
+                        )
+                    })
+                    .await?;
+                Ok(outcome.value)
+            } else {
+                let token = session
+                    .clone()
+                    .ok_or_else(|| anyhow::Error::from(accounts::Denied::Unauthenticated))?;
+                let member_id = product
+                    .with_read_db(move |db| accounts::authenticate(db, &token))
+                    .await?;
+                product
+                    .cross_dm_limits
+                    .lock()
+                    .unwrap()
+                    .admit(member_id, std::time::Instant::now())?;
+                let outcome = product
+                    .with_write_db(move |db| {
+                        crate::cross_dm::execute(
+                            db,
+                            session.as_deref(),
+                            &pin,
+                            approved_origin.as_deref(),
+                            command,
+                        )
+                    })
+                    .await?;
+                if !outcome.changed_channels.is_empty() {
+                    product.events.emit_batch(
+                        outcome
+                            .changed_channels
+                            .into_iter()
+                            .map(|channel_id| ServerEvent::DmRoute { channel_id }),
+                    );
+                }
+                Ok(outcome.value)
+            }
+        }
         Request::Media(_) | Request::Rtc(_) => Err(accounts::Denied::Forbidden.into()),
     }
 }

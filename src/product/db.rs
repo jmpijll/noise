@@ -351,6 +351,7 @@ pub(super) fn migrate(db: &Db) -> Result<()> {
     history::schema(db)?;
     crate::health::schema(db)?;
     voice_preview::schema(db)?;
+    crate::cross_dm::schema(db)?;
     if !access_triggers_current(db)? {
         install_access_triggers(db)?;
     }

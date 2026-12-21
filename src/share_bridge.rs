@@ -667,9 +667,27 @@ impl Metrics {
     }
 }
 
+/// Whether an open picker selects a video capture source or an audio-only app.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickerPurpose {
+    #[default]
+    Video,
+    Audio,
+}
+
+impl PickerPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+        }
+    }
+}
+
 struct Picker<K> {
     id: String,
     doc: Document,
+    purpose: PickerPurpose,
     /// The bundled picker frame showing this catalogue (first to load wins).
     frame: Option<Document>,
     entries: Vec<(String, NativeSource<K>)>,
@@ -714,6 +732,7 @@ pub enum PickerAction {
 
 struct Chosen<K> {
     doc: Document,
+    purpose: PickerPurpose,
     source: NativeSource<K>,
     /// Issue order, so the oldest unused handle goes first.
     issued: u64,
@@ -735,6 +754,8 @@ struct PendingUpdate {
     settings: Settings,
     audio: AudioPlan,
     follow_app_audio: bool,
+    /// Cleaned title of a pinned separate app audio source (`audioSourceHandle`).
+    custom_audio: Option<String>,
     notice: Option<&'static str>,
     /// For a source change, the new source's proven process.
     source_pid: Option<Option<u32>>,
@@ -774,6 +795,8 @@ struct Share {
     /// A process ending releases its binding, not the user's choice to
     /// follow app audio. Never use this to restore system loopback.
     follow_app_audio: bool,
+    /// Cleaned title of a pinned separate app audio source (`audioSourceHandle`).
+    custom_audio: Option<String>,
     /// One video-only retry for a revalidated follow target whose app
     /// audio could not open. Explicit page changes never use this.
     failed_follow_audio_pid: Option<u32>,
@@ -853,6 +876,10 @@ impl Share {
         if self.audio == AudioPlan::Off && self.follow_app_audio {
             detail.insert("appAudioPaused".into(), json!(true));
         }
+        if let (AudioPlan::App(_), Some(title)) = (self.audio, self.custom_audio.as_deref()) {
+            detail.insert("audioSource".into(), json!("custom"));
+            detail.insert("audioTitle".into(), json!(title));
+        }
         if let Some(notice) = self.notice {
             detail.insert("audioNotice".into(), json!(notice));
         }
@@ -908,6 +935,8 @@ struct UpdateRequest {
     change: String,
     #[serde(default)]
     source_handle: Option<String>,
+    #[serde(default)]
+    audio_source_handle: Option<String>,
     resolution: u16,
     codec: String,
     fps: u16,
@@ -1052,6 +1081,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         if let Some(origin) = &self.bundle {
             state["pickerFrame"] = json!(format!("{origin}{}", FramePage::Picker.path()));
             state["previewFrame"] = json!(format!("{origin}{}", FramePage::Preview.path()));
+            state["audioSourceSwitch"] = json!(true);
         }
         Some(state)
     }
@@ -1207,6 +1237,15 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
 
     /// `openSharePicker()` from the host page.
     pub fn open_picker(&mut self, doc: Document) -> Result<String, &'static str> {
+        self.open_picker_for(doc, PickerPurpose::Video)
+    }
+
+    /// `openSharePicker({ purpose })` from the host page.
+    pub fn open_picker_for(
+        &mut self,
+        doc: Document,
+        purpose: PickerPurpose,
+    ) -> Result<String, &'static str> {
         if !self.current(doc)
             || doc.class != DocumentClass::Host
             || doc.frame != 0
@@ -1221,6 +1260,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         self.picker = Some(Picker {
             id: id.clone(),
             doc,
+            purpose,
             frame: None,
             entries: Vec::new(),
             ids: HashMap::new(),
@@ -1231,6 +1271,20 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             confirmed: None,
         });
         Ok(id)
+    }
+
+    /// Purpose of the open picker owned by `doc` and named `picker_id`, if any.
+    pub fn open_picker_purpose(&self, doc: Document, picker_id: &str) -> Option<PickerPurpose> {
+        self.picker_open(doc, picker_id)
+            .then(|| self.picker.as_ref().map(|p| p.purpose))
+            .flatten()
+    }
+
+    /// Purpose of the open picker bound to `frame`, if any.
+    pub fn picker_purpose(&self, frame: Document) -> Option<PickerPurpose> {
+        self.picker_frame(frame)
+            .then(|| self.picker.as_ref().map(|p| p.purpose))
+            .flatten()
     }
 
     /// Whether `picker_id` is the open picker of this host document.
@@ -1291,6 +1345,11 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         for mut source in found {
             if entries.len() == MAX_SOURCES {
                 break;
+            }
+            if picker.purpose == PickerPurpose::Audio
+                && (source.kind == SourceKind::Screen || source.pid.is_none_or(|p| p == 0))
+            {
+                continue;
             }
             if source.width == 0
                 || source.height == 0
@@ -1449,7 +1508,12 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         fresh: Option<NativeSource<K>>,
     ) -> Result<Value, &'static str> {
         let listed = self.picker_choice(doc, picker_id, now_ms)?;
-        let Some(mut fresh) = fresh.filter(|f| f.key == listed.key) else {
+        let purpose = self.picker.as_ref().expect("open picker").purpose;
+        let Some(mut fresh) = fresh.filter(|f| {
+            f.key == listed.key
+                && (purpose != PickerPurpose::Audio
+                    || (f.kind != SourceKind::Screen && f.pid.is_some_and(|p| p != 0)))
+        }) else {
             return Err("Source unavailable");
         };
         fresh.title = clean_title(&fresh.title);
@@ -1473,6 +1537,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             handle,
             Chosen {
                 doc,
+                purpose,
                 source: fresh,
                 issued: self.issued,
             },
@@ -1584,7 +1649,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         effects
     }
 
-    /// Take a handle once. `None` means the Windows system picker.
+    /// Take a video handle once. `None` means the Windows system picker.
     fn take_handle(
         &mut self,
         doc: Document,
@@ -1594,7 +1659,33 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             return Ok(SourcePlan::SystemPicker);
         };
         match self.handles.remove(handle) {
-            Some(chosen) if chosen.doc == doc => Ok(SourcePlan::Chosen(chosen.source)),
+            Some(chosen) if chosen.doc == doc && chosen.purpose == PickerPurpose::Video => {
+                Ok(SourcePlan::Chosen(chosen.source))
+            }
+            _ => Err("Source selection expired"),
+        }
+    }
+
+    /// Take an audio-only handle once, returning its proven process ID and
+    /// cleaned display title.
+    fn take_audio_handle(
+        &mut self,
+        doc: Document,
+        handle: &str,
+    ) -> Result<(u32, String), &'static str> {
+        match self.handles.remove(handle) {
+            Some(chosen)
+                if chosen.doc == doc
+                    && chosen.purpose == PickerPurpose::Audio
+                    && chosen.source.kind != SourceKind::Screen =>
+            {
+                let pid = chosen
+                    .source
+                    .pid
+                    .filter(|&p| p != 0)
+                    .ok_or(APP_AUDIO_UNAVAILABLE)?;
+                Ok((pid, clean_title(&chosen.source.title)))
+            }
             _ => Err("Source selection expired"),
         }
     }
@@ -1615,8 +1706,17 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             (FramePage::Picker, "hello") => {
                 if self.attach_picker_frame(frame) {
                     // The host page hides its own Windows picker fallback
-                    // only once the frame is there to offer it.
-                    let mut effects = vec![Effect::Frame { doc: frame, message: json!({"op": "bound"}) }];
+                    // only once the frame is there to offer it. Carry the
+                    // authoritative picker purpose here so the frame never
+                    // relies on the untrusted host URL fragment.
+                    let purpose = self
+                        .picker_purpose(frame)
+                        .unwrap_or(PickerPurpose::Video)
+                        .as_str();
+                    let mut effects = vec![Effect::Frame {
+                        doc: frame,
+                        message: json!({"op": "bound", "purpose": purpose}),
+                    }];
                     effects.extend(self.frame_action(frame, PickerAction::Ready));
                     FrameStep::Effects(effects)
                 } else {
@@ -1632,11 +1732,27 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
                 FrameStep::Effects(Vec::new())
             }
             (FramePage::Picker, "system") => {
-                FrameStep::Effects(self.frame_action(frame, PickerAction::System))
+                if self.picker_purpose(frame) == Some(PickerPurpose::Audio) {
+                    FrameStep::Effects(Vec::new())
+                } else {
+                    FrameStep::Effects(self.frame_action(frame, PickerAction::System))
+                }
             }
             (FramePage::Picker, "confirm") => {
+                let Some(expected) = self.picker_purpose(frame) else {
+                    return FrameStep::Effects(Vec::new());
+                };
                 let selected = message.get("selected").and_then(Value::as_str);
-                FrameStep::Effects(self.frame_confirm(frame, selected, now_ms))
+                let purpose = message.get("purpose").and_then(Value::as_str);
+                let purpose_ok = match expected {
+                    PickerPurpose::Audio => purpose == Some("audio"),
+                    PickerPurpose::Video => purpose.is_none() || purpose == Some("video"),
+                };
+                if purpose_ok {
+                    FrameStep::Effects(self.frame_confirm(frame, selected, now_ms))
+                } else {
+                    post(json!({"op": "unconfirmed"}))
+                }
             }
             (FramePage::Picker, "cancel") => {
                 FrameStep::Effects(self.frame_action(frame, PickerAction::Cancel))
@@ -1729,6 +1845,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             settings: settings.clone(),
             audio,
             follow_app_audio: matches!(audio, AudioPlan::App(_)),
+            custom_audio: None,
             failed_follow_audio_pid: None,
             notice,
             source_pid,
@@ -2004,6 +2121,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         }
         share.notice = Some(audio_unavailable_notice(share.audio));
         share.audio = AudioPlan::Off;
+        share.custom_audio = None;
         if share.ready_sent {
             return vec![Effect::Event(share.picture_event("metrics"))];
         }
@@ -2156,25 +2274,67 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             return Err("Start a new publication");
         }
         let share_title = share.title.clone();
+        if request.audio_source_handle.is_some()
+            && (requested_audio != AudioMode::App || change == Change::Quality)
+        {
+            return Err("Invalid update");
+        }
+        if let Some(handle) = request.audio_source_handle.as_deref() {
+            let valid = self.handles.get(handle).is_some_and(|chosen| {
+                chosen.doc == doc
+                    && chosen.purpose == PickerPurpose::Audio
+                    && chosen.source.kind != SourceKind::Screen
+                    && chosen.source.pid.is_some_and(|p| p != 0)
+            });
+            if !valid {
+                return Err("Source selection expired");
+            }
+        }
         let source = match change {
             Change::Source => Some(self.take_handle(doc, request.source_handle.as_deref())?),
             _ => None,
+        };
+        let audio_override = match request.audio_source_handle.as_deref() {
+            Some(handle) => Some(self.take_audio_handle(doc, handle)?),
+            None => None,
         };
         let share = self.share.as_mut().expect("checked share");
         // The audio choice applies to the source the change ends on: a new
         // source proves its own process (or has none); a kept source keeps
         // the process proven when it was chosen, whatever the audio was
-        // meanwhile (App → Off → App).
-        let (audio, notice) = match &source {
-            Some(SourcePlan::Chosen(s)) => resolve_audio(requested_audio, Some(s)),
-            Some(SourcePlan::SystemPicker) => resolve_audio::<K>(requested_audio, None),
-            // Quality has no audio control. A stale page may send "off" after
-            // a launcher handoff, or an old "system" choice after audio loss.
-            None if change == Change::Quality => (share.audio, share.notice),
-            None => match (requested_audio, share.source_pid) {
-                (AudioMode::App, Some(pid)) => (AudioPlan::App(pid), None),
-                (mode, _) => resolve_audio::<K>(mode, None),
-            },
+        // meanwhile (App → Off → App). An explicit audioSourceHandle pins
+        // app audio to a separate chosen app without touching video.
+        let (audio, notice, follow_app_audio, custom_audio) = if let Some((pid, audio_title)) =
+            audio_override
+        {
+            (AudioPlan::App(pid), None, false, Some(audio_title))
+        } else {
+            match &source {
+                Some(SourcePlan::Chosen(s)) => {
+                    let (audio, notice) = resolve_audio(requested_audio, Some(s));
+                    (audio, notice, matches!(audio, AudioPlan::App(_)), None)
+                }
+                Some(SourcePlan::SystemPicker) => {
+                    let (audio, notice) = resolve_audio::<K>(requested_audio, None);
+                    (audio, notice, matches!(audio, AudioPlan::App(_)), None)
+                }
+                // Quality has no audio control. A stale page may send "off" after
+                // a launcher handoff, or an old "system" choice after audio loss.
+                // Also preserve any pinned custom audio source untouched.
+                None if change == Change::Quality => (
+                    share.audio,
+                    share.notice,
+                    share.follow_app_audio,
+                    share.custom_audio.clone(),
+                ),
+                None => {
+                    let (audio, notice) = match (requested_audio, share.source_pid) {
+                        (AudioMode::App, Some(pid)) => (AudioPlan::App(pid), None),
+                        (mode, _) => resolve_audio::<K>(mode, None),
+                    };
+                    (audio, notice, matches!(audio, AudioPlan::App(_)), None)
+                }
+            }
         };
         let source_pid = source.as_ref().map(proven_pid);
         let title = match &source {
@@ -2194,11 +2354,8 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             title,
             settings: next.clone(),
             audio,
-            follow_app_audio: if change == Change::Quality {
-                share.follow_app_audio
-            } else {
-                matches!(audio, AudioPlan::App(_))
-            },
+            follow_app_audio,
+            custom_audio,
             notice,
             source_pid,
         });
@@ -2230,17 +2387,26 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         source.title = clean_title(&source.title);
         source.jpeg = None;
         let settings = share.settings.clone();
-        let requested_audio = if share.follow_app_audio {
-            AudioMode::App
+        let (audio, notice, custom_audio) = if let (AudioPlan::App(pinned_pid), Some(audio_title)) =
+            (share.audio, share.custom_audio.as_ref())
+        {
+            // Preserve a user-pinned custom audio source across automatic
+            // game-follow video switches.
+            (AudioPlan::App(pinned_pid), None, Some(audio_title.clone()))
         } else {
-            share.audio.mode()
-        };
-        let (audio, notice) = resolve_audio(requested_audio, Some(&source));
-        let (audio, notice) = match audio {
-            AudioPlan::App(pid) if share.failed_follow_audio_pid == Some(pid) => {
-                (AudioPlan::Off, Some(UpdateFailure::Audio.message()))
-            }
-            _ => (audio, notice),
+            let requested_audio = if share.follow_app_audio {
+                AudioMode::App
+            } else {
+                share.audio.mode()
+            };
+            let (audio, notice) = resolve_audio(requested_audio, Some(&source));
+            let (audio, notice) = match audio {
+                AudioPlan::App(pid) if share.failed_follow_audio_pid == Some(pid) => {
+                    (AudioPlan::Off, Some(UpdateFailure::Audio.message()))
+                }
+                _ => (audio, notice),
+            };
+            (audio, notice, None)
         };
         let source_plan = SourcePlan::Chosen(source.clone());
         let source_pid = Some(proven_pid(&source_plan));
@@ -2260,6 +2426,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             settings: settings.clone(),
             audio,
             follow_app_audio: share.follow_app_audio,
+            custom_audio,
             notice,
             source_pid,
         });
@@ -2412,6 +2579,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         share.settings = update.settings;
         share.audio = update.audio;
         share.follow_app_audio = update.follow_app_audio;
+        share.custom_audio = update.custom_audio;
         share.failed_follow_audio_pid = None;
         share.notice = update.notice;
         if let Some(pid) = update.source_pid {
@@ -2421,6 +2589,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             // An explicit downgrade, never a silent success.
             share.notice = Some(audio_unavailable_notice(share.audio));
             share.audio = AudioPlan::Off;
+            share.custom_audio = None;
         }
         if share.doc.epoch != epoch {
             return Vec::new();
@@ -2937,7 +3106,7 @@ mod tests {
         assert_eq!(
             b.frame_message(frame, FramePage::Picker, &json!({"op": "hello"}), 0),
             FrameStep::Effects(vec![
-                Effect::Frame { doc: frame, message: json!({"op": "bound"}) },
+                Effect::Frame { doc: frame, message: json!({"op": "bound", "purpose": "video"}) },
                 Effect::PickerAction(json!({"pickerId": picker, "action": "ready"})),
             ])
         );
@@ -4450,5 +4619,222 @@ mod final_fixes {
             Effect::Helper { token, command: HelperCommand::Preview { enabled: true } } if *token == plan.token
         )));
         assert!(b.preview_wanted(plan.token));
+    }
+
+    fn pick_audio(b: &mut B, n: u64, chosen: NativeSource<u32>) -> String {
+        let picker = b.open_picker_for(host(b), PickerPurpose::Audio).unwrap();
+        let frame = b.frame_document(n);
+        b.frame_message(frame, FramePage::Picker, &json!({"op": "hello"}), 0);
+        b.list_sources(frame, vec![chosen.clone()]).unwrap();
+        b.frame_message(frame, FramePage::Picker, &json!({"op": "state", "selected": "1", "visible": true}), 0);
+        b.frame_message(frame, FramePage::Picker, &json!({"op": "confirm", "selected": "1", "purpose": "audio"}), 1_000);
+        let selected = b.select_source(host(b), &picker, 1_000, Some(chosen)).unwrap();
+        selected["handle"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn audio_picker_enforces_purpose_isolation_and_advertises_capability() {
+        let mut b = bridge();
+        let state = b.streaming_state(host(&b)).unwrap();
+        assert_eq!(state["audioSourceSwitch"], json!(true));
+        let mut no_bundle = B::new();
+        no_bundle.set_caps(Caps::from_json(&json!({"codecs": ["av1"], "encoder": "NVENC"})));
+        assert!(no_bundle.streaming_state(host(&no_bundle)).unwrap().get("audioSourceSwitch").is_none());
+
+        // Audio picker sends authoritative `purpose: "audio"` on hello, rejects
+        // the video system-picker action, and requires matching `purpose: "audio"`
+        // on confirm (rejecting missing or spoofed `video` confirm messages).
+        let picker = b.open_picker_for(host(&b), PickerPurpose::Audio).unwrap();
+        let frame = b.frame_document(1);
+        assert_eq!(
+            b.frame_message(frame, FramePage::Picker, &json!({"op": "hello"}), 0),
+            FrameStep::Effects(vec![
+                Effect::Frame { doc: frame, message: json!({"op": "bound", "purpose": "audio"}) },
+                Effect::PickerAction(json!({"pickerId": picker, "action": "ready"})),
+            ])
+        );
+        assert_eq!(b.picker_purpose(frame), Some(PickerPurpose::Audio));
+        let screen = NativeSource {
+            key: 1,
+            kind: SourceKind::Screen,
+            title: "Display 1".into(),
+            width: 1920,
+            height: 1080,
+            fps: None,
+            jpeg: None,
+            pid: None,
+        };
+        let no_pid = NativeSource { pid: None, ..window(2, 0) };
+        let app = window(3, 555);
+        let listed = b.list_sources(frame, vec![screen, no_pid, app.clone()]).unwrap();
+        let items = listed["sources"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], "Window 3");
+        assert!(items[0].get("pid").is_none() && items[0].get("key").is_none());
+
+        // Audio picker rejects the video system-picker action and accepts `#...&purpose=audio`.
+        assert_eq!(
+            classify_frame("https://picker.noise.invalid/picker.html#action=apply&purpose=audio", Some("https://picker.noise.invalid")),
+            Some(FramePage::Picker)
+        );
+        assert_eq!(
+            b.frame_message(frame, FramePage::Picker, &json!({"op": "system"}), 0),
+            FrameStep::Effects(Vec::new())
+        );
+
+        // An audio handle cannot start a video share, and a video handle cannot
+        // be used as `audioSourceHandle`. Confirming an audio picker without
+        // `"purpose": "audio"` is rejected even when visible and selected.
+        b.frame_message(frame, FramePage::Picker, &json!({"op": "state", "selected": "1", "visible": true}), 0);
+        let unconfirmed = FrameStep::Effects(vec![Effect::Frame {
+            doc: frame,
+            message: json!({"op": "unconfirmed"}),
+        }]);
+        assert_eq!(
+            b.frame_message(frame, FramePage::Picker, &json!({"op": "confirm", "selected": "1"}), 1_000),
+            unconfirmed
+        );
+        assert_eq!(
+            b.frame_message(frame, FramePage::Picker, &json!({"op": "confirm", "selected": "1", "purpose": "video"}), 1_000),
+            unconfirmed
+        );
+        assert!(b.select_source(host(&b), &picker, 1_000, Some(app.clone())).is_err());
+        assert_eq!(
+            b.frame_message(frame, FramePage::Picker, &json!({"op": "confirm", "selected": "1", "purpose": "audio"}), 1_000),
+            FrameStep::Effects(vec![Effect::PickerAction(json!({"pickerId": picker, "action": "confirm"}))])
+        );
+        let audio_handle = b.select_source(host(&b), &picker, 1_000, Some(app)).unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Conversely, a video picker rejects a confirm claiming `"purpose": "audio"`.
+        let vpicker = b.open_picker_for(host(&b), PickerPurpose::Video).unwrap();
+        let vframe = b.frame_document(9);
+        assert_eq!(
+            b.frame_message(vframe, FramePage::Picker, &json!({"op": "hello"}), 0),
+            FrameStep::Effects(vec![
+                Effect::Frame { doc: vframe, message: json!({"op": "bound", "purpose": "video"}) },
+                Effect::PickerAction(json!({"pickerId": vpicker, "action": "ready"})),
+            ])
+        );
+        b.list_sources(vframe, vec![window(4, 666)]).unwrap();
+        b.frame_message(vframe, FramePage::Picker, &json!({"op": "state", "selected": "1", "visible": true}), 0);
+        assert_eq!(
+            b.frame_message(vframe, FramePage::Picker, &json!({"op": "confirm", "selected": "1", "purpose": "audio"}), 1_000),
+            FrameStep::Effects(vec![Effect::Frame {
+                doc: vframe,
+                message: json!({"op": "unconfirmed"}),
+            }])
+        );
+        b.close_picker(host(&b), &vpicker);
+        assert_eq!(
+            b.start(host(&b), &start("s-bad", Some(&audio_handle), "app"), 1).unwrap_err(),
+            "Source selection expired"
+        );
+        let (token, share_id) = live(&mut b, window(11, 40), "app");
+        let video_handle = pick(&mut b, 2, window(12, 50));
+        let mut wrong_purpose = change(&share_id, "r-bad", "audio", "app", None);
+        wrong_purpose["audioSourceHandle"] = json!(video_handle);
+        assert_eq!(
+            b.update(host(&b), &wrong_purpose, 20).unwrap_err(),
+            "Source selection expired"
+        );
+        let _ = token;
+    }
+
+    #[test]
+    fn mid_stream_audio_source_switch_pins_preserves_and_clears_safely() {
+        let mut b = bridge();
+        let (token, share_id) = live(&mut b, window(11, 40), "app");
+
+        // Pin audio mid-stream to a separate app without changing video source.
+        let music = NativeSource {
+            title: "Music Player".into(),
+            ..window(77, 770)
+        };
+        let audio_handle = pick_audio(&mut b, 2, music);
+        let mut req = change(&share_id, "r-pin", "audio", "app", None);
+        req["audioSourceHandle"] = json!(audio_handle);
+        let plan = b.update(host(&b), &req, 20).unwrap();
+        assert_eq!(plan.source, None);
+        assert_eq!(plan.audio, AudioPlan::App(770));
+        let replied = land(&mut b, token, plan.seq, true);
+        assert_eq!(
+            replied,
+            vec![json!({
+                "state": "ready",
+                "title": "Window 11",
+                "audioMode": "app",
+                "audioSource": "custom",
+                "audioTitle": "Music Player"
+            })]
+        );
+
+        // Quality edits preserve the pinned custom audio source.
+        let mut quality = change(&share_id, "r-q", "quality", "off", None);
+        quality["kbps"] = json!(6000);
+        let qplan = b.update(host(&b), &quality, 21).unwrap();
+        assert_eq!(qplan.audio, AudioPlan::App(770));
+        let qrep = land(&mut b, token, qplan.seq, true);
+        assert_eq!(qrep[0]["audioSource"], "custom");
+        assert_eq!(qrep[0]["audioTitle"], "Music Player");
+
+        // Reject audioSourceHandle on quality / off / system updates.
+        let bad_handle = pick_audio(&mut b, 3, window(88, 880));
+        for (chg, mode) in [("quality", "app"), ("audio", "off"), ("audio", "system")] {
+            let mut bad = change(&share_id, "r-invalid", chg, mode, None);
+            bad["audioSourceHandle"] = json!(bad_handle);
+            assert_eq!(b.update(host(&b), &bad, 22).unwrap_err(), "Invalid update");
+        }
+
+        // Game-follow video switch preserves pinned custom audio rather than clobbering it.
+        let follow = b.auto_switch_source(token, window(22, 99)).unwrap();
+        assert_eq!(follow.audio, AudioPlan::App(770));
+        b.update_prepared(token, follow.seq, None);
+        b.helper_line(token, HelperLine::Committed { seq: follow.seq, audio: true });
+        let settled = events(&b.write_done(token, Some(follow.seq), WriteOutcome::Written));
+        assert_eq!(settled[0]["audioMode"], "app");
+        assert_eq!(settled[0]["audioSource"], "custom");
+        assert_eq!(settled[0]["audioTitle"], "Music Player");
+
+        // Returning to shared-window audio (audioSourceHandle omitted/null) clears override
+        // and follows the current video source PID (99).
+        let back = b
+            .update(host(&b), &change(&share_id, "r-back", "audio", "app", None), 23)
+            .unwrap();
+        assert_eq!(back.audio, AudioPlan::App(99));
+        let back_rep = land(&mut b, token, back.seq, true);
+        assert_eq!(back_rep[0]["audioMode"], "app");
+        assert!(back_rep[0].get("audioSource").is_none());
+        assert!(back_rep[0].get("audioTitle").is_none());
+
+        // Pin again, then simulate custom audio source process exit -> Off + notice, override cleared.
+        let mut pin2 = change(&share_id, "r-pin2", "audio", "app", None);
+        pin2["audioSourceHandle"] = json!(bad_handle);
+        let p2 = b.update(host(&b), &pin2, 24).unwrap();
+        assert_eq!(p2.audio, AudioPlan::App(880));
+        land(&mut b, token, p2.seq, true);
+        let lost = events(&b.audio_lost(token));
+        assert_eq!(lost[0]["audioMode"], "off");
+        assert!(lost[0]["audioNotice"].is_string());
+        assert!(lost[0].get("audioSource").is_none());
+        assert!(lost[0].get("audioTitle").is_none());
+        assert!(lost[0].get("appAudioPaused").is_none());
+
+        // Off and System also clear a custom override.
+        let h3 = pick_audio(&mut b, 4, window(89, 890));
+        let mut pin3 = change(&share_id, "r-pin3", "audio", "app", None);
+        pin3["audioSourceHandle"] = json!(h3);
+        let p3 = b.update(host(&b), &pin3, 25).unwrap();
+        land(&mut b, token, p3.seq, true);
+        let sys = b
+            .update(host(&b), &change(&share_id, "r-sys", "audio", "system", None), 26)
+            .unwrap();
+        assert_eq!(sys.audio, AudioPlan::System);
+        let sys_rep = land(&mut b, token, sys.seq, true);
+        assert_eq!(sys_rep[0]["audioMode"], "system");
+        assert!(sys_rep[0].get("audioSource").is_none());
+        assert!(sys_rep[0].get("audioTitle").is_none());
     }
 }

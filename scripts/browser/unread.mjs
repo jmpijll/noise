@@ -43,20 +43,21 @@ const key = (b, k, opts = {}, target = 'document.activeElement') =>
   b.evaluate(`${target}.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(k)}, bubbles: true, cancelable: true, ...${JSON.stringify(opts)} })); void 0`);
 const size = (b, width, height, mobile = false) => b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
 const post = (text) => `[...document.querySelectorAll('#feed .post')].find((p) => p.textContent.includes(${JSON.stringify(text)}))`;
-// A sidebar row as the reader sees it.
+// A sidebar row as the reader sees it: a channel's, or a DM's in the inbox.
+const sideRow = (id) => `document.querySelector(':is(#channels, #inbox-list) button[data-id="${id}"]')`;
 const row = (b, id) => b.evaluate(`(() => {
-  const r = ${q('#channels')}.querySelector('button[data-id="${id}"]');
+  const r = ${sideRow(id)};
   if (!r) return null;
   return { bold: r.classList.contains('has-unread'), muted: r.classList.contains('is-muted'), label: r.querySelector('.channel-muted')?.textContent ?? null,
     badge: r.querySelector('.channel-badge')?.textContent ?? null, said: r.querySelector('.channel-state')?.textContent ?? '' };
 })()`);
-const rowIs = (id, js) => `(() => { const r = ${q('#channels')}.querySelector('button[data-id="${id}"]'); return !!r && (${js}); })()`;
+const rowIs = (id, js) => `(() => { const r = ${sideRow(id)}; return !!r && (${js}); })()`;
 // A condition that should come true; false (a failed check) if it does not.
 const settles = (b, js, ms = 5000) => waitFor(b, 'settle', js, ms).then(() => true, () => false);
-const noCount = (id) => `(() => { const r = ${q('#channels')}.querySelector('button[data-id="${id}"]'); return !r || (!r.classList.contains('has-unread') && !r.querySelector('.channel-badge')); })()`;
+const noCount = (id) => `(() => { const r = ${sideRow(id)}; return !r || (!r.classList.contains('has-unread') && !r.querySelector('.channel-badge')); })()`;
 const menuOpen = `${q('#notify-menu')}.matches(':popover-open')`;
-const contextMenu = (id, x, y) => `${q('#channels')}.querySelector('button[data-id="${id}"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: ${x}, clientY: ${y} })); void 0`;
-const rail = (b) => b.evaluate(`(() => { const d = ${q('#rail-dm-badge')}, t = document.querySelector('#server-list [aria-current] .badge'); return { dms: d.hidden ? 0 : d.textContent, mentions: t ? t.textContent : 0 }; })()`);
+const contextMenu = (id, x, y) => `${sideRow(id)}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: ${x}, clientY: ${y} })); void 0`;
+const rail = (b) => b.evaluate(`(() => { const d = ${q('#rail-dm-badge')}, t = document.querySelector('#server-list [data-local-server] .badge'); return { dms: d.hidden ? 0 : d.textContent, mentions: t ? t.textContent : 0 }; })()`);
 const fakeMic = `Object.defineProperty(navigator.mediaDevices,'getUserMedia',{value:async()=>{
   const c=new AudioContext(),o=c.createOscillator(),g=c.createGain(),d=c.createMediaStreamDestination();
   g.gain.value=0;o.connect(g);g.connect(d);o.start();return d.stream;}});`;
@@ -265,7 +266,14 @@ try {
   const firstDm = await settles(A, `window.notifies.some((n) => n.channel_id === ${rikDm} && n.dm && n.kind === 'message')`);
   check('the first message of a new DM fires noise:notify', firstDm, JSON.stringify(await A.evaluate('window.notifies')));
   const mara = (await hostApi('mara', 'account', { op: 'open_dm', member_id: h.members.jamie.member_id })).channel_id;
-  await click(A, `#channels button[data-id="${mara}"]`);
+  // DMs live in the inbox, not under the channels: the rail's mark opens it
+  // over the current chat, and its row opens the conversation.
+  check('DMs are not listed under the channels', await A.evaluate(`!${q('#channels')}.querySelector('button[data-id="${mara}"]')`));
+  await click(A, '#rail-dms');
+  await waitFor(A, 'the inbox open', `${q('#inbox')}.checkVisibility() && !${q('#channels')}.checkVisibility() && ${q('#rail-dms')}.getAttribute('aria-current') === 'page'`);
+  await waitFor(A, 'Mara’s DM bold in the inbox', rowIs(mara, "r.classList.contains('has-unread')"));
+  await click(A, `#inbox-list button[data-id="${mara}"]`);
+  await waitFor(A, 'Mara’s DM selected in the inbox', rowIs(mara, "r.getAttribute('aria-current') === 'page'") + ` && ${q('#inbox')}.checkVisibility()`);
   await waitFor(A, 'one unread DM left', `${q('#rail-dm-badge')}.textContent === '1'`);
   await until('Mara’s DM read on the host', async () => (await readOf('jamie', mara)).unread === 0);
   const last = await A.evaluate('window.unreadSeen.at(-1)');
@@ -274,6 +282,7 @@ try {
   // 6. The unread bar's Mark read moves the host marker; B follows.
   await click(A, `#channels button[data-id="${ch.general}"]`);
   await waitFor(A, 'A on #general', `${q('#message')}.getAttribute('aria-label') === 'Message #general'`);
+  check('opening a channel goes back to the channel list', await A.evaluate(`${q('#inbox')}.hidden && ${q('#channels')}.checkVisibility() && !${q('#rail-dms')}.hasAttribute('aria-current')`));
   await A.evaluate('document.hasFocus = () => false; void 0');
   // Consecutive posts collapse into short rows. Leave enough scroll range
   // to move the first unread completely above the feed.
@@ -311,10 +320,28 @@ try {
     ['the notification menu (channel row context menu)', contextMenu(ch.general, 120, 200), menuOpen],
     ['a message\'s More menu', `${author}.closest('.post').querySelector('.hovbar [aria-label=More]').click()`, `${q('#message-menu')}.matches(':popover-open')`],
     ['the emoji picker', `${q('#emoji-btn')}.click()`, `${q('#emoji-popover')}.matches(':popover-open')`],
-    ['the Unsent dialog', `${q('#unsent-dialog')}.showModal()`, `${q('#unsent-dialog')}.open`],
+    // Opened as a reader would, on a real unsent item, by the composer's
+    // Unsent button. (Noise never shows the list empty: the next refresh
+    // closes an empty one, so an empty showModal() tested nothing.)
+    ['the Unsent dialog', `${q('#unsent-open')}.click()`, `${q('#unsent-dialog')}.open && !!${q('#unsent-list .unsent-item')}`, unsentItem],
   ];
+  // An attachment the host refuses (a control character in its name)
+  // leaves its message unsent.
+  async function unsentItem() {
+    await A.evaluate(`(() => {
+      const input = ${q('#attach-files')}, dt = new DataTransfer();
+      dt.items.add(new File(['abc'], 'bad\\u0001name.txt', { type: 'text/plain' }));
+      input.files = dt.files;
+      input.dispatchEvent(new Event('change'));
+    })()`);
+    await waitFor(A, 'file attached', `${q('#draft-files')}.textContent.includes('name.txt')`);
+    await A.evaluate(`(() => { const m = ${q('#message')}; m.focus(); m.value = 'left unsent'; m.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await key(A, 'Enter', {}, q('#message'));
+    await waitFor(A, 'an unsent item', `!${q('#unsent-open')}.hidden && !!${post('left unsent')}?.querySelector('.sst.is-err')`, 30000);
+  }
   const escapes = [];
-  for (const [name, openIt, isOpen] of overlays) {
+  for (const [name, openIt, isOpen, setup] of overlays) {
+    await setup?.();
     await A.evaluate('window.reads.length = 0; void 0');
     await A.evaluate(`${openIt}; void 0`);
     await waitFor(A, name + ' open', isOpen);
@@ -332,6 +359,13 @@ try {
   function modal(name) { return name.includes('dialog'); }
   check('Esc with an overlay open (card, menus, picker, dialog) closes it and reads nothing, focus on the author outside it',
     escapes.every((x) => x.focused && x.stillOpen && x.reads === 0 && x.unread), JSON.stringify(escapes));
+  // The unsent item goes (Discard, confirmed): what follows starts clean.
+  await A.evaluate(`${q('#unsent-open')}.click(); void 0`);
+  await waitFor(A, 'unsent list again', `${q('#unsent-dialog')}.open && !!${q('#unsent-list [data-recover="discard"]')}`);
+  await click(A, '#unsent-list [data-recover="discard"]');
+  await waitFor(A, 'confirm discard', `${q('#unsent-confirm')}.open`);
+  await click(A, '#unsent-apply');
+  await waitFor(A, 'unsent item discarded', `${q('#unsent-open')}.hidden && !${q('#unsent-dialog')}.open && !${post('left unsent')}`);
   // In the composer, replying, with the emoji picker open: Esc closes the
   // picker and keeps the reply; the next Esc cancels the reply. Neither reads.
   await A.evaluate(`${author}.closest('.post').querySelector('.hovbar [aria-label=Reply]').click(); void 0`);

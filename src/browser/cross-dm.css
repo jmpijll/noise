@@ -1,0 +1,48 @@
+/* Linked direct messages across servers (cross-dm.mjs, W113 A, W114 A). */
+
+/* The home conversation bar above the composer: one line of state and its
+   actions. Spans the conversation column, like the edit recovery notice. */
+.dm-route {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4) var(--action-gap);
+  margin: 0 var(--chat-gutter) var(--sp-4);
+  padding: var(--sp-4) var(--sp-6);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-lg);
+  background: var(--bg1);
+  color: var(--fg2);
+  font-size: var(--fs-6);
+}
+.dm-route[hidden] { display: none; }
+.dm-route-text { flex: 1 1 240px; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.dm-route-text strong { color: var(--fg); font-weight: 600; margin-right: var(--sp-2); }
+.dm-route-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--action-gap); }
+.dm-route-actions button, .dm-route-pick { min-height: var(--ctl-h); }
+.dm-route-pick { max-width: 220px; }
+.dm-route-note { flex-basis: 100%; color: var(--fg3); font-size: var(--fs-4); }
+/* The earlier conversation is a quieter, read-only state. */
+.dm-route[data-kind="earlier"] { background: var(--bg2); }
+body[data-layout="phone"] .dm-route { margin: 0 var(--sp-5) var(--sp-4); padding: var(--sp-4) var(--sp-5); }
+@media (pointer: coarse) {
+  .dm-route-actions button, .dm-route-pick { min-height: var(--tap); }
+}
+
+.dm-route-paste {
+  display: block;
+  width: 100%;
+  margin: 0 0 var(--sp-6);
+  font-family: var(--mono);
+  font-size: var(--fs-4);
+  resize: vertical;
+}
+
+/* Your Noise ID (Settings › Profile) and a DM contact's (member card). */
+.noise-id-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4) var(--action-gap); margin: var(--sp-4) 0; }
+.noise-id-state { color: var(--fg2); font-size: var(--fs-5); }
+.noise-id-short { color: var(--fg); font-size: var(--fs-6); letter-spacing: 0.04em; user-select: all; }
+.noise-id-actions { display: flex; flex-wrap: wrap; gap: var(--action-gap); margin-top: var(--sp-4); }
+.noise-id-warn { color: var(--fg); }
+.noise-id-member .noise-id-row { margin: var(--sp-2) 0 0; }

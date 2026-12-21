@@ -240,7 +240,14 @@ async function checkPrivateRole(owner, member, {click, waitFor, until, nudged, s
   // Verify the mutation on the owner's side, then read the online roster.
   // Role labels come from online_members on heartbeat. Use the same refresh
   // as the other roster checks. Access grants below still require events.
-  await waitFor(owner, 'owner sees the role holder', "Array.from(document.querySelectorAll('.role-holders .role-chip')).some(el => el.textContent.includes('Indigo Pilot'))");
+  await waitFor(owner, 'owner sees the role holder', "Array.from(document.querySelectorAll('.role-holders .role-chip')).some(el => el.textContent.includes('Indigo Pilot'))").catch(async error => {
+    const state = await owner.evaluate(`({
+      error: document.querySelector('.roles-error')?.textContent,
+      selected: document.querySelector('[data-ctl="role:add-member"]')?.value,
+      disabled: document.querySelector('[data-ctl="role:add"]')?.disabled
+    })`);
+    throw new Error(error.message + ' ' + JSON.stringify(state), { cause: error });
+  });
   await nudged(member, 'member row shows the assigned role', async () => {
     return member.evaluate(`Array.from(document.querySelectorAll('.member-group')).some(g =>
       g.querySelector('h3').textContent === 'Online' && Array.from(g.querySelectorAll('.member')).some(m =>

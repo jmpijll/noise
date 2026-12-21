@@ -68,6 +68,7 @@
   <link rel="stylesheet" href="/client/health.css">
   <link rel="stylesheet" href="/client/management.css">
   <link rel="stylesheet" href="/client/search.css">
+  <link rel="stylesheet" href="/client/cross-dm.css">
   <link rel="stylesheet" href="/client/mobile.css">
 </head>
 <body data-platform="web" data-theme="dark" data-tone="dark" data-density="default" data-nav-open="false" data-people-open="false">
@@ -267,7 +268,7 @@
     </div>
     <div class="panes" id="panes" hidden>
       <nav class="server-rail" aria-label="Servers">
-        <button type="button" id="rail-dms" class="server-mark home" aria-label="Direct messages" title="Direct messages"><svg class="i s" aria-hidden="true"><use href="#i-chat"/></svg><span class="badge" id="rail-dm-badge" hidden></span></button>
+        <button type="button" id="rail-dms" class="server-mark home" aria-label="Direct messages" title="Direct messages" aria-controls="inbox" aria-expanded="false"><svg class="noise-glyph" viewBox="8 7 48 48" aria-hidden="true" focusable="false"><path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/><path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/></svg><span class="badge" id="rail-dm-badge" hidden></span></button>
         <span class="rail-divider" aria-hidden="true"></span>
         <div id="server-list"></div>
         <button type="button" id="add-server" data-ctl="rail:add-server" class="server-mark add" aria-label="Add a server" aria-haspopup="dialog" aria-expanded="false" title="Add a server"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg></button>
@@ -281,6 +282,15 @@
         </div>
         <button type="button" class="jump" id="jump" aria-keyshortcuts="Control+K" title="Search or jump to a channel, person or action (Ctrl K)" data-shortcut-for="palette" data-title="Search or jump to a channel, person or action" aria-haspopup="dialog"><svg class="i s" aria-hidden="true"><use href="#i-search"/></svg><span class="jl">Search or jump to…</span><span class="kbd" aria-hidden="true" data-shortcut="palette">Ctrl K</span></button>
         <nav class="channels" id="channels" aria-label="Channel list"></nav>
+        <section class="inbox" id="inbox" aria-labelledby="inbox-title" hidden>
+          <div class="side-h pane-title inbox-head">
+            <h2 id="inbox-title">Direct messages</h2>
+            <button type="button" class="icon-button" id="inbox-new" data-ctl="inbox:new" aria-label="New message" title="New message"><svg class="i s" aria-hidden="true"><use href="#i-plus"/></svg></button>
+            <button type="button" class="icon-button drawer-only" id="inbox-close" aria-label="Close direct messages"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
+          </div>
+          <label class="jump inbox-find"><svg class="i s" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="inbox-find" placeholder="Find a conversation" aria-label="Find a conversation" aria-controls="inbox-list" autocomplete="off" spellcheck="false"></label>
+          <nav class="channels inbox-list" id="inbox-list" aria-label="Conversations"></nav>
+        </section>
         <div id="voice-dock"></div>
         <div class="identity" id="me-strip"><span class="self-avatar-wrap"><span id="my-avatar"></span><span class="presence-dot" aria-hidden="true"></span><button id="profile-reveal" type="button" aria-controls="profile-readout" aria-expanded="false" aria-labelledby="user-name user-status" hidden></button></span><div class="self-meta"><strong id="user-name"></strong><small id="user-status">Online</small></div>
           <span class="me-controls" id="me-controls" role="group" aria-label="Your audio">
@@ -354,6 +364,7 @@
               <p><b id="desktop-hint-title">Streaming games?</b> The Windows app captures straight from the GPU. <a href="https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Setup.exe" rel="noopener noreferrer" id="desktop-hint-get">Get Noise for Windows</a></p>
               <button type="button" class="icon-button" id="desktop-hint-close" aria-label="Dismiss the Windows app suggestion" title="Dismiss"><svg class="i s" aria-hidden="true"><use href="#i-x"/></svg></button>
             </aside>
+            <div id="dm-route" class="dm-route" role="region" aria-label="Home conversation" aria-live="polite" hidden></div>
             <form id="compose-form" class="comp">
               <div id="slash-pop" class="slash-pop" role="listbox" aria-label="Slash commands" tabindex="-1" hidden></div>
               <div id="mention-pop" class="slash-pop mention-pop" role="listbox" aria-label="Members to mention" tabindex="-1" hidden></div>
@@ -523,6 +534,7 @@
         <label>About me<textarea id="profile-bio" rows="2" maxlength="160" placeholder="A short note shown on your profile"></textarea></label>
         <button type="submit">Save profile</button>
       </form></div>
+      <div class="card pad noise-id-card" id="noise-id-card" hidden></div>
     </section>
 
     <section data-settings="connection" hidden aria-labelledby="set-t-connection">
@@ -711,7 +723,7 @@
       <p class="set-sub">How this device tells you about messages and calls.</p>
       <div class="card">
         <div class="row" data-row="desktop-notify">
-          <div><b id="sr-dn">Desktop notifications</b><small id="sd-dn">Show a system notification for messages that mention you while Noise is in the background.</small><div class="sst" id="notif-desktop-state" role="status"></div></div>
+          <div><b id="sr-dn">Desktop notifications</b><small id="sd-dn">Show a system notification for mentions, direct messages and voice invites while Noise is in the background. Channel mute and notification levels apply.</small><div class="sst" id="notif-desktop-state" role="status"></div></div>
           <input id="notif-desktop" type="checkbox" role="switch" class="sw" aria-labelledby="sr-dn" aria-describedby="sd-dn scope-notif">
         </div>
         <div class="row" data-row="sounds">
@@ -721,6 +733,13 @@
         <div class="row" data-row="cue-volume">
           <div><b id="sr-cv">Sound volume</b><small id="sd-cv">Previews use this volume and your selected speaker.</small></div>
           <label class="range-field"><span id="cue-volume-label" class="sr-only">Sound volume</span><input id="cue-volume" type="range" min="0" max="100" value="100" aria-labelledby="sr-cv" aria-describedby="sd-cv scope-notif"><output id="cue-volume-value" class="tabular">100%</output></label>
+        </div>
+        <div class="row" data-row="cue-style">
+          <div><b id="sr-cs">Sound style</b><small id="sd-cs">Longer, fuller tones that stand out over voices.</small></div>
+          <div class="ctl">
+            <select id="cue-style" aria-labelledby="sr-cs" aria-describedby="sd-cs scope-notif"><option value="clear">Clear</option><option value="bell">Bell</option><option value="classic">Classic</option></select>
+            <button type="button" class="btn" id="cue-style-play" aria-label="Preview sound style" aria-describedby="sd-cv">Play</button>
+          </div>
         </div>
         <div class="row" data-row="chimes">
           <div><b id="sr-ch">Voice sounds</b><small id="sd-ch">People joining or leaving your call, microphone controls and connection changes.</small></div>
@@ -761,6 +780,10 @@
         <div class="row">
           <div><b id="motion-name">Animations</b><small id="motion-hint">Subtle theme movement, transitions and animated avatars. Your device’s reduced motion setting takes priority.</small></div>
           <input id="motion-on" type="checkbox" class="sw" role="switch" aria-labelledby="motion-name" aria-describedby="motion-hint scope-appearance">
+        </div>
+        <div class="row" data-row="stream-activity">
+          <div><b id="sr-live-rows">Stream activity in chat</b><small id="sd-live-rows">Show “went live” and “was live” lines for voice channel streams. Messages always show.</small></div>
+          <input id="chat-live-rows" type="checkbox" class="sw" role="switch" aria-labelledby="sr-live-rows" aria-describedby="sd-live-rows scope-appearance">
         </div>
       </div>
     </section>

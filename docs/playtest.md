@@ -174,7 +174,7 @@ To prevent 1.x Windows updaters (which poll GitHub `/releases/latest`) from offe
 **One-time GitHub repository prerequisite:** create a **`production`** GitHub Environment with:
 
 - **Required reviewers** configured,
-- **Prevent self-review** enabled,
+- **Prevent self-review** off while the project has one maintainer. The maintainer can approve their own deployment. Record agent checks separately from the GitHub approval and enable independent review when another maintainer is available.
 - **Deployment branches and tags** restricted to `v*` tags, and
 - Environment variable **`NOISE_PRODUCTION_GATE=enabled`** set on the `production` environment.
 

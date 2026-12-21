@@ -26,7 +26,7 @@ replay-timing = []
 native-nvidia = ["dep:mini-cuda", "dep:mini-nvcodec"]
 opus-audio = ["dep:opus"]
 windows-capture = ["dep:windows"]
-windows-audio = ["dep:windows-core", "windows/Win32_Media_Audio", "windows/Win32_UI_Shell_PropertiesSystem", "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_Variant", "windows/Win32_Security"]
+windows-audio = ["dep:windows-core", "windows/Win32_Media_Audio", "windows/Win32_UI_Shell_PropertiesSystem", "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_Diagnostics_ToolHelp", "windows/Win32_System_Variant", "windows/Win32_Security"]
 windows-desktop = ["dep:tao", "dep:wry", "dep:tray-icon", "dep:webview2-com", "dep:windows", "dep:windows-core", "windows/Win32_Foundation", "windows/Win32_Graphics_Dwm", "windows/Win32_Graphics_Gdi", "windows/Win32_Media_Audio", "windows/Win32_Security", "windows/Win32_Security_Cryptography", "windows/Win32_Storage_FileSystem", "windows/Win32_Storage_Xps", "windows/Win32_System_Diagnostics_ToolHelp", "windows/Win32_System_LibraryLoader", "windows/Win32_System_Registry", "windows/Win32_System_SystemInformation", "windows/Win32_System_Threading", "windows/Win32_UI_HiDpi", "windows/Win32_UI_Input_KeyboardAndMouse", "windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging"]
 
 [dependencies]

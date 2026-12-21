@@ -32,6 +32,7 @@ pub(super) fn exec_send_message(
     upload_ids_val: Option<Value>,
     reply_to_seq_val: Option<&Value>,
     thread_root_seq_val: Option<&Value>,
+    local_server_pin: Option<&crate::identity::Fingerprint>,
     now_ms: i64,
     hook: Option<&HookFn>,
     on_commit: &mut dyn FnMut(Transaction<'_>, CommittedEvents) -> Result<()>,
@@ -153,6 +154,14 @@ pub(super) fn exec_send_message(
             Denied::Conflict("client_message_id_mismatch"),
             on_commit,
         );
+    }
+
+    // 5.1b Active co-signed secondary DM route blocks new ordinary sends on
+    //      this host (after idempotent receipt lookup above).
+    if let Some(pin) = local_server_pin
+        && let Err(err) = crate::cross_dm::check_dm_send_allowed(&tx, channel_id, pin)
+    {
+        return commit_cleanup_and_err(tx, &purge, err, on_commit);
     }
 
     // 5.2-5.4 Thread root validation and lookup before ordinary send checks.
@@ -431,6 +440,8 @@ pub(super) fn exec_send_message(
         thread_root_seq,
     ])?;
     let message_id = tx.last_insert_rowid();
+    let dm_route_qualified =
+        crate::cross_dm::record_ordinary_dm_send_in_tx(&tx, channel_id, member_id, now_ms / 1000)?;
 
     tx.prepare_cached(
         "INSERT INTO history_receipts (
@@ -536,7 +547,14 @@ pub(super) fn exec_send_message(
         event: None,
     };
     let storage = build_storage_summary(&tx, &cfg)?;
-    commit_chat_write(tx, &purge, channel_id, Some(member_id), on_commit)?;
+    commit_chat_write_with_route(
+        tx,
+        &purge,
+        channel_id,
+        Some(member_id),
+        dm_route_qualified,
+        on_commit,
+    )?;
 
     Ok(json!({
         "message": message,
@@ -1749,6 +1767,17 @@ fn commit_chat_write(
     clear_typing_author: Option<i64>,
     on_commit: &mut dyn FnMut(Transaction<'_>, CommittedEvents) -> Result<()>,
 ) -> Result<()> {
+    commit_chat_write_with_route(tx, purge, channel_id, clear_typing_author, false, on_commit)
+}
+
+fn commit_chat_write_with_route(
+    tx: Transaction<'_>,
+    purge: &PurgeResult,
+    channel_id: i64,
+    clear_typing_author: Option<i64>,
+    dm_route_qualified: bool,
+    on_commit: &mut dyn FnMut(Transaction<'_>, CommittedEvents) -> Result<()>,
+) -> Result<()> {
     let expired = finalize_purge_events(&tx, purge)?;
     let change_seq = current_change_seq(&tx, channel_id)?;
     on_commit(
@@ -1759,6 +1788,7 @@ fn commit_chat_write(
                 channel_id,
                 change_seq,
                 clear_typing_author,
+                dm_route_qualified,
             }),
         },
     )

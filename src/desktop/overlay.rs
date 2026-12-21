@@ -174,7 +174,7 @@ impl Overlay {
                 (game, excluded)
             } else {
                 let name = share_sources::process_name(pid)?;
-                let game = game_follow::game_executable(&name);
+                let game = share_sources::is_validated_game_window(hwnd, pid, &name);
                 let excluded = share_sources::not_a_game(&name);
                 self.dirty = true;
                 self.target = Some((hwnd, pid, game, excluded));
@@ -595,6 +595,33 @@ mod tests {
         assert!(game_follow::game_executable("league of legends.exe"));
         assert!(!game_follow::game_executable("javaw.exe"));
         assert!(share_sources::not_a_game("msedge.exe"));
+        // Overlay accepts validated Minecraft Java windows (explicit title or
+        // proven Minecraft launcher lineage + GLFW/LWJGL) without broadening to
+        // arbitrary Java or GLFW windows.
+        assert!(share_sources::is_overlay_game_window(
+            "javaw.exe",
+            "GLFW30",
+            "Minecraft* 1.21.4",
+            &[],
+        ));
+        assert!(share_sources::is_overlay_game_window(
+            "javaw.exe",
+            "GLFW30",
+            "All the Mods 10",
+            &[(100, "prismlauncher.exe".into())],
+        ));
+        assert!(!share_sources::is_overlay_game_window(
+            "javaw.exe",
+            "GLFW30",
+            "Shader Sandbox",
+            &[(50, "idea64.exe".into())],
+        ));
+        assert!(!share_sources::is_overlay_game_window(
+            "javaw.exe",
+            "SunAwtFrame",
+            "Minecraft Mod - IntelliJ IDEA",
+            &[],
+        ));
     }
 
     #[test]

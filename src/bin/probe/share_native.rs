@@ -194,11 +194,14 @@ struct AudioTask<'a> {
 }
 
 impl AudioTask<'_> {
-    /// Send `feed` to a live binding; false when there is none.
-    fn feed(task: &Option<Self>, feed: Feed) -> bool {
-        task.as_ref()
-            .filter(|t| t.bound.is_none())
-            .is_some_and(|t| t.feeds.send(feed).is_ok())
+    /// Send `feed` to a live binding; returns the unsent `Feed` if there is
+    /// no live binding or its worker already exited so callers can recover
+    /// an already-opened [`Capture`] instead of dropping it.
+    fn feed(task: &Option<Self>, feed: Feed) -> std::result::Result<(), Feed> {
+        match task.as_ref().filter(|t| t.bound.is_none()) {
+            Some(t) => t.feeds.send(feed).map_err(|err| err.0),
+            None => Err(feed),
+        }
     }
 }
 
@@ -529,16 +532,16 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                                     audio_now = Audio::Off;
                                     installed = Some(true);
                                 }
-                                (Some(_), Some(capture)) => match audio.as_ref().filter(|t| t.bound.is_none()) {
+                                (Some(_), Some(capture)) => match AudioTask::feed(&audio, Feed::Capture(capture)) {
                                     // The same binding takes the new audio.
-                                    Some(_) => {
-                                        let ok = AudioTask::feed(&audio, Feed::Capture(capture));
-                                        audio_now = if ok { l.audio.clone() } else { Audio::Off };
-                                        installed = Some(ok);
+                                    Ok(()) => {
+                                        audio_now = l.audio.clone();
+                                        installed = Some(true);
                                     }
-                                    // No live binding (Off before, or lost):
-                                    // bind the new audio now; it lands when bound.
-                                    None => {
+                                    // No live binding (Off before, or the old binding
+                                    // exited just before Install): keep the already-opened
+                                    // capture and bind it now; it lands when bound.
+                                    Err(Feed::Capture(capture)) => {
                                         stop_audio(&mut audio).await;
                                         audio = publication.map(|video| start_audio(
                                             &login, config.channel, config.audio_track, video,
@@ -548,6 +551,10 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                                             audio_now = Audio::Off;
                                             installed = Some(false);
                                         }
+                                    }
+                                    Err(_) => {
+                                        audio_now = Audio::Off;
+                                        installed = Some(false);
                                     }
                                 },
                                 (Some(_), None) => {
@@ -658,11 +665,15 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                     settle_audio(tag, false, &mut landing);
                 }
                 // Only an end nobody asked for arrives here (a requested
-                // stop awaits the task directly).
+                // stop awaits the task directly). If a committed handover is
+                // actively replacing audio, suppress the dying predecessor's
+                // loss notice so Install can rebind cleanly without flashing Off.
                 AudioEvent::Ended => {
                     audio = None;
                     audio_now = Audio::Off;
-                    emit(json!({"event": "audio-unavailable"}));
+                    if !landing.as_ref().is_some_and(|l| l.handover.audio_changes()) {
+                        emit(json!({"event": "audio-unavailable"}));
+                    }
                 }
             },
             line = commands.recv() => {
@@ -752,8 +763,9 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                                 settle_audio(audio.as_ref().and_then(|t| t.change), false, &mut landing);
                                 stop_audio(&mut audio).await;
                                 audio_now = Audio::Off;
-                            } else {
-                                AudioTask::feed(&audio, Feed::Hold);
+                            } else if AudioTask::feed(&audio, Feed::Hold).is_err() {
+                                stop_audio(&mut audio).await;
+                                audio_now = Audio::Off;
                             }
                         }
                         let _ = worker.send(live::Command::Commit { seq });
@@ -846,5 +858,24 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         assert!(task.is_none());
         assert!(dropped.load(Ordering::SeqCst), "the binding's future was dropped");
+    }
+
+    #[test]
+    fn audio_task_feed_returns_unsent_feed_when_binding_missing_or_exited() {
+        assert!(matches!(AudioTask::feed(&None, Feed::Hold), Err(Feed::Hold)));
+
+        let (feeds, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        let task = Some(AudioTask {
+            stop: None,
+            run: Box::pin(async { Ok(0) }),
+            bound: None,
+            deadline: tokio::time::Instant::now(),
+            change: None,
+            feeds,
+        });
+        // Disconnected receiver (old audio worker exited) returns the feed so
+        // callers recover an already-opened Capture and rebind cleanly.
+        assert!(matches!(AudioTask::feed(&task, Feed::Hold), Err(Feed::Hold)));
     }
 }

@@ -7,15 +7,13 @@
 // check is reported and the run goes on, so the same file can be pointed at
 // an older client to show which checks it fails.
 //
-//   node scripts/browser/voice.mjs [--only id,id] [--sizes 1440,820,390] [--host real]
+//   node scripts/browser/voice.mjs [--binary path] [--only id,id] [--sizes 1440,820,390] [--host real]
 //
 // `--host real` runs the same checks against the host's own room previews
 // (NOISE_VOICE_PREVIEW=1 — on unless =0 — no fixture). Checks that need the fixture's dev-only
 // harness (drawn speaking scenes, seeded history, the "Starfall" title) are
 // reported as fixture-only and skipped there.
 import assert from 'node:assert/strict';
-import { pathToFileURL } from 'node:url';
-import path from 'node:path';
 import { launchBrowser } from './cdp.mjs';
 import { confirmBotShare, installCleanup, startDevUi } from '../dev-ui.mjs';
 
@@ -24,6 +22,7 @@ const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1
 const only = opt('--only')?.split(',') ?? null;
 const sizeFilter = opt('--sizes')?.split(',').map(Number) ?? null;
 const realHost = opt('--host') === 'real';
+if (opt('--binary')) process.env.NOISE_TEST_SERVER_BINARY = opt('--binary');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const q = (s) => 'document.querySelector(' + JSON.stringify(s) + ')';
@@ -142,7 +141,14 @@ const HOOKS = `if (navigator.mediaDevices) {
       return Promise.resolve(new Response(JSON.stringify({ ok: false, error: 'forbidden' }), { headers: { 'content-type': 'application/json' } }));
     if (window.sourceFps && body.includes('"area":"presence"')) return fetch0.call(this, u, o).then(async (r) => {
       const j = await r.clone().json().catch(() => null);
-      for (const t of j?.result?.tracks ?? []) if (t.kind === 'video' && t.rendition_of == null) t.format = { ...t.format, fps: window.sourceFps };
+      // Changing publication metadata is a new presence snapshot. A reply
+      // carrying the old revision is correctly discarded by newerPresence.
+      const preview = j?.result?.voice_preview;
+      if (Number.isSafeInteger(preview?.preview_rev)) preview.preview_rev++;
+      for (const t of j?.result?.tracks ?? []) if (t.kind === 'video') {
+        t.format = { ...t.format, fps: window.sourceFps };
+        window.sourceFpsReceived = true;
+      }
       return j ? new Response(JSON.stringify(j), { status: r.status, headers: r.headers }) : r;
     });
     return fetch0.call(this, u, o);
@@ -160,6 +166,8 @@ async function page(width, height) {
   const b = await launchBrowser({ label: 'v' + width, disableGpu: true });
   await b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   await b.send('Page.addScriptToEvaluateOnNewDocument', { source: HOOKS });
+  // rc.11: go-live and was-live rows show only with Stream activity in chat on.
+  await b.send('Page.addScriptToEvaluateOnNewDocument', { source: "try { localStorage.setItem('noise.chat.stream-activity.v1', 'on'); } catch {}" });
   b.size = [width, height];
   return b;
 }
@@ -201,7 +209,9 @@ async function startTheo() {
   await confirmBotShare(theoBot);
 }
 
-let ref;
+// Keep the original dark join prompt reference independent of the private
+// design mockup so the public checkout can run the same geometry checks.
+const ref = { width: 520, bg: 'rgb(18, 18, 20)', radius: '12px' };
 async function desktop(b) {
   const [W] = b.size;
   // ----- Join prompt (blocker 1; E7, E9, E10, E11, B5, B7) -----
@@ -545,14 +555,19 @@ async function desktop(b) {
   await check('R7-rebind-labels', 'after rebinding Stats, the open stream’s control names the new key', W, async () => {
     await fresh(b);
     await watchMara(b);
-    await b.evaluate("import(new URL('shortcuts.mjs', document.querySelector('script[src*=app]').src).href).then(m => m.setBinding('stream-stats', 'X'))");
-    await sleep(200);
-    const s = await b.evaluate(`(() => { const c = document.querySelector('[data-stream-action=stats]'); return { title: c.title, keys: c.getAttribute('aria-keyshortcuts') || '' }; })()`);
-    assert.match(s.title, /\(X\)$/, s.title);
-    assert.equal(s.keys.toLowerCase(), 'x');
-    // The quality chip opens stats too: its tooltip names the new key at once.
-    assert.match(await b.evaluate(q('.spec-pill') + '.title'), /\(X\)$/);
-    await b.evaluate("import(new URL('shortcuts.mjs', document.querySelector('script[src*=app]').src).href).then(m => m.resetBinding('stream-stats'))");
+    const shortcuts = "import(new URL('shortcuts.mjs', document.querySelector('script[src*=app]').src).href)";
+    const hints = await b.evaluate(q('#shortcut-hints') + '.checked');
+    try {
+      if (!hints) await click(b, '#shortcut-hints');
+      await b.evaluate(shortcuts + ".then(m => m.setBinding('stream-stats', 'X'))");
+      const stats = q('[data-stream-action=stats]');
+      await until(b, stats + ".title.endsWith('(X)')", 2000);
+      assert.equal(await b.evaluate(stats + ".getAttribute('aria-keyshortcuts')?.toLowerCase()"), 'x');
+      assert.match(await b.evaluate(q('.spec-pill') + '.title'), /\(X\)$/);
+    } finally {
+      await b.evaluate(shortcuts + ".then(m => m.resetBinding('stream-stats'))");
+      if (!hints) await click(b, '#shortcut-hints');
+    }
   });
   await check('R7-sheet-ptf', 'the shortcut sheet lists Pop out, Theater and Fullscreen', W, async () => {
     await fresh(b);
@@ -872,7 +887,7 @@ async function desktop(b) {
     await joinWith(b, 1);
     await until(b, connected);
     await sleep(2500);
-    await click(b, '#sl-call');
+    await click(b, '[data-hook=connection]');
     await until(b, "!!document.querySelector('.connection-pop:popover-open')");
     await until(b, "/over (relay )?(UDP|TCP)/.test(document.querySelector('.connection-pop').textContent)", 6000);
     assert.ok(await b.evaluate("!!document.querySelector('.connection-pop h3 .bars') && !!document.querySelector('.connection-pop svg path')"));
@@ -962,18 +977,31 @@ async function desktop(b) {
     // The headless capture can drop frames under host load. Supply the
     // receiver measurement with the source metadata for this colour check.
     await b.evaluate(`window.sourceFps = 30;
+      // The receiver prefers a decoded-frame delta to the rolling FPS field.
+      // Drive both from the same clock, including when a sample arrives late.
+      const starts = new Map();
       const getStats = RTCPeerConnection.prototype.getStats;
       RTCPeerConnection.prototype.getStats = async function (...args) {
         const stats = new Map(await getStats.apply(this, args));
-        for (const [id, row] of stats) if (row.type === 'inbound-rtp' && row.kind === 'video')
-          stats.set(id, { ...row, framesPerSecond: 30 });
+        for (const [id, row] of stats) if (row.type === 'inbound-rtp' && row.kind === 'video') {
+          if (!starts.has(id)) starts.set(id, row.timestamp);
+          const framesDecoded = 1 + Math.round((row.timestamp - starts.get(id)) * 30 / 1000);
+          stats.set(id, { ...row, framesPerSecond: 30, framesDecoded });
+        }
         return stats;
       };`);
     await click(b, '[data-stream-action=stop]');
     await until(b, '!' + q('.media-tile:not(.stream-ended)'));
+    // A second watch can reuse the previous catalog until the next event.
+    await b.evaluate("window.dispatchEvent(new Event('noise:refresh'))");
+    await until(b, 'window.sourceFpsReceived');
     await watchMara(b);
     await focus(b, '.media-tile'); await key(b, 's');
-    await until(b, frameRate + "?.textContent.includes('/ 30 fps') && " + frameRate + ".classList.contains('g')", 10000);
+    try {
+      await until(b, frameRate + "?.textContent.includes('/ 30 fps') && " + frameRate + ".classList.contains('g')", 10000);
+    } catch (error) {
+      throw new Error('Expected 30 fps at source and receiver, got ' + await b.evaluate(frameRate + '?.outerHTML'), { cause: error });
+    }
   });
   if (W === 1440) await check('R9-stats-cleanup', 'stopping a watched stream with stats open removes its document Escape listener', W, async () => {
     await fresh(b);
@@ -1606,11 +1634,6 @@ async function feedbackChecks(b) {
 
 try {
   assert.ok(squad, 'missing Squad up in ' + Object.keys(h.channels));
-  const mock = await launchBrowser({ label: 'vref', disableGpu: true });
-  try {
-    await mock.navigate(pathToFileURL(path.resolve('docs/ux-hillclimb/mockup.html')).href + '?bare#join');
-    ref = await mock.evaluate(`(() => { show('join'); const p = getComputedStyle(document.querySelector('.perm.big')); return { width: parseFloat(p.width), bg: p.backgroundColor, radius: p.borderRadius }; })()`);
-  } finally { await mock.close(); }
   for (const [W, H] of [[1440, 900], [820, 560], [390, 844]]) {
     if (sizeFilter && !sizeFilter.includes(W)) continue;
     const b = await page(W, H);

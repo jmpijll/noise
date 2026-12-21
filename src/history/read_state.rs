@@ -393,17 +393,19 @@ pub(crate) fn read_cursors(db: &Connection, channel: i64) -> Result<(i64, i64)> 
 }
 
 /// The SQL condition for rows that count towards unread and `last_other_seq`:
-/// every kind but the event rows clients hide (`join`, work package 11; the
-/// `voice_join` / `voice_leave` rows an older host wrote, rc.8).
+/// every kind but the event rows clients hide by default (`join`, work package
+/// 11; the `voice_join` / `voice_leave` rows an older host wrote, rc.8; `live`
+/// / `stream_end` stream-activity rows, rc.11).
 macro_rules! counted_kind {
     () => {
-        "IFNULL(kind, '') NOT IN ('join', 'voice_join', 'voice_leave')"
+        "IFNULL(kind, '') NOT IN ('join', 'voice_join', 'voice_leave', 'live', 'stream_end')"
     };
 }
 
 /// Number of newest main-feed counted `(seq, author_id)` rows cached in
-/// [`ChannelReadSnapshot`] so `events.wait` fan-out computes `unread` and
-/// `last_other_seq` in memory with zero per-waiter message scans.
+/// [`ChannelReadSnapshot`] so `events.wait` fan-out computes `unread`,
+/// `last_other_seq`, and `last_other_is_voice_invite` in memory with zero
+/// per-waiter message scans.
 const RECENT_MAIN_CACHE: usize = 128;
 
 /// Per-channel state shared across concurrent `read_state` / `events.wait`
@@ -416,11 +418,17 @@ pub struct ChannelReadSnapshot {
     /// Up to [`RECENT_MAIN_CACHE`] newest main-feed counted `(seq, author_id)`
     /// rows, ordered by `seq DESC`.
     pub recent_main: Vec<(i64, Option<i64>)>,
+    /// Parallel to [`Self::recent_main`]: whether each cached row has
+    /// `kind = 'voice_invite'`.
+    recent_main_voice_invite: Vec<bool>,
     /// Lazily populated newest main-feed counted seq whose
     /// `author_id IS NOT recent_main[0].1` (`Some(0)` if none exists).
     /// Already resolved during [`Self::load`] whenever any of the newest
     /// [`RECENT_MAIN_CACHE`] rows has a different author.
     pub prev_other_seq: Option<i64>,
+    /// Parallel to [`Self::prev_other_seq`]: whether that row has
+    /// `kind = 'voice_invite'` (`Some(false)` when `prev_other_seq == Some(0)`).
+    prev_other_is_voice_invite: Option<bool>,
     /// Whether `history_threads` currently has any rows for this channel.
     pub has_threads: bool,
     /// `history_config.read_since_ms`.
@@ -439,7 +447,9 @@ impl ChannelReadSnapshot {
                 change_seq,
                 latest_main_seq: 0,
                 recent_main: Vec::new(),
+                recent_main_voice_invite: Vec::new(),
                 prev_other_seq: Some(0),
+                prev_other_is_voice_invite: Some(false),
                 has_threads: false,
                 read_since_ms,
             });
@@ -452,30 +462,36 @@ impl ChannelReadSnapshot {
             .query_row([channel], |r| r.get(0))?;
         let mut recent_stmt = db.prepare_cached(
             concat!(
-                "SELECT seq, author_id FROM history_messages
+                "SELECT seq, author_id, COALESCE(kind = 'voice_invite', 0) FROM history_messages
              WHERE channel_id = ?1 AND thread_root_seq IS NULL AND ",
                 counted_kind!(),
                 " ORDER BY seq DESC LIMIT ?2"
             ),
         )?;
-        let recent_main: Vec<(i64, Option<i64>)> = recent_stmt
-            .query_map(params![channel, RECENT_MAIN_CACHE as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let prev_other_seq = match recent_main.first().copied() {
-            None | Some((_, None)) => Some(0),
+        let mut recent_main: Vec<(i64, Option<i64>)> = Vec::new();
+        let mut recent_main_voice_invite: Vec<bool> = Vec::new();
+        let recent_rows = recent_stmt.query_map(params![channel, RECENT_MAIN_CACHE as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, bool>(2)?))
+        })?;
+        for row in recent_rows {
+            let (seq, author_id, is_voice_invite) = row?;
+            recent_main.push((seq, author_id));
+            recent_main_voice_invite.push(is_voice_invite);
+        }
+        let (prev_other_seq, prev_other_is_voice_invite) = match recent_main.first().copied() {
+            None | Some((_, None)) => (Some(0), Some(false)),
             Some((_, Some(top_author))) => {
-                if let Some(&(seq, _)) = recent_main
+                if let Some((idx, &(seq, _))) = recent_main
                     .iter()
+                    .enumerate()
                     .skip(1)
-                    .find(|&&(_, a)| a != Some(top_author))
+                    .find(|&(_, &(_, a))| a != Some(top_author))
                 {
-                    Some(seq)
+                    (Some(seq), Some(recent_main_voice_invite[idx]))
                 } else if recent_main.len() < RECENT_MAIN_CACHE {
-                    Some(0)
+                    (Some(0), Some(false))
                 } else {
-                    None
+                    (None, None)
                 }
             }
         };
@@ -487,7 +503,9 @@ impl ChannelReadSnapshot {
             change_seq,
             latest_main_seq,
             recent_main,
+            recent_main_voice_invite,
             prev_other_seq,
+            prev_other_is_voice_invite,
             has_threads,
             read_since_ms,
         })
@@ -503,6 +521,7 @@ impl ChannelReadSnapshot {
             && self.change_seq == fresh.change_seq
             && self.latest_main_seq == fresh.latest_main_seq
             && self.recent_main == fresh.recent_main
+            && self.recent_main_voice_invite == fresh.recent_main_voice_invite
             && self.has_threads == fresh.has_threads
             && self.read_since_ms == fresh.read_since_ms
     }
@@ -653,7 +672,8 @@ pub fn read_state_with_snapshot(
         ),
     };
     // Both counts stop at READ_COUNT_CAP and cover main-feed rows only (replies excluded).
-    let (unread, last_other) = from_others_with_snapshot(db, member, channel, last_read, snapshot)?;
+    let (unread, last_other, last_other_is_voice_invite) =
+        from_others_with_snapshot(db, member, channel, last_read, snapshot)?;
     let last_mention: i64 = db
         .prepare_cached(
             "SELECT max(seq) FROM history_mentions
@@ -689,7 +709,7 @@ pub fn read_state_with_snapshot(
     let left = muted_until
         .filter(|&until| muted && until != MUTE_FOREVER_MS)
         .map(|until| until - now_ms);
-    Ok(json!({
+    let mut out = json!({
         "channel_id": channel,
         "last_read_seq": last_read,
         "latest_seq": snapshot.latest_seq,
@@ -710,7 +730,11 @@ pub fn read_state_with_snapshot(
         "last_mention_seq": last_mention,
         "sampled_ms": now_ms,
         "muted_until_ms": muted_until.filter(|&until| muted && until != MUTE_FOREVER_MS),
-    }))
+    });
+    if last_other > 0 && last_other_is_voice_invite {
+        out["last_other_is_voice_invite"] = json!(true);
+    }
+    Ok(out)
 }
 
 /// Next distinct non-null main-feed `author_id > after` in `channel`, using
@@ -727,27 +751,31 @@ fn main_next_author(db: &Connection, channel: i64, after: i64) -> Result<Option<
         .optional()?)
 }
 
-/// Slow-path `last_other` when all `RECENT_MAIN_CACHE` newest messages share
-/// `exclude_author`: walks distinct authors on
-/// `idx_history_messages_main_author_seq` so a huge own-message tail is never
-/// scanned.
-fn main_prev_other_by_author(db: &Connection, channel: i64, exclude_author: i64) -> Result<i64> {
-    let mut best: i64 = db
+/// Slow-path `(last_other_seq, last_other_is_voice_invite)` when all
+/// `RECENT_MAIN_CACHE` newest messages share `exclude_author`: walks distinct
+/// authors on `idx_history_messages_main_author_seq` so a huge own-message tail
+/// is never scanned.
+fn main_prev_other_by_author(
+    db: &Connection,
+    channel: i64,
+    exclude_author: i64,
+) -> Result<(i64, bool)> {
+    let mut best: (i64, bool) = db
         .prepare_cached(
             concat!(
-                "SELECT seq FROM history_messages
+                "SELECT seq, COALESCE(kind = 'voice_invite', 0) FROM history_messages
              WHERE channel_id = ?1 AND thread_root_seq IS NULL
                AND author_id IS NULL AND ",
                 counted_kind!(),
                 " ORDER BY seq DESC LIMIT 1"
             ),
         )?
-        .query_row([channel], |r| r.get(0))
+        .query_row([channel], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
-        .unwrap_or(0);
+        .unwrap_or((0, false));
     let mut newest_for = db.prepare_cached(
         concat!(
-            "SELECT seq FROM history_messages
+            "SELECT seq, COALESCE(kind = 'voice_invite', 0) FROM history_messages
          WHERE channel_id = ?1 AND thread_root_seq IS NULL
            AND author_id = ?2 AND ",
             counted_kind!(),
@@ -758,11 +786,14 @@ fn main_prev_other_by_author(db: &Connection, channel: i64, exclude_author: i64)
     while let Some(author) = main_next_author(db, channel, after)? {
         after = author;
         if author != exclude_author
-            && let Some(seq) = newest_for
-                .query_row(params![channel, author], |r| r.get::<_, i64>(0))
+            && let Some((seq, is_voice_invite)) = newest_for
+                .query_row(params![channel, author], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+                })
                 .optional()?
+            && seq > best.0
         {
-            best = best.max(seq);
+            best = (seq, is_voice_invite);
         }
     }
     Ok(best)
@@ -824,54 +855,74 @@ fn count_others_by_author_before(
 }
 
 /// Main-feed messages from others after `last_read`, exact up to [`READ_COUNT_CAP`],
-/// and the newest main-feed message from others (0: none). Hidden event rows
-/// (`counted_kind!`: arrivals, old voice joins and leaves) are excluded so
-/// they never raise unread counts or notifications.
+/// the newest main-feed message from others (0: none), and whether that newest
+/// row is a `'voice_invite'` system row. Hidden event rows (`counted_kind!`:
+/// arrivals, old voice joins and leaves, stream-activity `live`/`stream_end`)
+/// are excluded so they never raise unread counts or notifications.
 ///
-/// Resolves both `last_other` and `unread` directly in memory from the shared
-/// [`ChannelReadSnapshot::recent_main`] window with zero SQLite queries in the
-/// common case, and falls back to `idx_history_messages_main_author_seq`
-/// author stepping only when a long run of the member's own messages spans
-/// beyond the cached window.
+/// Resolves `last_other`, `last_other_is_voice_invite`, and `unread` directly
+/// in memory from the shared [`ChannelReadSnapshot::recent_main`] window with
+/// zero SQLite queries in the common case, and falls back to
+/// `idx_history_messages_main_author_seq` author stepping only when a long run
+/// of the member's own messages spans beyond the cached window.
 fn from_others_with_snapshot(
     db: &Connection,
     member: i64,
     channel: i64,
     last_read: i64,
     snapshot: &mut ChannelReadSnapshot,
-) -> Result<(i64, i64)> {
-    let last_other = match snapshot.recent_main.first().copied() {
-        None => 0,
-        Some((seq, author)) if author != Some(member) => seq,
-        Some((_, Some(author))) => match snapshot.prev_other_seq {
-            Some(prev) => prev,
-            None => {
-                let prev = main_prev_other_by_author(db, channel, author)?;
+) -> Result<(i64, i64, bool)> {
+    let (last_other, last_other_is_voice_invite) = match snapshot.recent_main.first().copied() {
+        None => (0, false),
+        Some((seq, author)) if author != Some(member) => (
+            seq,
+            snapshot
+                .recent_main_voice_invite
+                .first()
+                .copied()
+                .unwrap_or(false),
+        ),
+        Some((_, Some(author))) => match (
+            snapshot.prev_other_seq,
+            snapshot.prev_other_is_voice_invite,
+        ) {
+            (Some(0), _) => (0, false),
+            (Some(prev), Some(is_vi)) => (prev, is_vi),
+            _ => {
+                let (prev, is_vi) = main_prev_other_by_author(db, channel, author)?;
                 snapshot.prev_other_seq = Some(prev);
-                prev
+                snapshot.prev_other_is_voice_invite = Some(is_vi);
+                (prev, is_vi)
             }
         },
-        Some((seq, None)) => seq,
+        Some((seq, None)) => (
+            seq,
+            snapshot
+                .recent_main_voice_invite
+                .first()
+                .copied()
+                .unwrap_or(false),
+        ),
     };
     if last_other <= last_read {
-        return Ok((0, last_other));
+        return Ok((0, last_other, last_other_is_voice_invite));
     }
     let mut unread = 0i64;
     let mut oldest_seen = None;
     for &(seq, author) in &snapshot.recent_main {
         if seq <= last_read {
-            return Ok((unread, last_other));
+            return Ok((unread, last_other, last_other_is_voice_invite));
         }
         oldest_seen = Some(seq);
         if author != Some(member) {
             unread += 1;
             if unread >= READ_COUNT_CAP {
-                return Ok((READ_COUNT_CAP, last_other));
+                return Ok((READ_COUNT_CAP, last_other, last_other_is_voice_invite));
             }
         }
     }
     if snapshot.recent_main.len() < RECENT_MAIN_CACHE {
-        return Ok((unread, last_other));
+        return Ok((unread, last_other, last_other_is_voice_invite));
     }
     let before_seq = oldest_seen.unwrap_or(last_other + 1);
     unread += count_others_by_author_before(
@@ -882,7 +933,7 @@ fn from_others_with_snapshot(
         before_seq,
         READ_COUNT_CAP - unread,
     )?;
-    Ok((unread.min(READ_COUNT_CAP), last_other))
+    Ok((unread.min(READ_COUNT_CAP), last_other, last_other_is_voice_invite))
 }
 
 /// The member's next read clock value, for a row being written.

@@ -153,8 +153,7 @@
 
   /* Rail */
   --rail-tile: 40px;        /* server tile */
-  --rail-home-h: 22px;      /* direct-messages entry above the divider */
-  --rail-sep-w: 24px;
+  --rail-home-h: var(--tap); /* Noise glyph (direct messages) above the divider */
   --rail-pill-w: 4px;       /* left pill: unread, hover, current */
   --rail-pill-unread: 8px;
   --rail-pill-hover: 16px;
@@ -280,6 +279,17 @@
   --motion-fast: 130ms;
   --motion-surface: 150ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Gradient themes (Dusk, Ocean, Aurora, Afterglow): one wash behind the
+     workspace. Surfaces are these tints of --bg0 or --fg over it, not their
+     opaque --bg* fill. scripts/check-theme-contrast.mjs reads these values. */
+  --wash-rail-mix: 56%;     /* rail, statusline */
+  --wash-pane-mix: 36%;     /* channels, Members, threads, search, me strip */
+  --wash-chat-mix: 28%;     /* conversation and its header */
+  --wash-field-mix: 5%;     /* jump, header search, composer */
+  --wash-hover-mix: 6%;     /* row hover */
+  --wash-select-mix: 10%;   /* current channel */
+  --wash-float-mix: 8%;     /* menus, pickers and popovers over --bg3 */
 
   /* Overlays drawn on video and pictures. They sit on the picture, not on a
      theme surface, so they stay dark in every theme. */
@@ -685,6 +695,34 @@ body[data-density="comfy"] {
   --kbd-on-accent-bg: rgba(0, 0, 0, 0.12);
   --kbd-on-accent-line: rgba(0, 0, 0, 0.2);
   --wordmark-filter: brightness(0) invert(1);
+}
+
+/* Gradient themes: the wash colours and their peak strength, the most that
+   keeps every text token at 4.5:1 over the brightest point of the wash
+   (red status text and muted --fg3 set the limit). */
+[data-theme="dusk"] {
+  --wash-a: #aa7bff;
+  --wash-b: #f06297;
+  --wash-a-mix: 24%;
+  --wash-b-mix: 25%;
+}
+[data-theme="ocean"] {
+  --wash-a: #338fff;
+  --wash-b: #31c7cc;
+  --wash-a-mix: 20%;
+  --wash-b-mix: 16%;
+}
+[data-theme="aurora"] {
+  --wash-a: #41ddb4;
+  --wash-b: #8c82ff;
+  --wash-a-mix: 15%;
+  --wash-b-mix: 22%;
+}
+[data-theme="afterglow"] {
+  --wash-a: #ff9a54;
+  --wash-b: #cb65b3;
+  --wash-a-mix: 16%;
+  --wash-b-mix: 22%;
 }
 
 /* High contrast: black, white and signal yellow; fg, fg2 and fg3 at 7:1 or more, strong hairlines. */

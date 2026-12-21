@@ -2,6 +2,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
+import { file as soundFile, renderSounds } from './design-sound-preview.mjs';
+
+test('offline sound comparisons use the client synthesizer', () => {
+  assert.equal(readFileSync(soundFile, 'utf8').replaceAll('\r\n', '\n'), renderSounds(),
+    'Refresh the example with node scripts/design-sound-preview.mjs');
+});
 
 const client = new URL('../src/browser/', import.meta.url);
 const read = file => readFileSync(new URL(file, client), 'utf8');
@@ -62,4 +68,23 @@ test('shared examples and quickfire comparisons ship with the design system', ()
   }
   const quickfire = [...pages.values()].join('\n');
   for (let i = 93; i <= 107; i++) assert.match(quickfire, new RegExp('W' + i + '\\b'));
+  const workspace = pages.get('quickfire/workspace.html');
+  for (const [id, selected] of [['W110', 'B'], ['W111', 'B'], ['W112', 'A']])
+    assert.ok(workspace.includes(`['${id}',`) && workspace.split(`['${id}',`)[1].split('\n')[0].includes(`'${selected}', [`), id);
+  for (const name of ['current', 'A', 'B', 'C', 'logo-plain', 'logo-tile', 'inbox-a', 'inbox-b', 'inbox-c']) {
+    for (const suffix of ['', '-phone']) {
+      const file = new URL('quickfire/workspace/' + name + suffix + '.png', library);
+      const png = readFileSync(file);
+      assert.equal(png.readUInt32BE(0), 0x89504e47);
+      assert.equal(png.readUInt32BE(16), suffix ? 390 : 1152, file.href);
+      assert.equal(png.readUInt32BE(20), suffix ? 750 : 625, file.href);
+    }
+  }
+  const ids = pages.get('quickfire/noise-id.html');
+  for (const id of ['W113', 'W114', 'W115', 'W118']) {
+    const section = ids.split('id="' + id + '"')[1].split('</article>')[0];
+    assert.match(section, /A · Selected/);
+    assert.match(section, /B · /);
+    assert.match(section, /C · /);
+  }
 });

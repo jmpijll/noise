@@ -378,6 +378,11 @@ mod tests {
     #[test]
     fn the_bundle_origin_and_pages_agree_with_the_bridge() {
         assert_eq!(classify_frame(&format!("{ORIGIN}/picker.html"), Some(ORIGIN)), Some(FramePage::Picker));
+        assert_eq!(
+            classify_frame(&format!("{ORIGIN}/picker.html#action=apply&purpose=audio"), Some(ORIGIN)),
+            Some(FramePage::Picker)
+        );
+        assert_eq!(serve("GET", &format!("{ORIGIN}/picker.html#action=apply&purpose=audio"), Some("https://room.example")).status, 200);
         assert_eq!(classify_frame(&format!("{ORIGIN}/preview.html"), Some(ORIGIN)), Some(FramePage::Preview));
         for page in [FramePage::Picker, FramePage::Preview] {
             assert_eq!(serve("GET", &format!("{ORIGIN}{}", page.path()), None).status, 200);

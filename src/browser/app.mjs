@@ -27,6 +27,7 @@ import {
 } from './device-session.mjs';
 import { createInvitePage } from './invite-page.mjs';
 import { createManagement } from './management.mjs';
+import { createCrossDm } from './cross-dm.mjs';
 import {
   CustomEmojiCache,
   renderRichBody,
@@ -38,7 +39,7 @@ import {
   formatDuration,
   askConfirm,
 } from './extras.mjs';
-import { parseMarkdown, excerpt, visibleLinks, visibleText, hasSpoiler, continuesGroup, slashMatches, parseSlash, mentionQuery, mentionMatches, emojiSearch, readState, newerReadState, READ_COUNTERS, withLocalRead, unreadView, badgeCount, railCounts, arrival } from './chat.mjs';
+import { parseMarkdown, excerpt, visibleLinks, visibleText, hasSpoiler, continuesGroup, slashMatches, parseSlash, mentionQuery, mentionMatches, emojiSearch, readState, newerReadState, READ_COUNTERS, withLocalRead, unreadView, badgeCount, railCounts, arrival, inboxEntries, inboxAgo } from './chat.mjs';
 import { MAX_PINS, isThreadReply, canHaveThread, canPinMessage, canPin, splitThreads, threadSummary, threadUnread, withThreadReads, firstNewReply, threadList, pinnedList, replyCount, ago, threadTitle, messageGist } from './threads.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -79,6 +80,12 @@ let store,
   eventLoopCancel = null,
   soundboardClips = [],
   dmList = [],
+  // The direct messages inbox (openInbox): shown, its Find text, its last
+  // drawing, and the channel the server tile goes back to over a DM.
+  inboxOpen = false,
+  inboxQuery = '',
+  inboxSignature = '',
+  lastServerChannel = null,
   replyingTo = null,
   lastTypingSent = 0,
   profiles = new Map(),
@@ -426,6 +433,12 @@ function loginScreen(message = '', resume = false) {
   emojiCache = null;
   soundboardClips = [];
   dmList = [];
+  crossDm.reset();
+  inboxOpen = false;
+  inboxQuery = $('inbox-find').value = '';
+  lastServerChannel = null;
+  syncInboxMode();
+  renderInbox();
   $('typing-bar').classList.remove('is-active');
   $('typing-bar').said = '';
   stepTypingDots();
@@ -976,6 +989,7 @@ function setDrawer(side) {
   const was = document.body.dataset.navOpen === 'true' ? 'nav' : document.body.dataset.peopleOpen === 'true' ? 'people' : null;
   document.body.dataset.navOpen = String(side === 'nav');
   document.body.dataset.peopleOpen = String(side === 'people');
+  syncInboxMode();
   $('nav-toggle').setAttribute('aria-expanded', String(side === 'nav'));
   $('nav-toggle').hidden = !store;
   syncCovered();
@@ -984,7 +998,7 @@ function setDrawer(side) {
   if (side !== was) readChanged();
   if (side && side !== was) {
     if (!was) drawerReturn = document.activeElement;
-    (side === 'nav' ? ($('channels').querySelector('[aria-current=page]') || $('nav-close')) : $('people-close')).focus({ preventScroll: true });
+    (side === 'nav' ? (inboxOpen ? inboxFocusTarget() : $('channels').querySelector('[aria-current=page]') || $('nav-close')) : $('people-close')).focus({ preventScroll: true });
   } else if (!side && was) {
     const back = was === 'nav' && search.covers() && $('search-input').checkVisibility() ? $('search-input')
       : drawerReturn?.isConnected && !drawerReturn.closest('[inert]') && drawerReturn.checkVisibility?.() ? drawerReturn
@@ -1556,7 +1570,7 @@ function chromeMenu(e) {
   if (!t || e.defaultPrevented || !store || sessionLocked) return null;
   const entries = [];
   if (t.closest('.server-rail')) {
-    entries.push({ symbol: 'chat', label: 'Direct messages', key: 'dms', run: press('rail-dms') });
+    entries.push({ symbol: 'chat', label: 'Direct messages', key: 'dms', run: () => openInbox({ focus: true, drawer: true }) });
     if (clickable('add-server')) entries.push({ symbol: 'plus', label: 'Add a server', key: 'add-server', popup: 'dialog', run: press('add-server') });
     return ['Server rail', entries];
   }
@@ -1931,6 +1945,8 @@ function feedContextMenu(e) {
 // A channel or message link opened here (`#c=` / `#m=`), followed once the
 // channel list has arrived (refresh).
 let pendingLink = null;
+// A #dms address (another server's inbox row) waits for the first refresh.
+let pendingInbox = false;
 function parseClientLink(hash) {
   const c = /^#c=(\d+)$/.exec(hash);
   if (c) return { channel: Number(c[1]) };
@@ -2019,26 +2035,49 @@ function notifyArrival(c, kind) {
     }
   }
   if (focused || !on) return;
-  // Noise for Windows shows its own, branded notification (rc.3 F-10).
+  const where = c.isDm ? 'from ' + c.name : 'in #' + c.name;
+  systemNotification((mention ? 'You were mentioned ' : 'New message ') + where, c.channel_id, 'noise:' + c.channel_id);
+}
+// A system notification naming `channelId`, whose click shows it. Noise for
+// Windows shows its own, branded notification (rc.3 F-10), from this page
+// whether or not it is the server shown; a browser uses its permission.
+function systemNotification(body, channelId, tag, { silent = false } = {}) {
   const desktop = window.__noiseDesktop;
   if (desktop?.notify) {
-    const where = c.isDm ? 'from ' + c.name : 'in #' + c.name;
-    desktop.notify({ title: serverProfile.name || 'Noise', body: (mention ? 'You were mentioned ' : 'New message ') + where, channelId: c.channel_id });
+    desktop.notify({ title: serverProfile.name || 'Noise', body, channelId, silent });
     return;
   }
   if (typeof Notification !== 'function' || Notification.permission !== 'granted') return;
   try {
-    const where = c.isDm ? 'from ' + c.name : 'in #' + c.name;
-    const note = new Notification(serverProfile.name || 'Noise', { body: (mention ? 'You were mentioned ' : 'New message ') + where, tag: 'noise:' + c.channel_id });
-    note.onclick = () => { window.focus(); if (knownChannel(c.channel_id)) { selectChannel(c); setDrawer(); } note.close(); };
+    const note = new Notification(serverProfile.name || 'Noise', { body, tag, silent });
+    note.onclick = () => { window.focus(); openNotified(channelId); note.close(); };
   } catch {}
 }
-// Its click shows Noise on that conversation.
-window.addEventListener('noise-desktop-notification', (e) => {
-  const id = e.detail?.channelId;
+function openNotified(id) {
   const c = [...(settings?.channels || []), ...dmList].find((x) => x.channel_id === id);
   if (c && knownChannel(id)) { selectChannel(c); setDrawer(); }
-});
+}
+// A voice invite to this member: its card rings (the invite cue),
+// and with the opt-in on and Noise in the background a system notification
+// names who and which room; its click opens the room. The inviter's DM
+// decides as a DM would: muted or set to Nothing, the invite card still
+// shows but neither rings nor notifies. Another device in voice takes it.
+function notifyVoiceInvite(invite) {
+  if (sessionLocked || remoteVoice || !invite || media?.call?.channel === invite.channel_id) return;
+  const dm = dmList.find((d) => d.peer_id === invite.inviter_id);
+  const view = dm && readStates.has(dm.channel_id) ? unreadView(stateOf(dm.channel_id)) : null;
+  if (view && (view.muted || view.level === 'nothing')) return;
+  const detail = { channel_id: invite.channel_id, name: invite.room, dm: false, kind: 'invite', from: invite.who };
+  if (!window.dispatchEvent(new CustomEvent('noise:notify', { cancelable: true, detail }))) return;
+  const played = interactionCue('invite');
+  const focused = document.hasFocus() && !document.hidden;
+  let on = false;
+  try { on = localStorage.getItem(NOTIFY_KEY) === 'on'; } catch {}
+  if (focused || !on || store?.offlineView) return;
+  systemNotification(invite.who + ' invites you to ' + invite.room, invite.channel_id, 'noise:invite:' + invite.invite_id, { silent: played });
+}
+// Its click shows Noise on that conversation.
+window.addEventListener('noise-desktop-notification', (e) => openNotified(e.detail?.channelId));
 // Noise for Windows asks once, after the first sign-in, whether to show
 // notifications (rc.3 F-10). They stay off until chosen: a notification
 // names the conversation (and a DM's sender) on screen, so it is opt-in.
@@ -2066,16 +2105,200 @@ window.addEventListener('noise:desktop-notifications', (e) => {
   try { localStorage.setItem(NOTIFY_KEY, on ? 'on' : 'off'); } catch {}
   if (on && typeof Notification === 'function' && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
 });
-// Rail: direct messages. Opens the newest unread DM, else the newest DM, else
-// the members list (pick someone, then Message).
-$('rail-dms').onclick = () => {
+// ------------------------------------------------ direct messages inbox
+// Option A: the rail's Noise mark swaps the channel list for this server's
+// conversations. The chat on screen, the call panel and the me strip stay;
+// on a phone the inbox is the channel drawer. Opening a DM anywhere (a
+// notification, the palette, a profile's Message) shows the inbox; opening
+// a channel, or this server's rail tile, goes back to the channels.
+// Other servers are listed by name only: their conversations stay on their
+// own origin (window.NoiseShell.otherServers, openServerInbox).
+const sidebarRows = (selector = 'button[data-id]') => [...$('channels').querySelectorAll(selector), ...$('inbox-list').querySelectorAll(selector)];
+const sidebarRow = (id) => sidebarRows('button[data-id="' + id + '"]')[0] || null;
+function syncInboxMode() {
+  const open = inboxOpen && !!store;
+  $('inbox').hidden = !open;
+  $('navigation').classList.toggle('is-inbox', open);
+  $('navigation').setAttribute('aria-label', open ? 'Direct messages' : 'Channels');
+  if (open) { document.body.dataset.inbox = 'open'; $('rail-dms').setAttribute('aria-current', 'page'); }
+  else { delete document.body.dataset.inbox; $('rail-dms').removeAttribute('aria-current'); }
+  const localTile = $('server-list').querySelector('[data-local-server]');
+  if (open) localTile?.removeAttribute('aria-current');
+  else localTile?.setAttribute('aria-current', 'page');
+  // Expanded while the inbox shows: open, and its drawer open where the
+  // channel list is a drawer.
+  $('rail-dms').setAttribute('aria-expanded', String(open && (!navIsDrawer() || document.body.dataset.navOpen === 'true')));
+  $('nav-toggle').setAttribute('aria-label', open ? 'Show direct messages' : 'Show channels');
+  $('nav-toggle').title = open ? 'Show direct messages' : 'Show channels';
+}
+// `focus`: move focus into the inbox (keyboard openings). `drawer`: where
+// the channel list is a drawer (phone, narrow), open it (the rail's mark).
+function openInbox({ focus = false, drawer = false } = {}) {
   if (!store) return;
-  const target = dmList.find((d) => channelUnread(d).bold) || dmList[0];
-  if (target) { selectChannel(target); setDrawer(); return; }
+  const was = inboxOpen;
+  inboxOpen = true;
+  syncInboxMode();
+  renderInbox();
+  if (drawer && navIsDrawer() && document.body.dataset.navOpen !== 'true') setDrawer('nav');
+  else if (focus && !navIsDrawer()) inboxFocusTarget()?.focus({ preventScroll: true });
+  if (!was) publishUnread();
+}
+// `back`: the server tile's way back, which also leaves an open DM for the
+// last channel shown on this server.
+function closeInbox({ back = false } = {}) {
+  if (!inboxOpen) return;
+  const hadFocus = $('inbox').contains(document.activeElement);
+  inboxOpen = false;
+  inboxQuery = $('inbox-find').value = '';
+  syncInboxMode();
+  renderInbox();
+  if (back && channel?.isDm) {
+    const known = [...(settings?.channels || [])].find((c) => c.channel_id === lastServerChannel && c.accessible);
+    const fallback = known || (settings?.channels || []).find((c) => c.accessible && c.kind === 'text');
+    if (fallback) selectChannel(fallback);
+  }
+  if (hadFocus) (sidebarRow(channel?.channel_id) || $('jump')).focus({ preventScroll: true });
+}
+function inboxFocusTarget() {
+  const rows = [...$('inbox-list').querySelectorAll('button')].filter((b) => b.checkVisibility?.() ?? true);
+  return $('inbox-list').querySelector('button[aria-current=page]') || rows[0] || $('inbox-find');
+}
+// Pick someone in Members, then Message (also the empty inbox's way in).
+function startConversation() {
+  if (!store) return;
   if (isNarrowRoster()) setDrawer('people');
   else { rosterOpenDesktop = true; syncRosterVisibility(); }
   status('Pick someone in Members, then choose Message.');
+}
+function inboxRow(c, serverLabel) {
+  const button = element('button', '', 'inbox-row dm-channel');
+  button.type = 'button';
+  button.dataset.id = c.channel_id;
+  const text = element('span', '', 'inbox-text');
+  text.append(element('span', c.name, 'channel-name'), element('span', crossDm.inboxContext(c, serverLabel), 'inbox-context'));
+  button.append(settings.badge('member', profiles.get(c.peer_id) || { member_id: c.peer_id, display_name: c.name, avatar_hash: c.peer_avatar_hash }, c.name), text);
+  const when = inboxAgo(c.last_activity_ms);
+  if (when) {
+    const stamp = element('span', when, 'inbox-when tabular');
+    stamp.setAttribute('aria-hidden', 'true');
+    stamp.title = new Date(c.last_activity_ms).toLocaleString();
+    button.append(stamp);
+  }
+  button.append(element('span', '', 'current-mark'));
+  button.dataset.ctl = 'chan:' + c.channel_id;
+  button.setAttribute('aria-haspopup', 'menu');
+  button.setAttribute('aria-expanded', 'false');
+  if (c.channel_id === channel?.channel_id) button.setAttribute('aria-current', 'page');
+  button.addEventListener('contextmenu', (e) => { e.preventDefault(); openNotifyMenu(c, button, e); });
+  button.onclick = () => { selectChannel(c); setDrawer(); };
+  return button;
+}
+function serverRow(server) {
+  const button = element('button', '', 'inbox-row inbox-server');
+  button.type = 'button';
+  button.dataset.origin = server.origin;
+  const mark = element('span', serverInitials(server.name), 'server-initials');
+  mark.setAttribute('aria-hidden', 'true');
+  const text = element('span', '', 'inbox-text');
+  const unread = Number.isSafeInteger(server.dms) && server.dms > 0;
+  text.append(element('span', server.name, 'channel-name'),
+    element('span', unread ? (server.dms === 1 ? '1 unread conversation' : badgeCount(server.dms) + ' unread conversations') : 'Open its direct messages', 'inbox-context'));
+  button.append(mark, text);
+  if (unread) {
+    const badge = element('span', badgeCount(server.dms), 'badge channel-badge tabular');
+    badge.setAttribute('aria-hidden', 'true');
+    button.append(badge);
+    button.classList.add('has-unread');
+  }
+  button.title = 'Open ' + server.name;
+  button.onclick = () => window.NoiseShell?.openServerInbox?.(server.origin);
+  return button;
+}
+// Draws the inbox list; unread marks are painted in place (paintUnread).
+// Unchanged, the rows stay as they are (focus and hover survive refreshes).
+function renderInbox() {
+  const list = $('inbox-list');
+  if (!store || !settings) {
+    inboxSignature = '';
+    list.replaceChildren();
+    return;
+  }
+  const here = serverName();
+  const entries = inboxEntries(dmList, inboxQuery);
+  const others = sessionLocked ? [] : (window.NoiseShell?.otherServers?.() || [])
+    .filter((s) => !inboxQuery || s.name.toLocaleLowerCase().includes(inboxQuery.trim().toLocaleLowerCase()));
+  const peers = entries.map((c) => { const p = profiles.get(c.peer_id); return [c.peer_id, p?.display_name, p?.avatar_hash]; });
+  // Times move on: a list showing them is redrawn once a minute at most.
+  const minute = entries.some((c) => Number.isSafeInteger(c.last_activity_ms)) ? Math.floor(Date.now() / 60_000) : 0;
+  const signature = JSON.stringify([here, inboxQuery, entries, peers, others, minute, sessionLocked, crossDm.signature()]);
+  if (signature === inboxSignature && list.childElementCount) { paintUnread(); return; }
+  inboxSignature = signature;
+  const focusedId = document.activeElement?.closest?.('#inbox-list button')?.dataset.id;
+  const focusedOrigin = document.activeElement?.closest?.('#inbox-list button')?.dataset.origin;
+  const groups = [];
+  const recent = element('section', '', 'channel-section inbox-section');
+  recent.setAttribute('aria-labelledby', 'inbox-recent');
+  const heading = element('h3', 'Recent', 'sec');
+  heading.id = 'inbox-recent';
+  recent.append(heading);
+  if (entries.length) for (const c of entries) recent.append(inboxRow(c, here));
+  else if (inboxQuery.trim()) recent.append(element('p', 'No conversations match “' + inboxQuery.trim() + '”.', 'inbox-empty'));
+  else {
+    const empty = element('div', '', 'inbox-empty');
+    const start = element('button', 'Find someone to message', 'chrome-btn');
+    start.type = 'button';
+    start.onclick = startConversation;
+    empty.append(element('p', 'No direct messages on ' + here + ' yet.'), start);
+    recent.append(empty);
+  }
+  groups.push(recent);
+  if (others.length) {
+    const section = element('section', '', 'channel-section inbox-section');
+    section.setAttribute('aria-labelledby', 'inbox-others');
+    const title = element('h3', 'Other servers', 'sec');
+    title.id = 'inbox-others';
+    section.append(title, ...others.map(serverRow));
+    groups.push(section);
+  }
+  list.replaceChildren(...groups);
+  if (focusedId) list.querySelector('button[data-id="' + focusedId + '"]')?.focus({ preventScroll: true });
+  else if (focusedOrigin) [...list.querySelectorAll('button[data-origin]')].find((b) => b.dataset.origin === focusedOrigin)?.focus({ preventScroll: true });
+  paintUnread();
+}
+$('rail-dms').onclick = () => {
+  if (!store) return;
+  if (inboxOpen) {
+    if (navIsDrawer() && document.body.dataset.navOpen !== 'true') { setDrawer('nav'); return; }
+    closeInbox();
+    return;
+  }
+  openInbox({ drawer: true });
 };
+$('inbox-close').onclick = () => setDrawer();
+$('inbox-new').onclick = startConversation;
+$('inbox-find').addEventListener('input', () => { inboxQuery = $('inbox-find').value; renderInbox(); });
+$('inbox-find').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && $('inbox-find').value) { e.preventDefault(); e.stopPropagation(); $('inbox-find').value = inboxQuery = ''; renderInbox(); return; }
+  if (e.key === 'ArrowDown' || (e.key === 'Enter' && inboxQuery.trim())) {
+    const first = $('inbox-list').querySelector('button');
+    if (!first) return;
+    e.preventDefault();
+    if (e.key === 'Enter') first.click(); else first.focus();
+  }
+});
+// Up and down through the inbox rows, as a list.
+$('inbox-list').addEventListener('keydown', (e) => {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key) || e.altKey || e.ctrlKey || e.metaKey) return;
+  const rows = [...$('inbox-list').querySelectorAll('button')];
+  const at = rows.indexOf(document.activeElement);
+  if (at < 0) return;
+  e.preventDefault();
+  if (e.key === 'ArrowUp' && at === 0) { $('inbox-find').focus(); return; }
+  const next = e.key === 'Home' ? 0 : e.key === 'End' ? rows.length - 1 : Math.max(0, Math.min(rows.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)));
+  rows[next]?.focus();
+});
+window.addEventListener('noise:inbox-close', () => closeInbox({ back: true }));
+window.addEventListener('noise:servers', () => { if (store) renderInbox(); });
 // Me strip: mute and deafen, in or out of a call.
 $('me-mute').onclick = () => { media?.toggleSelfMute(); syncWorkspaceChrome(); };
 $('me-deafen').onclick = () => { media?.toggleDeafen(); syncWorkspaceChrome(); };
@@ -2344,7 +2567,32 @@ function syncLiveTags() {
 }
 // ------------------------------------------------------------ permissions drive the UI (rc.4)
 // Why this member may not post in the open channel (null: they may).
+// Linked direct messages across servers (cross-dm.mjs, W113–W114): the
+// home conversation, read-only earlier conversations and your Noise ID.
+const crossDm = createCrossDm({
+  $, element,
+  host: (cmd) => store.host('cross_dm', cmd),
+  me: () => settings?.me,
+  features: () => store?.who?.reply?.features,
+  serverName: () => serverName(),
+  status: (text) => status(text),
+  locked: () => !store || sessionLocked,
+  // A route or link changed: the composer's say, the inbox and an open card.
+  changed: () => {
+    if (channel?.isDm && !!sendBlocked(channel) !== ($('compose-form').dataset.blocked === 'true')) { composerPlaceholder(); renderFeed().catch(() => {}); }
+    renderInbox();
+  },
+  select: (id) => {
+    const dm = dmList.find((d) => d.channel_id === id);
+    if (!dm) return false;
+    selectChannel(dm);
+    setDrawer();
+    return true;
+  },
+  openInbox: () => openInbox({ drawer: true }),
+});
 function sendBlocked(c = channel) {
+  if (c?.isDm) return crossDm.sendBlocked(c);
   if (!c || c.isDm || c.peer_id != null || !mgmt?.state.loaded) return null;
   return mgmt.canIn(c.channel_id, 'send_messages') ? null : 'You can’t send messages in this channel';
 }
@@ -2584,9 +2832,10 @@ function drawStatusline() {
   const call = media?.call?.connected ? media.call : null;
   const watching = !!media?.watching?.size;
   const detailed = channel?.kind === 'voice' && (!!call || watching);
-  // Polled only while someone can see the line: a hidden tab or Appearance →
-  // Statusline off asks the connection for nothing.
-  const wantStats = !!(call || watching) && !document.hidden && document.body.dataset.statusline !== 'off';
+  // Connection details can also open from the call controls or the palette
+  // while the optional statusline is off. Share one poller between both.
+  const wantStats = !!(call || watching) && !document.hidden &&
+    (document.body.dataset.statusline !== 'off' || media.connectionPop?.matches(':popover-open'));
   if (wantStats && !statusTimer) {
     statusTimer = setInterval(pollStatusline, 2000);
     pollStatusline();
@@ -2647,6 +2896,9 @@ $('sl-call').onclick = () => {
 };
 window.addEventListener('noise:connection', e => { if (detailsOpen()) { e.preventDefault(); media.openConnection(); } });
 window.addEventListener('noise:statusline', () => drawStatusline());
+document.addEventListener('toggle', e => {
+  if (e.target === media?.connectionPop) drawStatusline();
+}, true);
 document.addEventListener('visibilitychange', () => drawStatusline());
 
 // Last rendered roster, so presence ticks and refreshes only rebuild
@@ -2926,7 +3178,7 @@ function openMemberCard(memberId, anchor, event, { refresh = false } = {}) {
 
   const rank = profile?.rank || online?.rank;
   const customRoles = Array.isArray(profile?.roles) ? profile.roles : [];
-  const sig = JSON.stringify([name, rank, customRoles, profile?.bio, profile?.joined_at, profile?.account, profile?.avatar_hash]);
+  const sig = JSON.stringify([name, rank, customRoles, profile?.bio, profile?.joined_at, profile?.account, profile?.avatar_hash, crossDm.memberSig(memberId)]);
   const activity = voiceInfo ? memberActivity(voiceInfo) : online ? 'Online' : 'Offline';
   const detail = voiceInfo?.serverMuted || profile?.server_muted ? 'Muted by a moderator'
     : voiceInfo?.isDeafened ? 'Deafened' : voiceInfo?.isListening ? 'Listening only · Mic off'
@@ -2995,6 +3247,8 @@ function openMemberCard(memberId, anchor, event, { refresh = false } = {}) {
     const meta = element('p', 'Member since ' + joinedDate.format(profile.joined_at * 1000), 'member-card-meta');
     sections.push(meta);
   }
+  const noiseId = isSelf ? null : crossDm.memberSection(memberId);
+  if (noiseId) sections.push(noiseId);
 
   if (refresh) {
     // Only the directory details changed. The controls may own focus,
@@ -5301,7 +5555,7 @@ const myName = () => settings?.me?.display_name || '';
 const memberNames = () => [...new Set([...members.values(), myName()].filter(Boolean))];
 const roomName = (id, fallback) => settings?.channels?.find((c) => c.channel_id === id)?.name || fallback || 'a voice room';
 function interactionCue(kind) {
-  if (!sessionLocked) media?.cue(kind);
+  return !sessionLocked && !!media?.cue(kind);
 }
 
 // Copy to the clipboard and say so on the control that asked.
@@ -5504,7 +5758,7 @@ function rememberReadStates() {
 // the sidebar.
 function paintUnread() {
   const known = new Map([...(settings?.channels || []), ...dmList].map((c) => [c.channel_id, c]));
-  for (const button of $('channels').querySelectorAll('button[data-id]')) {
+  for (const button of sidebarRows()) {
     const c = known.get(Number(button.dataset.id));
     if (!c) continue;
     const view = channelUnread(c);
@@ -6048,7 +6302,7 @@ async function openMessageContext(seq, opener) {
   }
   if (ask !== contextAsk || current !== store || channel?.channel_id !== c || sessionLocked) return;
   if (pending.gone.has(seq)) { status('That message was removed while it was loading.'); return; }
-  const rows = (Array.isArray(reply?.messages) ? reply.messages : []).filter((m) => Number.isSafeInteger(m?.seq) && !pending.gone.has(m.seq) && !isThreadReply(m) && !quietRow(m)).sort((a, b) => a.seq - b.seq);
+  const rows = (Array.isArray(reply?.messages) ? reply.messages : []).filter((m) => Number.isSafeInteger(m?.seq) && !pending.gone.has(m.seq) && !isThreadReply(m) && (m.seq === seq || !quietRow(m))).sort((a, b) => a.seq - b.seq);
   if (!rows.some((m) => m.seq === seq)) { status('Couldn’t load that message. The server returned an incomplete response.'); return; }
   status('');
   const dialog = $('context-dialog'), list = $('context-list');
@@ -6761,7 +7015,7 @@ const recovering = new Set(), recoveryErrors = new Map(), expandedFiles = new Se
 function canRecover(item) {
   const destination = channelById(item.c);
   return item.state !== 'failed_access' && item.state !== 'pending' &&
-    !/^(not_found|conflict:thread_root_gone|forbidden)(:|$)/.test(item.reason || '') &&
+    !/^(not_found|conflict:thread_root_gone|conflict:dm_redirected|forbidden)(:|$)/.test(item.reason || '') &&
     !!destination && !sendBlocked(destination);
 }
 function updateRecovery(id) {
@@ -6838,6 +7092,7 @@ function outboxActions(item, current, review = false) {
 function failureText(item) {
   if (item.reason === 'conflict:thread_root_gone:expired') return 'the thread’s first message expired';
   if (item.reason === 'conflict:thread_root_gone') return 'the thread’s first message was deleted';
+  if (item.reason === 'conflict:dm_redirected') return 'new messages now go to your home conversation';
   return FAILURE_REASON[String(item.reason || '').split(':')[0]] || 'the host did not accept it';
 }
 function outboxStatus(item, current) {
@@ -7033,7 +7288,33 @@ const fileKey = (file, item = null) => item ? 'o:' + item.id + ':' + file.id : '
 // a line of their own when the chat is too narrow for both.
 // Joins and leaves in a voice room's chat are not shown (owner feedback
 // rc.8): the host no longer writes them, and an older host's stay hidden.
-const quietRow = (m) => m.kind === 'voice_join' || m.kind === 'voice_leave';
+// Go-live and "was live" rows are hidden too unless Settings › Appearance ›
+// Stream activity in chat is on (rc.11, this device). Messages always show;
+// a hidden row is read with the rest and never carries the NEW divider.
+const LIVE_ROWS_KEY = 'noise.chat.stream-activity.v1';
+let liveRowsShown = false;
+try { liveRowsShown = localStorage.getItem(LIVE_ROWS_KEY) === 'on'; } catch {}
+const streamRow = (m) => m.kind === 'live' || m.kind === 'stream_end';
+const quietRow = (m) => m.kind === 'voice_join' || m.kind === 'voice_leave' || (!liveRowsShown && streamRow(m));
+{
+  const box = $('chat-live-rows');
+  const apply = (on) => {
+    if (on === liveRowsShown) return;
+    liveRowsShown = on;
+    if (box) box.checked = on;
+    if (store && channelSupportsChat(channel)) renderFeed({ reuse: true }).catch(() => {});
+  };
+  if (box) {
+    box.checked = liveRowsShown;
+    box.addEventListener('change', () => {
+      try { localStorage.setItem(LIVE_ROWS_KEY, box.checked ? 'on' : 'off'); } catch {}
+      apply(box.checked);
+      settings?.toast('Stream activity in chat: ' + (box.checked ? 'On' : 'Off'));
+    });
+  }
+  // Another tab of this server changed it.
+  window.addEventListener('storage', (e) => { if (e.key === LIVE_ROWS_KEY || e.key === null) apply(e.newValue === 'on'); });
+}
 function eventIdentity(ev) {
   return ev?.generation != null && ev?.track != null ? { track: Number(ev.track), generation: Number(ev.generation) } : null;
 }
@@ -9409,6 +9690,7 @@ function selectChannel(next) {
   if ($('context-dialog').channelId != null && $('context-dialog').channelId !== next?.channel_id) closeMessageContext();
   for (const id of ['threads-menu', 'pins-menu']) closeListMenu(id);
   channel = next;
+  crossDm.show(next);
   if (next) palette?.visit(next.channel_id);
   // Remembered for the next start's sync order; synced now if the
   // background has not reached it yet (rc.3 PERF-04).
@@ -9432,7 +9714,11 @@ function selectChannel(next) {
   media.selectRoom(voice ? next.channel_id : null);
   $('message').value = drafts.get(next?.channel_id) || '';
   composerPlaceholder();
-  for (const button of $('channels').querySelectorAll('button[data-id]')) {
+  // The sidebar follows: a DM shows the inbox, a channel the channel list.
+  if (next && !next.isDm) lastServerChannel = next.channel_id;
+  if (next?.isDm && !inboxOpen) openInbox();
+  else if (next && !next.isDm && inboxOpen) closeInbox();
+  for (const button of sidebarRows()) {
     const id = Number(button.dataset.id);
     if (id === next?.channel_id) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
@@ -9585,6 +9871,7 @@ async function runEventLoop(current, ctrl) {
         if (!ev || typeof ev !== 'object') continue;
         if (ev.kind === 'chat' && typeof ev.channel_id === 'number') {
           chatChannels.add(ev.channel_id);
+          crossDm.chat(ev.channel_id);
         } else if (ev.kind === 'presence' && ev.preview === true && typeof ev.channel_id === 'number' && media?.rooms.has(ev.channel_id)) {
           // A room preview change (speaking, mute, stills, viewers): that
           // room's presence only, not a workspace refresh (WP7).
@@ -9621,6 +9908,8 @@ async function runEventLoop(current, ctrl) {
           const ttlMs = Number.isFinite(ev.ttl_ms) && ev.ttl_ms > 0 ? Math.min(ev.ttl_ms, TYPING_MAX_TTL_MS) : TYPING_TTL_MS;
           map.set(ev.member_id, Date.now() + ttlMs);
           renderTypingBar();
+        } else if (ev.kind === 'dm_route') {
+          crossDm.event(ev);
         } else if (ev.kind === 'superseded' && ev.member_id === settings?.me?.member_id) {
           refreshOnline(current, null, true);
         }
@@ -9852,7 +10141,6 @@ async function refreshOnce(current, scope = 'all') {
           showEmpty: true,
           section_id: s.section_id,
         })),
-        ...(dmList.length ? [{ name: 'Direct Messages', entries: dmList, showEmpty: false, dm: true }] : []),
       ];
       // Fetch every room's presence first: when nothing the sidebar shows has
       // changed, the existing #channels DOM is kept as-is so hover states and
@@ -10110,6 +10398,7 @@ async function refreshOnce(current, scope = 'all') {
         else if (focusedId) document.getElementById(focusedId)?.querySelector('[data-action="' + focused.dataset.action + '"]')?.focus({preventScroll:true});
         else if (focused?.dataset.id) $('channels').querySelector('[data-id="' + focused.dataset.id + '"]')?.focus({preventScroll:true});
       }
+      renderInbox();
       paintUnread();
       mgmt?.syncVoiceInviteMarks?.();
       const allSelectable = [...accessible, ...dmList];
@@ -10127,7 +10416,7 @@ async function refreshOnce(current, scope = 'all') {
       else {
         channel = selected;
         $('channel-name').textContent = selected.name;
-        $('channels').querySelector('[data-id="' + selected.channel_id + '"]')?.setAttribute('aria-current','page');
+        sidebarRow(selected.channel_id)?.setAttribute('aria-current','page');
       }
       paintUnread();
       mgmt?.syncVoiceInviteMarks?.();
@@ -10141,6 +10430,8 @@ async function refreshOnce(current, scope = 'all') {
       if (current !== store) return;
       await renderFeed();
       if (pendingLink) followLink();
+      if (pendingInbox && current === store) { pendingInbox = false; openInbox({ drawer: true }); }
+      if (current === store) crossDm.load();
       // A notice shown while this refresh ran (an invite check, an
       // upload limit) stays; the sync time waits for the next refresh.
       markSynced(partial);
@@ -10212,6 +10503,7 @@ async function connect(
   if (guest) rememberJoinedGuest(guest);
   voiceStatusKnown = false;
   store = current;
+  current.onDmRedirected = (channelId, err) => { if (store === current) crossDm.sendRefused(channelId, err); };
   renderUpdate();
   scopeFavorites(current.p);
   media = new RoomMedia(current, who.member_id, $('room-media'), (e) => handleError(e, current));
@@ -10239,7 +10531,7 @@ async function connect(
   media.recentInRoom = (id) => recentInRoom(id);
   // rc.4: roles, permissions, moderation, voice invites, channel management.
   mgmt = createManagement({
-    onVoiceInvite: () => { if (!remoteVoice) interactionCue('invite'); },
+    onVoiceInvite: (invite) => notifyVoiceInvite(invite),
     onVoiceInviteSent: () => interactionCue('sent'),
     store: () => (store === current ? current : null),
     me: () => settings?.me,
@@ -11779,7 +12071,7 @@ window.addEventListener('noise:refresh', () => refresh());
 function sidebarPlaces({ collapsed = true } = {}) {
   const known = new Map([...(settings?.channels || []), ...dmList].map((c) => [c.channel_id, c]));
   const out = [], seen = new Set();
-  for (const button of $('channels').querySelectorAll('button[data-id]')) {
+  for (const button of sidebarRows()) {
     const c = known.get(Number(button.dataset.id));
     if (!c || seen.has(c.channel_id)) continue;
     if (!collapsed && button.closest('.is-collapsed') && c.channel_id !== channel?.channel_id) continue;
@@ -11885,7 +12177,7 @@ function placeActions(item) {
       add({ id: 'watch:' + w.memberId, ...actionLabel('Watch ', w.name + '’s', ' stream'), icon: 'eye', slash: '/watch', run: () => watchStream(w.roomId, w.memberId, w.ident) });
   } else add({ id: 'open', ...actionLabel('Open ', name), icon: item.type === 'dm' ? 'at' : 'hash', run: () => paletteActivate(item) });
   if (readStates.has(c.channel_id) && !sessionLocked) {
-    const row = $('channels').querySelector('button[data-id="' + c.channel_id + '"]');
+    const row = sidebarRow(c.channel_id);
     add({ id: 'notify', ...actionLabel('Notification settings for ', name), icon: 'bell', run: () => openNotifyMenu(c, row?.checkVisibility() ? row : $('head-notifications').checkVisibility() ? $('head-notifications') : $('head-more')) });
   }
   return out;
@@ -11907,9 +12199,9 @@ function paletteActivate(item) {
 // Alt ↑ / ↓ and Alt Shift ↓: through the sidebar's order (collapsed
 // sections skipped). A voice room is shown, never joined.
 function goPlace(c) {
-  const focusedRow = document.activeElement?.closest?.('#channels');
+  const focusedRow = document.activeElement?.closest?.('#channels, #inbox-list');
   selectChannel(c);
-  if (focusedRow) $('channels').querySelector('button[data-id="' + c.channel_id + '"]')?.focus({ preventScroll: true });
+  if (focusedRow) sidebarRow(c.channel_id)?.focus({ preventScroll: true });
 }
 function stepChannel(dir) {
   const list = sidebarPlaces({ collapsed: false }).map((p) => p.c);
@@ -12224,6 +12516,22 @@ setUpdateGuard(updateIdle, async () => {
 loginScreen();
 function readInviteFromLocation() {
   if (!location.hash) return;
+  // Another server's inbox row opens this server with #dms (shell.js).
+  if (location.hash === '#dms') {
+    history.replaceState(null, '', location.pathname);
+    if (store) openInbox({ drawer: true });
+    else pendingInbox = true;
+    return undefined;
+  }
+  // An earlier conversation's Open home (cross-dm.mjs): shown only once
+  // this server confirms its key, and that conversation and agreement are home here.
+  const home = /^#dm-home=([0-9a-f]{64})\.(\d{1,15})\.([0-9a-f]{64})$/.exec(location.hash);
+  if (home) {
+    history.replaceState(null, '', location.pathname);
+    crossDm.arrive(home[1], Number(home[2]), home[3]);
+    if (store) crossDm.load({ force: true });
+    return undefined;
+  }
   const own = parseClientLink(location.hash);
   if (own) {
     history.replaceState(null, '', location.pathname);

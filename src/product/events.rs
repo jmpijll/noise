@@ -77,9 +77,18 @@ pub(crate) enum ServerEvent {
         target_id: i64,
         inviter_id: i64,
     },
+    /// Cross-server DM route or proposal state changed; delivered only to the
+    /// two active participants of DM `channel_id`.
+    DmRoute { channel_id: i64 },
 }
 
 pub(super) const EVENT_RING_CAPACITY: usize = 1024;
+
+/// Initial cursor of a fresh bus (before any event has been emitted). Starts
+/// at 1 rather than 0 so `since: 0` (first-request bootstrap) always hands out
+/// a non-zero cursor and subsequent `events.wait` calls park cleanly instead
+/// of hot-looping after startup or restart.
+pub(super) const INITIAL_EVENT_SEQ: u64 = 1;
 
 /// The host's event stream: a bounded ring of the latest events and a
 /// `watch` of the newest seq. Events are published once into the ring
@@ -121,9 +130,9 @@ pub(super) enum Probe {
 impl EventBus {
     pub(super) fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
-        let (tx, _) = tokio::sync::watch::channel(0);
+        let (tx, _) = tokio::sync::watch::channel(INITIAL_EVENT_SEQ);
         Self {
-            seq: AtomicU64::new(0),
+            seq: AtomicU64::new(INITIAL_EVENT_SEQ),
             capacity,
             ring: Mutex::new(VecDeque::with_capacity(capacity)),
             tx,
@@ -169,7 +178,7 @@ impl EventBus {
     /// one right after it was already evicted. Seqs are contiguous, so this
     /// is arithmetic on the oldest seq, not a scan.
     pub(super) fn locate(ring: &VecDeque<BusEvent>, latest: u64, after: u64) -> Option<usize> {
-        let oldest = ring.front().map_or(latest + 1, |(seq, _)| *seq);
+        let oldest = ring.front().map_or(latest.saturating_add(1), |(seq, _)| *seq);
         if after > 0 && after < latest && oldest > after + 1 {
             return None;
         }
@@ -177,16 +186,23 @@ impl EventBus {
         Some(skip.min(ring.len()))
     }
 
-    /// What a reader at `after` (a cursor this bus gave out) has missed. A
-    /// gap when the next event it needs was already evicted: the reader
-    /// must resync rather than skip ahead.
-    pub(super) fn replay(&self, after: u64) -> Replay {
+    /// What a reader at `after` (a cursor this bus gave out) has missed,
+    /// paired with the bus head `seq` observed under the same ring lock. A gap
+    /// when the next event it needs was already evicted: the reader must
+    /// resync rather than skip ahead.
+    pub(super) fn replay_with_head(&self, after: u64) -> (u64, Replay) {
         let ring = self.ring.lock().unwrap();
         let latest = self.seq.load(Ordering::Relaxed);
-        match Self::locate(&ring, latest, after) {
+        let replay = match Self::locate(&ring, latest, after) {
             None => Replay::Gap,
             Some(skip) => Replay::Events(ring.range(skip..).cloned().collect()),
-        }
+        };
+        (latest, replay)
+    }
+
+    /// What a reader at `after` (a cursor this bus gave out) has missed.
+    pub(super) fn replay(&self, after: u64) -> Replay {
+        self.replay_with_head(after).1
     }
 
     /// For a waiter that judged every event up to `after`: a gap, whether
@@ -217,6 +233,7 @@ impl ServerEvent {
             | ServerEvent::Presence { .. }
             | ServerEvent::Soundboard { .. }
             | ServerEvent::Typing { .. }
+            | ServerEvent::DmRoute { .. }
             | ServerEvent::Channels
             | ServerEvent::Members => true,
             ServerEvent::Read { member_id, .. }
@@ -474,7 +491,8 @@ pub(super) fn event_channel(event: &ServerEvent) -> Option<i64> {
         | ServerEvent::Soundboard { channel_id, .. }
         | ServerEvent::Typing { channel_id, .. }
         | ServerEvent::Read { channel_id, .. }
-        | ServerEvent::VoiceInvite { channel_id, .. } => Some(*channel_id),
+        | ServerEvent::VoiceInvite { channel_id, .. }
+        | ServerEvent::DmRoute { channel_id } => Some(*channel_id),
         _ => None,
     }
 }

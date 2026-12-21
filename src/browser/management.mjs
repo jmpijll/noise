@@ -290,7 +290,7 @@ export function createManagement(ctx) {
     rolesView.request++;
     rolesView.edits.clear();
     $('role-save-error')?.replaceChildren();
-    Object.assign(rolesView, { root: null, selected: null, error: '', list: [], creating: '' });
+    Object.assign(rolesView, { root: null, selected: null, error: '', list: [], creating: '', recipient: null });
     Object.assign(state, { loaded: false, isOwner: false, highest: 0, server: new Set(), channels: new Map(), sig: '' });
     rolesCache = null;
     for (const entry of [...inviteCards.values()]) entry.remove();
@@ -372,7 +372,7 @@ export function createManagement(ctx) {
   }
 
   // ------------------------------------------------ Settings › Roles & permissions
-  const rolesView = { root: null, selected: null, error: '', drag: null, request: 0, list: [], creating: '', edits: new Map() };
+  const rolesView = { root: null, selected: null, error: '', drag: null, request: 0, list: [], creating: '', recipient: null, edits: new Map() };
   async function renderRoles(root = rolesView.root, { fresh = true } = {}) {
     if (!root) return;
     rolesView.root = root;
@@ -396,6 +396,7 @@ export function createManagement(ctx) {
     const root = rolesView.root;
     const ordered = [...list].sort((a, b) => b.position - a.position || a.role_id - b.role_id);
     if (!ordered.some((r) => r.role_id === rolesView.selected)) rolesView.selected = ordered[0]?.role_id ?? null;
+    if (rolesView.recipient?.role !== rolesView.selected) rolesView.recipient = null;
     const focusedRole = document.activeElement?.closest?.('.role-row')?.dataset.roleId;
     const dialog = $('mgmt-dialog');
     const returnCtl = dialog?.open && root.contains(dialog.opener) ? dialog.opener?.dataset.ctl : null;
@@ -754,6 +755,15 @@ export function createManagement(ctx) {
         if (r) { o.disabled = true; o.title = r; o.textContent += ' (' + (m.rank === 'owner' ? 'owner' : 'not below you') + ')'; }
         return o;
       }));
+      // A roster refresh can replace the select between the pick and Add.
+      // Never carry that choice to a different role or a newly ineligible person.
+      const previous = rolesView.recipient?.member;
+      if (previous && !block && [...pick.options].some(o => o.value === previous && !o.disabled)) {
+        pick.value = previous;
+      } else rolesView.recipient = null;
+      pick.onchange = () => {
+        rolesView.recipient = pick.value ? { role: role.role_id, member: pick.value } : null;
+      };
       const give = button('Add', 'btn', async () => {
         const id = Number(pick.value);
         if (!id) { setRolesError('Choose a member to add.'); pick.focus(); return; }
@@ -1462,10 +1472,10 @@ export function createManagement(ctx) {
     inviteCards.set(ev.invite_id, { card, remove, channel: ev.channel_id, expires });
     syncVoiceInviteMarks();
     stack.prepend(card);
-    if (!ev.offline) ctx.onVoiceInvite?.();
+    if (!ev.offline) ctx.onVoiceInvite?.({ invite_id: ev.invite_id, channel_id: ev.channel_id, inviter_id: ev.inviter_id, who, room });
     tick();
     ctx.announce?.(who + ' invites you to ' + room + '. Join or dismiss in the card at the bottom right.');
-    // The DM already follows the reader's desktop notification preferences.
+    // The invite itself rings and notifies (app.mjs notifyVoiceInvite); its DM row stays quiet.
   }
   // Joined the room another way: its invites go.
   function clearInvitesFor(channelId) {

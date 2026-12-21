@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noise · Portable identity</title>
+<link rel="stylesheet" href="../../../src/browser/tokens.css">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none}
+body{max-width:980px;margin:auto;padding:16px;background:var(--bg1);color:var(--fg);font:15px/1.5 system-ui}
+a,em{color:var(--amber)}
+article{margin-block:36px}
+img{display:block;max-width:100%;margin:12px auto}
+section{display:grid;grid-template-columns:1fr 1.05fr;gap:14px;align-items:center;margin-block:16px}
+p,small,footer{color:var(--fg2)}
+p{margin:4px 0}
+.mock{background:var(--bg2);border:1px solid var(--line2);border-radius:12px;padding:14px}
+.row{display:flex;align-items:center;gap:10px;padding-block:9px;border-top:1px solid var(--line2);flex-wrap:wrap}
+i{font-style:normal;display:grid;place-items:center;background:var(--bg4);border-radius:50%;width:32px;height:32px}
+small,strong{display:block}
+strong{margin-bottom:10px}
+em{font-style:normal;margin-left:auto}
+footer{padding:10px;border-radius:6px;background:var(--bg3)}
+button,select{background:var(--bg3);color:var(--fg);border:1px solid var(--line2);border-radius:8px;min-height:44px;font:inherit;padding-inline:12px}
+@media(max-width:600px){section{grid-template-columns:1fr}}
+</style>
+<body data-theme="dusk">
+<a href="../index.html#quickfire">All comparisons</a>
+<h1>Noise ID and conversations</h1>
+<p>These sample profiles use invented names and shortened IDs. Only the local app handles recovery. No real accounts are connected here.</p>
+<label>Theme <select onchange="document.body.dataset.theme=this.value"><option value="dusk">Dusk</option><option value="paper">Paper</option><option value="contrast">Contrast</option></select></label>
+<button type="button" aria-pressed="false" onclick="this.setAttribute('aria-pressed',String(this.getAttribute('aria-pressed')!=='true'));document.querySelectorAll('article section:nth-of-type(n+3)').forEach(el=>el.hidden=this.getAttribute('aria-pressed')==='true')">Hide unselected alternatives</button>
+<article id="W113"><h2>W113 · Two shared servers</h2>
+<section><div><b>Today · Separate histories</b><p>Two independent servers can both have someone called Mara. Names and local account numbers can match by accident.</p></div><div class="mock"><strong>After Hours · Direct messages</strong><div class="row"><i>M</i><div>Mara<small>After Hours</small></div><em>1 unread</em></div><footer>Switch servers to look for other messages.</footer></div></section>
+<section><div><b>A · Selected · Agree on one conversation</b><p>Both people link their accounts for this conversation and agree where new messages go. Past messages stay readable on each server. If the chosen server is offline, sending waits.</p></div><div class="mock"><strong>Direct messages</strong><div class="row"><i>M</i><div>Mara<small>After Hours · Linked with Studio</small></div><em>1 unread</em></div><footer>Open earlier messages on Studio ↗</footer></div></section>
+<section><div><b>B · Keep both conversations</b><p>Show the server on each row. Each history has its own unread count, and you choose where to write. No linking, but two places to check.</p></div><div class="mock"><strong>Direct messages</strong><div class="row"><i>M</i><div>Mara<small>After Hours</small></div><em>1 unread</em></div><div class="row"><i>M</i><div>Mara<small>Studio</small></div><em>2 unread</em></div><footer>Messages stay on the selected server.</footer></div></section>
+<section><div><b>C · Group the two histories</b><p>Link the two contacts on this device. Choose a server inside the conversation to see its messages and replies. More flexible, with an extra choice before sending.</p></div><div class="mock"><strong>Mara · Two conversations</strong><div class="row"><i>A</i><div>After Hours<small>Current conversation</small></div><em>1 unread</em></div><div class="row"><i>S</i><div>Studio<small>Switch conversation</small></div><em>2 unread</em></div><footer>Message Mara on After Hours…</footer></div></section>
+
+</article>
+<article id="W114"><h2>W114 · Noise ID visibility</h2>
+<section><div><b>Today · Server accounts</b><p>Names and sign-in stay local. A matching nickname proves nothing about who controls the other account.</p></div><div class="mock"><strong>Profile · After Hours</strong><div class="row"><i>M</i><div>Mara<small>Member of After Hours</small></div></div><footer>Studio knows this person as M.</footer></div></section>
+
+<section><div><b>A · Selected · Share your Noise ID by choice</b><p>Noise creates an ID on your device at first setup. You choose which servers see it. People in a DM can compare IDs. Linked servers can recognise the same ID.</p></div><div class="mock"><strong>Profile · After Hours</strong><div class="row"><i>M</i><div>Mara<small>Nickname on After Hours</small></div></div><div class="row"><div>Noise ID · 9A7F…41C8<small>Visible to DM contacts here</small></div><em>Copy full ID</em></div><footer>Studio · M &nbsp; ✓ Same ID linked</footer></div></section>
+
+<section><div><b>B · Show your ID everywhere</b><p>One public ID follows you automatically. Easier to recognise friends, but anyone on both servers could connect your profiles, even under different names.</p></div><div class="mock"><strong>Profile · After Hours</strong><div class="row"><i>M</i><div>Mara<small>Nickname on After Hours</small></div></div><div class="row"><div>Noise ID · 9A7F…41C8<small>Visible to all members</small></div><em>Copy full ID</em></div><footer>Studio · M &nbsp; ✓ Same public ID</footer></div></section>
+
+<section><div><b>C · Separate ID per server</b><p>Different IDs make it harder for servers to connect profiles. To link DMs you and a friend exchange a private contact card. More setup for every friend.</p></div><div class="mock"><strong>Profile · After Hours</strong><div class="row"><i>M</i><div>Mara<small>Nickname on After Hours</small></div></div><div class="row"><div>Local ID · B28E…693A<small>Only on After Hours</small></div><em>Share card</em></div><footer>Studio · M &nbsp; · &nbsp; Pair privately</footer></div></section>
+
+</article>
+<article id="W115"><h2>W115 · Recovering a Noise ID</h2>
+
+<section><div><b>Today · Separate accounts</b><p>Server passwords get you back into individual accounts. No server can reset a portable ID that you own yourself.</p></div><div class="mock"><strong>Account · After Hours</strong><div class="row"><i>M</i><div>Mara<small>Signed in on this server</small></div></div><footer>Change password</footer></div></section>
+
+<section><div><b>A · Selected · Encrypted backup file</b><p>Save a file and protect it with a passphrase. Restore both on a new computer, even if the old one is gone. You must keep both safe.</p></div><div class="mock"><strong>Noise ID · 9A7F…41C8</strong><div class="row"><div>Back up your ID<small>Choose a passphrase</small></div><em>Save file</em></div><footer>Restore from a backup file…</footer></div></section>
+
+<section><div><b>B · Paper recovery code</b><p>Write down a long random code. It restores your ID without a file. Anyone who gets a copy can also use it.</p></div><div class="mock"><strong>Noise ID · 9A7F…41C8</strong><div class="row"><div>Recovery code<small>•••• – •••• – •••• – •••• …</small></div><em>Reveal</em></div><footer>Restore from a recovery code…</footer></div></section>
+
+<section><div><b>C · Keep it on this device</b><p>No backup to manage. If your device is lost, create a different ID and confirm it with each contact again.</p></div><div class="mock"><strong>Noise ID · 9A7F…41C8</strong><div class="row"><div>Only on this computer<small>No recovery copy</small></div></div><footer>On a replacement computer, create a new ID.</footer></div></section>
+
+
+</article>
+<article id="W118"><h2>W118 · When a contact can see an ID</h2>
+<section><div><b>A · Selected · After you both send a message</b><p>A stranger opening an empty DM learns nothing. Each person has to send a real message on that server first. Voice invites don’t count.</p></div><div class="mock"><strong>Profile · Mara</strong><div class="row"><i>M</i><div>Noise ID<small>Available once you’ve both messaged</small></div></div><footer>Start a conversation</footer></div></section>
+
+<section><div><b>B · Ask each contact</b><p>Share IDs only after both accept, without sending chat first. More control, with another request to manage on each server.</p></div><div class="mock"><strong>Profile · Mara</strong><div class="row"><i>M</i><div>Share Noise IDs?<small>Only for this conversation</small></div></div><footer>Decline &nbsp; &nbsp; &nbsp; Share IDs</footer></div></section>
+
+<section><div><b>C · As soon as a DM opens</b><p>Anyone allowed to start a conversation can see your ID immediately. This makes it possible to connect accounts without ever speaking.</p></div><div class="mock"><strong>Profile · Mara</strong><div class="row"><i>M</i><div>Noise ID · 9A7F…41C8<small>No messages yet</small></div><em>Copy full ID</em></div><footer>Compare IDs</footer></div></section>
+</article>
+<article>
+<h2>Windows launcher · Recovery on this PC</h2>
+<p>These Windows views show synthetic servers and IDs at 820 × 560. The backup contains only your identity key.</p>
+<details><summary>Before · RC17</summary><img src="workspace/launcher-before-servers.png" alt="Server list without Noise ID recovery"></details>
+<details open><summary>Selected · Local backup and restore</summary><img src="workspace/launcher-after-servers.png" alt="The Windows server list with an entry for Noise ID"></details>
+<details><summary>Save a backup</summary><img src="workspace/launcher-after-backup.png" alt="Passphrase and confirmation fields for an encrypted backup"></details>
+<details><summary>Restore a different ID</summary><img src="workspace/launcher-after-restore-replace.png" alt="Compare the two IDs and confirm replacement. Keep current ID has focus."></details>
+</article>
+<article>
+<h2>Using the same ID on two servers</h2>
+<p>These are synthetic conversations on two local test servers. Compare the same state on desktop and phone. Only the home accepts new messages while the agreement is active.</p>
+<details><summary>Before linking · Who can see this ID</summary>
+<img loading="lazy" src="workspace/w114-unlinked-web.png" alt="Before linking · Who can see this ID on desktop">
+<img loading="lazy" src="workspace/w114-unlinked-web-phone.png" alt="Before linking · Who can see this ID on phone"></details>
+<details><summary>Before both people have sent a message</summary>
+<img loading="lazy" src="workspace/w118-waiting.png" alt="Before both people have sent a message on desktop">
+<img loading="lazy" src="workspace/w118-waiting-phone.png" alt="Before both people have sent a message on phone"></details>
+<details><summary>Home · Read and reply</summary>
+<img loading="lazy" src="workspace/w113-home.png" alt="Home · Read and reply on desktop">
+<img loading="lazy" src="workspace/w113-home-phone.png" alt="Home · Read and reply on phone"></details>
+<details><summary>Earlier server · Read and open home</summary>
+<img loading="lazy" src="workspace/w113-earlier-open.png" alt="Earlier server · Read and open home on desktop">
+<img loading="lazy" src="workspace/w113-earlier-open-phone.png" alt="Earlier server · Read and open home on phone"></details>
+</article>
+</body></html>

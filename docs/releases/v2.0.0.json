@@ -1,0 +1,36 @@
+{
+  "label": "VERSION   /   2.0.0",
+  "headline": "Your server. Your calls. Your Noise.",
+  "cards": [
+    [
+      "GO LIVE",
+      "Change audio live",
+      "On Windows, switch app audio midstream, follow League back to the lobby and find more modded Minecraft games."
+    ],
+    [
+      "DIRECT MESSAGES",
+      "One inbox",
+      "Open the Noise mark for DMs. Agree on a shared server for new messages and keep both histories."
+    ],
+    [
+      "IDENTITY",
+      "Your Noise ID",
+      "Link servers by choice. Keep local nicknames and an encrypted ID backup."
+    ],
+    [
+      "VOICE",
+      "Hear the room",
+      "Pick from three cue styles. Get Windows alerts for invites and DMs."
+    ],
+    [
+      "WORKSPACE",
+      "One continuous theme",
+      "Colour flows across the workspace. Search messages, follow threads and hide stream activity in chat."
+    ],
+    [
+      "ON THE GO",
+      "Pick up the call",
+      "Remember a browser for seven days. Resume interrupted voice playback in the iPhone web app."
+    ]
+  ]
+}

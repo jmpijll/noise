@@ -16,6 +16,8 @@ pub mod config;
 pub mod game_follow;
 pub mod hotkeys;
 pub mod icon;
+pub mod identity_backup;
+pub mod identity_signer;
 pub mod log;
 mod native_share;
 mod native_watch;
@@ -36,7 +38,7 @@ use std::{
     borrow::Cow,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -111,6 +113,12 @@ const BRIDGE_JS: &str = r#"(function () {
     }
     return invoke(cmd, payload);
   }
+  function topOnly(cmd, payload) {
+    if (window !== window.top) {
+      return Promise.reject(new Error('Inactive server'));
+    }
+    return invoke(cmd, payload);
+  }
   window.__noiseDesktop = {
     platform: 'windows',
     gatewayRetry: true,
@@ -122,7 +130,7 @@ const BRIDGE_JS: &str = r#"(function () {
     stopNativeWatch: (opts) => invoke('stopNativeWatch', opts),
     startNativeShare: (opts) => invoke('startNativeShare', opts),
     stopNativeShare: (opts) => invoke('stopNativeShare', opts),
-    openSharePicker: () => gesture('openSharePicker', {}),
+    openSharePicker: (opts) => gesture('openSharePicker', opts || {}),
     listShareSources: (pickerId) => invoke('listShareSources', { pickerId }),
     selectShareSource: (pickerId, id) => gesture('selectShareSource', { pickerId, id }),
     closeSharePicker: (pickerId) => invoke('closeSharePicker', { pickerId }),
@@ -137,6 +145,12 @@ const BRIDGE_JS: &str = r#"(function () {
     saveSession: (session) => invoke('saveSession', { session: JSON.stringify(session || {}) }),
     loadSession: () => invoke('loadSession').then((s) => (s ? JSON.parse(s) : null)),
     clearSession: () => invoke('clearSession'),
+    // Trusted native Noise ID signer (focused current trusted server page only).
+    getIdentityStatus: (opts) => topOnly('getIdentityStatus', opts || {}),
+    signIdentityBind: (req) => gesture('signIdentityBind', req || {}, 'Link your Noise ID from a click'),
+    commitIdentityBinding: (proof) => topOnly('commitIdentityBinding', proof || {}),
+    signDmRoute: (req) => gesture('signDmRoute', req || {}, 'Confirm DM home from a click'),
+    clearIdentityBinding: () => topOnly('clearIdentityBinding', {}),
     openLauncher: () => invoke('openLauncher'),
     openServer: (url, name) => invoke('openServer', { url, name }),
     removeServer: (url) => invoke('removeServer', { url }),
@@ -194,6 +208,14 @@ const BRIDGE_JS: &str = r#"(function () {
       else entry.reject(new Error(typeof value === 'string' ? value : 'Desktop command failed'));
     },
   };
+  // Local encrypted Noise ID backup/restore is strictly launcher-only.
+  if (location.origin === 'http://noise.localhost' || location.origin === 'https://noise.localhost') {
+    window.__noiseDesktop.backupNoiseId = (passphrase) => gesture('backupNoiseId', { passphrase }, 'Back up from a click');
+    window.__noiseDesktop.chooseNoiseIdBackup = () => gesture('chooseNoiseIdBackup', {}, 'Choose a file from a click');
+    window.__noiseDesktop.restoreNoiseId = (opts) => topOnly('restoreNoiseId', opts || {});
+    window.__noiseDesktop.cancelNoiseIdRestore = (token) => topOnly('cancelNoiseIdRestore', { token });
+    window.__noiseDesktop.getLocalIdentity = () => topOnly('launcherIdentityInfo', {});
+  }
   // A blocking script dialog stops the page's script, and with it the
   // app's liveness check: the app hears when one opens and closes.
   for (const name of ['alert', 'confirm', 'prompt']) {
@@ -276,8 +298,8 @@ enum UserEvent {
     /// A WebView2 process failed; only browser / main-renderer failures clear
     /// remote speech (`WebViewFailureKind::clears_remote_speech`).
     WebViewProcessFailed { page: u64, kind: ducking::WebViewFailureKind },
-    /// A Noise notification was clicked (F-10).
-    NotificationClicked,
+    /// A Noise notification was clicked (F-10), carrying its per-notification target.
+    NotificationClicked(Option<notify::Target>),
     /// The WebView liveness check is due (`watchdog::TICK`); sent then.
     WatchdogTick(std::time::Instant),
     /// A spaced-out recovery reload of `page` is due (its number; a newer
@@ -383,8 +405,10 @@ pub fn run() {
         }
     };
 
+    notify::init_process_identity();
     updater::install::cleanup(&config::app_data_dir().join("updates"));
     let mut config = DesktopConfig::load();
+    args.retain(|a| a != notify::TOAST_ACTIVATED_ARG && !a.eq_ignore_ascii_case("-Embedding"));
     let cli_target = args.into_iter().find_map(|a| normalize_server_url(&a));
     if let Some((url, name)) = cli_target {
         config.upsert_server(url, Some(name));
@@ -496,10 +520,10 @@ pub fn run() {
         .ok()
         .and_then(|img| notify::create_icon(img, tray_menu).ok());
 
-    if let Some(tray) = &tray_icon {
+    {
         let proxy_note = proxy.clone();
-        notify::install(tray.window_handle() as isize, move || {
-            let _ = proxy_note.send_event(UserEvent::NotificationClicked);
+        notify::install(tray_icon.as_ref().map(|t| t.window_handle() as isize), move |target| {
+            let _ = proxy_note.send_event(UserEvent::NotificationClicked(target));
         });
     }
     {
@@ -593,9 +617,19 @@ pub fn run() {
                     drive(&window, &mut chrome, host_state::Event::Hidden);
                     if !shared_cfg.lock().unwrap().tray_notice_shown {
                         let status = tray_status(&pages.servers, streaming.active_share_title());
-                        if notify::show(tray.window_handle() as isize, "Noise is still running", &tray_notice(status)) {
-                            // Clicking this notice restores Noise, not a previous conversation.
-                            NOTIFY_TARGET.with(|t| t.borrow_mut().take());
+                        let notice = tray_notice(status);
+                        // Clicking this notice restores Noise without changing conversations,
+                        // and never clobbers pending DM/invite notification targets.
+                        let delivery = notify::show(
+                            Some(tray.window_handle() as isize),
+                            &notify::Request {
+                                title: "Noise is still running",
+                                body: &notice,
+                                silent: false,
+                                target: None,
+                            },
+                        );
+                        if delivery.delivered() {
                             let mut cfg = shared_cfg.lock().unwrap();
                             cfg.tray_notice_shown = true;
                             if let Err(e) = cfg.save() {
@@ -841,16 +875,15 @@ pub fn run() {
                     reassert_fullscreen(&window, &chrome);
                     bring_to_front(&window);
                 }
-                UserEvent::NotificationClicked => {
+                UserEvent::NotificationClicked(target) => {
                     window.set_visible(true);
                     window.set_minimized(false);
                     drive(&window, &mut chrome, host_state::Event::Shown);
                     reassert_fullscreen(&window, &chrome);
                     bring_to_front(&window);
-                    // The server that sent it is shown, on that
-                    // conversation (F-10).
-                    let target = NOTIFY_TARGET.with(|t| t.borrow_mut().take());
-                    if let Some((origin, channel)) = target
+                    // The server that sent this specific notification is shown,
+                    // on the conversation it named (F-10).
+                    if let Some(notify::Target { origin, channel }) = target
                         && let Some(page) = pages.servers.by_origin(&origin)
                     {
                         let show = pages.servers.show(page);
@@ -1117,6 +1150,9 @@ pub fn run() {
                 }
             },
             Event::LoopDestroyed => {
+                identity_backup::clear_pending_restores(None);
+                identity_signer::clear_pending_binds(None);
+                notify::shutdown();
                 pages.overlay.clear();
                 hotkeys::stop();
                 caption_window::shutdown();
@@ -1135,6 +1171,9 @@ pub fn run() {
             settle(&mut pages, steps, &window, &mut chrome, &mut streaming, &ducking, tray_icon.as_ref(), &shared_cfg, &proxy);
         }
         if *control_flow == ControlFlow::Exit {
+            identity_backup::clear_pending_restores(None);
+            identity_signer::clear_pending_binds(None);
+            notify::shutdown();
             for view in pages.views.values_mut() { view.watches.clear(); }
             save_placement(&window, &shared_cfg);
             hotkeys::stop();
@@ -1166,6 +1205,9 @@ struct View {
     /// Its current document's number, unique across pages: a reply is
     /// delivered only to the document that asked (`Pages::by_doc`).
     doc_gen: u64,
+    /// Synchronously incremented by WebView2 navigation/load/process-failed
+    /// callbacks even while a modal dialog pumps messages inside `handle_ipc`.
+    nav_epoch: Arc<AtomicU64>,
     watchdog: watchdog::Watchdog,
     /// Its automatic reloads, apart from the other pages'.
     reloads: watchdog::PageReloads,
@@ -1249,6 +1291,10 @@ impl Pages {
     fn new_doc(&mut self, page: u64) {
         self.next_doc += 1;
         if let Some(view) = self.views.get_mut(&page) {
+            identity_signer::clear_pending_binds(Some(view.doc_gen));
+            if page == servers::LAUNCHER {
+                identity_backup::clear_pending_restores(Some(view.doc_gen));
+            }
             view.watches.clear();
             view.doc_gen = self.next_doc;
         }
@@ -1301,6 +1347,10 @@ impl Pages {
         use wry::WebViewExtWindows;
         let (proxy_ipc, proxy_load, proxy_nav) = (proxy.clone(), proxy.clone(), proxy.clone());
         let nav_cfg = Arc::clone(&self.cfg);
+        let nav_epoch = Arc::new(AtomicU64::new(0));
+        let nav_epoch_load = Arc::clone(&nav_epoch);
+        let nav_epoch_nav = Arc::clone(&nav_epoch);
+        let nav_epoch_hooks = Arc::clone(&nav_epoch);
         let page_url = url.to_owned();
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_bounds(page_bounds(window))
@@ -1309,6 +1359,9 @@ impl Pages {
             .with_additional_browser_args(&self.browser_args)
             .with_initialization_script(BRIDGE_JS)
             .with_on_page_load_handler(move |event, _url| {
+                if matches!(event, PageLoadEvent::Started) {
+                    nav_epoch_load.fetch_add(1, Ordering::SeqCst);
+                }
                 let _ = proxy_load.send_event(match event {
                     PageLoadEvent::Started => UserEvent::NavigationStarted(id),
                     PageLoadEvent::Finished => UserEvent::NavigationFinished(id),
@@ -1317,6 +1370,7 @@ impl Pages {
             .with_navigation_handler(move |target| {
                 let allowed = page_may_navigate(&nav_cfg.lock().unwrap(), &page_url, &target);
                 if allowed {
+                    nav_epoch_nav.fetch_add(1, Ordering::SeqCst);
                     let _ = proxy_nav.send_event(UserEvent::NavigationStarted(id));
                 }
                 allowed
@@ -1355,7 +1409,7 @@ impl Pages {
         let _ = webview.zoom(1.0);
         // Alt+Space, element fullscreen and process failures come from the
         // WebView2 controller.
-        install_webview_hooks(&webview, window.hwnd(), proxy.clone(), id);
+        install_webview_hooks(&webview, window.hwnd(), proxy.clone(), id, nav_epoch_hooks);
         let serving = frames::install(&webview, id, proxy.clone(), self.ancestor.clone(), &self.frames);
         // Observe the first navigation, including immediate local failures.
         webview.load_url(url)?;
@@ -1374,6 +1428,7 @@ impl Pages {
                 webview,
                 url: servers::without_fragment(url).to_owned(),
                 doc_gen: self.next_doc,
+                nav_epoch,
                 watchdog: watchdog::Watchdog::default(),
                 reloads: watchdog::PageReloads::default(),
                 load: gateway::PageLoad::opening(url),
@@ -1583,7 +1638,11 @@ impl Pages {
 
     /// Close page `id`'s WebView, forgetting its frames.
     fn remove_view(&mut self, id: u64) {
-        if self.views.remove(&id).is_some() {
+        if id == servers::LAUNCHER {
+            identity_backup::clear_pending_restores(None);
+        }
+        if let Some(view) = self.views.remove(&id) {
+            identity_signer::clear_pending_binds(Some(view.doc_gen));
             self.frames.borrow_mut().forget_page(id);
         }
     }
@@ -1862,6 +1921,7 @@ fn handle_ipc(
                 }
                 _ => {
                     session_store::clear(&origin);
+                    identity_signer::clear_origin_binding(&origin);
                     resolve_ipc_for_origin(&view.webview, &origin, msg.id, doc, true, &json!(true));
                     if let Some(view) = pages.views.get_mut(&page) {
                         view.watches.clear();
@@ -1914,6 +1974,7 @@ fn handle_ipc(
             // keeps showing why).
             if let Some(origin) = config::url_origin(url) {
                 session_store::clear(&origin);
+                identity_signer::clear_origin_binding(&origin);
                 if pages.servers.by_origin(&origin).is_some_and(|id| id != page) {
                     return pages.servers.close(&origin);
                 }
@@ -2117,16 +2178,26 @@ fn handle_ipc(
                 msg.payload.get(key).and_then(Value::as_str).unwrap_or("").chars().take(max).collect::<String>()
             };
             let (title, body) = (text("title", 120), text("body", 400));
-            if let Some(tray) = tray_icon
-                && !body.is_empty()
+            if !body.is_empty()
                 && !config::is_launcher_origin(origin_url)
                 && let Some(origin) = config::url_origin(origin_url)
                 && config::url_origin(&page_url).as_deref() == Some(origin.as_str())
             {
                 let channel = msg.payload.get("channelId").and_then(Value::as_u64);
-                NOTIFY_TARGET.with(|t| *t.borrow_mut() = Some((origin, channel)));
+                let silent = msg.payload.get("silent").and_then(Value::as_bool).unwrap_or(false);
                 let title = if title.is_empty() { "Noise".to_owned() } else { title };
-                notify::show(tray.window_handle() as isize, &title, &body);
+                let delivery = notify::show(
+                    tray_icon.as_ref().map(|t| t.window_handle() as isize),
+                    &notify::Request {
+                        title: &title,
+                        body: &body,
+                        silent,
+                        target: Some(notify::Target { origin, channel }),
+                    },
+                );
+                if delivery == notify::Delivery::Failed {
+                    log::line("notify", "failed to deliver desktop notification");
+                }
             }
         }
         // A page in a call takes voice; the server that had it leaves.
@@ -2176,6 +2247,175 @@ fn handle_ipc(
                 dispatch_window_event(&view.webview, name, &detail);
             }
         }
+        "getIdentityStatus" | "signIdentityBind" | "commitIdentityBinding" | "signDmRoute" | "clearIdentityBinding" => {
+            let live_url = view.webview.url().ok();
+            let nav_before = view.nav_epoch.load(Ordering::SeqCst);
+            let (is_trusted_origin, srv_name) = {
+                let cfg = shared_cfg.lock().unwrap();
+                let trusted = cfg.is_active_trusted_origin(origin_url, &page_url);
+                let name = config::url_origin(origin_url).map(|o| server_name(&cfg, &o));
+                (trusted, name)
+            };
+            let ctx = identity_signer::ServerPageContext {
+                is_launcher: page == servers::LAUNCHER,
+                is_shown: pages.servers.shown() == page,
+                window_focused: is_foreground_window(window),
+                doc_token_present: doc.is_some_and(|d| !d.is_empty()),
+                ipc_origin_url: origin_url,
+                page_url: &page_url,
+                live_webview_url: live_url.as_deref(),
+                server_name: srv_name.as_deref(),
+                is_trusted_origin,
+            };
+            let hwnd = native_hwnd(window.hwnd());
+            let reverify = |expected_origin: &str| {
+                pages.views.get(&page).is_some_and(|v| {
+                    let live_origin = v.webview.url().ok().and_then(|u| config::url_origin(&u));
+                    reverify_modal_state(
+                        is_foreground_window(window),
+                        pages.servers.shown() == page,
+                        v.doc_gen == doc_gen,
+                        v.nav_epoch.load(Ordering::SeqCst),
+                        nav_before,
+                        live_origin.as_deref(),
+                        expected_origin,
+                    )
+                })
+            };
+            let result = match msg.cmd.as_str() {
+                "getIdentityStatus" => identity_signer::handle_get_identity_status(&ctx, &msg.payload),
+                "signIdentityBind" => identity_signer::handle_sign_identity_bind(&ctx, doc_gen, &msg.payload, hwnd, reverify),
+                "commitIdentityBinding" => identity_signer::handle_commit_identity_binding(&ctx, doc_gen, &msg.payload),
+                "signDmRoute" => identity_signer::handle_sign_dm_route(&ctx, &msg.payload, hwnd, reverify),
+                _ => identity_signer::handle_clear_identity_binding(&ctx),
+            };
+            let reply_origin = config::url_origin(origin_url);
+            if let (Some(reply_origin), Some(v)) = (reply_origin, pages.views.get(&page))
+                && v.doc_gen == doc_gen
+                && v.nav_epoch.load(Ordering::SeqCst) == nav_before
+            {
+                match result {
+                    Ok(val) => resolve_ipc_for_origin(&v.webview, &reply_origin, msg.id, doc, true, &val),
+                    Err(err) => resolve_ipc_for_origin(&v.webview, &reply_origin, msg.id, doc, false, &json!(err)),
+                }
+            } else {
+                match result {
+                    Ok(val) => reply(pages, true, &val),
+                    Err(err) => reply(pages, false, &json!(err)),
+                }
+            }
+        }
+        "cancelNoiseIdRestore" => {
+            if page != servers::LAUNCHER
+                || !config::is_launcher_origin(origin_url)
+                || !config::is_launcher_origin(&page_url)
+            {
+                reply(pages, false, &json!("Noise ID backup is only available in the Noise launcher."));
+                return Vec::new();
+            }
+            let token = msg.payload.get("token").and_then(Value::as_str);
+            identity_backup::cancel_noise_id_restore(doc_gen, token);
+            reply(pages, true, &json!(true));
+        }
+        "launcherIdentityInfo" | "backupNoiseId" | "chooseNoiseIdBackup" | "restoreNoiseId" => {
+            let live_url = view.webview.url().ok();
+            if let Err(err) = validate_launcher_identity_caller(
+                page,
+                origin_url,
+                &page_url,
+                live_url.as_deref(),
+                pages.servers.shown(),
+                is_foreground_window(window),
+                doc,
+            ) {
+                reply(pages, false, &json!(err));
+                return Vec::new();
+            }
+            let id = msg.id;
+            let doc_token = msg.doc.clone();
+            let hwnd_raw = window.hwnd();
+            let proxy_bg = proxy.clone();
+            match msg.cmd.as_str() {
+                "launcherIdentityInfo" => match identity_signer::local_identity_info() {
+                    Ok(Some(info)) => reply(
+                        pages,
+                        true,
+                        &json!({
+                            "exists": true,
+                            "publicKey": info.public_key,
+                            "fingerprint": info.fingerprint,
+                        }),
+                    ),
+                    Ok(None) => reply(pages, true, &json!({ "exists": false })),
+                    Err(err) => reply(pages, false, &json!(err.to_string())),
+                },
+                "backupNoiseId" => {
+                    let passphrase = msg
+                        .payload
+                        .get("passphrase")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let spawned = std::thread::Builder::new()
+                        .name("noise-identity-backup".into())
+                        .spawn(move || {
+                            let (ok, value) = match identity_backup::backup_noise_id(hwnd_raw, passphrase) {
+                                Ok(v) => (true, v),
+                                Err(e) => (false, json!(e)),
+                            };
+                            let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
+                        });
+                    if spawned.is_err() {
+                        reply(pages, false, &json!("Unable to start Noise ID backup."));
+                    }
+                }
+                "chooseNoiseIdBackup" => {
+                    let spawned = std::thread::Builder::new()
+                        .name("noise-identity-choose".into())
+                        .spawn(move || {
+                            let (ok, value) = match identity_backup::choose_noise_id_backup(hwnd_raw, doc_gen) {
+                                Ok(v) => (true, v),
+                                Err(e) => (false, json!(e)),
+                            };
+                            let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
+                        });
+                    if spawned.is_err() {
+                        reply(pages, false, &json!("Unable to open the backup file chooser."));
+                    }
+                }
+                _ => {
+                    let token = msg
+                        .payload
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let passphrase = msg
+                        .payload
+                        .get("passphrase")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let replace = msg
+                        .payload
+                        .get("replace")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let spawned = std::thread::Builder::new()
+                        .name("noise-identity-restore".into())
+                        .spawn(move || {
+                            let (ok, value) = match identity_backup::restore_noise_id(hwnd_raw, doc_gen, token, passphrase, replace) {
+                                Ok(v) => (true, v),
+                                Err(e) => (false, json!(e)),
+                            };
+                            let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
+                        });
+                    if spawned.is_err() {
+                        reply(pages, false, &json!("Unable to start Noise ID restore."));
+                    }
+                }
+            }
+        }
         "setRemoteSpeech" => {
             if pages.servers.voice() == Some(page) {
                 ducking.set_remote_speech_held(parse_remote_speech(&msg.payload));
@@ -2214,7 +2454,58 @@ fn state_json(
     if let Some(streaming) = streaming {
         state["streaming"] = streaming;
     }
+    // Local Noise ID summary is strictly launcher-only; remote server pages
+    // never learn whether a local key exists or its fingerprint before opt-in.
+    if config::is_launcher_origin(page_url) {
+        state["noiseId"] = identity_backup::launcher_noise_id_state();
+    }
     state
+}
+
+fn reverify_modal_state(
+    window_focused: bool,
+    page_shown: bool,
+    doc_gen_matches: bool,
+    nav_epoch_now: u64,
+    nav_epoch_before: u64,
+    live_origin: Option<&str>,
+    expected_origin: &str,
+) -> bool {
+    window_focused
+        && page_shown
+        && doc_gen_matches
+        && nav_epoch_now == nav_epoch_before
+        && live_origin == Some(expected_origin)
+}
+
+fn validate_launcher_identity_caller(
+    page: u64,
+    origin_url: &str,
+    page_url: &str,
+    live_url: Option<&str>,
+    shown_page: u64,
+    window_focused: bool,
+    doc_token: Option<&str>,
+) -> Result<(), &'static str> {
+    if page != servers::LAUNCHER
+        || !config::is_launcher_origin(origin_url)
+        || !config::is_launcher_origin(page_url)
+        || doc_token.is_none_or(str::is_empty)
+    {
+        return Err("Noise ID backup is only available in the Noise launcher.");
+    }
+    if shown_page != servers::LAUNCHER {
+        return Err("Open the Noise launcher to back up or restore your Noise ID.");
+    }
+    if !window_focused {
+        return Err("Focus Noise to back up or restore your Noise ID.");
+    }
+    let ipc_origin = config::url_origin(origin_url);
+    let live_origin = live_url.and_then(config::url_origin);
+    if ipc_origin.is_none() || ipc_origin != live_origin {
+        return Err("Noise ID backup is only available in the Noise launcher.");
+    }
+    Ok(())
 }
 
 fn parse_remote_speech(payload: &Value) -> bool {
@@ -2998,9 +3289,6 @@ thread_local! {
     static TRAY_VOICE: std::cell::Cell<(bool, bool, bool)> = const { std::cell::Cell::new((false, false, false)) };
     static TRAY_SHARE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static TRAY_STATUS: std::cell::Cell<TrayStatus> = std::cell::Cell::new(TrayStatus::default());
-    /// The server origin and conversation the last notification named,
-    /// for its click (F-10).
-    static NOTIFY_TARGET: std::cell::RefCell<Option<(String, Option<u64>)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Tray labels for the current keys and voice state (rc.3 F-12).
@@ -3448,7 +3736,13 @@ fn desktop_permission(kind: PermissionKind) -> PermissionResponse {
 /// - WebView2 process failure: reported so native audio ducking restores at once.
 ///
 /// Each is reported for `page`, the open server (or launcher) it belongs to.
-fn install_webview_hooks(webview: &wry::WebView, parent: isize, proxy: EventLoopProxy<UserEvent>, page: u64) {
+fn install_webview_hooks(
+    webview: &wry::WebView,
+    parent: isize,
+    proxy: EventLoopProxy<UserEvent>,
+    page: u64,
+    nav_epoch: Arc<AtomicU64>,
+) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
         COREWEBVIEW2_PHYSICAL_KEY_STATUS,
@@ -3497,7 +3791,9 @@ fn install_webview_hooks(webview: &wry::WebView, parent: isize, proxy: EventLoop
         Ok(())
     }));
     let proxy_failed = proxy.clone();
+    let nav_epoch_failed = nav_epoch;
     let process_failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+        nav_epoch_failed.fetch_add(1, Ordering::SeqCst);
         use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
         let kind = args
             .and_then(|a| {
@@ -4811,5 +5107,93 @@ mod tests {
         assert!(msg.contains("Microsoft Edge WebView2"), "{msg}");
         assert!(msg.contains("Noise-Setup.exe"), "{msg}");
         assert!(msg.contains("HRESULT 0x80070002"), "{msg}");
+    }
+
+    #[test]
+    fn identity_bridge_and_launcher_gates_are_strictly_bounded() {
+        // Launcher gate accepts focused shown launcher with matching origin + doc token.
+        assert!(validate_launcher_identity_caller(
+            servers::LAUNCHER,
+            "http://noise.localhost/",
+            "http://noise.localhost/",
+            Some("http://noise.localhost/"),
+            servers::LAUNCHER,
+            true,
+            Some("doc-1"),
+        )
+        .is_ok());
+        // Rejects any server page, hidden launcher, unfocused window, navigated URL, or missing doc.
+        assert!(validate_launcher_identity_caller(
+            1,
+            "https://chat.example/client/",
+            "https://chat.example/client/",
+            Some("https://chat.example/client/"),
+            1,
+            true,
+            Some("doc-1"),
+        )
+        .is_err());
+        assert!(validate_launcher_identity_caller(
+            servers::LAUNCHER,
+            "http://noise.localhost/",
+            "http://noise.localhost/",
+            Some("http://noise.localhost/"),
+            1,
+            true,
+            Some("doc-1"),
+        )
+        .is_err());
+        assert!(validate_launcher_identity_caller(
+            servers::LAUNCHER,
+            "http://noise.localhost/",
+            "http://noise.localhost/",
+            Some("http://noise.localhost/"),
+            servers::LAUNCHER,
+            false,
+            Some("doc-1"),
+        )
+        .is_err());
+        assert!(validate_launcher_identity_caller(
+            servers::LAUNCHER,
+            "http://noise.localhost/",
+            "http://noise.localhost/",
+            Some("https://evil.example/"),
+            servers::LAUNCHER,
+            true,
+            Some("doc-1"),
+        )
+        .is_err());
+        assert!(validate_launcher_identity_caller(
+            servers::LAUNCHER,
+            "http://noise.localhost/",
+            "http://noise.localhost/",
+            Some("http://noise.localhost/"),
+            servers::LAUNCHER,
+            true,
+            None,
+        )
+        .is_err());
+
+        // Server page getState never leaks local Noise ID existence or fingerprint.
+        let cfg = DesktopConfig::default();
+        let server_state = state_json(&cfg, "https://chat.example/client/", None, false, json!([]));
+        assert!(server_state.get("noiseId").is_none());
+
+        // BRIDGE_JS enforces user gesture on signing & file-chooser commands and scopes
+        // backup/restore wrappers to noise.localhost only.
+        assert!(BRIDGE_JS.contains("signIdentityBind: (req) => gesture('signIdentityBind'"));
+        assert!(BRIDGE_JS.contains("commitIdentityBinding: (proof) => topOnly('commitIdentityBinding'"));
+        assert!(BRIDGE_JS.contains("signDmRoute: (req) => gesture('signDmRoute'"));
+        assert!(BRIDGE_JS.contains("window.__noiseDesktop.backupNoiseId = (passphrase) => gesture('backupNoiseId'"));
+        assert!(BRIDGE_JS.contains("window.__noiseDesktop.chooseNoiseIdBackup = () => gesture('chooseNoiseIdBackup'"));
+
+        // Modal post-confirmation reverify catches same-origin navigation (nav_epoch bump),
+        // focus loss, hidden tab, doc_gen advance, and origin change.
+        assert!(reverify_modal_state(true, true, true, 5, 5, Some("https://chat.example"), "https://chat.example"));
+        assert!(!reverify_modal_state(false, true, true, 5, 5, Some("https://chat.example"), "https://chat.example"));
+        assert!(!reverify_modal_state(true, false, true, 5, 5, Some("https://chat.example"), "https://chat.example"));
+        assert!(!reverify_modal_state(true, true, false, 5, 5, Some("https://chat.example"), "https://chat.example"));
+        assert!(!reverify_modal_state(true, true, true, 6, 5, Some("https://chat.example"), "https://chat.example"));
+        assert!(!reverify_modal_state(true, true, true, 5, 5, Some("https://other.example"), "https://chat.example"));
     }
 }

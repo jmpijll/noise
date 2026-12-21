@@ -3,6 +3,7 @@ pub mod av1;
 mod bandwidth;
 pub mod client;
 pub mod control;
+pub mod cross_dm;
 #[cfg(all(windows, feature = "windows-desktop"))]
 pub mod desktop;
 pub mod frame;

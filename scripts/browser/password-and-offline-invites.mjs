@@ -161,7 +161,7 @@ try {
 
     // Both sides see the same invitation once. Reopening its history has
     // no popup side effect and a dismissed invitation cannot offer Join.
-    const dm = '#channels .dm-channel[data-id="' + inv.invites[0].dm_channel_id + '"]';
+    const dm = '#inbox-list .dm-channel[data-id="' + inv.invites[0].dm_channel_id + '"]';
     const row = '#feed .ev-voice-invite[data-invite-id="' + inv.invites[0].invite_id + '"]';
     for (const page of [S, J]) {
       await waitFor(page, 'invitation DM listed', `!!document.querySelector('${dm}')`, 15000);

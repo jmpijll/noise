@@ -387,7 +387,9 @@ export function sharingMenu(share, from, grantFocus = false) {
   const sound = browserAudio(active);
   const browserSound = !active.nativePending && !!sound.track;
   const audioLabel = active.nativePending
-    ? (active.appAudioPaused ? 'App audio paused' : {app:'Shared app only',system:'All PC audio except Noise'}[options?.audioMode] || 'Off')
+    ? (active.appAudioPaused ? 'App audio paused'
+      : active.audioSource === 'custom' && options?.audioMode === 'app' ? (active.audioTitle ? active.audioTitle + ' only' : 'Another app only')
+      : {app:'Shared app only',system:'All PC audio except Noise'}[options?.audioMode] || 'Off')
     : browserSound && sound.track.enabled && options?.audioMode !== 'off' ? sound.label : 'Off';
   const audio = row('vol','Audio',audioLabel, () => edit('audio'));
   audio.disabled = !supported || !!active.switching || (!active.nativePending && !browserSound);
@@ -450,7 +452,11 @@ export function picker(share, channel, from, mode, confirm) {
   const room = share.room(channel);
   const native = !!share.caps && (!active || active.nativePending);
   const diagnostics = document.body.dataset.shareDetails === 'on';
-  const sourcesShown = native && ['start','source'].includes(mode);
+  // A live Windows share can take its sound from another app: the
+  // catalogue (purpose audio) opens under the Audio choice, used only
+  // when that choice is Another app.
+  const audioPick = native && !!active?.live && mode === 'audio' && share.caps?.audioSourceSwitch === true;
+  const sourcesShown = native && (['start','source'].includes(mode) || audioPick);
   // The Windows app shows its catalogue in a frame it serves itself: this
   // page never sees source titles or thumbnails, only the choice the user
   // confirmed inside the frame (its own Go live / Apply button).
@@ -477,6 +483,12 @@ export function picker(share, channel, from, mode, confirm) {
   // Keep the user's choice across catalogue refreshes. A display has
   // no app of its own. Never widen app capture to system loopback.
   let audioChoice = native && active?.appAudioPaused && mode === 'audio' ? 'app' : opts.audioMode;
+  if (audioPick && active?.audioSource === 'custom' && opts.audioMode === 'app') audioChoice = 'custom';
+  // Only the catalogue's own choice confirms: it is hidden for every other audio choice.
+  const catalogue = () => !audioPick || audioChoice === 'custom';
+  // Framed, the frame owns Cancel and Apply while Another app is chosen;
+  // only its trusted Apply (the app's confirm) commits, never this page.
+  let frameBase = '';
   const sheet = share.sheet = el('dialog','','stream-sheet');
   sheet.channel = channel;
   sheet.setAttribute('aria-labelledby','stream-sheet-title');
@@ -519,9 +531,9 @@ export function picker(share, channel, from, mode, confirm) {
   q('footer small').append(icon('shield',16), 'People who can open ' + roomName + ' can watch without joining.');
   if (room?.streaming && ['source','start'].includes(mode)) q('footer small').append(' The room sees the source name.');
   q('.submit').append(icon('radio',16), mode === 'start' ? 'Go live' : 'Apply', el('kbd','Enter'));
-  let source = active?.source, list = [], kind = 'all', urls = [], revision = 0, closed = false, accepted = false, timer;
+  let source = audioPick ? null : active?.source, list = [], kind = 'all', urls = [], revision = 0, closed = false, accepted = false, frameFailed = false, timer;
   const bridge = window.__noiseDesktop;
-  const pickerSession = sourcesShown ? bridge.openSharePicker() : null;
+  const pickerSession = sourcesShown ? (audioPick ? bridge.openSharePicker({purpose:'audio'}) : bridge.openSharePicker()) : null;
   // The system picker belongs to the same desktop owner as the catalogue.
   // On a different server it would fail again even with a fresh gesture.
   pickerSession?.catch(error => {
@@ -537,13 +549,19 @@ export function picker(share, channel, from, mode, confirm) {
   // blocked or missing bundle), this page offers the Windows picker itself.
   const frameFallback = text => {
     frameStatus.hidden = false;
-    frameStatus.replaceChildren(text + ' · ', btn('Use the Windows picker', () => submit(true), 'system-picker'));
+    // The Windows picker chooses a picture, not an app's sound.
+    if (audioPick) frameStatus.replaceChildren(text);
+    else frameStatus.replaceChildren(text + ' · ', btn('Use the Windows picker', () => submit(true), 'system-picker'));
   };
   const onPicker = e => pickerSession?.then(id => {
     if (closed || e.detail?.pickerId !== id) return;
     if (e.detail.action === 'ready') frameStatus.hidden = true;
-    else if (e.detail.action === 'system') submit(true);
-    else if (e.detail.action === 'confirm') submit();
+    // Audio comes only from an app chosen in the catalogue: no Windows picker.
+    else if (e.detail.action === 'system') { if (!audioPick) submit(true); }
+    else if (e.detail.action === 'confirm') {
+      if (!audioPick) submit();
+      else if (audioChoice === 'custom') submitAudio();
+    }
     else if (e.detail.action === 'cancel') sheet.close();
   }).catch(()=>{});
   if (framed) addEventListener('noise-desktop-picker', onPicker);
@@ -552,6 +570,7 @@ export function picker(share, channel, from, mode, confirm) {
   q('.dismiss').onclick = q('.cancel').onclick = () => sheet.close();
   async function submit(system = false) {
     if (!system && q('.submit').disabled) return;
+    if (audioPick) return submitAudio();
     let sourceHandle;
     if (framed && !system) {
       // The frame holds the selection; the app returns the handle with the
@@ -576,10 +595,35 @@ export function picker(share, channel, from, mode, confirm) {
     accepted = true; sheet.close();
     confirm({...opts, source:system ? null : source, sourceHandle, systemPicker:system});
   }
+  // Another app: the chosen app's handle once, for this change only; its
+  // title is what the menu shows. Any other choice returns to the share's
+  // own binding (no handle).
+  async function submitAudio() {
+    let audioSourceHandle = null, audioSource = null;
+    if (audioChoice === 'custom') {
+      try {
+        if (!framed && !source) return;
+        const id = await pickerSession;
+        const chosen = framed ? await bridge.selectShareSource(id) : await bridge.selectShareSource(id, source?.id);
+        audioSourceHandle = typeof chosen === 'string' ? chosen : chosen?.handle;
+        if (!audioSourceHandle) throw Error('Source unavailable · choose again');
+        audioSource = {title: (typeof chosen === 'object' && chosen.title) || source?.title || ''};
+      } catch (e) {
+        // An expired or withdrawn choice: the person picks the app again.
+        showCatalogue();
+        if (framed) frameFallback('Choose the app again in the list');
+        else q('.source-status').textContent = 'Source unavailable · choose again';
+        return;
+      }
+    }
+    if (closed || !sheet.open) return;
+    accepted = true; sheet.close();
+    confirm({...opts, audioMode: audioChoice === 'custom' ? 'app' : opts.audioMode, audioSourceHandle, audioSource});
+  }
   q('.submit').onclick = () => submit();
   sheet.onkeydown = e => {
     // Framed, only the frame's own Go live confirms a source.
-    if (e.key === 'Enter' && !e.isComposing && !framed && !e.target.closest('button,select') && !q('.submit').disabled) {
+    if (e.key === 'Enter' && !e.isComposing && !(framed && !audioPick) && !e.target.closest('button,select') && !q('.submit').disabled) {
       e.preventDefault(); submit();
     }
   };
@@ -626,7 +670,7 @@ export function picker(share, channel, from, mode, confirm) {
   const audioBox = el('div','','share-audio');
   optsBox.append(audioBox);
   const audio = field(audioBox,'Audio','audioMode',native
-    ? [['off','Off'],['app','Shared app only'],['system','All PC audio']]
+    ? [['off','Off'],['app','Shared app only'],...(audioPick ? [['custom','Another app']] : []),['system','All PC audio']]
     : [['off','Off'],['source','Source audio']]);
   const explanation = el('div','','share-audio-detail');
   const scope = el('span');
@@ -647,17 +691,21 @@ export function picker(share, channel, from, mode, confirm) {
     // even if the source came from game follow rather than this picker.
     if (mode === 'quality') return;
     const sound = browserAudio(active);
-    const screen = !framed && source?.kind === 'screen';
+    // Choosing another app's sound keeps the shared picture's own source.
+    const shared = audioPick ? active?.source : source, sharedFramed = framed && !audioPick;
+    const screen = !sharedFramed && shared?.kind === 'screen';
     const changing = mode === 'source';
     const unavailable = !native && !changing && !sound.track;
-    const followedApp = !changing && !source && active?.appAudioAvailable === true;
-    audio.options[1].disabled = native ? !framed && !followedApp && (!source || screen) : unavailable;
-    audio.options[1].text = native ? (!framed && source && !screen ? source.title + ' only' : 'Shared app only')
+    const followedApp = !changing && !shared && active?.appAudioAvailable === true;
+    audio.options[1].disabled = native ? !sharedFramed && !followedApp && (!shared || screen) : unavailable;
+    audio.options[1].text = native ? (!sharedFramed && shared && !screen ? shared.title + ' only' : 'Shared app only')
       : changing ? 'Ask for audio' : sound.label;
-    opts.audioMode = audioChoice !== 'system' && audio.options[1].disabled ? 'off' : audioChoice;
-    audio.value = opts.audioMode;
+    if (audioChoice === 'custom') opts.audioMode = 'app';
+    else opts.audioMode = audioChoice !== 'system' && audio.options[1].disabled ? 'off' : audioChoice;
+    audio.value = audioChoice === 'custom' ? 'custom' : opts.audioMode;
     audio.disabled = unavailable;
     const detail = unavailable ? 'No audio was included. Choose a tab with audio in the browser picker.'
+      : audioChoice === 'custom' ? 'Viewers hear only the app you choose. The picture stays the same.'
       : opts.audioMode === 'system' ? 'Viewers hear all apps and notifications except Noise.'
       : opts.audioMode === 'app' && mode === 'audio' && active?.appAudioPaused
         ? 'App audio stopped. It can resume when Noise follows a game. Choose Off to keep it muted.'
@@ -671,6 +719,31 @@ export function picker(share, channel, from, mode, confirm) {
       : 'Video only. Viewers hear no sound from the share.';
     if (scope.textContent !== detail) scope.textContent = detail;
     audioBox.classList.toggle('all-audio', opts.audioMode === 'system');
+    if (audioPick) showCatalogue();
+  }
+  // W91 for the audio sheet: the list keeps its place (so nothing moves)
+  // and is unavailable until Another app; Cancel and Apply stay in the
+  // footer, Apply only once an app is chosen.
+  function showCatalogue() {
+    const on = catalogue();
+    const parts = framed ? [q('.source-frame')] : [q('.source-tabs'), q('.source-wrap')];
+    for (const part of parts) { part.inert = !on; part.style.opacity = on ? '' : '.45'; }
+    q('.submit').hidden = false;
+    if (framed) {
+      // The frame's own Cancel then Apply take over in place of these,
+      // which keep their place so nothing moves. If the picker failed to
+      // open, keep the host footer's Cancel (and disabled Apply) visible.
+      const frameOwned = on && !frameFailed;
+      for (const b of [q('.cancel'), q('.submit')]) b.style.visibility = frameOwned ? 'hidden' : '';
+      q('.submit').disabled = on;
+      if (frameFailed) {
+        if (on) frameFallback('Sources unavailable');
+        else frameStatus.hidden = true;
+      }
+      const frame = q('.source-frame'), next = frameBase && frameBase + '&armed=' + (on ? 1 : 0);
+      // A fragment change only: the same frame document, its list and choice.
+      if (next && frame.getAttribute('src') !== next) frame.src = next;
+    } else q('.submit').disabled = on && !source;
   }
   function check(name,key) {
     const label = el('label'), box = el('input'); box.type = 'checkbox'; box.checked = opts[key];
@@ -688,7 +761,8 @@ export function picker(share, channel, from, mode, confirm) {
     tabs.append(b); return b;
   });
   const fallback = btn('Use the Windows picker', () => submit(true),'system-picker');
-  const pickerLink = el('span','Not listed? ','picker-link'); pickerLink.append(fallback); tabs.append(pickerLink);
+  const pickerLink = el('span','Not listed? ','picker-link'); pickerLink.append(fallback);
+  if (!audioPick) tabs.append(pickerLink);
   const more = btn('›', () => strip.scrollBy({left:strip.clientWidth,behavior:'smooth'}),'sources-next');
   more.setAttribute('aria-label','More sources'); q('.source-wrap').append(more);
   strip.onkeydown = e => {
@@ -702,10 +776,13 @@ export function picker(share, channel, from, mode, confirm) {
   };
   function renderSources(resetScroll = false) {
     const oldFocus = strip.contains(document.activeElement) && document.activeElement.dataset.id;
+    const focusAt = oldFocus ? [...strip.children].findIndex(b => b.dataset.id === oldFocus) : -1;
     const left = resetScroll ? 0 : strip.scrollLeft;
     const matches = list.filter(s => kind === 'all' || s.kind === kind);
     const previousId = source?.id;
-    source = matches.find(s => s.id === previousId) || matches[0];
+    // Another app is only the person's own choice: never the first app, and
+    // never a different app in place of one that went away.
+    source = matches.find(s => s.id === previousId) || (audioPick ? null : matches[0]);
     tabButtons.forEach((b,i) => {
       const k = Object.keys(kinds)[i];
       b.replaceChildren(...(symbols[k] ? [icon(symbols[k],14)] : []),kinds[k],el('small', String(k === 'all' ? list.length : list.filter(s=>s.kind===k).length)));
@@ -731,9 +808,14 @@ export function picker(share, channel, from, mode, confirm) {
     strip.onscroll = () => {more.disabled = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 2;};
     strip.scrollLeft = left;
     strip.onscroll();
-    if (oldFocus) [...strip.children].find(b=>b.dataset.id === oldFocus)?.focus({preventScroll:true});
+    if (oldFocus) {
+      const card = [...strip.children].find(b=>b.dataset.id === oldFocus);
+      if (card) card.focus({preventScroll:true});
+      // The focused app went away: focus (not select) its neighbour, else the tab.
+      else if (audioPick) (strip.children[Math.min(Math.max(focusAt,0),strip.children.length-1)] || tabButtons[Object.keys(kinds).indexOf(kind)])?.focus({preventScroll:true});
+    }
     if (previousId !== source?.id || !q('.share-estimate').childElementCount) update();
-    q('.submit').disabled = sourcesShown && !source;
+    q('.submit').disabled = sourcesShown && catalogue() && !source;
   }
   async function refresh() {
     try {
@@ -835,24 +917,33 @@ export function picker(share, channel, from, mode, confirm) {
     }).catch(()=>{});
   }
   for (const s of ['.source-tabs','.source-wrap','.source-status']) q(s).hidden = !sourcesShown || framed;
+  // The Audio choice above the list, where it stays.
+  if (audioPick) { if (notices.isConnected) notices.after(optsBox); else q('.share-body').prepend(optsBox); }
   q('.share-quality').hidden = mode === 'audio';
   audioBox.hidden = mode === 'quality';
   sheet.surfaceSource = from; document.body.append(sheet); sheet.showModal();
-  q('.submit').disabled = sourcesShown && !framed;
+  q('.submit').disabled = sourcesShown && !framed && catalogue();
   update();
   if (framed) {
     const frame = q('.source-frame');
     frame.hidden = false;
-    // The frame carries the sheet's Go live / Apply.
-    q('.submit').hidden = true;
+    // The frame carries the sheet's Go live / Apply; the audio sheet's
+    // Apply stays in the footer.
+    q('.submit').hidden = !audioPick;
     frameFallback('Loading sources');
-    pickerSession.then(() => { if (!closed) frame.src = share.caps.pickerFrame + '#' + frameTheme() + '&action=' + (mode === 'start' ? 'golive' : 'apply'); }, () => {
+    pickerSession.then(() => {
       if (closed) return;
+      const url = share.caps.pickerFrame + '#' + frameTheme() + '&action=' + (mode === 'start' ? 'golive' : 'apply') + (audioPick ? '&purpose=audio' : '');
+      if (audioPick) { frameBase = url; showCatalogue(); } else frame.src = url;
+    }, () => {
+      if (closed) return;
+      frameFailed = true;
       frame.hidden = true;
-      frameFallback('Sources unavailable');
+      if (audioPick) showCatalogue();
+      if (catalogue()) frameFallback('Sources unavailable');
     });
-    frame.focus();
-  } else if (sourcesShown) { tabButtons[0].focus(); refresh(); } else q('.submit').focus();
+    if (audioPick) audio.focus(); else frame.focus();
+  } else if (sourcesShown) { refresh(); if (audioPick) audio.focus(); else tabButtons[0].focus(); } else q('.submit').focus();
 }
 
 // A peer may report several video records for the same MID. A frame on a

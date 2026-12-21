@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noise · Workspace comparisons</title>
+<link rel="stylesheet" href="../../../src/browser/tokens.css">
+<style>
+@font-face{font-family:Figtree;src:url(../../../assets/fonts/figtree/Figtree-Variable.woff2) format('woff2');font-weight:300 900}
+*{box-sizing:border-box}
+body{max-width:1220px;margin:auto;padding:16px;background:var(--bg1);color:var(--fg);font:15px/1.5 Figtree,system-ui}
+a{color:var(--amber)}
+nav,header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+select,button{background:var(--bg3);color:var(--fg);border:1px solid var(--line3);border-radius:8px;min-height:44px;font:inherit;padding-inline:12px}
+:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+figure{margin:12px 0}
+img{display:block;max-width:100%;border:1px solid var(--line2);border-radius:12px}
+figcaption,p{color:var(--fg2);margin:10px 0}
+h2{font-size:19px;margin:0 auto 0 0}
+section{margin-block:32px}
+iframe{border:1px solid var(--line2);width:100%;height:220px;border-radius:var(--r-md)}
+</style>
+<body data-theme="dark">
+<nav><a href="../index.html#quickfire">All comparisons</a>
+<label><input id="phone" type="checkbox"> Phone drawer</label></nav>
+<p>These are stills from the Noise demo with synthetic messages and a simulated Windows caption. Compare the same conversation and phone drawer across trials. Open a frame at its original size for detail.</p>
+<main>
+<section>
+<header><h2>Selected treatment · Live colour and motion</h2>
+<label>Theme <select id="theme">
+<option>Dusk</option><option>Ocean</option><option>Aurora</option><option>Afterglow</option>
+<option>Dark</option><option>Paper</option><option>Contrast</option>
+</select></label>
+<label><input id="motion" type="checkbox" checked> Animations</label></header>
+<p>Try Aurora or Afterglow to see the motion across panes. This sample uses the client styles and respects reduced motion. The frames below show the full interface.</p>
+<iframe title="Workspace theme sample" id="sample"></iframe>
+</section>
+</main>
+<script>
+const sample = document.querySelector('#sample');
+function paintTheme() {
+  const theme = document.querySelector('#theme').value.toLowerCase();
+  const motion = document.querySelector('#motion').checked ? 'on' : 'off';
+  sample.srcdoc = `<!doctype html><html lang="en" data-motion="${motion}">
+    <link rel="stylesheet" href="../../../src/browser/tokens.css">
+    <link rel="stylesheet" href="../../../src/browser/client.css">
+    <link rel="stylesheet" href="../../../src/browser/live.css">
+    <style>
+      #panes{display:grid;position:relative;grid-template-columns:64px minmax(140px,23%) 1fr minmax(130px,21%);height:100vh}
+      #panes>div{display:block;position:static;width:auto;min-width:0;height:auto;padding:0;transform:none}
+      #panes b,#panes p{display:block;margin:0;padding:0 16px;line-height:38px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      #panes b{height:52px;line-height:52px;border-bottom:1px solid var(--line)}
+      #panes p{color:var(--fg2)}
+      #panes strong{color:var(--amber)}
+      @media(max-width:610px){#panes{grid-template-columns:48px 35% 1fr}#panes .peoplepane{display:none}#panes b,#panes p{padding:0 8px}}
+    </style>
+    <body data-theme="${theme}"><div id="panes" class="panes">
+    <div class="server-rail"><b> </b><p><strong>AH</strong></p></div>
+    <div class="navpane"><b>After Hours</b><p># general</p><p># design</p><p># music</p></div>
+    <div class="conversation-main"><b># general</b><p><strong>Mara</strong></p><p>Anyone up for a game?</p></div>
+    <div class="peoplepane"><b>Members</b><p>Mara</p><p>Jules</p></div>
+    </div></body></html>`;
+}
+document.querySelector('#theme').onchange = document.querySelector('#motion').onchange = paintTheme;
+paintTheme();
+const groups = [
+  ['W110', 'Dusk across the workspace', 'B', [
+    ['A', 'Solid surfaces', 'A single plum palette preserves text contrast. Only controls animate.'],
+    ['B', 'Continuous gradient', 'One wash crosses the workspace. Animated themes move as one, with more colour behind messages.'],
+    ['C', 'Edge lighting', 'Colour follows the header and tools. Chat stays quieter, with stronger separation between panes.']]],
+  ['W111', 'Noise opens direct messages', 'B', [
+    ['logo-plain', 'Neutral tile', 'A visible button boundary adds another tile to the rail.'],
+    ['B', 'Accent mark', 'The theme colours the Noise mark. The 44 px hit area extends beyond the drawing.'],
+    ['logo-tile', 'Filled accent tile', 'Most visible, but can look like the selected server.']]],
+  ['W112', 'Direct messages', 'A', [
+    ['inbox-a', 'Inbox in the sidebar', 'Keep the open conversation and call controls in view while browsing conversations.'],
+    ['inbox-b', 'Quick inbox', 'Pick a chat from a popover or phone sheet. Choosing a chat dismisses the list.'],
+    ['inbox-c', 'Dedicated inbox', 'A full page has room for previews and sorting. You leave the current channel view.']]],
+];
+const phone = document.getElementById('phone');
+for (const [id, title, selected, trials] of groups) {
+  const section = document.createElement('section');
+  section.id = id;
+  section.innerHTML = '<header><h2></h2><select></select><button type="button">Compare RC17</button></header><figure><figcaption></figcaption><a><img></a></figure>';
+  const select = section.querySelector('select'), button = section.querySelector('button');
+  section.querySelector('h2').textContent = id + ' · ' + title;
+  select.setAttribute('aria-label', title);
+  trials.forEach(([, label], i) => {
+    const letter = 'ABC'[i];
+    select.add(new Option(letter + ' · ' + label + (selected === letter ? ' · Selected' : ''), letter, false, selected === letter));
+  });
+  let before = false;
+  function paint() {
+    const [file, label, detail] = trials[select.selectedIndex];
+    const image = section.querySelector('img');
+    image.alt = (before ? 'RC17' : label) + ' · ' + (phone.checked ? 'Phone' : 'Windows');
+    image.src = 'workspace/' + (before ? 'current' : file) + (phone.checked ? '-phone' : '') + '.png';
+    section.querySelector('a').href = image.src;
+    section.querySelector('figcaption').textContent = before ? 'RC17 · Separate gradients, short rail divider and DMs under channels.' : detail;
+    button.textContent = before ? 'Return to trial ' + select.value : 'Compare RC17';
+  }
+  select.onchange = () => { before = false; paint(); };
+  button.onclick = () => { before = !before; paint(); };
+  phone.addEventListener('change', paint);
+  document.querySelector('main').append(section);
+  paint();
+}
+</script>
+</body></html>

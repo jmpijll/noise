@@ -1763,6 +1763,171 @@ async fn waits_skip_other_members_events_and_deliver_after_cursor_gaps() -> Resu
     .await
 }
 
+/// RC17 blocker regression: after a restart (before any new event is emitted),
+/// `events.wait(since: 0)` still bootstraps new clients immediately with a
+/// non-zero cursor, subsequent waits park instead of hot-looping, reconnecting
+/// clients with a higher pre-restart cursor reset once and then park, the
+/// first post-restart event wakes parked waits and replays cleanly, and
+/// overrunning the ring from the idle bootstrap cursor returns `resync`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_idle_events_wait_bootstraps_fast_and_parks_without_spinning() -> Result<()> {
+    bounded(async {
+        const CAPACITY: usize = 4;
+        let (_temp, dir, invite) = bootstrap()?;
+        let os = random_secret();
+        let old_cursor = {
+            let hooks = product::PresenceHooks::default().with_voice_preview(false);
+            hooks.set_pause_maintenance(true);
+            let host = Host::start_with_hooks(&dir, None, hooks).await?;
+            let owner = Client::connect(&host).await?;
+            ok(owner
+                .call(None, "account", join_command(&invite, &os, "Host"))
+                .await?);
+            for i in 0..3 {
+                ok(owner
+                    .call(
+                        Some(&os),
+                        "history",
+                        json!({"op": "send_message", "channel_id": accounts::GENERAL_TEXT, "client_message_id": format!("pre-{i}"), "body": "before restart"}),
+                    )
+                    .await?);
+            }
+            let seq = head(&owner, &os).await?;
+            owner.close();
+            host.stop().await?;
+            seq
+        };
+
+        // Restart cleanly on the same state directory: zero events emitted yet.
+        let hooks = product::PresenceHooks::default()
+            .with_voice_preview(false)
+            .with_event_capacity(CAPACITY);
+        hooks.set_pause_maintenance(true);
+        let host = Host::start_with_hooks(&dir, None, hooks).await?;
+        let owner = Client::connect(&host).await?;
+
+        // 1. New client fast bootstrap (`since: 0`) returns immediately with a non-zero cursor.
+        let t0 = Instant::now();
+        let boot = ok(owner
+            .call(
+                Some(&os),
+                "events",
+                json!({"op": "wait", "since": 0, "timeout_ms": 5_000}),
+            )
+            .await?);
+        assert!(
+            t0.elapsed() < PROMPT,
+            "first-request bootstrap must return immediately, took {:?}",
+            t0.elapsed()
+        );
+        let seq = boot["seq"].as_u64().context("seq")?;
+        assert!(seq > 0, "idle bus must hand out a non-zero cursor: {boot}");
+        assert_eq!(event_kinds(&boot), Vec::<String>::new(), "{boot}");
+
+        // 2. Follow-up wait with the returned cursor parks for its timeout (no spin loop).
+        let t1 = Instant::now();
+        let idle = ok(owner
+            .call(
+                Some(&os),
+                "events",
+                json!({"op": "wait", "since": seq, "timeout_ms": 700}),
+            )
+            .await?);
+        assert!(
+            t1.elapsed() >= Duration::from_millis(500),
+            "idle wait after bootstrap must park, returned in {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(idle["seq"].as_u64(), Some(seq), "{idle}");
+        assert_eq!(event_kinds(&idle), Vec::<String>::new(), "{idle}");
+
+        // 3. Reconnecting existing client with a higher pre-restart cursor resets once, then parks.
+        assert!(
+            old_cursor > seq,
+            "pre-restart cursor ({old_cursor}) must exceed fresh idle cursor ({seq})"
+        );
+        let t2 = Instant::now();
+        let reset = ok(owner
+            .call(
+                Some(&os),
+                "events",
+                json!({"op": "wait", "since": old_cursor, "timeout_ms": 5_000}),
+            )
+            .await?);
+        assert!(
+            t2.elapsed() < PROMPT,
+            "stale pre-restart cursor must reset promptly, took {:?}",
+            t2.elapsed()
+        );
+        assert_eq!(reset["seq"].as_u64(), Some(seq), "{reset}");
+        assert_eq!(event_kinds(&reset), Vec::<String>::new(), "{reset}");
+
+        let t3 = Instant::now();
+        let after_reset = ok(owner
+            .call(
+                Some(&os),
+                "events",
+                json!({"op": "wait", "since": seq, "timeout_ms": 700}),
+            )
+            .await?);
+        assert!(
+            t3.elapsed() >= Duration::from_millis(500),
+            "wait after pre-restart cursor reset must park, returned in {:?}",
+            t3.elapsed()
+        );
+        assert_eq!(after_reset["seq"].as_u64(), Some(seq), "{after_reset}");
+
+        // 4. First event after restart wakes a parked wait and replays cleanly from `seq`.
+        let parked = parked_wait(&host, &os, seq, 5_000).await?;
+        sleep(Duration::from_millis(200)).await;
+        assert!(!parked.is_finished(), "wait must remain parked until first event");
+        ok(owner
+            .call(
+                Some(&os),
+                "history",
+                json!({"op": "send_message", "channel_id": accounts::GENERAL_TEXT, "client_message_id": "post-0", "body": "first after restart"}),
+            )
+            .await?);
+        let woken = timeout(Duration::from_secs(4), parked).await???;
+        assert_eq!(event_kinds(&woken), vec!["chat"], "{woken}");
+        assert_eq!(woken["seq"].as_u64(), Some(seq + 1), "{woken}");
+
+        let replayed = ok(owner
+            .call(
+                Some(&os),
+                "events",
+                json!({"op": "wait", "since": seq, "timeout_ms": 100}),
+            )
+            .await?);
+        assert_eq!(event_kinds(&replayed), vec!["chat"], "{replayed}");
+        assert_eq!(replayed["seq"].as_u64(), Some(seq + 1), "{replayed}");
+
+        // 5. Overrunning the ring past the first event yields `resync` for the idle bootstrap cursor.
+        for i in 1..=(CAPACITY + 2) {
+            ok(owner
+                .call(
+                    Some(&os),
+                    "history",
+                    json!({"op": "send_message", "channel_id": accounts::GENERAL_TEXT, "client_message_id": format!("post-{i}"), "body": "fill ring"}),
+                )
+                .await?);
+        }
+        let gap = ok(owner
+            .call(
+                Some(&os),
+                "events",
+                json!({"op": "wait", "since": seq, "timeout_ms": 100}),
+            )
+            .await?);
+        assert_eq!(event_kinds(&gap), vec!["resync"], "{gap}");
+        assert!(gap["seq"].as_u64().context("seq")? > seq + CAPACITY as u64, "{gap}");
+
+        owner.close();
+        host.stop().await
+    })
+    .await
+}
+
 /// P5: a wait never misses an event published while it subscribes. Each
 /// round starts a wait from the head while another member's event and a
 /// chat are published at once; the wait always returns the chat, promptly.

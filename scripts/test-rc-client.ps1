@@ -36,6 +36,8 @@ try {
     }
     if ($Suite -ne 'Unit') {
         Invoke-NoiseNodeCheck @('scripts/browser/design-system.mjs')
+        Invoke-NoiseNodeCheck @('scripts/browser/workspace-wash.mjs','--binary',$server)
+        Invoke-NoiseNodeCheck @('scripts/browser/app-shell.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/sidebar.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/chat-touch.mjs',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/role-autosave.mjs',$server)

@@ -248,14 +248,14 @@ pub(super) async fn serve_until_with_hooks(
     let rtc_max_sessions = gateway.as_ref().map(|g| g.max_sessions());
     let mut bandwidth = Bandwidth::new(budget);
     bandwidth.gateway = gateway.as_ref().map(Arc::downgrade).unwrap_or_default();
+    let server_pin_bytes = crate::identity::fingerprint(&directory.join("client"))?;
     let product = Arc::new(Product {
         listeners,
         requests: Arc::new(RequestGate::new(commit_gate.clone())),
         commit_gate,
         background: Mutex::new(Some(JoinSet::new())),
-        server_pin: crate::invite::format_pin(&crate::identity::fingerprint(
-            &directory.join("client"),
-        )?),
+        server_pin: crate::invite::format_pin(&server_pin_bytes),
+        server_pin_bytes,
         host_lock: Mutex::new(Some(lock)),
         directory: directory.to_path_buf(),
         local_addr: local.local_addr()?,
@@ -312,6 +312,7 @@ pub(super) async fn serve_until_with_hooks(
         klipy,
         server_muted: Mutex::new(initial_server_muted),
         voice_invites: Mutex::default(),
+        cross_dm_limits: Mutex::default(),
         preview,
         streaming: streaming_enabled.then(|| Arc::new(streaming::State::new())),
     });
@@ -353,7 +354,7 @@ pub(super) async fn serve_until_with_hooks(
                     .run_with_peer(
                         Some(server_pin),
                         tasks,
-                        move |origin, data, auth| {
+                        move |origin, approved_origin, data, auth| {
                             let product = web_product.clone();
                             let gateway = gateway.clone();
                             async move {
@@ -393,6 +394,7 @@ pub(super) async fn serve_until_with_hooks(
                                                                 false,
                                                                 origin,
                                                                 Some(&auth),
+                                                                approved_origin,
                                                             ),
                                                         )
                                                         .await
@@ -412,6 +414,11 @@ pub(super) async fn serve_until_with_hooks(
                                         .or_else(|| {
                                             error
                                                 .downcast_ref::<crate::klipy::RateLimited>()
+                                                .map(|limited| limited.retry_after_ms)
+                                        })
+                                        .or_else(|| {
+                                            error
+                                                .downcast_ref::<crate::cross_dm::RateLimited>()
                                                 .map(|limited| limited.retry_after_ms)
                                         })
                                 });

@@ -386,6 +386,300 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
       assert.equal(state.paused,false);
     });
 
+    await t.test('a live Windows share takes its sound from another app and back, handles never kept', async () => {
+      const state = await run(`
+        const s = await make(), from = document.getElementById('from');
+        const bridge = window.__noiseDesktop, update = bridge.updateNativeShare, open = bridge.openSharePicker;
+        const payloads = [], opened = [];
+        let reply = {state:'ready',audioMode:'app',audioSource:'custom',audioTitle:'Music'};
+        bridge.updateNativeShare = async (p) => { payloads.push(p); return reply; };
+        bridge.openSharePicker = async (o) => { opened.push(o ?? null); return 'picker-1'; };
+        s.bannerParent = () => document.body;
+        const source = {kind:'window',title:'Game'};
+        const fresh = () => { s.active = {channel:5,live:true,nativePending:true,startId:'start',nativeId:'share',source,
+          options:{source,preset:'Auto',audioMode:'app',fps:60,bitrate:15,resolution:1440,codec:'av1',maintainFps:true}}; };
+        const sheet = () => {
+          const choice = s.sheet.querySelector('.share-audio select');
+          return {values:[...choice.options].map(o=>o.value), value:choice.value,
+            frame:!s.sheet.querySelector('.source-frame').hidden, inert:s.sheet.querySelector('.source-frame').inert,
+            submit:!s.sheet.querySelector('.submit').hidden && s.sheet.querySelector('.submit').style.visibility !== 'hidden',
+            cancel:s.sheet.querySelector('.cancel').style.visibility !== 'hidden',
+            armed:new URLSearchParams((s.sheet.querySelector('.source-frame').getAttribute('src') || '#').split('#')[1]).get('armed'),
+            apply:!s.sheet.querySelector('.submit').disabled,
+            detail:s.sheet.querySelector('.share-audio-detail').innerText};
+        };
+        const pick = (value) => { const c = s.sheet.querySelector('.share-audio select'); c.value = value; c.dispatchEvent(new Event('change')); };
+        const menuLabel = async () => {
+          (await import('/streaming.mjs')).sharingMenu(s, from);
+          const row = [...s.menu.querySelectorAll('button')].find(b => b.textContent.startsWith('Audio'));
+          const text = row.querySelector('small').textContent;
+          s.menu.remove();
+          return text;
+        };
+        try {
+          fresh();
+          s.caps.audioSourceSwitch = true;
+          // Another app: the frame's own trusted Apply (the app's confirm) commits.
+          let done = s.configure(5,from,'audio');
+          for (let i = 0; i < 50 && !s.sheet.querySelector('.source-frame').getAttribute('src'); i++) await new Promise(r => setTimeout(r, 10));
+          const before = sheet();
+          // This page's Apply never commits Another app.
+          pick('custom');
+          const custom = sheet();
+          s.sheet.querySelector('.submit').click();
+          s.sheet.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+          await new Promise(r => setTimeout(r, 30));
+          const picked = {open:s.sheet.open, sent:payloads.length};
+          dispatchEvent(new CustomEvent('noise-desktop-picker',{detail:{pickerId:'picker-1',action:'confirm'}}));
+          await done;
+          for (let i = 0; i < 50 && s.active.switching; i++) await new Promise(r => setTimeout(r, 10));
+          const pinned = {source:s.active.audioSource, title:s.active.audioTitle,
+            kept:'audioSourceHandle' in s.active.options || 'audioSource' in s.active.options, label:await menuLabel()};
+          // Back to the shared window: no handle.
+          reply = {state:'ready',audioMode:'app'};
+          done = s.configure(5,from,'audio');
+          const reopened = sheet();
+          pick('app');
+          s.sheet.querySelector('.submit').click();
+          await done;
+          for (let i = 0; i < 50 && s.active.switching; i++) await new Promise(r => setTimeout(r, 10));
+          const followed = {source:s.active.audioSource, label:await menuLabel()};
+          // The pinned app went away: Off with the app's notice.
+          s.active.audioSource = 'custom';
+          s.nativeStatus({state:'metrics',startId:'start',shareId:'share',audioMode:'off',audioNotice:'App audio unavailable'});
+          const lost = {source:s.active.audioSource, mode:s.active.options.audioMode};
+          // Older Windows apps: no Another app and no new field.
+          s.caps.audioSourceSwitch = false;
+          fresh();
+          done = s.configure(5,from,'audio');
+          const older = sheet();
+          pick('off');
+          s.sheet.querySelector('.submit').click();
+          await done;
+          for (let i = 0; i < 50 && s.active.switching; i++) await new Promise(r => setTimeout(r, 10));
+          return {before,custom,picked,pinned,reopened,followed,lost,older,opened,
+            payloads:payloads.map(p => [p.change,p.audioMode,'audioSourceHandle' in p ? p.audioSourceHandle : 'absent'])};
+        } finally {
+          bridge.updateNativeShare = update; bridge.openSharePicker = open;
+          delete s.caps.audioSourceSwitch; s.sheet?.close(); s.active = null; s.close();
+        }
+      `);
+      assert.deepEqual(state.before.values, ['off','app','custom','system']);
+      assert.equal(state.before.value, 'app');
+      assert.equal(state.before.frame, true, 'the list keeps its place');
+      assert.equal(state.before.inert, true, 'and is unavailable until Another app');
+      assert.equal(state.before.submit && state.before.cancel && state.before.apply, true);
+      assert.equal(state.before.armed, '0', 'the frame’s Cancel and Apply are unusable');
+      assert.equal(state.custom.value, 'custom');
+      assert.equal(state.custom.inert, false);
+      assert.equal(state.custom.armed, '1');
+      assert.equal(state.custom.submit || state.custom.cancel, false, 'the frame owns Cancel and Apply');
+      assert.equal(state.custom.apply, false);
+      assert.deepEqual(state.picked, {open:true, sent:0}, 'this page cannot commit an app');
+      assert.match(state.custom.detail, /only the app you choose/);
+      assert.deepEqual(state.pinned, {source:'custom', title:'Music', kept:false, label:'Music only'});
+      assert.equal(state.reopened.value, 'custom');
+      assert.deepEqual(state.followed, {source:null, label:'Shared app only'});
+      assert.deepEqual(state.lost, {source:null, mode:'off'});
+      assert.deepEqual(state.older.values, ['off','app','system']);
+      assert.deepEqual(state.opened, [{purpose:'audio'},{purpose:'audio'}]);
+      assert.deepEqual(state.payloads, [['audio','app','h1'],['audio','app',null],['audio','off','absent']]);
+    });
+
+    await t.test('Another app needs an explicit app, keeps focus and offers no Windows picker', async () => {
+      const state = await run(`
+        const s = await make(), from = document.getElementById('from');
+        const bridge = window.__noiseDesktop, saved = {...bridge}, frame = s.caps.pickerFrame;
+        const payloads = [];
+        const apps = [{id:'a',kind:'window',title:'Music',width:800,height:600},{id:'b',kind:'window',title:'Radio',width:800,height:600},
+          {id:'c',kind:'game',title:'Arena',width:1920,height:1080,fps:60}];
+        let lists = [apps, apps, apps.filter(a => a.id !== 'b')], listed = 0;
+        Object.assign(bridge, {
+          updateNativeShare: async (p) => { payloads.push(p); return {state:'ready',audioMode:'app',audioSource:'custom',audioTitle:'Music'}; },
+          openSharePicker: async () => 'picker-1',
+          listShareSources: async () => ({sources: lists[Math.min(listed++, lists.length - 1)]}),
+          selectShareSource: async (_id, sourceId) => 'h-' + sourceId,
+        });
+        s.bannerParent = () => document.body;
+        const source = {kind:'window',title:'Game'};
+        s.active = {channel:5,live:true,nativePending:true,startId:'start',nativeId:'share',source,
+          options:{source,preset:'Auto',audioMode:'app',fps:60,bitrate:15,resolution:1440,codec:'av1',maintainFps:true}};
+        s.caps.audioSourceSwitch = true;
+        const wait = ms => new Promise(r => setTimeout(r, ms));
+        const view = () => ({pressed:[...s.sheet.querySelectorAll('.capture-source[aria-pressed=true]')].map(b => b.dataset.id),
+          cards:[...s.sheet.querySelectorAll('.capture-source')].map(b => b.dataset.id),
+          apply:!s.sheet.querySelector('.submit').disabled, windowsPicker:!!s.sheet.querySelector('.system-picker:not([hidden])')
+            && s.sheet.querySelector('.system-picker').checkVisibility(),
+          focus:document.activeElement?.dataset?.id || ''});
+        const pick = (value) => { const c = s.sheet.querySelector('.share-audio select'); c.value = value; c.dispatchEvent(new Event('change')); };
+        try {
+          // Unframed catalogue.
+          s.caps.pickerFrame = '';
+          let done = s.configure(5,from,'audio');
+          pick('custom');
+          for (let i = 0; i < 50 && !s.sheet.querySelector('.capture-source'); i++) await wait(20);
+          const first = view();
+          s.sheet.querySelector('.submit').click();
+          await wait(50);
+          const notApplied = payloads.length;
+          s.sheet.querySelector('.capture-source[data-id=b]').focus();
+          s.sheet.querySelector('.capture-source[data-id=b]').click();
+          const chosen = view();
+          await wait(3200); // refresh with the same apps keeps the choice
+          const kept = view();
+          await wait(3200); // Radio quits
+          const gone = view();
+          s.sheet.querySelector('.submit').click();
+          await wait(50);
+          const stillNot = payloads.length;
+          s.sheet.querySelector('.capture-source[data-id=a]').click();
+          s.sheet.querySelector('.submit').click();
+          await done;
+          for (let i = 0; i < 50 && s.active.switching; i++) await wait(10);
+          // Framed: the frame's Windows picker action is ignored for audio.
+          s.caps.pickerFrame = frame;
+          done = s.configure(5,from,'audio');
+          pick('custom');
+          dispatchEvent(new CustomEvent('noise-desktop-picker',{detail:{pickerId:'picker-1',action:'system'}}));
+          await wait(100);
+          const framedSystem = {open:!!s.sheet?.open, windowsPicker:[...s.sheet.querySelectorAll('.system-picker')].some(b => b.checkVisibility()), sent:payloads.length};
+          s.sheet.close();
+          await done;
+          return {first, notApplied, chosen, kept, gone, stillNot, framedSystem,
+            payloads:payloads.map(p => [p.change,p.audioMode,p.audioSourceHandle])};
+        } finally {
+          Object.assign(bridge, saved); s.caps.pickerFrame = frame;
+          delete s.caps.audioSourceSwitch; s.sheet?.close(); s.active = null; s.close();
+        }
+      `);
+      assert.deepEqual(state.first.cards, ['a','b','c']);
+      assert.deepEqual(state.first.pressed, [], 'no app chosen on first display');
+      assert.equal(state.first.apply, false);
+      assert.equal(state.first.windowsPicker, false, 'no Windows picker for audio');
+      assert.equal(state.notApplied, 0);
+      assert.deepEqual(state.chosen.pressed, ['b']);
+      assert.equal(state.chosen.apply, true);
+      assert.deepEqual(state.kept.pressed, ['b']);
+      assert.deepEqual(state.gone.cards, ['a','c']);
+      assert.deepEqual(state.gone.pressed, [], 'never another app in place of one that quit');
+      assert.equal(state.gone.apply, false);
+      assert.equal(state.gone.focus, 'c', 'focus moves to the neighbouring card without choosing it');
+      assert.equal(state.stillNot, 0);
+      assert.deepEqual(state.framedSystem, {open:true, windowsPicker:false, sent:1});
+      assert.deepEqual(state.payloads, [['audio','app','h-a']]);
+    });
+
+    await t.test('W91 audio sheet: nothing moves for Another app, Cancel then Apply in the pinned footer', async t => {
+      t.after(async () => {
+        await browser.send('Emulation.setTouchEmulationEnabled', {enabled:false});
+        await browser.send('Emulation.setDeviceMetricsOverride', {width:1280,height:900,deviceScaleFactor:1,mobile:false});
+        await run('delete document.body.dataset.layout; delete document.body.dataset.chrome');
+      });
+      for (const [width, height, touch] of [[820,560,true],[1280,800,false]]) {
+        await browser.send('Emulation.setTouchEmulationEnabled', {enabled:touch});
+        await browser.send('Emulation.setDeviceMetricsOverride', {width,height,deviceScaleFactor:1,mobile:false});
+        for (const framed of [true,false]) {
+          const state = await run(`
+            if (${touch}) Object.assign(document.body.dataset,{layout:'compact',chrome:'custom'});
+            const s = await make(), from = document.getElementById('from'), frame = s.caps.pickerFrame;
+            const list = window.__noiseDesktop.listShareSources;
+            window.__noiseDesktop.listShareSources = async () => ({sources:[{id:'a',title:'Music',kind:'window',width:800,height:600}]});
+            s.caps.audioSourceSwitch = true;
+            if (!${framed}) s.caps.pickerFrame = '';
+            const source = {kind:'window',title:'Game'};
+            s.active = {channel:5,live:true,nativePending:true,startId:'start',nativeId:'share',source,
+              options:{source,preset:'Auto',audioMode:'app',fps:60,bitrate:15,resolution:1440,codec:'av1',maintainFps:true}};
+            try {
+              s.configure(5,from,'audio');
+              dispatchEvent(new CustomEvent('noise-desktop-picker',{detail:{pickerId:'picker-1',action:'ready'}}));
+              const sheet = s.sheet, q = sel => sheet.querySelector(sel);
+              for (let i = 0; i < 50 && !${framed} && !q('.capture-source'); i++) await new Promise(r => setTimeout(r, 20));
+              await Promise.all(sheet.getAnimations().map(a => a.finished));
+              const rect = e => { const r = e.getBoundingClientRect(); return [Math.round(r.left),Math.round(r.top),Math.round(r.width),Math.round(r.height)]; };
+              const measure = () => ({head:rect(q('header')), select:rect(q('.share-audio select')).filter((_, i) => i !== 2), cancel:rect(q('.cancel')), apply:rect(q('.submit')),
+                list:rect(q(${framed} ? '.source-frame' : '.source-wrap')), sheet:rect(sheet)});
+              const before = measure();
+              const choice = q('.share-audio select'); choice.value = 'custom'; choice.dispatchEvent(new Event('change'));
+              const after = measure();
+              const body = q('.share-body'), foot = q('footer');
+              const buttons = [...foot.querySelectorAll('button')].filter(b => !b.hidden).map(b => b.className);
+              return {before, after, buttons, scroll:body.scrollHeight - body.clientHeight,
+                footer:foot.getBoundingClientRect().bottom <= innerHeight, top:sheet.getBoundingClientRect().top >= 0,
+                applyAfterCancel:q('.cancel').compareDocumentPosition(q('.submit')) === Node.DOCUMENT_POSITION_FOLLOWING,
+                selectAboveList:q('.share-audio select').getBoundingClientRect().bottom <= q(${framed} ? '.source-frame' : '.source-wrap').getBoundingClientRect().top,
+                host:[q('.cancel'), q('.submit')].map(b => getComputedStyle(b).visibility),
+                applyEnabled:!q('.submit').disabled, frameInView:${framed} ? q('.source-frame').getBoundingClientRect().bottom <= foot.getBoundingClientRect().top : true};
+            } finally {
+              window.__noiseDesktop.listShareSources = list; s.caps.pickerFrame = frame;
+              delete s.caps.audioSourceSwitch; s.sheet?.close(); s.active = null; s.close();
+            }
+          `);
+          const label = `${width}×${height} ${framed ? 'framed' : 'listed'}`;
+          assert.deepEqual(state.after, state.before, label + ': controls keep their positions');
+          assert.equal(state.scroll, 0, label);
+          assert.ok(state.footer && state.top && state.frameInView, label + JSON.stringify(state));
+          assert.ok(state.applyAfterCancel && state.before.apply[0] > state.before.cancel[0], label + ': Cancel first');
+          assert.equal(state.before.apply[1], state.before.cancel[1], label + ': Apply beside Cancel, never above');
+          assert.ok(state.selectAboveList, label);
+          assert.equal(state.applyEnabled, false, label + ': Apply waits for an app');
+          assert.deepEqual(state.host, framed ? ['hidden','hidden'] : ['visible','visible'], label + ': framed, the frame owns Cancel and Apply');
+        }
+      }
+    });
+
+    await t.test('failed audio picker open restores host Cancel while keeping Apply disabled for Another app', async () => {
+      const state = await run(`
+        const s = await make(), from = document.getElementById('from');
+        const bridge = window.__noiseDesktop, open = bridge.openSharePicker;
+        bridge.openSharePicker = async () => { throw new Error('Native capture is unavailable'); };
+        s.caps.audioSourceSwitch = true;
+        const source = {kind:'window',title:'Game'};
+        s.active = {channel:5,live:true,nativePending:true,startId:'start',nativeId:'share',source,
+          audioSource:'custom',audioTitle:'Music',
+          options:{source,preset:'Auto',audioMode:'app',fps:60,bitrate:15,resolution:1440,codec:'av1',maintainFps:true}};
+        try {
+          const done = s.configure(5, from, 'audio');
+          await new Promise(r => setTimeout(r, 50));
+          const q = sel => s.sheet.querySelector(sel);
+          const onCustom = {
+            frameHidden: q('.source-frame').hidden,
+            statusHidden: q('.frame-status').hidden,
+            statusText: q('.frame-status').textContent,
+            cancelVisible: getComputedStyle(q('.cancel')).visibility,
+            submitVisible: getComputedStyle(q('.submit')).visibility,
+            submitDisabled: q('.submit').disabled,
+          };
+          const choice = q('.share-audio select');
+          choice.value = 'off'; choice.dispatchEvent(new Event('change'));
+          const onOff = {
+            statusHidden: q('.frame-status').hidden,
+            cancelVisible: getComputedStyle(q('.cancel')).visibility,
+            submitDisabled: q('.submit').disabled,
+          };
+          choice.value = 'custom'; choice.dispatchEvent(new Event('change'));
+          const backCustom = {
+            statusHidden: q('.frame-status').hidden,
+            cancelVisible: getComputedStyle(q('.cancel')).visibility,
+            submitDisabled: q('.submit').disabled,
+          };
+          q('.cancel').click();
+          const closedByCancel = !s.sheet.open;
+          await done;
+          return {onCustom, onOff, backCustom, closedByCancel};
+        } finally {
+          bridge.openSharePicker = open;
+          delete s.caps.audioSourceSwitch; s.sheet?.close(); s.active = null; s.close();
+        }
+      `);
+      assert.deepEqual(state.onCustom, {
+        frameHidden: true, statusHidden: false, statusText: 'Sources unavailable',
+        cancelVisible: 'visible', submitVisible: 'visible', submitDisabled: true,
+      });
+      assert.deepEqual(state.onOff, { statusHidden: true, cancelVisible: 'visible', submitDisabled: false });
+      assert.deepEqual(state.backCustom, { statusHidden: false, cancelVisible: 'visible', submitDisabled: true });
+      assert.equal(state.closedByCancel, true);
+    });
+
     await t.test('browser tab audio, ended tracks and source changes describe the actual scope', async () => {
       await run(`window.fakeAudio = Object.assign(new EventTarget(),{readyState:'live',enabled:true});
         share.active={channel:5,live:true,codec:'h264',captureNotice:'Native capture failed on the previous attempt.',

@@ -25,11 +25,16 @@ pub enum Source {
     Game { video_track: u8 },
 }
 pub struct Publisher {
-    _endpoint: quinn::Endpoint,
     connection: quinn::Connection,
+    _endpoint: quinn::Endpoint,
     encoder: Encoder,
     track: u8,
     channels: usize,
+}
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.connection.close(0u8.into(), b"audio ended");
+    }
 }
 async fn join(
     login: &Login,

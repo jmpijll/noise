@@ -3203,5 +3203,155 @@ async fn production_serve_enables_previews_and_streaming_by_default() -> Result<
     .await
 }
 
+/// RC17 blocker regression with room previews enabled: after a clean restart
+/// (before any host event is emitted), `events.wait(since: 0)` bootstraps
+/// immediately to a non-zero cursor, subsequent waits park cleanly, a
+/// reconnecting client with pre-restart cursors resets and gets `channels`
+/// once then parks, and preview invalidations wake the parked idle wait even
+/// while host `seq` has not moved past its initial cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_idle_wait_parks_and_delivers_preview_invalidations() -> Result<()> {
+    bounded(async {
+        let mut rig = Rig::with(|hooks| {
+            hooks.set_pause_maintenance(true);
+            hooks
+        })
+        .await?;
+        let owner = rig.owner_session.clone();
+        for i in 0..3 {
+            rig.owner(
+                "history",
+                json!({"op":"send_message","channel_id":accounts::GENERAL_TEXT,"client_message_id":format!("pre-{i}"),"body":"before restart"}),
+            )
+            .await?;
+        }
+        let (old_seq, old_preview_seq) = rig.cursors(&owner).await?;
+
+        // Clean restart: fresh EventBus (no host events yet) and bumped preview floor.
+        rig.restart().await?;
+
+        // 1. New client fast bootstrap (`since: 0`, no `preview_since`).
+        let t0 = Instant::now();
+        let boot = ok(rig.wait(&owner, 0, None, 5_000).await?);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "first-request bootstrap must return immediately, took {:?}",
+            t0.elapsed()
+        );
+        let seq = boot["seq"].as_u64().context("seq")?;
+        let pseq = boot["preview_seq"].as_u64().context("preview_seq")?;
+        assert!(seq > 0, "fresh host must hand out a non-zero cursor: {boot}");
+        assert!(pseq > old_preview_seq, "restarted preview floor advances past prior run");
+        assert_eq!(boot["events"], json!([]));
+
+        // 2. Follow-up wait parks cleanly instead of spinning.
+        let t1 = Instant::now();
+        let idle = ok(rig.wait(&owner, seq, Some(pseq), 700).await?);
+        assert!(
+            t1.elapsed() >= Duration::from_millis(500),
+            "idle wait after bootstrap must park, returned in {:?}",
+            t1.elapsed()
+        );
+        assert_eq!(idle["seq"].as_u64(), Some(seq), "{idle}");
+        assert_eq!(idle["preview_seq"].as_u64(), Some(pseq), "{idle}");
+        assert_eq!(idle["events"], json!([]));
+
+        // 3. Reconnecting client with stale pre-restart cursors resets once with `channels`, then parks.
+        assert!(old_seq > seq, "pre-restart seq ({old_seq}) should exceed fresh bus head ({seq})");
+        let t2 = Instant::now();
+        let reconnect = ok(rig.wait(&owner, old_seq, Some(old_preview_seq), 5_000).await?);
+        assert!(
+            t2.elapsed() < Duration::from_secs(2),
+            "reconnect with stale cursors must answer promptly, took {:?}",
+            t2.elapsed()
+        );
+        assert_eq!(reconnect["seq"].as_u64(), Some(seq), "{reconnect}");
+        assert_eq!(reconnect["preview_seq"].as_u64(), Some(pseq), "{reconnect}");
+        assert!(
+            reconnect["events"]
+                .as_array()
+                .context("events")?
+                .iter()
+                .any(|e| e["kind"] == "channels"),
+            "trimmed preview cursor after restart must emit channels refresh: {reconnect}"
+        );
+
+        let t3 = Instant::now();
+        let after_reconnect = ok(rig.wait(&owner, seq, Some(pseq), 700).await?);
+        assert!(
+            t3.elapsed() >= Duration::from_millis(500),
+            "wait after reconnect reset must park, returned in {:?}",
+            t3.elapsed()
+        );
+        assert_eq!(after_reconnect["seq"].as_u64(), Some(seq), "{after_reconnect}");
+        assert_eq!(after_reconnect["preview_seq"].as_u64(), Some(pseq), "{after_reconnect}");
+
+        // 4. Preview invalidation wakes a parked idle wait while host `seq` is still at its initial cursor.
+        let waiter = {
+            let client = Client::connect(rig.host()).await?;
+            let session = owner.clone();
+            tokio::spawn(async move {
+                let reply = client
+                    .call(
+                        Some(&session),
+                        "events",
+                        json!({"op":"wait","since":seq,"timeout_ms":5_000,"preview_since":pseq}),
+                    )
+                    .await;
+                client.close();
+                reply
+            })
+        };
+        sleep(Duration::from_millis(200)).await;
+        assert!(!waiter.is_finished(), "preview wait must stay parked while idle");
+        let t4 = Instant::now();
+        rig.consent(&owner, VOICE, true).await?;
+        let woken = ok(timeout(WAIT, waiter).await???);
+        assert!(
+            t4.elapsed() < Duration::from_secs(2),
+            "preview invalidation must wake parked wait promptly, took {:?}",
+            t4.elapsed()
+        );
+        assert_eq!(woken["seq"].as_u64(), Some(seq), "preview invalidation does not move host seq: {woken}");
+        assert_eq!(preview_rooms(&woken), [VOICE], "{woken}");
+        let moved_pseq = woken["preview_seq"].as_u64().context("preview_seq")?;
+        assert!(moved_pseq > pseq, "preview cursor must advance: {woken}");
+
+        // 5. After preview invalidation (still zero host events), the next wait still parks cleanly.
+        let t5 = Instant::now();
+        let idle_again = ok(rig.wait(&owner, seq, Some(moved_pseq), 700).await?);
+        assert!(
+            t5.elapsed() >= Duration::from_millis(500),
+            "wait after preview wake must still park, returned in {:?}",
+            t5.elapsed()
+        );
+        assert_eq!(idle_again["seq"].as_u64(), Some(seq), "{idle_again}");
+        assert_eq!(idle_again["preview_seq"].as_u64(), Some(moved_pseq), "{idle_again}");
+        assert_eq!(idle_again["events"], json!([]));
+
+        // 6. First host event after restart advances host `seq` without moving `preview_seq`.
+        rig.owner(
+            "history",
+            json!({"op":"send_message","channel_id":accounts::GENERAL_TEXT,"client_message_id":"post-1","body":"after restart"}),
+        )
+        .await?;
+        let chat = ok(rig.wait(&owner, seq, Some(moved_pseq), 1_000).await?);
+        assert_eq!(chat["seq"].as_u64(), Some(seq + 1), "{chat}");
+        assert_eq!(chat["preview_seq"].as_u64(), Some(moved_pseq), "{chat}");
+        assert!(
+            chat["events"]
+                .as_array()
+                .context("events")?
+                .iter()
+                .any(|e| e["kind"] == "chat"),
+            "first post-restart host event must be delivered: {chat}"
+        );
+
+        rig.owner.close();
+        rig.host.unwrap().stop().await
+    })
+    .await
+}
+
 #[path = "voice_preview/release.rs"]
 mod release;

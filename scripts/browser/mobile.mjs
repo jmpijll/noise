@@ -219,6 +219,8 @@ async function open(label, { width = 390, height = 844, mobile = true, before, m
   browsers.add(b);
   await b.send('Page.enable');
   await b.send('Page.addScriptToEvaluateOnNewDocument', { source: FAKE_MIC + MEDIA_SESSION_PROBE + PROBES });
+  // rc.11: go-live rows show only with Stream activity in chat on.
+  await b.send('Page.addScriptToEvaluateOnNewDocument', { source: "try { localStorage.setItem('noise.chat.stream-activity.v1', 'on'); } catch {}" });
   await device(b, width, height, mobile);
   // Something stored on the origin before Noise's worker exists.
   if (before) {

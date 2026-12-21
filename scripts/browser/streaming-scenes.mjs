@@ -30,6 +30,8 @@ export async function decodeScene(app,scene) {
   await app.ready();
   await app.joinVoice('squad');
   await app.eval(`navigator.mediaCapabilities.decodingInfo=async()=>({supported:${scene!=='decode-unsupported'},smooth:false,powerEfficient:false});`);
+  // rc.11: the go-live row shows only with Stream activity in chat on.
+  await app.eval("localStorage.setItem('noise.chat.stream-activity.v1','on');dispatchEvent(new StorageEvent('storage',{key:'noise.chat.stream-activity.v1',newValue:'on'}));");
   await app.openChannel('general');
   await app.waitFor('activity Watch',"!!document.querySelector('#feed .ev-watch:not([hidden])')");
   await app.click('#feed .ev-watch:not([hidden])');

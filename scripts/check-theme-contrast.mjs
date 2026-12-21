@@ -117,6 +117,39 @@ function pairs(t, shared) {
   text('amber', [['amber-soft', 'bg2']], 'accent on accent-soft');
   for (const mark of ['green', 'amber']) out.push(['health chart mark', mark, 'bg1', 3]);
   const values = { ...shared, ...t };
+  // Gradient themes (live.css, "Gradient themes"): text over the brightest
+  // point of each wash colour, through the tint of each surface it sits on.
+  if (values['wash-a']) {
+    const tint = (colour, mix) => {
+      const [r, g, b] = [1, 3, 5].map((i) => parseInt(values[colour].slice(i, i + 2), 16));
+      return `rgba(${r}, ${g}, ${b}, ${parseFloat(values[mix]) / 100})`;
+    };
+    const pane = tint('bg0', 'wash-pane-mix');
+    for (const wash of ['wash-a', 'wash-b']) {
+      const peak = tint(wash, wash + '-mix');
+      const where = {
+        conversation: [tint('bg0', 'wash-chat-mix'), peak, 'bg2'],
+        rail: [tint('bg0', 'wash-rail-mix'), peak, 'bg2'],
+        pane: [pane, peak, 'bg2'],
+        'me strip': [pane, pane, peak, 'bg2'],
+        composer: [tint('fg', 'wash-field-mix'), tint('bg0', 'wash-chat-mix'), peak, 'bg2'],
+        jump: [tint('fg', 'wash-field-mix'), pane, peak, 'bg2'],
+        'row hover': [tint('fg', 'wash-hover-mix'), pane, peak, 'bg2'],
+        'current row': [tint('fg', 'wash-select-mix'), pane, peak, 'bg2'],
+      };
+      for (const [name, surface] of Object.entries(where)) {
+        const label = `${wash} ${name}`;
+        // As on the solid themes' bg4, the current row carries no muted text.
+        for (const fg of name === 'current row' ? ['fg', 'fg2'] : ['fg', 'fg2', 'fg3']) out.push([label, fg, surface, 4.5]);
+        out.push([label, 'focus', surface, 3]);
+        if (['conversation', 'rail', 'pane', 'me strip'].includes(name)) {
+          for (const fg of ['txt', 'amber', 'blue', 'green', 'red', 'mention']) out.push([label, fg, surface, 4.5]);
+        }
+      }
+      // Menus, pickers and the palette: the float wash over bg3 and bg2.
+      for (const base of ['bg2', 'bg3']) for (const fg of ['fg', 'fg2', 'fg3', 'amber']) out.push([`${wash} menu`, fg, [tint(wash, 'wash-float-mix'), base], 4.5]);
+    }
+  }
   // Aliases (--msg-pending: var(--fg3)) resolve against this theme.
   const value = (k, depth = 0) => {
     const v = values[k] ?? k;

@@ -164,6 +164,8 @@ enum Request {
     VoicePreview(voice_preview::Command),
     /// Streaming v1 (`product/streaming.rs`), on unless `NOISE_STREAMING_V1=0` (needs room previews).
     Streaming(streaming::Command),
+    /// Cross-server DM portable identity binding & canonical DM routing (`cross_dm.rs`).
+    CrossDm(crate::cross_dm::Command),
 }
 
 #[derive(Deserialize)]
@@ -565,6 +567,7 @@ struct Product {
     /// begins, then drained/aborted and joined before `serve` returns.
     background: Mutex<Option<JoinSet<()>>>,
     server_pin: String,
+    server_pin_bytes: crate::identity::Fingerprint,
     /// Exclusive state-directory lock (`host.lock`), explicitly taken and
     /// dropped by `serve_until_with_hooks` as its final step after
     /// `commit_gate.cancel()` has locked out all future SQLite commits.
@@ -642,6 +645,8 @@ struct Product {
     server_muted: Mutex<HashMap<i64, Arc<AtomicBool>>>,
     /// Ephemeral voice-channel invites and rate-limit windows. Leaf lock.
     voice_invites: Mutex<VoiceInviteState>,
+    /// Per-member rate limiter for mutating `cross_dm` commands. Leaf lock.
+    cross_dm_limits: Mutex<crate::cross_dm::RateLimiter>,
     /// Room previews (on unless `NOISE_VOICE_PREVIEW=0`); `None` keeps the
     /// stock host.
     preview: Option<Arc<voice_preview::State>>,

@@ -43,7 +43,7 @@ async fn reply_guard_drops_only_after_response_bytes_flush() {
     let body_h = body_json.clone();
     let conn_task = tokio::spawn(connection(
         server,
-        move |_ip, _req| {
+        move |_ip, _origin, _req| {
             let dropped_h = dropped_h.clone();
             let returned_h = returned_h.clone();
             let body_h = body_h.clone();
@@ -118,7 +118,7 @@ impl TestConn {
         };
         let task = tokio::spawn(connection(
             server,
-            |_ip, _req| async { Reply::bytes(Vec::new()) },
+            |_ip, _origin, _req| async { Reply::bytes(Vec::new()) },
             policy,
             stop_rx,
         ));
@@ -972,7 +972,7 @@ async fn stalled_download_times_out_via_stream_idle_timeout() {
     };
     let conn_task = tokio::spawn(connection(
         server,
-        |_ip, _req| async { Reply::bytes(Vec::new()) },
+        |_ip, _origin, _req| async { Reply::bytes(Vec::new()) },
         policy,
         stop_rx,
     ));
@@ -1054,7 +1054,7 @@ async fn root_and_client_redirect_and_tls_sets_hsts() {
             };
             let conn_task = tokio::spawn(connection(
                 server,
-                |_ip, _req| async { Reply::bytes(Vec::new()) },
+                |_ip, _origin, _req| async { Reply::bytes(Vec::new()) },
                 policy,
                 stop_rx,
             ));

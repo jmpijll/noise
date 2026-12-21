@@ -3,6 +3,11 @@
 
 const BRAND_PNG: &[u8] = include_bytes!("../../assets/pwa/icon-192.png");
 
+/// Raw PNG bytes for the v2 brand mark (used for Windows toast attribution).
+pub fn brand_png_bytes() -> &'static [u8] {
+    BRAND_PNG
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Voice {
     #[default]

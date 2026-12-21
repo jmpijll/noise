@@ -7,12 +7,19 @@ pub(super) fn moderation_command(
     _session: &str,
     ctx: &MemberCtx,
     command: Command,
+    cleared_dm_routes: &mut Vec<i64>,
 ) -> Result<Value> {
     Ok(match command {
         Command::KickMember { member_id, reason } => {
             require_mod_target(tx, actor, ctx.actor_perms, PERM_KICK_MEMBERS, member_id)?;
             let reason = reason.as_deref().map(clean_reason).transpose()?.flatten();
-            remove_member_record(tx, member_id, "kicked", reason.as_deref(), actor)?;
+            cleared_dm_routes.extend(remove_member_record(
+                tx,
+                member_id,
+                "kicked",
+                reason.as_deref(),
+                actor,
+            )?);
             json!({
                 "member_id": member_id,
                 "kicked": true,
@@ -56,7 +63,13 @@ pub(super) fn moderation_command(
                  SELECT member_id, device_hash FROM member_devices WHERE member_id = ?1",
                 [member_id],
             )?;
-            remove_member_record(tx, member_id, "banned", reason.as_deref(), actor)?;
+            cleared_dm_routes.extend(remove_member_record(
+                tx,
+                member_id,
+                "banned",
+                reason.as_deref(),
+                actor,
+            )?);
             json!({
                 "ban_id": ban_id,
                 "member_id": member_id,
@@ -192,7 +205,7 @@ pub(super) fn remove_member_record(
     action: &str,
     reason: Option<&str>,
     actor_id: i64,
-) -> Result<()> {
+) -> Result<Vec<i64>> {
     let ts = now();
     tx.execute(
         "UPDATE members SET removed_at = ?1, rank = 'member', server_muted = 0 WHERE id = ?2",
@@ -248,7 +261,8 @@ pub(super) fn remove_member_record(
         "UPDATE invites SET revoked_at = ?1 WHERE creator_id = ?2 AND revoked_at IS NULL",
         params![ts, member_id],
     )?;
-    Ok(())
+    let cleared_dm_routes = crate::cross_dm::revoke_member_identity_in_tx(tx, member_id, ts)?;
+    Ok(cleared_dm_routes)
 }
 
 fn require_mod_target(

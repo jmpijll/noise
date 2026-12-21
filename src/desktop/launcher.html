@@ -47,20 +47,24 @@
     color: var(--muted); margin: 18px 0 8px;
   }
   .add-form { display: flex; gap: 8px; }
-  input[type="text"] {
+  input:is([type="text"], [type="password"]) {
     flex: 1; min-width: 0; background: var(--bg); color: var(--text);
     border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
     font: inherit; outline: none; transition: border-color 140ms ease;
   }
-  input[type="text"]:focus { border-color: var(--accent); }
-  input[type="text"]:focus-visible,
+  input:is([type="text"], [type="password"]):focus { border-color: var(--accent); }
+  input:is([type="text"], [type="password"]):focus-visible,
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  input[type="text"]::placeholder { color: #8890a4; }
+  input:is([type="text"], [type="password"])::placeholder { color: #8890a4; }
   button {
     font: inherit; font-weight: 600; border-radius: 10px; border: 1px solid transparent;
     cursor: pointer; padding: 9px 14px; transition: background 140ms ease, transform 80ms ease, border-color 140ms ease;
   }
-  button:active { transform: translateY(1px); }
+  button:enabled:active { transform: translateY(1px); }
+  button:disabled { opacity: .48; cursor: not-allowed; }
+  @media (forced-colors: active) {
+    button:disabled { opacity: 1; color: GrayText; border-color: GrayText; }
+  }
   .btn-primary { background: var(--accent); color: var(--accent-ink); }
   .btn-primary:hover { background: var(--accent-hover); }
   .btn-ghost { background: transparent; color: var(--muted); border-color: var(--border); padding: 7px 11px; font-size: 12.5px; }
@@ -90,20 +94,40 @@
   }
   .error.show { display: block; }
   .error, .notice, .update-note { user-select: text; overflow-wrap: anywhere; }
-  .remove-dialog {
-    width: min(390px, calc(100% - 32px)); padding: 20px; border: 1px solid var(--border);
+  .remove-dialog, .id-dialog {
+    width: min(390px, calc(100% - 32px)); max-height: calc(100% - 32px); overflow: auto; padding: 20px; border: 1px solid var(--border);
     border-radius: var(--radius); background: var(--surface); color: var(--text); overflow-wrap: anywhere;
   }
-  .remove-dialog::backdrop { background: rgb(0 0 0 / 60%); }
-  .remove-dialog h2 { font-size: 17px; margin: 0; }
+  .remove-dialog::backdrop, .id-dialog::backdrop { background: rgb(0 0 0 / 60%); }
+  .remove-dialog h2, .id-dialog h2 { font-size: 17px; margin: 0; }
   .remove-dialog p { margin: 8px 0 16px; }
-  .remove-dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
-  #remove-confirm { background: var(--danger); color: var(--bg); }
+  .remove-dialog .actions, .id-dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
+  #remove-confirm, .btn-destructive { background: var(--danger); color: var(--bg); }
+  /* Noise ID backup (W115 A): local to this PC, never a server page. */
+  .id-box { padding: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); }
+  .id-box p { margin: 0; font-size: 12.5px; color: var(--muted); }
+  .id-box .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .id-print { font-family: "Cascadia Mono", Consolas, ui-monospace, monospace; color: var(--text); user-select: text; }
+  .id-note { margin-top: 8px; font-size: 12px; color: var(--text); user-select: text; overflow-wrap: anywhere; }
+  .id-dialog { width: min(420px, calc(100% - 32px)); }
+  .id-dialog p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+  .id-dialog .notice { margin-top: 12px; }
+  .id-dialog label { display: block; margin: 14px 0 6px; font-size: 12.5px; font-weight: 600; }
+  .id-dialog input { width: 100%; }
+  .id-dialog input[aria-invalid="true"] { border-color: var(--danger); }
+  .id-dialog .hint { margin-top: 6px; font-size: 12px; color: var(--muted); }
+  .id-dialog .error { margin-top: 12px; margin-bottom: -4px; }
+  .id-dialog .actions { margin-top: 16px; flex-wrap: wrap; }
+  .id-file { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 8px 8px 8px 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
+  .id-file span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .id-compare { margin: 12px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
+  .id-compare dt { color: var(--muted); }
+  .id-compare dd { margin: 0; }
   @media (pointer: coarse) {
-    button, input[type="text"] { min-width: 44px; min-height: 44px; }
+    button, input:is([type="text"], [type="password"]) { min-width: 44px; min-height: 44px; }
   }
   @media (forced-colors: active) {
-    button:focus-visible, input[type="text"]:focus-visible { outline-color: Highlight; }
+    button:focus-visible, input:is([type="text"], [type="password"]):focus-visible { outline-color: Highlight; }
   }
   .notice {
     margin-top: 12px; padding: 10px 12px; border-radius: 10px; font-size: 12.5px;
@@ -158,6 +182,19 @@
     <div class="section-label">Saved Servers</div>
     <div id="servers" class="servers"></div>
 
+    <section id="noise-id" aria-labelledby="noise-id-label" hidden>
+      <div class="section-label" id="noise-id-label">Noise ID</div>
+      <div class="id-box">
+        <p id="id-summary">Your ID stays on this PC. Back it up to a passphrase-protected file in case you lose this PC.</p>
+        <p id="id-print" hidden></p>
+        <div class="actions">
+          <button id="id-backup" type="button" class="btn-ghost">Back up your ID</button>
+          <button id="id-restore" type="button" class="btn-ghost">Restore from a backup file</button>
+        </div>
+      </div>
+      <div id="id-note" class="id-note" role="status" hidden></div>
+    </section>
+
     <div class="foot">
       <span id="version">Noise</span>
       <button id="check-update" type="button" class="btn-ghost">Check for updates</button>
@@ -173,6 +210,51 @@
     <button type="button" class="btn-ghost" id="remove-cancel" autofocus>Cancel</button>
     <button type="button" id="remove-confirm">Remove</button>
   </div>
+</dialog>
+<dialog class="id-dialog" aria-labelledby="id-title">
+  <h2 id="id-title"></h2>
+  <div data-step="backup" hidden>
+    <p id="id-desc-backup">Saves your Noise ID to a file locked with a passphrase. No server accounts or chat history are included; they stay on each server.</p>
+    <div class="notice"><strong>Keep the file and passphrase safe</strong><span class="detail">If you lose this PC and either one, nobody can recover this ID. Noise cannot reset the passphrase.</span></div>
+    <label for="id-pass">Passphrase</label>
+    <input id="id-pass" type="password" autocomplete="off" spellcheck="false" aria-describedby="id-pass-hint">
+    <div id="id-pass-hint" class="hint">At least 12 characters. A few unrelated words work well.</div>
+    <label for="id-pass2">Confirm passphrase</label>
+    <input id="id-pass2" type="password" autocomplete="off" spellcheck="false">
+    <div class="actions">
+      <button type="button" class="btn-ghost id-cancel">Cancel</button>
+      <button type="button" class="btn-primary" id="id-save">Save backup…</button>
+    </div>
+  </div>
+  <div data-step="choose" hidden>
+    <p id="id-desc-choose">Restores your Noise ID only. No server accounts or chat history are in the file; sign in to each server as usual.</p>
+    <div class="actions">
+      <button type="button" class="btn-ghost id-cancel">Cancel</button>
+      <button type="button" class="btn-primary" id="id-choose">Choose file…</button>
+    </div>
+  </div>
+  <div data-step="unlock" hidden>
+    <p id="id-desc-unlock">Enter the passphrase you chose when you saved this backup.</p>
+    <div class="id-file"><span id="id-file"></span><button type="button" class="btn-ghost" id="id-rechoose">Choose another</button></div>
+    <label for="id-rpass">Passphrase</label>
+    <input id="id-rpass" type="password" autocomplete="off" spellcheck="false">
+    <div class="actions">
+      <button type="button" class="btn-ghost id-cancel">Cancel</button>
+      <button type="button" class="btn-primary" id="id-unlock">Restore</button>
+    </div>
+  </div>
+  <div data-step="replace" hidden>
+    <p id="id-desc-replace">Replacing the current Noise ID removes it from this PC. You can only get it back from a backup. Servers where you linked it will ask you to confirm the change.</p>
+    <dl class="id-compare">
+      <dt>On this PC</dt><dd class="id-print" id="id-current"></dd>
+      <dt>In the backup</dt><dd class="id-print" id="id-incoming"></dd>
+    </dl>
+    <div class="actions">
+      <button type="button" class="btn-ghost id-cancel" id="id-keep">Keep current ID</button>
+      <button type="button" class="btn-destructive" id="id-replace">Replace ID</button>
+    </div>
+  </div>
+  <div id="id-error" class="error" role="alert"></div>
 </dialog>
 <script>
 (async function () {
@@ -193,8 +275,195 @@
   let removing = false;
   cancelRemoval.onclick = () => removal.close();
 
+  // Noise ID backup and restore (W115 A). Only this bundled page offers it:
+  // the passphrase goes to the app once per action and nowhere else. Fields
+  // are cleared whenever the dialog closes; nothing is stored or logged.
+  const $ = (id) => document.getElementById(id);
+  const ID_MIN = 12;
+  const idSection = $('noise-id'), idPrint = $('id-print'), idNote = $('id-note');
+  const idBackupBtn = $('id-backup'), idRestoreBtn = $('id-restore');
+  const idDialog = document.querySelector('.id-dialog');
+  const idErr = $('id-error');
+  const pass1 = $('id-pass'), pass2 = $('id-pass2'), rpass = $('id-rpass');
+  const idSupported = Boolean(desktop && desktop.backupNoiseId && desktop.chooseNoiseIdBackup && desktop.restoreNoiseId);
+  const ID_TITLES = { backup: 'Back up your Noise ID', choose: 'Restore from a backup file', unlock: 'Restore from a backup file', replace: 'Replace the Noise ID on this PC?' };
+  const ID_FOCUS = { backup: pass1, choose: $('id-choose'), unlock: rpass, replace: $('id-keep') };
+  const BAD_FILE = 'That file is not a Noise ID backup, or it is damaged.';
+  let idStep = null, idToken = null, idOpener = null, idBusy = false;
+
+  function renderNoiseId(state) {
+    idSection.hidden = !idSupported;
+    const id = state.noiseId;
+    const none = Boolean(id && id.present === false);
+    idBackupBtn.disabled = none;
+    idPrint.hidden = !(none || (id && id.fingerprint));
+    idPrint.textContent = none ? 'No Noise ID on this PC yet.' : id && id.fingerprint ? 'On this PC: ' : '';
+    if (!none && id && id.fingerprint) {
+      const print = document.createElement('span');
+      print.className = 'id-print';
+      print.textContent = id.fingerprint;
+      idPrint.append(print);
+    }
+  }
+  function showIdError(msg) {
+    idErr.textContent = msg || '';
+    idErr.classList.toggle('show', Boolean(msg));
+  }
+  function invalid(field, msg) {
+    field.setAttribute('aria-invalid', 'true');
+    showIdError(msg);
+    field.focus();
+    field.select();
+  }
+  function setStep(step) {
+    idStep = step;
+    for (const el of idDialog.querySelectorAll('[data-step]')) el.hidden = el.dataset.step !== step;
+    $('id-title').textContent = ID_TITLES[step];
+    idDialog.setAttribute('aria-describedby', 'id-desc-' + step);
+    showIdError('');
+    // Errors sit just above the step's buttons.
+    idDialog.querySelector('[data-step="' + step + '"] > .actions').before(idErr);
+    ID_FOCUS[step].focus();
+  }
+  function openId(step, opener) {
+    if (idDialog.open || removal.open) return;
+    idOpener = opener;
+    idNote.hidden = true;
+    idDialog.showModal();
+    setStep(step);
+  }
+  function dropToken() {
+    if (idToken && desktop.cancelNoiseIdRestore) desktop.cancelNoiseIdRestore(idToken).catch(() => {});
+    idToken = null;
+  }
+  function clearPassphrases() {
+    for (const field of [pass1, pass2, rpass]) { field.value = ''; field.removeAttribute('aria-invalid'); }
+  }
+  // Closing forgets everything at once (the close event comes later).
+  function forgetId() {
+    clearPassphrases();
+    dropToken();
+    showIdError('');
+    idStep = null;
+  }
+  const refocus = () => { if (idOpener && idOpener.isConnected && !idOpener.disabled) idOpener.focus(); };
+  function closeId() {
+    forgetId();
+    if (!idDialog.open) return;
+    idDialog.close();
+    refocus();
+  }
+  idDialog.addEventListener('cancel', (e) => { if (idBusy) e.preventDefault(); else forgetId(); });
+  idDialog.addEventListener('close', () => {
+    if (idDialog.open) return; // already opened again
+    forgetId();
+    refocus();
+  });
+  addEventListener('pagehide', closeId);
+  for (const btn of idDialog.querySelectorAll('.id-cancel')) btn.onclick = closeId;
+  for (const field of [pass1, pass2, rpass]) field.addEventListener('input', () => field.removeAttribute('aria-invalid'));
+  function finish(msg) {
+    closeId();
+    idNote.textContent = msg;
+    idNote.hidden = false;
+  }
+  // One native action at a time: `call` starts it during the click (the
+  // app's file dialogs need the gesture); the dialog stays open, and Escape
+  // waits, until it answers. Controls come back before `handle` runs so it
+  // can move focus.
+  async function idRun(call, handle) {
+    if (idBusy) return;
+    showIdError('');
+    let pending;
+    try { pending = call(); } catch (err) { pending = Promise.reject(err); }
+    idBusy = true;
+    const was = document.activeElement;
+    const controls = [...idDialog.querySelectorAll('button, input')];
+    idDialog.setAttribute('aria-busy', 'true');
+    for (const el of controls) el.disabled = true;
+    let res, failed = null;
+    try { res = await pending; } catch (err) { failed = err; }
+    idBusy = false;
+    idDialog.removeAttribute('aria-busy');
+    for (const el of controls) el.disabled = false;
+    if (!idDialog.open) return;
+    if (was && idDialog.contains(was) && was.offsetParent) was.focus();
+    try {
+      if (failed) throw failed;
+      await handle(res || {});
+    } catch (err) {
+      showIdError(String((err && err.message) || err || 'Something went wrong. Try again.'));
+    }
+  }
+  idBackupBtn.onclick = () => openId('backup', idBackupBtn);
+  idRestoreBtn.onclick = () => openId('choose', idRestoreBtn);
+  // Native file dialogs need the click itself: validate first, then call
+  // the app before anything awaits.
+  $('id-save').onclick = () => {
+    for (const field of [pass1, pass2]) field.removeAttribute('aria-invalid');
+    if (pass1.value.length < ID_MIN) return invalid(pass1, 'Use at least ' + ID_MIN + ' characters.');
+    if (pass1.value !== pass2.value) return invalid(pass2, 'The passphrases do not match.');
+    return idRun(() => desktop.backupNoiseId(pass1.value), (res) => {
+      const status = res.status;
+      if (status === 'saved') return finish('Backup saved' + (res.fileName ? ' as ' + res.fileName : '') + '. Keep a copy somewhere other than this PC.');
+      if (status === 'cancelled') return;
+      if (status === 'no-id') return showIdError('There is no Noise ID on this PC to back up.');
+      if (status === 'weak-passphrase') return invalid(pass1, 'Use at least ' + (res.minLength || ID_MIN) + ' characters.');
+      throw new Error('The backup was not saved. Try again.');
+    });
+  };
+  const choose = () => idRun(() => desktop.chooseNoiseIdBackup(), (res) => {
+    const status = res.status;
+    if (status === 'cancelled') return;
+    if (status === 'invalid-file') return showIdError(BAD_FILE);
+    if (status !== 'chosen' || !res.token) throw new Error('Could not open that file. Try again.');
+    dropToken();
+    idToken = res.token;
+    $('id-file').textContent = res.fileName || 'Backup file';
+    $('id-file').title = res.fileName || '';
+    rpass.value = '';
+    rpass.removeAttribute('aria-invalid');
+    setStep('unlock');
+  });
+  $('id-choose').onclick = choose;
+  $('id-rechoose').onclick = choose;
+  const restore = (replace) => {
+    if (!rpass.value) return invalid(rpass, 'Enter the passphrase for this backup.');
+    return idRun(() => desktop.restoreNoiseId({ token: idToken, passphrase: rpass.value, replace }), (res) => {
+      const status = res.status;
+      if (status === 'restored') {
+        idToken = null;
+        finish('Noise ID restored' + (res.fingerprint ? ': ' + res.fingerprint : '') + '.');
+        return refresh();
+      }
+      if (status === 'replace-required') {
+        $('id-current').textContent = res.current || 'Unknown';
+        $('id-incoming').textContent = res.incoming || 'Unknown';
+        return setStep('replace');
+      }
+      if (status === 'wrong-passphrase') {
+        if (idStep !== 'unlock') setStep('unlock');
+        return invalid(rpass, 'That passphrase does not open this backup.');
+      }
+      if (status === 'invalid-file' || status === 'expired') {
+        idToken = null;
+        rpass.value = '';
+        setStep('choose');
+        return showIdError(status === 'expired' ? 'Choose the backup file again.' : BAD_FILE);
+      }
+      throw new Error('Your Noise ID was not restored. Try again.');
+    });
+  };
+  $('id-unlock').onclick = () => restore(false);
+  $('id-replace').onclick = () => restore(true);
+  // Enter in a passphrase field continues the step (there is no form, so
+  // the browser has no submission to offer to save).
+  pass1.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); pass2.value ? $('id-save').click() : pass2.focus(); } });
+  pass2.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('id-save').click(); } });
+  rpass.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('id-unlock').click(); } });
+
   function askRemoval(server) {
-    if (removing || removal.open) return;
+    if (removing || removal.open || idDialog.open) return;
     document.getElementById('remove-title').textContent = 'Remove ' + (server.name || server.url) + '?';
     document.getElementById('remove-confirm').onclick = async () => {
       removal.close();
@@ -275,6 +544,7 @@
     const state = await desktop.getState();
     verEl.textContent = 'Noise v' + (state.version || '');
     renderNotices(state);
+    renderNoiseId(state);
     const failed = new Set((state.loadProblems || []).map((p) => originOf(p.url)));
     listEl.textContent = '';
     const servers = state.servers || [];
@@ -342,7 +612,7 @@
   };
   backBtn.addEventListener('click', goBack);
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !e.defaultPrevented && !e.repeat && !removal.open) goBack();
+    if (e.key === 'Escape' && !e.defaultPrevented && !e.repeat && !removal.open && !idDialog.open) goBack();
   });
   window.addEventListener('noise-desktop-servers', () => { refresh().catch(() => {}); });
 

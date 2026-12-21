@@ -77,9 +77,17 @@ For a headless hardware check on Windows with FFmpeg on the path, run `cargo tes
 
 ### Following launcher-to-game windows
 
-For League of Legends, open **Go live** in Noise for Windows and select the League lobby under **Games** or **Windows** before the match starts. Confirm the share uses **Native GPU capture**. A display share, browser capture or the Windows system picker does not identify a launcher to follow. If the match is already open, select its window directly.
+For League of Legends, open **Go live** in Noise for Windows. Select the lobby or an already running match under **Games** or **Windows**. Use **Native GPU capture**. Display shares, browser capture and the Windows system picker do not identify a launcher to follow.
 
-Noise checks for a newly opened match while sharing a recognized launcher. It can switch per-app audio with the picture, reattach when League replaces the match window, and return to a relaunched lobby after the game exits. When either window closes, Noise keeps the share open for up to 15 seconds for the replacement. Alt-tabbing keeps the current game selected. Pre-existing game windows are excluded. Other supported launchers include Riot Client, Minecraft launchers and Battle.net.
+Noise looks for a new match while sharing a recognised launcher. Starting from the match also enables return to the League client. When a tracked window closes, Noise allows up to 30 seconds for a replacement. Alt-tabbing keeps the current game selected. If several windows are plausible, use **Change source** to pick the right one.
+
+Minecraft detection recognises Prism Launcher, MultiMC, CurseForge, Modrinth, ATLauncher, GDLauncher and other launchers. A shared Java runtime alone is insufficient. Noise checks the game window title or a game rendering window with evidence that the launcher started it. For a pack with a custom title and a detached launcher, select the game window directly. Other launcher rules cover Battle.net and Final Fantasy XIV.
+
+### Changing sound while sharing
+
+Open **Sharing → Stream audio**. **Shared app only** follows the captured app. **Another app** lets you select a different app explicitly while keeping the picture. If the selection disappears before you apply it, choose again. **All PC audio** can include conversations and alerts from other apps. Choose **Off** to stop sharing sound. These options depend on the Windows capture path and the installed client version.
+
+Windows per-app audio follows a process tree. Protected audio or sound produced by a separate process may be absent. See [Microsoft’s application loopback sample](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/). Check a live match with a listener before relying on automatic transitions for a broadcast.
 
 ### Mid-stream quality changes
 

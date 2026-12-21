@@ -2465,6 +2465,8 @@ export class NoiseOffline extends EventTarget {
           }
         }
         await this.setState(item, 'failed', err.message === 'conflict:thread_root_gone' && err.detail === 'expired' ? 'conflict:thread_root_gone:expired' : err.message);
+        // A linked DM now continues elsewhere (cross-dm.mjs): the page reads its route again.
+        if (err.message === 'conflict:dm_redirected') try { this.onDmRedirected?.(item.c, err); } catch {}
       }
     }
   }

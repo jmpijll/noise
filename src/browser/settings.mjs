@@ -3,7 +3,7 @@ import { icon } from './icons.mjs';
 import { createMicTester, syncRangeFill, NoiseFloor } from './room-media.mjs';
 import { searchSettings } from './settings-search.mjs';
 import { DESKTOP_GLOBAL, label as shortcutLabel } from './shortcuts.mjs';
-import { cueGroups, playChime, uploadSoundboardClip, formatDuration, unconfirmedWrite } from './extras.mjs';
+import { cueGroups, cueStyleHelp, cueStyleOf, playChime, uploadSoundboardClip, formatDuration, unconfirmedWrite } from './extras.mjs';
 import { mountKeybinds } from './keybinds.mjs';
 import { mountHealth, initReachability } from './health.mjs';
 import { safeHref } from './chat.mjs';
@@ -89,6 +89,7 @@ function loadPrefs() {
   if (typeof prefs?.chimes === 'boolean') result.chimes = prefs.chimes;
   result.sounds = prefs?.sounds !== false;
   result.cueVolume = Number.isInteger(prefs?.cueVolume) && prefs.cueVolume >= 0 && prefs.cueVolume <= 100 ? prefs.cueVolume : 100;
+  result.cueStyle = cueStyleOf(prefs);
   result.cueChoices = {};
   for (const group of Object.values(cueGroups)) for (const kind of Object.keys(group)) {
     const choice = prefs?.cueChoices?.[kind];
@@ -1326,6 +1327,16 @@ export class Settings {
         else localStorage.removeItem(key);
       } catch { this.toast('Entrance sound changed for this session only.', 'err'); }
     });
+    // Sound style: its line says what the chosen style is, and a change
+    // plays someone joining in it (the saving is bindPrefs').
+    const styleHelp = () => { if ($('sd-cs')) $('sd-cs').textContent = cueStyleHelp[cueStyleOf(this.prefs)]; };
+    styleHelp();
+    on('cue-style', 'change', () => {
+      this.prefs.cueStyle = cueStyleOf({ cueStyle: $('cue-style').value });
+      styleHelp();
+    });
+    on('cue-style-play', 'click', () =>
+      playChime('memberJoin', true, media.outputId, this.prefs.cueVolume, cueStyleOf(this.prefs)));
     for (const [group, entries] of Object.entries(cueGroups)) {
       const list = $(group === 'chimes' ? 'voice-cues' : 'interaction-cues');
       if (!list) continue;
@@ -1350,7 +1361,7 @@ export class Settings {
         preview.className = 'chrome-btn';
         preview.textContent = 'Play';
         preview.setAttribute('aria-label', 'Preview ' + text.toLowerCase());
-        preview.onclick = () => playChime(kind, true, media.outputId, this.prefs.cueVolume);
+        preview.onclick = () => playChime(kind, true, media.outputId, this.prefs.cueVolume, cueStyleOf(this.prefs));
         row.append(label, preview, checkbox);
         list.append(row);
       }
@@ -1383,7 +1394,7 @@ export class Settings {
       'soundboard-volume': ['soundboard-volume-label', 'Soundboard volume'],
     };
     const toasts = {
-      'cue-volume': 'Sound volume', 'prefs-sounds': 'Notification sounds',
+      'cue-volume': 'Sound volume', 'cue-style': 'Sound style', 'prefs-sounds': 'Notification sounds',
       'voice-volume': 'Voice volume', 'game-volume': 'Game audio volume', 'soundboard-volume': 'Soundboard volume', 'prefs-chimes': 'Voice sounds', 'interaction-sounds': 'Interaction sounds',
       'share-fps': 'Frame rate', 'share-bitrate': 'Maximum bitrate', 'share-resolution': 'Resolution', 'share-codec': 'Video codec', 'share-audio': 'Include source audio', 'stream-reports': 'Stream diagnostics', 'share-native-gpu': 'Native GPU capture', 'watch-native-gpu': 'Native GPU playback for new streams',
     };
@@ -1397,7 +1408,7 @@ export class Settings {
       if (out) out.textContent = value + '%';
       syncRangeFill($(id));
     };
-    for (const [id, key] of Object.entries({ 'prefs-sounds':'sounds', 'cue-volume':'cueVolume', 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'interaction-sounds': 'interactionSounds', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio', 'stream-reports': 'streamReports', 'share-native-gpu': 'nativeGpu', 'watch-native-gpu': 'nativePlayback' })) {
+    for (const [id, key] of Object.entries({ 'prefs-sounds':'sounds', 'cue-volume':'cueVolume', 'cue-style':'cueStyle', 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'interaction-sounds': 'interactionSounds', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio', 'stream-reports': 'streamReports', 'share-native-gpu': 'nativeGpu', 'watch-native-gpu': 'nativePlayback' })) {
       const el = $(id);
       if (!el) continue;
       if (el.getAttribute('role') === 'radiogroup') {
@@ -1413,7 +1424,7 @@ export class Settings {
       else el.value = String(this.prefs[key]);
       updateVolumeReadout(id, el.value);
       const applyPref = () => {
-        this.prefs[key] = (el.type === 'checkbox') ? el.checked : key === 'codec' ? el.value : Number(el.value);
+        this.prefs[key] = (el.type === 'checkbox') ? el.checked : key === 'codec' || key === 'cueStyle' ? el.value : Number(el.value);
         if (key === 'nativePlayback') media.setNativePlayback?.(el.checked);
         if (key === 'streamReports') {
           reflectReports(el.checked);

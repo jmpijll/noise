@@ -493,6 +493,7 @@ pub enum WriteEvent {
         channel_id: i64,
         change_seq: i64,
         clear_typing_author: Option<i64>,
+        dm_route_qualified: bool,
     },
     Read {
         member_id: i64,
@@ -882,6 +883,19 @@ pub(crate) fn execute_with_commit(
     session: Option<&str>,
     command: Command,
     hook: Option<&HookFn>,
+    on_commit: impl FnMut(Transaction<'_>, CommittedEvents) -> Result<()>,
+) -> Result<Value> {
+    execute_with_commit_and_pin(db, session, command, None, hook, on_commit)
+}
+
+/// Like [`execute_with_commit`], also enforcing active cross-server DM
+/// secondary redirects on new ordinary sends using `local_server_pin`.
+pub(crate) fn execute_with_commit_and_pin(
+    db: &mut Connection,
+    session: Option<&str>,
+    command: Command,
+    local_server_pin: Option<&crate::identity::Fingerprint>,
+    hook: Option<&HookFn>,
     mut on_commit: impl FnMut(Transaction<'_>, CommittedEvents) -> Result<()>,
 ) -> Result<Value> {
     let token = session.ok_or_else(|| anyhow!(Denied::Unauthenticated))?;
@@ -904,6 +918,7 @@ pub(crate) fn execute_with_commit(
             upload_ids,
             reply_to_seq.as_ref(),
             thread_root_seq.as_ref(),
+            local_server_pin,
             now_ms,
             hook,
             &mut on_commit,

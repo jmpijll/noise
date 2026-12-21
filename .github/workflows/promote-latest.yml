@@ -185,7 +185,7 @@ jobs:
   promote:
     needs: verify
     # Prerequisite: configure the `production` GitHub Environment with required
-    # reviewers, prevent self-review, tag deployment policy `v*`, and the
+    # reviewers (the sole maintainer can self-approve), tag deployment policy `v*`, and the
     # environment variable NOISE_PRODUCTION_GATE=enabled (fails closed if absent).
     environment: production
     runs-on: ubuntu-latest
@@ -208,7 +208,7 @@ jobs:
           set -euo pipefail
           fail() { echo "::error::$1" >&2; exit 1; }
 
-          [[ "$PRODUCTION_GATE" == "enabled" ]] || fail "Refusing unattended promotion: set environment variable NOISE_PRODUCTION_GATE=enabled on the protected 'production' environment (with required reviewers, self-review blocked, and v* tag deployment policy)."
+          [[ "$PRODUCTION_GATE" == "enabled" ]] || fail "Refusing unattended promotion: set environment variable NOISE_PRODUCTION_GATE=enabled on the protected 'production' environment with required reviewers and v* tag deployment policy."
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid version '$VERSION'."
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Invalid digest '$DIGEST'."
           [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || fail "Invalid release id '$RELEASE_ID'."

@@ -5,11 +5,15 @@ use super::{
 use std::{mem::ManuallyDrop, ptr};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::Audio::*,
         System::{
             Com::{
                 BLOB, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, StructuredStorage::*,
+            },
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
             },
             Threading::{CreateEventW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
             Variant::VT_BLOB,
@@ -159,6 +163,128 @@ fn initialize_with_fallback<C, E: std::fmt::Display>(
     }
 }
 
+/// How often a protected process (where `OpenProcess(PROCESS_SYNCHRONIZE)`
+/// returns `ERROR_ACCESS_DENIED`) is verified via a Toolhelp32 snapshot.
+const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SnapshotIdentity {
+    pid: u32,
+    exe_name: String,
+    parent_pid: u32,
+}
+
+enum ProcessWatch<H = Handle> {
+    Handle(H),
+    Snapshot {
+        identity: SnapshotIdentity,
+        last_checked: Instant,
+    },
+}
+
+fn wide_name(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).to_ascii_lowercase()
+}
+
+fn snapshot_process_identity(pid: u32) -> Option<SnapshotIdentity> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: initialized PROCESSENTRY32W; snapshot handle is closed on every path.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let _guard = Handle(snap);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more {
+            if entry.th32ProcessID == pid {
+                let exe_name = wide_name(&entry.szExeFile);
+                if exe_name.is_empty() {
+                    return None;
+                }
+                return Some(SnapshotIdentity {
+                    pid,
+                    exe_name,
+                    parent_pid: entry.th32ParentProcessID,
+                });
+            }
+            more = Process32NextW(snap, &mut entry).is_ok();
+        }
+        None
+    }
+}
+
+/// Resolve how to watch a target process for exit. Anti-cheat drivers such as
+/// Riot Vanguard strip `PROCESS_SYNCHRONIZE` with `ERROR_ACCESS_DENIED` while
+/// WASAPI `ActivateAudioInterfaceAsync` (inside AudioSrv) still succeeds. On
+/// `ERROR_ACCESS_DENIED` only, fall back to a snapshot identity bound to
+/// `(pid, exe_name, parent_pid)` so PID reuse cannot masquerade as the game.
+fn resolve_process_watch<H, E>(
+    pid: u32,
+    now: Instant,
+    open: impl FnOnce(u32) -> std::result::Result<H, (HRESULT, E)>,
+    snapshot: impl FnOnce(u32) -> Option<SnapshotIdentity>,
+) -> Result<ProcessWatch<H>>
+where
+    E: std::fmt::Display,
+{
+    match open(pid) {
+        Ok(handle) => Ok(ProcessWatch::Handle(handle)),
+        Err((code, _)) if code == HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => {
+            let identity = snapshot(pid)
+                .filter(|id| id.pid == pid && !id.exe_name.is_empty())
+                .context("protected target process not found in process snapshot")?;
+            Ok(ProcessWatch::Snapshot {
+                identity,
+                last_checked: now,
+            })
+        }
+        Err((_, err)) => Err(anyhow!("open selected game process: {err}")),
+    }
+}
+
+fn snapshot_watch_exited(
+    identity: &SnapshotIdentity,
+    last_checked: &mut Instant,
+    now: Instant,
+    snapshot: impl FnOnce(u32) -> Option<SnapshotIdentity>,
+) -> bool {
+    if now.saturating_duration_since(*last_checked) < SNAPSHOT_POLL_INTERVAL {
+        return false;
+    }
+    *last_checked = now;
+    snapshot(identity.pid).as_ref() != Some(identity)
+}
+
+impl ProcessWatch<Handle> {
+    fn open(pid: u32) -> Result<Self> {
+        resolve_process_watch(
+            pid,
+            Instant::now(),
+            |p| {
+                unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, p) }
+                    .map(Handle)
+                    .map_err(|e| (e.code(), e))
+            },
+            snapshot_process_identity,
+        )
+    }
+
+    fn exited(&mut self) -> bool {
+        match self {
+            Self::Handle(p) => unsafe { WaitForSingleObject(p.0, 0) == WAIT_OBJECT_0 },
+            Self::Snapshot {
+                identity,
+                last_checked,
+            } => snapshot_watch_exited(identity, last_checked, Instant::now(), snapshot_process_identity),
+        }
+    }
+}
+
 pub(super) fn run(
     source: Source,
     tx: mpsc::SyncSender<PcmFrame>,
@@ -168,11 +294,8 @@ pub(super) fn run(
 ) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
     let _apartment = Apartment;
-    let process = if let Source::ProcessTree(pid) = source {
-        Some(Handle(
-            unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-                .context("open selected game process")?,
-        ))
+    let mut process = if let Source::ProcessTree(pid) = source {
+        Some(ProcessWatch::open(pid)?)
     } else {
         None
     };
@@ -211,8 +334,8 @@ pub(super) fn run(
         ready.send(()).context("loopback source abandoned")?;
         drop(ready);
         while !stop.load(Ordering::Acquire) {
-            if let Some(ref p) = process
-                && unsafe { WaitForSingleObject(p.0, 0) } == WAIT_OBJECT_0
+            if let Some(ref mut p) = process
+                && p.exited()
             {
                 anyhow::bail!("selected game process exited");
             }
@@ -347,5 +470,93 @@ mod tests {
         assert_eq!(client.id, 2);
         let log = events.lock().unwrap().clone();
         assert_eq!(log, vec!["activate:1", "init:1:0x13", "drop:1", "activate:2", "init:2:0x3"]);
+    }
+
+    #[test]
+    fn access_denied_falls_back_to_identity_checked_snapshot_and_detects_pid_reuse() {
+        let t0 = Instant::now();
+        let access_denied = HRESULT::from_win32(ERROR_ACCESS_DENIED.0);
+        let invalid_param = HRESULT::from_win32(87);
+        let id = SnapshotIdentity {
+            pid: 4242,
+            exe_name: "league of legends.exe".into(),
+            parent_pid: 900,
+        };
+
+        // Non-access-denied failure must not fall back to snapshot.
+        assert!(
+            resolve_process_watch::<u32, _>(
+                4242,
+                t0,
+                |_| Err((invalid_param, "invalid pid")),
+                |_| Some(id.clone()),
+            )
+            .is_err()
+        );
+
+        // Access denied with missing process snapshot must fail.
+        assert!(
+            resolve_process_watch::<u32, _>(
+                4242,
+                t0,
+                |_| Err((access_denied, "denied")),
+                |_| None,
+            )
+            .is_err()
+        );
+
+        // Access denied with verified process snapshot succeeds and watches full identity.
+        let watch = resolve_process_watch::<u32, _>(
+            4242,
+            t0,
+            |_| Err((access_denied, "denied")),
+            |_| Some(id.clone()),
+        )
+        .expect("snapshot fallback");
+        let ProcessWatch::Snapshot {
+            identity,
+            mut last_checked,
+        } = watch
+        else {
+            panic!("expected snapshot watch");
+        };
+
+        // Within poll interval: does not re-query or report exit.
+        assert!(!snapshot_watch_exited(
+            &identity,
+            &mut last_checked,
+            t0 + Duration::from_millis(100),
+            |_| panic!("should be throttled"),
+        ));
+
+        // Same identity after interval -> still alive.
+        let t1 = t0 + SNAPSHOT_POLL_INTERVAL;
+        assert!(!snapshot_watch_exited(&identity, &mut last_checked, t1, |_| {
+            Some(id.clone())
+        }));
+
+        // PID recycled by a different exe -> detected as exited.
+        let t2 = t1 + SNAPSHOT_POLL_INTERVAL;
+        assert!(snapshot_watch_exited(&identity, &mut last_checked, t2, |_| {
+            Some(SnapshotIdentity {
+                pid: 4242,
+                exe_name: "notepad.exe".into(),
+                parent_pid: 900,
+            })
+        }));
+
+        // PID recycled by same exe under a different parent -> detected as exited.
+        let t3 = t2 + SNAPSHOT_POLL_INTERVAL;
+        assert!(snapshot_watch_exited(&identity, &mut last_checked, t3, |_| {
+            Some(SnapshotIdentity {
+                pid: 4242,
+                exe_name: "league of legends.exe".into(),
+                parent_pid: 901,
+            })
+        }));
+
+        // Process vanished -> detected as exited.
+        let t4 = t3 + SNAPSHOT_POLL_INTERVAL;
+        assert!(snapshot_watch_exited(&identity, &mut last_checked, t4, |_| None));
     }
 }

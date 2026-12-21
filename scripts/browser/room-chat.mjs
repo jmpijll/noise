@@ -122,6 +122,14 @@ try {
   await waitFor(A, 'Lounge open', `${q('#channel-name')}.textContent === 'Lounge'`);
   await waitFor(A, 'voice chat toggle', `!${q('#voice-chat-toggle')}.hidden`);
   await A.evaluate(`${q('#voice-chat-toggle')}.click()`);
+  // rc.11: stream activity is hidden until Appearance › Stream activity in
+  // chat is on; the room's messages show either way.
+  await waitFor(A, 'Lounge messages', `${q('#feed')}.textContent.includes('gg, that last fight was close')`, 20000);
+  const hidden = await A.evaluate(`({ rows: document.querySelectorAll('#feed .ev[data-kind="live"], #feed .ev[data-kind="stream_end"]').length,
+    off: !${q('#chat-live-rows')}.checked, newline: !!document.querySelector('#feed .newline') })`);
+  check('0. went live / was live rows are hidden by default; messages still show', hidden.rows === 0 && hidden.off, hidden);
+  await A.evaluate(`${q('#chat-live-rows')}.click()`);
+  check('0b. the switch is kept on this device', await A.evaluate("localStorage.getItem('noise.chat.stream-activity.v1') === 'on'"));
   await waitFor(A, 'activity rows', `document.querySelectorAll('#feed .ev[data-kind="stream_end"]').length >= 2 && !!${q('#feed .ev[data-kind="live"]')}`, 20000);
   const kinds = await A.evaluate(`({ quiet: document.querySelectorAll('#feed [data-kind="voice_join"], #feed [data-kind="voice_leave"]').length,
     words: [...document.querySelectorAll('#feed .ev')].filter((r) => / (joined|left)$/.test(r.querySelector('.ev-text').textContent.trim())).length,
@@ -188,8 +196,10 @@ try {
   // ---- 3. The empty room's card (Squad up), with who was here lately.
   await A.evaluate(`${q('#channels')}.querySelector('button[data-id="${squad}"]').click()`);
   // Opening the room asks to join it first: Cancel shows the room itself.
-  await waitFor(A, 'join prompt', `!!${q('.join-actions button.ghost')}`, 20000);
-  await A.evaluate(`${q('.join-actions button.ghost')}.click()`);
+  // Cancel is the prompt's own ghost button (the Forget/Undo beside the
+  // saved choice is one too, inside .join-memory).
+  await waitFor(A, 'join prompt', `!!${q('.join-actions > button.ghost')}`, 20000);
+  await A.evaluate(`${q('.join-actions > button.ghost')}.click()`);
   await waitFor(A, 'quiet card', `!!${q('.quiet-room')}?.checkVisibility()`, 20000);
   await waitFor(A, 'recently here', `${q('.quiet-room .quiet-recent')}?.textContent.includes('Theo')`, 20000);
   const card = (label) => A.evaluate(`(() => {

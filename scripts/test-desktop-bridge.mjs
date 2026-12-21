@@ -12,16 +12,24 @@ const match = rust.match(/const BRIDGE_JS: &str = r#"([\s\S]*?)"#;/);
 assert.ok(match, 'BRIDGE_JS not found');
 const source = match[1];
 
-function install(top) {
+function install(top, origin = 'https://server.example') {
   const posted = [];
   const win = { ipc: { postMessage: (m) => posted.push(JSON.parse(m)) } };
   win.top = top || win;
   const nav = { userActivation: { isActive: false } };
-  new Function('window', 'navigator', source)(win, nav);
+  new Function('window', 'navigator', 'location', source)(win, nav, { origin });
   return { bridge: win.__noiseDesktop, posted, nav };
 }
 
 const { bridge, posted, nav } = install();
+const launcher = install(null, 'http://noise.localhost');
+for (const name of ['getLocalIdentity', 'backupNoiseId', 'chooseNoiseIdBackup', 'restoreNoiseId', 'cancelNoiseIdRestore']) {
+  assert.equal(bridge[name], undefined, name + ' must stay off server pages');
+  assert.equal(typeof launcher.bridge[name], 'function', name);
+}
+await assert.rejects(launcher.bridge.backupNoiseId('sample'), /click/);
+await assert.rejects(launcher.bridge.chooseNoiseIdBackup(), /click/);
+assert.deepEqual(launcher.posted, []);
 const api = ['getState', 'startNativeShare', 'stopNativeShare', 'openSharePicker', 'closeSharePicker',
   'listShareSources', 'selectShareSource', 'updateNativeShare', 'cancelShareUpdate', 'retireShares'];
 for (const name of api) assert.equal(typeof bridge[name], 'function', name);

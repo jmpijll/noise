@@ -219,6 +219,7 @@
 .row b { display: block; font-weight: 600; font-size: var(--fs-8); }
 .row small { display: block; color: var(--fg3); font-size: var(--fs-5); margin-top: var(--sp-0-5); }
 .row .ctl { display: flex; align-items: center; gap: var(--action-gap); min-width: 0; }
+#settings-editor .row #cue-style { flex: 1; min-width: 0; width: auto; }
 #settings-mic-test-btn { display: flex; }
 #settings-mic-test-btn:empty { display: none; }
 .row-meter { row-gap: var(--sp-7); }

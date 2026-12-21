@@ -641,9 +641,21 @@ pub fn admin(db: &mut Connection, command: AdminCommand) -> Result<Value> {
 /// Run one client command. Response fields are documented on the wire
 /// examples; ids are integers and secrets are returned only once.
 pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> Result<Value> {
-    match command {
+    execute_with_dm_routes(db, session, command).map(|(value, _)| value)
+}
+
+/// Like [`execute`], also returning any DM channel IDs whose cross-server DM
+/// route or pending proposal was cleared (e.g. by kick/ban) so the host can
+/// emit DM-scoped `dm_route` events to the remaining peer.
+pub(crate) fn execute_with_dm_routes(
+    db: &mut Connection,
+    session: Option<&str>,
+    command: Command,
+) -> Result<(Value, Vec<i64>)> {
+    let mut cleared_dm_routes = Vec::new();
+    let value = match command {
         Command::PreviewInvite { invite } => {
-            preview_invite_at(db, invite.expose(), workspace_presence::clock_ms(), &[])
+            preview_invite_at(db, invite.expose(), workspace_presence::clock_ms(), &[])?
         }
         Command::Join {
             invite,
@@ -660,17 +672,17 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             device_id.as_ref().map(Secret::expose),
             |_, _, _, _| Ok(()),
         )
-        .map(|(value, _)| value),
+        .map(|(value, _)| value)?,
         Command::SignIn {
             username,
             password,
             remember_device,
-        } => sign_in(db, &username, password.expose(), remember_device),
+        } => sign_in(db, &username, password.expose(), remember_device)?,
         Command::Recover {
             username,
             recovery_code,
             new_password,
-        } => recover(db, &username, recovery_code.expose(), new_password.expose()),
+        } => recover(db, &username, recovery_code.expose(), new_password.expose())?,
         Command::RedeemReset {
             reset_code,
             new_password,
@@ -680,10 +692,10 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             reset_code.expose(),
             new_password.expose(),
             username.as_deref(),
-        ),
+        )?,
         Command::Upgrade { username, password } => {
             let session = session.map_or_else(|| deny(Denied::Unauthenticated), Ok)?;
-            upgrade(db, session, &username, password.expose())
+            upgrade(db, session, &username, password.expose())?
         }
         Command::ChangePassword {
             current_password,
@@ -695,7 +707,7 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
                 session,
                 current_password.expose(),
                 new_password.expose(),
-            )
+            )?
         }
         command => {
             let session = session.map_or_else(|| deny(Denied::Unauthenticated), Ok)?;
@@ -711,14 +723,15 @@ pub fn execute(db: &mut Connection, session: Option<&str>, command: Command) -> 
             // A command's edits are judged for access loss together, at its
             // end, never one at a time (access_hold.rs).
             let held = !reads && access_hold::hold(&tx)?;
-            let value = member_command(&tx, actor, session, command)?;
+            let value = member_command(&tx, actor, session, command, &mut cleared_dm_routes)?;
             if held {
                 access_hold::release(&tx)?;
             }
             tx.commit()?;
-            Ok(value)
+            value
         }
-    }
+    };
+    Ok((value, cleared_dm_routes))
 }
 
 /// Executes an `OnlineMembers` heartbeat inside an immediate transaction.
@@ -870,7 +883,13 @@ impl MemberCtx {
     }
 }
 
-fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command) -> Result<Value> {
+fn member_command(
+    tx: &Transaction,
+    actor: i64,
+    session: &str,
+    command: Command,
+    cleared_dm_routes: &mut Vec<i64>,
+) -> Result<Value> {
     let actor_rank = rank(tx, actor)?;
     let is_owner = actor_rank == "owner";
     let actor_perms = permissions::resolve_server_permissions(tx, actor)?;
@@ -882,7 +901,7 @@ fn member_command(tx: &Transaction, actor: i64, session: &str, command: Command)
     };
     match command {
         Command::SignOut | Command::Whoami | Command::CreateInvite { .. } | Command::ListInvites { .. } | Command::RevokeInvite { .. } | Command::OnlineMembers { .. } | Command::LeaveWorkspace { .. } | Command::ListMembers | Command::SetProfile { .. } | Command::GetMemberAvatar { .. } | Command::OpenDm { .. } => members::members_command(tx, actor, session, &ctx, command),
-        Command::KickMember { .. } | Command::BanMember { .. } | Command::UnbanMember { .. } | Command::ListBans | Command::DisconnectVoice { .. } | Command::MoveVoiceMember { .. } | Command::SetServerMute { .. } | Command::InviteToVoice { .. } | Command::DeclineVoiceInvite { .. } | Command::ListVoiceInvites | Command::ListVoiceInviteCandidates { .. } | Command::IssueReset { .. } => moderation::moderation_command(tx, actor, session, &ctx, command),
+        Command::KickMember { .. } | Command::BanMember { .. } | Command::UnbanMember { .. } | Command::ListBans | Command::DisconnectVoice { .. } | Command::MoveVoiceMember { .. } | Command::SetServerMute { .. } | Command::InviteToVoice { .. } | Command::DeclineVoiceInvite { .. } | Command::ListVoiceInvites | Command::ListVoiceInviteCandidates { .. } | Command::IssueReset { .. } => moderation::moderation_command(tx, actor, session, &ctx, command, cleared_dm_routes),
         Command::CreateRole { .. } | Command::UpdateRole { .. } | Command::SetRolePermissions { .. } | Command::ReorderRoles { .. } | Command::DeleteRole { .. } | Command::AssignRole { .. } | Command::UnassignRole { .. } | Command::ListRoles => roles::roles_command(tx, actor, session, &ctx, command),
         Command::GetChannelOverrides { .. } | Command::SetChannelOverrides { .. } | Command::GetSectionOverrides { .. } | Command::SetSectionOverrides { .. } | Command::MyPermissions | Command::CreateChannel { .. } | Command::RenameChannel { .. } | Command::MoveChannel { .. } | Command::ReorderChannels { .. } | Command::DeleteChannel { .. } | Command::CreateSection { .. } | Command::RenameSection { .. } | Command::ReorderSections { .. } | Command::DeleteSection { .. } | Command::SetChannelSection { .. } | Command::SetChannelIcon { .. } | Command::SetChannelTopic { .. } | Command::GetChannelIcon { .. } | Command::CheckChannel { .. } | Command::ListChannels => channels::channels_command(tx, actor, session, &ctx, command),
         Command::ListEmojis | Command::CreateEmoji { .. } | Command::DeleteEmoji { .. } | Command::GetEmoji { .. } | Command::SetServerProfile { .. } | Command::GetServerIcon | Command::ListSoundboard | Command::BeginSoundboardUpload { .. } | Command::UploadSoundboardChunk { .. } | Command::CommitSoundboardUpload { .. } | Command::DeleteSoundboardClip { .. } => media_assets::media_assets_command(tx, actor, session, &ctx, command),

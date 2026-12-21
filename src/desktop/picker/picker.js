@@ -10,7 +10,13 @@
 'use strict';
 (() => {
   const webview = window.chrome && window.chrome.webview;
-  const kinds = { all: 'All', game: 'Games', window: 'Windows', screen: 'Screens' };
+  const params = new URLSearchParams(location.hash.slice(1));
+  // Initial layout hint only; `bound.purpose` from the trusted desktop shell
+  // is authoritative before any sources are listed or any confirmation counts.
+  let audioOnly = params.get('purpose') === 'audio';
+  const AUDIO_KINDS = { all: 'All', game: 'Games', window: 'Windows' };
+  const VIDEO_KINDS = { all: 'All', game: 'Games', window: 'Windows', screen: 'Screens' };
+  let kinds = audioOnly ? AUDIO_KINDS : VIDEO_KINDS;
   // A fullscreen window is listed under Windows too: whether it is a game is
   // a guess (rc.3 F-09).
   const inTab = (s, k) => k === 'all' || s.kind === k || (k === 'window' && s.kind === 'game');
@@ -22,10 +28,31 @@
   const $ = (s) => document.querySelector(s);
   const tabs = $('.source-tabs'), strip = $('.source-list');
   const status = $('.source-actions span'), more = $('.sources-next'), back = $('.sources-prev');
+  const actions = $('.source-actions');
   // The host names the sheet's action (Go live or Apply) in the fragment.
-  const go = el('button', new URLSearchParams(location.hash.slice(1)).get('action') === 'apply' ? 'Apply' : 'Go live', 'confirm');
+  const go = el('button', params.get('action') === 'apply' || audioOnly ? 'Apply' : 'Go live', 'confirm');
   go.type = 'button';
-  $('.source-actions').append(go);
+  // Audio (W91): this frame owns Cancel then Apply on its bottom edge; only
+  // a trusted press of Apply here authorizes an app. The host page arms
+  // the pair (`armed=1` in the fragment) only while Another app is chosen;
+  // disarmed, they keep their place but cannot be used.
+  const cancel = el('button', 'Cancel', 'cancel');
+  cancel.type = 'button';
+  cancel.onclick = () => post({ op: 'cancel' });
+  let armed = !audioOnly || params.get('armed') === '1';
+  actions.append(go);
+  function arm() {
+    if (!audioOnly) {
+      armed = true;
+      go.style.visibility = '';
+      go.disabled = !bound || !selected;
+      return;
+    }
+    armed = new URLSearchParams(location.hash.slice(1)).get('armed') === '1';
+    for (const b of [cancel, go]) b.style.visibility = armed ? '' : 'hidden';
+    go.disabled = !armed || !bound || !selected;
+  }
+  addEventListener('hashchange', arm);
   let list = [], kind = 'all', selected = null, visible = false, bound = false, closed = false, timer = 0, hellos = 0;
   // Keyed by source id so 3s refreshes diff cards in place and reuse decoded
   // thumbnail blob URLs when `s.jpeg` is unchanged.
@@ -109,10 +136,12 @@
   // with this frame's user activation, for the selection on show. The app
   // also requires the list fully visible for a moment.
   function confirm(e) {
-    if (!e.isTrusted || !(navigator.userActivation && navigator.userActivation.isActive) || !selected || !bound) return;
+    if (!e.isTrusted || !(navigator.userActivation && navigator.userActivation.isActive) || !selected || !bound || !armed) return;
+    // Audio: Apply only, never a card's double click or Enter.
+    if (audioOnly && e.currentTarget !== go) return;
     e.preventDefault();
     report();
-    post({ op: 'confirm', selected });
+    post({ op: 'confirm', selected, purpose: audioOnly ? 'audio' : 'video' });
   }
   go.onclick = confirm;
   const sentinel = el('div', '', 'sentinel');
@@ -134,19 +163,36 @@
   } catch { visible = false; }
 
   // ---- Catalogue ----
-  const tabButtons = Object.keys(kinds).map((k) => {
-    const b = el('button');
-    b.type = 'button';
-    b.onclick = () => { kind = k; render(true); };
-    tabs.append(b);
-    return b;
-  });
+  let tabButtons = [];
   const link = el('span', 'Not listed? ', 'picker-link');
   const system = el('button', 'Use the Windows picker', 'system-picker');
   system.type = 'button';
   system.onclick = () => post({ op: 'system' });
   link.append(system);
-  tabs.append(link);
+  function applyPurpose(isAudio) {
+    audioOnly = isAudio;
+    kinds = audioOnly ? AUDIO_KINDS : VIDEO_KINDS;
+    if (!kinds[kind]) kind = 'all';
+    tabs.replaceChildren();
+    tabButtons = Object.keys(kinds).map((k) => {
+      const b = el('button');
+      b.type = 'button';
+      b.onclick = () => { kind = k; render(true); };
+      tabs.append(b);
+      return b;
+    });
+    if (!audioOnly) tabs.append(link);
+    if (audioOnly) {
+      if (cancel.parentElement !== actions) actions.insertBefore(cancel, go);
+    } else if (cancel.parentElement === actions) {
+      cancel.remove();
+    }
+    const action = new URLSearchParams(location.hash.slice(1)).get('action');
+    go.textContent = audioOnly || action === 'apply' ? 'Apply' : 'Go live';
+    selected = null;
+    arm();
+  }
+  applyPurpose(audioOnly);
   function page(direction) {
     strip.scrollBy({ left: direction * strip.clientWidth,
       behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
@@ -203,6 +249,7 @@
     b.dataset.id = s.id;
     b.onclick = () => {
       selected = s.id;
+      go.disabled = !bound || !armed;
       for (const other of strip.children) other.setAttribute('aria-pressed', String(other === b));
       b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       report();
@@ -223,10 +270,15 @@
 
   function render(resetScroll = false) {
     const focused = strip.contains(document.activeElement) && document.activeElement.dataset.id;
+    const focusAt = focused ? [...strip.children].findIndex((b) => b.dataset.id === focused) : -1;
+    const goFocused = document.activeElement === go;
     const left = resetScroll ? 0 : strip.scrollLeft;
     const matches = list.filter((s) => inTab(s, kind));
     const previous = selected;
-    selected = (matches.find((s) => s.id === previous) || matches[0] || {}).id || null;
+    // An app's sound is only ever the person's own choice: never the first
+    // app, and never another app in place of one that went away.
+    const kept = matches.find((s) => s.id === previous);
+    selected = (kept || (audioOnly ? null : matches[0]) || {}).id || null;
     tabButtons.forEach((b, i) => {
       const k = Object.keys(kinds)[i];
       b.replaceChildren(...(symbols[k] ? [icon(k)] : []), kinds[k], el('small', String(list.filter((s) => inTab(s, k)).length)));
@@ -261,10 +313,11 @@
       const atIdx = strip.children[idx] || null;
       if (atIdx !== entry.button) strip.insertBefore(entry.button, atIdx);
     });
-    status.textContent = closed ? 'Sources unavailable · use the Windows picker'
-      : !bound ? 'Loading sources…'
-      : matches.length ? '' : 'No sources in this category';
-    go.disabled = !bound || !selected;
+    status.textContent = closed
+      ? (audioOnly ? 'Audio apps unavailable' : 'Sources unavailable · use the Windows picker')
+      : !bound ? (audioOnly ? 'Loading audio apps…' : 'Loading sources…')
+      : matches.length ? '' : (audioOnly ? 'No audio apps in this category' : 'No sources in this category');
+    go.disabled = !bound || !selected || !armed;
     if (resetScroll) {
       strip.scrollLeft = 0;
       cards.get(selected)?.button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -272,9 +325,16 @@
     else if (strip.scrollLeft !== left) strip.scrollLeft = left;
     updatePager();
     if (focused && document.activeElement?.dataset?.id !== focused) {
-      cards.get(focused)?.button.focus({ preventScroll: true });
-    }
+      const card = cards.get(focused);
+      if (card) card.button.focus({ preventScroll: true });
+      // The focused app went away: focus (not select) its neighbour, else the tab.
+      else if (audioOnly) refocus(focusAt);
+    } else if (audioOnly && goFocused && go.disabled) refocus(0);
     if (previous !== selected) report();
+  }
+  function refocus(at) {
+    const target = strip.children[Math.min(Math.max(at, 0), strip.children.length - 1)] || tabButtons[Object.keys(kinds).indexOf(kind)];
+    target?.focus({ preventScroll: true });
   }
 
   function schedule(delay) { clearTimeout(timer); timer = setTimeout(() => post({ op: 'list' }), delay); }
@@ -293,7 +353,13 @@
     webview.addEventListener('message', (event) => {
       const m = event.data;
       if (!m || typeof m !== 'object') return;
-      if (m.op === 'bound') { bound = true; schedule(0); }
+      if (m.op === 'bound') {
+        bound = true;
+        // Trust only the desktop shell's authoritative picker purpose.
+        applyPurpose(m.purpose === 'audio');
+        render();
+        schedule(0);
+      }
       else if (m.op === 'sources' && Array.isArray(m.sources)) {
         list = m.sources.filter((s) => s && typeof s.id === 'string' && typeof s.title === 'string' && kinds[s.kind] && kinds[s.kind] !== 'All').slice(0, 64);
         render();
@@ -309,4 +375,5 @@
   addEventListener('pagehide', clearCards);
   // Focus stays with the host sheet (Go live); Tab moves into this frame.
   render();
+  arm();
 })();

@@ -28,10 +28,11 @@ use windows::Win32::{
     },
     Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
     UI::WindowsAndMessaging::{
-        EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-        IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG,
-        SendMessageTimeoutW, WM_NULL, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongPtrW,
+        GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+        MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        WINDOWPLACEMENT, WM_NULL, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -93,6 +94,35 @@ pub fn list() -> Vec<Source> {
     sources.extend(windows());
     THUMBS.fill(&mut sources, THUMB_BUDGET, THUMB_MAX_AGE, thumbnail);
     sources
+}
+
+/// Enumerate audio-capable application windows (no displays, never Noise or
+/// its WebView2 browser process tree). Minimized windows with a live process
+/// are included for audio-only selection without GDI thumbnails.
+pub fn list_audio(exclude_pid: u32) -> Vec<Source> {
+    let table = process_table();
+    let excluded = audio_excluded_roots(exclude_pid);
+    let mut sources: Vec<Source> = enumerate_top_level_hwnds()
+        .into_iter()
+        .filter_map(|hwnd| audio_window(hwnd, &excluded, &table))
+        .collect();
+    THUMBS.fill(&mut sources, THUMB_BUDGET, THUMB_MAX_AGE, thumbnail);
+    sources
+}
+
+/// Revalidate an audio-only window selection: still exists, owned by the same
+/// non-zero process, and never part of Noise's own or WebView2's process tree.
+pub fn revalidate_audio(key: &SourceKey, exclude_pid: u32) -> Option<Source> {
+    let SourceKey::Window { hwnd, pid } = key else {
+        return None;
+    };
+    if *pid == 0 {
+        return None;
+    }
+    let table = process_table();
+    let excluded = audio_excluded_roots(exclude_pid);
+    let source = audio_window(HWND(*hwnd as *mut _), &excluded, &table)?;
+    (source.key == *key && source.pid == Some(*pid)).then_some(source)
 }
 
 /// Thumbnails by source: when taken, and the JPEG (none if it failed).
@@ -318,7 +348,8 @@ impl<K: Clone + Eq + Hash + Send + 'static> Thumbnails<K> {
 pub fn revalidate(key: &SourceKey) -> Option<Source> {
     match key {
         SourceKey::Window { hwnd, pid } => {
-            let source = window(HWND(*hwnd as *mut _))?;
+            let table = process_table();
+            let source = window_with_table(HWND(*hwnd as *mut _), &table)?;
             (source.key == *key && source.pid == Some(*pid)).then_some(source)
         }
         SourceKey::Display { device } => displays().into_iter().find(|s| {
@@ -416,7 +447,11 @@ fn enumerate_top_level_hwnds() -> Vec<HWND> {
 }
 
 fn windows() -> Vec<Source> {
-    enumerate_top_level_hwnds().into_iter().filter_map(window).collect()
+    let table = process_table();
+    enumerate_top_level_hwnds()
+        .into_iter()
+        .filter_map(|hwnd| window_with_table(hwnd, &table))
+        .collect()
 }
 
 /// Core metadata for a visible, shareable top-level window (before classifying
@@ -425,18 +460,79 @@ struct VisibleWindow {
     hwnd: HWND,
     pid: u32,
     title: String,
+    window_class: String,
     rect: RECT,
     width: u32,
     height: u32,
     style: u32,
+    minimized: bool,
 }
 
-/// A shareable top-level window: visible, not cloaked or minimised, no
-/// owner, not a tool window, titled, not Noise itself.
-fn visible_window(hwnd: HWND) -> Option<VisibleWindow> {
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: plain user32 query tolerating stale handles.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn window_title(hwnd: HWND) -> Option<String> {
+    // SAFETY: plain user32 queries tolerating stale handles.
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut text = vec![0u16; len as usize + 1];
+        let copied = GetWindowTextW(hwnd, &mut text);
+        let title = String::from_utf16_lossy(&text[..copied.max(0) as usize]);
+        (!title.trim().is_empty()).then_some(title)
+    }
+}
+
+/// Pure overlay game-window check: accepts known standalone game executables
+/// and validated Minecraft Java windows (never arbitrary `javaw.exe` or GLFW alone).
+pub(super) fn is_overlay_game_window(
+    exe_name: &str,
+    window_class: &str,
+    title: &str,
+    ancestors: &[(u32, String)],
+) -> bool {
+    super::game_follow::game_executable(exe_name)
+        || super::game_follow::is_minecraft_game_window(exe_name, window_class, title, ancestors)
+}
+
+/// Validate whether a live foreground window is a known game (including
+/// validated vanilla/modded Minecraft Java windows, never unrelated Java apps).
+pub(super) fn is_validated_game_window(hwnd: HWND, pid: u32, exe_name: &str) -> bool {
+    if super::game_follow::game_executable(exe_name) {
+        return true;
+    }
+    if !matches!(exe_name, "javaw.exe" | "java.exe") {
+        return false;
+    }
+    let Some(title) = window_title(hwnd) else {
+        return false;
+    };
+    let window_class = window_class_name(hwnd);
+    let table = process_table();
+    let ancestors = ancestors_of(&table, pid);
+    is_overlay_game_window(exe_name, &window_class, &title, &ancestors)
+}
+
+/// A shareable top-level window: visible, not cloaked, no owner, not a tool
+/// window, titled, not Noise itself. When `allow_minimized` is true (audio-only
+/// selection), minimized windows are accepted using their normal placement size.
+fn inspect_window(hwnd: HWND, allow_minimized: bool) -> Option<VisibleWindow> {
     // SAFETY: plain queries on a window handle; all tolerate a stale handle.
     unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let minimized = IsIconic(hwnd).as_bool();
+        if minimized && !allow_minimized {
             return None;
         }
         if GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()) {
@@ -467,28 +563,145 @@ fn visible_window(hwnd: HWND) -> Option<VisibleWindow> {
         if title.trim().is_empty() {
             return None;
         }
-        let mut rect = RECT::default();
-        GetWindowRect(hwnd, &mut rect).ok()?;
-        let (width, height) = size(&rect)?;
+        let (rect, width, height) = if minimized {
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let normal = if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+                placement.rcNormalPosition
+            } else {
+                RECT::default()
+            };
+            let (w, h) = size(&normal).unwrap_or((1280, 720));
+            (normal, w, h)
+        } else {
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).ok()?;
+            let (w, h) = size(&rect)?;
+            (rect, w, h)
+        };
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        Some(VisibleWindow { hwnd, pid, title, rect, width, height, style })
+        let window_class = window_class_name(hwnd);
+        Some(VisibleWindow {
+            hwnd,
+            pid,
+            title,
+            window_class,
+            rect,
+            width,
+            height,
+            style,
+            minimized,
+        })
     }
 }
 
-fn window(hwnd: HWND) -> Option<Source> {
+fn visible_window(hwnd: HWND) -> Option<VisibleWindow> {
+    inspect_window(hwnd, false)
+}
+
+pub(super) fn classify_window_kind(
+    exe_name: Option<&str>,
+    window_class: &str,
+    title: &str,
+    ancestors: &[(u32, String)],
+    covers: bool,
+    has_caption: bool,
+) -> SourceKind {
+    if let Some(exe) = exe_name {
+        if super::game_follow::league_window(exe) {
+            return SourceKind::Game;
+        }
+        if super::game_follow::is_minecraft_game_window(exe, window_class, title, ancestors) {
+            return SourceKind::Game;
+        }
+        if super::game_follow::game_executable(exe) && !not_a_game(exe) {
+            return SourceKind::Game;
+        }
+        if not_a_game(exe) {
+            return SourceKind::Window;
+        }
+    }
+    if covers && !has_caption {
+        SourceKind::Game
+    } else {
+        SourceKind::Window
+    }
+}
+
+fn audio_excluded_roots(exclude_pid: u32) -> HashSet<u32> {
+    let mut set = HashSet::new();
+    let self_pid = std::process::id();
+    if self_pid != 0 {
+        set.insert(self_pid);
+    }
+    if exclude_pid != 0 {
+        set.insert(exclude_pid);
+    }
+    set
+}
+
+pub(super) fn is_excluded_audio_pid(
+    pid: u32,
+    excluded_roots: &HashSet<u32>,
+    ancestors: &[(u32, String)],
+) -> bool {
+    pid == 0
+        || excluded_roots.contains(&pid)
+        || ancestors.iter().any(|(apid, _)| excluded_roots.contains(apid))
+}
+
+fn name_from_table_or_query(pid: u32, table: &HashMap<u32, (u32, String)>) -> Option<String> {
+    query_name(pid).or_else(|| table.get(&pid).map(|(_, name)| name.clone()))
+}
+
+fn window_with_table(hwnd: HWND, table: &HashMap<u32, (u32, String)>) -> Option<Source> {
     let w = visible_window(hwnd)?;
-    let name = process_name(w.pid);
-    let league = name.as_deref().is_some_and(super::game_follow::league_window);
+    let name = name_from_table_or_query(w.pid, table);
+    let ancestors = ancestors_of(table, w.pid);
+    let kind = classify_window_kind(
+        name.as_deref(),
+        &w.window_class,
+        &w.title,
+        &ancestors,
+        covers_display(w.hwnd, &w.rect),
+        w.style & WS_CAPTION.0 == WS_CAPTION.0,
+    );
     Some(Source {
         key: SourceKey::Window { hwnd: w.hwnd.0 as isize, pid: w.pid },
-        kind: if league || (covers_display(w.hwnd, &w.rect)
-            && w.style & WS_CAPTION.0 != WS_CAPTION.0
-            && !name.as_deref().is_some_and(not_a_game))
-        {
-            SourceKind::Game
-        } else {
-            SourceKind::Window
-        },
+        kind,
+        title: w.title,
+        width: w.width,
+        height: w.height,
+        fps: None,
+        jpeg: None,
+        pid: Some(w.pid),
+    })
+}
+
+fn audio_window(
+    hwnd: HWND,
+    excluded_roots: &HashSet<u32>,
+    table: &HashMap<u32, (u32, String)>,
+) -> Option<Source> {
+    let w = inspect_window(hwnd, true)?;
+    let ancestors = ancestors_of(table, w.pid);
+    if is_excluded_audio_pid(w.pid, excluded_roots, &ancestors) {
+        return None;
+    }
+    let name = name_from_table_or_query(w.pid, table);
+    let kind = classify_window_kind(
+        name.as_deref(),
+        &w.window_class,
+        &w.title,
+        &ancestors,
+        !w.minimized && covers_display(w.hwnd, &w.rect),
+        w.style & WS_CAPTION.0 == WS_CAPTION.0,
+    );
+    Some(Source {
+        key: SourceKey::Window { hwnd: w.hwnd.0 as isize, pid: w.pid },
+        kind,
         title: w.title,
         width: w.width,
         height: w.height,
@@ -545,28 +758,45 @@ pub(super) fn window_info(hwnd: isize, pid: u32, title: &str) -> Option<super::g
     if !game_window_exists(hwnd, pid) {
         return None;
     }
-    let exe_name = process_name(pid)?;
+    let table = process_table();
+    let exe_name = name_from_table_or_query(pid, &table)?;
+    let h = HWND(hwnd as *mut _);
+    let window_class = window_class_name(h);
+    let mut rect = RECT::default();
+    let area = unsafe { GetWindowRect(h, &mut rect) }
+        .ok()
+        .and_then(|()| size(&rect))
+        .map_or(0, |(w, h)| u64::from(w) * u64::from(h));
     Some(super::game_follow::WindowInfo {
         hwnd,
         pid,
         exe_name,
         title: title.to_owned(),
+        window_class,
+        ancestors: ancestors_of(&table, pid),
+        area,
     })
 }
 
 /// Enumerate visible shareable windows for game-follow without capturing any
 /// GDI thumbnails or opening any process more than once.
 pub(super) fn list_follow_windows() -> Vec<super::game_follow::WindowInfo> {
+    let table = process_table();
     let mut names = HashMap::new();
     let mut windows: Vec<_> = enumerate_top_level_hwnds()
         .into_iter()
         .filter_map(|hwnd| {
             let w = visible_window(hwnd)?;
-            let exe_name = names.entry(w.pid).or_insert_with(|| process_name(w.pid)).clone()?;
-            // Prefer a full game surface over small loading windows from
-            // the same executable. Preserve enumeration order for other apps.
-            let area = if super::game_follow::league_window(&exe_name) {
-                u64::from(w.width) * u64::from(w.height)
+            let exe_name = names
+                .entry(w.pid)
+                .or_insert_with(|| name_from_table_or_query(w.pid, &table))
+                .clone()?;
+            let area = u64::from(w.width) * u64::from(w.height);
+            // Prefer primary League client and full surfaces over small helper
+            // windows; preserve enumeration order for unrelated apps.
+            let league_rank = super::game_follow::league_client_rank(&exe_name);
+            let sort_area = if super::game_follow::league_window(&exe_name) {
+                area
             } else {
                 0
             };
@@ -575,12 +805,15 @@ pub(super) fn list_follow_windows() -> Vec<super::game_follow::WindowInfo> {
                 pid: w.pid,
                 exe_name,
                 title: w.title,
+                window_class: w.window_class,
+                ancestors: ancestors_of(&table, w.pid),
+                area,
             };
-            Some((area, info))
+            Some((league_rank, sort_area, info))
         })
         .collect();
-    windows.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
-    windows.into_iter().map(|(_, info)| info).collect()
+    windows.sort_by_key(|(rank, area, _)| (rank.unwrap_or(usize::MAX), std::cmp::Reverse(*area)));
+    windows.into_iter().map(|(_, _, info)| info).collect()
 }
 
 /// A hidden or minimized game still owns its window. Only search for a
@@ -651,46 +884,81 @@ pub(super) fn process_alive(pid: u32, exe_name: &str) -> bool {
     }
 }
 
-// Use the same Windows process-name fallback for detection and liveness.
-// Some games do not expose their full path through a query handle.
-fn snapshot_name(pid: u32) -> Option<String> {
+/// Single-pass Toolhelp32 process table: `pid -> (parent_pid, exe_name_lower)`.
+fn process_table() -> HashMap<u32, (u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    // SAFETY: the initialized entry is valid for each call and the snapshot
-    // handle is closed on both a match and an exhausted enumeration.
+    let mut table = HashMap::new();
+    // SAFETY: initialized entry; snapshot handle is always closed before returning.
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return table;
+        };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut found = None;
         let mut more = Process32FirstW(snap, &mut entry).is_ok();
         while more {
-            if entry.th32ProcessID == pid {
-                found = Some(wide(&entry.szExeFile).to_ascii_lowercase());
-                break;
-            }
+            table.insert(
+                entry.th32ProcessID,
+                (
+                    entry.th32ParentProcessID,
+                    wide(&entry.szExeFile).to_ascii_lowercase(),
+                ),
+            );
             more = Process32NextW(snap, &mut entry).is_ok();
         }
         let _ = CloseHandle(snap);
-        found
     }
+    table
+}
+
+/// Walk up to 8 parent hops in `table`, breaking on 0, self-loops, or cycles.
+pub(super) fn ancestors_of(table: &HashMap<u32, (u32, String)>, pid: u32) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(pid);
+    let mut current = pid;
+    for _ in 0..8 {
+        let Some(&(ppid, _)) = table.get(&current) else {
+            break;
+        };
+        if ppid == 0 || !seen.insert(ppid) {
+            break;
+        }
+        let Some((_, exe)) = table.get(&ppid) else {
+            break;
+        };
+        out.push((ppid, exe.clone()));
+        current = ppid;
+    }
+    out
+}
+
+// Use the same Windows process-name fallback for detection and liveness.
+// Some games do not expose their full path through a query handle.
+fn snapshot_name(pid: u32) -> Option<String> {
+    process_table().remove(&pid).map(|(_, name)| name)
 }
 
 /// Apps that fill a display without being games: browsers in fullscreen or
-/// kiosk mode, video players, slideshows, the shell (rc.3 F-09).
+/// kiosk mode, video players, slideshows, launchers, the shell (rc.3 F-09).
 pub(super) fn not_a_game(exe: &str) -> bool {
     const APPS: &[&str] = &[
         "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe",
         "msedgewebview2.exe", "explorer.exe", "applicationframehost.exe", "vlc.exe", "mpc-hc64.exe",
         "mpc-be64.exe", "mpv.exe", "potplayermini64.exe", "powerpnt.exe", "acrord32.exe", "acrobat.exe",
         "code.exe", "windowsterminal.exe", "obs64.exe", "spotify.exe", "netflix.exe", "kodi.exe",
+        "discord.exe", "slack.exe", "teams.exe", "ms-teams.exe", "telegram.exe", "notion.exe",
+        "obsidian.exe", "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe", "eadesktop.exe",
+        "upc.exe", "galaxyclient.exe", "battle.net.exe",
+        "riotclientux.exe", "noise.exe", "mstsc.exe", "parsec.exe", "moonlight.exe", "zoom.exe",
     ];
-    APPS.contains(&exe)
+    APPS.contains(&exe) || super::game_follow::is_minecraft_launcher_exe(exe)
 }
 
 /// A borderless window exactly covering its display: how games run
@@ -742,6 +1010,9 @@ fn thumbnail(key: &SourceKey, width: u32, height: u32) -> Option<String> {
             }
             SourceKey::Window { hwnd, .. } => {
                 let hwnd = HWND(*hwnd as *mut _);
+                if IsIconic(hwnd).as_bool() {
+                    return None;
+                }
                 let responsive = !IsHungAppWindow(hwnd).as_bool()
                     && SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, RESPONSIVE_MS, None).0 != 0;
                 if responsive {
@@ -1096,6 +1367,7 @@ mod game_tests {
     #[test]
     fn browsers_and_players_are_not_games() {
         assert!(not_a_game("chrome.exe") && not_a_game("msedge.exe") && not_a_game("vlc.exe"));
+        assert!(not_a_game("gdlauncher-carbon.exe") && not_a_game("ftb app.exe"));
         assert!(!not_a_game("eldenring.exe") && !not_a_game("cs2.exe"));
     }
 
@@ -1113,5 +1385,61 @@ mod game_tests {
         assert!(super::process_alive(pid, &exe));
         assert!(!super::process_alive(pid, "not-this-process.exe"));
         assert!(!super::process_alive(0, &exe));
+    }
+
+    #[test]
+    fn classify_window_kind_distinguishes_games_modded_minecraft_and_apps() {
+        use super::{classify_window_kind, SourceKind};
+        let prism_anc = vec![(100u32, "prismlauncher.exe".to_owned())];
+        let ide_anc = vec![(50u32, "idea64.exe".to_owned())];
+
+        assert_eq!(classify_window_kind(Some("leagueclientux.exe"), "RCLIENT", "League of Legends", &[], false, true), SourceKind::Game);
+        assert_eq!(classify_window_kind(Some("league of legends.exe"), "RiotWindowClass", "League of Legends (TM) Client", &[], false, true), SourceKind::Game);
+        assert_eq!(classify_window_kind(Some("cs2.exe"), "SDL_app", "Counter-Strike 2", &[], false, true), SourceKind::Game);
+        assert_eq!(classify_window_kind(Some("valorant-win64-shipping.exe"), "UnrealWindow", "VALORANT", &[], false, true), SourceKind::Game);
+        assert_eq!(classify_window_kind(Some("minecraft.windows.exe"), "ApplicationFrameWindow", "Minecraft", &[], false, true), SourceKind::Game);
+
+        // Vanilla & modded Minecraft -> Game.
+        assert_eq!(classify_window_kind(Some("javaw.exe"), "GLFW30", "Minecraft* 1.21.4", &[], false, true), SourceKind::Game);
+        assert_eq!(classify_window_kind(Some("javaw.exe"), "GLFW30", "All the Mods 10", &prism_anc, false, true), SourceKind::Game);
+
+        // Non-Minecraft GLFW Java app -> Window (never guessed from GLFW alone).
+        assert_eq!(classify_window_kind(Some("javaw.exe"), "GLFW30", "Shader Sandbox", &ide_anc, false, true), SourceKind::Window);
+        // Java IDE or launcher UI -> Window.
+        assert_eq!(classify_window_kind(Some("javaw.exe"), "SunAwtFrame", "Minecraft Mod - IntelliJ IDEA", &[], false, true), SourceKind::Window);
+        assert_eq!(classify_window_kind(Some("javaw.exe"), "GlassWndClass-1", "HMCL 3.5.8 - Minecraft", &[], false, true), SourceKind::Window);
+
+        // Launchers & non-game fullscreen apps -> Window.
+        assert_eq!(classify_window_kind(Some("prismlauncher.exe"), "Qt6QWindowIcon", "Prism Launcher", &[], true, false), SourceKind::Window);
+        assert_eq!(classify_window_kind(Some("discord.exe"), "Chrome_WidgetWin_1", "Discord", &[], true, false), SourceKind::Window);
+        // Unknown borderless fullscreen game -> Game.
+        assert_eq!(classify_window_kind(Some("indiegame.exe"), "SDL_app", "Indie", &[], true, false), SourceKind::Game);
+    }
+
+    #[test]
+    fn ancestors_of_handles_chains_and_cycles_and_audio_excludes_noise_tree() {
+        use std::collections::{HashMap, HashSet};
+        let mut table = HashMap::new();
+        table.insert(10, (0, "system".into()));
+        table.insert(100, (10, "noise.exe".into()));
+        table.insert(200, (100, "msedgewebview2.exe".into()));
+        table.insert(300, (200, "msedgewebview2.exe".into()));
+        // Cycle guard.
+        table.insert(400, (401, "a.exe".into()));
+        table.insert(401, (400, "b.exe".into()));
+        // Unrelated app.
+        table.insert(500, (10, "spotify.exe".into()));
+
+        let anc300 = super::ancestors_of(&table, 300);
+        assert_eq!(anc300.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![200, 100, 10]);
+        let anc_cycle = super::ancestors_of(&table, 400);
+        assert_eq!(anc_cycle.len(), 1);
+
+        let excluded: HashSet<u32> = [100, 200].into_iter().collect();
+        assert!(super::is_excluded_audio_pid(0, &excluded, &[]));
+        assert!(super::is_excluded_audio_pid(100, &excluded, &super::ancestors_of(&table, 100)));
+        assert!(super::is_excluded_audio_pid(200, &excluded, &super::ancestors_of(&table, 200)));
+        assert!(super::is_excluded_audio_pid(300, &excluded, &anc300));
+        assert!(!super::is_excluded_audio_pid(500, &excluded, &super::ancestors_of(&table, 500)));
     }
 }

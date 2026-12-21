@@ -3,6 +3,7 @@
 // the app stay online while the launcher is shown, so their rows say so,
 // Back (and Escape) returns to the one shown last, a status change from the
 // app redraws the list, and adding a server still goes to `openServer`.
+// The Noise ID backup and restore dialog (W115 A) is the second test.
 // Run: node --test --test-isolation=none scripts/test-desktop-launcher.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -152,6 +153,269 @@ test('launcher with servers open in the app', { timeout: 60000 }, async () => {
     assert.equal(await browser.evaluate("calls.some(c=>c[0]==='install')"), false);
     await browser.evaluate("state.openServers = []; document.getElementById('check-update').click()");
     await waitFor('installed', "calls.some(c=>c[0]==='install' && c[1]==='2.0.1')");
+    assert.deepEqual(browser.pageErrors, []);
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
+// Noise ID backup and restore (W115 A) against a fake bridge: the launcher
+// sends a passphrase only in the call that needs it, never stores or logs
+// it, clears it on close, keeps Cancel and Escape safe and returns focus.
+const ID_FAKE = `window.calls = [];
+window.logs = [];
+for (const k of ['log', 'info', 'warn', 'error', 'debug']) {
+  const real = console[k];
+  console[k] = (...a) => { logs.push(a.map(String).join(' ')); real.apply(console, a); };
+}
+window.replies = {};
+const reply = (m) => {
+  const r = (replies[m] || []).shift();
+  return typeof r === 'function' ? r() : Promise.resolve(r);
+};
+window.state = {
+  version: '2.0.0-test',
+  servers: [],
+  openServers: [],
+  noiseId: { present: true, fingerprint: '0123 4567 89AB' },
+};
+window.__noiseDesktop = {
+  platform: 'windows',
+  invoke: async (m, a) => { calls.push([m, a]); },
+  getState: async () => { calls.push(['getState']); return JSON.parse(JSON.stringify(state)); },
+  openServer: async (url) => { calls.push(['openServer', url]); },
+  removeServer: async () => {},
+  checkUpdates: async () => ({ updateAvailable: false, current: '2.0.0-test' }),
+  openExternal: () => {},
+};
+if (!location.search.includes('legacy')) Object.assign(window.__noiseDesktop, {
+  backupNoiseId: (passphrase) => { calls.push(['backupNoiseId', passphrase]); return reply('backup'); },
+  chooseNoiseIdBackup: () => { calls.push(['chooseNoiseIdBackup']); return reply('choose'); },
+  restoreNoiseId: (o) => { calls.push(['restoreNoiseId', o]); return reply('restore'); },
+  cancelNoiseIdRestore: async (token) => { calls.push(['cancelNoiseIdRestore', token]); },
+});`;
+
+test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(LAUNCHER);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}/`;
+  const browser = await launchBrowser({ label: 'launcher-id' });
+  const ev = (x) => browser.evaluate(x);
+  const waitFor = async (what, expression) => {
+    for (let i = 0; i < 100; i++) {
+      if (await ev(expression).catch(() => false)) return;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.fail(`${what}: ${expression} / ${browser.pageErrors.slice(-2).join(', ')}`);
+  };
+  const press = async (key, code) => {
+    for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', {
+      type, key, code: key, windowsVirtualKeyCode: code, text: key === 'Enter' && type === 'keyDown' ? '\r' : '',
+    });
+  };
+  const type = async (text) => { await browser.send('Input.insertText', { text }); };
+  const focused = () => ev("document.activeElement.id || document.activeElement.textContent");
+  const open = () => ev("document.querySelector('.id-dialog').open");
+  const step = () => ev("document.querySelector('.id-dialog [data-step]:not([hidden])')?.dataset.step || ''");
+  const of = (m) => ev(`calls.filter(c => c[0] === '${m}')`);
+  // Nothing in the page spills sideways and an open dialog fits the window.
+  const fits = async () => {
+    const r = await ev(`(() => {
+      const se = document.scrollingElement, out = [];
+      if (se.scrollWidth > se.clientWidth) out.push('page');
+      for (const el of document.querySelectorAll('.card *, .id-dialog[open] *')) {
+        if (!el.offsetParent || el.closest('svg')) continue;
+        if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX === 'visible' && el.clientWidth) out.push(el.id || el.className || el.tagName);
+      }
+      const d = document.querySelector('.id-dialog[open]');
+      if (d) {
+        const b = d.getBoundingClientRect();
+        if (b.left < 0 || b.top < 0 || b.right > innerWidth || b.bottom > innerHeight) out.push('dialog');
+      }
+      return out;
+    })()`);
+    assert.deepEqual(r, []);
+  };
+  const SECRET = 'correct horse battery staple';
+  try {
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 820, height: 560, deviceScaleFactor: 1, mobile: false });
+    await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: ID_FAKE });
+
+    // An app without the native side keeps the launcher as it was.
+    await browser.navigate(base + '?legacy');
+    await waitFor('legacy', "document.getElementById('version').textContent === 'Noise v2.0.0-test'");
+    assert.equal(await ev("document.getElementById('noise-id').hidden"), true);
+
+    // Default empty launcher: no servers, the ID section under them.
+    await browser.navigate(base);
+    await waitFor('section', "!document.getElementById('noise-id').hidden");
+    assert.match(await ev("document.querySelector('.empty').textContent"), /No saved servers/);
+    assert.equal(await ev("document.getElementById('id-print').textContent"), 'On this PC: 0123 4567 89AB');
+    assert.deepEqual(await ev("[...document.querySelectorAll('#noise-id button')].map(b => b.textContent)"),
+      ['Back up your ID', 'Restore from a backup file']);
+    await fits();
+
+    // Back up: Escape cancels and returns focus without calling the app.
+    await ev("document.getElementById('id-backup').focus(); document.getElementById('id-backup').click()");
+    assert.equal(await open(), true);
+    assert.equal(await step(), 'backup');
+    assert.equal(await focused(), 'id-pass');
+    assert.match(await ev("document.querySelector('.id-dialog').textContent"), /No server accounts or chat history.*lose this PC and either one/s);
+    await fits();
+    await type(SECRET);
+    await press('Escape', 27);
+    await waitFor('closed', "!document.querySelector('.id-dialog').open && document.activeElement.id === 'id-backup'");
+    assert.equal(await ev("document.getElementById('id-pass').value"), '');
+    assert.deepEqual(await of('backupNoiseId'), []);
+    assert.deepEqual(await of('openServer'), [], 'Escape in the dialog is not Back');
+
+    // Checks before the app is asked: length, then the confirmation.
+    await ev("document.getElementById('id-backup').click()");
+    await type('short');
+    await press('Enter', 13);
+    assert.equal(await focused(), 'id-pass2', 'Enter moves to an empty confirmation');
+    await press('Enter', 13);
+    assert.match(await ev("document.getElementById('id-error').textContent"), /at least 12/);
+    assert.equal(await ev("document.getElementById('id-pass').getAttribute('aria-invalid')"), 'true');
+    assert.equal(await focused(), 'id-pass');
+    await type(SECRET);
+    await ev("document.getElementById('id-pass2').focus()");
+    await type(SECRET + '!');
+    await press('Enter', 13);
+    assert.match(await ev("document.getElementById('id-error').textContent"), /do not match/);
+    assert.equal(await focused(), 'id-pass2');
+    assert.deepEqual(await of('backupNoiseId'), []);
+
+    // The Save dialog dismissed keeps everything; a native error shows in
+    // the dialog; the app's own length rule wins.
+    await ev(`document.getElementById('id-pass2').value = ${JSON.stringify(SECRET)};
+      replies.backup = [{ status: 'cancelled' }, () => Promise.reject(new Error('Disk is full')), { status: 'weak-passphrase', minLength: 16 }]`);
+    await ev("document.getElementById('id-save').click()");
+    await waitFor('cancelled', "calls.filter(c => c[0] === 'backupNoiseId').length === 1 && !document.getElementById('id-save').disabled");
+    assert.equal(await open(), true);
+    assert.equal(await ev("document.getElementById('id-error').textContent"), '');
+    assert.equal(await ev("document.getElementById('id-pass').value"), SECRET);
+    await ev("document.getElementById('id-save').click()");
+    await waitFor('native error', "document.getElementById('id-error').textContent === 'Disk is full'");
+    assert.equal(await open(), true);
+    await ev("document.getElementById('id-save').click()");
+    await waitFor('weak', "document.getElementById('id-error').textContent.includes('at least 16')");
+    assert.equal(await focused(), 'id-pass');
+
+    // While the app's dialog is up, controls wait and Escape does nothing.
+    await ev("replies.backup = [() => new Promise(r => { window.finishBackup = r; })]; document.getElementById('id-save').click()");
+    await waitFor('busy', "document.querySelector('.id-dialog').getAttribute('aria-busy') === 'true'");
+    assert.equal(await ev("[...document.querySelectorAll('.id-dialog button, .id-dialog input')].every(e => e.disabled)"), true);
+    await press('Escape', 27);
+    assert.equal(await open(), true, 'Escape waits for the app');
+    await ev("finishBackup({ status: 'saved', fileName: 'Noise ID backup.noiseid' })");
+    await waitFor('saved', "!document.querySelector('.id-dialog').open && document.activeElement.id === 'id-backup'");
+    assert.equal(await ev("document.getElementById('id-note').textContent"), 'Backup saved as Noise ID backup.noiseid. Keep a copy somewhere other than this PC.');
+    assert.equal(await focused(), 'id-backup');
+    assert.deepEqual((await of('backupNoiseId')).map(c => c[1]), [SECRET, SECRET, SECRET, SECRET]);
+
+    // Restore: choose a file first; cancel and a bad file keep the step.
+    await ev("replies.choose = [{ status: 'cancelled' }, { status: 'invalid-file' }, { status: 'chosen', token: 't1', fileName: 'A very long backup file name that keeps going past the edge of the dialog ' + 'x'.repeat(80) + '.noiseid' }]");
+    await ev("document.getElementById('id-restore').click()");
+    assert.equal(await step(), 'choose');
+    assert.equal(await ev("document.getElementById('id-title').textContent"), 'Restore from a backup file');
+    assert.equal(await focused(), 'id-choose');
+    assert.match(await ev("document.getElementById('id-desc-choose').textContent"), /ID only. No server accounts or chat history/);
+    assert.equal(await ev("document.getElementById('id-note').hidden"), true);
+    await ev("document.getElementById('id-choose').click()");
+    await waitFor('choose cancelled', "calls.filter(c => c[0] === 'chooseNoiseIdBackup').length === 1 && !document.getElementById('id-choose').disabled");
+    assert.equal(await step(), 'choose');
+    await ev("document.getElementById('id-choose').click()");
+    await waitFor('bad file', "document.getElementById('id-error').textContent.includes('not a Noise ID backup')");
+    await ev("document.getElementById('id-choose').click()");
+    await waitFor('unlock', "document.querySelector('[data-step=unlock]:not([hidden])')");
+    assert.equal(await focused(), 'id-rpass');
+    await fits();
+
+    // Passphrase: empty, wrong, then a different ID already on this PC.
+    await press('Enter', 13);
+    assert.match(await ev("document.getElementById('id-error').textContent"), /Enter the passphrase/);
+    assert.deepEqual(await of('restoreNoiseId'), []);
+    await ev(`replies.restore = [{ status: 'wrong-passphrase' },
+      { status: 'replace-required', current: 'AB12 CD34 EF56', incoming: '0123 4567 89AB' }]`);
+    await type('wrong guess');
+    await press('Enter', 13);
+    await waitFor('wrong', "document.getElementById('id-error').textContent.includes('does not open')");
+    assert.equal(await focused(), 'id-rpass');
+    await type(SECRET);
+    await press('Enter', 13);
+    await waitFor('replace', "document.querySelector('[data-step=replace]:not([hidden])')");
+    assert.equal(await ev("document.getElementById('id-title').textContent"), 'Replace the Noise ID on this PC?');
+    assert.equal(await focused(), 'id-keep', 'the safe choice has focus');
+    assert.equal(await ev("document.getElementById('id-current').textContent + ' / ' + document.getElementById('id-incoming').textContent"), 'AB12 CD34 EF56 / 0123 4567 89AB');
+    await fits();
+    // Enter on the focused safe button keeps the current ID.
+    await press('Enter', 13);
+    await waitFor('kept', "!document.querySelector('.id-dialog').open && document.activeElement.id === 'id-restore'");
+    assert.deepEqual((await of('restoreNoiseId')).map(c => c[1]), [
+      { token: 't1', passphrase: 'wrong guess', replace: false },
+      { token: 't1', passphrase: SECRET, replace: false },
+    ]);
+    assert.deepEqual(await of('cancelNoiseIdRestore'), [['cancelNoiseIdRestore', 't1']]);
+    assert.equal(await ev("document.getElementById('id-rpass').value"), '');
+
+    // An expired file goes back to choosing; then replace and restore.
+    await ev(`replies.choose = [{ status: 'chosen', token: 't2', fileName: 'backup.noiseid' }, { status: 'chosen', token: 't3', fileName: 'backup.noiseid' }];
+      replies.restore = [{ status: 'expired' }, { status: 'replace-required', current: 'AB12', incoming: '0123' }, { status: 'restored', fingerprint: '0123 4567 89AB' }];
+      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+    await waitFor('unlock 2', "document.querySelector('[data-step=unlock]:not([hidden])')");
+    await type(SECRET);
+    await press('Enter', 13);
+    await waitFor('expired', "document.getElementById('id-error').textContent.includes('Choose the backup file again')");
+    assert.equal(await step(), 'choose');
+    await ev("document.getElementById('id-choose').click()");
+    await waitFor('unlock 3', "document.querySelector('[data-step=unlock]:not([hidden])')");
+    assert.equal(await ev("document.getElementById('id-rpass').value"), '');
+    await type(SECRET);
+    await press('Enter', 13);
+    await waitFor('replace 2', "document.querySelector('[data-step=replace]:not([hidden])')");
+    await ev("calls.length = 0; state.noiseId = { present: true, fingerprint: '0123 4567 89AB' }; document.getElementById('id-replace').click()");
+    await waitFor('restored', "!document.querySelector('.id-dialog').open");
+    assert.deepEqual((await of('restoreNoiseId')).map(c => c[1]), [{ token: 't3', passphrase: SECRET, replace: true }]);
+    assert.deepEqual(await of('cancelNoiseIdRestore'), [], 'a used file is not cancelled');
+    await waitFor('reloaded', "calls.some(c => c[0] === 'getState')");
+    assert.equal(await ev("document.getElementById('id-note').textContent"), 'Noise ID restored: 0123 4567 89AB.');
+
+    // No ID yet: backup is unavailable, restore stays.
+    await ev("state.noiseId = { present: false }; dispatchEvent(new CustomEvent('noise-desktop-servers'))");
+    await waitFor('no id', "document.getElementById('id-backup').disabled");
+    assert.equal(await ev("document.getElementById('id-print').textContent"), 'No Noise ID on this PC yet.');
+    assert.equal(await ev("document.getElementById('id-restore').disabled"), false);
+
+    // Escape in the dialog never switches servers, with servers open.
+    await ev(`state.servers = [{ url: 'https://alpha.example/client/', name: 'Alpha' }];
+      state.openServers = [{ url: 'https://alpha.example/client/' }]; dispatchEvent(new CustomEvent('noise-desktop-servers'))`);
+    await waitFor('back', "!document.getElementById('back').hidden");
+    await ev("calls.length = 0; document.getElementById('id-restore').click()");
+    await press('Escape', 27);
+    await waitFor('closed 2', "!document.querySelector('.id-dialog').open");
+    assert.deepEqual(await of('openServer'), []);
+
+    // A page hide clears a typed passphrase.
+    await ev(`replies.choose = [{ status: 'chosen', token: 't4', fileName: 'b.noiseid' }];
+      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+    await waitFor('unlock 4', "document.querySelector('[data-step=unlock]:not([hidden])')");
+    await type(SECRET);
+    await ev("dispatchEvent(new PageTransitionEvent('pagehide'))");
+    await waitFor('hidden', "!document.querySelector('.id-dialog').open && document.getElementById('id-rpass').value === ''");
+    await waitFor('dropped', "calls.some(c => c[0] === 'cancelNoiseIdRestore' && c[1] === 't4')");
+
+    // The passphrase went only to the app's calls: not stored, logged or
+    // left in the page.
+    assert.equal(await ev("localStorage.length + sessionStorage.length"), 0);
+    assert.equal(await ev(`logs.some(l => l.includes(${JSON.stringify(SECRET)}))`), false);
+    assert.equal(await ev(`document.documentElement.outerHTML.includes(${JSON.stringify(SECRET)})`), false);
+    assert.equal(await ev(`[...document.querySelectorAll('input')].some(i => i.value.includes(${JSON.stringify(SECRET)}))`), false);
+    assert.equal(await ev("document.cookie"), '');
     assert.deepEqual(browser.pageErrors, []);
   } finally {
     await browser.close();

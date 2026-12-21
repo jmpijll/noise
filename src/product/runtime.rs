@@ -68,6 +68,7 @@ impl Product {
                         channel_id,
                         change_seq,
                         clear_typing_author,
+                        dm_route_qualified,
                     } => {
                         if let Some(author) = clear_typing_author
                             && let Some(entries) = typing.lock().unwrap().get_mut(&channel_id)
@@ -78,6 +79,9 @@ impl Product {
                             channel_id,
                             change_seq,
                         });
+                        if dm_route_qualified {
+                            out.push(ServerEvent::DmRoute { channel_id });
+                        }
                     }
                     history::WriteEvent::Read {
                         member_id,

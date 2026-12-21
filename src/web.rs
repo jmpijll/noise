@@ -128,7 +128,7 @@ impl WebServer {
         self.run_with_peer(
             None,
             tasks,
-            move |_, body, _| {
+            move |_, _, body, _| {
                 let fut = handler(body);
                 async move { Reply::bytes(fut.await) }
             },
@@ -150,7 +150,11 @@ impl WebServer {
         shutdown: impl Future<Output = ()>,
     ) -> Result<()>
     where
-        F: Fn(std::net::IpAddr, Vec<u8>, ConnectionAuth) -> Fut + Clone + Send + Sync + 'static,
+        F: Fn(std::net::IpAddr, Option<String>, Vec<u8>, ConnectionAuth) -> Fut
+            + Clone
+            + Send
+            + Sync
+            + 'static,
         Fut: Future<Output = Reply> + Send + 'static,
     {
         let Self {
@@ -235,7 +239,9 @@ impl WebServer {
             let auth = ConnectionAuth::with_guard(pre_auth_guard);
             let peer_handler = handler.clone();
             let handler_auth = auth.clone();
-            let handler = move |client_ip, body| peer_handler(client_ip, body, handler_auth.clone());
+            let handler = move |client_ip, approved_origin, body| {
+                peer_handler(client_ip, approved_origin, body, handler_auth.clone())
+            };
             let stopping = stopping.clone();
             let policy = Policy {
                 server_pin: server_pin.clone(),
@@ -467,7 +473,7 @@ async fn connection<S, F, Fut>(
     stopping: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Fn(IpAddr, Vec<u8>) -> Fut + Clone + Send + Sync + 'static,
+    F: Fn(IpAddr, Option<String>, Vec<u8>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Reply> + Send + 'static,
 {
     let conn_start = Instant::now();
@@ -535,7 +541,7 @@ async fn route<F, Fut>(
     progress: Arc<StreamProgress>,
 ) -> Response<GuardedBody>
 where
-    F: Fn(IpAddr, Vec<u8>) -> Fut + Send + Sync + 'static,
+    F: Fn(IpAddr, Option<String>, Vec<u8>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Reply> + Send + 'static,
 {
     let (parts, body) = request.into_parts();
@@ -603,7 +609,11 @@ where
                 None => {
                     let client_ip =
                         resolve_client_ip(policy.peer_ip, &parts.headers, &policy.trusted_proxies);
-                    return api(body, client_ip, handler, &policy, flush_slot).await;
+                    let approved_origin = validated_origin(&parts.headers, &policy)
+                        .ok()
+                        .flatten();
+                    return api(body, client_ip, approved_origin, handler, &policy, flush_slot)
+                        .await;
                 }
             },
             (HEALTH_PATH, _) | (API_PATH, _) => {
@@ -981,12 +991,13 @@ fn resolve_client_ip(peer_ip: IpAddr, headers: &HeaderMap, trusted_proxies: &[Ip
 async fn api<F, Fut>(
     body: Incoming,
     client_ip: IpAddr,
+    approved_origin: Option<String>,
     handler: F,
     policy: &Policy,
     flush_slot: Arc<FlushSlot>,
 ) -> Response<GuardedBody>
 where
-    F: Fn(IpAddr, Vec<u8>) -> Fut + Send + Sync + 'static,
+    F: Fn(IpAddr, Option<String>, Vec<u8>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Reply> + Send + 'static,
 {
     let bytes = match read_body(body).await {
@@ -1000,7 +1011,7 @@ where
         // Run read-only long-polls directly on the connection future so TCP
         // disconnect drops and cancels the wait immediately and parked waiters
         // never pin `in_flight` slots.
-        let reply = handler(client_ip, bytes).await;
+        let reply = handler(client_ip, approved_origin, bytes).await;
         return reply_response(reply, flush_slot);
     }
     // Handlers keep running after a client disconnects, so their number is
@@ -1019,7 +1030,7 @@ where
         return failure(StatusCode::SERVICE_UNAVAILABLE, "server_stopping");
     };
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    let work = handler(client_ip, bytes);
+    let work = handler(client_ip, approved_origin, bytes);
     let spawned = tasks
         .spawn_handler(async move {
             let _permit = permit;
@@ -1095,20 +1106,29 @@ fn cross_origin(headers: &HeaderMap) -> bool {
 /// a missing header means a non-browser client, which a web page cannot
 /// drive. `X-Forwarded-*` headers are ignored: only the explicit allowlist, or
 /// the listener's own scheme with the literal `Host` header, can match.
-fn origin_allowed(headers: &HeaderMap, policy: &Policy) -> bool {
+fn validated_origin(
+    headers: &HeaderMap,
+    policy: &Policy,
+) -> std::result::Result<Option<String>, ()> {
     let mut values = headers.get_all(header::ORIGIN).iter();
     let origin = match (values.next(), values.next()) {
-        (None, _) => return true,
+        (None, _) => return Ok(None),
         (Some(value), None) => value.to_str().ok().and_then(normalize_origin),
-        (Some(_), Some(_)) => return false,
+        (Some(_), Some(_)) => return Err(()),
     };
-    let Some(origin) = origin else { return false }; // includes "null"
+    let Some(origin) = origin else {
+        return Err(());
+    }; // includes "null"
     if !policy.origins.is_empty() {
-        return policy.origins.contains(&origin);
+        return if policy.origins.contains(&origin) {
+            Ok(Some(origin))
+        } else {
+            Err(())
+        };
     }
     let mut hosts = headers.get_all(header::HOST).iter();
     let (Some(host), None) = (hosts.next(), hosts.next()) else {
-        return false;
+        return Err(());
     };
     let scheme = if policy.tls { "https" } else { "http" };
     let Some(own) = host
@@ -1116,16 +1136,24 @@ fn origin_allowed(headers: &HeaderMap, policy: &Policy) -> bool {
         .ok()
         .and_then(|h| normalize_origin(&format!("{scheme}://{h}")))
     else {
-        return false;
+        return Err(());
     };
     // Without configuration, trust only hosts that DNS rebinding cannot
     // point at this listener: IP literals and localhost.
-    origin == own && literal_host(&own)
+    if origin == own && literal_host(&own) {
+        Ok(Some(origin))
+    } else {
+        Err(())
+    }
+}
+
+fn origin_allowed(headers: &HeaderMap, policy: &Policy) -> bool {
+    validated_origin(headers, policy).is_ok()
 }
 
 /// Normalize `scheme://host[:port]` for comparison: lowercase, default port
 /// removed. Anything else, including paths, credentials and `null`, is `None`.
-fn normalize_origin(value: &str) -> Option<String> {
+pub fn normalize_origin(value: &str) -> Option<String> {
     let (scheme, authority) = value.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     let default_port = match scheme.as_str() {
@@ -1136,12 +1164,12 @@ fn normalize_origin(value: &str) -> Option<String> {
     let authority = authority.to_ascii_lowercase();
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let (address, after) = rest.split_once(']')?;
-        address.parse::<std::net::Ipv6Addr>().ok()?;
+        let addr = address.parse::<std::net::Ipv6Addr>().ok()?;
         let port = match after {
             "" => None,
             p => Some(p.strip_prefix(':')?),
         };
-        (format!("[{address}]"), port)
+        (format!("[{addr}]"), port)
     } else {
         let (host, port) = match authority.split_once(':') {
             Some((h, p)) => (h, Some(p)),

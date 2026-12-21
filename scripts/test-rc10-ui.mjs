@@ -130,9 +130,26 @@ try {
   for (const id of ['dusk','ocean','afterglow','aurora']) {
     await read(el('input[name=noise-palette][value=' + id + ']') + '.click()');
     assert.equal(await read('document.body.dataset.theme'), id);
-    assert.match(await read("getComputedStyle(document.querySelector('#navigation')).backgroundImage"), /gradient/);
+    // One wash behind the workspace: the panes are translucent tints over it,
+    // with no gradient of their own that would restart at each pane.
+    const wash = await read(`(() => {
+      const css = (sel, pseudo) => getComputedStyle(document.querySelector(sel), pseudo);
+      // rgba(r, g, b, a) or color(srgb r g b / a); an opaque colour is 1.
+      const alpha = (c) => +((/\\/\\s*([\\d.]+)\\)$/.exec(c) || /^rgba\\((?:[^,]+,){3}\\s*([\\d.]+)\\)$/.exec(c))?.[1] ?? 1);
+      return {
+        layer: css('#panes', '::before').backgroundImage,
+        panes: css('#panes').isolation,
+        own: ['#navigation', '.server-rail', '#channel-head', '#me-strip', '.peoplepane', '.comp'].map((s) => css(s).backgroundImage),
+        tints: ['#navigation', '.server-rail', '#me-strip', '.conversation-main', '.peoplepane'].map((s) => alpha(css(s).backgroundColor)),
+      };
+    })()`);
+    assert.match(wash.layer, /radial-gradient/, id + ' workspace wash');
+    assert.equal(wash.panes, 'isolate');
+    assert.deepEqual(wash.own, Array(6).fill('none'), id + ': no pane restarts the gradient');
+    assert.ok(wash.tints.every((a) => a > 0 && a < 1), id + ': panes are tints over the wash ' + wash.tints);
     if (await read("document.documentElement.dataset.motion === 'on'")) {
-      assert.equal(await read("getComputedStyle(document.querySelector('#navigation'),'::before').animationName"), ['afterglow','aurora'].includes(id) ? 'noise-light' : 'none');
+      const drift = ['afterglow','aurora'].includes(id) ? 'noise-drift' : 'none';
+      assert.deepEqual(await read("['::before','::after'].map((p) => getComputedStyle(document.querySelector('#panes'), p).animationName)"), [drift, drift], id + ' drift');
     }
   }
   if (await read("document.documentElement.dataset.motion === 'on'")) await click('#motion-on');
