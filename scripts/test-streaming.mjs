@@ -76,7 +76,16 @@ test(real ? 'streaming v1 conformance against the real host (NOISE_STREAMING_V1=
       const bot=h.botOf.theo;
       await bot.evaluate(shareControl+'.click()');
       await confirmBotShare(bot);
-      await until('Theo live',()=>rootOf('theo'));
+      // The RTC track is visible before writeBrowserSettings commits the
+      // publication. Wait for that same track's first grant, never for a
+      // particular rate or a replacement stream to make the assertions pass.
+      const live = await until('Theo live',()=>rootOf('theo'));
+      if (!live.allocation) await until('Theo committed the publication',async()=>{
+        const current = await rootOf('theo');
+        assert.ok(current, 'publication ended before its first grant');
+        assert.deepEqual([current.track,current.generation],[live.track,live.generation]);
+        return current.allocation;
+      });
       return async()=>{
         await bot.evaluate(shareControl+'.click()');
         await until('Theo stopped',async()=>!await rootOf('theo'));

@@ -483,18 +483,31 @@ export async function launchBrowser({
       });
     });
 
-    const ws = new WebSocket(wsUrl);
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('CDP WebSocket open timeout')), 10000);
-      ws.addEventListener('open', () => {
-        clearTimeout(timer);
-        resolve();
+    // On Windows a fresh browser can advertise its port and stall on the
+    // first handshake. Reconnect once to the same process, before any page
+    // or test commands. Explicit errors and all scenario failures propagate.
+    let ws;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const socket = new WebSocket(wsUrl);
+      const opened = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(false), startupTimeoutMs / 2);
+        socket.addEventListener('open', () => {
+          clearTimeout(timer);
+          resolve(true);
+        }, { once: true });
+        socket.addEventListener('error', (ev) => {
+          clearTimeout(timer);
+          reject(new Error(`CDP WebSocket error: ${ev.message || 'connection failed'}`));
+        }, { once: true });
       });
-      ws.addEventListener('error', (ev) => {
-        clearTimeout(timer);
-        reject(new Error(`CDP WebSocket error: ${ev.message || 'connection failed'}`));
-      });
-    });
+      if (opened) {
+        ws = socket;
+        break;
+      }
+      socket.close();
+      if (attempt === 1) console.warn('CDP handshake stalled before page setup. Reconnecting once.');
+    }
+    if (!ws) throw new Error(`CDP WebSocket open timeout after ${startupTimeoutMs}ms`);
 
     session = new CdpBrowser({
       label,
