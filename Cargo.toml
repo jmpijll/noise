@@ -25,7 +25,7 @@ required-features = ["windows-desktop"]
 replay-timing = []
 native-nvidia = ["dep:mini-cuda", "dep:mini-nvcodec"]
 opus-audio = ["dep:opus"]
-windows-capture = ["dep:windows"]
+windows-capture = ["dep:windows", "dep:noise-preview"]
 windows-audio = ["dep:windows-core", "windows/Win32_Media_Audio", "windows/Win32_UI_Shell_PropertiesSystem", "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_Diagnostics_ToolHelp", "windows/Win32_System_Variant", "windows/Win32_Security"]
 windows-desktop = ["dep:tao", "dep:wry", "dep:tray-icon", "dep:webview2-com", "dep:windows", "dep:windows-core", "windows/Win32_Foundation", "windows/Win32_Graphics_Dwm", "windows/Win32_Graphics_Gdi", "windows/Win32_Media_Audio", "windows/Win32_Security", "windows/Win32_Security_Cryptography", "windows/Win32_Storage_FileSystem", "windows/Win32_Storage_Xps", "windows/Win32_System_Diagnostics_ToolHelp", "windows/Win32_System_LibraryLoader", "windows/Win32_System_Registry", "windows/Win32_System_SystemInformation", "windows/Win32_System_Threading", "windows/Win32_UI_HiDpi", "windows/Win32_UI_Input_KeyboardAndMouse", "windows/Win32_UI_Shell", "windows/Win32_UI_WindowsAndMessaging"]
 
@@ -72,6 +72,7 @@ str0m = { version = "0.26", default-features = false, features = ["rust-crypto"]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+noise-preview = { path = "src/window_capture/preview", optional = true }
 windows-core = { version = "0.62.2", optional = true }
 windows = { version = "0.62.2", optional = true, features = [
     "Foundation", "Foundation_Metadata", "Graphics_Capture", "Graphics_DirectX_Direct3D11",
@@ -106,4 +107,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.image]
+opt-level = 3
+
+# JPEG encoding is generic over the writer. Optimize the instantiation and
+# the pixel conversion without optimizing every Windows client test build.
+[profile.dev.package.noise-preview]
 opt-level = 3

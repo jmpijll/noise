@@ -606,13 +606,11 @@ impl Pacing {
 /// A preview JPEG is at most this size (16:9 720p box), and its base64 text
 /// at most `share_bridge::MAX_JPEG_CHARS` characters.
 pub const PREVIEW_BOX: (u32, u32) = (960, 540);
-pub const MAX_PREVIEW_CHARS: usize = 360_000;
+pub use noise_preview::MAX_PREVIEW_CHARS;
+use noise_preview::{preview_jpeg_into, preview_rgba_jpeg_into};
 /// Target interval between local preview updates (~24 fps, smooth without
 /// adding measurable work to the real capture/encode path).
 pub const PREVIEW_INTERVAL: Duration = Duration::from_millis(42);
-const PREVIEW_QUALITY_HIGH: u8 = 76;
-const PREVIEW_QUALITY_FALLBACK: u8 = 60;
-const PREVIEW_QUALITY_FLOOR: u8 = 40;
 
 /// Decides when the capture loop should grab a local preview copy.
 #[derive(Debug)]
@@ -794,68 +792,6 @@ pub fn preview_size((w, h): (u32, u32)) -> (u32, u32) {
         ((w64 * u64::from(bh) / h64).max(2), u64::from(bh))
     };
     ((pw as u32 & !1).max(2), (ph as u32 & !1).max(2))
-}
-
-fn preview_rgba_jpeg_into(
-    rgba: Vec<u8>,
-    (w, h): (u32, u32),
-    out: &mut Vec<u8>,
-) -> Option<String> {
-    use base64::Engine;
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let img = image::RgbaImage::from_raw(w, h, rgba)?;
-    let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
-    for quality in [PREVIEW_QUALITY_HIGH, PREVIEW_QUALITY_FALLBACK, PREVIEW_QUALITY_FLOOR] {
-        out.clear();
-        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut *out, quality)
-            .encode(rgb.as_raw(), w, h, image::ExtendedColorType::Rgb8)
-            .is_err()
-        {
-            return None;
-        }
-        let text = base64::engine::general_purpose::STANDARD.encode(&*out);
-        if text.len() <= MAX_PREVIEW_CHARS && text.starts_with("/9j/") {
-            return Some(text);
-        }
-    }
-    None
-}
-
-fn preview_jpeg_into(
-    bgra: &[u8],
-    stride: usize,
-    (w, h): (u32, u32),
-    rgb: &mut Vec<u8>,
-    out: &mut Vec<u8>,
-) -> Option<String> {
-    use base64::Engine;
-    let (wu, hu) = (w as usize, h as usize);
-    if wu == 0 || hu == 0 || stride < wu * 4 || bgra.len() < stride * (hu - 1) + wu * 4 {
-        return None;
-    }
-    rgb.clear();
-    rgb.reserve(wu * hu * 3);
-    for row in bgra.chunks(stride).take(hu) {
-        for px in row[..wu * 4].chunks_exact(4) {
-            rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-        }
-    }
-    for quality in [PREVIEW_QUALITY_HIGH, PREVIEW_QUALITY_FALLBACK, PREVIEW_QUALITY_FLOOR] {
-        out.clear();
-        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut *out, quality)
-            .encode(rgb, w, h, image::ExtendedColorType::Rgb8)
-            .is_err()
-        {
-            return None;
-        }
-        let text = base64::engine::general_purpose::STANDARD.encode(&*out);
-        if text.len() <= MAX_PREVIEW_CHARS && text.starts_with("/9j/") {
-            return Some(text);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
