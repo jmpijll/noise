@@ -116,4 +116,30 @@ await assert.rejects(started, /Document retired/);
 replacement.bridge.__resolve(id, true, {shareId:'b1'}, replacement.posted[0].doc);
 assert.deepEqual(await unrelated, {shareId:'b1'});
 
-console.log('desktop bridge: 10 checks passed');
+// Restoring a server's microphone and clipboard prompts needs a click in
+// the top-level page (the app also requires that page shown and in front).
+{
+  const page = install();
+  await assert.rejects(page.bridge.resetSitePermissions(), /click/);
+  const sub = install({});
+  sub.nav.userActivation.isActive = true;
+  await assert.rejects(sub.bridge.resetSitePermissions(), /click/);
+  assert.equal(page.posted.length + sub.posted.length, 0);
+  page.nav.userActivation.isActive = true;
+  page.bridge.resetSitePermissions();
+  assert.deepEqual(page.posted.map(({ cmd, payload }) => [cmd, payload]), [['resetSitePermissions', {}]]);
+}
+
+// An expired sign-in is discarded by its token alone (no Noise ID unlink),
+// without a gesture: it happens when the page finds the deadline passed.
+{
+  const page = install();
+  page.bridge.discardExpiredSession('expired-token');
+  page.bridge.discardExpiredSession({ token: 'not-a-string' });
+  assert.deepEqual(page.posted.map(({ cmd, payload }) => [cmd, payload]), [
+    ['discardExpiredSession', { token: 'expired-token' }],
+    ['discardExpiredSession', { token: '' }],
+  ]);
+}
+
+console.log('desktop bridge: 12 checks passed');

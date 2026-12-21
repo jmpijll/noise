@@ -60,10 +60,10 @@
     font: inherit; font-weight: 600; border-radius: 10px; border: 1px solid transparent;
     cursor: pointer; padding: 9px 14px; transition: background 140ms ease, transform 80ms ease, border-color 140ms ease;
   }
-  button:enabled:active { transform: translateY(1px); }
-  button:disabled { opacity: .48; cursor: not-allowed; }
+  button:enabled:not([aria-disabled="true"]):active { transform: translateY(1px); }
+  button:is(:disabled, [aria-disabled="true"]) { opacity: .48; cursor: not-allowed; }
   @media (forced-colors: active) {
-    button:disabled { opacity: 1; color: GrayText; border-color: GrayText; }
+    button:is(:disabled, [aria-disabled="true"]) { opacity: 1; color: GrayText; border-color: GrayText; }
   }
   .btn-primary { background: var(--accent); color: var(--accent-ink); }
   .btn-primary:hover { background: var(--accent-hover); }
@@ -135,7 +135,7 @@
   }
   .notice strong { display: block; margin-bottom: 2px; }
   .notice .detail { color: var(--muted); word-break: break-word; }
-  .notice .actions { display: flex; gap: 8px; margin-top: 8px; }
+  .notice .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
   .server-state.failed { color: var(--danger); }
   .update-note { margin-top: 6px; font-size: 11.5px; color: var(--muted); text-align: right; }
   .foot {
@@ -504,40 +504,80 @@
   }
 
   // A notice: a title, a detail line and buttons ([label, action]).
+  // renderNotices collects them and keeps each one already shown (same
+  // title and buttons) in place, so a refresh neither moves focus off its
+  // buttons nor announces it again.
+  let noticeSpecs = [];
   function notice(title, detail, actions) {
+    noticeSpecs.push({ title, detail, actions });
+  }
+  function buildNotice(spec) {
     const box = document.createElement('div');
     box.className = 'notice';
     box.setAttribute('role', 'status');
     const strong = document.createElement('strong');
-    strong.textContent = title;
+    strong.textContent = spec.title;
     const text = document.createElement('div');
     text.className = 'detail';
-    text.textContent = detail;
+    text.textContent = spec.detail;
     box.append(strong, text);
-    if (actions.length) {
+    if (spec.actions.length) {
       const row = document.createElement('div');
       row.className = 'actions';
-      for (const [label, action, primary] of actions) {
+      spec.actions.forEach(([label, , primary], i) => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = primary ? 'btn-primary' : 'btn-ghost';
         btn.textContent = label;
+        // aria-disabled, not disabled: a disabled button would drop focus.
         btn.onclick = async () => {
+          if (btn.getAttribute('aria-disabled') === 'true') return;
           showError('');
-          btn.disabled = true;
-          try { await action(); } catch (err) { showError(String(err.message || err)); } finally { btn.disabled = false; }
+          btn.setAttribute('aria-disabled', 'true');
+          try { await box.noticeActions[i][1](); } catch (err) { showError(String(err.message || err)); } finally { btn.removeAttribute('aria-disabled'); }
         };
         row.append(btn);
-      }
+      });
       box.append(row);
     }
-    noticesEl.append(box);
+    return box;
+  }
+  function showNotices(specs) {
+    const focused = noticesEl.contains(document.activeElement) ? document.activeElement : null;
+    const kept = new Map();
+    for (const el of noticesEl.children) kept.set(el.dataset.key, el);
+    const seen = new Map();
+    let before = noticesEl.firstChild;
+    for (const spec of specs) {
+      const base = [spec.title, ...spec.actions.map((a) => a[0])].join('\u0000');
+      const n = (seen.get(base) || 0) + 1;
+      seen.set(base, n);
+      const key = base + '\u0000' + n;
+      let box = kept.get(key);
+      if (box) {
+        kept.delete(key);
+        const text = box.querySelector('.detail');
+        if (text.textContent !== spec.detail) text.textContent = spec.detail;
+      } else {
+        box = buildNotice(spec);
+        box.dataset.key = key;
+      }
+      box.noticeActions = spec.actions;
+      if (box !== before) noticesEl.insertBefore(box, before);
+      before = box.nextSibling;
+    }
+    for (const el of kept.values()) el.remove();
+    // A notice that went away (Dismiss, a fixed problem) leaves focus on
+    // the address field instead of the page.
+    if (focused && !noticesEl.contains(document.activeElement) && !removal.open) {
+      (noticesEl.contains(focused) ? focused : input).focus({ preventScroll: true });
+    }
   }
 
   // Saved settings that could not be read or saved, and open servers whose
   // page did not load: Retry, or pick another server below.
   function renderNotices(state) {
-    noticesEl.textContent = '';
+    noticeSpecs = [];
     const problem = state.settingsProblem;
     if (problem && problem.detail) {
       const where = problem.preserved ? ' Original: ' + problem.preserved : '';
@@ -550,6 +590,66 @@
       notice('Could not open ' + (p.name || p.url), [p.message, when].filter(Boolean).join(' '), [
         ['Retry now', () => desktop.invoke('retryServer', { url: p.url }).then(refresh), true],
       ]);
+    }
+    renderIdRecords(state);
+    showNotices(noticeSpecs);
+  }
+
+  // Records the app keeps for your Noise ID on this PC (W115): which saved
+  // address holds the link to each server, and home conversation history.
+  // Repairs that could weaken them are never offered here: nothing deletes
+  // or resets them. Origins come from the app; nothing else is shown.
+  const ID_FOLDER = '%LOCALAPPDATA%\\Noise\\identity';
+  const ID_RECORDS = { serverLinks: 'server links', routeHistory: 'home conversation history' };
+  const ID_RECOVERED = {
+    serverLinks: 'Your Noise ID server links could not be read, so Noise restored them from their protected copy.',
+    routeHistory: 'Your Noise ID home conversation history could not be read, so Noise restored it from its protected copy.',
+    serverLinksRebuilt: 'Your Noise ID server links could not be read, so Noise rebuilt them from your saved servers.',
+  };
+  let idRecovered = [];
+  const listNames = (names) => names.length < 2 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names.at(-1);
+  function renderIdRecords(state) {
+    const rec = state.noiseId && state.noiseId.records;
+    if (!rec) return;
+    const servers = state.servers || [];
+    const savedAt = (origin) => servers.find((s) => originOf(s.url) === origin);
+    const nameOf = (origin) => { const s = savedAt(origin); return (s && s.name) || origin.replace(/^https?:\/\//, ''); };
+    for (const what of rec.recovered || []) if (ID_RECOVERED[what] && !idRecovered.includes(what)) idRecovered.push(what);
+    if (idRecovered.length) {
+      notice('Noise ID records repaired', idRecovered.map((what) => ID_RECOVERED[what]).join(' ') + ' The damaged file was kept in ' + ID_FOLDER + '.', [
+        ['Dismiss', () => { idRecovered = []; return refresh(); }],
+      ]);
+    }
+    const blocked = Object.keys(ID_RECORDS).filter((k) => rec[k] === 'inaccessible');
+    if (blocked.length) {
+      notice('Windows blocked Noise ID records', 'Windows did not let Noise open your Noise ID ' + listNames(blocked.map((k) => ID_RECORDS[k]))
+        + '. Close any other copy of Noise, check that security software allows ' + ID_FOLDER + ', then restart Noise. Nothing was changed.', []);
+    }
+    const conflicts = rec.conflicts || [];
+    if (rec.serverLinks === 'damaged') {
+      notice('Noise ID signing paused', 'Noise could not read which address holds each Noise ID link on this PC, so it will not link servers or sign home conversations. '
+        + (conflicts.length
+          ? 'Remove the extra address for each server listed below, and Noise rebuilds the links from your saved servers.'
+          : 'Fix any other problem shown here, and Noise rebuilds the links from your saved servers. If this stays, restore pin_owners.bin in ' + ID_FOLDER + ' from a backup of this Windows profile.')
+        + ' Your ID and sign-ins are not affected.', []);
+    }
+    if (rec.routeHistory === 'damaged') {
+      notice('Home conversations paused', 'Noise could not read your Noise ID home conversation history and has no safe copy, so it will not sign home conversation changes: it could repeat an earlier one. Restore route_epochs.bin in '
+        + ID_FOLDER + ' from a backup of this Windows profile, then restart Noise. Noise has not changed the file. Links and sign-ins still work.', []);
+    }
+    for (const c of conflicts) {
+      const origins = (c.origins || []).filter((o) => typeof o === 'string');
+      if (origins.length < 2) continue;
+      const names = origins.map(nameOf);
+      // A holder this list no longer shows cannot be removed here: then say
+      // only what the saved addresses can do.
+      const holder = typeof c.holder === 'string' && origins.includes(c.holder) && savedAt(c.holder) ? c.holder : null;
+      const others = origins.filter((o) => o !== holder);
+      const removable = (holder ? [holder] : origins).filter(savedAt);
+      notice(listNames(names) + ' are the same server', holder
+        ? 'On this PC your Noise ID link stays with ' + nameOf(holder) + ', so ' + listNames(others.map(nameOf)) + ' opens without it. To use your ID there instead, remove ' + nameOf(holder) + '.'
+        : 'Only one of these addresses can hold your Noise ID link on this PC. Remove the address you don’t use for Noise ID.',
+      removable.map((o) => ['Remove ' + nameOf(o), () => askRemoval(savedAt(o))]));
     }
   }
 

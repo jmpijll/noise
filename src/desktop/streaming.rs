@@ -243,17 +243,32 @@ impl Streaming {
             let _ = std::thread::Builder::new()
                 .name("noise-follow-scan".into())
                 .spawn(move || {
+                    // A failed process lookup keeps the game, and its audio,
+                    // for a bounded time (game_follow::UNKNOWN_LIVENESS_LIMIT).
+                    let mut liveness = game_follow::LivenessGate::default();
+                    let mut reported_unknown = false;
                     while let Ok(req) = rx.recv() {
                         let (game_alive, windows) = match req.watching_game {
                             Some((hwnd, pid, ref exe_name)) => {
+                                let now = Instant::now();
                                 if !req.source_closed && share_sources::game_window_exists(hwnd, pid) {
+                                    liveness.resolve(pid, exe_name, game_follow::Liveness::Alive, now);
                                     (true, Vec::new())
                                 } else {
-                                    let alive = share_sources::process_alive(pid, exe_name);
+                                    let found = share_sources::process_liveness(pid, exe_name);
+                                    let unknown = found == game_follow::Liveness::Unknown;
+                                    if unknown && !reported_unknown {
+                                        super::log::line("share", "game-follow could not look up the game process; keeping it");
+                                    }
+                                    reported_unknown = unknown;
+                                    let alive = liveness.resolve(pid, exe_name, found, now);
                                     (alive, share_sources::list_follow_windows())
                                 }
                             }
-                            None => (false, share_sources::list_follow_windows()),
+                            None => {
+                                liveness.reset();
+                                (false, share_sources::list_follow_windows())
+                            }
                         };
                         if proxy
                             .send_event(UserEvent::ShareFollowScanned {

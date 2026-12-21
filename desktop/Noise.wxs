@@ -52,8 +52,15 @@
             <File Source="$(var.ReleaseDir)\noise-server.exe" Id="Server" />
             <File Source="$(var.Notices)" Name="THIRD-PARTY-NOTICES.txt" Id="Notices" />
             <File Source="$(var.LicenseFile)" Name="LICENSE.txt" Id="License" />
+            <!-- The AppUserModelID Noise.exe sets for itself (notify::AUMID)
+                 and its toast activator, so the shortcut, a pin made from it
+                 and the running windows group as one taskbar app, also next
+                 to a portable copy, which uses the same ID. -->
             <Shortcut Id="LaunchClient" Directory="ProgramMenuFolder" Name="Noise" Target="[#Client]"
-                      WorkingDirectory="INSTALLFOLDER" Icon="NoiseIcon" />
+                      WorkingDirectory="INSTALLFOLDER" Icon="NoiseIcon">
+              <ShortcutProperty Key="System.AppUserModel.ID" Value="Noise.Desktop" />
+              <ShortcutProperty Key="System.AppUserModel.ToastActivatorCLSID" Value="{E9A84F2D-5C31-4B6A-9D82-7F1C3A6B8E40}" />
+            </Shortcut>
             <RegistryValue Root="HKCU" Key="Software\Noise\Desktop" Name="Installed" Type="integer"
                            Value="1" KeyPath="yes" />
             <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
@@ -62,6 +69,18 @@
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
+    <!-- Noise.exe registers itself for notifications per user, under one
+         shared AppUserModelID, on every start (src/desktop/notify.rs). On
+         uninstall, remove that registration only when it still names this
+         installation's Noise.exe, so a portable copy keeps its own. Skipped
+         on upgrade: the new version registers the same path. A failure
+         never blocks the uninstall. -->
+    <CustomAction Id="UnregisterNotifications" FileRef="Client" ExeCommand="--unregister-notifications"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="UnregisterNotifications" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
     <Feature Id="ClientFeature" Title="Noise desktop client">
       <ComponentRef Id="ClientFiles" />
     </Feature>

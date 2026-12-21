@@ -338,12 +338,14 @@ fn key_file(dir: &Path) -> PathBuf {
     dir.join("default.bin")
 }
 
+#[cfg(test)]
 fn route_epochs_file(dir: &Path) -> PathBuf {
-    dir.join("route_epochs.bin")
+    dir.join(ROUTE_RECORD.file)
 }
 
+#[cfg(test)]
 fn pin_owners_file(dir: &Path) -> PathBuf {
-    dir.join("pin_owners.bin")
+    dir.join(PIN_RECORD.file)
 }
 
 fn origins_dir(dir: &Path) -> PathBuf {
@@ -710,13 +712,19 @@ pub fn inspect_local_identity_in(dir: &Path) -> Result<LocalIdentityState, Ident
 }
 
 fn preserve_damaged_key_noclobber(dir: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+    persist_damaged_copy(dir, "default.bin", bytes).map_err(IdentityError::Storage)
+}
+
+/// Keep unreadable bytes as `<name>.damaged-<time>[-n]` beside the original,
+/// never overwriting an earlier copy, and check what was written.
+fn persist_damaged_copy(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let fail = |what: &str| format!("Could not {what} damaged Noise ID file.");
     fs::create_dir_all(dir)
-        .map_err(|_| IdentityError::Storage("Could not create Noise ID storage directory.".to_owned()))?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|_| IdentityError::Storage("Could not preserve damaged Noise ID file.".to_owned()))?;
+        .map_err(|_| "Could not create Noise ID storage directory.".to_owned())?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| fail("preserve"))?;
     temp.write_all(bytes)
         .and_then(|()| temp.as_file().sync_all())
-        .map_err(|_| IdentityError::Storage("Could not write damaged Noise ID copy.".to_owned()))?;
+        .map_err(|_| "Could not write damaged Noise ID copy.".to_owned())?;
     let stamp = now_secs().max(0);
     for n in 0..100u32 {
         let suffix = if n == 0 {
@@ -724,29 +732,21 @@ fn preserve_damaged_key_noclobber(dir: &Path, bytes: &[u8]) -> Result<(), Identi
         } else {
             format!("-{n}")
         };
-        let dest = dir.join(format!("default.bin.damaged-{stamp}{suffix}"));
+        let dest = dir.join(format!("{name}.damaged-{stamp}{suffix}"));
         match temp.persist_noclobber(&dest) {
             Ok(_) => {
                 if fs::read(&dest).is_ok_and(|b| b == bytes) {
                     return Ok(());
                 }
-                return Err(IdentityError::Storage(
-                    "Could not verify damaged Noise ID copy.".to_owned(),
-                ));
+                return Err("Could not verify damaged Noise ID copy.".to_owned());
             }
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 temp = e.file;
             }
-            Err(_) => {
-                return Err(IdentityError::Storage(
-                    "Could not preserve damaged Noise ID file.".to_owned(),
-                ));
-            }
+            Err(_) => return Err(fail("preserve")),
         }
     }
-    Err(IdentityError::Storage(
-        "Could not preserve damaged Noise ID file.".to_owned(),
-    ))
+    Err(fail("preserve"))
 }
 
 /// Import a validated Ed25519 PKCS#8 v2 key from a decrypted launcher backup.
@@ -755,7 +755,9 @@ fn preserve_damaged_key_noclobber(dir: &Path, bytes: &[u8]) -> Result<(), Identi
 /// [`ImportMode::OnlyIfMissing`]. When [`ImportMode::ReplaceExisting`] replaces
 /// a different fingerprint or a damaged `default.bin` (after preserving the
 /// damaged bytes via a nonclobbering copy), clears stale per-origin opt-in
-/// records and route epochs so servers ask for fresh confirmation.
+/// records and server links so servers ask for fresh confirmation. Route
+/// history is kept: it is keyed by key pair, and restoring the same key from
+/// a backup must never allow a used revision to be signed again.
 pub fn import_local_key(pkcs8: &[u8], mode: ImportMode) -> Result<LocalIdentityInfo, IdentityError> {
     import_local_key_in(&default_identity_dir(), pkcs8, mode)
 }
@@ -902,12 +904,23 @@ pub fn session_pin_changed(normalized_origin: &str) {
     clear_pending_bind_for_origin(&default_identity_dir(), normalized_origin);
 }
 
-/// Clear all per-origin opt-in bindings and route epoch history after a key
-/// replacement (e.g. launcher restore with `ReplaceExisting`).
+/// Clear all per-origin opt-in bindings and the server links they back after
+/// a key replacement (e.g. launcher restore with `ReplaceExisting`). Route
+/// history stays: its records name the key pair they belong to, so they
+/// cannot affect another key and still protect this one if it returns. A
+/// damaged server-link record is kept as a `.damaged-` copy, never deleted.
 fn clear_all_origin_bindings_in(dir: &Path) {
     clear_pending_binds_in(dir);
-    let _ = fs::remove_file(route_epochs_file(dir));
-    let _ = fs::remove_file(pin_owners_file(dir));
+    for name in [PIN_RECORD.copy, PIN_RECORD.file] {
+        let path = dir.join(name);
+        if let RecordRead::Damaged(bytes) =
+            read_sealed_record::<PinOwnerLog>(&path, PIN_RECORD.entropy)
+            && persist_damaged_copy(dir, name, &bytes).is_err()
+        {
+            continue;
+        }
+        let _ = fs::remove_file(path);
+    }
     let odir = origins_dir(dir);
     let Ok(entries) = fs::read_dir(&odir) else {
         return;
@@ -917,35 +930,209 @@ fn clear_all_origin_bindings_in(dir: &Path) {
     }
 }
 
-fn load_route_epochs_in(dir: &Path) -> Result<RouteEpochLog, &'static str> {
-    // A missing log is normal at first use. Never overwrite an unreadable
-    // record with an empty history and sign a previously used revision.
-    const UNREADABLE: &str = "Could not read Noise ID route history.";
-    let sealed = match fs::read(route_epochs_file(dir)) {
+// ------------------------------------------------------------------ protected records --
+
+/// A key-wide DPAPI-sealed record. Every save writes a protected copy first
+/// and the record itself second, so a readable copy is never older than the
+/// record. Restoring from it therefore never lowers a route high-water mark
+/// or forgets a server link. A damaged record is kept beside the restored
+/// one; nothing here deletes or resets history to get signing going again.
+#[derive(Clone, Copy)]
+struct ProtectedRecord {
+    file: &'static str,
+    copy: &'static str,
+    entropy: &'static [u8],
+    label: &'static str,
+}
+
+const ROUTE_RECORD: ProtectedRecord = ProtectedRecord {
+    file: "route_epochs.bin",
+    copy: "route_epochs.copy.bin",
+    entropy: ROUTE_EPOCHS_ENTROPY,
+    label: "route history",
+};
+
+const PIN_RECORD: ProtectedRecord = ProtectedRecord {
+    file: "pin_owners.bin",
+    copy: "pin_owners.copy.bin",
+    entropy: PIN_OWNERS_ENTROPY,
+    label: "server links",
+};
+
+/// Why a protected record cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordProblem {
+    /// Windows refused to open it (a lock, permissions or security software).
+    /// Nothing is changed: it may be readable after a restart.
+    Inaccessible,
+    /// It was read, but DPAPI or the parser rejects it and no protected copy
+    /// is usable.
+    Damaged,
+}
+
+enum RecordRead<T> {
+    Missing,
+    Good(T, Vec<u8>),
+    Damaged(Vec<u8>),
+    Inaccessible,
+}
+
+fn read_sealed_record<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    entropy: &[u8],
+) -> RecordRead<T> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return RecordRead::Inaccessible;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RecordRead::Missing,
+        Err(_) => return RecordRead::Inaccessible,
+    }
+    let sealed = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RouteEpochLog::default()),
-        Err(_) => return Err(UNREADABLE),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RecordRead::Missing,
+        Err(_) => return RecordRead::Inaccessible,
     };
-    let plain = dpapi_open(ROUTE_EPOCHS_ENTROPY, &sealed).map_err(|_| UNREADABLE)?;
-    serde_json::from_slice(plain.as_slice()).map_err(|_| UNREADABLE)
+    let parsed = dpapi_open(entropy, &sealed)
+        .ok()
+        .and_then(|plain| serde_json::from_slice::<T>(plain.as_slice()).ok());
+    match parsed {
+        Some(value) => RecordRead::Good(value, sealed),
+        None => RecordRead::Damaged(sealed),
+    }
+}
+
+/// A line in the local desktop log (never shown to a page). Tests stay out
+/// of the real log.
+fn log_line(text: &str) {
+    #[cfg(not(test))]
+    super::log::line("identity", text);
+    #[cfg(test)]
+    let _ = text;
+}
+
+fn write_file_atomic(dir: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(dest).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Recoveries made since the launcher last asked, per identity directory.
+fn recovered_records() -> &'static Mutex<HashMap<PathBuf, Vec<&'static str>>> {
+    static RECOVERED: OnceLock<Mutex<HashMap<PathBuf, Vec<&'static str>>>> = OnceLock::new();
+    RECOVERED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_recovered(dir: &Path, what: &'static str) {
+    let mut map = recovered_records()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let list = map.entry(dir.to_path_buf()).or_default();
+    if !list.contains(&what) {
+        list.push(what);
+    }
+}
+
+fn take_recovered(dir: &Path) -> Vec<&'static str> {
+    recovered_records()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(dir)
+        .unwrap_or_default()
+}
+
+fn record_key(rec: ProtectedRecord) -> &'static str {
+    if rec.file == PIN_RECORD.file {
+        "serverLinks"
+    } else {
+        "routeHistory"
+    }
+}
+
+/// Load a protected record. A missing record (with no copy) is empty; a
+/// damaged or missing record with a readable copy is restored from the copy
+/// after the damaged bytes are kept. Anything else fails closed.
+fn load_protected<T: serde::de::DeserializeOwned + Default>(
+    dir: &Path,
+    rec: ProtectedRecord,
+) -> Result<T, RecordProblem> {
+    let main = dir.join(rec.file);
+    let copy = dir.join(rec.copy);
+    let damaged = match read_sealed_record::<T>(&main, rec.entropy) {
+        RecordRead::Good(value, sealed) => {
+            // Records written before the copy existed get one now.
+            if missing(&copy) {
+                let _ = write_file_atomic(dir, &copy, &sealed);
+            }
+            return Ok(value);
+        }
+        RecordRead::Inaccessible => return Err(RecordProblem::Inaccessible),
+        RecordRead::Missing => None,
+        RecordRead::Damaged(bytes) => Some(bytes),
+    };
+    match read_sealed_record::<T>(&copy, rec.entropy) {
+        RecordRead::Good(value, sealed) => {
+            if let Some(bytes) = &damaged
+                && persist_damaged_copy(dir, rec.file, bytes).is_err()
+            {
+                return Err(RecordProblem::Damaged);
+            }
+            write_file_atomic(dir, &main, &sealed).map_err(|_| RecordProblem::Inaccessible)?;
+            note_recovered(dir, record_key(rec));
+            log_line(&format!(
+                "Noise ID {} could not be read; restored it from its protected copy",
+                rec.label
+            ));
+            Ok(value)
+        }
+        RecordRead::Missing if damaged.is_none() => Ok(T::default()),
+        RecordRead::Inaccessible => Err(RecordProblem::Inaccessible),
+        RecordRead::Missing | RecordRead::Damaged(_) => Err(RecordProblem::Damaged),
+    }
+}
+
+fn save_protected<T: Serialize>(
+    dir: &Path,
+    rec: ProtectedRecord,
+    value: &T,
+) -> Result<(), IdentityError> {
+    let fail =
+        |what: &str| IdentityError::Storage(format!("Could not {what} Noise ID {}.", rec.label));
+    fs::create_dir_all(dir).map_err(|_| fail("create the folder for"))?;
+    let json_bytes = SecretBytes::new(serde_json::to_vec(value).map_err(|_| fail("serialize"))?);
+    let sealed = dpapi_seal(rec.entropy, json_bytes.as_slice())?;
+    // Copy first: a crash between the two writes leaves the copy ahead.
+    write_file_atomic(dir, &dir.join(rec.copy), &sealed)
+        .map_err(|_| fail("save the protected copy of"))?;
+    write_file_atomic(dir, &dir.join(rec.file), &sealed).map_err(|_| fail("save"))?;
+    Ok(())
+}
+
+// Shown on a server page: say what is wrong and where the fix is. The
+// launcher ("Switch server…") explains the repair.
+const ROUTES_INACCESSIBLE: &str = "Windows blocked your Noise ID home conversation history on this PC. Choose Switch server… in the server menu for help.";
+const ROUTES_DAMAGED: &str = "Your Noise ID home conversation history on this PC is damaged. Choose Switch server… in the server menu for help.";
+const LINKS_INACCESSIBLE: &str = "Windows blocked your Noise ID server links on this PC. Choose Switch server… in the server menu for help.";
+const LINKS_DAMAGED: &str = "Your Noise ID server links on this PC are damaged. Choose Switch server… in the server menu for help.";
+
+fn load_route_epochs_in(dir: &Path) -> Result<RouteEpochLog, &'static str> {
+    // A missing log is normal at first use. Never treat an unreadable record
+    // as an empty history and sign a previously used revision.
+    load_protected(dir, ROUTE_RECORD).map_err(|problem| match problem {
+        RecordProblem::Inaccessible => ROUTES_INACCESSIBLE,
+        RecordProblem::Damaged => ROUTES_DAMAGED,
+    })
 }
 
 fn save_route_epochs_in(dir: &Path, log: &RouteEpochLog) -> Result<(), IdentityError> {
-    fs::create_dir_all(dir)
-        .map_err(|_| IdentityError::Storage("Could not create Noise ID directory.".to_owned()))?;
-    let json_bytes = SecretBytes::new(
-        serde_json::to_vec(log)
-            .map_err(|_| IdentityError::Storage("Could not serialize route epoch log.".to_owned()))?,
-    );
-    let sealed = dpapi_seal(ROUTE_EPOCHS_ENTROPY, json_bytes.as_slice())?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|_| IdentityError::Storage("Could not stage route epoch log.".to_owned()))?;
-    temp.write_all(&sealed)
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|_| IdentityError::Storage("Could not write route epoch log.".to_owned()))?;
-    temp.persist(route_epochs_file(dir))
-        .map_err(|_| IdentityError::Storage("Could not persist route epoch log.".to_owned()))?;
-    Ok(())
+    save_protected(dir, ROUTE_RECORD, log)
 }
 
 // ------------------------------------------------------------------ pin owners --
@@ -955,43 +1142,64 @@ const PIN_HELD_ELSEWHERE: &str =
     "This server's pin is linked to another server address on this PC. Remove that server first.";
 
 fn load_pin_owners_in(dir: &Path) -> Result<PinOwnerLog, &'static str> {
-    const UNREADABLE: &str = "Could not read Noise ID server links.";
-    let sealed = match fs::read(pin_owners_file(dir)) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PinOwnerLog::default()),
-        Err(_) => return Err(UNREADABLE),
-    };
-    let plain = dpapi_open(PIN_OWNERS_ENTROPY, &sealed).map_err(|_| UNREADABLE)?;
-    serde_json::from_slice(plain.as_slice()).map_err(|_| UNREADABLE)
+    load_protected(dir, PIN_RECORD).map_err(|problem| match problem {
+        RecordProblem::Inaccessible => LINKS_INACCESSIBLE,
+        RecordProblem::Damaged => LINKS_DAMAGED,
+    })
 }
 
 fn save_pin_owners_in(dir: &Path, log: &PinOwnerLog) -> Result<(), IdentityError> {
-    fs::create_dir_all(dir)
-        .map_err(|_| IdentityError::Storage("Could not create Noise ID directory.".to_owned()))?;
-    let json_bytes = SecretBytes::new(
-        serde_json::to_vec(log)
-            .map_err(|_| IdentityError::Storage("Could not serialize pin owner log.".to_owned()))?,
-    );
-    let sealed = dpapi_seal(PIN_OWNERS_ENTROPY, json_bytes.as_slice())?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|_| IdentityError::Storage("Could not stage pin owner log.".to_owned()))?;
-    temp.write_all(&sealed)
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|_| IdentityError::Storage("Could not write pin owner log.".to_owned()))?;
-    temp.persist(pin_owners_file(dir))
-        .map_err(|_| IdentityError::Storage("Could not persist pin owner log.".to_owned()))?;
-    Ok(())
+    save_protected(dir, PIN_RECORD, log)
+}
+
+/// The committed link `origin` holds, read strictly: `Err` when its record
+/// exists but cannot be read, so callers fail closed.
+fn strict_origin_binding(dir: &Path, origin: &str) -> Result<Option<OriginBinding>, ()> {
+    match read_sealed_record::<OriginState>(&origin_file(dir, origin), &origin_entropy(origin)) {
+        RecordRead::Missing => Ok(None),
+        RecordRead::Good(state, _) => Ok(state.binding),
+        RecordRead::Damaged(_) | RecordRead::Inaccessible => Err(()),
+    }
+}
+
+/// Whether an origin other than `origin` holds `pin_hex`. An entry whose
+/// origin provably has no committed link to that pin with the local key
+/// protects nothing (e.g. it was restored from a protected copy after that
+/// server was removed) and is dropped from `log`; any doubt keeps it.
+fn pin_held_elsewhere(dir: &Path, log: &mut PinOwnerLog, pin_hex: &str, origin: &str) -> bool {
+    let local_fp = match local_identity_info_in(dir) {
+        Ok(Some(info)) => Some(info.fingerprint),
+        _ => None,
+    };
+    let mut held = false;
+    log.owners.retain(|o| {
+        if o.server_pin != pin_hex || o.origin == origin {
+            return true;
+        }
+        let still = match (&local_fp, strict_origin_binding(dir, &o.origin)) {
+            (Some(fp), Ok(binding)) => {
+                binding.is_some_and(|b| b.server_pin == pin_hex && &b.fingerprint == fp)
+            }
+            _ => true,
+        };
+        if !still {
+            log_line("released a Noise ID server link whose address no longer holds that link");
+        }
+        held |= still;
+        still
+    });
+    held
 }
 
 /// `Err` when `pin_hex` (canonical) is held by an origin other than `origin`.
 fn check_pin_owner_in(dir: &Path, pin_hex: &str, origin: &str) -> Result<(), &'static str> {
-    let log = load_pin_owners_in(dir)?;
-    if log
-        .owners
-        .iter()
-        .any(|o| o.server_pin == pin_hex && o.origin != origin)
-    {
+    let mut log = load_pin_owners_in(dir)?;
+    let before = log.owners.len();
+    if pin_held_elsewhere(dir, &mut log, pin_hex, origin) {
         return Err(PIN_HELD_ELSEWHERE);
+    }
+    if log.owners.len() != before {
+        let _ = save_pin_owners_in(dir, &log);
     }
     Ok(())
 }
@@ -1000,17 +1208,15 @@ fn check_pin_owner_in(dir: &Path, pin_hex: &str, origin: &str) -> Result<(), &'s
 /// before. Refused (nothing written) when another origin holds `pin_hex`.
 fn claim_pin_owner_in(dir: &Path, pin_hex: &str, origin: &str) -> Result<(), &'static str> {
     let mut log = load_pin_owners_in(dir)?;
-    if log
-        .owners
-        .iter()
-        .any(|o| o.server_pin == pin_hex && o.origin != origin)
-    {
+    let before = log.owners.len();
+    if pin_held_elsewhere(dir, &mut log, pin_hex, origin) {
         return Err(PIN_HELD_ELSEWHERE);
     }
-    if log
-        .owners
-        .iter()
-        .any(|o| o.server_pin == pin_hex && o.origin == origin)
+    if log.owners.len() == before
+        && log
+            .owners
+            .iter()
+            .any(|o| o.server_pin == pin_hex && o.origin == origin)
         && log.owners.iter().filter(|o| o.origin == origin).count() == 1
     {
         return Ok(());
@@ -1030,6 +1236,158 @@ fn release_pin_owner_in(dir: &Path, origin: &str) {
     if log.owners.len() != before {
         let _ = save_pin_owners_in(dir, &log);
     }
+}
+
+// ------------------------------------------------------------------ launcher record check --
+
+/// Saved server addresses with a committed link to the same server pin.
+/// `holder` is the one this PC uses (`None` until one is first used).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkConflict {
+    pub holder: Option<String>,
+    pub origins: Vec<String>,
+}
+
+/// What the launcher shows about the key-wide records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordsReport {
+    pub server_links: Result<(), RecordProblem>,
+    pub route_history: Result<(), RecordProblem>,
+    /// Records restored from a protected copy or rebuilt since the last check
+    /// (`"serverLinks"`, `"routeHistory"`, `"serverLinksRebuilt"`).
+    pub recovered: Vec<&'static str>,
+    pub conflicts: Vec<LinkConflict>,
+}
+
+/// Launcher only: check the key-wide records and repair what can be repaired
+/// safely. `saved_origins` is `None` when the saved server list could not be
+/// read.
+///
+/// Server links that are damaged with no usable copy are rebuilt from the
+/// committed per-server links of saved servers, but only when every input is
+/// trustworthy: the server list and every saved server's record were read,
+/// the local key is readable or absent, and no two saved addresses hold a
+/// link to the same pin. Otherwise signing stays paused and the report says
+/// why. Route history is never rebuilt: a partial history could let a used
+/// revision be signed again.
+pub fn check_protected_records_in(dir: &Path, saved_origins: Option<&[String]>) -> RecordsReport {
+    let route_history = load_protected::<RouteEpochLog>(dir, ROUTE_RECORD).map(|_| ());
+
+    let key = inspect_local_identity_in(dir);
+    let local_fp = match &key {
+        Ok(LocalIdentityState::Present(info)) => Some(info.fingerprint.clone()),
+        _ => None,
+    };
+    let key_trusted = matches!(
+        key,
+        Ok(LocalIdentityState::Present(_) | LocalIdentityState::Absent)
+    );
+
+    let mut origins: Vec<String> = saved_origins.map(<[String]>::to_vec).unwrap_or_default();
+    origins.sort();
+    origins.dedup();
+    let mut every_origin_read = saved_origins.is_some();
+    let mut by_pin: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for origin in &origins {
+        match strict_origin_binding(dir, origin) {
+            Ok(Some(binding)) if local_fp.as_deref() == Some(binding.fingerprint.as_str()) => {
+                by_pin
+                    .entry(binding.server_pin)
+                    .or_default()
+                    .push(origin.clone());
+            }
+            Ok(_) => {}
+            Err(()) => {
+                // A damaged per-server record is inert for good; one Windows
+                // would not open may hold a link once it can be read.
+                if matches!(
+                    read_sealed_record::<OriginState>(
+                        &origin_file(dir, origin),
+                        &origin_entropy(origin)
+                    ),
+                    RecordRead::Inaccessible
+                ) {
+                    every_origin_read = false;
+                }
+            }
+        }
+    }
+
+    let owners = load_protected::<PinOwnerLog>(dir, PIN_RECORD);
+    let holder_of = |pin: &str| -> Option<String> {
+        let log = owners.as_ref().ok()?;
+        log.owners
+            .iter()
+            .find(|o| o.server_pin == pin)
+            .map(|o| o.origin.clone())
+    };
+    let conflicts: Vec<LinkConflict> = by_pin
+        .iter()
+        .filter(|(_, list)| list.len() > 1)
+        .map(|(pin, list)| LinkConflict {
+            holder: holder_of(pin.as_str()).filter(|h| list.contains(h)),
+            origins: list.clone(),
+        })
+        .collect();
+
+    let server_links = match owners {
+        Ok(_) => Ok(()),
+        Err(RecordProblem::Inaccessible) => Err(RecordProblem::Inaccessible),
+        Err(RecordProblem::Damaged) => {
+            if every_origin_read
+                && key_trusted
+                && conflicts.is_empty()
+                && rebuild_pin_owners(dir, &by_pin)
+            {
+                note_recovered(dir, "serverLinksRebuilt");
+                log_line(
+                    "Noise ID server links could not be read; rebuilt them from the saved servers' links",
+                );
+                Ok(())
+            } else {
+                Err(RecordProblem::Damaged)
+            }
+        }
+    };
+
+    RecordsReport {
+        server_links,
+        route_history,
+        recovered: take_recovered(dir),
+        conflicts,
+    }
+}
+
+/// Keep the damaged record (and a damaged copy), then write owners derived
+/// from unambiguous committed links.
+fn rebuild_pin_owners(
+    dir: &Path,
+    by_pin: &std::collections::BTreeMap<String, Vec<String>>,
+) -> bool {
+    for name in [PIN_RECORD.file, PIN_RECORD.copy] {
+        match read_sealed_record::<PinOwnerLog>(&dir.join(name), PIN_RECORD.entropy) {
+            RecordRead::Damaged(bytes) => {
+                if persist_damaged_copy(dir, name, &bytes).is_err() {
+                    return false;
+                }
+            }
+            RecordRead::Inaccessible => return false,
+            RecordRead::Missing | RecordRead::Good(..) => {}
+        }
+    }
+    let log = PinOwnerLog {
+        owners: by_pin
+            .iter()
+            .filter_map(|(pin, list)| match list.as_slice() {
+                [only] => Some(PinOwner {
+                    server_pin: pin.clone(),
+                    origin: only.clone(),
+                }),
+                _ => None,
+            })
+            .collect(),
+    };
+    save_pin_owners_in(dir, &log).is_ok()
 }
 
 // ------------------------------------------------------------------ stored session pin --
@@ -1330,7 +1688,12 @@ where
     // A pin held by another origin is not this origin's (fail closed); a
     // link made before the owner log existed is recorded on first use.
     let bound_pin_hex = crate::invite::format_pin(&bound_pin);
-    if claim_pin_owner_in(dir, &bound_pin_hex, &origin).is_err() {
+    if let Err(err) = claim_pin_owner_in(dir, &bound_pin_hex, &origin) {
+        log_line(if err == PIN_HELD_ELSEWHERE {
+            "a saved server address shares its server pin with another address that holds the Noise ID link; the launcher lists both"
+        } else {
+            "Noise ID server links could not be read; the launcher explains how to recover"
+        });
         return Ok(unbound());
     }
 
@@ -1770,8 +2133,10 @@ where
     }
     // Never sign a DM home for a pin whose link another origin holds (fail
     // closed); a link made before the owner log existed is recorded here.
-    if claim_pin_owner_in(dir, &crate::invite::format_pin(&bound_pin), &origin).is_err() {
-        return Err("Noise ID is not linked to this server.");
+    match claim_pin_owner_in(dir, &crate::invite::format_pin(&bound_pin), &origin) {
+        Ok(()) => {}
+        Err(PIN_HELD_ELSEWHERE) => return Err("Noise ID is not linked to this server."),
+        Err(err) => return Err(err),
     }
 
     // Own server only: canonicalServerPin MUST equal this origin's stored pin.
@@ -2202,8 +2567,8 @@ mod tests {
         let loader = |_: &str| Some(pin(0xAA));
         handle_sign_identity_bind_with(&ctx_a(), 1, &bind_req(0x71, 0xAA, 7), dir.path(), NOW, loader, |_| true, |_| true)
             .unwrap();
-        // As if upgraded from a build without the owner log.
-        fs::remove_file(pin_owners_file(dir.path())).unwrap();
+        // As if upgraded from a build without the owner log (or its copy).
+        remove_pin_owner_files(dir.path());
         assert_eq!(
             handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap()["bound"],
             true
@@ -2743,6 +3108,402 @@ mod tests {
         assert!(load_route_epochs_in(dir.path()).is_err());
     }
 
+    fn remove_pin_owner_files(dir: &Path) {
+        let _ = fs::remove_file(dir.join(PIN_RECORD.file));
+        let _ = fs::remove_file(dir.join(PIN_RECORD.copy));
+    }
+
+    fn damaged_copies(dir: &Path, name: &str) -> usize {
+        let prefix = format!("{name}.damaged-");
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    }
+
+    fn route_record(epoch: i64) -> SignedRouteRecord {
+        SignedRouteRecord {
+            pair_id: "ab".repeat(32),
+            canonical_server_pin: pin_hex(0xAA),
+            canonical_channel_id: 3,
+            max_epoch: epoch,
+        }
+    }
+
+    #[test]
+    fn locked_route_log_does_not_report_recovery_until_restored() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        save_route_epochs_in(
+            dir.path(),
+            &RouteEpochLog {
+                routes: vec![route_record(5)],
+            },
+        )
+        .unwrap();
+        let main = route_epochs_file(dir.path());
+        fs::write(&main, b"damaged").unwrap();
+        // Allow reads but deny replacement of the original while it is open.
+        let guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&main)
+            .unwrap();
+        assert!(matches!(
+            load_protected::<RouteEpochLog>(dir.path(), ROUTE_RECORD),
+            Err(RecordProblem::Inaccessible)
+        ));
+        assert!(!recovered_records().lock().unwrap().contains_key(dir.path()));
+        drop(guard);
+        assert_eq!(
+            load_route_epochs_in(dir.path()).unwrap().routes,
+            vec![route_record(5)]
+        );
+    }
+
+    #[test]
+    fn route_history_is_restored_from_its_protected_copy_and_never_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let none: &[String] = &[];
+        save_route_epochs_in(
+            dir.path(),
+            &RouteEpochLog {
+                routes: vec![route_record(5)],
+            },
+        )
+        .unwrap();
+        let main = route_epochs_file(dir.path());
+        let copy = dir.path().join(ROUTE_RECORD.copy);
+        assert_eq!(fs::read(&main).unwrap(), fs::read(&copy).unwrap());
+
+        // A damaged record comes back from the copy with the same high-water
+        // mark; the damaged bytes are kept beside it and reported once.
+        fs::write(&main, b"damaged").unwrap();
+        assert_eq!(
+            load_route_epochs_in(dir.path()).unwrap().routes,
+            vec![route_record(5)]
+        );
+        assert_eq!(damaged_copies(dir.path(), ROUTE_RECORD.file), 1);
+        assert_eq!(fs::read(&main).unwrap(), fs::read(&copy).unwrap());
+        let report = check_protected_records_in(dir.path(), Some(none));
+        assert_eq!(report.route_history, Ok(()));
+        assert_eq!(report.recovered, vec!["routeHistory"]);
+        assert!(
+            check_protected_records_in(dir.path(), Some(none))
+                .recovered
+                .is_empty()
+        );
+
+        // A deleted record is not a fresh start.
+        fs::remove_file(&main).unwrap();
+        assert_eq!(
+            load_route_epochs_in(dir.path()).unwrap().routes,
+            vec![route_record(5)]
+        );
+
+        // Nothing usable: fail closed and keep every byte.
+        fs::write(&main, b"damaged-main").unwrap();
+        fs::write(&copy, b"damaged-copy").unwrap();
+        assert_eq!(
+            load_route_epochs_in(dir.path()).unwrap_err(),
+            ROUTES_DAMAGED
+        );
+        assert_eq!(
+            check_protected_records_in(dir.path(), Some(none)).route_history,
+            Err(RecordProblem::Damaged)
+        );
+        assert_eq!(fs::read(&main).unwrap(), b"damaged-main");
+        assert_eq!(fs::read(&copy).unwrap(), b"damaged-copy");
+        fs::remove_file(&copy).unwrap();
+        assert_eq!(
+            load_route_epochs_in(dir.path()).unwrap_err(),
+            ROUTES_DAMAGED
+        );
+        fs::remove_file(&main).unwrap();
+        fs::write(&copy, b"damaged-copy").unwrap();
+        assert_eq!(
+            load_route_epochs_in(dir.path()).unwrap_err(),
+            ROUTES_DAMAGED
+        );
+        assert_eq!(fs::read(&copy).unwrap(), b"damaged-copy");
+
+        // A record Windows will not open is reported as blocked, not damaged,
+        // and nothing is changed.
+        fs::remove_file(&copy).unwrap();
+        fs::create_dir(&main).unwrap();
+        assert_eq!(
+            load_route_epochs_in(dir.path()).unwrap_err(),
+            ROUTES_INACCESSIBLE
+        );
+        assert_eq!(
+            check_protected_records_in(dir.path(), Some(none)).route_history,
+            Err(RecordProblem::Inaccessible)
+        );
+        assert!(main.is_dir());
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn a_record_from_before_the_protected_copy_gets_one_when_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RouteEpochLog {
+            routes: vec![route_record(2)],
+        };
+        let sealed = dpapi_seal(ROUTE_EPOCHS_ENTROPY, &serde_json::to_vec(&log).unwrap()).unwrap();
+        fs::write(route_epochs_file(dir.path()), &sealed).unwrap();
+        let copy = dir.path().join(ROUTE_RECORD.copy);
+        assert!(!copy.exists());
+        assert_eq!(
+            load_route_epochs_in(dir.path()).unwrap().routes,
+            vec![route_record(2)]
+        );
+        assert_eq!(fs::read(&copy).unwrap(), sealed);
+    }
+
+    #[test]
+    fn same_server_under_two_addresses_is_reported_and_damaged_links_rebuild_only_when_unambiguous()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = |_: &str| Some(pin(0xAA));
+        handle_sign_identity_bind_with(
+            &ctx_a(),
+            1,
+            &bind_req(0x81, 0xAA, 7),
+            dir.path(),
+            NOW,
+            loader,
+            |_| true,
+            |_| true,
+        )
+        .unwrap();
+        // Beta is the same server saved under another address and linked by
+        // an older build.
+        let mut legacy = load_origin_state_in(dir.path(), ORIGIN_A);
+        legacy.used_challenges.clear();
+        save_origin_state_in(dir.path(), ORIGIN_B, &legacy).unwrap();
+        let saved = vec![ORIGIN_B.to_owned(), ORIGIN_A.to_owned()];
+
+        // Readable links: the launcher learns both addresses and the holder.
+        let report = check_protected_records_in(dir.path(), Some(saved.as_slice()));
+        assert_eq!(report.server_links, Ok(()));
+        assert_eq!(
+            report.conflicts,
+            vec![LinkConflict {
+                holder: Some(ORIGIN_A.to_owned()),
+                origins: vec![ORIGIN_A.to_owned(), ORIGIN_B.to_owned()],
+            }]
+        );
+
+        // Damaged record and copy with two candidate holders: nothing is
+        // rebuilt, deleted or signed.
+        let main = pin_owners_file(dir.path());
+        let copy = dir.path().join(PIN_RECORD.copy);
+        fs::write(&main, b"damaged-main").unwrap();
+        fs::write(&copy, b"damaged-copy").unwrap();
+        let report = check_protected_records_in(dir.path(), Some(saved.as_slice()));
+        assert_eq!(report.server_links, Err(RecordProblem::Damaged));
+        assert_eq!(
+            report.conflicts,
+            vec![LinkConflict {
+                holder: None,
+                origins: vec![ORIGIN_A.to_owned(), ORIGIN_B.to_owned()]
+            }]
+        );
+        assert_eq!(fs::read(&main).unwrap(), b"damaged-main");
+        assert_eq!(
+            handle_sign_identity_bind_with(
+                &ctx_b(),
+                1,
+                &bind_req(0x82, 0xAA, 7),
+                dir.path(),
+                NOW,
+                loader,
+                |_| panic!("refused before any dialog"),
+                |_| true
+            )
+            .unwrap_err(),
+            LINKS_DAMAGED
+        );
+        assert_eq!(
+            handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap()["bound"],
+            false
+        );
+
+        // Removing Beta in the launcher clears its link. A server list that
+        // could not be read still rebuilds nothing.
+        clear_origin_binding_in(dir.path(), ORIGIN_B);
+        assert_eq!(
+            check_protected_records_in(dir.path(), None).server_links,
+            Err(RecordProblem::Damaged)
+        );
+        assert_eq!(fs::read(&main).unwrap(), b"damaged-main");
+
+        // One address per server: rebuilt from Alpha's link, both damaged
+        // files kept, reported once.
+        let report = check_protected_records_in(dir.path(), Some(saved.as_slice()));
+        assert_eq!(report.server_links, Ok(()));
+        assert!(report.conflicts.is_empty());
+        assert_eq!(report.recovered, vec!["serverLinksRebuilt"]);
+        assert_eq!(damaged_copies(dir.path(), PIN_RECORD.file), 1);
+        assert_eq!(damaged_copies(dir.path(), PIN_RECORD.copy), 1);
+        assert_eq!(
+            load_pin_owners_in(dir.path()).unwrap().owners,
+            vec![PinOwner {
+                server_pin: pin_hex(0xAA),
+                origin: ORIGIN_A.to_owned()
+            }]
+        );
+        assert_eq!(
+            handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), loader).unwrap()["bound"],
+            true
+        );
+        assert_eq!(
+            handle_sign_identity_bind_with(
+                &ctx_b(),
+                1,
+                &bind_req(0x83, 0xAA, 9),
+                dir.path(),
+                NOW,
+                loader,
+                |_| panic!("refused before any dialog"),
+                |_| true
+            )
+            .unwrap_err(),
+            PIN_HELD_ELSEWHERE
+        );
+    }
+
+    #[test]
+    fn server_links_are_not_rebuilt_while_a_saved_server_record_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = |_: &str| Some(pin(0xAA));
+        handle_sign_identity_bind_with(
+            &ctx_a(),
+            1,
+            &bind_req(0x91, 0xAA, 7),
+            dir.path(),
+            NOW,
+            loader,
+            |_| true,
+            |_| true,
+        )
+        .unwrap();
+        fs::write(pin_owners_file(dir.path()), b"damaged").unwrap();
+        fs::write(dir.path().join(PIN_RECORD.copy), b"damaged").unwrap();
+        // Beta's record exists but Windows will not open it: it may hold a
+        // link to the same pin.
+        let blocked = origin_file(dir.path(), ORIGIN_B);
+        fs::create_dir_all(&blocked).unwrap();
+        let saved = vec![ORIGIN_A.to_owned(), ORIGIN_B.to_owned()];
+        assert_eq!(
+            check_protected_records_in(dir.path(), Some(saved.as_slice())).server_links,
+            Err(RecordProblem::Damaged)
+        );
+        assert_eq!(fs::read(pin_owners_file(dir.path())).unwrap(), b"damaged");
+        // Once it opens (here: it is gone), the rebuild goes ahead.
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(
+            check_protected_records_in(dir.path(), Some(saved.as_slice())).server_links,
+            Ok(())
+        );
+        // A blocked links record is never rebuilt over.
+        fs::remove_file(pin_owners_file(dir.path())).unwrap();
+        fs::remove_file(dir.path().join(PIN_RECORD.copy)).unwrap();
+        fs::create_dir(pin_owners_file(dir.path())).unwrap();
+        assert_eq!(
+            check_protected_records_in(dir.path(), Some(saved.as_slice())).server_links,
+            Err(RecordProblem::Inaccessible)
+        );
+        assert_eq!(
+            check_pin_owner_in(dir.path(), &pin_hex(0xAA), ORIGIN_B).unwrap_err(),
+            LINKS_INACCESSIBLE
+        );
+        assert!(pin_owners_file(dir.path()).is_dir());
+    }
+
+    #[test]
+    fn an_owner_entry_without_a_link_does_not_block_the_server_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = |_: &str| Some(pin(0xAA));
+        handle_sign_identity_bind_with(
+            &ctx_a(),
+            1,
+            &bind_req(0xA1, 0xAA, 7),
+            dir.path(),
+            NOW,
+            loader,
+            |_| true,
+            |_| true,
+        )
+        .unwrap();
+        // Alpha's link went while the owner record could not be read; the
+        // protected copy later brought Alpha's entry back.
+        let mut state = load_origin_state_in(dir.path(), ORIGIN_A);
+        state.binding = None;
+        save_origin_state_in(dir.path(), ORIGIN_A, &state).unwrap();
+
+        // While Alpha's record cannot be opened the entry still counts.
+        let alpha = origin_file(dir.path(), ORIGIN_A);
+        let sealed = fs::read(&alpha).unwrap();
+        fs::remove_file(&alpha).unwrap();
+        fs::create_dir(&alpha).unwrap();
+        assert_eq!(
+            check_pin_owner_in(dir.path(), &pin_hex(0xAA), ORIGIN_B).unwrap_err(),
+            PIN_HELD_ELSEWHERE
+        );
+        fs::remove_dir(&alpha).unwrap();
+        fs::write(&alpha, sealed).unwrap();
+
+        // Provably unlinked: Beta may link after the usual native confirmation.
+        handle_sign_identity_bind_with(
+            &ctx_b(),
+            1,
+            &bind_req(0xA2, 0xAA, 9),
+            dir.path(),
+            NOW,
+            loader,
+            |_| true,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(
+            load_pin_owners_in(dir.path()).unwrap().owners,
+            vec![PinOwner {
+                server_pin: pin_hex(0xAA),
+                origin: ORIGIN_B.to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_dm_route_names_unreadable_links_instead_of_saying_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = |_: &str| Some(pin(0xAA));
+        handle_sign_identity_bind_with(
+            &ctx_a(),
+            1,
+            &bind_req(0xB1, 0xAA, 7),
+            dir.path(),
+            NOW,
+            loader,
+            |_| true,
+            |_| true,
+        )
+        .unwrap();
+        fs::write(pin_owners_file(dir.path()), b"damaged").unwrap();
+        fs::write(dir.path().join(PIN_RECORD.copy), b"damaged").unwrap();
+        let route = handle_sign_dm_route_with(
+            &ctx_a(),
+            &json!({ "action": "propose", "memberId": 7 }),
+            dir.path(),
+            loader,
+            |_| panic!("refused before any dialog"),
+            |_| true,
+        );
+        assert_eq!(route.unwrap_err(), LINKS_DAMAGED);
+    }
+
     #[test]
     fn dm_route_signing_enforces_own_server_account_peer_pair_proposer_sig_and_replay() {
         let dir = tempfile::tempdir().unwrap();
@@ -3278,13 +4039,19 @@ mod tests {
         );
         assert_eq!(too_big_epoch.unwrap_err(), "Invalid epoch");
 
-        // 11. Replacing local key clears per-origin bindings & route epochs so old origin must re-confirm.
+        // 11. Replacing the local key clears per-origin bindings and server
+        // links so the old origin must re-confirm. Route history (keyed by
+        // key pair) stays, so the old key can never reuse a revision if it
+        // is restored later.
         let rng = SystemRandom::new();
         let new_doc = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         import_local_key_in(dir.path(), new_doc.as_ref(), ImportMode::ReplaceExisting).unwrap();
         let st_after_replace =
             handle_get_identity_status_with(&ctx_a(), &json!({}), dir.path(), pin_loader).unwrap();
         assert_eq!(st_after_replace["bound"], false);
-        assert!(!route_epochs_file(dir.path()).exists());
+        assert!(route_epochs_file(dir.path()).exists());
+        assert!(dir.path().join(ROUTE_RECORD.copy).exists());
+        assert!(!pin_owners_file(dir.path()).exists());
+        assert!(!dir.path().join(PIN_RECORD.copy).exists());
     }
 }

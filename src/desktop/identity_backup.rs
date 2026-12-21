@@ -1701,7 +1701,46 @@ where
 /// fingerprint, absent state, or explicit damaged/unreadable status without
 /// silently claiming a damaged or unreadable file is absent.
 pub fn launcher_noise_id_state() -> Value {
-    launcher_noise_id_state_in(&identity_signer::default_identity_dir())
+    let dir = identity_signer::default_identity_dir();
+    // Read-only: a saved server list that cannot be read is `None`, so
+    // nothing is rebuilt from a list that may be incomplete.
+    let saved = match super::config::DesktopConfig::read_from(&super::config::config_path()) {
+        Ok(cfg) => Some(
+            cfg.servers
+                .iter()
+                .filter_map(|s| super::config::url_origin(&s.url))
+                .collect::<Vec<_>>(),
+        ),
+        Err(super::config::ReadError::Missing) => Some(Vec::new()),
+        Err(_) => None,
+    };
+    let mut state = launcher_noise_id_state_in(&dir);
+    state["records"] = launcher_records_json(&identity_signer::check_protected_records_in(
+        &dir,
+        saved.as_deref(),
+    ));
+    state
+}
+
+/// `noiseId.records` for the launcher: problems with the key-wide server
+/// links and route history, what was recovered since the last look, and
+/// saved addresses that hold links to the same server. Origins only; never
+/// pins, keys or route contents.
+fn launcher_records_json(report: &identity_signer::RecordsReport) -> Value {
+    let status = |r: &Result<(), identity_signer::RecordProblem>| match r {
+        Ok(()) => "ok",
+        Err(identity_signer::RecordProblem::Inaccessible) => "inaccessible",
+        Err(identity_signer::RecordProblem::Damaged) => "damaged",
+    };
+    json!({
+        "serverLinks": status(&report.server_links),
+        "routeHistory": status(&report.route_history),
+        "recovered": report.recovered,
+        "conflicts": report.conflicts.iter().map(|c| json!({
+            "holder": c.holder,
+            "origins": c.origins,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 fn launcher_noise_id_state_in(dir: &Path) -> Value {
@@ -2714,7 +2753,12 @@ mod tests {
         assert_eq!(copies1.len(), 1);
         assert_eq!(fs::read(&copies1[0]).unwrap(), damaged_bytes_1);
         assert!(!stale_origin.exists(), "stale per-origin bindings must be cleared");
-        assert!(!stale_routes.exists(), "stale route epochs must be cleared");
+        // Route history names the key pair it belongs to: a restore keeps it
+        // so a revision used before the damage can never be signed again.
+        assert!(
+            stale_routes.exists(),
+            "route history must survive a key restore"
+        );
         assert_eq!(
             restore_staged(&store, &target_dir, 7, &tok, pass, true, t0).unwrap()["status"],
             "expired"

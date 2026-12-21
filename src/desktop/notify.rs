@@ -45,7 +45,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, NIF_INFO, NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY,
@@ -57,10 +57,19 @@ use windows_core::{
     RuntimeType, implement, interface, w,
 };
 
-/// Stable AppUserModelID matching `desktop/Noise.manifest`.
+/// Noise's one AppUserModelID, shared by the installed and portable builds so
+/// their windows, pinned and Start menu shortcuts group as one taskbar app
+/// and their notifications share one entry in Windows settings. The MSI's
+/// Start menu shortcut carries the same ID (`desktop/Noise.wxs`,
+/// `System.AppUserModel.ID`); a test keeps them equal.
 pub const AUMID: &str = "Noise.Desktop";
+const AUMID_WIDE: PCWSTR = w!("Noise.Desktop");
 /// CLI flag passed in `LocalServer32` when Windows activates Noise from a toast.
 pub const TOAST_ACTIVATED_ARG: &str = "--toast-activated";
+/// CLI flag the MSI passes when it uninstalls Noise: remove the shared
+/// notification registration if, and only if, it belongs to this executable
+/// ([`unregister_if_owned`]). Noise must exit right after handling it.
+pub const UNREGISTER_ARG: &str = "--unregister-notifications";
 /// Dedicated COM CLSID for Noise's `INotificationActivationCallback`.
 const ACTIVATOR_CLSID: GUID = GUID::from_u128(0xe9a8_4f2d_5c31_4b6a_9d82_7f1c_3a6b_8e40);
 const ACTIVATOR_CLSID_STR: &str = "{E9A84F2D-5C31-4B6A-9D82-7F1C3A6B8E40}";
@@ -316,6 +325,114 @@ fn format_local_server_command(exe: &Path) -> Option<String> {
     Some(format!("\"{s}\" {TOAST_ACTIVATED_ARG}"))
 }
 
+/// Whether a `LocalServer32` command names `exe`: one installation (the MSI's
+/// folder or a portable copy) may remove the registration only while it is
+/// the one Windows would start for a notification click. Paths compare as
+/// Windows does, ignoring case, separator style and a `\\?\` prefix.
+fn registration_owned_by(registered: &str, exe: &Path) -> bool {
+    let Some(rest) = registered.trim_start().strip_prefix('"') else {
+        return false;
+    };
+    let Some((path, _)) = rest.split_once('"') else {
+        return false;
+    };
+    let Some(exe) = exe.to_str() else {
+        return false;
+    };
+    let normal = |p: &str| -> String {
+        let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+        p.replace('/', "\\").to_lowercase()
+    };
+    !path.is_empty() && normal(path) == normal(exe)
+}
+
+/// What [`unregister_if_owned`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unregistered {
+    /// The registration named this executable and was removed.
+    Removed,
+    /// Nothing was registered.
+    NotRegistered,
+    /// Another installation (a portable copy, say) owns the registration; it
+    /// is left in place for that copy.
+    OtherInstall,
+    /// The registration could not be read or removed.
+    Failed,
+}
+
+fn read_hkcu_sz(subkey: &str) -> Result<Option<String>, windows_core::Error> {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    let key: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 2048];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: the buffer and its byte length describe owned memory.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes as *mut u32),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        return Ok(None);
+    }
+    status.ok()?;
+    let len = (bytes as usize / 2).min(buf.len());
+    let value = &buf[..len];
+    let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
+    Ok(Some(String::from_utf16_lossy(&value[..end])))
+}
+
+fn delete_hkcu_tree(subkey: &str) -> bool {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    let key: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a null-terminated subkey of the current user's hive.
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())) };
+    status.is_ok() || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND
+}
+
+/// Remove the per-user notification registration (the AUMID entry and the
+/// toast COM server) when it names this executable. The MSI runs this on
+/// uninstall so Windows is not left with a Noise entry that starts a deleted
+/// program. A portable copy that registered itself later keeps its
+/// registration; it re-registers on every start in any case.
+pub fn unregister_if_owned() -> Unregistered {
+    let clsid_key = format!("Software\\Classes\\CLSID\\{ACTIVATOR_CLSID_STR}");
+    let server = match read_hkcu_sz(&format!("{clsid_key}\\LocalServer32")) {
+        Ok(Some(server)) => server,
+        Ok(None) => return Unregistered::NotRegistered,
+        Err(e) => {
+            super::log::line(
+                "notify",
+                &format!("could not read the notification registration: {e}"),
+            );
+            return Unregistered::Failed;
+        }
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return Unregistered::Failed;
+    };
+    if !registration_owned_by(&server, &exe) {
+        super::log::line(
+            "notify",
+            "notification registration belongs to another Noise copy; kept",
+        );
+        return Unregistered::OtherInstall;
+    }
+    let aumid_key = format!("Software\\Classes\\AppUserModelId\\{AUMID}");
+    // The activator first: without it the AUMID entry cannot start anything.
+    if delete_hkcu_tree(&clsid_key) && delete_hkcu_tree(&aumid_key) {
+        Unregistered::Removed
+    } else {
+        super::log::line("notify", "could not remove the notification registration");
+        Unregistered::Failed
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Minimal direct WinRT & COM ABI bindings (zero extra Cargo features/crates).
 // All IIDs and vtable slots match Microsoft's Windows SDK / windows 0.62.2.
@@ -446,7 +563,7 @@ mod winrt {
             unsafe {
                 let mut raw = std::ptr::null_mut();
                 (Interface::vtable(self).Arguments)(Interface::as_raw(self), &mut raw).ok()?;
-                Ok(std::mem::transmute(raw))
+                Ok(std::mem::transmute::<*mut c_void, HSTRING>(raw))
             }
         }
     }
@@ -883,7 +1000,7 @@ fn handle_toast_activation(arg: &str, known_id: Option<u64>) {
 pub fn init_process_identity() {
     PROCESS_AUMID_ONCE.call_once(|| {
         // SAFETY: static null-terminated UTF-16 AUMID string.
-        if let Err(e) = unsafe { SetCurrentProcessExplicitAppUserModelID(w!("Noise.Desktop")) } {
+        if let Err(e) = unsafe { SetCurrentProcessExplicitAppUserModelID(AUMID_WIDE) } {
             super::log::line("notify", &format!("SetCurrentProcessExplicitAppUserModelID failed: {e}"));
         }
     });
@@ -1496,6 +1613,62 @@ mod tests {
             None
         );
         assert_eq!(format_local_server_command(Path::new("")), None);
+    }
+
+    #[test]
+    fn registration_belongs_only_to_the_executable_it_names() {
+        let installed = Path::new(r"C:\Users\a\AppData\Local\Programs\Noise\Noise.exe");
+        let portable = Path::new(r"D:\Tools\Noise\Noise.exe");
+        let command = format_local_server_command(installed).unwrap();
+        assert!(registration_owned_by(&command, installed));
+        // Uninstalling the MSI keeps a portable copy's registration.
+        assert!(!registration_owned_by(&command, portable));
+        assert!(!registration_owned_by(
+            &format_local_server_command(portable).unwrap(),
+            installed
+        ));
+        // Windows paths ignore case and separator style.
+        assert!(registration_owned_by(
+            r#""c:/users/a/appdata/local/programs/noise/NOISE.EXE" --toast-activated"#,
+            installed
+        ));
+        assert!(registration_owned_by(
+            r#""\\?\C:\Users\a\AppData\Local\Programs\Noise\Noise.exe" --toast-activated"#,
+            installed
+        ));
+        // A prefix of the path, or an unquoted or empty command, is not ours.
+        assert!(!registration_owned_by(
+            r#""C:\Users\a\AppData\Local\Programs\Noise\Noise.exe.old" x"#,
+            installed
+        ));
+        assert!(!registration_owned_by(
+            r"C:\Users\a\AppData\Local\Programs\Noise\Noise.exe",
+            installed
+        ));
+        assert!(!registration_owned_by(r#""" --toast-activated"#, installed));
+        assert!(!registration_owned_by("", installed));
+    }
+
+    #[test]
+    fn process_and_installer_shortcut_use_one_app_user_model_id() {
+        // SAFETY: a static null-terminated UTF-16 string.
+        assert_eq!(unsafe { AUMID_WIDE.to_string() }.unwrap(), AUMID);
+        let wxs = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("desktop/Noise.wxs"),
+        )
+        .expect("read the Windows installer definition");
+        assert!(wxs.contains(&format!(
+            r#"<ShortcutProperty Key="System.AppUserModel.ID" Value="{AUMID}" />"#
+        )));
+        assert!(wxs.contains(&format!(
+            r#"<ShortcutProperty Key="System.AppUserModel.ToastActivatorCLSID" Value="{ACTIVATOR_CLSID_STR}" />"#
+        )));
+        // The uninstall cleanup runs the installed client with the flag this
+        // module handles, never during an upgrade (the next start registers
+        // the same path again) and never as a failure of the uninstall.
+        assert!(wxs.contains(&format!(r#"ExeCommand="{UNREGISTER_ARG}""#)));
+        assert!(wxs.contains(r#"Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE""#));
+        assert!(wxs.contains(r#"Return="ignore""#));
     }
 
     #[test]

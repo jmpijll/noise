@@ -36,6 +36,7 @@ use windows::Win32::{
     },
 };
 
+use super::game_follow::Liveness;
 use crate::share_bridge::{NativeSource, SourceKind};
 
 /// A source's platform identity. Never sent to a page.
@@ -833,14 +834,19 @@ pub(super) fn game_window_exists(hwnd: isize, pid: u32) -> bool {
     false
 }
 
-pub(super) fn process_alive(pid: u32, exe_name: &str) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+/// Whether `pid` still runs `exe_name`. A lookup that fails for any reason
+/// other than the process being gone is [`Liveness::Unknown`]: a transient
+/// failure must not end game following, and with it the game's audio.
+pub(super) fn process_liveness(pid: u32, exe_name: &str) -> Liveness {
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
     };
     if pid == 0 {
-        return false;
+        return Liveness::Exited;
     }
     // SAFETY: limited process handle / Toolhelp snapshot closed before returning.
     unsafe {
@@ -850,8 +856,12 @@ pub(super) fn process_alive(pid: u32, exe_name: &str) -> bool {
             pid,
         ) {
             Ok(handle) => {
-                let running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
-                let same_exe = if running {
+                let wait = WaitForSingleObject(handle, 0);
+                let liveness = if wait == WAIT_OBJECT_0 {
+                    Liveness::Exited
+                } else if wait != WAIT_TIMEOUT {
+                    Liveness::Unknown
+                } else {
                     let mut buf = [0u16; 1024];
                     let mut len = buf.len() as u32;
                     if QueryFullProcessImageNameW(
@@ -866,26 +876,57 @@ pub(super) fn process_alive(pid: u32, exe_name: &str) -> bool {
                         let name = path
                             .rsplit_once(['\\', '/'])
                             .map_or(path.as_str(), |(_, n)| n);
-                        name.eq_ignore_ascii_case(exe_name)
+                        if name.eq_ignore_ascii_case(exe_name) {
+                            Liveness::Alive
+                        } else {
+                            Liveness::Exited
+                        }
                     } else {
-                        true
+                        // Running, name unreadable: as before, keep the game.
+                        Liveness::Alive
                     }
-                } else {
-                    false
                 };
                 let _ = CloseHandle(handle);
-                running && same_exe
+                liveness
             }
             Err(err) if err.code() == windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0) => {
-                snapshot_name(pid).is_some_and(|name| name == exe_name)
+                snapshot_liveness(process_table_checked().as_ref(), pid, exe_name)
             }
-            Err(_) => false,
+            // OpenProcess reports a PID that names no process this way.
+            Err(err)
+                if err.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) =>
+            {
+                Liveness::Exited
+            }
+            Err(_) => Liveness::Unknown,
         }
+    }
+}
+
+/// [`process_liveness`] from a process snapshot, or `None` when no snapshot
+/// could be taken.
+fn snapshot_liveness(
+    table: Option<&HashMap<u32, (u32, String)>>,
+    pid: u32,
+    exe_name: &str,
+) -> Liveness {
+    match table {
+        None => Liveness::Unknown,
+        Some(table) => match table.get(&pid) {
+            Some((_, name)) if name.eq_ignore_ascii_case(exe_name) => Liveness::Alive,
+            _ => Liveness::Exited,
+        },
     }
 }
 
 /// Single-pass Toolhelp32 process table: `pid -> (parent_pid, exe_name_lower)`.
 fn process_table() -> HashMap<u32, (u32, String)> {
+    process_table_checked().unwrap_or_default()
+}
+
+/// [`process_table`], or `None` when Windows could not take a snapshot, so a
+/// failed snapshot is not mistaken for every process having exited.
+fn process_table_checked() -> Option<HashMap<u32, (u32, String)>> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -895,13 +936,15 @@ fn process_table() -> HashMap<u32, (u32, String)> {
     // SAFETY: initialized entry; snapshot handle is always closed before returning.
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return table;
+            return None;
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
         let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        // A snapshot always lists at least the calling process.
+        let listed = more;
         while more {
             table.insert(
                 entry.th32ProcessID,
@@ -913,8 +956,8 @@ fn process_table() -> HashMap<u32, (u32, String)> {
             more = Process32NextW(snap, &mut entry).is_ok();
         }
         let _ = CloseHandle(snap);
+        listed.then_some(table)
     }
-    table
 }
 
 /// Walk up to 8 parent hops in `table`, breaking on 0, self-loops, or cycles.
@@ -1361,7 +1404,7 @@ mod tests {
 
 #[cfg(test)]
 mod game_tests {
-    use super::not_a_game;
+    use super::{Liveness, not_a_game};
 
     /// rc.3 F-09: a fullscreen or kiosk browser is a window, not a game.
     #[test]
@@ -1378,13 +1421,45 @@ mod game_tests {
     }
 
     #[test]
-    fn process_alive_checks_running_process_and_exe_name() {
+    fn process_liveness_checks_running_process_and_exe_name() {
         let pid = std::process::id();
         let exe = super::process_name(pid).expect("current test executable name");
         assert_eq!(super::snapshot_name(pid).as_ref(), Some(&exe));
-        assert!(super::process_alive(pid, &exe));
-        assert!(!super::process_alive(pid, "not-this-process.exe"));
-        assert!(!super::process_alive(0, &exe));
+        assert_eq!(super::process_liveness(pid, &exe), Liveness::Alive);
+        assert_eq!(
+            super::process_liveness(pid, "not-this-process.exe"),
+            Liveness::Exited
+        );
+        assert_eq!(super::process_liveness(0, &exe), Liveness::Exited);
+        // PIDs are multiples of four, so this one never names a process.
+        assert_eq!(
+            super::process_liveness(u32::MAX - 2, &exe),
+            Liveness::Exited
+        );
+    }
+
+    #[test]
+    fn failed_process_snapshot_is_unknown_not_exited() {
+        let table = std::collections::HashMap::from([(40u32, (4u32, "game.exe".to_owned()))]);
+        assert_eq!(
+            super::snapshot_liveness(None, 40, "game.exe"),
+            Liveness::Unknown
+        );
+        assert_eq!(
+            super::snapshot_liveness(Some(&table), 40, "Game.exe"),
+            Liveness::Alive
+        );
+        assert_eq!(
+            super::snapshot_liveness(Some(&table), 40, "other.exe"),
+            Liveness::Exited
+        );
+        assert_eq!(
+            super::snapshot_liveness(Some(&table), 44, "game.exe"),
+            Liveness::Exited
+        );
+        assert!(
+            super::process_table_checked().is_some_and(|t| t.contains_key(&std::process::id()))
+        );
     }
 
     #[test]

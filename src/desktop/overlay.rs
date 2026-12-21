@@ -1,6 +1,8 @@
 //! Click-through voice HUD. The desktop owns the window and its placement.
 //! No hooks in the game and no additional audio capture.
-use super::{game_follow, share_sources};
+#[cfg(test)]
+use super::game_follow;
+use super::share_sources;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

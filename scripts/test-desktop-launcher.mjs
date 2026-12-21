@@ -3,7 +3,8 @@
 // the app stay online while the launcher is shown, so their rows say so,
 // Back (and Escape) returns to the one shown last, a status change from the
 // app redraws the list, and adding a server still goes to `openServer`.
-// The Noise ID backup and restore dialog (W115 A) is the second test.
+// The Noise ID backup and restore dialog (W115 A) is the second test;
+// guidance for the Noise ID records the app keeps is the third.
 // Run: node --test --test-isolation=none scripts/test-desktop-launcher.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -487,6 +488,148 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
     assert.equal(await ev(`document.documentElement.outerHTML.includes(${JSON.stringify(SECRET)})`), false);
     assert.equal(await ev(`[...document.querySelectorAll('input')].some(i => i.value.includes(${JSON.stringify(SECRET)}))`), false);
     assert.equal(await ev("document.cookie"), '');
+    assert.deepEqual(browser.pageErrors, []);
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
+// Noise ID records (W115): the app reports the server links and home
+// conversation history it keeps on this PC, and saved addresses that are the
+// same server. The launcher explains each state, offers only the existing
+// Remove dialog as an action and never offers to delete or reset a record.
+test('launcher Noise ID record guidance', { timeout: 60000 }, async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(LAUNCHER);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const browser = await launchBrowser({ label: 'launcher-id-records' });
+  const ev = (x) => browser.evaluate(x);
+  const waitFor = async (what, expression) => {
+    for (let i = 0; i < 100; i++) {
+      if (await ev(expression).catch(() => false)) return;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.fail(`${what}: ${expression} / ${browser.pageErrors.slice(-2).join(', ')}`);
+  };
+  const notices = () => ev("[...document.querySelectorAll('#notices .notice')].map(n => ({ title: n.querySelector('strong').textContent, detail: n.querySelector('.detail').textContent, actions: [...n.querySelectorAll('button')].map(b => b.textContent) }))");
+  const set = (records) => ev(`state.noiseId = { present: true, fingerprint: '0123 4567 89AB', records: ${JSON.stringify(records)} };
+    dispatchEvent(new CustomEvent('noise-desktop-servers'))`);
+  const ok = { serverLinks: 'ok', routeHistory: 'ok', recovered: [], conflicts: [] };
+  const fits = async () => assert.deepEqual(await ev(`(() => {
+    const se = document.scrollingElement, out = [];
+    if (se.scrollWidth > se.clientWidth) out.push('page');
+    for (const el of document.querySelectorAll('#notices *')) {
+      if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX === 'visible' && el.clientWidth) out.push(el.tagName + '.' + el.className);
+    }
+    return out;
+  })()`), []);
+  try {
+    await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: ID_FAKE });
+    await browser.navigate(`http://127.0.0.1:${server.address().port}/`);
+    await waitFor('section', "!document.getElementById('noise-id').hidden");
+    await ev(`state.servers = [
+      { url: 'https://chat.example.org/client/', name: 'After Hours' },
+      { url: 'http://192.168.1.20:8443/client/', name: '' },
+      { url: 'https://studio.example/client/', name: 'Studio' },
+    ]`);
+
+    // Healthy records and an older app without records: nothing to say.
+    await set(ok);
+    await waitFor('rows', "document.querySelectorAll('.server-row').length === 3");
+    assert.deepEqual(await notices(), []);
+
+    // Same server saved twice: the holder keeps the link; Remove opens the
+    // usual confirmation for that address only.
+    await set({ ...ok, conflicts: [{ holder: 'https://chat.example.org', origins: ['http://192.168.1.20:8443', 'https://chat.example.org'] }] });
+    await waitFor('conflict', "document.querySelector('#notices').textContent.includes('same server')");
+    assert.deepEqual(await notices(), [{
+      title: '192.168.1.20:8443 and After Hours are the same server',
+      detail: 'On this PC your Noise ID link stays with After Hours, so 192.168.1.20:8443 opens without it. To use your ID there instead, remove After Hours.',
+      actions: ['Remove After Hours'],
+    }]);
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 760, deviceScaleFactor: 1, mobile: true });
+    await fits();
+    await browser.send('Emulation.clearDeviceMetricsOverride', {});
+    // A refresh keeps the notice and its focused button: no focus loss and
+    // no second announcement.
+    await ev(`window.kept = document.querySelector('#notices button'); kept.focus();
+      window.before = calls.length; state.version = '2.0.0-refreshed'; dispatchEvent(new CustomEvent('noise-desktop-servers'))`);
+    await waitFor('refreshed', "calls.length > before && document.getElementById('version').textContent === 'Noise v2.0.0-refreshed'");
+    assert.equal(await ev("document.activeElement === kept && kept.isConnected && document.querySelectorAll('#notices .notice').length === 1"), true);
+    await ev("document.querySelector('#notices button').click()");
+    await waitFor('remove dialog', "document.querySelector('.remove-dialog').open");
+    assert.equal(await ev("document.getElementById('remove-title').textContent"), 'Remove After Hours?');
+    assert.equal(await ev("document.activeElement.id"), 'remove-cancel');
+    await ev("document.getElementById('remove-cancel').click()");
+    await waitFor('kept', "!document.querySelector('.remove-dialog').open");
+    assert.equal(await ev("document.activeElement === kept"), true, 'Cancel returns focus to Remove');
+
+    // The holder is no longer in this list: no advice to remove it, only
+    // buttons for addresses that are saved here.
+    await ev(`state.servers = state.servers.filter(s => !s.url.startsWith('https://chat.'))`);
+    await set({ ...ok, conflicts: [{ holder: 'https://chat.example.org', origins: ['http://192.168.1.20:8443', 'https://chat.example.org'] }] });
+    await waitFor('holder gone', "document.querySelector('#notices').textContent.includes('Only one of these')");
+    assert.deepEqual(await notices(), [{
+      title: '192.168.1.20:8443 and chat.example.org are the same server',
+      detail: 'Only one of these addresses can hold your Noise ID link on this PC. Remove the address you don’t use for Noise ID.',
+      actions: ['Remove 192.168.1.20:8443'],
+    }]);
+    await ev(`state.servers.unshift({ url: 'https://chat.example.org/client/', name: 'After Hours' })`);
+
+    // No holder yet (or links unreadable): either address can be removed.
+    await set({ ...ok, serverLinks: 'damaged', conflicts: [{ holder: null, origins: ['http://192.168.1.20:8443', 'https://chat.example.org'] }] });
+    await waitFor('damaged links', "document.querySelector('#notices').textContent.includes('signing paused')");
+    const damaged = await notices();
+    assert.equal(damaged.length, 2);
+    assert.equal(damaged[0].title, 'Noise ID signing paused');
+    assert.match(damaged[0].detail, /will not link servers or sign home conversations\. Remove the extra address for each server listed below, and Noise rebuilds the links/);
+    assert.deepEqual(damaged[0].actions, []);
+    assert.match(damaged[1].detail, /^Only one of these addresses can hold your Noise ID link on this PC\./);
+    assert.deepEqual(damaged[1].actions, ['Remove 192.168.1.20:8443', 'Remove After Hours']);
+
+    // Damaged without a conflict: fix other problems, else restore the file
+    // from a profile backup. Never a reset.
+    await set({ ...ok, serverLinks: 'damaged' });
+    await waitFor('damaged alone', "document.querySelectorAll('#notices .notice').length === 1");
+    assert.match((await notices())[0].detail, /restore pin_owners\.bin in %LOCALAPPDATA%\\Noise\\identity from a backup of this Windows profile\. Your ID and sign-ins are not affected\.$/);
+
+    // History with no safe copy; both records blocked by Windows.
+    await set({ ...ok, routeHistory: 'damaged' });
+    await waitFor('history', "document.querySelector('#notices').textContent.includes('Home conversations paused')");
+    assert.match((await notices())[0].detail, /it could repeat an earlier one\. Restore route_epochs\.bin .* Noise has not changed the file\. Links and sign-ins still work\.$/);
+    await set({ ...ok, serverLinks: 'inaccessible', routeHistory: 'inaccessible' });
+    await waitFor('blocked', "document.querySelector('#notices').textContent.includes('did not let')");
+    assert.deepEqual(await notices(), [{
+      title: 'Windows blocked Noise ID records',
+      detail: 'Windows did not let Noise open your Noise ID server links and home conversation history. Close any other copy of Noise, check that security software allows %LOCALAPPDATA%\\Noise\\identity, then restart Noise. Nothing was changed.',
+      actions: [],
+    }]);
+
+    // A repair is reported once by the app; the launcher keeps it until
+    // dismissed.
+    await set({ ...ok, recovered: ['routeHistory', 'serverLinksRebuilt', 'unknown'] });
+    await waitFor('repaired', "document.querySelector('#notices').textContent.includes('repaired')");
+    await set(ok);
+    await waitFor('still shown', "document.querySelector('#notices').textContent.includes('repaired')");
+    assert.deepEqual(await notices(), [{
+      title: 'Noise ID records repaired',
+      detail: 'Your Noise ID home conversation history could not be read, so Noise restored it from its protected copy. Your Noise ID server links could not be read, so Noise rebuilt them from your saved servers. The damaged file was kept in %LOCALAPPDATA%\\Noise\\identity.',
+      actions: ['Dismiss'],
+    }]);
+    await ev("document.querySelector('#notices button').focus(); document.querySelector('#notices button').click()");
+    await waitFor('dismissed', "!document.querySelector('#notices .notice')");
+    assert.equal(await ev("document.activeElement.id"), 'server-input', 'Dismiss leaves focus on the address field');
+
+    // Each notice has its own title, even when several records need help.
+    await set({ ...ok, serverLinks: 'damaged', routeHistory: 'inaccessible' });
+    await waitFor('two problems', "document.querySelectorAll('#notices .notice').length === 2");
+    assert.deepEqual((await notices()).map((n) => n.title), ['Windows blocked Noise ID records', 'Noise ID signing paused']);
+
+    // No call to the app beyond reading state and the existing removal.
+    assert.deepEqual(await ev("[...new Set(calls.map(c => c[0]))].sort()"), ['getState']);
     assert.deepEqual(browser.pageErrors, []);
   } finally {
     await browser.close();

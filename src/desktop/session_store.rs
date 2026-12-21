@@ -83,8 +83,19 @@ fn clear_in(dir: &Path, origin: &str) {
     let _ = std::fs::remove_file(file(dir, origin));
 }
 
+/// Writes and removals of the kept sessions, one at a time: a discard
+/// compares and removes without a save landing in between.
+static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn writes() -> std::sync::MutexGuard<'static, ()> {
+    WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Keep `session` (the page's JSON) for `origin`.
 pub fn save(origin: &str, session: &str) -> bool {
+    let _write = writes();
     save_in(&dir(), origin, session)
 }
 
@@ -95,7 +106,27 @@ pub fn load(origin: &str) -> Option<String> {
 
 /// Forget `origin`'s session.
 pub fn clear(origin: &str) {
+    let _write = writes();
     clear_in(&dir(), origin);
+}
+
+/// Forget `origin`'s session only if it is still the one with `token`: the
+/// page's account deadline passed for that sign-in. A newer sign-in saved
+/// meanwhile stays, and nothing else (a Noise ID link) is touched. Whether
+/// it was removed.
+pub fn discard_expired(origin: &str, token: &str) -> bool {
+    let _write = writes();
+    discard_expired_in(&dir(), origin, token)
+}
+
+fn discard_expired_in(dir: &Path, origin: &str, token: &str) -> bool {
+    if token.is_empty() || token.len() > MAX_LEN {
+        return false;
+    }
+    let same = load_in(dir, origin)
+        .and_then(|kept| serde_json::from_str::<serde_json::Value>(&kept).ok())
+        .is_some_and(|kept| kept.get("token").and_then(serde_json::Value::as_str) == Some(token));
+    same && std::fs::remove_file(file(dir, origin)).is_ok()
 }
 
 /// Whether `session` (the page's JSON) names a server pin other than
@@ -130,6 +161,37 @@ mod tests {
         clear_in(&dir, a);
         assert_eq!(load_in(&dir, a), None);
         assert!(!save_in(&dir, a, &"x".repeat(MAX_LEN + 1)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_expired_session_is_discarded() {
+        let dir =
+            std::env::temp_dir().join(format!("noise-session-discard-{}", std::process::id()));
+        let (a, b) = ("https://a.example", "https://b.example");
+        let old = r#"{"token":"old-token","pin":"abc"}"#;
+        assert!(save_in(&dir, a, old));
+        assert!(save_in(&dir, b, old));
+        assert!(
+            !discard_expired_in(&dir, a, ""),
+            "no token, nothing removed"
+        );
+        assert!(!discard_expired_in(&dir, a, "other-token"));
+        assert!(
+            !discard_expired_in(&dir, a, "old"),
+            "the whole token, not a prefix"
+        );
+        assert_eq!(load_in(&dir, a).as_deref(), Some(old));
+        // A newer sign-in saved before the discard arrives stays.
+        let new = r#"{"token":"new-token","pin":"abc"}"#;
+        assert!(save_in(&dir, a, new));
+        assert!(!discard_expired_in(&dir, a, "old-token"));
+        assert_eq!(load_in(&dir, a).as_deref(), Some(new));
+        assert!(discard_expired_in(&dir, a, "new-token"));
+        assert_eq!(load_in(&dir, a), None);
+        assert!(!discard_expired_in(&dir, a, "new-token"), "already gone");
+        // Per origin: B's identical session is untouched by A's discard.
+        assert_eq!(load_in(&dir, b).as_deref(), Some(old));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

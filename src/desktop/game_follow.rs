@@ -25,6 +25,68 @@ const FAILED_TARGET_COOLDOWN: Duration = Duration::from_secs(3);
 /// the launcher, guarding against brief process/window teardown transitions.
 pub const RETURN_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a followed game whose process cannot be looked up counts as still
+/// running. A failed lookup (a process snapshot that could not be taken, an
+/// unexpected `OpenProcess` error) says nothing about the game, so it must not
+/// switch capture and per-app audio back to the launcher. A lookup that keeps
+/// failing for this long hands the decision to the exit grace as if the game
+/// had exited, so a share never stays on a game that is gone.
+pub const UNKNOWN_LIVENESS_LIMIT: Duration = Duration::from_secs(30);
+
+/// One process lookup for the followed game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Liveness {
+    /// The process runs the expected executable.
+    Alive,
+    /// The process is gone, or its PID now belongs to another executable.
+    Exited,
+    /// The lookup itself failed; the process may still be running.
+    Unknown,
+}
+
+/// Turns process lookups for the followed game into the `game_alive` flag of
+/// [`GameFollower::evaluate`], treating failed lookups as alive for at most
+/// [`UNKNOWN_LIVENESS_LIMIT`].
+#[derive(Debug, Default)]
+pub struct LivenessGate {
+    /// The game `(pid, exe_name)` the failed lookups belong to.
+    game: Option<(u32, String)>,
+    unknown_since: Option<Instant>,
+}
+
+impl LivenessGate {
+    pub fn resolve(&mut self, pid: u32, exe_name: &str, liveness: Liveness, now: Instant) -> bool {
+        if self
+            .game
+            .as_ref()
+            .is_none_or(|(p, e)| *p != pid || e != exe_name)
+        {
+            self.game = Some((pid, exe_name.to_owned()));
+            self.unknown_since = None;
+        }
+        match liveness {
+            Liveness::Alive => {
+                self.unknown_since = None;
+                true
+            }
+            Liveness::Exited => {
+                self.unknown_since = None;
+                false
+            }
+            Liveness::Unknown => {
+                let since = *self.unknown_since.get_or_insert(now);
+                now.saturating_duration_since(since) < UNKNOWN_LIVENESS_LIMIT
+            }
+        }
+    }
+
+    /// No game is followed any more.
+    pub fn reset(&mut self) {
+        self.game = None;
+        self.unknown_since = None;
+    }
+}
+
 /// Snapshot of one visible, shareable top-level window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowInfo {
@@ -562,7 +624,7 @@ impl GameFollower {
     /// Pick the single unambiguous best window from `(tier, window)` pairs.
     /// Multiple windows from the same PID pick the largest surface; distinct
     /// PIDs tying at the best tier fail safely by returning `None`.
-    fn pick_unambiguous<'a>(scored: Vec<(u8, &'a WindowInfo)>) -> Option<&'a WindowInfo> {
+    fn pick_unambiguous(scored: Vec<(u8, &WindowInfo)>) -> Option<&WindowInfo> {
         let best_tier = scored.iter().map(|(t, _)| *t).max()?;
         let top: Vec<&WindowInfo> = scored
             .into_iter()
@@ -1089,6 +1151,70 @@ mod tests {
         assert_eq!(f.evaluate(std::slice::from_ref(&back), false, t), None);
         assert_eq!(f.evaluate(std::slice::from_ref(&back), false, t + RETURN_GRACE),
             Some(FollowDecision::SwitchToOrigin(back.clone())));
+    }
+
+    #[test]
+    fn failed_process_lookup_keeps_game_and_its_audio_until_the_limit() {
+        let t = Instant::now();
+        let client = win(100, 1000, "LeagueClientUx.exe", "League of Legends");
+        let game = win(
+            200,
+            2000,
+            "League of Legends.exe",
+            "League of Legends (TM) Client",
+        );
+        let other_match = win(
+            300,
+            3000,
+            "League of Legends.exe",
+            "League of Legends (TM) Client",
+        );
+        let mut follower = GameFollower::new(client.clone(), base(&[&client]));
+        assert!(
+            follower
+                .evaluate(std::slice::from_ref(&game), true, t)
+                .is_some()
+        );
+        follower.settle(true, t, base(&[&client, &game]));
+        let mut gate = LivenessGate::default();
+        let exe = game.exe_name.as_str();
+        let windows = [client.clone(), other_match.clone()];
+        // Lookups fail well past RETURN_GRACE: neither the launcher nor
+        // another League process takes over capture and per-app audio.
+        for secs in [0, 1, 3, 10, 29] {
+            let now = t + Duration::from_secs(secs);
+            let alive = gate.resolve(game.pid, exe, Liveness::Unknown, now);
+            assert!(alive, "unknown lookup at {secs}s");
+            assert_eq!(follower.evaluate(&windows, alive, now), None);
+        }
+        // A successful lookup restarts the allowance.
+        let now = t + Duration::from_secs(30);
+        assert!(gate.resolve(game.pid, exe, Liveness::Alive, now));
+        assert!(gate.resolve(
+            game.pid,
+            exe,
+            Liveness::Unknown,
+            now + Duration::from_secs(29)
+        ));
+        // Persistent failure ends in the normal exit path.
+        let late = now + Duration::from_secs(29) + UNKNOWN_LIVENESS_LIMIT;
+        assert!(!gate.resolve(game.pid, exe, Liveness::Unknown, late));
+        // Exited is believed at once; a new game starts a new allowance.
+        assert!(!gate.resolve(game.pid, exe, Liveness::Exited, late));
+        assert!(gate.resolve(game.pid, exe, Liveness::Unknown, late));
+        assert!(gate.resolve(
+            other_match.pid,
+            exe,
+            Liveness::Unknown,
+            late + UNKNOWN_LIVENESS_LIMIT
+        ));
+        gate.reset();
+        assert!(gate.resolve(
+            other_match.pid,
+            exe,
+            Liveness::Unknown,
+            late + UNKNOWN_LIVENESS_LIMIT * 3
+        ));
     }
 
     #[test]

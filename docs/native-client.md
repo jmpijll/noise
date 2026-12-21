@@ -4,6 +4,8 @@ Noise for Windows shows a host's web client in Microsoft Edge WebView2 and adds 
 
 ## Install
 
+New password sign-ins are valid for up to seven days. Noise for Windows saves the sign-in and its fixed deadline in protected storage for that server. Reopening the app does not extend it. When it expires, sign in again to continue. A session ending does not remove your portable Noise ID.
+
 Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Setup.exe) from the RC17 playtest; it is the recommended installer. It installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing (Windows 11 includes WebView2), then Noise for the current Windows user with a Start menu shortcut, and offers to launch Noise. Only the Visual C++ step asks for administrator rights. Builds are unsigned: compare the SHA-256 of your download with `SHA256SUMS.txt` on the release page, and when SmartScreen stops setup choose **More info**, then **Run anyway**. For silent or managed installs use the [Windows x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.0.0-rc.17/Noise-Windows-x64.msi) (`msiexec /i Noise-Windows-x64.msi /qn`); it installs per user without administrator rights but needs both runtimes already present, and reports a missing Visual C++ runtime. The release also has a portable ZIP.
 
 > [!IMPORTANT]
@@ -29,6 +31,8 @@ The Windows app stores its server list and desktop settings in `%LOCALAPPDATA%\N
 Every server you open stays signed in and online: **Add a server** (the **+** in the server rail), **Switch server…** and the tray's **Switch Server…** show the welcome screen without leaving the server you were on, and **Back** (or <kbd>Esc</kbd>) returns to it. Click another server in the rail to show it; the rail marks open servers with their unread count and the one you are in voice on with a speaker. Messages, mentions and notifications keep arriving from every open server, and a notification's click shows its server.
 
 You are in voice on one server at a time. Joining a voice room on another server leaves the first one's call (and ends a share there), and a notice names the server you left. Until then your call stays on the first server while you read or write on another: the push-to-talk, mute and deafen keys, the tray and **Stop sharing** act on the server you are in voice on. Up to five servers stay open; opening a sixth closes the one you looked at longest ago, never the one you are in voice on. Each open server costs about as much memory as a browser tab of the web client. To draw the rail, each open server's page learns which other servers you have open, their unread counts and which one you are in voice on; it never sees an invite link you opened another server with.
+
+A server you are not looking at keeps its call, unread counts and notifications, but cannot take over. Only the shown server can change Windows app settings, switch servers, check for updates or run a reachability test. Only the shown server in a Noise window in front can open links in your browser, record keys or ask for the clipboard. A call joined just before you switch servers still connects, and a dropped call can reconnect in the background for two minutes. Otherwise a hidden server that starts a call is asked to leave it, and its microphone requests are denied without saving the answer. Your saved name for each server stays as you set it in the launcher, and server pages do not see when you last used each server.
 
 ## Desktop settings
 

@@ -145,6 +145,9 @@ const BRIDGE_JS: &str = r#"(function () {
     saveSession: (session) => invoke('saveSession', { session: JSON.stringify(session || {}) }),
     loadSession: () => invoke('loadSession').then((s) => (s ? JSON.parse(s) : null)),
     clearSession: () => invoke('clearSession'),
+    // Removes only the kept session, and only if its token is `token` (an
+    // expired sign-in); the Noise ID link stays. Resolves whether it went.
+    discardExpiredSession: (token) => invoke('discardExpiredSession', { token: typeof token === 'string' ? token : '' }),
     // Trusted native Noise ID signer (focused current trusted server page only).
     getIdentityStatus: (opts) => topOnly('getIdentityStatus', opts || {}),
     signIdentityBind: (req) => gesture('signIdentityBind', req || {}, 'Link your Noise ID from a click'),
@@ -167,6 +170,8 @@ const BRIDGE_JS: &str = r#"(function () {
     prepareUpdate: (version) => gesture('prepareUpdate', { version }, 'Update Noise from a click'),
     installUpdate: (version) => invoke('installUpdate', { version }),
     openExternal: (url) => gesture('openExternal', { url }, 'Open links from a click'),
+    // WebView2 asks again for this server's microphone and clipboard.
+    resetSitePermissions: () => gesture('resetSitePermissions', {}, 'Reset permissions from a click'),
     reachabilityProbe: (accepted) => invoke('reachabilityProbe', accepted),
     reportGameOverlay: (payload) => {
       if (window !== window.top) return;
@@ -383,6 +388,11 @@ pub fn run() {
             }
         };
         println!("noise-desktop ok version={VERSION} servers={servers} settings={settings}");
+        return;
+    }
+
+    if args.iter().any(|a| a == notify::UNREGISTER_ARG) {
+        let _ = notify::unregister_if_owned();
         return;
     }
 
@@ -1352,6 +1362,7 @@ impl Pages {
         let nav_epoch_nav = Arc::clone(&nav_epoch);
         let nav_epoch_hooks = Arc::clone(&nav_epoch);
         let page_url = url.to_owned();
+        let parent_hwnd = window.hwnd();
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_bounds(page_bounds(window))
             .with_visible(false)
@@ -1380,8 +1391,13 @@ impl Pages {
             // (Back, Reload, Save as, Inspect) never shows, even where the page
             // has none.
             .with_default_context_menus(false)
-            .with_new_window_req_handler(|url, _features| {
-                if let Some(clean) = validate_external_url(&url) {
+            // A link opened in a new window goes to the default browser, from
+            // the shown page of a Noise window in front only: a server in the
+            // background cannot open pages on this PC.
+            .with_new_window_req_handler(move |url, _features| {
+                if foreground().page_in_front(id, hwnd_in_front(parent_hwnd))
+                    && let Some(clean) = validate_external_url(&url)
+                {
                     open_external_url(&clean);
                 }
                 NewWindowResponse::Deny
@@ -1453,6 +1469,10 @@ impl Pages {
         use servers::Step;
         let mut queue: std::collections::VecDeque<Step> = steps.into();
         while let Some(step) = queue.pop_front() {
+            // Before the step's WebView work: creating a page pumps messages
+            // and showing one focuses it, so a permission request or new
+            // window raised meanwhile already sees the page now shown.
+            self.sync_foreground();
             match step {
                 Step::Create { id, url } => {
                     if let Err(error) = self.create(id, &url, window, streaming, proxy) {
@@ -1531,6 +1551,17 @@ impl Pages {
                 }
             }
         }
+        // Again after the steps: a page that failed to be made was closed.
+        self.sync_foreground();
+    }
+
+    fn sync_foreground(&self) {
+        foreground().update(
+            self.servers.shown(),
+            self.servers.voice(),
+            self.servers.rejoin(),
+            std::time::Instant::now(),
+        );
     }
 
     /// Carry out `gateway`'s plan for page `page`'s load; returns the page
@@ -1800,6 +1831,22 @@ fn handle_ipc(
         streaming.ipc(&ctx, msg, class, origin_url);
         return Vec::new();
     }
+    let access = page_access(&msg.cmd);
+    if !page_may(
+        access,
+        pages.servers.shown() == page,
+        is_foreground_window(window),
+        pages.servers.voice() == Some(page),
+    ) {
+        match msg.cmd.as_str() {
+            // Read as up: only the shown page or the call's own page learns
+            // whether the push-to-talk key is held.
+            "pttKeyState" => reply(pages, true, &json!(false)),
+            _ if msg.id > 0 => reply(pages, false, &json!("Inactive server")),
+            _ => {}
+        }
+        return Vec::new();
+    }
     match msg.cmd.as_str() {
         "getState" => match streaming.state(class) {
             Ok(streaming_state) => {
@@ -1872,7 +1919,14 @@ fn handle_ipc(
                     // Kept in memory even when it cannot be saved: the
                     // server is trusted for this run, and the launcher
                     // says the list was not saved (`settingsProblem`).
-                    cfg.upsert_server(url.clone(), name.or(Some(default_name)));
+                    let name = open_server_name(
+                        &cfg,
+                        config::is_launcher_origin(origin_url),
+                        &url,
+                        name,
+                        default_name,
+                    );
+                    cfg.upsert_server(url.clone(), Some(name));
                     let saved = cfg.save().inspect_err(|e| log::line("config", &format!("could not save the server list: {e}"))).is_ok();
                     drop(cfg);
                     cancel_capture(pending_capture, pages, None);
@@ -1899,7 +1953,7 @@ fn handle_ipc(
             }
         }
         // F-11: a server's own page only; per origin.
-        "saveSession" | "loadSession" | "clearSession" => {
+        "saveSession" | "loadSession" | "clearSession" | "discardExpiredSession" => {
             let origin = config::url_origin(origin_url)
                 .filter(|o| Some(o) == config::url_origin(&page_url).as_ref() && !config::is_launcher_origin(origin_url));
             let Some(origin) = origin else {
@@ -1927,6 +1981,25 @@ fn handle_ipc(
                 }
                 "loadSession" => {
                     resolve_ipc_for_origin(&view.webview, &origin, msg.id, doc, true, &json!(session_store::load(&origin)));
+                }
+                // An expired sign-in: unlike `clearSession` (sign-out), the
+                // Noise ID link and native viewers are left alone, and a
+                // newer session saved meanwhile is kept.
+                "discardExpiredSession" => {
+                    let token = msg
+                        .payload
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let removed = session_store::discard_expired(&origin, token);
+                    resolve_ipc_for_origin(
+                        &view.webview,
+                        &origin,
+                        msg.id,
+                        doc,
+                        true,
+                        &json!(removed),
+                    );
                 }
                 _ => {
                     session_store::clear(&origin);
@@ -2039,8 +2112,9 @@ fn handle_ipc(
             }
         }
         // Cancels both `capturePttKey` and `captureHotkey` (`CAPTURE_MODE` = NONE).
+        // Only the capture this document armed.
         "cancelCapturePttKey" => {
-            cancel_capture(pending_capture, pages, None);
+            cancel_capture(pending_capture, pages, Some(doc_gen));
             if msg.id > 0 {
                 reply(pages, true, &json!(true));
             }
@@ -2235,7 +2309,8 @@ fn handle_ipc(
             let (connected, muted, deafened) = (flag("connected"), flag("muted"), flag("deafened"));
             // Older servers only report mute and deafen.
             let mic_on = msg.payload.get("micOn").and_then(Value::as_bool).unwrap_or(!muted && !deafened);
-            let steps = pages.servers.report_voice(page, connected.then_some((muted, deafened)), mic_on);
+            let may_take = pages.servers.shown() == page || foreground().may_take_voice(page, std::time::Instant::now());
+            let steps = pages.servers.report_voice(page, connected.then_some((muted, deafened)), mic_on, may_take);
             if deafened && pages.servers.voice() == Some(page) {
                 ducking.set_remote_speech(false);
             }
@@ -2445,6 +2520,42 @@ fn handle_ipc(
                 }
             }
         }
+        // A server's own page, shown and in front, from a click: forget the
+        // microphone and clipboard answers saved for its origin so WebView2
+        // asks again (a remembered "Block" otherwise has no way back).
+        "resetSitePermissions" => {
+            let live = view.webview.url().ok().and_then(|u| config::url_origin(&u));
+            let origin = config::url_origin(origin_url).filter(|o| {
+                Some(o) == config::url_origin(&page_url).as_ref()
+                    && live.as_ref() == Some(o)
+                    && !config::is_launcher_origin(origin_url)
+                    && doc.is_some_and(|d| !d.is_empty())
+            });
+            let Some(origin) = origin else {
+                reply(pages, false, &json!("Inactive server"));
+                return Vec::new();
+            };
+            // Answered once WebView2 has finished both resets, so the page
+            // can ask for the microphone straight after.
+            let (id, doc_token, proxy_done) = (msg.id, msg.doc.clone(), proxy.clone());
+            let started = reset_site_permissions(&view.webview, &origin, move |ok| {
+                let value = if ok { json!(true) } else { json!(RESET_FAILED) };
+                let _ = proxy_done.send_event(UserEvent::IpcReply {
+                    id,
+                    doc_gen,
+                    doc_token,
+                    ok,
+                    value,
+                });
+            });
+            if let Err(e) = started {
+                log::line(
+                    "permissions",
+                    &format!("could not reset a server's permissions: {e}"),
+                );
+                reply(pages, false, &json!(RESET_FAILED));
+            }
+        }
         "setRemoteSpeech" => {
             if pages.servers.voice() == Some(page) {
                 ducking.set_remote_speech_held(parse_remote_speech(&msg.payload));
@@ -2471,7 +2582,7 @@ fn state_json(
 ) -> Value {
     let mut state = json!({
         "version": VERSION,
-        "servers": cfg.servers,
+        "servers": servers_for_page(cfg, page_url),
         "openServers": open_servers,
         "activeUrl": page_url,
         "nativeShareAvailable": native_share::helper().is_some(),
@@ -2489,6 +2600,311 @@ fn state_json(
         state["noiseId"] = identity_backup::launcher_noise_id_state();
     }
     state
+}
+
+/// The saved servers a page may read: the launcher gets the full list; a
+/// server's page gets each server's URL and name for its rail, not when
+/// each was last used.
+fn servers_for_page(cfg: &DesktopConfig, page_url: &str) -> Value {
+    if config::is_launcher_origin(page_url) {
+        return json!(cfg.servers);
+    }
+    Value::Array(
+        cfg.servers
+            .iter()
+            .map(|s| json!({ "url": s.url, "name": s.name }))
+            .collect(),
+    )
+}
+
+/// The name kept for a server `openServer` opens. The launcher names it;
+/// a server's rail only switches to a saved server and keeps its name, so
+/// one server cannot rename another (or itself) in the launcher.
+fn open_server_name(
+    cfg: &DesktopConfig,
+    from_launcher: bool,
+    url: &str,
+    requested: Option<String>,
+    default_name: String,
+) -> String {
+    let requested = requested
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty());
+    if from_launcher {
+        return requested.unwrap_or(default_name);
+    }
+    let origin = config::url_origin(url);
+    cfg.servers
+        .iter()
+        .find(|s| config::url_origin(&s.url) == origin)
+        .map(|s| s.name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(default_name)
+}
+
+/// What a page needs to be for an app-wide command (whole-repository review,
+/// isolation). Calls, unread counts, notifications, sessions and committed
+/// shares carry on from the background; changing Noise's settings or the
+/// shown server, starting update checks or probes, opening the browser,
+/// capturing keys or resetting permissions takes the page the person is
+/// looking at. Commands with their own checks (`removeServer`, updates,
+/// voice keys, Noise ID, sharing) keep them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageAccess {
+    Any,
+    Shown,
+    ShownInFront,
+    ShownOrVoice,
+}
+
+fn page_access(cmd: &str) -> PageAccess {
+    match cmd {
+        // Key capture also needs Noise in front; `begin_capture` checks that
+        // and says "Focus Noise", the person's own server being shown.
+        "setPrefs" | "openLauncher" | "openServer" | "checkUpdates" | "reachabilityProbe"
+        | "capturePttKey" | "captureHotkey" => PageAccess::Shown,
+        "openExternal" | "resetSitePermissions" => PageAccess::ShownInFront,
+        "pttKeyState" => PageAccess::ShownOrVoice,
+        _ => PageAccess::Any,
+    }
+}
+
+fn page_may(access: PageAccess, shown: bool, in_front: bool, voice: bool) -> bool {
+    match access {
+        PageAccess::Any => true,
+        PageAccess::Shown => shown,
+        PageAccess::ShownInFront => shown && in_front,
+        PageAccess::ShownOrVoice => shown || voice,
+    }
+}
+
+/// How long a page hidden by a switch still counts as the one the person
+/// used: a call joined there may connect just after they moved on.
+const HIDDEN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the server whose call dropped may take voice back, and ask for
+/// the microphone, from the background.
+const REJOIN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The pages as the WebView2 event handlers see them (they run outside the
+/// event loop's state): the shown page, the call's page, the page hidden
+/// last and the page that may rejoin its dropped call.
+#[derive(Clone, Copy, Debug)]
+struct Foreground {
+    shown: u64,
+    voice: Option<u64>,
+    hidden: Option<(u64, std::time::Instant)>,
+    rejoin: Option<(u64, std::time::Instant)>,
+}
+
+/// Whether a page may let WebView2 ask (or use a saved answer), or is denied
+/// for now without the answer being saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermissionGate {
+    Ask,
+    DenyOnce,
+}
+
+impl Foreground {
+    const fn new() -> Self {
+        Self {
+            shown: servers::LAUNCHER,
+            voice: None,
+            hidden: None,
+            rejoin: None,
+        }
+    }
+
+    fn update(
+        &mut self,
+        shown: u64,
+        voice: Option<u64>,
+        rejoin: Option<u64>,
+        now: std::time::Instant,
+    ) {
+        if shown != self.shown {
+            self.hidden = Some((self.shown, now));
+            self.shown = shown;
+        }
+        self.voice = voice;
+        self.rejoin = match (rejoin, self.rejoin) {
+            (Some(id), Some((was, since))) if id == was => Some((id, since)),
+            (Some(id), _) => Some((id, now)),
+            (None, _) => None,
+        };
+    }
+
+    fn recently_hidden(&self, page: u64, now: std::time::Instant) -> bool {
+        page != self.shown
+            && self.hidden.is_some_and(|(id, at)| {
+                id == page && now.saturating_duration_since(at) <= HIDDEN_GRACE
+            })
+    }
+
+    fn may_rejoin(&self, page: u64, now: std::time::Instant) -> bool {
+        self.voice.is_none()
+            && self.rejoin.is_some_and(|(id, at)| {
+                id == page && now.saturating_duration_since(at) <= REJOIN_GRACE
+            })
+    }
+
+    /// Whether a page that is not shown may take voice (`servers.rs`).
+    fn may_take_voice(&self, page: u64, now: std::time::Instant) -> bool {
+        page == self.shown || self.recently_hidden(page, now) || self.may_rejoin(page, now)
+    }
+
+    /// The shown page of a Noise window in front.
+    fn page_in_front(&self, page: u64, window_in_front: bool) -> bool {
+        window_in_front && page == self.shown
+    }
+
+    /// A WebView2 permission request (not notifications or autoplay, which
+    /// are allowed). The microphone: the shown page, the call's page and a
+    /// page rejoining or just switched away from. Clipboard reads and the
+    /// rest: the shown page of a window in front.
+    fn permission(
+        &self,
+        page: u64,
+        microphone: bool,
+        window_in_front: bool,
+        now: std::time::Instant,
+    ) -> PermissionGate {
+        let ok = if microphone {
+            page == self.shown
+                || self.voice == Some(page)
+                || self.recently_hidden(page, now)
+                || self.may_rejoin(page, now)
+        } else {
+            self.page_in_front(page, window_in_front)
+        };
+        if ok {
+            PermissionGate::Ask
+        } else {
+            PermissionGate::DenyOnce
+        }
+    }
+}
+
+static FOREGROUND: Mutex<Foreground> = Mutex::new(Foreground::new());
+
+fn foreground() -> std::sync::MutexGuard<'static, Foreground> {
+    FOREGROUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether top-level window `hwnd` (raw) is the foreground window.
+fn hwnd_in_front(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: a query; the handle is only compared.
+    unsafe { GetForegroundWindow() == native_hwnd(hwnd) }
+}
+
+/// Return the microphone and clipboard-read answers saved for `origin` in
+/// the shared WebView2 profile to "ask".
+const RESET_FAILED: &str = "Noise for Windows could not reset this server's permissions.";
+
+/// Several asynchronous steps that end in one answer: whether all succeeded,
+/// given once, when the last one has finished.
+#[derive(Debug)]
+struct Countdown {
+    left: usize,
+    failed: bool,
+}
+
+impl Countdown {
+    fn new(steps: usize) -> Self {
+        Self {
+            left: steps,
+            failed: false,
+        }
+    }
+
+    /// One step finished; `Some(all_ok)` when it was the last.
+    fn finish(&mut self, ok: bool) -> Option<bool> {
+        if self.left == 0 {
+            return None;
+        }
+        self.failed |= !ok;
+        self.left -= 1;
+        (self.left == 0).then_some(!self.failed)
+    }
+}
+
+/// Return the microphone and clipboard-read answers saved for `origin` in
+/// the shared WebView2 profile to "ask". `done(all_ok)` runs once, on the
+/// UI thread, after WebView2 has completed (or refused) both; an `Err`
+/// means nothing was started and `done` never runs.
+fn reset_site_permissions(
+    webview: &wry::WebView,
+    origin: &str,
+    done: impl FnOnce(bool) + 'static,
+) -> windows::core::Result<()> {
+    use std::{cell::RefCell, rc::Rc};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        COREWEBVIEW2_PERMISSION_STATE_DEFAULT, ICoreWebView2_13, ICoreWebView2Profile4,
+    };
+    use webview2_com::SetPermissionStateCompletedHandler;
+    use windows::core::{HSTRING, Interface};
+    use wry::WebViewExtWindows;
+    const KINDS: [webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PERMISSION_KIND; 2] = [
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    ];
+    let origin = HSTRING::from(origin);
+    // SAFETY: COM calls on wry's live core webview, on the UI thread.
+    let profile = unsafe {
+        webview
+            .webview()
+            .cast::<ICoreWebView2_13>()?
+            .Profile()?
+            .cast::<ICoreWebView2Profile4>()?
+    };
+    type Done = Box<dyn FnOnce(bool)>;
+    let state: Rc<RefCell<(Countdown, Option<Done>)>> = Rc::new(RefCell::new((
+        Countdown::new(KINDS.len()),
+        Some(Box::new(done)),
+    )));
+    let finish = |state: &Rc<RefCell<(Countdown, Option<Done>)>>, ok: bool| {
+        let callback = {
+            let mut s = state.borrow_mut();
+            match s.0.finish(ok) {
+                Some(all_ok) => s.1.take().map(|f| (f, all_ok)),
+                None => None,
+            }
+        };
+        if let Some((f, all_ok)) = callback {
+            f(all_ok);
+        }
+    };
+    for kind in KINDS {
+        let state_cb = Rc::clone(&state);
+        let completed = SetPermissionStateCompletedHandler::create(Box::new(move |result| {
+            if result.is_err() {
+                log::line("permissions", "WebView2 did not reset a saved permission");
+            }
+            finish(&state_cb, result.is_ok());
+            Ok(())
+        }));
+        // SAFETY: as above; the handler lives until WebView2 calls it.
+        if unsafe {
+            profile.SetPermissionState(
+                kind,
+                &origin,
+                COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+                &completed,
+            )
+        }
+        .is_err()
+        {
+            log::line(
+                "permissions",
+                "WebView2 refused to reset a saved permission",
+            );
+            finish(&state, false);
+        }
+    }
+    Ok(())
 }
 
 fn reverify_modal_state(
@@ -3395,18 +3811,18 @@ mod tray_tests {
         let mut servers = servers::Servers::default();
         servers.open("https://a.example/client/");
         servers.open("https://b.example/client/");
-        servers.report_voice(1, Some((false, false)), true);
+        servers.report_voice(1, Some((false, false)), true, true);
         servers.report_unread(2, 0, 0, true);
         let live = tray_status(&servers, Some("Display"));
         assert_eq!(live, TrayStatus { voice: Voice::Live, sharing: true, unread: true });
         assert!(tray_notice(live).contains("mic is on"));
         assert!(tray_tooltip_text(live, Some("Display")).contains("Unread · Sharing Display"));
-        servers.report_voice(1, Some((false, false)), false); // released push-to-talk
+        servers.report_voice(1, Some((false, false)), false, true); // released push-to-talk
         let quiet = tray_status(&servers, None);
         assert_eq!(quiet.voice, Voice::Muted);
         assert!(tray_notice(quiet).contains("mic is off"));
-        servers.report_voice(2, Some((true, true)), true);
-        servers.report_voice(1, Some((false, false)), true); // late report
+        servers.report_voice(2, Some((true, true)), true, true);
+        servers.report_voice(1, Some((false, false)), true, true); // late report
         assert_eq!(tray_status(&servers, None).voice, Voice::Deafened);
         servers.report_browser_share(2, true);
         servers.show(1);
@@ -3805,7 +4221,8 @@ fn install_webview_hooks(
     };
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
-        NavigationCompletedEventHandler, ProcessFailedEventHandler,
+        NavigationCompletedEventHandler, PermissionRequestedEventHandler,
+        ProcessFailedEventHandler,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     use wry::WebViewExtWindows;
@@ -3831,6 +4248,50 @@ fn install_webview_hooks(
                 args.SetHandled(true)?;
                 if !status.WasKeyDown.as_bool() {
                     let _ = proxy_keys.send_event(UserEvent::SystemMenu);
+                }
+            }
+        }
+        Ok(())
+    }));
+    // After wry's handler (`desktop_permission`): a page the person is not
+    // looking at is denied for now. The denial is not saved, so the answer
+    // the person gives the server when it is shown stays theirs.
+    let raw_parent = parent.0 as isize;
+    let permission = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
+            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+            COREWEBVIEW2_PERMISSION_STATE_DENY, ICoreWebView2PermissionRequestedEventArgs3,
+        };
+        use windows::core::Interface;
+        let Some(args) = args else { return Ok(()) };
+        let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+        // SAFETY: COM calls on the event's own arguments, on the UI thread.
+        unsafe {
+            args.PermissionKind(&mut kind)?;
+            if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
+                || kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY
+            {
+                return Ok(());
+            }
+            let microphone = kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE;
+            let gate = foreground().permission(
+                page,
+                microphone,
+                hwnd_in_front(raw_parent),
+                std::time::Instant::now(),
+            );
+            if gate == PermissionGate::DenyOnce {
+                // Without the unsaved denial (an older runtime) WebView2 asks.
+                if let Ok(args3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>()
+                    && args3.SetSavesInProfile(false).is_ok()
+                {
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
+                } else {
+                    log::line(
+                        "permissions",
+                        "a background page's request was left to WebView2's prompt",
+                    );
                 }
             }
         }
@@ -3903,6 +4364,7 @@ fn install_webview_hooks(
         let _ = webview.controller().add_AcceleratorKeyPressed(&keys, &mut token);
         let _ = webview.webview().add_ContainsFullScreenElementChanged(&fullscreen, &mut token);
         let _ = webview.webview().add_ProcessFailed(&process_failed, &mut token);
+        let _ = webview.webview().add_PermissionRequested(&permission, &mut token);
         if let Some(completed) = &completed {
             let _ = webview.webview().add_NavigationCompleted(completed, &mut token);
         }
@@ -4339,6 +4801,216 @@ mod tests {
         for kind in [PermissionKind::Microphone, PermissionKind::ClipboardRead, PermissionKind::Camera, PermissionKind::Geolocation, PermissionKind::FileSystemAccess, PermissionKind::Other] {
             assert!(matches!(desktop_permission(kind), PermissionResponse::Default), "{kind:?}");
         }
+    }
+
+    /// Whole-repository review, isolation: app-wide commands need the page
+    /// the person is looking at; background work goes on.
+    #[test]
+    fn app_wide_commands_need_the_shown_page() {
+        use PageAccess::*;
+        for cmd in [
+            "setPrefs",
+            "openLauncher",
+            "openServer",
+            "checkUpdates",
+            "reachabilityProbe",
+            "capturePttKey",
+            "captureHotkey",
+        ] {
+            assert_eq!(page_access(cmd), Shown, "{cmd}");
+        }
+        // Key capture keeps its own "Focus Noise" answer (`begin_capture`).
+        assert!(page_may(page_access("capturePttKey"), true, false, false));
+        for cmd in ["openExternal", "resetSitePermissions"] {
+            assert_eq!(page_access(cmd), ShownInFront, "{cmd}");
+        }
+        assert_eq!(page_access("pttKeyState"), ShownOrVoice);
+        // Calls, unread counts, notifications, sessions and the commands with
+        // their own checks stay open to background pages here.
+        for cmd in [
+            "reportVoiceState",
+            "reportUnread",
+            "notify",
+            "saveSession",
+            "loadSession",
+            "discardExpiredSession",
+            "getState",
+            "setRemoteSpeech",
+            "captionStyle",
+            "cancelCapturePttKey",
+            "removeServer",
+            "prepareUpdate",
+            "voiceKey",
+        ] {
+            assert_eq!(page_access(cmd), Any, "{cmd}");
+        }
+        // (shown, in front, voice)
+        assert!(page_may(Any, false, false, false));
+        assert!(
+            !page_may(Shown, false, true, true),
+            "a hidden page in a call cannot change settings"
+        );
+        assert!(
+            page_may(Shown, true, false, false),
+            "a settings change survives switching windows"
+        );
+        assert!(
+            !page_may(ShownInFront, true, false, false),
+            "links open only from a window in front"
+        );
+        assert!(page_may(ShownInFront, true, true, false));
+        assert!(
+            page_may(ShownOrVoice, false, false, true),
+            "the call's page reads its push-to-talk key"
+        );
+        assert!(!page_may(ShownOrVoice, false, true, false));
+    }
+
+    #[test]
+    fn a_server_rail_cannot_rename_servers_or_read_when_they_were_used() {
+        let mut cfg = DesktopConfig::default();
+        cfg.upsert_server("https://a.example/client/".into(), Some("Alpha".into()));
+        cfg.upsert_server("https://b.example/client/".into(), Some("Bravo".into()));
+        let b = "https://b.example/client/";
+        // The launcher names a server; a server's rail keeps the saved name.
+        assert_eq!(
+            open_server_name(&cfg, true, b, Some(" Renamed ".into()), "b.example".into()),
+            "Renamed"
+        );
+        assert_eq!(
+            open_server_name(&cfg, true, b, None, "b.example".into()),
+            "b.example"
+        );
+        assert_eq!(
+            open_server_name(&cfg, false, b, Some("Evil".into()), "b.example".into()),
+            "Bravo"
+        );
+        assert_eq!(
+            open_server_name(
+                &cfg,
+                false,
+                "https://b.example/client/#pin.inv",
+                None,
+                "b.example".into()
+            ),
+            "Bravo"
+        );
+        assert_eq!(
+            open_server_name(
+                &cfg,
+                false,
+                "https://a.example/",
+                Some("Mine".into()),
+                "a.example".into()
+            ),
+            "Alpha"
+        );
+        assert_eq!(
+            open_server_name(
+                &cfg,
+                false,
+                "https://new.example/",
+                Some("X".into()),
+                "new.example".into()
+            ),
+            "new.example"
+        );
+        // Server pages get URLs and names only; the launcher gets it all.
+        let page = servers_for_page(&cfg, "https://a.example/client/");
+        assert_eq!(page.as_array().unwrap().len(), 2);
+        for s in page.as_array().unwrap() {
+            let mut keys: Vec<_> = s.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["name", "url"], "{s}");
+        }
+        assert!(!page.to_string().contains("lastUsed"));
+        assert!(servers_for_page(&cfg, LAUNCHER_URL)[0]["lastUsed"].is_u64());
+    }
+
+    /// Neon review: the permission reset answers once, after both of
+    /// WebView2's resets, and fails if either did.
+    #[test]
+    fn a_permission_reset_answers_after_every_step() {
+        let mut c = Countdown::new(2);
+        assert_eq!(c.finish(true), None);
+        assert_eq!(c.finish(true), Some(true));
+        assert_eq!(c.finish(true), None, "answered once");
+        let mut c = Countdown::new(2);
+        assert_eq!(c.finish(false), None);
+        assert_eq!(c.finish(true), Some(false));
+    }
+
+    /// Whole-repository review, isolation: WebView2's microphone and
+    /// clipboard prompts, and new windows, follow the page in front; the
+    /// call's page keeps its microphone in the background, a dropped call
+    /// may come back, and a join just before a switch still connects.
+    #[test]
+    fn background_pages_are_denied_once_and_calls_keep_their_microphone() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut fg = Foreground::new();
+        fg.update(1, None, None, t0);
+        assert_eq!(
+            fg.permission(1, true, false, t0),
+            PermissionGate::Ask,
+            "first join on the shown page"
+        );
+        assert_eq!(
+            fg.permission(1, false, true, t0),
+            PermissionGate::Ask,
+            "Paste in the shown page"
+        );
+        assert_eq!(
+            fg.permission(1, false, false, t0),
+            PermissionGate::DenyOnce,
+            "clipboard with Noise behind"
+        );
+        assert!(
+            fg.page_in_front(1, true) && !fg.page_in_front(1, false) && !fg.page_in_front(2, true)
+        );
+        // Join on 1, then switch to 2 at once: 1 connects in the background.
+        let t1 = t0 + Duration::from_secs(1);
+        fg.update(2, None, None, t1);
+        assert!(fg.may_take_voice(1, t1 + Duration::from_secs(5)));
+        assert_eq!(fg.permission(1, true, true, t1), PermissionGate::Ask);
+        assert_eq!(
+            fg.permission(1, false, true, t1),
+            PermissionGate::DenyOnce,
+            "no clipboard from a hidden page"
+        );
+        let late = t1 + HIDDEN_GRACE + Duration::from_secs(1);
+        assert!(!fg.may_take_voice(1, late));
+        assert_eq!(fg.permission(1, true, true, late), PermissionGate::DenyOnce);
+        assert_eq!(
+            fg.permission(3, true, true, t1),
+            PermissionGate::DenyOnce,
+            "a background server never asks"
+        );
+        // 1 holds voice: its microphone survives being hidden (rejoin, device change).
+        fg.update(2, Some(1), None, late);
+        assert_eq!(fg.permission(1, true, false, late), PermissionGate::Ask);
+        assert!(!fg.may_take_voice(3, late));
+        // Its call drops: it may come back for a while, unless another takes voice.
+        let t2 = late + Duration::from_secs(1);
+        fg.update(2, None, Some(1), t2);
+        fg.update(2, None, Some(1), t2 + Duration::from_secs(30));
+        assert!(
+            fg.may_take_voice(1, t2 + Duration::from_secs(60)),
+            "the drop time is kept"
+        );
+        assert_eq!(
+            fg.permission(1, true, false, t2 + Duration::from_secs(60)),
+            PermissionGate::Ask
+        );
+        assert!(!fg.may_take_voice(1, t2 + REJOIN_GRACE + Duration::from_secs(1)));
+        assert!(!fg.may_take_voice(3, t2));
+        fg.update(2, Some(2), None, t2);
+        assert!(!fg.may_rejoin(1, t2));
+        // Notifications and autoplay never reach this gate (wry allows them).
+        assert!(matches!(
+            desktop_permission(PermissionKind::Notifications),
+            PermissionResponse::Allow
+        ));
     }
 
     /// P8-M: each page stays on its own server; another server opens in its
