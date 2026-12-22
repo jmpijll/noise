@@ -44,7 +44,7 @@ try {
   assert.deepEqual(gutters, [16,16,16,16], 'desktop header, typing, composer and feed share an inset');
   assert.equal(await read("document.querySelector('#send').title"),'Send');
   assert.equal(await read("document.body.dataset.shareDetails"), 'off');
-  const expected = new URL('https://github.com/jmpijll/noise/releases/download/v2.2.0/Noise-Setup.exe',host.client).href;
+  const expected = new URL('https://github.com/jmpijll/noise/releases/download/v2.2.1/Noise-Setup.exe',host.client).href;
   assert.deepEqual(await read("[document.querySelector('#windows-get-link').href,document.querySelector('#desktop-hint-get').href]"), [expected,expected]);
   assert.deepEqual(await read("[document.body.dataset.statusline,document.body.dataset.shortcutHints,document.querySelector('#statusline').checkVisibility()]"), ['off','off',false]);
   for (const id of ['emoji', 'gif']) {

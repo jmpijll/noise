@@ -44,7 +44,11 @@ if (tag === 'v2.2.0') {
   art[4] = sliders;
   art[5] = '<path d="M6 24h11L32 11v42L17 40H6zM42 22a14 14 0 0 1 0 20M52 13a27 27 0 0 1 0 38"/>';
 }
-if (compact) {
+if (tag === 'v2.2.1') {
+  art[0] = '<rect x="5" y="8" width="54" height="38" rx="6"/><path d="M22 55H42M32 46V55M26 18L41 27L26 36Z"/>';
+  art[1] = '<circle cx="32" cy="33" r="24"/><path d="M32 17V33L43 39"/>';
+  art[2] = '<path d="M55 25A24 24 0 1 0 55 40M55 10V25H40M21 32L29 40L44 24"/>';
+} else if (compact) {
   art[0] = '<rect x="4" y="8" width="56" height="46" rx="8"/><rect x="17" y="19" width="30" height="24" rx="4"/><path d="M25 35H39"/>';
   art[1] = '<path d="M32 6V40M18 27L32 41L46 27M8 40V50Q8 56 14 56H50Q56 56 56 50V40"/>';
   art[2] = '<rect x="5" y="12" width="54" height="40" rx="8"/><path d="M43 32H20M29 22L19 32L29 42"/>';

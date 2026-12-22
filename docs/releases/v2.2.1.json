@@ -1,0 +1,21 @@
+{
+  "label": "PUBLIC PLAYTEST   /   2.2.1",
+  "headline": "Smoother Windows streams",
+  "cards": [
+    [
+      "HEVC STREAMING",
+      "Keep fine detail",
+      "Windows HEVC shares keep detail through camera pans without the once-a-second dip in picture quality."
+    ],
+    [
+      "CAPTURE",
+      "Steadier timing",
+      "Windows capture wakes as soon as a new frame arrives and keeps a steadier pace when the scene is still."
+    ],
+    [
+      "WEB PLAYBACK",
+      "Recover after loss",
+      "If a refresh request gets missed, Noise asks again to get HEVC video moving."
+    ]
+  ]
+}
