@@ -6,7 +6,7 @@ Maximum performance, highest audio/video quality, and lowest possible latency â€
 
 ## Noise 2.x release plan
 
-**Next up is 2.1.0, with simpler controls and smart device profiles.** Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
+**2.1.0 is in public playtest. Next up is 2.2.0, with voice processing and a personal mixer.** [Compare the first three design choices](docs/design-system/quickfire/voice.html). Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
 
 ### 2.1.0 Â· Foundations
 

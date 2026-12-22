@@ -532,6 +532,10 @@ W121–W144 are the selected designs for 2.1. The [interactive examples](quickfi
 
 **W144 · Option B · Selected 21 December 2026.** When a browser source change omits requested audio, keep the picture running and show “Sharing video only” with the reason, Change source and Dismiss. Keep the notice until dismissed, the source changes or the share ends. Cancelling the picker leaves the original warning in place. Recheck the replacement source and report any new failure. Never warn for a deliberate mute or Off. [Compare missing sound notices](quickfire/foundations.html#W144).
 
+### 2.2 · Voice and personal mixer
+
+[Compare W145–W147](quickfire/voice.html) in Windows and phone layouts. The alternatives cover mic cleanup, private comparison and access to personal playback levels. These are open questions. The examples use synthetic data and do not capture or play audio.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.

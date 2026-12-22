@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noise 2.2 · Voice trials</title>
+<link rel="stylesheet" href="../../../src/browser/tokens.css">
+<style>
+body{background:var(--bg0);padding:16px}
+@font-face{font-family:Figtree;src:url('../../../assets/fonts/figtree/Figtree-Variable.woff2') format('woff2');font-weight:300 900}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 var(--ui);color:var(--foreground,var(--fg))}
+main{max-width:820px;margin:auto}
+nav,header,.line,.group,.dock,.btn,.bar,.meter{display:flex;align-items:center;gap:8px}
+nav{flex-wrap:wrap;border-bottom:1px solid var(--border,var(--line2));margin-bottom:10px;gap:4px}
+button{color:inherit;background:transparent;font:inherit;cursor:pointer;border:none;min-height:44px;padding:0 10px;font-weight:600}
+button[aria-pressed=true]{color:var(--foreground,var(--fg));box-shadow:inset 0 -2px var(--primary,var(--amber))}
+button:focus-visible,summary:focus-visible{outline:2px solid var(--ring,var(--focus));outline-offset:-2px}
+button:hover{background:var(--secondary,var(--bg4))}
+button[data-device=win]{margin-left:auto}
+summary{cursor:pointer;padding:9px 0}
+.note,summary,aside p,nav{color:var(--muted-foreground,var(--fg2));font-size:13px}
+h2,h3,p{margin:0}
+h2{font-size:18px;line-height:1.3}
+h3{font-size:16px;line-height:1.3;margin:4px 0 6px}
+.note{margin:5px 0}
+article{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(185px,1fr);align-items:center;gap:16px;padding:10px 0;border-top:1px solid var(--border,var(--line2))}
+aside{grid-column:2;grid-row:1}
+aside strong{font-size:12px;letter-spacing:.04em}
+aside em{font-size:12px;color:var(--success,var(--green));font-weight:650;font-style:normal;margin-left:10px}
+.demo{background:var(--bg2);color:var(--fg);font:500 var(--fs-6)/1.3 var(--ui);border:1px solid var(--line2);border-radius:var(--r-lg);overflow:hidden;container-type:inline-size}
+.demo header{height:34px;background:var(--bg1);padding:0 14px;color:var(--fg2);font-weight:600;font-size:12px}
+header .caption{margin-left:auto;word-spacing:13px}
+header .back,.mobile,.phone .caption,.phone .desktop{display:none}
+.phone .demo{width:min(100%,360px);margin:auto}
+.phone header{height:44px;justify-content:center;position:relative}
+.phone header .back{display:inline;position:absolute;left:16px;font-size:20px}
+.phone .mobile{display:inline-flex}
+.box{padding:10px 14px}
+.card{background:var(--bg3);padding:0 12px;border:1px solid var(--line2);border-radius:var(--r-lg)}
+.line{justify-content:space-between;min-height:44px;padding:5px 0;flex-wrap:wrap}
+.line+.line{border-top:1px solid var(--line2)}
+.demo b{font-weight:600}
+.demo small{color:var(--fg2);font-size:12px;display:block}
+.demo .group{gap:6px;flex-wrap:wrap}
+.demo .line>b>svg{vertical-align:middle}
+.phone .demo .line{min-height:48px}
+.demo svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.sw{position:relative;background:var(--bg5);width:36px;height:20px;border-radius:var(--r-xl)}
+.sw:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;background:var(--fg3);border-radius:50%}
+.sw.on{background:var(--amber)}
+.sw.on:after{left:18px;background:var(--amber-ink)}
+.demo .btn{display:inline-flex;justify-content:center;gap:var(--control-gap);height:var(--ctl-h);padding:0 var(--control-pad-x);border-radius:var(--control-radius);border:1px solid var(--line2);background:var(--bg4);font-size:var(--fs-5);font-weight:600;white-space:nowrap}
+.demo .lit{background:var(--amber-soft);color:var(--amber);border-color:var(--amber-line)}
+.demo .leave{background:var(--red-soft);color:var(--red)}
+.dock{justify-content:center;gap:6px;margin:9px auto 0}
+.dock .btn{height:34px;padding:0 9px;border-radius:var(--r-mark)}
+.phone .dock .btn{height:44px;min-width:44px}
+.demo .lit small{color:inherit}
+.meter{height:40px;gap:3px;justify-content:center}
+.meter i{background:var(--green);flex:1;border-radius:var(--r-sm);max-width:4px}
+.meter i.idle{background:var(--fg4)}
+.bar{color:var(--fg2);font-size:12px;display:grid;grid-template-columns:92px 1fr 36px;min-height:24px;text-align:right;font-variant-numeric:tabular-nums}
+.bar span{text-align:left}
+.bar i{height:4px;border-radius:var(--r-sm);background:linear-gradient(to right,var(--amber) var(--fill),var(--bg5) var(--fill));position:relative}
+.bar i:after{position:absolute;content:"";width:12px;height:12px;top:-4px;left:calc(var(--fill) - 6px);background:var(--fg);border-radius:50%}
+.phone .bar{min-height:44px}
+.phone .bar i:after{width:20px;height:20px;top:-8px;left:calc(var(--fill) - 10px)}
+.mix{padding:6px 0}
+@media(max-width:590px){
+ article{grid-template-columns:1fr;gap:9px}
+ aside{grid-column:1}
+ h3{display:inline;margin-left:6px;font-size:15px}
+ aside p{margin-top:4px}
+ nav{gap:0}button{padding:0 7px;font-size:12px}
+}
+@container(max-width:370px){
+ .box{padding:8px}.card{padding:0 9px}
+ .demo .seg2 span{padding-inline:7px}
+ .dock{gap:4px}.dock .btn{padding:0 6px}
+}
+
+/* The settings editor's segmented control, scoped to synthetic frames. */
+.demo .seg2 {
+  display: flex;
+  margin: 0;
+  background: var(--bg2);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-mark);
+  padding: var(--sp-1-5);
+  gap: 0;
+  width: auto;
+  min-width: 0;
+}
+.demo .seg2 label {
+  display: block;
+  position: relative;
+  margin: 0;
+  gap: 0;
+  font-size: inherit;
+  color: inherit;
+}
+.demo .seg2 input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  cursor: pointer;
+  appearance: none;
+  border: 0;
+}
+.demo .seg2 span {
+  display: block;
+  padding: var(--sp-2-5) var(--control-pad-x);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-6);
+  color: var(--fg3);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.demo .wrap-segments { flex-wrap:wrap; max-width:100%; }
+.demo .seg2 label:hover span { color: var(--fg); }
+.demo .seg2 label:has(:checked) span { background: var(--bg5); color: var(--fg); }
+.demo .seg2 label:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: var(--r-sm); }
+.demo .seg2[aria-disabled="true"] { opacity: 0.45; }
+.demo .seg2[aria-disabled="true"] input { cursor: not-allowed; }
+
+.demo .btn.mobile,.phone .demo .btn.desktop{display:none}
+.phone .demo .btn.mobile{display:inline-flex}
+.demo .seg2 input{pointer-events:none}
+.demo .seg2 label{pointer-events:none}
+.demo .group{display:inline-flex}
+</style>
+<body>
+<svg aria-hidden="true" width="0" height="0" style="position:absolute">
+<symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5Z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/></symbol>
+<symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+<symbol id="i-micoff" viewBox="0 0 24 24"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+<symbol id="i-head" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+<symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-phoneoff" viewBox="0 0 24 24"><path d="M10.1 13.9a14 14 0 0 0 3.732 2.668 1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2 18 18 0 0 1-12.728-5.272"/><path d="M22 2 2 22"/><path d="M4.76 13.582A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 .244.473"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></symbol>
+<symbol id="i-sliders" viewBox="0 0 24 24"><path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/></symbol>
+</svg>
+<main>
+<nav aria-label="Compare designs">
+<button data-show="145">Mic cleanup</button>
+<button data-show="146">Mic test</button>
+<button data-show="147">Mixer</button>
+<button data-device="win">Windows</button>
+<button data-device="phone">Phone</button>
+</nav>
+
+<section id="W145" ><h2>W145 · How should you set up mic cleanup?</h2><p class="note">Same USB headset in each example. Keep existing headset preferences until you change them.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>Gain is in Advanced. Suppression and echo are already separate.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Voice &amp; audio<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Noise suppression</b><div class="seg2"><label><input disabled type="radio" ><span>Off</span></label><label><input disabled type="radio" checked><span>Standard</span></label><label><input disabled type="radio" ><span>Strong</span></label></div></div>
+    <div class="line"><b>Echo cancellation</b><span class="sw " role="img" aria-label="Off"></span></div>
+    <div class="line"><b>Advanced</b><svg aria-hidden="true"><use href="#i-down"/></svg></div></div></div></div></article>
+</details><article><aside><strong>A</strong><em>Recommended</em><h3>Separate controls</h3><p>Change one setting without disturbing the other two. You have to know which one to adjust.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Voice &amp; audio<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Noise suppression</b><div class="seg2"><label><input disabled type="radio" ><span>Off</span></label><label><input disabled type="radio" checked><span>Standard</span></label><label><input disabled type="radio" ><span>Strong</span></label></div></div>
+    <div class="line"><b>Echo cancellation</b><span class="sw " role="img" aria-label="Off"></span></div>
+    <div class="line"><b>Automatic gain control</b><span class="sw on" role="img" aria-label="On"></span></div></div></div></div></article>
+<article><aside><strong>B</strong><h3>Voice presets</h3><p>One choice sets all three. Adjusting one setting switches the preset to Custom.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Voice &amp; audio<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Mic cleanup</b><div class="seg2"><label><input disabled type="radio" ><span>Natural</span></label><label><input disabled type="radio" checked><span>Balanced</span></label><label><input disabled type="radio" ><span>Strong</span></label></div></div>
+    <div class="line"><b>Balanced<small>Standard suppression · Echo off · Gain on</small></b><span class="btn ">Customize</span></div>
+    <div class="line"><b>Saved setup</b>USB headset</div></div></div></div></article>
+<article><aside><strong>C</strong><h3>Automatic cleanup</h3><p>Noise adjusts suppression as the room changes. Less work, but changes can be harder to explain.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Voice &amp; audio<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Adapt to background noise</b><span class="sw on" role="img" aria-label="On"></span></div>
+    <div class="line"><b>Current suppression</b>Standard</div>
+    <div class="line"><b>Echo off · Gain on</b><span class="btn ">Advanced <svg aria-hidden="true"><use href="#i-down"/></svg></span></div></div></div></div></article>
+</section>
+<section id="W146" hidden><h2>W146 · How should you compare mic cleanup?</h2><p class="note">In a call, Mute &amp; test silences your outgoing mic first. You stay muted afterward. Playback always needs a tap.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>The current mic test shows the input level without playing it back.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>USB headset</b><span class="btn ">Stop test</span></div><div class="meter" aria-hidden="true"><i class="" style="height:4px"></i><i class="" style="height:9px"></i><i class="" style="height:8px"></i><i class="" style="height:24px"></i><i class="" style="height:29px"></i><i class="" style="height:10px"></i><i class="" style="height:24px"></i><i class="" style="height:33px"></i><i class="" style="height:20px"></i><i class="" style="height:9px"></i><i class="" style="height:16px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:11px"></i><i class="" style="height:22px"></i><i class="" style="height:19px"></i><i class="" style="height:11px"></i><i class="" style="height:32px"></i><i class="" style="height:31px"></i><i class="" style="height:9px"></i><i class="" style="height:20px"></i><i class="" style="height:22px"></i><i class="" style="height:10px"></i><i class="" style="height:5px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:7px"></i><i class="" style="height:22px"></i><i class="" style="height:34px"></i><i class="" style="height:22px"></i><i class="" style="height:13px"></i><i class="" style="height:29px"></i><i class="" style="height:23px"></i><i class="" style="height:6px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:9px"></i><i class="" style="height:9px"></i><i class="" style="height:26px"></i><i class="" style="height:28px"></i><i class="" style="height:8px"></i><i class="" style="height:26px"></i><i class="" style="height:33px"></i><i class="" style="height:18px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:8px"></i><i class="" style="height:4px"></i><i class="" style="height:12px"></i><i class="" style="height:23px"></i><i class="" style="height:17px"></i><i class="" style="height:14px"></i></div>
+    <div class="line"><b>Input level</b>Good</div></div></div></div></article>
+</details><article><aside><strong>A</strong><h3>Live monitor</h3><p>Hear changes immediately through headphones. Delay can make speaking feel awkward.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Private monitor</b><div class="seg2"><label><input disabled type="radio" ><span>Off</span></label><label><input disabled type="radio" checked><span>Standard</span></label><label><input disabled type="radio" ><span>Strong</span></label></div></div><div class="meter" aria-hidden="true"><i class="" style="height:4px"></i><i class="" style="height:9px"></i><i class="" style="height:8px"></i><i class="" style="height:24px"></i><i class="" style="height:29px"></i><i class="" style="height:10px"></i><i class="" style="height:24px"></i><i class="" style="height:33px"></i><i class="" style="height:20px"></i><i class="" style="height:9px"></i><i class="" style="height:16px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:11px"></i><i class="" style="height:22px"></i><i class="" style="height:19px"></i><i class="" style="height:11px"></i><i class="" style="height:32px"></i><i class="" style="height:31px"></i><i class="" style="height:9px"></i><i class="" style="height:20px"></i><i class="" style="height:22px"></i><i class="" style="height:10px"></i><i class="" style="height:5px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:7px"></i><i class="" style="height:22px"></i><i class="" style="height:34px"></i><i class="" style="height:22px"></i><i class="" style="height:13px"></i><i class="" style="height:29px"></i><i class="" style="height:23px"></i><i class="" style="height:6px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:9px"></i><i class="" style="height:9px"></i><i class="" style="height:26px"></i><i class="" style="height:28px"></i><i class="" style="height:8px"></i><i class="" style="height:26px"></i><i class="" style="height:33px"></i><i class="" style="height:18px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:8px"></i><i class="" style="height:4px"></i><i class="" style="height:12px"></i><i class="" style="height:23px"></i><i class="" style="height:17px"></i><i class="" style="height:14px"></i></div>
+    <div class="line"><b><svg aria-hidden="true"><use href="#i-micoff"/></svg> Call muted</b><span class="btn lit"><svg aria-hidden="true"><use href="#i-head"/></svg> Listen live</span></div></div></div></div></article>
+<article><aside><strong>B</strong><em>Recommended</em><h3>Replay one take</h3><p>Record five seconds once and compare the same words at matched volume. The clip stays in memory and clears on close.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Your take · 0:05</b><div class="seg2"><label><input disabled type="radio" ><span>Original</span></label><label><input disabled type="radio" checked><span>Processed</span></label></div></div><div class="meter" aria-hidden="true"><i class="" style="height:4px"></i><i class="" style="height:9px"></i><i class="" style="height:8px"></i><i class="" style="height:24px"></i><i class="" style="height:29px"></i><i class="" style="height:10px"></i><i class="" style="height:24px"></i><i class="" style="height:33px"></i><i class="" style="height:20px"></i><i class="" style="height:9px"></i><i class="" style="height:16px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:11px"></i><i class="" style="height:22px"></i><i class="" style="height:19px"></i><i class="" style="height:11px"></i><i class="" style="height:32px"></i><i class="" style="height:31px"></i><i class="" style="height:9px"></i><i class="" style="height:20px"></i><i class="" style="height:22px"></i><i class="" style="height:10px"></i><i class="" style="height:5px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:7px"></i><i class="" style="height:22px"></i><i class="" style="height:34px"></i><i class="" style="height:22px"></i><i class="" style="height:13px"></i><i class="" style="height:29px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:6px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:28px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:33px"></i><i class="idle" style="height:18px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:4px"></i><i class="idle" style="height:12px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:17px"></i><i class="idle" style="height:14px"></i></div>
+    <div class="line"><b><svg aria-hidden="true"><use href="#i-micoff"/></svg> Call muted</b><span class="btn lit"><svg aria-hidden="true"><use href="#i-play"/></svg> Play</span></div></div></div></div></article>
+<article><aside><strong>C</strong><h3>Sample clips</h3><p>Hear common noises without opening your mic. The example can’t tell you how your own room sounds.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Keyboard noise</b><div class="seg2"><label><input disabled type="radio" ><span>Original</span></label><label><input disabled type="radio" checked><span>Processed</span></label></div></div><div class="meter" aria-hidden="true"><i class="" style="height:4px"></i><i class="" style="height:9px"></i><i class="" style="height:8px"></i><i class="" style="height:24px"></i><i class="" style="height:29px"></i><i class="" style="height:10px"></i><i class="" style="height:24px"></i><i class="" style="height:33px"></i><i class="" style="height:20px"></i><i class="" style="height:9px"></i><i class="" style="height:16px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:11px"></i><i class="" style="height:22px"></i><i class="" style="height:19px"></i><i class="" style="height:11px"></i><i class="" style="height:32px"></i><i class="" style="height:31px"></i><i class="" style="height:9px"></i><i class="idle" style="height:20px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:7px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:34px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:13px"></i><i class="idle" style="height:29px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:6px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:28px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:33px"></i><i class="idle" style="height:18px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:4px"></i><i class="idle" style="height:12px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:17px"></i><i class="idle" style="height:14px"></i></div>
+    <div class="line"><b>Sample · 0:05</b><span class="btn lit"><svg aria-hidden="true"><use href="#i-play"/></svg> Play</span></div></div></div></div></article>
+</section>
+<section id="W147" hidden><h2>W147 · Where should your personal mixer open?</h2><p class="note">Only you hear these changes. People opens individual levels. Your mic and shared audio stay untouched.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>Output has the device and voice volume. The other levels live elsewhere.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:100%"></i>100%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn "><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+</details><article><aside><strong>A</strong><em>Recommended</em><h3>Output menu</h3><p>Use the headphone arrow on desktop or the gear’s Output section on phones. Keeps the dock compact, but takes some finding.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>People ›</span><i style="--fill:50%"></i>100%</div>
+    <div class="bar"><span>Stream</span><i style="--fill:80%"></i>80%</div>
+    <div class="bar"><span>Game</span><i style="--fill:60%"></i>60%</div>
+    <div class="bar"><span>Notifications</span><i style="--fill:70%"></i>70%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:40%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>B</strong><h3>Dedicated Mixer</h3><p>Open levels in one tap. The extra button uses space in every call, especially on phones.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Personal mixer</b>Only you hear this</div><div class="mix">
+    <div class="bar"><span>People ›</span><i style="--fill:50%"></i>100%</div>
+    <div class="bar"><span>Stream</span><i style="--fill:80%"></i>80%</div>
+    <div class="bar"><span>Game</span><i style="--fill:60%"></i>60%</div>
+    <div class="bar"><span>Notifications</span><i style="--fill:70%"></i>70%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:40%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn lit">Mixer</span><span class="btn "><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>C</strong><h3>Voice controls</h3><p>Group input and playback in the same panel. Opening the mixer takes a second tap.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Voice controls</b><div class="seg2"><label><input disabled type="radio" ><span>Input</span></label><label><input disabled type="radio" checked><span>Mixer</span></label></div></div><div class="mix">
+    <div class="bar"><span>People ›</span><i style="--fill:50%"></i>100%</div>
+    <div class="bar"><span>Stream</span><i style="--fill:80%"></i>80%</div>
+    <div class="bar"><span>Game</span><i style="--fill:60%"></i>60%</div>
+    <div class="bar"><span>Notifications</span><i style="--fill:70%"></i>70%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:40%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+</section>
+<p class="note">Synthetic previews · No microphone access or audio playback. Switch layouts above.</p>
+</main>
+<script>
+const main = document.querySelector('main');
+function show(number) {
+  for (const section of main.querySelectorAll('section')) section.hidden = section.id !== 'W' + number;
+  for (const button of main.querySelectorAll('[data-show]')) button.setAttribute('aria-pressed', button.dataset.show === String(number));
+}
+function layout(device) {
+  main.classList.toggle('phone', device === 'phone');
+  for (const button of main.querySelectorAll('[data-device]')) button.setAttribute('aria-pressed', button.dataset.device === device);
+}
+for (const button of main.querySelectorAll('[data-show]')) button.onclick = () => show(button.dataset.show);
+for (const button of main.querySelectorAll('[data-device]')) button.onclick = () => layout(button.dataset.device);
+function fromLink() {
+  show(/^#W14[567]$/.test(location.hash) ? location.hash.slice(2) : 145);
+}
+addEventListener('hashchange', fromLink);
+fromLink();
+layout('win');
+</script>
+</body></html>
