@@ -1,0 +1,36 @@
+{
+  "label": "PUBLIC PLAYTEST   /   2.2.0",
+  "headline": "Hear yourself. Mix your call.",
+  "cards": [
+    [
+      "PRIVATE MIC TEST",
+      "One take, two versions",
+      "Replay five seconds with and without Strong suppression where supported. The clip stays local and clears on close."
+    ],
+    [
+      "MIC CLEANUP",
+      "Tune your mic",
+      "Set noise suppression, echo cancellation and automatic gain independently."
+    ],
+    [
+      "LEVELS",
+      "Catch peaks",
+      "Preview mic volume before saving. See when Noise reduces a peak."
+    ],
+    [
+      "PEOPLE",
+      "Find a voice",
+      "Set each voice to 0–200%. Search appears at eight adjustable voices."
+    ],
+    [
+      "PERSONAL MIXER",
+      "Your side of the call",
+      "Balance voices, streams, soundboard clips and notifications in Output. Turn sounds back on at your saved volume."
+    ],
+    [
+      "STREAM AUDIO",
+      "Let voices through",
+      "Lower stream sound during speech. See the level as it plays or restore the default."
+    ]
+  ]
+}

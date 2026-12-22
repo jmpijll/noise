@@ -35,7 +35,7 @@ The [2.1 Voice & audio trials](quickfire/foundations.html) label selected option
 
 **Which version do I build?** Follow the entries marked **Selected** or **Clarified**, including the scope and exceptions in [Overlapping decisions](#overlapping-decisions). A later clarification takes precedence for the case it covers. Other options in the library are comparison trials. Keep them available for review.
 
-**Which version shipped?** Check the [2.1.0 client](https://github.com/jmpijll/noise/tree/v2.1.0/src/browser) and [Windows shell](https://github.com/jmpijll/noise/tree/v2.1.0/src/desktop) for the release baseline. A selection records design intent. If a shipped surface differs, reproduce it, cite the decision in the PR and show matching before and after frames. Agree any change to the decision with the maintainer first.
+**Which version shipped?** Check the [2.2.0 client](https://github.com/jmpijll/noise/tree/v2.2.0/src/browser) and [Windows shell](https://github.com/jmpijll/noise/tree/v2.2.0/src/desktop) for the release baseline. A selection records design intent. If a shipped surface differs, reproduce it, cite the decision in the PR and show matching before and after frames. Agree any change to the decision with the maintainer first.
 
 Keep the compact desktop layout. A conversation, voice state and active share should stay visible together. Align related controls by their centres. Use a stronger action colour to show which choice continues the task. Limit repeated messages about system state.
 

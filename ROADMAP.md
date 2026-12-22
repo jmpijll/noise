@@ -6,7 +6,7 @@ Maximum performance, highest audio/video quality, and lowest possible latency �
 
 ## Noise 2.x release plan
 
-**2.1.0 is in public playtest. Next up is 2.2.0, with voice processing and a personal mixer.** [Compare all 18 design choices](docs/design-system/quickfire/voice.html). Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
+**2.2.0 is in public playtest with voice processing and a personal mixer.** [Compare all 18 design choices](docs/design-system/quickfire/voice.html). Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
 
 ### 2.1.0 · Foundations
 
@@ -27,7 +27,7 @@ All 24 decisions are implemented. The checks above cover synthetic devices, Chro
 
 ### 2.2.0 · Voice and personal mixer
 
-The [design spec](docs/design-system/README.md#22--voice-and-personal-mixer) records W145–W162. Both features are implemented for the next playtest. Automated checks use local hosts, synthetic audio and Chromium. Hardware listening tests are still open.
+The [design spec](docs/design-system/README.md#22--voice-and-personal-mixer) records W145–W162. Both features are implemented for this playtest. Automated checks use local hosts, synthetic audio and Chromium. Hardware listening tests are still open.
 
 - [x] **Mic processing (W145, W158, W160, W162).** Group the three independent controls. Preview mic volume locally, apply it explicitly and report measured peak reduction. Check the real processor and its fallback with generated audio.
 - [x] **Private comparison (W146, W154–W157, W159).** Check five-second capture, aligned replay, quiet takes, interruption, device loss and disposal. Verify from a second client that the meter, recording and replay stay private across all three entry points.

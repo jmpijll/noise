@@ -35,6 +35,15 @@ if (tag === 'v2.1.0') {
   art[3] = '<circle cx="32" cy="32" r="26"/><path d="M32 29v15M32 19v1"/>';
   art[4] = '<rect x="5" y="9" width="54" height="38" rx="6"/><path d="M23 56H41M32 47V56M27 20L40 28L27 36Z"/>';
 }
+if (tag === 'v2.2.0') {
+  const sliders = art[5];
+  art[0] = '<rect x="22" y="5" width="20" height="34" rx="10"/><path d="M12 27a20 20 0 0 0 40 0M32 47v12M21 59h22"/>';
+  art[1] = art[3];
+  art[2] = '<path d="M5 33h12l8-21 12 41 8-20h15M37 9h21M51 3l7 6-7 6"/>';
+  art[3] = '<circle cx="23" cy="21" r="11"/><path d="M4 54v-4a19 14 0 0 1 38 0v4M43 11a11 11 0 0 1 0 20M48 37q13 3 13 14v3"/>';
+  art[4] = sliders;
+  art[5] = '<path d="M6 24h11L32 11v42L17 40H6zM42 22a14 14 0 0 1 0 20M52 13a27 27 0 0 1 0 38"/>';
+}
 if (compact) {
   art[0] = '<rect x="4" y="8" width="56" height="46" rx="8"/><rect x="17" y="19" width="30" height="24" rx="4"/><path d="M25 35H39"/>';
   art[1] = '<path d="M32 6V40M18 27L32 41L46 27M8 40V50Q8 56 14 56H50Q56 56 56 50V40"/>';
