@@ -979,6 +979,28 @@ fn start_capture(source: SelectedSource, color: CaptureColor, fps: u16) -> Resul
     }
 }
 
+fn live_encoder_config(codec: NativeCodec, format: VideoFormat, kbps: u32) -> Result<EncoderConfig> {
+    let config = EncoderConfig {
+        width: format.width.into(),
+        height: format.height.into(),
+        fps: format.fps.into(),
+        kbps,
+        // A scheduled HEVC IDR spends a single frame's low-delay budget
+        // rebuilding the whole picture. This visibly resets detail every
+        // second. Keep references until a join, repair or source change
+        // asks for a fresh IDR. Zero selects NVENC's infinite GOP.
+        gop: match (codec, format.color) {
+            (NativeCodec::Hevc, VideoColor::Sdr) => 0,
+            _ => format.fps.into(),
+        },
+    };
+    if format.color == VideoColor::Hdr {
+        config.with_live_hdr_gop()
+    } else {
+        Ok(config)
+    }
+}
+
 fn build_encoder(
     codec: NativeCodec,
     capture: &SelectedCapture,
@@ -986,17 +1008,8 @@ fn build_encoder(
     video: &LiveVideo,
 ) -> Result<(SelectedEncoder, VideoFormat)> {
     let format = video_format(capture.size(), video, color)?;
-    let config = EncoderConfig {
-        width: format.width.into(),
-        height: format.height.into(),
-        fps: video.fps.into(),
-        kbps: video.requested_kbps,
-        gop: video.fps.into(),
-    };
-    let encoder = capture.scaled_encoder_for(match color {
-        CaptureColor::Hdr => config.with_live_hdr_gop()?,
-        CaptureColor::Sdr => config,
-    }, codec)?;
+    let config = live_encoder_config(codec, format, video.requested_kbps)?;
+    let encoder = capture.scaled_encoder_for(config, codec)?;
     Ok((encoder, format))
 }
 
@@ -1551,6 +1564,19 @@ mod browser_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_live_sdr_hevc_uses_an_infinite_gop_at_the_requested_rate() -> Result<()> {
+        for fps in [30, 60, 120] {
+            let format = VideoFormat { width: 2560, height: 1440, fps, color: VideoColor::Sdr };
+            for codec in NativeCodec::PREFERENCE {
+                let c = live_encoder_config(codec, format, 15_000)?;
+                assert_eq!((c.width, c.height, c.fps, c.kbps), (2560, 1440, u32::from(fps), 15_000));
+                assert_eq!(c.gop, if codec == NativeCodec::Hevc { 0 } else { c.fps });
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_pipeline_keeps_one_real_frame_and_separates_misses() {
@@ -2155,19 +2181,26 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires Windows interactive desktop with AV1 NVENC and NVDEC"]
     async fn selected_source_publishes_with_grants_and_keyframes() -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(25), exercise(CaptureColor::Sdr)).await?
+        tokio::time::timeout(Duration::from_secs(25), exercise(CaptureColor::Sdr, NativeCodec::Av1)).await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires Windows interactive desktop with HEVC NVENC and NVDEC"]
+    async fn hevc_share_refreshes_for_late_join_reference_loss_and_resize() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(25), exercise(CaptureColor::Sdr, NativeCodec::Hevc)).await?
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires Windows interactive desktop with 10-bit AV1 NVENC and NVDEC"]
     async fn selected_hdr_source_publishes_with_grants_and_keyframes() -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(25), exercise(CaptureColor::Hdr)).await?
+        tokio::time::timeout(Duration::from_secs(25), exercise(CaptureColor::Hdr, NativeCodec::Av1)).await?
     }
 
-    fn marker_decoder(color: CaptureColor, coded: (u32, u32)) -> Result<Decoder> {
+    fn marker_decoder(color: CaptureColor, codec: NativeCodec, coded: (u32, u32)) -> Result<Decoder> {
         match color {
             CaptureColor::Hdr => Device::prepare()?.open_hdr(coded, HdrOutput::Pq),
-            CaptureColor::Sdr => Decoder::new(
+            CaptureColor::Sdr => Device::prepare()?.open_codec(
+                codec.media(),
                 coded,
                 LumaReadback {
                     output: (640, 360),
@@ -2192,11 +2225,12 @@ mod tests {
         checked_marker(&levels).and_then(|(track, id)| (track == 1).then_some(id))
     }
 
-    async fn exercise(color: CaptureColor) -> Result<()> {
+    async fn exercise(color: CaptureColor, codec: NativeCodec) -> Result<()> {
         use std::time::{SystemTime, UNIX_EPOCH};
         // Each generated source presents only 30 distinct pictures/second.
-        // The SDR case requests 120 native slots; both sources become stationary.
+        // All generated sources become stationary.
         let fps = match color {
+            CaptureColor::Sdr if codec == NativeCodec::Hevc => 60,
             CaptureColor::Sdr => 120,
             CaptureColor::Hdr => 30,
         };
@@ -2246,7 +2280,7 @@ mod tests {
         let (stop, signal) = watch::channel(false);
         let publisher = tokio::spawn(async move {
             selected
-                .publish(
+                .publish_live(
                     &login,
                     accounts::GENERAL_VOICE,
                     21,
@@ -2256,6 +2290,15 @@ mod tests {
                         color,
                     },
                     signal,
+                    ShareRateControl::default(),
+                    LiveOptions {
+                        codec,
+                        video: LiveVideo {
+                            fps, requested_kbps: 1_800, manual: false, resolution: 2160,
+                            cursor: true, maintain_fps: true,
+                        },
+                        link: None, preview: false, audio_lane: None,
+                    },
                 )
                 .await
         });
@@ -2264,7 +2307,7 @@ mod tests {
         let (viewer_ep, viewer) = client::connect(&addr, pin).await?;
         let join = json!({"role":{"kind":"watch","tracks":[21]},"channel":accounts::GENERAL_VOICE});
         member_request(&viewer, &owner_session, "media", join.clone()).await?;
-        let mut decoder = marker_decoder(color, (640, 360))?;
+        let mut decoder = marker_decoder(color, codec, (640, 360))?;
         let mut ids = std::collections::BTreeSet::new();
         while ids.len() < 5 {
             let bytes = viewer
@@ -2274,7 +2317,7 @@ mod tests {
                 .await?;
             let unit = media::decode(bytes.into())?;
             ensure!(
-                unit.track == 21 && unit.codec == media::Codec::Av1,
+                unit.track == 21 && unit.codec == codec.media(),
                 "unexpected media"
             );
             for pic in decoder.decode(&unit.payload, unit.rtp_time.into())? {
@@ -2331,7 +2374,7 @@ mod tests {
             let _ = stream.read_to_end(frame::MAX_FRAME).await?;
         }
         control::request_keyframe(&viewer, 21).await?;
-        let mut refreshed = marker_decoder(color, (640, 360))?;
+        let mut refreshed = marker_decoder(color, codec, (640, 360))?;
         let (held_id, mut timestamp) = loop {
             let bytes = viewer
                 .accept_uni()
@@ -2413,6 +2456,28 @@ mod tests {
         viewer_ep.wait_idle().await;
         allocation(1_800).await?;
         let mut last = before;
+        if codec == NativeCodec::Hevc {
+            // Let any coalesced requests from the join clear the relay's
+            // 500 ms notification interval before testing steady playback.
+            for _ in 0..fps * 2 / 3 {
+                bound.next_unit().await?;
+            }
+            // Cross two former periodic refresh boundaries with no other
+            // viewers, then lose the reference and require a real repair.
+            for _ in 0..2 * fps {
+                last = bound.next_unit().await?;
+                ensure!(!last.keyframe, "unsolicited HEVC refresh during steady playback");
+            }
+            bound.reset_decoder();
+            let lost_at = Instant::now();
+            last = tokio::time::timeout(Duration::from_millis(750), bound.next_unit())
+                .await.context("HEVC repair did not arrive on request")??;
+            ensure!(last.keyframe, "receiver resumed without an independent picture");
+            let mut fresh = marker_decoder(color, codec, (640, 360))?;
+            let repaired = fresh.decode(&last.payload, last.rtp_time.into())?;
+            ensure!(repaired.iter().any(|p| source_id(p) == Some(held_id)), "invalid HEVC repair");
+            eprintln!("HEVC reference restored in {:?}", lost_at.elapsed());
+        }
         unsafe {
             SetWindowPos(
                 synthetic.hwnd(),
@@ -2466,13 +2531,10 @@ mod tests {
                 "capture clock or sequence reset at resize"
             );
             if unit.keyframe
-                && crate::av1::SequenceHeader::find(&unit.payload)
-                    .transpose()?
-                    .is_some_and(|header| {
-                        (header.max_width, header.max_height) == (wanted_width, wanted_height)
-                    })
+                && client::playback::bitstream_format(codec.media(), &unit.payload)?.0
+                    == (wanted_width, wanted_height)
             {
-                let mut resized = marker_decoder(color, (wanted_width, wanted_height))?;
+                let mut resized = marker_decoder(color, codec, (wanted_width, wanted_height))?;
                 let pictures = resized.decode(&unit.payload, unit.rtp_time.into())?;
                 ensure!(!pictures.is_empty(), "new-size IDR could not be decoded");
                 break;

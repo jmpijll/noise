@@ -1,4 +1,4 @@
-//! Message-aware high-resolution pacing for the generated source and viewer.
+//! Message-aware high-resolution pacing for capture and presentation.
 use std::{ffi::c_void, ptr, time::Duration};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{
@@ -72,6 +72,17 @@ impl WaitableTimer {
     /// Block until EITHER `duration` elapses on the high-resolution timer OR any
     /// Win32 message (including `WM_APP_WAKE` from a newly decoded frame) arrives.
     pub(crate) fn wait_for_message_or_duration(&self, duration: Duration) {
+        Self::wait(Some(self), None, duration);
+    }
+
+    /// Also wake for a capture notification, even if the high-resolution
+    /// timer is unavailable. The caller owns the event throughout the wait.
+    pub(crate) fn wait(
+        timer: Option<&Self>,
+        event: Option<&std::os::windows::io::OwnedHandle>,
+        duration: Duration,
+    ) {
+        use std::os::windows::io::AsRawHandle;
         if duration.is_zero() {
             return;
         }
@@ -81,30 +92,27 @@ impl WaitableTimer {
             .as_millis()
             .saturating_add(2)
             .min(u128::from(u32::MAX - 1)) as u32;
+        let mut handles = [HANDLE::default(); 2];
+        let mut count = 0;
         // SAFETY: valid owned timer handle; negative `due_time` requests a relative one-shot timer.
-        let armed =
-            unsafe { SetWaitableTimer(self.handle, &due_time, 0, None, None, false) }.is_ok();
-        if armed {
-            let handles = [self.handle];
-            // SAFETY: waits for either the armed timer handle or any queued Win32 thread message.
-            unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(
-                    Some(&handles),
-                    fallback_ms,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                );
-            }
-        } else {
-            // SAFETY: no kernel handles are supplied for this fallback.
-            unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(
-                    None,
-                    fallback_ms,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                );
-            }
+        if let Some(timer) = timer
+            && unsafe { SetWaitableTimer(timer.handle, &due_time, 0, None, None, false) }.is_ok()
+        {
+            handles[count] = timer.handle;
+            count += 1;
+        }
+        if let Some(event) = event {
+            handles[count] = HANDLE(event.as_raw_handle());
+            count += 1;
+        }
+        // SAFETY: both handles remain owned and open until this call returns.
+        unsafe {
+            let _ = MsgWaitForMultipleObjectsEx(
+                Some(&handles[..count]),
+                fallback_ms,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
         }
     }
 }
@@ -116,6 +124,42 @@ impl Drop for WaitableTimer {
             unsafe {
                 let _ = CloseHandle(self.handle);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::time::Instant;
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+
+    #[test]
+    fn capture_wakes_for_pending_and_new_frames_even_without_a_timer() {
+        let timer = WaitableTimer::create().expect("Windows waitable timer");
+        for clock in [Some(&timer), None] {
+            // SAFETY: the unnamed auto-reset event is owned until both waits finish.
+            let event = unsafe {
+                OwnedHandle::from_raw_handle(CreateEventW(None, false, true, None).unwrap().0)
+            };
+            let wait = || {
+                let start = Instant::now();
+                WaitableTimer::wait(clock, Some(&event), Duration::from_secs(3));
+                assert!(start.elapsed() < Duration::from_secs(2));
+                // SAFETY: the event is still owned. The wake consumed its signal.
+                assert_eq!(unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), 0) }, WAIT_TIMEOUT);
+            };
+            wait();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    // SAFETY: the scoped worker borrows the live event.
+                    unsafe { SetEvent(HANDLE(event.as_raw_handle())).unwrap() };
+                });
+                wait();
+            });
         }
     }
 }

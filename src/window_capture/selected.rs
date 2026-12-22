@@ -3,16 +3,16 @@
 use std::{
     future::Future,
     marker::PhantomData,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, sync_channel},
     },
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use windows::{
     Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
@@ -24,13 +24,13 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::HWND,
+        Foundation::{HANDLE, HWND},
         Graphics::{
             Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D},
             Dxgi::IDXGIDevice,
         },
         System::{
-            Threading::GetCurrentThreadId,
+            Threading::{CreateEventW, GetCurrentThreadId, SetEvent},
             WinRT::Direct3D11::{
                 CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
             },
@@ -205,6 +205,12 @@ impl SelectedSource {
         let dxgi: IDXGIDevice = device.cast()?;
         let winrt_device: IDirect3DDevice =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
+        // Auto-reset coalesces notifications while allowing a single wait
+        // for the capture event, the frame deadline and window messages.
+        // SAFETY: CreateEventW returns a fresh, unnamed event on success.
+        let wake = Arc::new(unsafe {
+            OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None)?.0)
+        });
         let pool = FramePool::CreateFreeThreaded(&winrt_device, pixels.winrt(), BUFFERS, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         // Optional on older Windows. The OS chooses the available cadence.
@@ -214,7 +220,6 @@ impl SelectedSource {
         // Hide the yellow WGC capture border on Windows 11 (20348+) where
         // borderless capture is allowed, avoiding game disruption.
         disable_capture_border(&session);
-        let (notify, wake) = sync_channel(1);
         let closed = Arc::new(AtomicBool::new(false));
         let mut capture = SelectedCapture {
             item,
@@ -225,19 +230,21 @@ impl SelectedSource {
             device,
             context,
             size,
-            wake,
+            wake: wake.clone(),
+            timer: super::timer::WaitableTimer::create(),
             closed: closed.clone(),
             arrived_token: None,
             closed_token: None,
             _thread: PhantomData,
             _apartment: apartment,
         };
-        let notify_frame = notify.clone();
+        let notify_frame = wake.clone();
         capture.arrived_token = Some(capture.pool.FrameArrived(&TypedEventHandler::<
             FramePool,
             IInspectable,
         >::new(move |_, _| {
-            let _ = notify_frame.try_send(());
+            // SAFETY: the callback retains the event until it returns.
+            unsafe { SetEvent(HANDLE(notify_frame.as_raw_handle()))? };
             Ok(())
         }))?);
         capture.closed_token = Some(capture.item.Closed(&TypedEventHandler::<
@@ -245,7 +252,8 @@ impl SelectedSource {
             IInspectable,
         >::new(move |_, _| {
             closed.store(true, Ordering::Release);
-            let _ = notify.try_send(());
+            // SAFETY: the callback retains the event until it returns.
+            unsafe { SetEvent(HANDLE(wake.as_raw_handle()))? };
             Ok(())
         }))?);
         capture.session.StartCapture()?;
@@ -316,7 +324,8 @@ pub struct SelectedCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     size: SizeInt32,
-    wake: Receiver<()>,
+    wake: Arc<OwnedHandle>,
+    timer: Option<super::timer::WaitableTimer>,
     closed: Arc<AtomicBool>,
     arrived_token: Option<i64>,
     closed_token: Option<i64>,
@@ -422,18 +431,13 @@ impl SelectedCapture {
                 Err(_) if self.closed.load(Ordering::Acquire) => return Ok(CaptureEvent::Closed),
                 Err(e) => return Err(e).context("reading the selected capture frame"),
             }
-            match self.wake.recv_timeout(
-                timeout
-                    .saturating_sub(start.elapsed())
-                    .min(Duration::from_millis(16)),
-            ) {
-                Ok(()) => {}
-                Err(RecvTimeoutError::Timeout) if start.elapsed() >= timeout => {
-                    return Ok(CaptureEvent::Timeout);
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => bail!("capture notification channel closed"),
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(CaptureEvent::Timeout);
             }
+            super::timer::WaitableTimer::wait(
+                self.timer.as_ref(), Some(&self.wake), remaining.min(Duration::from_millis(16)),
+            );
         }
     }
 
@@ -645,6 +649,6 @@ mod tests {
                 return Ok(());
             }
         }
-        bail!("selected item did not close after its generated source closed")
+        anyhow::bail!("selected item did not close after its generated source closed")
     }
 }

@@ -1091,6 +1091,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hevc_on_demand_keeps_low_delay_and_repeat_headers() {
+        let config = EncoderConfig { width: 2560, height: 1440, fps: 60, kbps: 15_000, gop: 0 };
+        for rung in [
+            NvencApiVersion::V12_0,
+            NvencApiVersion::V12_2,
+            NvencApiVersion::V13_0,
+            NvencApiVersion::V13_1,
+        ] {
+            // SAFETY: zero is a valid starting value for the C preset.
+            let mut encode: NV_ENC_CONFIG = unsafe { std::mem::zeroed() };
+            apply_config(&mut encode, &config, NativeCodec::Hevc, InputFormat::Nv12Bt709, rung);
+            // SAFETY: apply_config selected the HEVC member of the union.
+            let h = unsafe { encode.encodeCodecConfig.hevcConfig };
+            assert_eq!(encode.gopLength, NVENC_INFINITE_GOPLENGTH);
+            assert_eq!(h.idrPeriod, NVENC_INFINITE_GOPLENGTH);
+            assert_eq!((h.repeatSPSPPS(), h.disableSPSPPS()), (1, 0));
+            assert_eq!(encode.frameIntervalP, 1);
+            assert_eq!(encode.rcParams.lookaheadDepth, 0);
+            assert_eq!(encode.rcParams.vbvBufferSize, config.vbv_bits());
+        }
+    }
+
+    #[test]
     fn h26x_sdr_configuration_repeats_parameter_sets_across_driver_versions() {
         let config = EncoderConfig { width: 640, height: 360, fps: 30, kbps: 1000, gop: 30 };
         for rung in [

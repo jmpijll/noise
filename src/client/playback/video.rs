@@ -398,7 +398,7 @@ fn checked_vp9_unit(packet: media::Media) -> Result<Unit> {
     })
 }
 
-fn bitstream_format(codec: media::Codec, payload: &[u8]) -> Result<((u32, u32), VideoColor)> {
+pub(crate) fn bitstream_format(codec: media::Codec, payload: &[u8]) -> Result<((u32, u32), VideoColor)> {
     match codec {
         media::Codec::Av1 => {}
         media::Codec::Vp8 => return Ok((vp8_dimensions(payload)?, VideoColor::Sdr)),

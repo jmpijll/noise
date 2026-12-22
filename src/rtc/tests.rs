@@ -2527,10 +2527,15 @@ fn shedding_clears_stale_rtx_cache_on_entry_and_recovery_only() {
 
 /// A negotiated single-track VP8 watch leg, as far as `Session::send` needs.
 fn negotiated_video_watch() -> (Session, mpsc::Receiver<u8>, Instant) {
+    negotiated_watch_for(Codec::Vp8)
+}
+
+fn negotiated_watch_for(codec: Codec) -> (Session, mpsc::Receiver<u8>, Instant) {
     let config = str0m::RtcConfig::new()
         .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
         .clear_codecs()
-        .enable_vp8(true);
+        .enable_vp8(codec == Codec::Vp8)
+        .enable_h265(codec == Codec::H265);
     let mut browser = config.build(Instant::now());
     let addr = "127.0.0.1:9003".parse().unwrap();
     browser.add_local_candidate(Candidate::host(addr, "udp").unwrap());
@@ -2543,7 +2548,7 @@ fn negotiated_video_watch() -> (Session, mpsc::Receiver<u8>, Instant) {
         generation: None,
         direction: Direction::Watch,
         kind: Kind::Video,
-        codec: Some(Codec::Vp8),
+        codec: Some(codec),
         audio_source: None,
     }];
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
@@ -2633,6 +2638,51 @@ fn watch_loss(at: Instant, loss: f32) -> Event {
         rtt: Some(Duration::from_millis(55)),
         selected_candidate_pair: None,
     })
+}
+
+#[tokio::test]
+async fn hevc_retries_a_single_deferred_browser_request_until_a_reference_is_written() {
+    let (mut s, mut requests, t0) = negotiated_watch_for(Codec::H265);
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let config = RtcConfig::new(addr, addr);
+    let pump = |s: &mut Session, mut now| {
+        s.next = now + Duration::from_secs(1);
+        assert!(s.pump(&socket, &config, &Mutex::new(TrackBwe::default()), &mut now, true));
+    };
+    let reference = |seq| DecodedMedia {
+        codec: Codec::H265,
+        payload: Arc::from(&[0, 0, 0, 1, 0x26, 1, 0x80][..]),
+        ..watch_frame(seq, 90_000 + u32::from(seq) * 90_000, true)
+    };
+    s.want_keyframe(21, t0, WatchRepair::Connected);
+    assert_eq!(requests.try_recv(), Ok(21));
+    s.send(reference(0), None, t0);
+    assert!(s.outgoing[&21].order.started);
+    s.want_keyframe(21, t0 + Duration::from_millis(50), WatchRepair::Browser);
+    pump(&mut s, t0 + KEYFRAME_RETRY / 2);
+    assert!(requests.try_recv().is_err());
+    for i in [1, 2] {
+        pump(&mut s, t0 + KEYFRAME_RETRY * i);
+        assert_eq!(requests.try_recv(), Ok(21));
+    }
+    s.send(reference(1), None, t0 + Duration::from_secs(1));
+    pump(&mut s, t0 + Duration::from_secs(2));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn hevc_repairs_a_confirmed_blackout_even_during_startup() {
+    let (mut s, mut requests, t0) = negotiated_watch_for(Codec::H265);
+    s.outgoing.get_mut(&21).unwrap().last_keyframe_sent_at = Some(t0);
+    s.received_input(t0);
+    s.event(watch_loss(t0 + Duration::from_millis(100), 0.12));
+    assert!(requests.try_recv().is_err());
+    s.received_input(t0 + Duration::from_millis(140));
+    s.event(watch_loss(t0 + Duration::from_millis(150), 0.12));
+    assert_eq!(requests.try_recv(), Ok(21));
+    s.event(watch_loss(t0 + Duration::from_millis(320), 0.12));
+    assert!(requests.try_recv().is_err());
 }
 
 #[test]

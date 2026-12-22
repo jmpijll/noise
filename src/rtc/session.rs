@@ -222,8 +222,8 @@ pub(super) struct Outgoing {
     pub(super) order: Order,
     pub(super) codec: media::Codec,
     pub(super) last_request: Option<Instant>,
-    /// True while a keyframe request sent to the relay has not yet produced a
-    /// keyframe; lets the first gap after clean playback bypass `KEYFRAME_COALESCE`.
+    /// Waiting for a fresh reference. For HEVC this includes viewer feedback
+    /// deferred by the cooldown or a full relay control queue.
     pub(super) watch_kf_in_flight: bool,
     /// Most recent AV1 sequence header OBU seen on this track, so a later
     /// keyframe that omits it still carries one for str0m's N=1 RTP flag.
@@ -1328,8 +1328,9 @@ impl Session {
                         if out.recovery_due(*now) {
                             stalled.push((track, WatchRepair::Shed));
                         }
-                    } else if !out.order.started
-                        && out.last_request.is_none_or(|at| *now - at >= KEYFRAME_RETRY)
+                    } else if (!out.order.started
+                        || (out.codec == Codec::H265 && out.watch_kf_in_flight))
+                        && out.last_request.is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_RETRY)
                     {
                         stalled.push((track, WatchRepair::Retry));
                     }
@@ -1628,16 +1629,19 @@ impl Session {
                 }
 
                 // After a blackout Edge can NACK missing packets without
-                // requesting a new reference. Its next IDR can be a second
-                // away. Peer loss is a rolling one-second TWCC fraction, so
+                // requesting a new reference. HEVC may have no periodic
+                // IDR. Peer loss is a rolling one-second TWCC fraction, so
                 // it identifies a particular video only on a single watch.
-                // Coalesce the whole episode, including any time we cannot
-                // afford an IDR. Never bypass the normal request cooldown.
+                // A confirmed HEVC blackout can end after the initial loss
+                // sample or during startup. Still respect queue and rate limits.
                 const QUIET: Duration = Duration::from_secs(2);
+                let recent = |then| at.saturating_duration_since(then) <= Duration::from_millis(250);
+                let long_gap = self.feedback_resumed.filter(|&then| recent(then));
                 if let &[track] = self.watched_video_tracks.as_slice()
-                    && at.saturating_duration_since(self.created) >= QUIET
                     && stats.egress_loss_fraction.is_some_and(|loss| loss >= 0.05)
                     && let Some(out) = self.outgoing.get(&track)
+                    && (at.saturating_duration_since(self.created) >= QUIET
+                        || (out.codec == Codec::H265 && long_gap.is_some() && out.last_keyframe_sent_at.is_some()))
                 {
                     let onset = self.last_burst_loss.replace(at).is_none_or(|last| {
                         at.saturating_duration_since(last) >= QUIET
@@ -1647,8 +1651,6 @@ impl Session {
                     // round trip stays near the pre-loss minimum. Fixed
                     // propagation delay alone is not a queue. With no recent
                     // baseline keep the original absolute 20 ms limit.
-                    let recent = |then| at.saturating_duration_since(then) <= Duration::from_millis(250);
-                    let long_gap = self.feedback_resumed.filter(|&then| recent(then));
                     // A saturated downstream queue can show heavy loss and
                     // a sustained RTT jump while the TWCC estimate still
                     // exceeds the offered media. Exclude outages, stale
@@ -1707,7 +1709,8 @@ impl Session {
                     } else {
                         false
                     };
-                    if onset
+                    let pending_gap = out.codec == Codec::H265 && long_gap.is_some() && !out.watch_kf_in_flight;
+                    if (onset || pending_gap)
                         && needs_repair
                         && !out.shedding
                         && out.non_keyframe_queue_delay(at, self.effective_pace_kbps())
@@ -1941,6 +1944,11 @@ impl Session {
         else {
             return;
         };
+        // A browser can lose a reference even though the publisher-to-relay
+        // order is intact. Remember a single PLI until a keyframe is written.
+        if out.codec == Codec::H265 && matches!(cause, WatchRepair::Browser | WatchRepair::Burst) {
+            out.watch_kf_in_flight = true;
+        }
         let can_bypass = matches!(cause, WatchRepair::OrderGap)
             && !out.watch_kf_in_flight
             && out

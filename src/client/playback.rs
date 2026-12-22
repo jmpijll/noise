@@ -1,6 +1,8 @@
 //! Resolve a voice-channel presence snapshot into a receiving-only watch set.
 mod bitstream;
 mod video;
+#[cfg(all(test, windows, feature = "windows-capture", feature = "native-nvidia"))]
+pub(crate) use video::bitstream_format;
 pub use video::{Av1Receiver, NativeVideoReceiver, checked_av1_unit};
 
 use anyhow::{Context, Result, ensure};
