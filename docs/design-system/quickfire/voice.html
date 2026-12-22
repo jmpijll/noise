@@ -90,6 +90,17 @@ nav select{font:inherit;color:inherit;background:transparent;border:1px solid va
 nav option{color:var(--fg);background:var(--bg3)}
 nav button[hidden]{display:none}
 
+.roster{height:96px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding-right:6px;scrollbar-color:var(--fg4) var(--bg3)}
+.phone .roster{height:132px}
+#find-person{font:inherit;background:var(--bg1);border:1px solid var(--line3);border-radius:var(--r-sm);color:var(--fg);padding:0 10px;width:100%;height:34px;margin-bottom:7px}
+.phone #find-person{height:44px}
+.roster:focus-visible,#find-person:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.demo [hidden]{display:none}
+.talking{color:var(--green)}
+.talking svg{vertical-align:middle}
+.menu{display:flex;align-items:center;gap:8px;width:fit-content;margin:6px 0 6px auto;padding:10px 12px;border-radius:var(--r-mark);background:var(--bg4);border:1px solid var(--line3);box-shadow:var(--shadow-1)}
+.phone .menu{min-height:44px}
+
 /* The settings editor's segmented control, scoped to synthetic frames. */
 .demo .seg2 {
   display: flex;
@@ -162,13 +173,16 @@ nav button[hidden]{display:none}
 </svg>
 <main>
 <nav aria-label="Compare designs">
-<select id="round" aria-label="Round"><option value="145">W145–147</option><option value="148">W148–150</option></select>
+<select id="round" aria-label="Round"><option value="145">W145–147</option><option value="148">W148–150</option><option value="151">W151–153</option></select>
 <button data-show="145">Mic cleanup</button>
 <button data-show="146">Mic test</button>
 <button data-show="147">Mixer</button>
 <button data-show="148">Stream</button>
 <button data-show="149">People</button>
 <button data-show="150">Speech</button>
+<button data-show="151">Find</button>
+<button data-show="152">Default</button>
+<button data-show="153">Lowering</button>
 <button data-device="win">Windows</button>
 <button data-device="phone">Phone</button>
 </nav>
@@ -245,7 +259,7 @@ nav button[hidden]{display:none}
     <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
     <div class="bar"><span>Game audio</span><i style="--fill:60%"></i>60%</div>
     <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
-</details><article><aside><strong>A</strong><em>Recommended</em><h3>Current stream only</h3><p>Adjust Ana here or on the video. Keep the default in Settings. With no stream playing, show “No stream audio”.</p></aside>
+</details><article><aside><strong>A</strong><em>Selected</em><h3>Current stream only</h3><p>Adjust Ana here or on the video. Keep the default in Settings. With no stream playing, show “No stream audio”.</p></aside>
   <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
     <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
@@ -274,7 +288,7 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Ana · In Lounge<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>User volume · 120%</b><span class="btn ">Reset</span><span class="btn "><svg aria-hidden="true"><use href="#i-vol"/></svg></span></div>
     <div class="bar"><span>Ana</span><i style="--fill:60%"></i>120%</div></div></div></div></article>
-</details><article><aside><strong>A</strong><em>Recommended</em><h3>Expand People</h3><p>Keep the overall volume in view. A long call means scrolling inside Output.</p></aside>
+</details><article><aside><strong>A</strong><em>Selected</em><h3>Expand People</h3><p>Keep the overall volume in view. A long call means scrolling inside Output.</p></aside>
   <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
     <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
@@ -305,15 +319,15 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
     <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div><div class="during">
-    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Lowered while Noor speaks</small></div><div class="quiet">
+    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Lowered while people talk</small></div><div class="quiet">
     <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Playing at 80%</small></div>
     <div class="bar"><span>Notifications</span><i style="--fill:70%"></i>70%</div>
     <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
-<article><aside><strong>B</strong><em>Recommended</em><h3>Show both numbers</h3><p>Keep the slider at 80% and show the temporary 48% underneath. Costs one line, and the control stays still.</p></aside>
+<article><aside><strong>B</strong><em>Selected</em><h3>Show both numbers</h3><p>Keep the slider at 80% and show the temporary 48% underneath. Costs one line, and the control stays still.</p></aside>
   <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
     <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div><div class="during">
-    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Playing at 48% while Noor speaks</small></div><div class="quiet">
+    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Playing at 48% while people talk</small></div><div class="quiet">
     <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Playing at 80%</small></div>
     <div class="bar"><span>Notifications</span><i style="--fill:70%"></i>70%</div>
     <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
@@ -323,6 +337,151 @@ nav button[hidden]{display:none}
     <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div><div class="during">
     <div class="bar"><span>Ana’s stream</span><i style="--fill:48%"></i>48%</div><small class="status">Returns to 80% after speech</small></div><div class="quiet">
     <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Playing at 80%</small></div>
+    <div class="bar"><span>Notifications</span><i style="--fill:70%"></i>70%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+</section>
+<section id="W151" hidden><h2>W151 · How should you find someone in a busy call?</h2><p class="note">Noor is speaking. Scroll the lists or type in option C. Sliders stay put when the speaker changes.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>Output has no list of individual voices. You can adjust Noor from her profile.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="bar"><span>Game audio</span><i style="--fill:60%"></i>60%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+</details><article><aside><strong>A</strong><h3>Call order</h3><p>Match the room roster. Familiar if you’re looking at the call, slower if you only know a name.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="line"><b>People · 12</b><svg aria-hidden="true"><use href="#i-up"/></svg></div><div class="indent roster" tabindex="0" role="region" aria-label="Individual levels"><div data-person="Maya">
+    <div class="bar"><span>Maya</span><i style="--fill:45%"></i>90%</div></div>
+<div data-person="Noor">
+    <div class="bar"><span>Noor <span class="talking" aria-label="Speaking"><svg aria-hidden="true"><use href="#i-vol"/></svg></span></span><i style="--fill:37.5%"></i>75%</div></div>
+<div data-person="Theo">
+    <div class="bar"><span>Theo</span><i style="--fill:42.5%"></i>85%</div></div>
+<div data-person="Sam">
+    <div class="bar"><span>Sam</span><i style="--fill:50%"></i>100%</div></div>
+<div data-person="Ana">
+    <div class="bar"><span>Ana</span><i style="--fill:60%"></i>120%</div></div>
+<div data-person="Amir">
+    <div class="bar"><span>Amir</span><i style="--fill:47.5%"></i>95%</div></div>
+<div data-person="Bea">
+    <div class="bar"><span>Bea</span><i style="--fill:57.5%"></i>115%</div></div>
+<div data-person="Eli">
+    <div class="bar"><span>Eli</span><i style="--fill:47.5%"></i>95%</div></div>
+<div data-person="Iris">
+    <div class="bar"><span>Iris</span><i style="--fill:40%"></i>80%</div></div>
+<div data-person="Jules">
+    <div class="bar"><span>Jules</span><i style="--fill:50%"></i>100%</div></div>
+<div data-person="Luca">
+    <div class="bar"><span>Luca</span><i style="--fill:35%"></i>70%</div></div>
+<div data-person="Noa">
+    <div class="bar"><span>Noa</span><i style="--fill:52.5%"></i>105%</div></div></div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>B</strong><h3>Alphabetical</h3><p>Scan names from A to Z. The order differs from the room and long lists still need scrolling.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="line"><b>People · 12</b><svg aria-hidden="true"><use href="#i-up"/></svg></div><div class="indent roster" tabindex="0" role="region" aria-label="Individual levels"><div data-person="Amir">
+    <div class="bar"><span>Amir</span><i style="--fill:47.5%"></i>95%</div></div>
+<div data-person="Ana">
+    <div class="bar"><span>Ana</span><i style="--fill:60%"></i>120%</div></div>
+<div data-person="Bea">
+    <div class="bar"><span>Bea</span><i style="--fill:57.5%"></i>115%</div></div>
+<div data-person="Eli">
+    <div class="bar"><span>Eli</span><i style="--fill:47.5%"></i>95%</div></div>
+<div data-person="Iris">
+    <div class="bar"><span>Iris</span><i style="--fill:40%"></i>80%</div></div>
+<div data-person="Jules">
+    <div class="bar"><span>Jules</span><i style="--fill:50%"></i>100%</div></div>
+<div data-person="Luca">
+    <div class="bar"><span>Luca</span><i style="--fill:35%"></i>70%</div></div>
+<div data-person="Maya">
+    <div class="bar"><span>Maya</span><i style="--fill:45%"></i>90%</div></div>
+<div data-person="Noa">
+    <div class="bar"><span>Noa</span><i style="--fill:52.5%"></i>105%</div></div>
+<div data-person="Noor">
+    <div class="bar"><span>Noor <span class="talking" aria-label="Speaking"><svg aria-hidden="true"><use href="#i-vol"/></svg></span></span><i style="--fill:37.5%"></i>75%</div></div>
+<div data-person="Sam">
+    <div class="bar"><span>Sam</span><i style="--fill:50%"></i>100%</div></div>
+<div data-person="Theo">
+    <div class="bar"><span>Theo</span><i style="--fill:42.5%"></i>85%</div></div></div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>C</strong><em>Recommended</em><h3>Alphabetical with search</h3><p>Add search from eight people. Faster for long lists, but the phone keyboard takes space.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="line"><b>People · 12</b><svg aria-hidden="true"><use href="#i-up"/></svg></div><input id="find-person" type="search" aria-label="Find a person" placeholder="Find a person" value="No"><div class="indent roster" tabindex="0" role="region" aria-label="Individual levels"><div data-person="Amir">
+    <div class="bar"><span>Amir</span><i style="--fill:47.5%"></i>95%</div></div>
+<div data-person="Ana">
+    <div class="bar"><span>Ana</span><i style="--fill:60%"></i>120%</div></div>
+<div data-person="Bea">
+    <div class="bar"><span>Bea</span><i style="--fill:57.5%"></i>115%</div></div>
+<div data-person="Eli">
+    <div class="bar"><span>Eli</span><i style="--fill:47.5%"></i>95%</div></div>
+<div data-person="Iris">
+    <div class="bar"><span>Iris</span><i style="--fill:40%"></i>80%</div></div>
+<div data-person="Jules">
+    <div class="bar"><span>Jules</span><i style="--fill:50%"></i>100%</div></div>
+<div data-person="Luca">
+    <div class="bar"><span>Luca</span><i style="--fill:35%"></i>70%</div></div>
+<div data-person="Maya">
+    <div class="bar"><span>Maya</span><i style="--fill:45%"></i>90%</div></div>
+<div data-person="Noa">
+    <div class="bar"><span>Noa</span><i style="--fill:52.5%"></i>105%</div></div>
+<div data-person="Noor">
+    <div class="bar"><span>Noor <span class="talking" aria-label="Speaking"><svg aria-hidden="true"><use href="#i-vol"/></svg></span></span><i style="--fill:37.5%"></i>75%</div></div>
+<div data-person="Sam">
+    <div class="bar"><span>Sam</span><i style="--fill:50%"></i>100%</div></div>
+<div data-person="Theo">
+    <div class="bar"><span>Theo</span><i style="--fill:42.5%"></i>85%</div></div><small id="empty" hidden>No matches</small></div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+</section>
+<section id="W152" hidden><h2>W152 · How should you return a stream to the default?</h2><p class="note">Ana’s stream is saved at 80%. Using the default switches to 60% now and follows future changes in Settings.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>The video slider saves a level for Ana. Matching the default number still saves a separate level.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Ana · Live<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Game audio on</b><svg aria-hidden="true"><use href="#i-vol"/></svg></div>
+    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div></div></div></div></article>
+</details><article><aside><strong>A</strong><em>Recommended</em><h3>Use default · 60%</h3><p>One tap clears Ana’s saved level. The button shows what you’ll hear and disappears once the default applies.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="line"><b>Ana’s stream</b><span class="btn lit">Use default · 60%</span></div>
+    <div class="bar"><span>Volume</span><i style="--fill:80%"></i>80%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>B</strong><h3>More menu</h3><p>Keep the row compact. You need to open the menu to see the default and tap again to use it.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="line"><b>Ana’s stream</b><span class="btn lit">•••</span></div>
+    <div class="bar"><span>Volume</span><i style="--fill:80%"></i>80%</div><div class="menu"><svg aria-hidden="true"><use href="#i-vol"/></svg> Use default · 60%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>C</strong><h3>Use default switch</h3><p>Always see whether Ana follows the default. The switch stays in the mixer even after you reset.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="line"><b>Ana’s stream</b><span class="group">Use default <span class="sw " role="img" aria-label="Off"></span></span></div>
+    <div class="bar"><span>Volume</span><i style="--fill:80%"></i>80%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+</section>
+<section id="W153" hidden><h2>W153 · Where should you adjust how much speech lowers a stream?</h2><p class="note">“A little” lowers the stream by 40% during speech in a call. “A lot” lowers it by 75%. Other apps stay untouched.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>Voice &amp; audio has three levels. The default is Off.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Voice &amp; audio<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Lower stream audio while people talk</b><div class="seg2"><label><input disabled type="radio" ><span>Off</span></label><label><input disabled type="radio" checked><span>A little</span></label><label><input disabled type="radio" ><span>A lot</span></label></div></div></div></div></div></article>
+</details><article><aside><strong>A</strong><h3>Settings only</h3><p>Keep Output focused on levels. Changing the amount takes a trip to Voice &amp; audio.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Playing at 48% while people talk</small>
+    <div class="bar"><span>Notifications</span><i style="--fill:70%"></i>70%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>B</strong><em>Recommended</em><h3>Expand in Output</h3><p>Tap the current setting to pick a strength here. The extra controls fold away afterward.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Playing at 48% while people talk</small>
+    <div class="line"><b>Lower stream audio</b><span class="btn lit">A little <svg aria-hidden="true"><use href="#i-up"/></svg></span></div>
+    <div class="line"><b>While people talk</b><div class="seg2"><label><input disabled type="radio" ><span>Off</span></label><label><input disabled type="radio" checked><span>A little</span></label><label><input disabled type="radio" ><span>A lot</span></label></div></div>
+    <div class="bar"><span>Notifications</span><i style="--fill:70%"></i>70%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>C</strong><h3>Quick switch</h3><p>Turn lowering on or off in one tap. Use Settings to change the amount. First use starts at A little.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><small class="status">Playing at 48% while people talk</small>
+    <div class="line"><b>Lower stream audio<small>A little · While people talk</small></b><span class="sw on" role="img" aria-label="On"></span></div>
     <div class="bar"><span>Notifications</span><i style="--fill:70%"></i>70%</div>
     <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
 </section>
@@ -338,8 +497,22 @@ speech.onclick = () => {
   speech.setAttribute('aria-pressed',String(!muted));
   speech.textContent = muted ? 'Noor quiet' : 'Noor speaking';
 };
+const search = document.querySelector('#find-person');
+function filterPeople() {
+  const list = search.nextElementSibling;
+  const query = search.value.trim().toLowerCase();
+  let matches = 0;
+  for (const person of list.querySelectorAll('[data-person]')) {
+    person.hidden = !person.dataset.person.toLowerCase().includes(query);
+    if (!person.hidden) matches++;
+  }
+  document.querySelector('#empty').hidden = matches > 0;
+  list.scrollTop = 0;
+}
+search.oninput = filterPeople;
+filterPeople();
 function show(number) {
-  const first = number < 148 ? 145 : 148;
+  const first = 145 + 3 * Math.floor((number - 145) / 3);
   if (round) round.value = String(first);
   for (const button of main.querySelectorAll('[data-show]')) button.hidden = button.dataset.show < first || button.dataset.show >= first + 3;
   for (const section of main.querySelectorAll('section')) section.hidden = section.id !== 'W' + number;
@@ -352,7 +525,7 @@ function layout(device) {
 for (const button of main.querySelectorAll('[data-show]')) button.onclick = () => show(button.dataset.show);
 for (const button of main.querySelectorAll('[data-device]')) button.onclick = () => layout(button.dataset.device);
 function fromLink() {
-  show(/^#W(14[5-9]|150)$/.test(location.hash) ? location.hash.slice(2) : 145);
+  show(/^#W(14[5-9]|15[0-3])$/.test(location.hash) ? location.hash.slice(2) : 145);
 }
 addEventListener('hashchange', fromLink);
 fromLink();

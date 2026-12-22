@@ -534,13 +534,19 @@ W121–W144 are the selected designs for 2.1. The [interactive examples](quickfi
 
 ### 2.2 · Voice and personal mixer
 
-[Compare W145–W147](quickfire/voice.html) and [the open mixer choices W148–W150](quickfire/voice.html#W148) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
+Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](quickfire/voice.html#W148) and [the open mixer choices W151–W153](quickfire/voice.html#W151) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
 
 **W145 · Option A · Selected 22 December 2026.** Group noise suppression, echo cancellation and automatic gain control in Voice & audio. Keep each independently adjustable. Preserve existing settings and saved headset setups.
 
 **W146 · Option B · Selected 22 December 2026.** Let the user record one five-second mic test explicitly and replay the same take with and without processing. Match playback loudness and require Play. Keep the sample in memory on this device, discard it on close and never send it to the call or server. Follow W138 when already speaking and stay muted afterward. Only label a signal original if the capture path supplies unprocessed audio.
 
 **W147 · Option A · Selected 22 December 2026.** Open the personal mixer from Output via the desktop headphone arrow or the phone gear. Keep volume available even when the browser controls output selection. Only local listening levels change. The stream’s game sound is one source. Keep outgoing audio and Windows volume changes for other apps separate.
+
+**W148 · Option A · Selected 22 December 2026.** Keep default stream volume in Settings. Output names and adjusts only the stream you hear, in sync with its on-picture control. Use the default when the streamer has no saved level. When no stream is audible, show “No stream audio” and keep the default in Settings.
+
+**W149 · Option A · Selected 22 December 2026.** Expand People inline below the overall Voice slider. Keep Voice visible and scroll long lists inside Output. Individual levels use the same 0–200% values as profiles and context menus, applied relative to Voice at 0–100%. Changing a person’s voice leaves their stream volume alone.
+
+**W150 · Option B · Selected 22 December 2026.** When speech temporarily lowers stream audio, leave the slider and its reading at the saved level. Show the effective level beneath it, for example “Playing at 48%” for an 80% level lowered by 40%. Reserve that line when lowering is enabled so the controls stay still. Keep this feedback separate from the Windows option to lower other apps.
 
 ### Reading and sending decisions
 
