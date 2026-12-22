@@ -534,7 +534,7 @@ W121–W144 are the selected designs for 2.1. The [interactive examples](quickfi
 
 ### 2.2 · Voice and personal mixer
 
-Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](quickfire/voice.html#W148), [mixer controls](quickfire/voice.html#W151) and [the open mic test choices W154–W156](quickfire/voice.html#W154) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
+Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](quickfire/voice.html#W148), [mixer controls](quickfire/voice.html#W151), [private mic tests](quickfire/voice.html#W154) and [the open mic recovery choices W157–W159](quickfire/voice.html#W157) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
 
 **W145 · Option A · Selected 22 December 2026.** Group noise suppression, echo cancellation and automatic gain control in Voice & audio. Keep each independently adjustable. Preserve existing settings and saved headset setups.
 
@@ -553,6 +553,12 @@ Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](
 **W152 · Option A · Selected 22 December 2026.** When the audible streamer has a saved level, show “Use default · 60%” beside the stream using the actual current default. Keep the action even if the two values happen to match. One tap removes the override, updates playback and both sliders, and follows future changes to the default. Return focus to the slider if the button had focus.
 
 **W153 · Option B · Selected 22 December 2026.** Show the current choice beside “Lower stream audio” in Output. Expand it to choose Off, A little (40% reduction) or A lot (75% reduction). Use the same setting as Voice & audio and fold the choices away after selection. W150 shows the temporary playback level during speech in a call.
+
+**W154 · Option A · Selected 22 December 2026.** Start with the live mic meter. Only “Record 5 seconds” starts the private recording. Explain that it stays on this device and is discarded on close. Follow W138 and W146 for an active call, including on failure or cancellation.
+
+**W155 · Option A · Selected 22 December 2026.** If the device or browser has already applied processing, state which effects are common to both versions when known. Compare “Without Strong” and “With Strong” on the same take only if Noise can actually run and isolate Strong. Otherwise keep the live meter only. Never describe a processed signal as original.
+
+**W156 · Option B · Selected 22 December 2026.** Require Play. Let the listener switch between time-aligned, loudness-matched versions of the same take at the current playback position. Keep the selected version visible and accessible. Switching while stopped never starts playback.
 
 Before adding W146 playback, check that Check devices, Settings and the in-call controls all stop transmission before private testing and leave the caller muted on every exit. Verify from a second client. Check the actual capture and processing path before labelling a comparison, including when Strong falls back.
 

@@ -114,6 +114,24 @@ nav button[hidden]{display:none}
 .replay .meter{margin-top:5px}
 @container(max-width:370px){.replay button.btn{padding-inline:7px}.replay .group{gap:4px}}
 
+.recovery .warning{margin:6px 0 8px;padding:8px 10px;background:var(--amber-soft);border-left:2px solid var(--amber);border-radius:var(--r-sm);color:var(--amber)}
+.recovery .warning small{color:var(--txt);margin-top:3px}
+.soft .meter{height:30px}
+.soft .meter i{max-height:7px;transform:scaleY(.65);background:var(--amber)}
+.soft .meter i:nth-child(3n){max-height:3px}
+.level.low i{width:7%;background:var(--amber)}
+.level.low:after{left:10%}
+.level.hot i{width:96%;background:var(--amber)}
+.level.hot:after{left:98%}
+.level.adjusted i{width:var(--sample);background:var(--green)}
+.level.adjusted:after{left:var(--sample)}
+.recovery button.btn{min-height:var(--ctl-h)}
+.phone .recovery button.btn{min-height:44px}
+.recovery button.btn:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+#manual{padding-bottom:10px}
+#manual input{width:100%;margin:0;accent-color:var(--amber);height:34px}
+.phone #manual input{height:44px}
+
 /* The settings editor's segmented control, scoped to synthetic frames. */
 .demo .seg2 {
   display: flex;
@@ -187,7 +205,7 @@ nav button[hidden]{display:none}
 </svg>
 <main>
 <nav aria-label="Compare designs">
-<select id="round" aria-label="Round"><option value="145">W145–147</option><option value="148">W148–150</option><option value="151">W151–153</option><option value="154">W154–156</option></select>
+<select id="round" aria-label="Round"><option value="145">W145–147</option><option value="148">W148–150</option><option value="151">W151–153</option><option value="154">W154–156</option><option value="157">W157–159</option></select>
 <button data-show="145">Mic cleanup</button>
 <button data-show="146">Mic test</button>
 <button data-show="147">Mixer</button>
@@ -200,6 +218,9 @@ nav button[hidden]{display:none}
 <button data-show="154">Start</button>
 <button data-show="155">Limits</button>
 <button data-show="156">Replay</button>
+<button data-show="157">Quiet</button>
+<button data-show="158">Loud</button>
+<button data-show="159">Lost mic</button>
 <button data-device="win">Windows</button>
 <button data-device="phone">Phone</button>
 </nav>
@@ -506,7 +527,7 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>USB headset</b><span class="btn ">Stop test</span></div><div class="level" aria-label="Good input level"><i></i></div>
     <div class="line"><b><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</b>Good level</div></div></div></div></article>
-</details><article><aside><strong>A</strong><em>Recommended</em><h3>Meter first</h3><p>Mute &amp; test opens the meter. Check the signal before tapping Record. One extra tap for a clip.</p></aside>
+</details><article><aside><strong>A</strong><em>Selected</em><h3>Meter first</h3><p>Mute &amp; test opens the meter. Check the signal before tapping Record. One extra tap for a clip.</p></aside>
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>USB headset</b><span class="btn ">Stop test</span></div><div class="level" aria-label="Good input level"><i></i></div>
     <div class="line"><b><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</b><span class="btn lit">Record 5 seconds</span></div><small class="privacy">Only on this device · Deleted on close</small></div></div></div></article>
@@ -525,7 +546,7 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>USB headset</b><span class="btn ">Stop test</span></div><div class="level" aria-label="Good input level"><i></i></div>
     <div class="line"><b><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</b>Good level</div></div></div></div></article>
-</details><article><aside><strong>A</strong><em>Recommended</em><h3>Compare Strong only</h3><p>Hear the exact effect Noise can isolate. If Strong is unavailable, keep the meter only.</p></aside>
+</details><article><aside><strong>A</strong><em>Selected</em><h3>Compare Strong only</h3><p>Hear the exact effect Noise can isolate. If Strong is unavailable, keep the meter only.</p></aside>
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><small class="privacy">Your device already applied echo cancellation.</small><div class="meter" aria-hidden="true"><i class="" style="height:4px"></i><i class="" style="height:9px"></i><i class="" style="height:8px"></i><i class="" style="height:24px"></i><i class="" style="height:29px"></i><i class="" style="height:10px"></i><i class="" style="height:24px"></i><i class="" style="height:33px"></i><i class="" style="height:20px"></i><i class="" style="height:9px"></i><i class="" style="height:16px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:11px"></i><i class="" style="height:22px"></i><i class="" style="height:19px"></i><i class="" style="height:11px"></i><i class="" style="height:32px"></i><i class="" style="height:31px"></i><i class="" style="height:9px"></i><i class="" style="height:20px"></i><i class="" style="height:22px"></i><i class="" style="height:10px"></i><i class="" style="height:5px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:7px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:34px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:13px"></i><i class="idle" style="height:29px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:6px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:28px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:33px"></i><i class="idle" style="height:18px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:4px"></i><i class="idle" style="height:12px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:17px"></i><i class="idle" style="height:14px"></i></div>
     <div class="line"><b><div class="seg2"><label><input disabled type="radio" ><span>Without Strong</span></label><label><input disabled type="radio" checked><span>With Strong</span></label></div></b><span class="btn lit"><svg aria-hidden="true"><use href="#i-play"/></svg> Play</span></div></div></div></div></article>
@@ -546,7 +567,7 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="replay" data-mode="restart"><div class="meter" aria-hidden="true"><i class="idle" style="height:4px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:24px"></i><i class="idle" style="height:29px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:24px"></i><i class="idle" style="height:33px"></i><i class="idle" style="height:20px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:11px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:19px"></i><i class="idle" style="height:11px"></i><i class="idle" style="height:32px"></i><i class="idle" style="height:31px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:20px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:7px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:34px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:13px"></i><i class="idle" style="height:29px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:6px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:28px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:33px"></i><i class="idle" style="height:18px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:4px"></i><i class="idle" style="height:12px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:17px"></i><i class="idle" style="height:14px"></i></div>
     <div class="line"><button class="btn" data-play="off"><svg aria-hidden="true"><use href="#i-play"/></svg>Without Strong</button><button class="btn" data-play="on"><svg aria-hidden="true"><use href="#i-play"/></svg>With Strong</button></div><div class="timer"><span>Ready</span><span>0:00 / 0:05</span></div></div></div></div></div></article>
-<article><aside><strong>B</strong><em>Recommended</em><h3>Switch while listening</h3><p>Press Play, then switch without losing your place. Best for hearing what changes behind your voice.</p></aside>
+<article><aside><strong>B</strong><em>Selected</em><h3>Switch while listening</h3><p>Press Play, then switch without losing your place. Best for hearing what changes behind your voice.</p></aside>
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="replay" data-mode="switch"><div class="meter" aria-hidden="true"><i class="idle" style="height:4px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:24px"></i><i class="idle" style="height:29px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:24px"></i><i class="idle" style="height:33px"></i><i class="idle" style="height:20px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:11px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:19px"></i><i class="idle" style="height:11px"></i><i class="idle" style="height:32px"></i><i class="idle" style="height:31px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:20px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:7px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:34px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:13px"></i><i class="idle" style="height:29px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:6px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:28px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:33px"></i><i class="idle" style="height:18px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:4px"></i><i class="idle" style="height:12px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:17px"></i><i class="idle" style="height:14px"></i></div>
     <div class="line"><div class="group"><button class="btn" data-mix="off" aria-pressed="false">Without Strong</button><button class="btn lit" data-mix="on" aria-pressed="true">With Strong</button></div><button class="btn" data-play="on"><svg aria-hidden="true"><use href="#i-play"/></svg>Play</button></div><div class="timer"><span>Ready</span><span>0:00 / 0:05</span></div></div></div></div></div></article>
@@ -554,6 +575,59 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="replay" data-mode="both"><div class="meter" aria-hidden="true"><i class="idle" style="height:4px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:24px"></i><i class="idle" style="height:29px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:24px"></i><i class="idle" style="height:33px"></i><i class="idle" style="height:20px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:11px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:19px"></i><i class="idle" style="height:11px"></i><i class="idle" style="height:32px"></i><i class="idle" style="height:31px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:20px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:7px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:34px"></i><i class="idle" style="height:22px"></i><i class="idle" style="height:13px"></i><i class="idle" style="height:29px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:6px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:5px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:9px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:28px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:26px"></i><i class="idle" style="height:33px"></i><i class="idle" style="height:18px"></i><i class="idle" style="height:10px"></i><i class="idle" style="height:16px"></i><i class="idle" style="height:8px"></i><i class="idle" style="height:4px"></i><i class="idle" style="height:12px"></i><i class="idle" style="height:23px"></i><i class="idle" style="height:17px"></i><i class="idle" style="height:14px"></i></div>
     <div class="line"><b>Without → With Strong</b><button class="btn" data-play="off"><svg aria-hidden="true"><use href="#i-play"/></svg>Play both</button></div><div class="timer"><span>Ready</span><span>0:00 / 0:10</span></div></div></div></div></div></article>
+</section>
+<section id="W157" hidden><h2>W157 · What if your five-second recording is very quiet?</h2><p class="note">A faint signal came through. You stay muted. Nothing plays or records again automatically.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>The live meter reports a quiet signal. There is no recording to replay.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level low" aria-label="Quiet input level"><i></i></div>
+    <div class="line"><b>Quiet · Speak to test</b><span class="btn ">Stop</span></div></div></div></div></div></article>
+</details><article><aside><strong>A</strong><em>Recommended</em><h3>Play or record again</h3><p>Give both actions equal weight. Keep the warning visible while you listen, even if the sound is faint on purpose.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>Very quiet recording</b><small>Try speaking closer to the mic.</small></div><div class="soft"><div class="meter" aria-hidden="true"><i class="" style="height:4px"></i><i class="" style="height:9px"></i><i class="" style="height:8px"></i><i class="" style="height:24px"></i><i class="" style="height:29px"></i><i class="" style="height:10px"></i><i class="" style="height:24px"></i><i class="" style="height:33px"></i><i class="" style="height:20px"></i><i class="" style="height:9px"></i><i class="" style="height:16px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:11px"></i><i class="" style="height:22px"></i><i class="" style="height:19px"></i><i class="" style="height:11px"></i><i class="" style="height:32px"></i><i class="" style="height:31px"></i><i class="" style="height:9px"></i><i class="" style="height:20px"></i><i class="" style="height:22px"></i><i class="" style="height:10px"></i><i class="" style="height:5px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:7px"></i><i class="" style="height:22px"></i><i class="" style="height:34px"></i><i class="" style="height:22px"></i><i class="" style="height:13px"></i><i class="" style="height:29px"></i><i class="" style="height:23px"></i><i class="" style="height:6px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:9px"></i><i class="" style="height:9px"></i><i class="" style="height:26px"></i><i class="" style="height:28px"></i><i class="" style="height:8px"></i><i class="" style="height:26px"></i><i class="" style="height:33px"></i><i class="" style="height:18px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:8px"></i><i class="" style="height:4px"></i><i class="" style="height:12px"></i><i class="" style="height:23px"></i><i class="" style="height:17px"></i><i class="" style="height:14px"></i></div></div>
+    <div class="line"><b><div class="seg2"><label><input disabled type="radio" ><span>Without Strong</span></label><label><input disabled type="radio" checked><span>With Strong</span></label></div></b><small>0:05</small></div>
+    <div class="line"><b><span class="btn "><svg aria-hidden="true"><use href="#i-play"/></svg> Play</span></b><span class="btn ">Record again</span></div></div></div></div></div></article>
+<article><aside><strong>B</strong><h3>Suggest a retake</h3><p>Highlight Record again and keep Play available. Quicker to spot the fix, but a quiet take may still be useful.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>Very quiet recording</b><small>Try speaking closer to the mic.</small></div><div class="soft"><div class="meter" aria-hidden="true"><i class="" style="height:4px"></i><i class="" style="height:9px"></i><i class="" style="height:8px"></i><i class="" style="height:24px"></i><i class="" style="height:29px"></i><i class="" style="height:10px"></i><i class="" style="height:24px"></i><i class="" style="height:33px"></i><i class="" style="height:20px"></i><i class="" style="height:9px"></i><i class="" style="height:16px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:11px"></i><i class="" style="height:22px"></i><i class="" style="height:19px"></i><i class="" style="height:11px"></i><i class="" style="height:32px"></i><i class="" style="height:31px"></i><i class="" style="height:9px"></i><i class="" style="height:20px"></i><i class="" style="height:22px"></i><i class="" style="height:10px"></i><i class="" style="height:5px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:7px"></i><i class="" style="height:22px"></i><i class="" style="height:34px"></i><i class="" style="height:22px"></i><i class="" style="height:13px"></i><i class="" style="height:29px"></i><i class="" style="height:23px"></i><i class="" style="height:6px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:9px"></i><i class="" style="height:9px"></i><i class="" style="height:26px"></i><i class="" style="height:28px"></i><i class="" style="height:8px"></i><i class="" style="height:26px"></i><i class="" style="height:33px"></i><i class="" style="height:18px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:8px"></i><i class="" style="height:4px"></i><i class="" style="height:12px"></i><i class="" style="height:23px"></i><i class="" style="height:17px"></i><i class="" style="height:14px"></i></div></div>
+    <div class="line"><b><div class="seg2"><label><input disabled type="radio" ><span>Without Strong</span></label><label><input disabled type="radio" checked><span>With Strong</span></label></div></b><small>0:05</small></div>
+    <div class="line"><b><span class="btn "><svg aria-hidden="true"><use href="#i-play"/></svg> Play</span></b><span class="btn lit">Record again</span></div></div></div></div></div></article>
+<article><aside><strong>C</strong><h3>Discard the take</h3><p>Return to the meter and offer a fresh recording. You lose the chance to hear what the mic picked up.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>Quiet recording discarded</b><small>Move closer and check the meter.</small></div><div class="level low"><i></i></div>
+    <div class="line"><b>Live level</b><span class="btn lit">Record 5 seconds</span></div></div></div></div></div></article>
+</section>
+<section id="W158" hidden><h2>W158 · What should Noise offer when the live meter stays loud?</h2><p class="note">The input level is high. That alone doesn’t tell us whether the mic is distorting. Try the controls in B and C.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>The existing meter suggests lowering microphone gain.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level hot"><i></i></div>
+    <div class="line"><b>Loud · Lower microphone gain</b><span class="btn ">Stop</span></div></div></div></div></div></article>
+</details><article><aside><strong>A</strong><h3>Warning only</h3><p>Keeps the test compact. To change the volume you need to find the control in Settings.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level hot"><i></i></div><div class="warning"><b>High mic level</b><small>Lower the volume or move back from the mic.</small></div>
+    <div class="line"><b>Mic volume · 140%</b><span class="btn ">Stop test</span></div></div></div></div></div></article>
+<article><aside><strong>B</strong><em>Recommended</em><h3>Adjust here</h3><p>Open the mic volume slider beside the test. You choose how far to lower it while watching the meter.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level hot"><i></i></div><div class="warning"><b>High mic level</b><small>Lower the volume or move back from the mic.</small></div>
+    <div class="line"><b>Mic volume · <span id="manual-value">140%</span></b><button class="btn lit" id="adjust" aria-expanded="false" aria-controls="manual">Adjust level</button></div><div id="manual" hidden><input type="range" min="0" max="200" value="140" step="5" aria-label="Simulated mic volume"><small>Test preview · 0–200%</small></div></div></div></div></div></article>
+<article><aside><strong>C</strong><h3>Try a lower level</h3><p>One tap tests a lower volume. Undo restores the previous level. The change lasts only for this test.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level hot"><i></i></div><div id="temporary"><div class="warning"><b>High mic level</b><small>Lower the volume or move back from the mic.</small></div>
+    <div class="line"><b>Mic volume · <span id="temp-value">140%</span></b><button class="btn lit" id="reduce">Try 100%</button></div></div></div></div></div></div></article>
+</section>
+<section id="W159" hidden><h2>W159 · What if your headset disconnects while recording?</h2><p class="note">The partial take is discarded. A new test starts only when you ask. Your call stays muted and your defaults stay unchanged.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>The tester stops and offers Retry.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>The microphone disconnected.</b><small>Test stopped.</small></div>
+    <div class="line"><b>USB headset</b><span class="btn ">Retry</span></div></div></div></div></div></article>
+</details><article><aside><strong>A</strong><h3>Wait for the headset</h3><p>Offer Retry when the original headset returns. You have to leave the test to select another mic.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>USB headset disconnected</b><small>Recording discarded. You’re still muted in Lounge.</small></div>
+    <div class="line"><b>Waiting for USB headset…</b><span class="btn ">Close</span></div></div></div></div></div></article>
+<article><aside><strong>B</strong><em>Recommended</em><h3>Offer the named mic</h3><p>Start a private meter test with the identified default mic in one tap, or pick another. Record remains a separate step.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>USB headset disconnected</b><small>Recording discarded. You’re still muted in Lounge.</small></div>
+    <div class="line"><b><span class="btn ">Choose input</span></b><span class="btn lit">Test with Desk mic</span></div></div></div></div></div></article>
+<article><aside><strong>C</strong><h3>Choose input first</h3><p>Open the picker and confirm the mic before tapping Test. More deliberate, with an extra step.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>USB headset disconnected</b><small>Recording discarded. You’re still muted in Lounge.</small></div>
+    <div class="line"><b>Microphone</b><span class="btn lit">Choose input <svg aria-hidden="true"><use href="#i-down"/></svg></span></div></div></div></div></div></article>
 </section>
 <p class="note">Synthetic previews · No microphone access or audio playback. Switch layouts above.</p>
 </main>
@@ -626,6 +700,36 @@ for (const panel of main.querySelectorAll('.replay')) {
     };
   };
 }
+// Illustrate an adjustment on a synthetic input. No device gain changes.
+const manual = document.querySelector('#manual');
+const adjust = document.querySelector('#adjust');
+const reduce = document.querySelector('#reduce');
+function sampleLevel(control, value) {
+  const panel = control.closest('.recovery');
+  const level = panel.querySelector('.level');
+  level.classList.toggle('adjusted',value < 130);
+  level.style.setProperty('--sample',Math.round(value * 0.68) + '%');
+  panel.querySelector('.warning b').textContent = value >= 130 ? 'High mic level' : 'Test level changed';
+  panel.querySelector('.warning small').textContent = value >= 130 ? 'Lower the volume or move back from the mic.' : 'Speak again to check the meter.';
+}
+adjust.onclick = () => {
+  manual.hidden = !manual.hidden;
+  adjust.setAttribute('aria-expanded', String(!manual.hidden));
+  adjust.textContent = manual.hidden ? 'Adjust level' : 'Done';
+  if (!manual.hidden) manual.querySelector('input').focus();
+};
+manual.querySelector('input').oninput = event => {
+  const value = Number(event.target.value);
+  document.querySelector('#manual-value').textContent = value + '%';
+  sampleLevel(manual, value);
+};
+reduce.onclick = () => {
+  const temporary = reduce.classList.toggle('trying');
+  const value = temporary ? 100 : 140;
+  reduce.textContent = temporary ? 'Undo' : 'Try 100%';
+  document.querySelector('#temp-value').textContent = value + '%';
+  sampleLevel(reduce, value);
+};
 function show(number) {
   if (endPreview) endPreview();
   const first = 145 + 3 * Math.floor((number - 145) / 3);
@@ -641,7 +745,7 @@ function layout(device) {
 for (const button of main.querySelectorAll('[data-show]')) button.onclick = () => show(button.dataset.show);
 for (const button of main.querySelectorAll('[data-device]')) button.onclick = () => layout(button.dataset.device);
 function fromLink() {
-  show(/^#W(14[5-9]|15[0-6])$/.test(location.hash) ? location.hash.slice(2) : 145);
+  show(/^#W(14[5-9]|15[0-9])$/.test(location.hash) ? location.hash.slice(2) : 145);
 }
 addEventListener('hashchange', fromLink);
 fromLink();
