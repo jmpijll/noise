@@ -6,7 +6,7 @@ Maximum performance, highest audio/video quality, and lowest possible latency �
 
 ## Noise 2.x release plan
 
-**2.1.0 is in public playtest. Next up is 2.2.0, with voice processing and a personal mixer.** [Compare the first three design choices](docs/design-system/quickfire/voice.html). Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
+**2.1.0 is in public playtest. Next up is 2.2.0, with voice processing and a personal mixer.** [Compare all 18 design choices](docs/design-system/quickfire/voice.html). Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
 
 ### 2.1.0 · Foundations
 
@@ -25,11 +25,19 @@ The [design spec](docs/design-system/README.md#21--settings-and-device-profiles)
 
 All 24 decisions are implemented. The checks above cover synthetic devices, Chromium clients exchanging generated audio over WebRTC and a simulated Windows bridge. The two open items need [hardware checks](docs/testing.md) for headset routing and game capture. Run the [review and release checks](#required-at-every-step) throughout.
 
+### 2.2.0 · Voice and personal mixer
+
+The [design spec](docs/design-system/README.md#22--voice-and-personal-mixer) records W145–W162. Implementation and product verification are pending.
+
+- [ ] **Mic processing (W145, W158, W160, W162).** Keep suppression, echo cancellation and automatic gain independent. Compare the processing paths on the same reference recordings. Verify peak protection in both the mic test and outgoing voice path, measuring latency and checking for distortion. Show feedback only for measured reduction. Verify that cancelling a volume preview leaves call gain unchanged.
+- [ ] **Private comparison (W146, W154–W157, W159).** Verify from a second client that the meter, recording and replay remain private and the call stays muted across all entry points. Check five-second capture, aligned playback, processing fallback, quiet takes, device loss and disposal on close. Test actual headsets as well as simulated inputs.
+- [ ] **Personal mixer (W147–W153, W161).** Exercise Output on desktop and phone, including the seven-to-eight person search boundary, per-person voice levels, switching between two streams, clearing a saved stream level, speech lowering and restoring muted notification sounds. Confirm that local adjustments leave outgoing audio alone.
+
 ### Planned minors
 
 | Release | First feature | Second feature |
 | --- | --- | --- |
-| 2.2 · Voice | Compare local suppression, echo cancellation, gain and clipping protection on the same recordings. | Bring participant, stream, game, notification and soundboard levels into a personal mixer with ducking. |
+| 2.2 · Voice | Improve local mic processing and compare supported effects on one private recording. | Mix voices, the audible stream’s game sound, notifications and soundboard clips. Lower stream audio during speech. |
 | 2.3 · macOS | Ship a native Apple Silicon desktop client alongside Windows, with menu bar controls, notifications, shortcuts, protected credentials, packaging and updates. | Add native screen and app audio capture, hardware codecs and device handling. Verify permissions, game performance and recovery on real Macs. |
 | 2.4 · Cameras | Add camera calls with preview, device selection, mirroring, quality and explicit privacy controls. | Support grids, active speaker, pinned people and cameras alongside game streams. |
 | 2.5 · Streaming | Position, resize and style webcam overlays. Let viewers move or hide a camera independently of game video. | Remember per-game capture and audio choices, follow supported launcher transitions and start sharing with a deliberate shortcut. |

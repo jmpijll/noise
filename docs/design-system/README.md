@@ -534,7 +534,7 @@ W121–W144 are the selected designs for 2.1. The [interactive examples](quickfi
 
 ### 2.2 · Voice and personal mixer
 
-Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](quickfire/voice.html#W148), [mixer controls](quickfire/voice.html#W151), [private mic tests](quickfire/voice.html#W154), [mic recovery](quickfire/voice.html#W157) and [the open choices W160–W162](quickfire/voice.html#W160) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
+All 18 design choices are settled. Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](quickfire/voice.html#W148), [mixer controls](quickfire/voice.html#W151), [private mic tests](quickfire/voice.html#W154), [mic recovery](quickfire/voice.html#W157) and [saving levels, muted sounds and peak feedback](quickfire/voice.html#W160) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
 
 **W145 · Option A · Selected 22 December 2026.** Group noise suppression, echo cancellation and automatic gain control in Voice & audio. Keep each independently adjustable. Preserve existing settings and saved headset setups.
 
@@ -562,9 +562,15 @@ Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](
 
 **W157 · Option A · Selected 22 December 2026.** Keep a completed, very quiet five-second take available. Warn that the recording is quiet and give Play and Record again equal visual weight. Keep the warning visible during playback. Never play, discard or restart a quiet take solely on the strength of the meter reading.
 
-**W158 · Option B · Selected 22 December 2026.** When the live meter stays loud, offer “Adjust level” next to the warning. Open a Microphone volume slider beside the test. Keep the meter visible while adjusting, with the existing 0–200% range and 5% steps. A high level alone does not establish that the microphone is distorting.
+**W158 · Option B · Selected 22 December 2026.** When the live meter stays loud, offer “Adjust level” next to the warning. Open a Microphone volume slider beside the test. Keep the meter visible while adjusting, with the existing 0–200% range and 5% steps. Preview the level privately until W160’s explicit save. A high level alone does not establish that the microphone is distorting.
 
 **W159 · Option B · Selected 22 December 2026.** If the test mic disconnects during recording, discard the partial take and keep the call muted. Offer “Test with [named default mic]” and Choose input. Apply W127’s exact-device recheck and hide the shortcut if the mic cannot be identified. The shortcut starts only the private meter. Selecting a mic alone never starts capture. W154 still requires Record and W136 protects the saved defaults.
+
+**W160 · Option B · Selected 22 December 2026.** Changes inside the private test affect only its preview. Show the saved volume alongside “Use this level”. Only that action applies the preview to calls and saves the shared microphone volume on this device. Closing without applying leaves the previous level intact. Keep this separate from W129’s headset processing preferences and W136’s device defaults. Applying never unmutes a call.
+
+**W161 · Option B · Selected 22 December 2026.** When notification sounds are disabled, keep Notifications in Output. Show Off, the saved percentage and “Turn on”. One tap enables the existing local notification sounds setting at its saved level, including 0%. Keep Output and Settings in sync. Preserve individual cue preferences, channel mutes, desktop notifications, voice and soundboard levels.
+
+**W162 · Option B · Selected 22 December 2026.** Briefly show “Loud peak reduced” beneath the test meter only when the mic processor reports actual peak reduction. Keep the meter and saved level steady. Coalesce repeated events. Omit the status where reduction cannot be confirmed. Neither a high meter reading nor a playback limiter qualifies. Keep W158’s sustained high-level warning available.
 
 Apply W126 to private playback when the output disconnects. Pause where Noise controls routing. Never switch to speakers automatically. Keep the completed take in memory until close, and require Play to resume. Explain system-controlled routing where applicable.
 

@@ -52,6 +52,21 @@ test('the library loads the client stylesheets in production order', () => {
   assert.deepEqual(sheets(read('../../docs/design-system/index.html')), app);
 });
 
+test('all 18 voice trials retain three options and match the 2.2 design record', () => {
+  const spec = read('../../docs/design-system/README.md');
+  const page = read('../../docs/design-system/quickfire/voice.html');
+  for (let n = 145; n <= 162; n++) {
+    const id = 'W' + n;
+    const decision = spec.match(new RegExp('^\\*\\*' + id + ' · Option ([ABC]) · Selected', 'm'));
+    assert.ok(decision, id + ' is missing from the design record');
+    const trial = page.split('<section id="' + id + '"')[1]?.split('</section>')[0];
+    assert.ok(trial, id + ' has no comparison');
+    const options = [...trial.matchAll(/<strong>([ABC])<\/strong>(<em>Selected<\/em>)?/g)];
+    assert.deepEqual(options.map(match => match[1]), ['A', 'B', 'C'], id);
+    assert.deepEqual(options.filter(match => match[2]).map(match => match[1]), [decision[1]], id);
+  }
+});
+
 test('shared examples and quickfire comparisons ship with the design system', () => {
   const library = new URL('../../docs/design-system/', client);
   const html = readFileSync(new URL('index.html', library), 'utf8');
