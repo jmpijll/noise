@@ -534,7 +534,7 @@ W121–W144 are the selected designs for 2.1. The [interactive examples](quickfi
 
 ### 2.2 · Voice and personal mixer
 
-Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](quickfire/voice.html#W148), [mixer controls](quickfire/voice.html#W151), [private mic tests](quickfire/voice.html#W154) and [the open mic recovery choices W157–W159](quickfire/voice.html#W157) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
+Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](quickfire/voice.html#W148), [mixer controls](quickfire/voice.html#W151), [private mic tests](quickfire/voice.html#W154), [mic recovery](quickfire/voice.html#W157) and [the open choices W160–W162](quickfire/voice.html#W160) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
 
 **W145 · Option A · Selected 22 December 2026.** Group noise suppression, echo cancellation and automatic gain control in Voice & audio. Keep each independently adjustable. Preserve existing settings and saved headset setups.
 
@@ -559,6 +559,14 @@ Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](
 **W155 · Option A · Selected 22 December 2026.** If the device or browser has already applied processing, state which effects are common to both versions when known. Compare “Without Strong” and “With Strong” on the same take only if Noise can actually run and isolate Strong. Otherwise keep the live meter only. Never describe a processed signal as original.
 
 **W156 · Option B · Selected 22 December 2026.** Require Play. Let the listener switch between time-aligned, loudness-matched versions of the same take at the current playback position. Keep the selected version visible and accessible. Switching while stopped never starts playback.
+
+**W157 · Option A · Selected 22 December 2026.** Keep a completed, very quiet five-second take available. Warn that the recording is quiet and give Play and Record again equal visual weight. Keep the warning visible during playback. Never play, discard or restart a quiet take solely on the strength of the meter reading.
+
+**W158 · Option B · Selected 22 December 2026.** When the live meter stays loud, offer “Adjust level” next to the warning. Open a Microphone volume slider beside the test. Keep the meter visible while adjusting, with the existing 0–200% range and 5% steps. A high level alone does not establish that the microphone is distorting.
+
+**W159 · Option B · Selected 22 December 2026.** If the test mic disconnects during recording, discard the partial take and keep the call muted. Offer “Test with [named default mic]” and Choose input. Apply W127’s exact-device recheck and hide the shortcut if the mic cannot be identified. The shortcut starts only the private meter. Selecting a mic alone never starts capture. W154 still requires Record and W136 protects the saved defaults.
+
+Apply W126 to private playback when the output disconnects. Pause where Noise controls routing. Never switch to speakers automatically. Keep the completed take in memory until close, and require Play to resume. Explain system-controlled routing where applicable.
 
 Before adding W146 playback, check that Check devices, Settings and the in-call controls all stop transmission before private testing and leave the caller muted on every exit. Verify from a second client. Check the actual capture and processing path before labelling a comparison, including when Strong falls back.
 

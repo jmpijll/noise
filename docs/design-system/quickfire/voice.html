@@ -132,6 +132,13 @@ nav button[hidden]{display:none}
 #manual input{width:100%;margin:0;accent-color:var(--amber);height:34px}
 .phone #manual input{height:44px}
 
+#toggle-cues{min-height:var(--ctl-h)}
+.phone #toggle-cues{min-height:44px}
+#toggle-cues:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+.level.protected i{width:78%}
+.level.protected:after{left:91%}
+.protected-text{display:inline-flex;align-items:center;gap:6px;color:var(--amber)}
+
 /* The settings editor's segmented control, scoped to synthetic frames. */
 .demo .seg2 {
   display: flex;
@@ -205,7 +212,7 @@ nav button[hidden]{display:none}
 </svg>
 <main>
 <nav aria-label="Compare designs">
-<select id="round" aria-label="Round"><option value="145">W145–147</option><option value="148">W148–150</option><option value="151">W151–153</option><option value="154">W154–156</option><option value="157">W157–159</option></select>
+<select id="round" aria-label="Round"><option value="145">W145–147</option><option value="148">W148–150</option><option value="151">W151–153</option><option value="154">W154–156</option><option value="157">W157–159</option><option value="160">W160–162</option></select>
 <button data-show="145">Mic cleanup</button>
 <button data-show="146">Mic test</button>
 <button data-show="147">Mixer</button>
@@ -221,6 +228,9 @@ nav button[hidden]{display:none}
 <button data-show="157">Quiet</button>
 <button data-show="158">Loud</button>
 <button data-show="159">Lost mic</button>
+<button data-show="160">Save</button>
+<button data-show="161">Sounds</button>
+<button data-show="162">Peaks</button>
 <button data-device="win">Windows</button>
 <button data-device="phone">Phone</button>
 </nav>
@@ -580,7 +590,7 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level low" aria-label="Quiet input level"><i></i></div>
     <div class="line"><b>Quiet · Speak to test</b><span class="btn ">Stop</span></div></div></div></div></div></article>
-</details><article><aside><strong>A</strong><em>Recommended</em><h3>Play or record again</h3><p>Give both actions equal weight. Keep the warning visible while you listen, even if the sound is faint on purpose.</p></aside>
+</details><article><aside><strong>A</strong><em>Selected</em><h3>Play or record again</h3><p>Give both actions equal weight. Keep the warning visible while you listen, even if the sound is faint on purpose.</p></aside>
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>Very quiet recording</b><small>Try speaking closer to the mic.</small></div><div class="soft"><div class="meter" aria-hidden="true"><i class="" style="height:4px"></i><i class="" style="height:9px"></i><i class="" style="height:8px"></i><i class="" style="height:24px"></i><i class="" style="height:29px"></i><i class="" style="height:10px"></i><i class="" style="height:24px"></i><i class="" style="height:33px"></i><i class="" style="height:20px"></i><i class="" style="height:9px"></i><i class="" style="height:16px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:11px"></i><i class="" style="height:22px"></i><i class="" style="height:19px"></i><i class="" style="height:11px"></i><i class="" style="height:32px"></i><i class="" style="height:31px"></i><i class="" style="height:9px"></i><i class="" style="height:20px"></i><i class="" style="height:22px"></i><i class="" style="height:10px"></i><i class="" style="height:5px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:7px"></i><i class="" style="height:22px"></i><i class="" style="height:34px"></i><i class="" style="height:22px"></i><i class="" style="height:13px"></i><i class="" style="height:29px"></i><i class="" style="height:23px"></i><i class="" style="height:6px"></i><i class="" style="height:9px"></i><i class="" style="height:5px"></i><i class="" style="height:9px"></i><i class="" style="height:9px"></i><i class="" style="height:26px"></i><i class="" style="height:28px"></i><i class="" style="height:8px"></i><i class="" style="height:26px"></i><i class="" style="height:33px"></i><i class="" style="height:18px"></i><i class="" style="height:10px"></i><i class="" style="height:16px"></i><i class="" style="height:8px"></i><i class="" style="height:4px"></i><i class="" style="height:12px"></i><i class="" style="height:23px"></i><i class="" style="height:17px"></i><i class="" style="height:14px"></i></div></div>
     <div class="line"><b><div class="seg2"><label><input disabled type="radio" ><span>Without Strong</span></label><label><input disabled type="radio" checked><span>With Strong</span></label></div></b><small>0:05</small></div>
@@ -603,7 +613,7 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level hot"><i></i></div><div class="warning"><b>High mic level</b><small>Lower the volume or move back from the mic.</small></div>
     <div class="line"><b>Mic volume · 140%</b><span class="btn ">Stop test</span></div></div></div></div></div></article>
-<article><aside><strong>B</strong><em>Recommended</em><h3>Adjust here</h3><p>Open the mic volume slider beside the test. You choose how far to lower it while watching the meter.</p></aside>
+<article><aside><strong>B</strong><em>Selected</em><h3>Adjust here</h3><p>Open the mic volume slider beside the test. You choose how far to lower it while watching the meter.</p></aside>
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level hot"><i></i></div><div class="warning"><b>High mic level</b><small>Lower the volume or move back from the mic.</small></div>
     <div class="line"><b>Mic volume · <span id="manual-value">140%</span></b><button class="btn lit" id="adjust" aria-expanded="false" aria-controls="manual">Adjust level</button></div><div id="manual" hidden><input type="range" min="0" max="200" value="140" step="5" aria-label="Simulated mic volume"><small>Test preview · 0–200%</small></div></div></div></div></div></article>
@@ -620,7 +630,7 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>USB headset disconnected</b><small>Recording discarded. You’re still muted in Lounge.</small></div>
     <div class="line"><b>Waiting for USB headset…</b><span class="btn ">Close</span></div></div></div></div></div></article>
-<article><aside><strong>B</strong><em>Recommended</em><h3>Offer the named mic</h3><p>Start a private meter test with the identified default mic in one tap, or pick another. Record remains a separate step.</p></aside>
+<article><aside><strong>B</strong><em>Selected</em><h3>Offer the named mic</h3><p>Start a private meter test with the identified default mic in one tap, or pick another. Record remains a separate step.</p></aside>
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>USB headset disconnected</b><small>Recording discarded. You’re still muted in Lounge.</small></div>
     <div class="line"><b><span class="btn ">Choose input</span></b><span class="btn lit">Test with Desk mic</span></div></div></div></div></div></article>
@@ -628,6 +638,72 @@ nav button[hidden]{display:none}
   <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
     <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="warning"><b>USB headset disconnected</b><small>Recording discarded. You’re still muted in Lounge.</small></div>
     <div class="line"><b>Microphone</b><span class="btn lit">Choose input <svg aria-hidden="true"><use href="#i-down"/></svg></span></div></div></div></div></div></article>
+</section>
+<section id="W160" hidden><h2>W160 · When should a test volume change apply?</h2><p class="note">You lowered Microphone volume from 140% to 100% in a private test. The call stays muted. This setting is shared across mics on this device.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>The existing Settings slider changes and saves the mic volume immediately.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Voice &amp; audio<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="bar"><span>Mic volume</span><i style="--fill:70%"></i>140%</div></div></div></div></article>
+</details><article><aside><strong>A</strong><h3>Save immediately</h3><p>One less tap. An experiment changes the level for future calls unless you undo it.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level" aria-label="Good input level"><i></i></div>
+    <div class="bar"><span>Mic volume</span><i style="--fill:50%"></i>100%</div>
+    <div class="line"><b>Saved · 100%<small>All mics on this device</small></b><span class="btn ">Undo</span></div></div></div></div></div></article>
+<article><aside><strong>B</strong><em>Recommended</em><h3>Preview, then apply</h3><p>Try the level privately. Use this level saves it for calls. Close without applying to keep 140%.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level" aria-label="Good input level"><i></i></div>
+    <div class="bar"><span>Mic volume</span><i style="--fill:50%"></i>100%</div>
+    <div class="line"><b>Test only<small>Saved level · 140%</small></b><span class="btn lit">Use this level</span></div></div></div></div></div></article>
+<article><aside><strong>C</strong><h3>Ask when leaving</h3><p>Decide after listening. A prompt interrupts closing whenever the test level changed.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level" aria-label="Good input level"><i></i></div>
+    <div class="bar"><span>Mic volume</span><i style="--fill:50%"></i>100%</div>
+    <div class="line"><b>Save 100% for calls?</b></div>
+    <div class="line"><b><span class="btn ">Keep 140%</span></b><span class="btn lit">Save 100%</span></div></div></div></div></div></article>
+</section>
+<section id="W161" hidden><h2>W161 · What should Output show when notification sounds are off?</h2><p class="note">The saved volume is 70%. Try Turn on in B. This affects local sounds only. Desktop pop-ups and individual mute choices stay separate.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>Notifications has a master switch and a separate volume slider in Settings.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Voice &amp; audio<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Notification sounds</b><span class="sw " role="img" aria-label="Off"></span></div>
+    <div class="bar"><span>Sound volume</span><i style="--fill:70%"></i>70%</div></div></div></div></article>
+</details><article><aside><strong>A</strong><h3>Show Off</h3><p>Explain where to turn sounds back on. Keeps the mixer read-only for this setting while sounds are off.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div>
+    <div class="line"><b>Notifications<small>Change in Settings</small></b>Off</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>B</strong><em>Recommended</em><h3>Offer Turn on</h3><p>Restore the saved 70% in one tap without leaving the call controls. The switch is now available in two places.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div><div id="cues">
+    <div class="line"><b><span id="cue-label">Notifications · Off</span><small id="cue-detail">Saved volume · 70%</small></b><button class="btn lit" id="toggle-cues">Turn on</button></div><div id="cue-slider" hidden>
+    <div class="bar"><span>Sound volume</span><i style="--fill:70%"></i>70%</div></div></div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+<article><aside><strong>C</strong><h3>Hide the row</h3><p>Save space while sounds are off. You need to know about Settings to find the control again.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Lounge · In voice<span class="caption">− □ ×</span></header><div class="box"><div class="card">
+    <div class="line"><b>Output</b><span class="btn ">USB headset <svg aria-hidden="true"><use href="#i-down"/></svg></span></div><div class="mix">
+    <div class="bar"><span>Voice</span><i style="--fill:90%"></i>90%</div>
+    <div class="bar"><span>Ana’s stream</span><i style="--fill:80%"></i>80%</div>
+    <div class="bar"><span>Soundboard</span><i style="--fill:20%"></i>40%</div></div></div><div class="dock"><span class="btn "><svg aria-hidden="true"><use href="#i-mic"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn lit desktop"><svg aria-hidden="true"><use href="#i-head"/></svg><span class="desktop"><svg aria-hidden="true"><use href="#i-down"/></svg></span><span class="mobile"></span></span><span class="btn mobile"><svg aria-hidden="true"><use href="#i-head"/></svg></span><span class="btn mobile lit"><span class="desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="mobile"><svg aria-hidden="true"><use href="#i-gear"/></svg></span></span><span class="btn desktop"><svg aria-hidden="true"><use href="#i-sliders"/></svg></span><span class="btn leave"><svg aria-hidden="true"><use href="#i-phoneoff"/></svg></span></div></div></div></article>
+</section>
+<section id="W162" hidden><h2>W162 · Should the mic test show when Noise reduces loud peaks?</h2><p class="note">Suppose Noise briefly reduces a peak after boosting your mic. This is a simulated event. Protection can’t repair distortion already in the recording.</p><details><summary>Compare with 2.1</summary><article><aside><strong>2.1</strong><h3>Today</h3><p>The current meter reports a high level. It cannot tell whether peak protection acted.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level hot"><i></i></div>
+    <div class="line"><b>Loud · Lower microphone gain</b><span class="btn ">Stop</span></div></div></div></div></div></article>
+</details><article><aside><strong>A</strong><h3>Meter only</h3><p>Leave automatic protection in the background. The meter stays simple, but you can’t see when it intervenes.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level protected"><i></i></div>
+    <div class="line"><b>Signal detected</b>Good level</div>
+    <div class="line"><b>Mic volume · 140%</b><span class="btn ">Adjust level</span></div></div></div></div></div></article>
+<article><aside><strong>B</strong><em>Recommended</em><h3>Brief status</h3><p>Show a short note beneath the meter when protection actually acts. Keep the saved volume steady.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level protected"><i></i></div>
+    <div class="line"><b><span class="protected-text"><svg aria-hidden="true"><use href="#i-pulse"/></svg> Loud peak reduced</span></b>Just now</div>
+    <div class="line"><b>Mic volume · 140%</b><span class="btn ">Adjust level</span></div></div></div></div></div></article>
+<article><aside><strong>C</strong><h3>Test summary</h3><p>Show how often peaks were reduced at the end of the test. More detail, but no immediate feedback.</p></aside>
+  <div class="demo"><header><span class="back">‹</span>Check devices<span class="caption">− □ ×</span></header><div class="box"><div class="card"><div class="recovery">
+    <div class="line"><b>USB headset</b><small><svg aria-hidden="true"><use href="#i-micoff"/></svg> Lounge · Muted</small></div><div class="level protected"><i></i></div>
+    <div class="line"><b>Test complete<small>3 loud peaks reduced in 5 seconds</small></b><span class="btn ">Details</span></div>
+    <div class="line"><b>Mic volume · 140%</b><span class="btn ">Adjust level</span></div></div></div></div></div></article>
 </section>
 <p class="note">Synthetic previews · No microphone access or audio playback. Switch layouts above.</p>
 </main>
@@ -730,6 +806,16 @@ reduce.onclick = () => {
   document.querySelector('#temp-value').textContent = value + '%';
   sampleLevel(reduce, value);
 };
+const toggleCues = document.querySelector('#toggle-cues');
+const cueSlider = document.querySelector('#cue-slider');
+toggleCues.onclick = () => {
+  const enabled = cueSlider.hidden;
+  cueSlider.hidden = !enabled;
+  document.querySelector('#cue-label').textContent = enabled ? 'Notifications · On' : 'Notifications · Off';
+  document.querySelector('#cue-detail').hidden = enabled;
+  toggleCues.textContent = enabled ? 'Turn off' : 'Turn on';
+  toggleCues.classList.toggle('lit', !enabled);
+};
 function show(number) {
   if (endPreview) endPreview();
   const first = 145 + 3 * Math.floor((number - 145) / 3);
@@ -745,7 +831,7 @@ function layout(device) {
 for (const button of main.querySelectorAll('[data-show]')) button.onclick = () => show(button.dataset.show);
 for (const button of main.querySelectorAll('[data-device]')) button.onclick = () => layout(button.dataset.device);
 function fromLink() {
-  show(/^#W(14[5-9]|15[0-9])$/.test(location.hash) ? location.hash.slice(2) : 145);
+  show(/^#W(14[5-9]|15[0-9]|16[0-2])$/.test(location.hash) ? location.hash.slice(2) : 145);
 }
 addEventListener('hashchange', fromLink);
 fromLink();
