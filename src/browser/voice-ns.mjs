@@ -66,7 +66,7 @@ export function loadVoiceNsAssets(baseUrl = import.meta.url) {
   return cachedAssets;
 }
 
-function ensureWorkletRegistered(context, baseUrl = import.meta.url) {
+export function ensureWorkletRegistered(context, baseUrl = import.meta.url) {
   let pending = registeredContexts.get(context);
   if (!pending) {
     const workletUrl = new URL('./voice-ns-worklet.js', baseUrl).href;
@@ -83,7 +83,7 @@ function ensureWorkletRegistered(context, baseUrl = import.meta.url) {
  * Creates a ready-to-connect AudioWorkletNode running FastEnhancer Tiny at 48 kHz.
  * Returns `{ node, setBypass(bool), destroy(), hop }`.
  */
-export async function createVoiceNsNode(context, { enabled = true, baseUrl = import.meta.url, timeoutMs = 8000 } = {}) {
+export async function createVoiceNsNode(context, { enabled = true, compare = false, baseUrl = import.meta.url, timeoutMs = 8000 } = {}) {
   if (!voiceNsSupported()) throw Error('AudioWorklet or WebAssembly is unavailable.');
   if (context.sampleRate !== 48000) throw Error('Voice noise suppression requires 48 kHz audio.');
 
@@ -93,7 +93,7 @@ export async function createVoiceNsNode(context, { enabled = true, baseUrl = imp
   ]);
   if (context.state === 'closed') throw Error('AudioContext closed before noise suppression initialized.');
 
-  const node = new AudioWorkletNode(context, 'noise-voice-ns', {
+  const node = new AudioWorkletNode(context, compare ? 'noise-private-test' : 'noise-voice-ns', {
     numberOfInputs: 1,
     numberOfOutputs: 1,
     channelCount: 1,

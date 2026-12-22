@@ -1,6 +1,6 @@
 import { renderInviteManagement } from './invite-management.mjs';
 import { icon } from './icons.mjs';
-import { createMicTester, playOutputTest, syncRangeFill, NoiseFloor } from './room-media.mjs';
+import { createPrivateMicTester, playOutputTest, syncRangeFill, NoiseFloor } from './room-media.mjs';
 import { searchSettings } from './settings-search.mjs';
 import { DESKTOP_GLOBAL, label as shortcutLabel } from './shortcuts.mjs';
 import { cueGroups, cueStyleHelp, cueStyleOf, playChime, uploadSoundboardClip, formatDuration, unconfirmedWrite } from './extras.mjs';
@@ -1167,7 +1167,6 @@ export class Settings {
       $('prefs-agc').checked = prefs.agc;
       $('prefs-input').value = prefs.inputId;
       $('sd-q').textContent = QUALITY_HELP[prefs.quality] || QUALITY_HELP.high;
-      this.micTester?.setGain(prefs.micGain / 100);
       this.paintPttKey();
       this.paintMeter();
     };
@@ -1218,8 +1217,9 @@ export class Settings {
     on('prefs-input', 'change', () => withMic(mic, () => media.setInput($('prefs-input').value), () => this.toast('Microphone: ' + ($('prefs-input').selectedOptions[0]?.textContent || 'System default'))));
     on('prefs-echo', 'change', () => withMic(mic, () => media.setEcho($('prefs-echo').checked), () => this.toast('Echo cancellation: ' + onOff($('prefs-echo').checked))));
     on('prefs-agc', 'change', () => withMic(mic, () => media.setAgc($('prefs-agc').checked), () => this.toast('Automatic gain control: ' + onOff($('prefs-agc').checked))));
-    on('prefs-gain', 'input', () => media.setGain(Number($('prefs-gain').value)));
-    on('prefs-gain', 'change', () => this.toast('Microphone volume: ' + $('prefs-gain').value + '%'));
+    let gainSaved = true;
+    on('prefs-gain', 'input', () => { gainSaved = media.setGain(Number($('prefs-gain').value)); });
+    on('prefs-gain', 'change', () => this.toast('Microphone volume: ' + $('prefs-gain').value + '%' + (gainSaved ? '' : ' · This session only')));
     seg('join-mode', () => prefs.joinMode, (value, label) => {
       media.rememberVoice('joinMode', value);
       this.toast('When joining voice: ' + label);
@@ -1263,13 +1263,10 @@ export class Settings {
     });
     on('mode-keybinds', 'click', () => this.page('keybinds'));
 
-    // The microphone test: its button sits in the row, its status under the
-    // row's text, and its level drives the sensitivity meter.
-    this.micTester = createMicTester({
+    // Keep the action aligned with Output. Give the private test the full
+    // card width below it, including on phones and at higher text scales.
+    this.micTester = media.settingsTester = createPrivateMicTester(media, {
       getDeviceId: () => this.media?.currentInputId?.() || '',
-      getEchoCancellation: () => this.media?.currentEcho?.() || false,
-      getGain: () => this.media?.currentGain?.() ?? 1,
-      getProcessing: () => this.media?.processing?.() || {},
       compact: true,
       onLevel: (db) => {
         if (db === null) { this.testDb = null; this.testLast = 0; this.nf = new NoiseFloor(); return; }
@@ -1279,12 +1276,11 @@ export class Settings {
         this.testDb = db;
       },
       onStreamReady: () => this.listInputs(),
-      onTestingChange: (testing) => this.media?.setExternalTesting?.(testing),
       signal,
     });
     this.micTester.toggle.classList.add('btn');
     $('settings-mic-test-btn').replaceChildren(this.micTester.toggle);
-    $('settings-mic-test').replaceChildren(this.micTester.status);
+    $('settings-mic-test').replaceChildren(this.micTester.element);
 
     // Output.
     this.outputsSupported = !!HTMLMediaElement.prototype.setSinkId && !!navigator.mediaDevices?.enumerateDevices;
@@ -1572,12 +1568,12 @@ export class Settings {
     const volumeReadouts = {
       'cue-volume': ['cue-volume-label', 'Sound volume'],
       'voice-volume': ['voice-volume-label', 'Voice volume'],
-      'game-volume': ['game-volume-label', 'Game audio volume'],
+      'game-volume': ['game-volume-label', 'Default stream volume'],
       'soundboard-volume': ['soundboard-volume-label', 'Soundboard volume'],
     };
     const toasts = {
       'cue-volume': 'Sound volume', 'cue-style': 'Sound style', 'prefs-sounds': 'Notification sounds',
-      'voice-volume': 'Voice volume', 'game-volume': 'Game audio volume', 'soundboard-volume': 'Soundboard volume', 'prefs-chimes': 'Voice sounds', 'interaction-sounds': 'Interaction sounds',
+      'voice-volume': 'Voice volume', 'game-volume': 'Default stream volume', 'soundboard-volume': 'Soundboard volume', 'prefs-chimes': 'Voice sounds', 'interaction-sounds': 'Interaction sounds',
       'share-fps': 'Frame rate', 'share-bitrate': 'Maximum bitrate', 'share-resolution': 'Resolution', 'share-codec': 'Video codec', 'share-audio': 'Include source audio', 'stream-reports': 'Stream diagnostics', 'share-native-gpu': 'Native GPU capture', 'watch-native-gpu': 'Native GPU playback for new streams',
     };
     const describe = (el) => el.type === 'checkbox' ? (el.checked ? 'On' : 'Off') : el.tagName === 'SELECT' ? el.selectedOptions[0]?.textContent : el.value + '%';

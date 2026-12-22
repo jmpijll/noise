@@ -641,12 +641,30 @@ async function desktop(b) {
     await until(b, popState + "?.view === 'output'");
     await sleep(300);
     const output = await b.evaluate(popState);
-    assert.deepEqual(output.fields, ['Audio output', 'Voice volume', 'Game audio volume', 'Soundboard volume'], JSON.stringify(output));
+    assert.deepEqual(output.fields, ['Audio output', 'Voice', 'Notifications', 'Soundboard'], JSON.stringify(output));
+    assert.equal(await b.evaluate("document.querySelector('.mix-stream .mix-empty').innerText"), 'No stream audio');
     assert.ok(output.heading === 'Output' && output.settings && output.inside && output.fits, JSON.stringify(output));
     // A volume here is the Settings preference: it moves Settings' slider and is stored.
     await b.evaluate(`(() => { const r = document.querySelector('.voice-popover [data-mirrors=voice-volume]'); r.value = '60'; r.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     assert.equal(await b.evaluate(`document.querySelector('#voice-volume').value + '/' + JSON.parse(localStorage.getItem('noise.web.media.v1')).voiceVolume`), '60/60');
     await b.evaluate(`(() => { const r = document.querySelector('.voice-popover [data-mirrors=voice-volume]'); r.value = '100'; r.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    // W161. A saved zero is deliberate. Turning sounds on must not make
+    // them louder, and switching the master must not reset individual cues.
+    const restored = await b.evaluate(`(() => {
+      const source = document.querySelector('#prefs-sounds'), cue = document.querySelector('#cue-volume');
+      const prior = cue.value;
+      cue.value = '0'; cue.dispatchEvent(new Event('input', { bubbles:true }));
+      source.checked = false; source.dispatchEvent(new Event('input', { bubbles:true }));
+      const enable = document.querySelector('.personal-mixer > .mix-header button');
+      const hidden = document.querySelector('.personal-mixer [data-mirrors=cue-volume]');
+      const off = enable.checkVisibility() && !hidden.checkVisibility() && enable.parentNode.innerText.includes('Off');
+      enable.click();
+      const prefs = JSON.parse(localStorage.getItem('noise.web.media.v1'));
+      const result = [off, prefs.sounds, prefs.cueVolume, hidden.value, document.activeElement === hidden];
+      cue.value = prior; cue.dispatchEvent(new Event('input', { bubbles:true }));
+      return result;
+    })()`);
+    assert.deepEqual(restored, [true, true, 0, '0', true]);
     // A smaller window while open: placed again, still inside.
     await b.send('Emulation.setDeviceMetricsOverride', { width: Math.round(W * 0.85), height: 560, deviceScaleFactor: 1, mobile: false });
     await sleep(500);
@@ -725,13 +743,88 @@ async function desktop(b) {
     const g = await b.evaluate(`(() => { const [a, c] = ${rows}; const ra = __fb.ring(a), rc = __fb.ring(c); const A = a.getBoundingClientRect(), C = c.getBoundingClientRect(); return { size: A.width, ring: ra?.[0], gap: (C.top - rc[0]) - (A.bottom + ra[0]) }; })()`);
     assert.ok(g.ring && g.gap >= 1 && g.size % 4 === 0 && Number.isInteger(g.ring), JSON.stringify(g));
   });
-  if (W === 1440) await check('M-output-caret', 'no output caret where the browser cannot choose an output (no setSinkId)', W, async () => {
+  if (W === 1440) await check('W151-personal-mixer', 'People search starts at eight other people and a stream audio restart keeps the level control', W, async () => {
+    await fresh(b);
+    const mixer = await b.evaluate(`(async () => {
+      const { RoomMedia, syncRangeFill } = await import('/client/room-media.mjs');
+      const { createPersonalMixer } = await import('/client/personal-mixer.mjs');
+      const media = Object.create(RoomMedia.prototype);
+      const call = media.call = { channel:1 };
+      const room = { occupants:[0,1,2,3,4,5,6,7], members:new Map(
+        ['You','Zoe','Tala','Sasha','Noor','Ari','Mara','Kim','Chen'].map((name,i) => [i,name])) };
+      media.rooms = new Map([[1,room]]);
+      media.memberId = 0;
+      media.voiceVolume = .6;
+      media.speakingMembers = new Set([1]);
+      media.userVolumes = new Map();
+      media.userVolumesKey = 'mixer-test';
+      media.applyMemberAudioVolumes = media.drawStage = () => {};
+      const panel = document.createElement('div');
+      panel.className = 'voice-popover';
+      const m = call.mixer = createPersonalMixer(media,call,syncRangeFill,()=>true);
+      panel.append(m.root);
+      document.body.append(panel);
+      try {
+        const find = sel => panel.querySelector(sel);
+        const people = find('.mix-people'), search = find('.mix-search');
+        people.open = true;
+        m.refresh();
+        const seven = search.hidden;
+        room.occupants.push(8);
+        m.people();
+        const eight = !search.hidden;
+        const names = () => [...people.querySelectorAll('.mix-level:not([hidden]) .mix-name')].map(e=>e.textContent);
+        const sorted = names();
+        search.value = 'zO'; search.dispatchEvent(new Event('input'));
+        const filtered = names();
+        const individual = find('.mix-list .is-speaking input');
+        individual.focus(); individual.value = '150'; individual.dispatchEvent(new Event('input'));
+        media.speakingMembers.clear(); m.speaking();
+        const stable = document.activeElement === individual && !find('.mix-list .is-speaking');
+        room.occupants.pop();
+        m.people();
+        const reset = search.hidden && names().length === 7;
+        const level = Math.round(media.effectiveVoiceGain(1) * 100);
+
+        // W148. Replacing only the game-audio publication should not
+        // recreate the slider. Retiring it mid-drag saves to its owner.
+        const saved = [];
+        media.rememberStreamVolume = (id, value) => saved.push([id,value]);
+        const view = { channel:1, name:'Zoe', figure:document.createElement('div'),
+          volumeBox:document.createElement('div'), volSlider:document.createElement('input'),
+          speaker:document.createElement('button'), soundBtn:document.createElement('button'),
+          paintWho() {}, track:{member_id:1,track:10,game_audio_track:11} };
+        view.volSlider.oninput = () => { view.volume = Number(view.volSlider.value) / 100; };
+        media.blocked = new Set();
+        media.discard = () => {};
+        media.toggleGame = () => { media.game = {view,peer:{close(){}}}; media.paintSpeaker(view); };
+        media.toggleGame();
+        media.gameSelection = {view,key:'previous'};
+        const stream = find('.mix-stream input');
+        stream.focus(); stream.value = '43'; stream.dispatchEvent(new Event('input'));
+        media.updateGameAudio(view,view.track,{tracks:[{kind:'audio',audio_kind:'game',codec:'opus',member_id:1,track:11,generation:2}]});
+        const same = document.activeElement === stream && stream.value === '43' && !saved.length;
+        media.stopGame();
+        stream.dispatchEvent(new Event('change'));
+        return {seven,eight,sorted,filtered,stable,reset,level,same,saved};
+      } finally { panel.remove(); localStorage.removeItem('mixer-test'); }
+    })()`);
+    assert.deepEqual(mixer, { seven:true, eight:true, sorted:['Ari','Chen','Kim','Mara','Noor','Sasha','Tala','Zoe'],
+      filtered:['Zoe'], stable:true, reset:true, level:90, same:true, saved:[[1,43]] });
+  });
+  if (W === 1440) await check('M-output-caret', 'Output still opens the personal mixer without a device selector (no setSinkId)', W, async () => {
     await fresh(b);
     await b.evaluate('delete HTMLMediaElement.prototype.setSinkId');
     await joinWith(b, 2);
     await until(b, listening);
     const c = await b.evaluate("({ input: !!document.querySelector('.dockbar [data-action=input-device]'), output: !!document.querySelector('.dockbar [data-action=output-device]') })");
-    assert.deepEqual(c, { input: true, output: false });
+    assert.deepEqual(c, { input: true, output: true });
+    await click(b, '.dockbar [data-action=output-device]');
+    await until(b, popState + "?.view === 'output'");
+    const output = await b.evaluate(popState);
+    assert.deepEqual(output.fields, ['Voice', 'Notifications', 'Soundboard']);
+    assert.equal(await b.evaluate('document.activeElement.dataset.mirrors'), 'voice-volume');
+    await key(b, 'Escape');
     await leave(b);
   });
   await check('R6-connecting-mute', 'muting from the me strip while still connecting silences the microphone at once', W, async () => {
@@ -921,6 +1014,40 @@ async function desktop(b) {
     assert.equal(await b.evaluate(listening), true);
     await leave(b);
     await b.evaluate("localStorage.removeItem('noise.web.headsets.v1');localStorage.removeItem('noise.web.media.v1')");
+  });
+  if (W === 1440) await check('W159-call-test', 'losing the call mic during a private recording preserves test recovery in Listen only', W, async () => {
+    await fresh(b);
+    // Chromium shares the first track's browser suppression with new
+    // captures of the same mic. Start with no browser suppression so this
+    // test can record W155's isolated pair. Keep fake device IDs from
+    // other scenarios out of this call and restore prefs on the next load.
+    const previous = await b.evaluate("localStorage.getItem('noise.web.media.v1')");
+    await b.evaluate("localStorage.setItem('noise.web.media.v1', JSON.stringify({ns:'off'}))");
+    await fresh(b);
+    await b.evaluate(previous == null ? "localStorage.removeItem('noise.web.media.v1')" :
+      "localStorage.setItem('noise.web.media.v1'," + JSON.stringify(previous) + ")");
+    await joinWith(b, 1);
+    try { await until(b, connected); }
+    catch (error) {
+      throw Error(error.message + ' ' + await b.evaluate("JSON.stringify(['#voice-dock','.call-state','.join-prompt'].map(s=>document.querySelector(s)?.innerText))"));
+    }
+    await b.evaluate('window.callMic = lastInput.getAudioTracks()[0]; void 0');
+    await click(b, '.dockbar [data-action=input-device]');
+    const panel = '.voice-popover:popover-open ';
+    await click(b, panel + '.mic-test-toggle');
+    const record = panel + '[data-action=record-mic-test]';
+    await until(b, q(record) + ' != null');
+    assert.ok(await b.evaluate(q(record) + '.checkVisibility()'), await b.evaluate(q(panel + '.mic-test') + '.innerText.replace(/\\s+/g," ")'));
+    await click(b, record);
+    assert.equal(await b.evaluate(q(record) + '?.getAttribute("aria-disabled")'), 'true', await b.evaluate(q(panel + '.mic-test') + '?.innerText'));
+    assert.equal(await b.evaluate('callMic.enabled'), false);
+    await b.evaluate("callMic.dispatchEvent(new Event('ended'))");
+    await until(b, q('.call-state') + '?.dataset.issue === "unplug"');
+    await until(b, q(panel + '[data-action=choose-test-input]') + '?.checkVisibility()');
+    assert.match(await b.evaluate(q(panel + '.mic-test-status') + '.textContent'), /Recording discarded/);
+    assert.equal(await b.evaluate('lastInput.getAudioTracks()[0].readyState'), 'ended');
+    await key(b, 'Escape');
+    await leave(b);
   });
   if (W === 1440) await check('E45-choose', 'unplugged: Choose input opens the input picker without capturing', W, async () => {
     await fresh(b);
@@ -1393,6 +1520,16 @@ async function phone(b) {
     const t = await b.evaluate(`[...document.querySelectorAll('.dockbar button')].filter(e => e.checkVisibility()).map(e => { const r = e.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; })`);
     assert.equal(t.length, 6, JSON.stringify(t));
     assert.ok(t.every(([w, hh]) => w >= 52 && hh >= 48), JSON.stringify(t));
+    await tap(b, '.dockbar [data-action=dock-settings]');
+    await until(b, q('.voice-popover:popover-open .vp-output .personal-mixer')+'?.checkVisibility()');
+    await b.evaluate("Promise.all(document.querySelector('.voice-popover:popover-open').getAnimations().map(a=>a.finished.catch(()=>{}))).then(()=>true)");
+    const sizes = await b.evaluate(`(() => {
+      const p = document.querySelector('.voice-popover:popover-open');
+      return [p.scrollWidth <= p.clientWidth + 1, ...[...p.querySelectorAll('.personal-mixer :is(summary,input)')]
+        .filter(el => el.checkVisibility()).map(el => el.getBoundingClientRect().height)];
+    })()`);
+    assert.ok(sizes.length >= 6 && sizes[0] && sizes.slice(1).every(h => h >= 43.5), JSON.stringify(sizes));
+    await key(b, 'Escape');
     await leave(b);
   });
   await check('R5-phone-viewer-bar', 'phone: the viewer bar is one 48 px row of two buttons', W, async () => {

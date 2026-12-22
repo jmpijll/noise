@@ -61,7 +61,7 @@ try {
             'desktop-bridge','desktop-keys','invites','notification-sounds','palette','phone-voice',
             'rc10-streaming','rc11-notifications','rc9-browser','rc9-callbacks','rc9-scene',
             'replay-audio','replay-soak','rtc-link','settings-ducking','stream-quality',
-            'threads','voice-invites','voice-ns'
+            'threads','voice-invites','voice-ns','mic-audio'
         ) | ForEach-Object { "test-$_.mjs" }
         $files = $batch | ForEach-Object { "scripts/$_" }
         Invoke-NoiseNodeCheck (@('--test','--test-concurrency=2') + $files) 'Independent client checks'
@@ -86,7 +86,9 @@ try {
         Invoke-NoiseNodeCheck @('scripts/browser/foundations.mjs') 'Compare settings, join and sharing layouts'
         Invoke-NoiseNodeCheck @('scripts/browser/settings-profiles.mjs',$server) 'Save, relink and forget a headset'
         Invoke-NoiseNodeCheck @('scripts/browser/join-devices.mjs') 'Check devices privately before switching rooms'
-        Invoke-NoiseNodeCheck @('scripts/browser/voice.mjs','--binary',$server,'--only','W126-output,E45-choose,B5-phone-mic-focus,R5-phone-banners','--sizes','1440,390') 'Recover after losing an audio device'
+        Invoke-NoiseNodeCheck @('scripts/browser/mic-comparison.mjs') 'Private mic recording and replay'
+        Invoke-NoiseNodeCheck @('scripts/browser/voice.mjs','--binary',$server,'--only','V08-settings,A1-device-menus,W151-personal-mixer,M-output-caret,R5-phone-dock,no-page-errors','--sizes','1440,820,390') 'Voice settings and personal mixer'
+        Invoke-NoiseNodeCheck @('scripts/browser/voice.mjs','--binary',$server,'--only','W126-output,W159-call-test,E45-choose,B5-phone-mic-focus,R5-phone-banners,no-page-errors','--sizes','1440,390') 'Recover after losing an audio device'
         Invoke-NoiseNodeCheck @('scripts/browser/workspace-wash.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/app-shell.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/chat-feedback.mjs','--binary',$server)

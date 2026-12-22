@@ -66,7 +66,7 @@ const ENTRIES = [
   ['stream', 'share-bitrate', 'Maximum bitrate', 'bitrate mbps cap bandwidth quality'],
   ['stream', 'stream-reports', 'Share stream diagnostics', 'telemetry performance fps metrics privacy health quality'],
   ['stream', 'share-audio', 'Include audio by default', 'sound share game audio source app tab'],
-  ['stream', 'game-volume', 'Game audio volume', 'stream sound loudness'],
+  ['stream', 'game-volume', 'Default stream volume', 'game audio volume stream sound loudness'],
   ['keybinds', 'keybinds-page', 'Keybinds', 'shortcuts hotkeys keys push to talk mute deafen record'],
   ['notif', 'notif-desktop', 'Desktop notifications', 'system alerts mentions background popup'],
   ['notif', 'prefs-sounds', 'Notification sounds', 'disable all silence audio cues'],

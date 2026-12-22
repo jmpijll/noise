@@ -180,6 +180,8 @@ async function join(key,hz) {
   const page = await launchBrowser({browser,label:'audio-'+key,headless:true,
     disableGpu:process.env.NOISE_TEST_BROWSER_SOFTWARE !== '0'});
   clients.push(page);
+  // Keep the desktop Output opener on screen even on small CI desktops.
+  await page.send('Emulation.setDeviceMetricsOverride', {width:1280,height:800,deviceScaleFactor:1,mobile:false});
   await page.send('Page.addScriptToEvaluateOnNewDocument',{source:'if(window===top) ('+installSources.toString()+')('+hz+')'});
   await page.navigate(host.signInUrl(key));
   await click(page,'#channels button[data-id="'+host.channels.lounge+'"]');
@@ -360,6 +362,42 @@ try {
   await setVolume(viewer,'#game-volume',20);
   assert.deepEqual(await volumes(viewer), ['80','80%',0.8,initial[3]]);
   console.log('Game volume follows settings until a viewer override. Voice volume unchanged.');
+  // W148–153. The personal mixer shares the active picture's stream audio.
+  const output = '.dockbar [data-action=output-device]';
+  await until(viewer,'desktop Output arrow',q(output)+'?.checkVisibility()');
+  await click(viewer,output);
+  const mix = '.voice-popover:popover-open .mix-stream';
+  const level = mix+' input';
+  const reset = mix+' .mix-header button';
+  await until(viewer,'stream slider mirrors saved override',q(level)+'?.checkVisibility() && '+q(level)+'.value==="80"');
+  await click(viewer,mix+' .mix-duck summary');
+  await click(viewer,mix+' button[data-amount="40"]');
+  await until(viewer,'speaker lowers playback but not the saved level',q(mix+' .mix-effective')+'?.innerText.includes("48%")');
+  assert.deepEqual(await volumes(viewer), ['80','80%',0.48,initial[3]]);
+  assert.equal(await viewer.evaluate(q(level)+'.value'), '80');
+  assert.equal(await viewer.evaluate(q(mix+' .mix-duck')+'.open'), false);
+  await click(viewer,mix+' .mix-duck summary');
+  await click(viewer,mix+' button[data-amount="0"]');
+  await setVolume(viewer,level,65);
+  assert.deepEqual(await volumes(viewer), ['65','65%',0.65,initial[3]]);
+  await setVolume(viewer,'#game-volume',65);
+  assert.equal(await viewer.evaluate(q(reset)+'.innerText'), 'Use default · 65%');
+  await setVolume(viewer,'#game-volume',20);
+  const resetState = await viewer.evaluate(`(() => {
+    const reset = ${q(reset)};
+    reset.focus();
+    reset.click();
+    return [document.activeElement?.getAttribute('aria-label'), document.activeElement===${q(level)}, reset.hidden];
+  })()`);
+  assert.deepEqual(resetState.slice(1), [true,true], JSON.stringify(resetState));
+  assert.deepEqual(await volumes(viewer), ['20','20%',0.2,initial[3]]);
+  await setVolume(viewer,'#game-volume',35);
+  assert.equal(await viewer.evaluate(q(level)+'.value'), '35');
+  assert.deepEqual(await volumes(viewer), ['35','35%',0.35,initial[3]]);
+  await setVolume(viewer,'.stream-vol-slider',80);
+  await setVolume(viewer,'#game-volume',20);
+  await viewer.evaluate(q('.voice-popover:popover-open')+'.hidePopover()');
+  console.log('Output mixer follows speech, changes stream volume and clears an override.');
   await click(pub,liveButton);
   await click(pub,menu+' .danger');
   await listen(viewer,'Share stopped',null);

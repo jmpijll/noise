@@ -238,7 +238,10 @@
 #settings-mic-test-btn { display: flex; }
 #settings-mic-test-btn:empty { display: none; }
 .row-meter { row-gap: var(--sp-7); }
-.mic-slot:empty { display: none; }
+.mic-slot { padding-inline: var(--panel-pad); }
+.mic-slot:empty, .mic-slot .mic-test:has(.mic-meter[hidden]):has(.mic-test-status:empty):has(.join-live:empty):has(.mic-details:empty),
+.mic-slot .mic-test-row:has(.mic-meter[hidden]), .mic-test .join-live:empty { display: none; }
+.profile-settings:has(#settings-mic-test-btn .mute-test) { --selector-width: 220px; --test-width: 116px; }
 .mic-slot .mic-test-status, .mic-slot p { margin: var(--sp-2) 0 0; font-size: var(--fs-4); }
 .mic-slot p:empty { display: none; }
 #settings-editor [data-settings] .link-btn { display: inline; min-height: 0; height: auto; line-height: inherit; vertical-align: baseline; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: none; text-underline-offset: 2px; cursor: pointer; }
@@ -749,3 +752,47 @@ body[data-layout="phone"] #settings-editor .row .ctl { flex-wrap: wrap; }
 body[data-layout="phone"] #settings-editor .row .range-field { width:100%; }
 body[data-layout="phone"] #settings-editor .row:has(.range-field) { grid-template-columns:minmax(0,1fr); gap:var(--action-gap); }
 body[data-layout="phone"] #settings-editor :is(.range-field input[type=range], #prefs-meter) { min-height:var(--tap); }
+
+/* The same private comparison sits under the mic row in Settings, the
+   call's input panel and Check devices. The live meter stays above it. */
+.mic-details, .mic-take, .mic-gain-preview {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:var(--action-gap);
+  min-width:0; color:var(--fg2); font:500 var(--fs-5)/1.4 var(--ui);
+  overflow-wrap:anywhere;
+}
+.mic-details:empty, .mic-details [hidden], .mic-details .mic-notice:empty { display:none; }
+.mic-detail-row {
+  display:flex; flex-wrap:wrap; align-items:center;
+  justify-content:space-between; gap:var(--action-gap); min-width:0;
+}
+.mic-take .mic-detail-row .mic-detail-row { justify-content:flex-start; }
+.mic-details .btn, #settings-editor .mic-details .btn {
+  max-width:100%; min-width:0; height:auto; min-height:var(--ctl-h);
+  padding-block:var(--sp-1-5); white-space:normal; overflow-wrap:anywhere;
+}
+.mic-details .btn[aria-pressed=true], #settings-editor .mic-details .btn[aria-pressed=true] {
+  background:var(--amber-soft); color:var(--amber); border-color:var(--amber-line);
+}
+.mic-details .btn[aria-disabled=true] { color:var(--fg2); cursor:wait; }
+.mic-details .mic-notice { color:var(--amber); }
+.mic-details .mic-peak { min-height:1.4em; }
+.mic-details .mic-peak:empty { display:block; }
+.mic-details select { max-width:100%; min-width:0; height:var(--ctl-h-md); }
+.mic-details progress { flex:1; min-width:0; height:var(--sp-4); accent-color:var(--green); }
+.mic-details .tabular { font-variant-numeric:tabular-nums; }
+@media (pointer:coarse) {
+  .mic-details :is(.btn, select, input[type=range]),
+  #settings-editor .mic-details :is(.btn, select, input[type=range]) { min-height:var(--tap); }
+  body:not([data-layout=phone]) :is(#settings-editor, .voice-popover, .join-devices) .mic-details input[type=range]::-webkit-slider-thumb {
+    width:var(--volume-touch-thumb); height:var(--volume-touch-thumb); margin-top:var(--volume-touch-offset); transform:none;
+  }
+  body:not([data-layout=phone]) :is(#settings-editor, .voice-popover, .join-devices) .mic-details input[type=range]::-moz-range-thumb {
+    box-sizing:border-box; width:var(--volume-touch-thumb); height:var(--volume-touch-thumb);
+  }
+}
+body[data-layout="phone"] .mic-details :is(.btn, select, input[type=range]) { min-height:var(--tap); }
+@media (forced-colors:active) {
+  .mic-details .btn[aria-pressed=true] { outline:2px solid Highlight; outline-offset:-3px; }
+  :is(#settings-editor, .voice-popover, .join-devices) .mic-details input[type=range],
+  :is(#settings-editor, .voice-popover, .join-devices) .mic-details input[type=range]::-webkit-slider-thumb { appearance:auto; }
+}

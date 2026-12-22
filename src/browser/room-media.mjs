@@ -1,5 +1,6 @@
 import { nativeCodecs, startNativeView } from './native-watch.mjs';
 import { DeviceProfiles, knownDefaultInput } from './device-profiles.mjs';
+import { createPersonalMixer } from './personal-mixer.mjs';
 export { knownDefaultInput };
 import { chooseReplacement, finishReplacement } from './stream-replacement.mjs';
 import { playChime, removeSurface, roomCues, cueEnabled, cueGroups, cueStyleOf } from './extras.mjs';
@@ -9,6 +10,8 @@ import { composing, desktopDedupe, inAppKey, isDesktopPttKey, label as shortcutL
 import { bindPlaybackControls, fitPlaybackControls, recordReceiverSample, updateVideoPlayout, sendMetrics, senderHealth, toast } from './streaming.mjs';
 import { STILL, formatDuration, publishStills, validStill } from './voice-preview.mjs';
 import { createGateClock, createVoiceNsNode, voiceNsSupported } from './voice-ns.mjs';
+import { connectMicOutput, createMicAudio } from './mic-audio.mjs';
+import { micComparison, micRecovery, resumeMicTest } from './mic-comparison.mjs';
 
 // Push to talk's in-app key, from this device's keybinds (shortcuts.mjs).
 const pttKey = () => shortcutLabel('ptt');
@@ -659,10 +662,13 @@ export async function playOutputTest(route, signal) {
   }
 }
 
-// Local opt-in microphone check. Never transmits, never routes to speakers, and
-// releases both the MediaStream and AudioContext on stop, error, close or abort.
+// The live input ends at the analyser. Only a separate, explicitly requested
+// replay of a completed take may reach the chosen listening device.
 export function createMicTester({
   getDeviceId = () => '',
+  getOutputId = () => '',
+  outputPaused = () => false,
+  saveGain,
   getEchoCancellation = () => false,
   getGain = () => 1,
   getProcessing = () => ({}),
@@ -710,7 +716,8 @@ export function createMicTester({
   status.setAttribute('aria-live', 'polite');
 
   row.append(toggle, meter);
-  root.append(row, status);
+  const details = node('div', '', 'mic-details');
+  root.append(row, status, details);
 
   const supported = !!navigator.mediaDevices?.getUserMedia && !!(globalThis.AudioContext || globalThis.webkitAudioContext);
   if (!supported) {
@@ -725,12 +732,14 @@ export function createMicTester({
   let context = null;
   let source = null;
   let gainNode = null;
-  let nsHandle = null;
+  let audio = null;
+  let comparison = null;
+  let lostInput = null;
   let analyser = null;
   let frame = 0;
 
   function setStatus(text, state = '') {
-    status.textContent = text;
+    if (status.textContent !== text) status.textContent = text;
     if (state) status.dataset.state = state;
     else delete status.dataset.state;
   }
@@ -746,11 +755,15 @@ export function createMicTester({
 
   function cleanupAudio() {
     if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    try { comparison?.destroy(); } catch {}
+    comparison = null;
+    details.replaceChildren();
+    try { audio?.destroy(); } catch {}
     try { source?.disconnect(); } catch {}
     try { gainNode?.disconnect(); } catch {}
-    try { nsHandle?.destroy(); } catch {}
     try { analyser?.disconnect(); } catch {}
-    source = gainNode = nsHandle = analyser = null;
+    source = gainNode = audio = analyser = null;
+    if (stream) for (const track of stream.getTracks()) track.onended = null;
     stopStream(stream);
     stream = null;
     if (context) {
@@ -761,6 +774,7 @@ export function createMicTester({
 
   function stop(message = '', isError = false) {
     const wasRunning = running;
+    lostInput = null;
     runId++;
     running = false;
     cleanupAudio();
@@ -773,9 +787,24 @@ export function createMicTester({
     if (wasRunning) { onLevel(null); onTestingChange(false); }
   }
 
-  async function start() {
+  function disconnected(partial = comparison?.recording) {
+    if (details.contains(document.activeElement)) toggle.focus({preventScroll:true});
+    stop('The microphone disconnected.' + (partial ? ' Recording discarded.' : ''), true);
+    lostInput = { partial: !!partial };
+    if (!supportsInputSelection()) return;
+    const stopped = runId;
+    micRecovery(details, {
+      start,
+      valid: () => runId === stopped && !signal?.aborted,
+    });
+  }
+
+  async function start(testInput) {
     if (!supported || running || signal?.aborted) return;
+    lostInput = null;
     const current = ++runId;
+    if (details.contains(document.activeElement)) toggle.focus({preventScroll:true});
+    details.replaceChildren();
     running = true;
     // Keep keyboard focus in the join panel while permission is pending.
     // A second activation can also cancel a pending compact test.
@@ -786,14 +815,19 @@ export function createMicTester({
     try {
       beforeStart();
       onTestingChange(true);
-      const id = getDeviceId();
+      const id = testInput?.deviceId ?? getDeviceId();
       const proc = getProcessing();
+      // Isolate Strong on one take. Stacking it on top of browser noise
+      // suppression would sound different from a real Strong call.
+      const requestedSettings = {
+        echoCancellation: !!getEchoCancellation(),
+        noiseSuppression: false,
+        autoGainControl: !!proc.autoGainControl,
+      };
       const acquired = await navigator.mediaDevices.getUserMedia({
         audio: {
           ...(id ? { deviceId: { exact: id } } : {}),
-          echoCancellation: !!getEchoCancellation(),
-          noiseSuppression: !!proc.noiseSuppression,
-          autoGainControl: !!proc.autoGainControl,
+          ...requestedSettings,
         },
         video: false,
       });
@@ -803,11 +837,15 @@ export function createMicTester({
       }
       stream = acquired;
       const track = stream.getAudioTracks()[0];
-      if (!track || track.readyState === 'ended') throw Error('The microphone produced no audio track.');
+      if (!track || track.readyState === 'ended') return disconnected();
+      const settings = track.getSettings?.() ?? {};
+      const suppressionForced = settings.noiseSuppression === true;
+      if (testInput && settings.deviceId && settings.deviceId !== id) return disconnected();
       track.onended = () => {
-        if (runId === current) stop('The microphone disconnected.', true);
+        if (runId === current) disconnected();
       };
       onStreamReady();
+      if (runId !== current) return;
       const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
       try { context = new Ctx({ sampleRate: 48000 }); } catch { context = new Ctx(); }
       source = context.createMediaStreamSource(stream);
@@ -816,24 +854,21 @@ export function createMicTester({
       analyser = context.createAnalyser();
       analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0.2;
-      if (proc.neural && context.sampleRate === 48000 && voiceNsSupported()) {
-        try {
-          const handle = await createVoiceNsNode(context, { enabled: true });
-          if (runId !== current || signal?.aborted) {
-            handle.destroy();
-            return;
-          }
-          nsHandle = handle;
-          source.connect(gainNode).connect(handle.node).connect(analyser);
-        } catch {
-          if (runId !== current || signal?.aborted) return;
-          source.connect(gainNode).connect(analyser);
-        }
-      } else {
-        source.connect(gainNode).connect(analyser);
-      }
-      await context.resume();
+      source.connect(gainNode);
+      const graph = await createMicAudio(context, gainNode, {
+        strong: !!proc.neural, suppressionForced,
+        onPeak: () => { if (runId === current) comparison?.peak(); },
+        onUnavailable: () => { if (runId === current) comparison?.unavailable(); },
+      });
+      if (runId !== current || signal?.aborted) { graph.destroy(); return; }
+      audio = graph;
+      audio.output.connect(analyser);
+      await resumeMicTest(context, signal);
       if (runId !== current || signal?.aborted) return;
+      comparison = micComparison(details, {
+        context, audio, settings, requestedSettings, suppressionForced, testInput, getOutputId, outputPaused,
+        getGain, previewGain, saveGain, syncRangeFill,
+      });
       const samples = new Float32Array(analyser.fftSize);
       let peak = 0;
       let lastSignalAt = 0;
@@ -852,11 +887,13 @@ export function createMicTester({
         for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
         const rms = Math.sqrt(sum / samples.length);
         onLevel(rms > 1e-5 ? 20 * Math.log10(rms) : -100);
+        if (runId !== current) return;
         const pct = rms < 0.002
           ? 0
           : Math.max(0, Math.min(100, Math.round(((20 * Math.log10(rms) + 54) / 54) * 100)));
         peak = Math.max(pct, peak - 1.5);
         const zone = pct >= 92 ? 'clip' : pct >= 78 ? 'hot' : pct >= 4 ? 'active' : 'quiet';
+        comparison.tick(now, zone === 'clip' || zone === 'hot');
         if (pct >= 4) lastSignalAt = now;
 
         meter.dataset.zone = zone;
@@ -870,10 +907,10 @@ export function createMicTester({
           meter.setAttribute('aria-valuenow', String(pct));
           if (zone === 'clip') {
             meter.setAttribute('aria-valuetext', pct + '% loud');
-            setStatus('Loud · lower microphone gain (local only)', 'warn');
+            setStatus('Loud · lower microphone volume (local only)', 'warn');
           } else if (!isQuiet && pct >= 4) {
             meter.setAttribute('aria-valuetext', pct + '% signal');
-            setStatus('Signal detected · ' + pct + '% (local only)', 'ok');
+            setStatus('Signal detected (local only)', 'ok');
           } else if (lastSignalAt === 0 && now - startedAt >= 900) {
             meter.setAttribute('aria-valuetext', 'Quiet, no signal detected');
             setStatus('Quiet · no signal detected (local only)', 'quiet');
@@ -887,11 +924,12 @@ export function createMicTester({
       frame = requestAnimationFrame(tick);
     } catch (error) {
       if (runId !== current) return;
+      if (testInput && ['NotFoundError', 'OverconstrainedError'].includes(error?.name)) return disconnected();
       stop(mediaError(error), true);
     }
   }
 
-  function setGain(value) {
+  function previewGain(value) {
     if (gainNode && context && context.state !== 'closed') {
       gainNode.gain.setTargetAtTime(Math.max(0, Math.min(2, Number(value) || 0)), context.currentTime, 0.01);
     }
@@ -909,9 +947,84 @@ export function createMicTester({
     meter,
     status,
     stop,
-    setGain,
+    setGain(value) {
+      if (comparison) comparison.savedGainChanged(value);
+      else previewGain(value);
+    },
+    pausePlayback: () => comparison?.pausePlayback(),
+    interruptedTest: () => running ? { partial: !!comparison?.recording } : lostInput,
+    disconnected,
     isRunning: () => running,
   };
+}
+
+// W138/W146 apply to every entry point. The caller must see which call
+// will be muted before testing. Only one tester may own the capture guard.
+export function createPrivateMicTester(media, options, warning = null) {
+  const hint = warning || node('div', '', 'join-live');
+  hint.setAttribute('role', 'status');
+  // A move can reconnect automatically while the destination is loading.
+  // It owns the outgoing mute preference even before the next call exists.
+  const outgoing = () => media.call ?? (media.pendingMove?.mode === 'mic' ? media.pendingMove : null);
+  let offeredMute = null;
+  const tester = createMicTester({
+    getOutputId: () => media.outputId || '',
+    outputPaused: () => !!media.outputPaused,
+    saveGain: percent => media.setGain(percent, { requireSave:true }),
+    getGain: () => media.currentGain(),
+    getEchoCancellation: () => media.currentEcho(),
+    getProcessing: () => media.processing(),
+    ...options,
+    beforeStart() {
+      if (!options.compact) tester.toggle.removeAttribute('aria-label');
+      options.beforeStart?.();
+      if (media.privateTester) throw Error('Stop the other microphone test first.');
+      const call = outgoing();
+      if (call) {
+        const error = Error('Could not mute the call. Microphone test stopped.');
+        if (call.activation) throw error;
+        if (!call.listening && !call.muted) {
+          if (call !== offeredMute) throw error;
+          try { media.setMuted(true); } catch { throw error; }
+        }
+        if (outgoing() !== call || (!call.listening && !call.muted) || call.sendTrack?.enabled) throw error;
+        hint.textContent = (call.name || 'Your call') + (call.listening ? ' · Listen only' : ' will stay muted.');
+      }
+      media.privateTester = tester;
+    },
+    onTestingChange(running) {
+      if (running) return;
+      if (media.privateTester === tester) media.privateTester = null;
+      showLive();
+    },
+  });
+  function showLive() {
+    if (tester.isRunning()) return;
+    const call = outgoing();
+    offeredMute = call && !call.listening && !call.muted ? call : null;
+    const message = offeredMute
+      ? (call === media.pendingMove ? 'You’re moving to another room.' : call.name + ' can hear you.') + ' You’ll stay muted after testing.'
+      : call?.muted ? (call.name || 'Your call') + ' is muted.' : '';
+    if (hint.textContent !== message) hint.textContent = message;
+    const toggle = tester.toggle;
+    const hadMute = toggle.getAttribute('aria-label') === 'Mute & test microphone';
+    toggle.classList.toggle('mute-test', !!offeredMute);
+    if (!!offeredMute === hadMute) return;
+    if (offeredMute) {
+      toggle.setAttribute('aria-label', 'Mute & test microphone');
+      toggle.replaceChildren(svgIcon('pulse','s'), 'Mute & test');
+    } else if (options.compact) {
+      toggle.setAttribute('aria-label', 'Test microphone');
+      toggle.replaceChildren(svgIcon('pulse','s'), 'Test');
+    } else {
+      toggle.removeAttribute('aria-label');
+      toggle.textContent = 'Test microphone';
+    }
+  }
+  if (!warning) tester.element.prepend(hint);
+  tester.showLive = showLive;
+  showLive();
+  return tester;
 }
 
 // The join prompt owns these choices. Neither selectors nor test tones should
@@ -932,58 +1045,20 @@ function joinDeviceCheck(media, pending, signal, refresh) {
   save.append(defaults, 'Use as my defaults');
   const canSelectOutput = !!HTMLMediaElement.prototype.setSinkId;
   const canSelectInput = supportsInputSelection();
-  let tone, testingCall, offeredMute, devices = [];
+  let tone, devices = [];
   const canPlay = !!(globalThis.AudioContext || globalThis.webkitAudioContext);
   const paused = () => media.outputPaused && !pending.outputChosen;
-  function showLive() {
-    const call = media.call;
-    if (testingCall) return;
-    offeredMute = call && !call.listening && !call.muted ? call : null;
-    const message = offeredMute
-      ? call.name + ' can hear you. You’ll stay muted after testing.'
-      : call?.muted ? call.name + ' is muted.' : '';
-    if (warning.textContent !== message) warning.textContent = message;
-    if (tester.isRunning()) return;
-    tester.toggle.classList.toggle('mute-test', !!offeredMute);
-    if (offeredMute && tester.toggle.getAttribute('aria-label') !== 'Mute & test microphone') {
-      tester.toggle.setAttribute('aria-label', 'Mute & test microphone');
-      tester.toggle.replaceChildren(svgIcon('pulse','s'), 'Mute & test');
-    } else if (!offeredMute && tester.toggle.getAttribute('aria-label') === 'Mute & test microphone') {
-      tester.toggle.setAttribute('aria-label', 'Test microphone');
-      tester.toggle.replaceChildren(svgIcon('pulse','s'), 'Test');
-    }
-  }
-  const tester = createMicTester({
+  const tester = createPrivateMicTester(media, {
     compact: true, signal,
     getDeviceId: () => pending.inputId,
-    getEchoCancellation: () => media.currentEcho(),
-    getGain: () => media.currentGain(),
-    getProcessing: () => media.processing(),
+    getOutputId: () => pending.outputId || '',
+    outputPaused: paused,
     onStreamReady: refresh,
     beforeStart() {
       if (pending.inputId && !canSelectInput) throw Error('This browser can’t select the saved microphone.');
-      const call = media.call;
-      if (!call) return;
-      const error = Error('Could not mute the call. Microphone test stopped.');
-      if (call.activation) throw error;
-      if (!call.listening && !call.muted) {
-        if (call !== offeredMute) throw error;
-        try { media.setMuted(true); } catch { throw error; }
-      }
-      // Check the outgoing track itself, including when a mute failed to
-      // propagate. Hold this guard through permission prompts and shortcuts.
-      if (media.call !== call || (!call.listening && !call.muted) || call.sendTrack?.enabled) throw error;
-      testingCall = call;
-      call.joinTesting = true;
-      warning.textContent = call.name + (call.listening ? ' · Listen only' : ' will stay muted.');
     },
-    onTestingChange(running) {
-      if (running) return;
-      if (testingCall) testingCall.joinTesting = false;
-      testingCall = null;
-      showLive();
-    },
-  });
+  }, warning);
+  const showLive = tester.showLive;
   const stopTone = () => {
     tone?.abort();
     tone = null;
@@ -1036,6 +1111,7 @@ function joinDeviceCheck(media, pending, signal, refresh) {
   }
   function selectOutput(id) {
     stopTone();
+    tester.pausePlayback();
     pending.outputId = id;
     pending.outputChosen = true;
     render(devices);
@@ -1207,7 +1283,7 @@ export class RoomMedia {
     this.playButton = button('Enable playback', () => this.enablePlayback());
     this.playButton.hidden = true;
     this.blocked = new Set();
-    this.externalTesting = false;
+    this.privateTester = null;
     mount.replaceChildren(this.voiceBar, this.notice, this.announcer, this.playButton, this.stage, this.outputs);
     document.getElementById('voice-dock')?.replaceChildren(this.voiceBar);
     this.life = new AbortController();
@@ -1489,6 +1565,7 @@ export class RoomMedia {
     }
   }
   pauseOutput() {
+    this.privateTester?.pausePlayback();
     this.outputPaused = true;
     for (const el of this.outputs.querySelectorAll('audio:not([data-sink-only="true"])')) {
       el.muted = true;
@@ -1497,6 +1574,7 @@ export class RoomMedia {
   }
 
   async setOutput(id, {remember = true} = {}) {
+    this.privateTester?.pausePlayback();
     const gen = this.outputGen = (this.outputGen || 0) + 1;
     await document.createElement('audio').setSinkId(id);
     if (this.outputGen !== gen || this.life?.signal?.aborted) return false;
@@ -1540,6 +1618,7 @@ export class RoomMedia {
       localStorage.setItem(this.userVolumesKey, JSON.stringify(Object.fromEntries(this.userVolumes)));
     } catch {}
     this.applyMemberAudioVolumes();
+    this.call?.mixer?.people();
     this.drawStage();
     this.onStateChange?.();
   }
@@ -1697,6 +1776,7 @@ export class RoomMedia {
       }
       if (view.volReadout) view.volReadout.textContent = pct + '%';
     }
+    this.call?.mixer?.levels();
   }
 
   ensureSpeakingMonitor() {
@@ -1760,6 +1840,7 @@ export class RoomMedia {
   setGameVolume(value) {
     const audio = this.game?.audio;
     if (audio) this.applyGain(audio, this.memberPipes.get(audio), value);
+    this.call?.mixer?.stream();
   }
   duckedGameVolume(view = this.game?.view) {
     const base = view?.volume ?? this.gameVolume ?? 1;
@@ -1868,6 +1949,7 @@ export class RoomMedia {
     return this.speakingEls;
   }
   applySpeakingClasses() {
+    this.call?.mixer?.speaking();
     const active = this.speakingMembers;
     const els = this.speakingElements();
     const raw = new Map();
@@ -2120,8 +2202,19 @@ export class RoomMedia {
       }, () => {});
     }
   }
-  setGain(percent) {
+  setGain(percent, { requireSave = false } = {}) {
     const call=this.call;
+    // Keep an unsaved private preview retryable. Only notify testers once
+    // the shared preference has actually been committed.
+    const previous = this.preferences?.micGain;
+    const saved = this.rememberVoice('micGain',percent);
+    if (!saved && requireSave) {
+      if (this.preferences) this.preferences.micGain = previous;
+      this.onVoiceChange?.();
+      call?.showGain?.(Math.round(this.currentGain() * 100));
+      return false;
+    }
+    this.settingsTester?.setGain(percent/100);
     if (call) {
       call.gain=percent/100;
       call.popoverTester?.setGain(call.gain);
@@ -2129,7 +2222,7 @@ export class RoomMedia {
         call.gainNode.gain.setTargetAtTime(call.gain,call.transmit.currentTime,.01);
       call.showGain?.(percent);
     }
-    this.rememberVoice('micGain',percent);
+    return saved;
   }
   setEcho(enabled) { return this.applyMicPreference('echo', !!enabled); }
   async setInput(id) {
@@ -2162,9 +2255,10 @@ export class RoomMedia {
     }
     if (!saved) this.micFeedback('Input changed for now. Couldn’t save the default microphone.');
   }
-  setExternalTesting(testing) {
-    this.externalTesting = !!testing;
-    if (this.call) this.setSpeaking(this.call, false);
+  refreshMicTests() {
+    this.prompt?.showLive?.();
+    this.settingsTester?.showLive();
+    this.call?.popoverTester?.showLive();
   }
 
   playRouted(media) {
@@ -2403,6 +2497,7 @@ export class RoomMedia {
     this.rooms.set(channel, catalog);
     this.replacementChooser?.refresh();
     if (this.call?.channel === channel) {
+      this.call.mixer?.people();
       this.publishMuteState();
       this.reportDecoders(this.call);
       if (this.call.connected) this.syncSoundboardBar();
@@ -2455,6 +2550,7 @@ export class RoomMedia {
     catalog.members = members;
     this.applySpeakingClasses();
     if (this.call?.channel === channel) {
+      this.call.mixer?.people();
       this.publishMuteState();
       this.reportDecoders(this.call);
       if (this.call.connected) this.syncSoundboardBar();
@@ -3594,7 +3690,7 @@ export class RoomMedia {
 
   redraw() {
     if (this.life.signal.aborted) return;
-    this.prompt?.showLive?.();
+    this.refreshMicTests();
     this.rooms.forEach((room) => this.drawRoom(room));
     this.drawStage();
     this.onStateChange?.();
@@ -4013,6 +4109,7 @@ export class RoomMedia {
     this.pendingMove = null;
     this.failedMove = null;
     this.interruptedCall = null;
+    this.privateTester?.stop();
     if (this.call) this.endCall();
     else this.drawRejoinBar();
     this.notice.textContent = '';
@@ -4541,7 +4638,7 @@ export class RoomMedia {
       select.value = selected();
     }).catch(() => {});
     select.onchange = async () => {
-      call.popoverTester?.stop();
+      if (!output) call.popoverTester?.stop();
       select.disabled = true;
       try {
         if (output) await this.setOutput(select.value);
@@ -4569,7 +4666,7 @@ export class RoomMedia {
   // clears it, once, after the publisher connects. Automatic device changes
   // and ordinary mic joins never enter this path.
   activateMic(call) {
-    if (!call || call !== this.call || !call.connected || !call.listening || call.busy || call.activation || call.joinTesting) return false;
+    if (!call || call !== this.call || !call.connected || !call.listening || call.busy || call.activation || this.privateTester) return false;
     const blocked = this.micBlock();
     if (blocked) {
       this.micFeedback(blocked);
@@ -4625,7 +4722,7 @@ export class RoomMedia {
       const source = call.inputNode = context.createMediaStreamSource(call.stream);
       const gain = call.gainNode = context.createGain();
       gain.gain.value = call.gain;
-      // gain -> high-pass -> [neural NS worklet] -> (level tap) -> expander -> voice-activity gate -> send
+      // gain -> high-pass -> [neural NS] -> (level tap) -> expander -> gate -> peak protection -> send
       const highpass = call.hpNode = context.createBiquadFilter();
       highpass.type = 'highpass';
       highpass.frequency.value = 10;
@@ -4640,7 +4737,6 @@ export class RoomMedia {
       highpass.connect(analyser);
       highpass.connect(expander);
       expander.connect(gate);
-      gate.connect(destination);
       call.sendTrack = destination.stream.getAudioTracks()[0];
       call.nsNode = null;
       call.nsPending = null;
@@ -4650,7 +4746,7 @@ export class RoomMedia {
       this.setSpeaking(call, false);
       await context.resume();
       if (this.call !== call || call.transmit !== context || !call.sendTrack) return;
-      await this.shapeVoice(call);
+      await Promise.all([this.shapeVoice(call), connectMicOutput(context, gate, destination)]);
       if (this.call !== call || call.transmit !== context || !call.sendTrack) return;
       if (activation && this.micBlock()) throw Error(this.micBlock());
       if (!activation) call.micIssue = '';
@@ -5001,7 +5097,7 @@ export class RoomMedia {
 
   setMuted(next) {
     const call = this.call;
-    if (call?.joinTesting && !next) return false;
+    if (this.privateTester && !next) return false;
     if (call?.activation) return false;
     if (call?.listening) return !next && this.activateMic(call);
     if (call) call.muted = next;
@@ -5030,7 +5126,7 @@ export class RoomMedia {
   // and the Windows app.
   afterVoiceToggle() {
     const call = this.call;
-    this.prompt?.showLive?.();
+    this.refreshMicTests();
     if (call) {
       this.setSpeaking(call, false);
       this.paintControls();
@@ -5085,6 +5181,10 @@ export class RoomMedia {
   }
 
   drawCall(call) {
+    // Losing the call's mic rebuilds Input in Listen only. Either track's
+    // ended event can arrive first. Preserve recovery, never a partial take.
+    const recover = call.listening && call.micIssue === 'unplug' &&
+      call.popoverTester?.element.checkVisibility() && call.popoverTester.interruptedTest();
     call.popoverTester?.stop();
     call.popoverTester = null;
     const panel = this.voicePanel(call);
@@ -5162,7 +5262,10 @@ export class RoomMedia {
       const anchor = trigger();
       const r = anchor.getBoundingClientRect();
       const x = r.left + r.width / 2, y = r.top + r.height / 2;
-      if (open && (!anchor.checkVisibility() || x < v.left || x > v.left + v.width || y < v.top || y > v.top + v.height)) {
+      // The soft keyboard can cover the gear while searching People.
+      // Keep the search in the visible area until the keyboard is dismissed.
+      const searching = settings.querySelector('.mix-search:focus');
+      if (open && (!anchor.checkVisibility() || (!searching && (x < v.left || x > v.left + v.width || y < v.top || y > v.top + v.height)))) {
         const now = performance.now();
         if (!offSince) { offSince = now; setTimeout(replaceSettings, OFF_HOLD + 20); return; }
         if (now - offSince < OFF_HOLD) return;
@@ -5178,7 +5281,7 @@ export class RoomMedia {
       const above = r.top - gap - (v.top + edge), below = v.top + v.height - edge - (r.bottom + gap);
       const side = Math.max(above, below), beside = side >= 64;
       settings.style.maxWidth = Math.max(0, v.width - 2 * edge) + 'px';
-      settings.style.maxHeight = 'min(74dvh, 470px, ' + Math.max(0, Math.floor(beside ? side : v.height - 2 * edge)) + 'px)';
+      settings.style.maxHeight = 'min(74dvh, 470px, ' + Math.max(0, Math.floor(beside ? Math.min(side, v.height - 2 * edge) : v.height - 2 * edge)) + 'px)';
       settings.style.bottom = 'auto';
       const width = open ? settings.offsetWidth : Math.min(278, v.width - 2 * edge);
       const height = open ? settings.offsetHeight : 0;
@@ -5186,6 +5289,7 @@ export class RoomMedia {
       top = Math.max(v.top + edge, Math.min(v.top + v.height - edge - height, top));
       settings.style.left = Math.max(v.left + edge, Math.min(v.left + v.width - edge - width, r.left)) + 'px';
       settings.style.top = top + 'px';
+      if (searching) searching.scrollIntoView({ block:'nearest' });
     };
     let placing = 0;
     const replaceSettings = () => {
@@ -5206,6 +5310,10 @@ export class RoomMedia {
       if (open && nextView === shown && (!anchor || anchor === settings.shownFrom)) { placeSettings(); return; }
       if (open) settings.hidePopover();
       if (anchor) placedBy = anchor;
+      // Theater and a folded sidebar can hide the entire navigation tree.
+      // Even a top-layer popover has no box under display:none.
+      const owner = this.callDock.contains(anchor) && !this.voiceBar.checkVisibility() ? this.stage : this.voiceBar;
+      if (settings.parentElement !== owner) owner.append(settings);
       setView(nextView);
       refreshViews();
       settings.surfaceSource = anchor;
@@ -5239,7 +5347,7 @@ export class RoomMedia {
         placeSettings();
       } else { placedBy = null; resized?.unobserve(settings); }
       paintOpeners();
-      if (!open) call.popoverTester?.stop();
+      if (!open && settings.contains(call.popoverTester?.element ?? null)) call.popoverTester.stop();
     };
     // Voice controls says expanded only when it opened them (a dock caret
     // or Choose… is the opener otherwise: one trigger expanded).
@@ -5264,8 +5372,9 @@ export class RoomMedia {
       inputPart.append(this.deviceControl(call, false));
       if (HTMLMediaElement.prototype.setSinkId) outputPart.append(this.deviceControl(call, true));
     }
-    const volumes = this.volumeControls();
-    outputPart.append(...volumes.rows);
+    const volumes = call.mixer = createPersonalMixer(this, call, syncRangeFill,
+      () => shown !== 'input' && settings.matches(':popover-open'));
+    outputPart.append(volumes.root);
     const sensitivity = call.listening ? null : this.sensitivityControls(call);
     // What may have changed elsewhere (Settings, a shortcut) since it was
     // last open: the volumes and the sensitivity, read again on every show.
@@ -5292,17 +5401,10 @@ export class RoomMedia {
       }
     };
     echoLabel.append(echo, document.createTextNode('Echo cancellation'));
-    if (!call.listening) {
-      inputPart.append(echoLabel);
-      const popoverTester = call.popoverTester = createMicTester({
+    if (!call.listening) inputPart.append(echoLabel);
+    if (!call.listening || recover) {
+      const popoverTester = call.popoverTester = createPrivateMicTester(this, {
         getDeviceId: () => call.inputId ?? call.mic.value,
-        getEchoCancellation: () => call.echo.checked,
-        getGain: () => call.gain,
-        getProcessing: () => this.processing(),
-        onTestingChange: (testing) => {
-          call.testing = testing;
-          this.setSpeaking(call, false);
-        },
         signal: call.life.signal,
       });
       inputPart.append(popoverTester.element);
@@ -5390,7 +5492,7 @@ export class RoomMedia {
         if (settings.matches(':popover-open') && shown === own && settings.shownFrom === caret) { settings.hidePopover(); return; }
         if (e.detail && had) return;
         showSettings(caret, own);
-        (output ? call.outputField : call.inputField)?.focus();
+        (output ? call.outputField ?? volumes.first : call.inputField)?.focus();
       });
       caret.onpointerdown = () => { caretHad = settings.matches(':popover-open') && shown === own && settings.shownFrom === caret; };
       caret.classList.add('dock-caret');
@@ -5398,8 +5500,8 @@ export class RoomMedia {
       caret.dataset.ctl = 'call:' + caret.dataset.action;
       caret.setAttribute('aria-haspopup', 'dialog');
       caret.setAttribute('aria-expanded', 'false');
-      // No output caret where the browser cannot choose an output.
-      pair.append(main, ...(output && !HTMLMediaElement.prototype.setSinkId ? [] : [caret]));
+      // The mixer is available even when the OS controls output routing.
+      pair.append(main, caret);
       return [pair, main];
     };
     // "Choose…" in the unplug banner: the same device popover, from the
@@ -5460,6 +5562,11 @@ export class RoomMedia {
     paintHints(this.callDock);
     this.paintCrossCall();
     this.syncSoundboardBar();
+    if (recover) {
+      call.popoverTester.disconnected(recover.partial);
+      this.openDevicePicker(call, false);
+      call.popoverTester.toggle.focus();
+    }
     if (call.keysInstalled) return;
     call.keysInstalled = true;
     const options = { signal: call.life.signal };
@@ -5510,12 +5617,12 @@ export class RoomMedia {
   applyTransmit(call) {
     const ptt = this.isPtt(call);
     const held = !!call.pressed || (this.desktopPttEnabled && !!call.desktopPressed);
-    const enabled = !call.activation && call.net !== 'failed' && !this.deafened && !call.muted && !call.testing && !call.joinTesting && !this.externalTesting && (!ptt || held);
+    const enabled = !call.activation && call.net !== 'failed' && !this.deafened && !call.muted && !this.privateTester && (!ptt || held);
     if (call.sendTrack) {
       const talking = !!(call.connected && !call.listening && ptt && enabled && held);
       if (talking !== !!call.pttAudible) {
         call.pttAudible = talking;
-        if (ptt && !call.muted && !call.testing && !this.externalTesting && call.connected)
+        if (ptt && !call.muted && !this.privateTester && call.connected)
           this.cue(talking ? 'press' : 'release');
       }
       call.sendTrack.enabled = enabled;
@@ -5883,7 +5990,9 @@ export class RoomMedia {
       level.textContent = 'Microphone gain · ' + gain.value + '%';
       syncRangeFill(gain);
     };
-    gain.oninput = () => this.setGain(Number(gain.value));
+    let gainSaved = true;
+    gain.oninput = () => { gainSaved = this.setGain(Number(gain.value)); };
+    gain.onchange = () => { if (!gainSaved) this.micFeedback('Microphone volume changed for this session only.'); };
     call.showGain(Math.round(call.gain*100));
     gainLabel.append(level, gain);
     return [modeLabel, gainLabel];
@@ -5926,41 +6035,6 @@ export class RoomMedia {
     call.refreshSensitivity = refresh;
     refresh();
     return { rows: [modeLabel, thresholdLabel], refresh };
-  }
-
-  // The output view's volumes: voice, game audio and soundboard, the same
-  // preferences as Settings › Voice & audio and › Streaming. Each slider
-  // drives the Settings field it mirrors, so the one place that stores and
-  // applies them (settings.mjs bindPrefs) does it here too.
-  volumeControls() {
-    const rows = [], refreshers = [];
-    for (const [id, text] of [['voice-volume', 'Voice volume'], ['game-volume', 'Game audio volume'], ['soundboard-volume', 'Soundboard volume']]) {
-      const source = document.getElementById(id);
-      if (!source) continue;
-      const row = node('label', '', 'range-field');
-      const caption = node('span');
-      const range = node('input');
-      range.type = 'range';
-      range.min = source.min;
-      range.max = source.max;
-      range.step = source.step || '1';
-      range.dataset.mirrors = id;
-      const paint = () => {
-        caption.textContent = text + ' · ' + range.value + '%';
-        syncRangeFill(range);
-      };
-      range.oninput = () => {
-        source.value = range.value;
-        source.dispatchEvent(new Event('input', { bubbles: true }));
-        paint();
-      };
-      const refresh = () => { range.value = source.value; paint(); };
-      refresh();
-      row.append(caption, range);
-      rows.push(row);
-      refreshers.push(refresh);
-    }
-    return { rows, refresh: () => { for (const refresh of refreshers) refresh(); } };
   }
 
   syncSoundboardBar() {
@@ -6130,6 +6204,7 @@ export class RoomMedia {
     clearTimeout(this.pendingMoveTimer);
     this.premuted = !!move.muted;
     this.pendingMove = move;
+    this.refreshMicTests();
     const timer = setTimeout(() => {
       if (this.pendingMoveTimer !== timer || this.pendingMove !== move) return;
       this.pendingMoveTimer = null;
@@ -6316,6 +6391,7 @@ export class RoomMedia {
     removeSurface(this.connectionPop);
     this.finishActivation(call, false);
     this.micToast?.remove();
+    this.privateTester?.stop();
     this.call = null;
     this.restoreCallOutput(call);
     this.updateGameOverlay?.();
@@ -6385,6 +6461,7 @@ export class RoomMedia {
   // controls popover, if open, through the page's surface manager).
   replaceVoiceBar(...nodes) {
     const keep = new Set(nodes);
+    removeSurface(...this.stage.querySelectorAll(':scope > .voice-popover'));
     removeSurface(...[...this.voiceBar.children].filter((n) => !keep.has(n)));
     this.voiceBar.replaceChildren(...nodes);
   }
@@ -7026,7 +7103,9 @@ export class RoomMedia {
       // The same publication may return. Keep failed peers' keys intact
       // so an unchanged listing cannot start a retry loop.
       selection.key = null;
-      this.stopGame();
+      // Repaint once below after rebinding. A transient empty selection
+      // would remove the active slider mid-drag on a same-picture restart.
+      this.stopGame({ repaint:false });
     }
     view.gameTrack = gameTrack;
     if (follow && gameTrack && !this.networkOffline) this.toggleGame(view);
@@ -7061,8 +7140,26 @@ export class RoomMedia {
     try { localStorage.setItem('noise.web.streamVolumes.v1', JSON.stringify({ ...this.streamVolumes(), [memberId]: pct })); } catch {}
   }
 
+  resetStreamVolume(view) {
+    if (this.game?.view !== view) return false;
+    try {
+      const saved = this.streamVolumes();
+      delete saved[view.track.member_id];
+      localStorage.setItem('noise.web.streamVolumes.v1', JSON.stringify(saved));
+    } catch { return false; }
+    view.volume = null;
+    const pct = Math.round((this.gameVolume ?? 1) * 100);
+    view.volSlider.value = pct;
+    view.volSlider.setAttribute('aria-valuetext', pct + '%');
+    syncRangeFill(view.volSlider);
+    view.volReadout.textContent = pct + '%';
+    this.setGameVolume(this.duckedGameVolume(view));
+    return true;
+  }
+
   paintSpeaker(view) {
     const on = this.game?.view === view;
+    this.call?.mixer?.stream();
     view.soundBtn.hidden = !(on && this.blocked.has(this.game.audio));
     // Click for sound used from the keyboard: focus stays on the picture's sound.
     if (view.soundBtn.hidden && document.activeElement === view.soundBtn) view.speaker.focus({ preventScroll: true });
@@ -7109,13 +7206,13 @@ export class RoomMedia {
     peer.start([{ map: watchMap(view.gameTrack), receive: (track) => this.attach(audio, track) }]).catch((error) => peer.fail(error));
   }
 
-  stopGame() {
+  stopGame({ repaint = true } = {}) {
     if (!this.game) return;
     const { view, peer, audio } = this.game;
     this.game = null;
     peer.close();
     this.discard(audio);
-    this.paintSpeaker(view);
+    if (repaint) this.paintSpeaker(view);
   }
 
   clearEnded() {
@@ -7274,6 +7371,7 @@ export class RoomMedia {
   }
 
   reset() {
+    this.privateTester?.stop();
     this.replacementChooser?.close(false);
     this.reportQuality?.reset?.();
     clearInterval(this.stateClock);

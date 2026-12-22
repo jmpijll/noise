@@ -175,11 +175,12 @@ class NoiseVoiceNsProcessor extends AudioWorkletProcessor {
     const t0 = nowMs();
     this.wasm._fe_process_inplace(this.statePtr);
     const dt = nowMs() - t0;
-    const out = this.heap().subarray(this.outPtr >> 2, (this.outPtr >> 2) + hop);
+    const out = this.heap();
+    const start = this.outPtr >> 2;
 
     let finite = true;
     for (let i = 0; i < hop; i++) {
-      const s = out[i];
+      const s = out[start + i];
       if (!Number.isFinite(s)) { finite = false; break; }
       this.outBuf[i] = s;
     }
@@ -237,9 +238,9 @@ class NoiseVoiceNsProcessor extends AudioWorkletProcessor {
     if (this.inPos >= this.hop) {
       this.inPos = 0;
       this.outPos = 0;
-      this.runFrame();
+      this.frameFailed = !this.runFrame();
     }
-    output.set(this.outBuf.subarray(this.outPos, this.outPos + QUANTUM));
+    for (let i = 0; i < QUANTUM; i++) output[i] = this.outBuf[this.outPos + i];
     this.outPos += QUANTUM;
     for (let c = 1; c < outChs.length; c++) outChs[c].set(output);
     return true;
@@ -247,6 +248,148 @@ class NoiseVoiceNsProcessor extends AudioWorkletProcessor {
 }
 
 registerProcessor('noise-voice-ns', NoiseVoiceNsProcessor);
+
+// One render quantum of forward visibility with no extra buffering. The
+// envelope reaches its target by the first offending sample and releases
+// over ~80 ms. Meter feedback is based on actual attenuation, never RMS.
+class PeakGuard {
+  constructor() {
+    this.gain = 1;
+    this.release = Math.exp(-1 / (0.08 * sampleRate));
+  }
+  apply(source, dest) {
+    let peak = 0;
+    let peakAt = 0;
+    let sanitize = false;
+    for (let i = 0; i < source.length; i++) {
+      if (!Number.isFinite(source[i])) { sanitize = true; continue; }
+      const amplitude = Math.abs(source[i]);
+      if (amplitude > peak) { peak = amplitude; peakAt = i; }
+    }
+    const ceiling = 0.96;
+    if (!sanitize && peak <= ceiling && this.gain >= 0.99999) {
+      this.gain = 1;
+      if (source !== dest) dest.set(source);
+      return false;
+    }
+    const target = peak > ceiling ? ceiling / peak : 1;
+    const step = Math.min(0, target - this.gain) / (peakAt + 1);
+    for (let i = 0; i < source.length; i++) {
+      const sample = Number.isFinite(source[i]) ? source[i] : 0;
+      this.gain = this.gain > target
+        ? Math.max(target, this.gain + step)
+        : target - (target - this.gain) * this.release;
+      if (Math.abs(sample) * this.gain > ceiling) this.gain = ceiling / Math.abs(sample);
+      dest[i] = sample * this.gain;
+    }
+    return peak > ceiling;
+  }
+}
+
+// The outgoing path can never record or send PCM to the page.
+class NoiseMicLimit extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.guard = new PeakGuard();
+    this.report = !!options?.processorOptions?.report;
+    this.cooldown = 0;
+  }
+  process(inputs, outputs) {
+    const input = inputs[0]?.[0];
+    if (!input) return true;
+    if (this.guard.apply(input, outputs[0][0]) && this.report && this.cooldown <= 0) {
+      this.port.postMessage('peak');
+      this.cooldown = sampleRate;
+    }
+    this.cooldown -= input.length;
+    return true;
+  }
+}
+registerProcessor('noise-mic-limit', NoiseMicLimit);
+
+// Only the private test opts into this processor. The ordinary meter has no
+// take buffers. They arrive by transfer on Record and leave on completion.
+class NoisePrivateTest extends NoiseVoiceNsProcessor {
+  constructor() {
+    super();
+    this.silence = [[new Float32Array(QUANTUM)]];
+    this.dry = new Float32Array(QUANTUM);
+    this.cooldown = 0;
+    this.dryGuard = new PeakGuard();
+    this.wetGuard = new PeakGuard();
+  }
+  reportPeak(peak, frames) {
+    if (peak && this.cooldown <= 0) {
+      this.port.postMessage('peak');
+      this.cooldown = sampleRate;
+    }
+    this.cooldown -= frames;
+  }
+  onMessage(msg) {
+    if (msg.type === 'record' && this.ready) {
+      // Start both paths cleanly, excluding any speech before the click.
+      this.wasm._fe_reset(this.statePtr);
+      this.inBuf.fill(0);
+      this.outBuf.fill(0);
+      this.inPos = this.outPos = this.overruns = 0;
+      this.frameFailed = this.autoBypass = false;
+      this.dryGuard.gain = this.wetGuard.gain = 1;
+      this.take = msg;
+      this.offset = 0;
+    } else {
+      if (msg.type === 'clear' || msg.type === 'destroy') this.take = null;
+      super.onMessage(msg);
+    }
+  }
+  process(inputs, outputs) {
+    if (this.destroyed) return false;
+    const input = inputs[0]?.[0];
+    if (!input) return true;
+    const output = outputs[0][0];
+    const take = this.take;
+    const monitorDry = this.bypass;
+    if (monitorDry && !take && input.length === QUANTUM) {
+      this.reportPeak(this.dryGuard.apply(input, output), input.length);
+      return true;
+    }
+    // Exactly 240000 frames (1875 quanta) at 48 kHz. Flush the last frames
+    // with zeros instead of feeding any audio after the consent window.
+    const flush = take && this.offset >= take.dry.length;
+    this.bypass = monitorDry && !take;
+    super.process(flush ? this.silence : inputs, outputs);
+    this.bypass = monitorDry;
+    if (this.ready && (input.length !== QUANTUM || this.frameFailed || this.autoBypass)) {
+      this.take = null;
+      this.ready = false;
+      this.port.postMessage({ type: 'unavailable' });
+    }
+    // Worklet input arrays are read-only by convention. Track the dry
+    // signal independently of the model's output.
+    if (!this.ready) {
+      this.reportPeak(this.dryGuard.apply(input, output), input.length);
+      return true;
+    }
+    const dry = this.dry;
+    const dryPeak = this.dryGuard.apply(flush ? this.silence[0][0] : input, dry);
+    const wetPeak = this.wetGuard.apply(output, output);
+    if (this.take) {
+      const { dry: before, wet: after, id } = this.take;
+      if (!flush) before.set(dry, this.offset);
+      // 512 samples of STFT delay and 384 of input framing for Tiny.
+      const at = this.offset - (2 * this.hop - QUANTUM);
+      if (at >= 0) after.set(output, at);
+      this.offset += QUANTUM;
+      if (at + QUANTUM === after.length) {
+        this.take = null;
+        this.port.postMessage({ type: 'take', id, dry: before, wet: after }, [before.buffer, after.buffer]);
+      }
+    }
+    if (monitorDry) output.set(dry);
+    this.reportPeak(monitorDry ? dryPeak : wetPeak, input.length);
+    return true;
+  }
+}
+registerProcessor('noise-private-test', NoisePrivateTest);
 
 // A steady clock for the voice gate: one message every `period` samples,
 // counted on the audio thread, which a hidden tab does not slow down (its

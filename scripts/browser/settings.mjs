@@ -14,6 +14,7 @@
 //   node scripts/browser/settings.mjs [--binary path]
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { launchBrowser } from './cdp.mjs';
 import { startDevUi, installCleanup } from '../dev-ui.mjs';
@@ -21,7 +22,9 @@ import { q, poller, click, retryingApi, wait } from './util.mjs';
 import { desktopBridgeSource, desktopConformanceSource } from '../dev-fixture-settings.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const MOCKUP_FILE = path.join(ROOT, 'docs', 'ux-hillclimb', 'mockup.html');
+const MOCKUP_FILE = process.env.NOISE_SETTINGS_MOCKUP || path.join(ROOT, 'docs', 'ux-hillclimb', 'mockup.html');
+// Simulate the build under test so an unrelated update prompt cannot steal focus.
+const version = readFileSync(path.join(ROOT, 'Cargo.toml'), 'utf8').match(/^version\s*=\s*"([^"]+)"/m)[1];
 const binaryArg = process.argv.indexOf('--binary');
 
 const { until, waitFor } = poller(50);
@@ -60,7 +63,7 @@ async function open(label, who, { size = [1440, 900], scale = 1, desktop = null,
   await b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile: width < 500 });
   if (width < 500) await b.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
   await b.send('Page.addScriptToEvaluateOnNewDocument', { source: fakeClipboard });
-  if (desktop) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: desktopBridgeSource({ version: '2.0.0', ...desktop }) });
+  if (desktop) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: desktopBridgeSource({ version, ...desktop }) });
   if (notification) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: notification });
   if (init) await b.send('Page.addScriptToEvaluateOnNewDocument', { source: init });
   await b.navigate(h.signInUrl(who));
@@ -184,7 +187,7 @@ try {
     assert.equal(mine.card.length,4);
     assert.ok(mine.card.every((r,i) => near(r.x,mine.card[0].x) && near(r.w,mine.card[0].w) && (!i || r.y > mine.card[i-1].y + mine.card[i-1].h)));
     assert.ok(mine.cardh[0].h >= 44);
-    assert.equal(mine.row.length,9);
+    assert.equal(mine.row.length,10); // W145 brings automatic gain out of Advanced.
     assert.ok(mine.rowb.every(r=>r.fs==='14px'));
     assert.equal(mine.seg.length,4);
     assert.equal(mine.segs.length,10);
@@ -539,10 +542,12 @@ try {
     }
     return true;
   });
-  await step('Advanced counts five settings plus stream previews when available', async () => {
+  await step('Mic processing stays together and Advanced counts only its own settings', async () => {
     const r = await J.evaluate(`({ head: ${q('#advanced-count')}.textContent, rows: [...${q('#advanced-count')}.closest('.card').querySelectorAll('.row b')].map((b) => b.textContent).join() })`);
     const count = await J.evaluate("document.querySelectorAll('#prefs-more .row:not([hidden])').length");
-    return ([5,6].includes(count) && r.head === count + ' settings' && r.rows.startsWith('Automatic gain control,Lower other apps while people talk,')) || JSON.stringify(r);
+    const cleanup = await J.evaluate("[...document.querySelectorAll('#prefs-microphone .row')].map(row => row.dataset.row).slice(-3)");
+    return (cleanup.join() === 'ns,echo,agc' && [4,5].includes(count) && r.head === count + ' settings' &&
+      r.rows.startsWith('Lower other apps while people talk,')) || JSON.stringify({cleanup, count, ...r});
   });
   await step('Lower stream audio while people talk (rc.8): in Advanced, Off by default, A little / A lot saved with the voice settings', async () => {
     const before = await J.evaluate(`({ card: ${q('#prefs-stream-duck')}.closest('.card').id, checked: ${q('#prefs-stream-duck input:checked')}?.value, enabled: [...document.querySelectorAll('#prefs-stream-duck input')].every((i) => !i.disabled) })`);

@@ -27,11 +27,13 @@ All 24 decisions are implemented. The checks above cover synthetic devices, Chro
 
 ### 2.2.0 · Voice and personal mixer
 
-The [design spec](docs/design-system/README.md#22--voice-and-personal-mixer) records W145–W162. Implementation and product verification are pending.
+The [design spec](docs/design-system/README.md#22--voice-and-personal-mixer) records W145–W162. Both features are implemented for the next playtest. Automated checks use local hosts, synthetic audio and Chromium. Hardware listening tests are still open.
 
-- [ ] **Mic processing (W145, W158, W160, W162).** Keep suppression, echo cancellation and automatic gain independent. Compare the processing paths on the same reference recordings. Verify peak protection in both the mic test and outgoing voice path, measuring latency and checking for distortion. Show feedback only for measured reduction. Verify that cancelling a volume preview leaves call gain unchanged.
-- [ ] **Private comparison (W146, W154–W157, W159).** Verify from a second client that the meter, recording and replay remain private and the call stays muted across all entry points. Check five-second capture, aligned playback, processing fallback, quiet takes, device loss and disposal on close. Test actual headsets as well as simulated inputs.
-- [ ] **Personal mixer (W147–W153, W161).** Exercise Output on desktop and phone, including the seven-to-eight person search boundary, per-person voice levels, switching between two streams, clearing a saved stream level, speech lowering and restoring muted notification sounds. Confirm that local adjustments leave outgoing audio alone.
+- [x] **Mic processing (W145, W158, W160, W162).** Group the three independent controls. Preview mic volume locally, apply it explicitly and report measured peak reduction. Check the real processor and its fallback with generated audio.
+- [x] **Private comparison (W146, W154–W157, W159).** Check five-second capture, aligned replay, quiet takes, interruption, device loss and disposal. Verify from a second client that the meter, recording and replay stay private across all three entry points.
+- [x] **Personal mixer (W147–W153, W161).** Check desktop and phone layouts, the eight-person search threshold, local levels, stream changes, restoring the default, speech lowering and re-enabling notification sounds.
+- [ ] **Hardware verification.** Listen on real headsets and speakers, measure end-to-end delay and check for distortion. Unplug the headset during a test and during replay. Check the Windows app and a physical phone, including system-controlled routing.
+- [ ] **Repeated voice joins.** Investigate connection timeouts when the mixer and device recovery scenarios run back to back on one test server. Both groups pass on fresh servers. Check whether rapid room switches in a normal session are affected.
 
 ### Planned minors
 

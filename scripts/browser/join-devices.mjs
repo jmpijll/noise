@@ -12,9 +12,11 @@ const server = createServer(async (req, res) => {
       '<body><main class="voice-stage"><div class="join-area"></div></main>');
     return;
   }
-  if (/^\/[a-z0-9-]+\.(mjs|css)$/.test(req.url)) {
-    res.setHeader('content-type', req.url.endsWith('.mjs') ? 'text/javascript' : 'text/css');
-    try { res.end(await readFile(new URL('../../src/browser'+req.url, import.meta.url))); return; } catch {}
+  const file = /^\/[a-z0-9-]+\.(mjs|js|css|wasm|bin)$/.exec(req.url);
+  if (file) {
+    const dir = ['wasm','bin'].includes(file[1]) ? 'assets/voice-ns' : 'src/browser';
+    res.setHeader('content-type', ({css:'text/css',wasm:'application/wasm',bin:'application/octet-stream'})[file[1]] || 'text/javascript');
+    try { res.end(await readFile(new URL('../../'+dir+req.url, import.meta.url))); return; } catch {}
   }
   res.writeHead(404).end();
 });
@@ -27,8 +29,8 @@ const start = async label => {
   await b.navigate(url);
   return code => b.evaluate(code);
 };
-const waitFor = async (js, condition) => {
-  for (let i=0; i<100; ++i) {
+const waitFor = async (js, condition, attempts = 100) => {
+  for (let i=0; i<attempts; ++i) {
     if (await js(condition)) return;
     await new Promise(resolve => setTimeout(resolve,50));
   }
@@ -36,7 +38,7 @@ const waitFor = async (js, condition) => {
 };
 try {
   const js = await start('join-devices');
-  await js("import('/room-media.mjs').then(({RoomMedia}) => { window.RoomMedia = RoomMedia; })");
+  await js("import('/room-media.mjs').then(({RoomMedia, createPrivateMicTester}) => { Object.assign(window, {RoomMedia, createPrivateMicTester}); })");
   await js(`
     const noop = () => {}, get = s => document.querySelector(s);
     const action = id => get('[data-action="'+id+'"]');
@@ -131,6 +133,9 @@ try {
   assert.deepEqual(await js("[records.length,sendTrack.enabled,rm.call.muted,get('.mic-test-status').dataset.state]"), [1,false,true,'error']);
   await waitFor(remote,'level().then(n => n < 0.001)');
   await js(`const local = ctx.createMediaStreamDestination(); osc.connect(local);
+    // Stand in for a connected headset. The replay still uses a real
+    // MediaStreamDestination and the browser's audio element.
+    HTMLMediaElement.prototype.setSinkId = async () => {};
     md.getUserMedia = async c => { if (sendTrack.enabled) throw Error('Live!');
     records.push(c.audio.deviceId.exact); return local.stream; };
     click('test-mic');`);
@@ -138,6 +143,16 @@ try {
   assert.equal(await js("rm.setMuted(false)"), false);
   await new Promise(resolve => setTimeout(resolve,300));
   assert.equal(await remote('level().then(n => n < 0.001)'),true);
+  async function checkPrivateReplay() {
+    await js("click('record-mic-test')");
+    await waitFor(js,"action('play-mic-test')?.checkVisibility()",190);
+    assert.equal(await remote('level().then(n => n < 0.001)'),true);
+    await js("click('play-mic-test')");
+    await waitFor(js,"get('.mic-details progress')?.value > 0.15 && get('.mic-details progress').value < 5");
+    assert.deepEqual(await js('[rm.setMuted(false),sendTrack.enabled,rm.call.muted]'), [false,false,true]);
+    assert.equal(await remote('level().then(n => n < 0.001)'),true);
+  }
+  await checkPrivateReplay();
   assert.deepEqual(await js("click('test-done'); rm.dismissJoin(); [rm.call.muted,sendTrack.enabled,local.stream.getTracks()[0].readyState]"), [true,false,'ended']);
   await js(`const late = ctx.createMediaStreamDestination();
     let grant;
@@ -148,6 +163,67 @@ try {
   assert.deepEqual(await js("[document.activeElement.dataset.action,rm.call.muted,sendTrack.enabled,late.stream.getTracks()[0].readyState]"),
     ['confirm-voice',true,false,'ended']);
   await js("rm.dismissJoin()");
+  // The compact Settings control and the call popover use the same guard
+  // as Check devices. Exercise each on a live peer connection.
+  for (const compact of [true, false]) {
+    await js(`{
+      rm.setMuted(false);
+      const owner = ${compact} ? rm : rm.call;
+      window.testLife = new AbortController();
+      window.check = owner[${compact} ? 'settingsTester' : 'popoverTester'] =
+        createPrivateMicTester(rm,{ compact:${compact}, getDeviceId:() => 'desk', signal:testLife.signal });
+      document.body.append(check.element);
+      window.privateInput = ctx.createMediaStreamDestination();
+      osc.connect(privateInput);
+      window.opened = 0;
+      md.getUserMedia = async () => { opened++; if (sendTrack.enabled) throw Error('Live!'); return privateInput.stream; };
+    }`);
+    await waitFor(remote,'level().then(n => n > 0.1)');
+    assert.equal(await js("check.toggle.textContent.trim()"), 'Mute & test');
+    assert.deepEqual(await js(`rm.setMuted = () => false; check.toggle.click(); delete rm.setMuted;
+      [opened,sendTrack.enabled,check.status.dataset.state,!!rm.privateTester]`), [0,true,'error',false]);
+    await js("check.toggle.click()");
+    await waitFor(js,"Number(check.meter.getAttribute('aria-valuenow')) > 10");
+    assert.deepEqual(await js("[opened,rm.privateTester===check,rm.setMuted(false),sendTrack.enabled]"), [1,true,false,false]);
+    await waitFor(remote,'level().then(n => n < 0.001)');
+    await checkPrivateReplay();
+    if (!compact) {
+      // Changing the output, unlike changing the test input, keeps the take.
+      await js(`const outputControl = rm.deviceControl(rm.call,true);
+        rm.setOutput = async id => { rm.privateTester.pausePlayback(); rm.outputId = id; };`);
+      await waitFor(js,"rm.call.outputField.options.length > 1");
+      await js("rm.call.outputField.value = 'speakers'; rm.call.outputField.dispatchEvent(new Event('change'))");
+      assert.equal(await js("action('play-mic-test')?.textContent"), 'Play');
+      await js("click('play-mic-test')");
+      await waitFor(js,"get('.mic-details progress')?.value > 0.1 && action('play-mic-test').textContent.includes('Stop')");
+    }
+    assert.deepEqual(await js(`testLife.abort(); check.element.remove();
+      [rm.call.muted,sendTrack.enabled,privateInput.stream.getTracks()[0].readyState,!!rm.privateTester]`), [true,false,'ended',false]);
+    await js("delete rm.settingsTester; delete rm.call.popoverTester");
+  }
+  assert.deepEqual(await js(`rm.preferences.micGain=100; rm.call.gain=1;
+    rm.onVoiceChange=()=>false;
+    [rm.setGain(135,{requireSave:true}),rm.preferences.micGain,rm.call.gain,rm.call.muted]`), [false,100,1,true]);
+  assert.deepEqual(await js(`[rm.setGain(115),rm.call.gain,rm.call.muted]`), [false,1.15,true]);
+  assert.deepEqual(await js(`rm.onVoiceChange=()=>true;
+    [rm.setGain(135),rm.preferences.micGain,rm.call.gain,rm.call.muted]`), [true,135,1.35,true]);
+  // A moderator move can resume automatically between two roster updates.
+  // Start testing during the gap and reuse the live peer for the new call.
+  await js(`rm.call = null; rm.drawIssue = noop; rm.pendingMoveTimeoutMs = 30000;
+    const movingTest = rm.settingsTester = createPrivateMicTester(rm,{ compact:true, getDeviceId:() => 'desk' });
+    document.body.append(movingTest.element);
+    rm.armMove({from:2,to:1,mode:'mic',muted:false});
+    const moveInput=ctx.createMediaStreamDestination(); osc.connect(moveInput);
+    md.getUserMedia = async () => moveInput.stream;`);
+  assert.equal(await js("movingTest.toggle.textContent.trim()"), 'Mute & test');
+  await js("movingTest.toggle.click()");
+  await waitFor(js,"Number(movingTest.meter.getAttribute('aria-valuenow')) > 10");
+  assert.deepEqual(await js(`rm.capture = call => { call.sendTrack = sendTrack; rm.applyTransmit(call); };
+    [rm.pendingMove.muted,rm.completePendingMove(),rm.call.muted,sendTrack.enabled,movingTest.isRunning()]`),
+    [true,true,true,false,false]);
+  await new Promise(resolve => setTimeout(resolve,300));
+  assert.equal(await remote('level().then(n => n < 0.001)'),true);
+  await js("movingTest.element.remove(); delete rm.settingsTester; delete rm.capture;");
   await js(`pc.close(); rm.call = null; rm.preferences.inputId = 'missing'; rm.joinExplicit(1); void 0;`);
   await waitFor(js,"!!get('.join-missing')");
   assert.equal(await js("action('confirm-voice').textContent"),'Join with Desk mic');
@@ -168,7 +244,7 @@ try {
   await js("[...get('.join-missing').querySelectorAll('button')].find(x => x.textContent === 'Check devices').click()");
   await waitFor(js,"!!get('.join-devices')");
   assert.equal(await js("!!rm.call"),false);
-  console.log('W133–W138 join devices, successful and failed joins, private WebRTC audio and stale replacement checks passed.');
+  console.log('W133–W138, W146, W160 join devices, WebRTC privacy during meter, recording and replay from all three entry points, and gain rollback passed.');
 } finally {
   for (const client of clients) await client.close();
   server.close();

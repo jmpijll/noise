@@ -12593,7 +12593,7 @@ function resumableCall() {
   const call = media?.call;
   if (!store || !call?.connected || !call.voiceId || !voiceStatusKnown || remoteVoice || pageHidden ||
       sessionLocked || media.networkOffline || media.hostDown || call.net === 'retry' || call.net === 'failed' ||
-      share?.active || media.watching?.size || call.testing || media.externalTesting) return null;
+      share?.active || media.watching?.size || media.privateTester) return null;
   return call;
 }
 

@@ -574,7 +574,9 @@ All 18 design choices are settled. Compare [mic cleanup and mixer access](quickf
 
 Apply W126 to private playback when the output disconnects. Pause where Noise controls routing. Never switch to speakers automatically. Keep the completed take in memory until close, and require Play to resume. Explain system-controlled routing where applicable.
 
-Before adding W146 playback, check that Check devices, Settings and the in-call controls all stop transmission before private testing and leave the caller muted on every exit. Verify from a second client. Check the actual capture and processing path before labelling a comparison, including when Strong falls back.
+Check devices, Settings and the in-call controls share one private test. Mute before capture and stay muted on every exit, including a pending move to another room. Verify from a second client during metering, recording and playback. Changing the output pauses playback and keeps the take. Changing the test input discards it.
+
+Check the capture path before labelling a comparison. Ask the browser to disable its own suppression for the test. Some browsers keep the live call’s processing on a second track from the same microphone. If suppression stays on, use the W155 meter fallback. Do not stack Strong on top of it. Describe requested but unconfirmed effects separately from confirmed ones.
 
 ### Reading and sending decisions
 

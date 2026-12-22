@@ -561,9 +561,10 @@
       <p class="set-sub">Changes apply right away. Server settings carry a server icon.</p>
       <div class="card" id="prefs-microphone">
         <div class="row" data-row="mic">
-          <div><b id="sr-mic">Microphone</b><small id="sd-mic">If it disconnects, your mic stays off until you turn it on.</small><div id="settings-mic-test" class="mic-slot"></div></div>
+          <div><b id="sr-mic">Microphone</b><small id="sd-mic">If it disconnects, your mic stays off until you turn it on.</small></div>
           <span class="ctl"><label class="sel"><select id="prefs-input" aria-labelledby="sr-mic" aria-describedby="sd-mic scope-media"><option value="">System default</option></select><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></label><span id="settings-mic-test-btn"></span></span>
         </div>
+        <div id="settings-mic-test" class="mic-slot"></div>
         <div class="row" data-row="mode">
           <div><b id="sr-mode">Input mode</b><small id="sd-mode" data-setting-help>Set the push-to-talk key<span class="ptt-hint"> (<span class="kbd" id="mode-ptt-key">V</span>)</span> in <button type="button" class="link-btn" id="mode-keybinds">Keybinds</button>.</small></div>
           <div class="seg2" role="radiogroup" aria-labelledby="sr-mode" aria-describedby="sd-mode scope-media" id="prefs-transmit">
@@ -588,6 +589,10 @@
         <div class="row" data-row="echo">
           <div><b id="sr-echo">Echo cancellation</b><small id="sd-echo" data-setting-help>Turn on if you use speakers instead of a headset.</small></div>
           <input id="prefs-echo" type="checkbox" role="switch" class="sw" aria-labelledby="sr-echo" aria-describedby="sd-echo scope-media">
+        </div>
+        <div class="row" data-row="agc">
+          <div><b id="sr-agc">Automatic gain control</b><small id="sd-agc" data-setting-help>Keeps your level steady if you lean back from the mic.</small></div>
+          <input id="prefs-agc" type="checkbox" role="switch" class="sw" aria-labelledby="sr-agc" aria-describedby="sd-agc scope-media">
         </div>
       </div>
       <div class="card" id="prefs-playback">
@@ -633,10 +638,6 @@
       <div class="card" id="prefs-advanced">
         <button type="button" class="card-h" id="more-voice" aria-controls="prefs-more" aria-expanded="false">Advanced<small id="advanced-count">5 settings</small><svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></button>
         <div id="prefs-more" hidden>
-        <div class="row" data-row="agc">
-          <div><b id="sr-agc">Automatic gain control</b><small id="sd-agc" data-setting-help>Keeps your level steady if you lean back from the mic.</small></div>
-          <input id="prefs-agc" type="checkbox" role="switch" class="sw" aria-labelledby="sr-agc" aria-describedby="sd-agc scope-media">
-        </div>
         <div class="row" data-row="duck">
           <div><b id="sr-duck">Lower other apps while people talk</b><small id="sd-duck">Windows app only. Ducks game and music audio by the chosen amount.</small></div>
           <div class="seg2" role="radiogroup" aria-labelledby="sr-duck" aria-describedby="sd-duck scope-media" id="prefs-duck">
@@ -717,8 +718,8 @@
           <input id="stream-reports" type="checkbox" role="switch" class="sw" checked aria-labelledby="sr-reports" aria-describedby="sd-reports scope-stream">
         </div>
         <div class="row" data-row="gamevol">
-          <div><b id="sr-gv">Game audio volume</b><small id="sd-gv" data-setting-help>How loud other people's shared game and stream audio is to you.</small></div>
-          <label class="range-field"><span id="game-volume-label" class="sr-only">Game audio volume · 100%</span><input id="game-volume" type="range" min="0" max="100" value="100" aria-labelledby="sr-gv" aria-describedby="sd-gv scope-stream"><output id="game-volume-value" class="tabular">100%</output></label>
+          <div><b id="sr-gv">Default stream volume</b><small id="sd-gv" data-setting-help>Applies when you haven’t saved a level for the streamer.</small></div>
+          <label class="range-field"><span id="game-volume-label" class="sr-only">Default stream volume · 100%</span><input id="game-volume" type="range" min="0" max="100" value="100" aria-labelledby="sr-gv" aria-describedby="sd-gv scope-stream"><output id="game-volume-value" class="tabular">100%</output></label>
         </div>
       </div>
     </section>
