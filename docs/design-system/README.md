@@ -534,7 +534,13 @@ W121–W144 are the selected designs for 2.1. The [interactive examples](quickfi
 
 ### 2.2 · Voice and personal mixer
 
-[Compare W145–W147](quickfire/voice.html) in Windows and phone layouts. The alternatives cover mic cleanup, private comparison and access to personal playback levels. These are open questions. The examples use synthetic data and do not capture or play audio.
+[Compare W145–W147](quickfire/voice.html) and [the open mixer choices W148–W150](quickfire/voice.html#W148) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
+
+**W145 · Option A · Selected 22 December 2026.** Group noise suppression, echo cancellation and automatic gain control in Voice & audio. Keep each independently adjustable. Preserve existing settings and saved headset setups.
+
+**W146 · Option B · Selected 22 December 2026.** Let the user record one five-second mic test explicitly and replay the same take with and without processing. Match playback loudness and require Play. Keep the sample in memory on this device, discard it on close and never send it to the call or server. Follow W138 when already speaking and stay muted afterward. Only label a signal original if the capture path supplies unprocessed audio.
+
+**W147 · Option A · Selected 22 December 2026.** Open the personal mixer from Output via the desktop headphone arrow or the phone gear. Keep volume available even when the browser controls output selection. Only local listening levels change. The stream’s game sound is one source. Keep outgoing audio and Windows volume changes for other apps separate.
 
 ### Reading and sending decisions
 
