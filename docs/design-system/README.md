@@ -534,7 +534,7 @@ W121–W144 are the selected designs for 2.1. The [interactive examples](quickfi
 
 ### 2.2 · Voice and personal mixer
 
-Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](quickfire/voice.html#W148) and [the open mixer choices W151–W153](quickfire/voice.html#W151) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
+Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](quickfire/voice.html#W148), [mixer controls](quickfire/voice.html#W151) and [the open mic test choices W154–W156](quickfire/voice.html#W154) in Windows and phone layouts. The examples use synthetic data and do not capture or play audio.
 
 **W145 · Option A · Selected 22 December 2026.** Group noise suppression, echo cancellation and automatic gain control in Voice & audio. Keep each independently adjustable. Preserve existing settings and saved headset setups.
 
@@ -547,6 +547,14 @@ Compare [mic cleanup and mixer access](quickfire/voice.html), [playback levels](
 **W149 · Option A · Selected 22 December 2026.** Expand People inline below the overall Voice slider. Keep Voice visible and scroll long lists inside Output. Individual levels use the same 0–200% values as profiles and context menus, applied relative to Voice at 0–100%. Changing a person’s voice leaves their stream volume alone.
 
 **W150 · Option B · Selected 22 December 2026.** When speech temporarily lowers stream audio, leave the slider and its reading at the saved level. Show the effective level beneath it, for example “Playing at 48%” for an 80% level lowered by 40%. Reserve that line when lowering is enabled so the controls stay still. Keep this feedback separate from the Windows option to lower other apps.
+
+**W151 · Option C · Selected 22 December 2026.** In the mixer, sort People alphabetically by display name. Add search at eight or more adjustable people. Mark speakers in place. Keep the existing room roster order outside the mixer.
+
+**W152 · Option A · Selected 22 December 2026.** When the audible streamer has a saved level, show “Use default · 60%” beside the stream using the actual current default. Keep the action even if the two values happen to match. One tap removes the override, updates playback and both sliders, and follows future changes to the default. Return focus to the slider if the button had focus.
+
+**W153 · Option B · Selected 22 December 2026.** Show the current choice beside “Lower stream audio” in Output. Expand it to choose Off, A little (40% reduction) or A lot (75% reduction). Use the same setting as Voice & audio and fold the choices away after selection. W150 shows the temporary playback level during speech in a call.
+
+Before adding W146 playback, check that Check devices, Settings and the in-call controls all stop transmission before private testing and leave the caller muted on every exit. Verify from a second client. Check the actual capture and processing path before labelling a comparison, including when Strong falls back.
 
 ### Reading and sending decisions
 
