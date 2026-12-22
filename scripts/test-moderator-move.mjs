@@ -140,6 +140,7 @@ function makeRoomMediaFixture() {
   m.deafened = false;
   m.stateBar = makeElement('div');
   m.voiceBar = makeElement('div');
+  m.stage = makeElement('section');
   m.callDock = makeElement('div');
   m.joinArea = makeElement('div');
   m.tiles = makeElement('div');
