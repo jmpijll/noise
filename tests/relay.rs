@@ -19,6 +19,12 @@ use tokio::{
 mod relay_frames;
 use relay_frames::{recv_frames, recv_one_frame};
 
+// Match the active publisher's timer resolution while the loopback proxy
+// simulates each network hop. A coarse Windows tick compounds on every RTT.
+#[cfg(windows)]
+#[path = "../src/windows_timer.rs"]
+mod windows_timer;
+
 struct TestRelay {
     _temp: TempDir,
     state: std::path::PathBuf,
@@ -1020,6 +1026,8 @@ fn spawn_udp_delay_proxy(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wan_rtt_delay_delivers_frames_and_keyframes_without_false_ack_resets() -> Result<()> {
+    #[cfg(windows)]
+    let _timer = windows_timer::TimerPeriodGuard::acquire();
     use noise_relay::rtc::media;
 
     let temp = tempfile::tempdir()?;
@@ -1165,6 +1173,8 @@ async fn wan_rtt_delay_delivers_frames_and_keyframes_without_false_ack_resets() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_limited_wan_multi_round_deltas_and_keyframes_deliver_cleanly() -> Result<()> {
+    #[cfg(windows)]
+    let _timer = windows_timer::TimerPeriodGuard::acquire();
     use noise_relay::rtc::media;
 
     let temp = tempfile::tempdir()?;
