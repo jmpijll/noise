@@ -1211,6 +1211,7 @@ test('S5: offline handling is consolidated with 5s grace, room intent, validatio
       m.deafened = false;
       m.stateBar = makeElement('div');
       m.voiceBar = makeElement('div');
+      m.stage = makeElement('section');
       m.callDock = makeElement('div');
       m.joinArea = makeElement('div');
       m.tiles = makeElement('div');
@@ -1833,6 +1834,7 @@ test('S5: reconnect races handle repeated outages, brief revoked access, connect
       m.deafened = false;
       m.stateBar = makeElement('div');
       m.voiceBar = makeElement('div');
+      m.stage = makeElement('section');
       m.callDock = makeElement('div');
       m.joinArea = makeElement('div');
       m.tiles = makeElement('div');
@@ -2192,6 +2194,7 @@ test('S5: offline blocks beginCall/watch/toggleGame, preserves grace timer, and 
       m.life = new AbortController();
       m.stateBar = makeElement('div');
       m.voiceBar = makeElement('div');
+      m.stage = makeElement('section');
       m.callDock = makeElement('div');
       m.joinArea = makeElement('div');
       m.tiles = makeElement('div');
@@ -2336,6 +2339,7 @@ test('S5: brief offline recovery resumes listening calls, flushes deferred mute,
     m.deafened = false;
     m.stateBar = makeElement('div');
     m.voiceBar = makeElement('div');
+    m.stage = makeElement('section');
     m.callDock = makeElement('div');
     m.joinArea = makeElement('div');
     m.tiles = makeElement('div');
