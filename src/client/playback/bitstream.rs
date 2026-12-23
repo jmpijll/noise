@@ -800,6 +800,19 @@ pub(super) mod tests {
     pub const VP9: &[u8] = include_bytes!("../../native_video/decoder/codecs/vp9-320x180.ivf");
 
     #[test]
+    fn videotoolbox_hevc_is_a_self_contained_sdr_keyframe() -> Result<()> {
+        // M4 VideoToolbox output from CaptureHEVCTests.testSyntheticFramesThroughHardware,
+        // first packet only (flat synthetic NV12, no screen capture).
+        let frame = include_bytes!("../../native_video/decoder/codecs/videotoolbox-1280x720.h265");
+        let unit = h265_access_unit(frame)?;
+        assert!(unit.random_access && unit.parameter_sets);
+        let (size, color) = h265_format(frame)?;
+        assert_eq!(size, (1280, 720));
+        assert!(color != VideoColor::Hdr);
+        Ok(())
+    }
+
+    #[test]
     fn encoder_output_is_read_like_the_encoder_wrote_it() -> Result<()> {
         // libx264 High with cropping and BT.709, then Baseline without VUI.
         let (size, color) = h264_format(access_units(H264, false)[0])?;

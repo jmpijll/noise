@@ -95,6 +95,7 @@ test('Mac native share and web download offer', {timeout:60000}, async t => {
     const {payload} = state;
     assert.ok(state.immediate && state.stillPending && state.live && !state.disabled);
     assert.equal(payload.method, 'shareStart');
+    assert.equal(payload.codec, 'auto');
     assert.deepEqual([payload.session,payload.pin,payload.channel,payload.room],['test','test',7,'Lounge']);
     assert.equal(payload.extra, undefined);
     assert.notEqual(payload.track, payload.audioTrack);
@@ -108,12 +109,13 @@ test('Mac native share and web download offer', {timeout:60000}, async t => {
       const text = s.menu.innerText;
       const anchored = focused === document.activeElement;
       const fits = [...s.menu.querySelectorAll('button:not([hidden])')].every(b => b.offsetHeight >= 44);
-      send({});
-      const clear = !s.menu.innerText.includes('Software');
+      send({codec:'h265'});
+      const clear = !s.menu.innerText.includes('Software') && s.menu.innerText.includes('Mac · HEVC');
       focused.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape', bubbles:true}));
       return {text, clear, anchored, fits, focus:shareButton===document.activeElement};
     `);
     assert.match(state.text,/Software encoding/);
+    assert.match(state.text,/Mac · H\.264/);
     assert.match(state.text,/Balanced · 1080p60/);
     assert.match(state.text,/Target 10 Mbps · Grant 11 Mbps/);
     assert.match(state.text,/Viewer bandwidth is limiting quality/);

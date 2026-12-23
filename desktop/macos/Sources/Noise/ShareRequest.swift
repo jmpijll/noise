@@ -33,6 +33,7 @@ struct ShareRequest {
     let session: String
     let pin: String
     let settings: CaptureSettings
+    let preferredCodec: CaptureVideoCodec?
 
     init(origin: URL, payload p: [String: Any]) throws {
         guard ServerOrigin(url: origin) != nil,
@@ -51,6 +52,7 @@ struct ShareRequest {
         self.audioTrack = audioTrack
         self.session = session
         self.pin = pin
+        preferredCodec = (p["codec"] as? String).flatMap(CaptureVideoCodec.init(rawValue:))
         guard let height = Self.integer(p["resolution"] ?? 1080),
               let fps = Self.integer(p["fps"] ?? 60), let bitrate = Self.integer(p["kbps"] ?? 12000),
               [720,1080,1440,2160].contains(height), (1...120).contains(fps),
@@ -85,7 +87,7 @@ struct ShareRequest {
               local || !ServerOrigin.isLoopback(host.lowercased()) else { throw MacRequestError.request }
         let address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
         return ["host": address, "pin": pin, "session": session, "channel": channel,
-                "codec": "h264", "track": track, "audioTrack": audioTrack,
+                "codec": settings.codec.rawValue, "track": track, "audioTrack": audioTrack,
                 "audioLane": (presence["streaming_version"] as? Int) == 1, "audioEnabled": audio,
                 "width": settings.maxWidth, "height": settings.maxHeight,
                 "fps": settings.framesPerSecond, "requestedKbps": settings.bitrateKbps]
@@ -101,13 +103,13 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
 }
 
 extension ShareRequest {
-    func post(_ area: String, _ fields: [String: Any]) async throws -> [String: Any] {
+    func post(_ area: String, _ fields: [String: Any], timeout: TimeInterval = 6) async throws -> [String: Any] {
         guard let url = URL(string: "/api/v1/request", relativeTo: origin)?.absoluteURL else {
             throw MacRequestError.request
         }
         var command = fields
         command["channel"] = channel
-        var request = URLRequest(url: url, timeoutInterval: 6)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(pin, forHTTPHeaderField: "X-Noise-Server-Pin")
@@ -117,7 +119,7 @@ extension ShareRequest {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForResource = 8
+        configuration.timeoutIntervalForResource = min(8, timeout * 2)
         let client = URLSession(configuration: configuration)
         defer { client.invalidateAndCancel() }
         let (bytes, response) = try await client.bytes(for: request, delegate: NoRedirect())

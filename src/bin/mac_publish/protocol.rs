@@ -133,8 +133,7 @@ impl StartupConfig {
         let codec = match self.codec.as_str() {
             "h264" => Codec::H264,
             "h265" | "hevc" => Codec::H265,
-            "av1" => Codec::Av1,
-            _ => bail!("unsupported video codec"),
+            _ => bail!("unsupported video codec (expected h264 or h265)"),
         };
         if let Some(audio_track) = self.audio_track {
             ensure!(
@@ -519,6 +518,38 @@ mod tests {
         assert_eq!(read_packet(&mut reader).unwrap(), Some(Packet::Pause));
         assert_eq!(read_packet(&mut reader).unwrap(), Some(Packet::Stop));
         assert_eq!(read_packet(&mut reader).unwrap(), None);
+    }
+
+    #[test]
+    fn validates_h264_and_hevc_codecs_and_rejects_av1_encode() {
+        let mut omitted = sample_config_json();
+        omitted.as_object_mut().unwrap().remove("codec");
+        let cfg = StartupConfig::parse_and_validate(&serde_json::to_vec(&omitted).unwrap()).unwrap();
+        assert_eq!(cfg.codec, Codec::H264);
+        assert!(cfg.format.color == VideoColor::Sdr);
+
+        for (raw, expected) in [
+            ("h264", Codec::H264),
+            ("h265", Codec::H265),
+            ("hevc", Codec::H265),
+        ] {
+            let mut val = sample_config_json();
+            val["codec"] = json!(raw);
+            let cfg =
+                StartupConfig::parse_and_validate(&serde_json::to_vec(&val).unwrap()).unwrap();
+            assert_eq!(cfg.codec, expected, "codec {raw}");
+            assert!(cfg.format.color == VideoColor::Sdr);
+        }
+
+        for rejected in ["av1", "AV1", "H265", "vp8", "vp9", "opus", ""] {
+            let mut val = sample_config_json();
+            val["codec"] = json!(rejected);
+            let err = StartupConfig::parse_and_validate(&serde_json::to_vec(&val).unwrap())
+                .err()
+                .unwrap_or_else(|| panic!("codec {rejected:?} should be rejected"))
+                .to_string();
+            assert!(err.contains("unsupported video codec"), "{rejected}: {err}");
+        }
     }
 
     #[test]

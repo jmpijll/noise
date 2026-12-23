@@ -1,6 +1,6 @@
 # `noise-mac-publish` Pipe Protocol
 
-Native Rust publisher helper for the macOS Swift app. Accepts VideoToolbox H.264 Annex B access units and optional 48 kHz stereo Float32 LE PCM audio over stdin, and publishes them over Noise's pinned native QUIC video and game-audio paths.
+Native Rust publisher helper for the macOS Swift app. Accepts VideoToolbox H.264 or HEVC (H.265) Annex B access units and optional 48 kHz stereo Float32 LE PCM audio over stdin, and publishes them over Noise's pinned native QUIC video and game-audio paths.
 
 Build with:
 
@@ -63,7 +63,7 @@ Stdin consists of **one bounded UTF-8 JSON line** terminated by `\n`, immediatel
 | `fps` | uint16 | yes | — | Initial frame rate (`1..=120`). |
 | `requestedKbps` | uint32 | no | `6000` | Desired video bitrate ceiling (`1..=1_000_000`). |
 | `manual` | bool | no | `false` | `false` = Auto (host grant + uplink + viewer hints); `true` = Manual (host grant only). |
-| `codec` | string | no | `"h264"` | `"h264"` (default), `"h265"`, or `"av1"`. H.26x is SDR only. |
+| `codec` | string | no | `"h264"` | `"h264"` (default) or `"h265"` (alias `"hevc"`). SDR only; AV1 encode is not supported. Codec is fixed for the lifetime of a publication. |
 | `transport` | string | no | `"udp"` | `"udp"` or `"tcp"` (overridden by `NOISE_NATIVE_TRANSPORT`). |
 | `paused` | bool | no | `false` | Start in paused state (viewers stay connected; no media sent until `RESUME`). |
 
@@ -79,7 +79,7 @@ Every packet after the config line's `\n` uses a 5-byte header:
 
 | Type | Name | Length | Payload layout | Behavior |
 | --- | --- | --- | --- | --- |
-| `0x01` | `VIDEO_FRAME` | `6..=2_097_149` | `[flags: u8][rtp_time_90khz: u32 BE][annex_b_au: 1..=2_097_144 B]` | `flags` bit `0x01` = keyframe (bits `1..7` must be `0`). Keyframes must carry Annex B start-code-prefixed SPS + PPS + IDR NALUs. Helper assigns monotonic mod-256 sequence numbers and sends on per-frame QUIC uni-streams. Dropped immediately when paused or awaiting a keyframe after resume/format change. |
+| `0x01` | `VIDEO_FRAME` | `6..=2_097_149` | `[flags: u8][rtp_time_90khz: u32 BE][annex_b_au: 1..=2_097_144 B]` | `flags` bit `0x01` = keyframe (bits `1..7` must be `0`). H.264 keyframes must carry Annex B start-code-prefixed SPS + PPS + IDR NALUs; HEVC (`h265`) keyframes must carry Annex B start-code-prefixed VPS + SPS + PPS + IDR NALUs (no frame reordering / B-frames). Helper assigns monotonic mod-256 sequence numbers and sends on per-frame QUIC uni-streams tagged with the publication's codec. Dropped immediately when paused or awaiting a keyframe after resume/format change. |
 | `0x02` | `AUDIO_PCM` | `0..=384_000`, multiple of `8` | Interleaved stereo 48 kHz `f32` LE (`[L0, R0, L1, R1, ...]`, nominal `[-1.0, 1.0]`) | Non-finite values are clamped to `0`. Reframed internally to 10 ms (`480` stereo frames) and Opus-encoded (160 kbps fullband stereo) into QUIC datagrams on `audioTrack`. Silently dropped when paused or audio is not `"bound"`. |
 | `0x03` | `PAUSE` | `0` | — | Immediately stops sending video and audio, flushes queued frames and partial PCM, and keeps QUIC connections alive so viewers remain connected. Never re-sends a previous frame. (Parent updates server-side pause state separately.) |
 | `0x04` | `RESUME` | `0` | — | Resumes forwarding, rebases audio RTP clock on wall time, drops deltas until a fresh keyframe arrives, and emits `keyframe` (`reason: "resume"`). |
@@ -96,7 +96,7 @@ One JSON object per line (`\n`), flushed immediately.
 
 ### `ready`
 
-Emitted once video QUIC connection, `media` join, and initial `video_target` succeed (timeout 15 s). If `audioEnabled` was `true`, audio binds concurrently so video is not delayed; `audioState` starts as `"binding"` and transitions via `status`.
+Emitted once video QUIC connection, `media` join, and initial `video_target` succeed (timeout 15 s). `codec` is always normalized to `"h264"` or `"h265"` (even when `"hevc"` was passed in startup config). If `audioEnabled` was `true`, audio binds concurrently so video is not delayed; `audioState` starts as `"binding"` and transitions via `status`.
 
 ```json
 {"event":"ready","track":1,"generation":123456,"codec":"h264","width":1920,"height":1080,"fps":60,"requestedKbps":6000,"hostGrantKbps":6000,"effectiveKbps":6000,"fpsUpdates":true,"viewerFeedback":true,"audioState":"off","paused":false}
@@ -104,7 +104,7 @@ Emitted once video QUIC connection, `media` join, and initial `video_target` suc
 
 ### `keyframe`
 
-Request that VideoToolbox force an immediate IDR keyframe (with SPS + PPS).
+Request that VideoToolbox force an immediate IDR keyframe (with SPS + PPS for H.264, or VPS + SPS + PPS for HEVC).
 
 ```json
 {"event":"keyframe","reason":"viewer"}
@@ -148,3 +148,4 @@ Always the final stdout event before process exit.
 - **Low-latency video:** each frame has a 75 ms send budget (startup / post-resume / post-format keyframes get up to +150 ms grace matching Noise's native publisher). In-flight QUIC video streams are capped at 16; stdin reader never blocks on QUIC congestion — excess video frames are dropped and trigger `keyframe` (`delivery_drop`).
 - **Pause/resume safety:** `PAUSE` sets an atomic gate in the stdin reader immediately, drains queued video frames, clears partial PCM, and keeps `awaitingKeyframe = true` until a fresh keyframe arrives after `RESUME`. No prior frame is retained or re-sent.
 - **Timeouts:** startup config read 10 s; video connect + join 15 s; audio bind 5 s (with transient `track_busy` retries); `VIDEO_FORMAT` update 5 s; shutdown drain 1 s.
+- **Codec immutability & H.264 fallback:** the relay and viewers fix `codec` per publication `(channel, track, generation)` (`VIDEO_FORMAT` changes only geometry and fps). Do not switch codecs on an existing helper process; to fall back from HEVC to H.264 while sharing, send `STOP` (`0x08`), call `streaming.end_publication` on the old `(track, generation)` (or allocate a fresh `(track, audioTrack)` pair from `presence`), start a new `noise-mac-publish` process with `"codec": "h264"`, and commit `streaming.set_publication` for the new `generation`. Viewer decoder support can be checked before or during a share via `streaming.preview` (`decoder_states`).

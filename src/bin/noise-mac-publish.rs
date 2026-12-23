@@ -1,10 +1,10 @@
 //! Native macOS media publisher helper (`noise-mac-publish`).
 //!
 //! Reads one bounded JSON configuration line on stdin followed by binary framed
-//! packets (VideoToolbox Annex B H.264 access units, optional 48 kHz stereo
-//! interleaved Float32 LE PCM chunks, and live control packets), publishes over
-//! Noise's pinned native QUIC video and game-audio paths, and emits flushed
-//! JSONL events on stdout. See `desktop/macos/PUBLISH-API.md`.
+//! packets (VideoToolbox Annex B H.264 or H.265/HEVC access units, optional
+//! 48 kHz stereo interleaved Float32 LE PCM chunks, and live control packets),
+//! publishes over Noise's pinned native QUIC video and game-audio paths, and
+//! emits flushed JSONL events on stdout. See `desktop/macos/PUBLISH-API.md`.
 
 use std::{
     env,
@@ -326,10 +326,49 @@ async fn main() -> ExitCode {
     run_cli(args, std::io::stdin(), EventSink::stdout()).await
 }
 
+type FormatUpdateFn = Arc<
+    dyn Fn(Arc<VideoPublisher>, VideoFormat) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
+fn default_format_updater() -> FormatUpdateFn {
+    Arc::new(|publisher, announced| {
+        Box::pin(async move {
+            match tokio::time::timeout(FORMAT_UPDATE_TIMEOUT, publisher.update_format(announced))
+                .await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(anyhow::anyhow!("video format update timed out")),
+            }
+        })
+    })
+}
+
+fn format_drain_deadline(
+    format_in_flight: bool,
+    pending_format: Option<(VideoFormat, VideoFormat, Instant)>,
+) -> Option<Instant> {
+    if format_in_flight {
+        None
+    } else {
+        pending_format.map(|(_, _, until)| until)
+    }
+}
+
 async fn run_cli<R: Read + Send + 'static>(
     args: Vec<OsString>,
     input: R,
     sink: EventSink,
+) -> ExitCode {
+    run_cli_with_format_updater(args, input, sink, default_format_updater()).await
+}
+
+async fn run_cli_with_format_updater<R: Read + Send + 'static>(
+    args: Vec<OsString>,
+    input: R,
+    sink: EventSink,
+    format_updater: FormatUpdateFn,
 ) -> ExitCode {
     let valid_args = args.is_empty() || (args.len() == 1 && args[0] == "-");
     if !valid_args {
@@ -373,7 +412,14 @@ async fn run_cli<R: Read + Send + 'static>(
     };
 
     let _ = pipe.start_tx.send(cfg.paused);
-    run_publisher(cfg, pipe.input_rx, pipe.early_cancel_rx, sink).await
+    run_publisher(
+        cfg,
+        pipe.input_rx,
+        pipe.early_cancel_rx,
+        sink,
+        format_updater,
+    )
+    .await
 }
 
 async fn run_publisher(
@@ -381,6 +427,7 @@ async fn run_publisher(
     mut input_rx: mpsc::Receiver<InputEvent>,
     mut early_cancel_rx: watch::Receiver<bool>,
     sink: EventSink,
+    format_updater: FormatUpdateFn,
 ) -> ExitCode {
     let secrets = cfg.secrets();
 
@@ -566,31 +613,25 @@ async fn run_publisher(
     };
 
     let (end_reason, exit_code) = loop {
-        // Start queued format update once in-flight frames finish or drain deadline passes.
+        let now = Instant::now();
+        // Start queued format update once any prior in-flight update finishes
+        // and in-flight video frames finish or the drain deadline passes.
         if format_update.is_none()
             && let Some((next_fmt, announced, drain_until)) = pending_format
-            && (sends.is_empty() || Instant::now() >= drain_until)
+            && (sends.is_empty() || now >= drain_until)
         {
             pending_format = None;
             if !sends.is_empty() {
                 sends.abort_all();
             }
             let pub_clone = publisher.clone();
+            let updater = format_updater.clone();
             format_update = Some(Box::pin(async move {
-                let res = match tokio::time::timeout(
-                    FORMAT_UPDATE_TIMEOUT,
-                    pub_clone.update_format(announced),
-                )
-                .await
-                {
-                    Ok(inner) => inner,
-                    Err(_) => Err(anyhow::anyhow!("video format update timed out")),
-                };
+                let res = updater(pub_clone, announced).await;
                 (next_fmt, announced, res)
             }));
         }
 
-        let now = Instant::now();
         let host_grant = *grant_rx.borrow_and_update();
         let viewer_ceiling = *hint_rx.borrow_and_update();
         let rate = RateStatus::compute(requested_kbps, host_grant, &uplink, viewer_ceiling, manual);
@@ -616,7 +657,7 @@ async fn run_publisher(
             );
         }
 
-        let drain_deadline = pending_format.map(|(_, _, until)| until);
+        let drain_deadline = format_drain_deadline(format_update.is_some(), pending_format);
         let recovery_deadline = (!paused).then(|| recovery.deadline()).flatten();
 
         tokio::select! {
@@ -730,9 +771,15 @@ async fn run_publisher(
                     break ("error", ExitCode::from(1));
                 }
                 published_format = announced;
-                current_format = next_fmt;
                 awaiting_keyframe = true;
                 startup_grace = true;
+                if pending_format.is_some() {
+                    // Another format update is already queued; serialize it next
+                    // without flushing staged frames or emitting intermediate
+                    // keyframe/status events for the superseded format.
+                    continue;
+                }
+                current_format = next_fmt;
                 if !paused {
                     let now = Instant::now();
                     match staged_gop.take_ready(now) {
@@ -952,10 +999,15 @@ async fn run_publisher(
                             ..next
                         }
                     };
-                    if announced != published_format && publisher.publication().is_some() {
-                        format_update = None;
-                        pending_format =
-                            Some((next, announced, Instant::now() + FORMAT_DRAIN_TIMEOUT));
+                    if publisher.publication().is_some()
+                        && (announced != published_format
+                            || format_update.is_some()
+                            || pending_format.is_some())
+                    {
+                        let drain_until = pending_format
+                            .map(|(_, _, until)| until)
+                            .unwrap_or_else(|| Instant::now() + FORMAT_DRAIN_TIMEOUT);
+                        pending_format = Some((next, announced, drain_until));
                     } else {
                         awaiting_keyframe = true;
                         startup_grace = true;
@@ -1223,7 +1275,8 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::{
-        EventSink, FRAME_BUDGET, MAX_STAGED_FRAMES, StagedGop, VideoFramePacket, run_cli,
+        EventSink, FORMAT_DRAIN_TIMEOUT, FRAME_BUDGET, FormatUpdateFn, MAX_STAGED_FRAMES,
+        StagedGop, VideoFramePacket, format_drain_deadline, run_cli, run_cli_with_format_updater,
     };
     use crate::protocol::{
         PKT_AUDIO_CONFIG, PKT_AUDIO_PCM, PKT_PAUSE, PKT_RATE_CONFIG, PKT_RESUME, PKT_STOP,
@@ -1766,7 +1819,23 @@ mod tests {
         let (reader, mut writer) = std::io::pipe()?;
         let (sink, mut events) = channel_sink();
 
-        let helper = tokio::spawn(run_cli(Vec::new(), reader, sink));
+        // Stage frames after the real RPC completes, holding its acknowledgement
+        // until the pipe reader has consumed the entire group. This avoids
+        // racing the 75 ms delta budget against the relay and vice versa.
+        let (applied, mut acknowledgements) = mpsc::unbounded_channel();
+        let updater: FormatUpdateFn = Arc::new(move |publisher, announced| {
+            let applied = applied.clone();
+            Box::pin(async move {
+                publisher.update_format(announced).await?;
+                let (ack, wait) = oneshot::channel::<()>();
+                applied.send(ack).map_err(|_| anyhow::anyhow!("test closed"))?;
+                wait.await?;
+                Ok(())
+            })
+        });
+        let helper = tokio::spawn(run_cli_with_format_updater(
+            Vec::new(), reader, sink, updater,
+        ));
 
         // Startup declares max 1920x1080, matching a macOS window share start.
         let config = json!({
@@ -1806,7 +1875,7 @@ mod tests {
         assert!(init_unit.keyframe);
         assert_eq!(init_unit.sequence, 0);
 
-        // 1. Send VIDEO_FORMAT (1440x900@60) + keyframe + 2 deltas back-to-back.
+        // 1. Stage a keyframe and two deltas for 1440x900@60.
         let mut fmt1 = Vec::new();
         fmt1.extend_from_slice(&1440u16.to_be_bytes());
         fmt1.extend_from_slice(&900u16.to_be_bytes());
@@ -1815,10 +1884,20 @@ mod tests {
         let d1: &[u8] = &[0, 0, 0, 1, 0x41, 0x22];
         let d2: &[u8] = &[0, 0, 0, 1, 0x41, 0x33];
         writer.write_all(&encode_packet_frame(PKT_VIDEO_FORMAT, &fmt1))?;
+        writer.flush()?;
+        let ack = tokio::time::timeout(Duration::from_secs(5), acknowledgements.recv())
+            .await?
+            .context("missing first format update")?;
         writer.write_all(&encode_video_frame(true, 90_000, kf1))?;
         writer.write_all(&encode_video_frame(false, 91_500, d1))?;
         writer.write_all(&encode_video_frame(false, 93_000, d2))?;
+        writer.write_all(&encode_packet_frame(PKT_AUDIO_CONFIG, &[0]))?;
         writer.flush()?;
+        read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["event"] == "status" && e["reason"] == "audio"
+        })
+        .await?;
+        ack.send(()).expect("first format update still pending");
 
         let fmt1_ev = read_event_until(&mut events, Duration::from_secs(5), |e| {
             e["event"] == "status" && e["reason"] == "format" && e["width"] == 1440
@@ -1847,6 +1926,10 @@ mod tests {
         fmt2.extend_from_slice(&720u16.to_be_bytes());
         fmt2.extend_from_slice(&30u16.to_be_bytes());
         writer.write_all(&encode_packet_frame(PKT_VIDEO_FORMAT, &fmt2))?;
+        writer.flush()?;
+        let ack = tokio::time::timeout(Duration::from_secs(5), acknowledgements.recv())
+            .await?
+            .context("missing second format update")?;
         writer.write_all(&encode_video_frame(true, 180_000, &[0, 0, 0, 1, 0x65, 0x44]))?;
         for i in 1..=MAX_STAGED_FRAMES {
             writer.write_all(&encode_video_frame(
@@ -1855,7 +1938,13 @@ mod tests {
                 &[0, 0, 0, 1, 0x41, i as u8],
             ))?;
         }
+        writer.write_all(&encode_packet_frame(PKT_AUDIO_CONFIG, &[0]))?;
         writer.flush()?;
+        read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["event"] == "status" && e["reason"] == "audio"
+        })
+        .await?;
+        ack.send(()).expect("second format update still pending");
 
         let kf_req = read_event_until(&mut events, Duration::from_secs(5), |e| {
             e["event"] == "keyframe" && e["reason"] == "format"
@@ -1875,6 +1964,968 @@ mod tests {
         assert!(recovered.keyframe);
         assert_eq!(recovered.rtp_time, 260_000);
         assert_eq!(recovered.payload.as_ref(), fresh_kf);
+
+        writer.write_all(&encode_packet_frame(PKT_STOP, &[]))?;
+        writer.flush()?;
+        let _ = read_event_until(&mut events, Duration::from_secs(3), |e| e["event"] == "ended")
+            .await?;
+
+        drop(writer);
+        let code = tokio::time::timeout(Duration::from_secs(3), helper).await??;
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        watch_ep.close(0u8.into(), b"test done");
+        server.stop().await;
+        Ok(())
+    }
+
+    /// Real libx265 SDR 320x180 Annex B bitstream with 2 access units separated
+    /// by HEVC AUD NALUs (`00 00 00 01 46`): AU 0 is VPS+SPS+PPS+IDR, AU 1 is a
+    /// trailing delta slice.
+    const REAL_H265_STREAM: &[u8] = include_bytes!("../native_video/decoder/codecs/h265-320x180.h265");
+
+    fn split_hevc_access_units(data: &[u8]) -> Vec<&[u8]> {
+        let aud: &[u8] = &[0, 0, 0, 1, 0x46];
+        let mut starts: Vec<usize> = (0..data.len())
+            .filter(|&i| data[i..].starts_with(aud))
+            .collect();
+        starts.push(data.len());
+        starts.windows(2).map(|w| &data[w[0]..w[1]]).collect()
+    }
+
+    /// Strip a leading HEVC AUD NALU (type 35) to mirror VideoToolbox Annex B
+    /// output, which begins directly with VPS (32) + SPS (33) + PPS (34) + IDR.
+    fn strip_leading_hevc_aud(au: &[u8]) -> &[u8] {
+        if au.starts_with(&[0, 0, 0, 1, 0x46])
+            && let Some(next) = au[4..].windows(4).position(|w| w == [0, 0, 0, 1])
+        {
+            return &au[4 + next..];
+        }
+        au
+    }
+
+    #[tokio::test]
+    async fn rejects_av1_codec_without_connecting_to_relay() {
+        let secret_pin = "a".repeat(64);
+        let secret_session = "av1-reject-secret-session-token-1234";
+        let config = json!({
+            "host": "127.0.0.1:47990",
+            "pin": secret_pin,
+            "session": secret_session,
+            "channel": 1,
+            "track": 1,
+            "width": 1280,
+            "height": 720,
+            "fps": 60,
+            "codec": "av1"
+        });
+        let mut stdin_bytes = serde_json::to_vec(&config).unwrap();
+        stdin_bytes.push(b'\n');
+
+        let (sink, mut events) = channel_sink();
+        let code = run_cli(Vec::new(), std::io::Cursor::new(stdin_bytes), sink).await;
+        assert_ne!(code, ExitCode::SUCCESS);
+
+        let err_ev = events.recv().await.unwrap();
+        let end_ev = events.recv().await.unwrap();
+        assert_eq!(err_ev["event"], "error");
+        assert_eq!(err_ev["scope"], "config");
+        assert_eq!(err_ev["fatal"], true);
+        assert_eq!(end_ev["event"], "ended");
+        assert_eq!(end_ev["reason"], "error");
+        for ev in [&err_ev, &end_ev] {
+            let text = ev.to_string();
+            assert!(!text.contains(&secret_pin));
+            assert!(!text.contains(secret_session));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn end_to_end_hevc_annex_b_keyframes_changes_pause_resume_and_stop() -> Result<()> {
+        let units = split_hevc_access_units(REAL_H265_STREAM);
+        assert_eq!(units.len(), 2);
+        let hevc_kf = strip_leading_hevc_aud(units[0]);
+        let hevc_delta = strip_leading_hevc_aud(units[1]);
+        // Confirm VideoToolbox-style Annex B layout: VPS (0x40), then delta slice.
+        assert!(hevc_kf.starts_with(&[0, 0, 0, 1, 0x40]));
+        assert!(hevc_delta.starts_with(&[0, 0, 0, 1]));
+
+        let server = TestServer::start().await?;
+        let (reader, mut writer) = std::io::pipe()?;
+        let (sink, mut events) = channel_sink();
+
+        let helper = tokio::spawn(run_cli(vec![OsString::from("-")], reader, sink));
+
+        let config = json!({
+            "host": server.address,
+            "pin": server.pin,
+            "session": server.session,
+            "channel": server.channel,
+            "track": 11,
+            "audioTrack": 12,
+            "audioLane": true,
+            "audioEnabled": true,
+            "width": 1280,
+            "height": 720,
+            "fps": 60,
+            "requestedKbps": 8000,
+            "manual": false,
+            "codec": "h265"
+        });
+        writeln!(writer, "{config}")?;
+        writer.flush()?;
+
+        let ready =
+            read_event_until(&mut events, Duration::from_secs(5), |e| e["event"] == "ready")
+                .await?;
+        assert_eq!(ready["track"], 11);
+        assert_eq!(ready["codec"], "h265");
+        assert_eq!(ready["width"], 1280);
+        assert_eq!(ready["height"], 720);
+        assert_eq!(ready["fps"], 60);
+        assert_eq!(ready["paused"], false);
+        let generation = ready["generation"].as_u64().context("missing generation")?;
+
+        let audio_bound = read_event_until(&mut events, Duration::from_secs(5), |e| {
+            e["event"] == "status" && e["audioState"] == "bound"
+        })
+        .await?;
+        assert_eq!(audio_bound["paused"], false);
+
+        // Verify host presence advertises the HEVC publication and bound game audio lane.
+        let fp = invite::parse_pin(&server.pin)?;
+        let (watch_ep, watch_conn) =
+            client::connect_with(&server.address, fp, NativeTransport::Udp).await?;
+        let presence = client::publish::member_request(
+            &watch_conn,
+            &server.session,
+            "presence",
+            json!({"channel": server.channel}),
+        )
+        .await?;
+        let advertised = presence["tracks"]
+            .as_array()
+            .and_then(|tracks| tracks.iter().find(|t| t["track"] == 11 && t["kind"] == "video"))
+            .context("HEVC video track missing from presence")?;
+        assert_eq!(advertised["codec"], "h265");
+        assert_eq!(advertised["generation"], generation);
+        assert_eq!(advertised["format"]["width"], 1280);
+        assert_eq!(advertised["format"]["height"], 720);
+        assert_eq!(advertised["format"]["fps"], 60);
+        assert_eq!(advertised["format"]["color"], "sdr");
+        assert_eq!(advertised["game_audio_track"], 12);
+
+        // Connect both a raw QUIC watcher (video + audio) and Noise's real
+        // NativeVideoReceiver (which validates HEVC Annex B VPS/SPS/PPS/IRAP & slices).
+        let _ = client::publish::member_request(
+            &watch_conn,
+            &server.session,
+            "media",
+            json!({"channel": server.channel, "role": {"kind": "watch", "tracks": [11, 12]}}),
+        )
+        .await?;
+        let watch_login = client::Login {
+            address: server.address.clone(),
+            pin: server.pin.clone(),
+            invite_hash: String::new(),
+            session: server.session.clone(),
+            transport: NativeTransport::Udp,
+        };
+        let mut native_rx = client::playback::NativeVideoReceiver::watch_publication(
+            &watch_login,
+            server.channel,
+            client::playback::Publication {
+                track: 11,
+                generation,
+            },
+        )
+        .await?;
+        assert_eq!(native_rx.codec, Codec::H265);
+        assert_eq!(native_rx.size(), (1280, 720));
+
+        // 1. Pre-keyframe HEVC delta must be dropped; real HEVC Annex B keyframe
+        // arrives first (clearing relay NEEDS_FIRST), then delta arrives intact.
+        writer.write_all(&encode_video_frame(false, 1_000, hevc_delta))?;
+        writer.write_all(&encode_video_frame(true, 90_000, hevc_kf))?;
+        writer.flush()?;
+
+        let rx_kf = tokio::time::timeout(Duration::from_secs(3), native_rx.next_unit())
+            .await
+            .context("native_rx HEVC keyframe")??;
+        assert!(rx_kf.keyframe);
+        assert_eq!(rx_kf.rtp_time, 90_000);
+        assert_eq!(rx_kf.payload.as_ref(), hevc_kf);
+
+        let mut raw_kf_stream =
+            tokio::time::timeout(Duration::from_secs(3), watch_conn.accept_uni())
+                .await
+                .context("raw watcher HEVC keyframe")??;
+        let raw_kf = media::decode(Bytes::from(raw_kf_stream.read_to_end(256 * 1024).await?))?;
+        assert_eq!(raw_kf.codec, Codec::H265);
+        assert!(raw_kf.keyframe);
+        assert_eq!(raw_kf.rtp_time, 90_000);
+        assert_eq!(raw_kf.payload.as_ref(), hevc_kf);
+
+        writer.write_all(&encode_video_frame(false, 91_500, hevc_delta))?;
+        writer.flush()?;
+
+        let rx_delta = tokio::time::timeout(Duration::from_secs(3), native_rx.next_unit())
+            .await
+            .context("native_rx HEVC delta")??;
+        assert!(!rx_delta.keyframe);
+        assert_eq!(rx_delta.rtp_time, 91_500);
+        assert_eq!(rx_delta.sequence, rx_kf.sequence.wrapping_add(1));
+        assert_eq!(rx_delta.payload.as_ref(), hevc_delta);
+
+        let mut raw_delta_stream =
+            tokio::time::timeout(Duration::from_secs(3), watch_conn.accept_uni())
+                .await
+                .context("raw watcher HEVC delta")??;
+        let raw_delta =
+            media::decode(Bytes::from(raw_delta_stream.read_to_end(256 * 1024).await?))?;
+        assert_eq!(raw_delta.codec, Codec::H265);
+        assert!(!raw_delta.keyframe);
+        assert_eq!(raw_delta.rtp_time, 91_500);
+        assert_eq!(raw_delta.sequence, raw_kf.sequence.wrapping_add(1));
+        assert_eq!(raw_delta.payload.as_ref(), hevc_delta);
+
+        // 2. Opus game audio works alongside HEVC.
+        let pcm = stereo_sine_f32_le(1200);
+        writer.write_all(&encode_packet_frame(PKT_AUDIO_PCM, &pcm))?;
+        writer.flush()?;
+        let audio_dgram =
+            tokio::time::timeout(Duration::from_secs(3), watch_conn.read_datagram()).await??;
+        let audio_unit = media::decode(audio_dgram)?;
+        assert_eq!(audio_unit.track, 12);
+        assert_eq!(audio_unit.codec, Codec::Opus);
+        assert!(!audio_unit.payload.is_empty());
+
+        // 3. Viewer keyframe request reaches stdout JSONL.
+        control::request_keyframe(&watch_conn, 11).await?;
+        let kf_ev = read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["event"] == "keyframe" && e["reason"] == "viewer"
+        })
+        .await?;
+        assert_eq!(kf_ev["reason"], "viewer");
+
+        // 4. Pause keeps watchers connected, suppresses viewer keyframe feedback,
+        // and drops any incoming HEVC frames without re-sending earlier pictures.
+        writer.write_all(&encode_packet_frame(PKT_PAUSE, &[]))?;
+        writer.flush()?;
+        let paused_ev = read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["event"] == "status" && e["reason"] == "pause" && e["paused"] == true
+        })
+        .await?;
+        assert_eq!(paused_ev["awaitingKeyframe"], true);
+
+        control::request_keyframe(&watch_conn, 11).await?;
+        writer.write_all(&encode_video_frame(true, 180_000, hevc_kf))?;
+        writer.flush()?;
+        let during_pause =
+            tokio::time::timeout(Duration::from_millis(250), watch_conn.accept_uni()).await;
+        assert!(
+            during_pause.is_err(),
+            "no HEVC frame may be sent while paused"
+        );
+        assert!(
+            watch_conn.close_reason().is_none(),
+            "HEVC watcher must stay connected while paused"
+        );
+
+        // 5. Resume emits keyframe("resume"), drops pre-keyframe HEVC deltas,
+        // and delivers the next fresh HEVC keyframe cleanly.
+        writer.write_all(&encode_packet_frame(PKT_RESUME, &[]))?;
+        writer.flush()?;
+        let resume_kf = read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["event"] == "keyframe" && e["reason"] == "resume"
+        })
+        .await?;
+        assert_eq!(resume_kf["reason"], "resume");
+
+        writer.write_all(&encode_video_frame(false, 200_000, hevc_delta))?;
+        writer.write_all(&encode_video_frame(true, 210_000, hevc_kf))?;
+        writer.flush()?;
+
+        let mut resumed_stream =
+            tokio::time::timeout(Duration::from_secs(3), watch_conn.accept_uni()).await??;
+        let resumed_unit =
+            media::decode(Bytes::from(resumed_stream.read_to_end(256 * 1024).await?))?;
+        assert_eq!(resumed_unit.codec, Codec::H265);
+        assert!(resumed_unit.keyframe);
+        assert_eq!(resumed_unit.rtp_time, 210_000);
+        assert_eq!(resumed_unit.payload.as_ref(), hevc_kf);
+
+        let rx_resumed =
+            tokio::time::timeout(Duration::from_secs(3), native_rx.next_unit()).await??;
+        assert!(rx_resumed.keyframe);
+        assert_eq!(rx_resumed.rtp_time, 210_000);
+        assert_eq!(rx_resumed.payload.as_ref(), hevc_kf);
+
+        // 6. Live changes: rate update, a new HEVC format, and audio toggle off/on.
+        let mut rate = Vec::new();
+        rate.extend_from_slice(&4_500u32.to_be_bytes());
+        rate.push(1);
+        writer.write_all(&encode_packet_frame(PKT_RATE_CONFIG, &rate))?;
+        writer.flush()?;
+        let rate_ev = read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["event"] == "status" && e["requestedKbps"] == 4500 && e["manual"] == true
+        })
+        .await?;
+        assert_eq!(rate_ev["effectiveKbps"], 4500);
+
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1920u16.to_be_bytes());
+        fmt.extend_from_slice(&1080u16.to_be_bytes());
+        fmt.extend_from_slice(&30u16.to_be_bytes());
+        writer.write_all(&encode_packet_frame(PKT_VIDEO_FORMAT, &fmt))?;
+        writer.flush()?;
+
+        let fmt_ev = read_event_until(&mut events, Duration::from_secs(5), |e| {
+            e["event"] == "status" && e["reason"] == "format" && e["width"] == 1920
+        })
+        .await?;
+        assert_eq!(fmt_ev["height"], 1080);
+        assert_eq!(fmt_ev["fps"], 30);
+        assert_eq!(fmt_ev["awaitingKeyframe"], true);
+        writer.write_all(&encode_video_frame(true, 300_000, hevc_kf))?;
+        writer.write_all(&encode_video_frame(false, 303_000, hevc_delta))?;
+        writer.flush()?;
+
+        let mut fmt_got = Vec::new();
+        for _ in 0..2 {
+            let mut s =
+                tokio::time::timeout(Duration::from_secs(3), watch_conn.accept_uni()).await??;
+            fmt_got.push(media::decode(Bytes::from(s.read_to_end(256 * 1024).await?))?);
+        }
+        fmt_got.sort_by_key(|u| u.rtp_time);
+        assert_eq!(fmt_got[0].codec, Codec::H265);
+        assert!(fmt_got[0].keyframe);
+        assert_eq!(fmt_got[0].rtp_time, 300_000);
+        assert_eq!(fmt_got[1].codec, Codec::H265);
+        assert!(!fmt_got[1].keyframe);
+        assert_eq!(fmt_got[1].rtp_time, 303_000);
+        assert_eq!(fmt_got[1].sequence, fmt_got[0].sequence.wrapping_add(1));
+
+        // Verify presence updated the HEVC track's format while preserving codec "h265".
+        let (_check_ep, check_conn) =
+            client::connect_with(&server.address, fp, NativeTransport::Udp).await?;
+        let presence_after = client::publish::member_request(
+            &check_conn,
+            &server.session,
+            "presence",
+            json!({"channel": server.channel}),
+        )
+        .await?;
+        let updated = presence_after["tracks"]
+            .as_array()
+            .and_then(|tracks| tracks.iter().find(|t| t["track"] == 11 && t["kind"] == "video"))
+            .context("updated HEVC track missing from presence")?;
+        assert_eq!(updated["codec"], "h265");
+        assert_eq!(updated["format"]["width"], 1920);
+        assert_eq!(updated["format"]["height"], 1080);
+        assert_eq!(updated["format"]["fps"], 30);
+
+        // Toggle game audio off and back on while HEVC video stays live.
+        writer.write_all(&encode_packet_frame(PKT_AUDIO_CONFIG, &[0]))?;
+        writer.flush()?;
+        let _ = read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["event"] == "status" && e["reason"] == "audio" && e["audioState"] == "off"
+        })
+        .await?;
+
+        writer.write_all(&encode_packet_frame(PKT_AUDIO_CONFIG, &[1]))?;
+        writer.flush()?;
+        let re_bound = read_event_until(&mut events, Duration::from_secs(5), |e| {
+            e["event"] == "status" && e["reason"] == "audio" && e["audioState"] == "bound"
+        })
+        .await?;
+        assert_eq!(re_bound["audioState"], "bound");
+
+        // 7. Clean STOP.
+        writer.write_all(&encode_packet_frame(PKT_STOP, &[]))?;
+        writer.flush()?;
+        let ended =
+            read_event_until(&mut events, Duration::from_secs(3), |e| e["event"] == "ended")
+                .await?;
+        assert_eq!(ended["reason"], "stop");
+        assert!(ended["framesSent"].as_u64().unwrap() >= 5);
+        assert!(ended["keyframesSent"].as_u64().unwrap() >= 3);
+        assert!(ended["audioPacketsSent"].as_u64().unwrap() >= 2);
+
+        drop(writer);
+        let code = tokio::time::timeout(Duration::from_secs(3), helper).await??;
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        drop(native_rx);
+        watch_ep.close(0u8.into(), b"test done");
+        server.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hevc_alias_paused_start_and_format_overflow_recovery() -> Result<()> {
+        // Synthetic VideoToolbox-shaped HEVC Annex B access units:
+        // VPS (type 32 = 0x40), SPS (33 = 0x42), PPS (34 = 0x44), IDR_N_LP (20 = 0x28),
+        // and TRAIL_R delta (type 1 = 0x02).
+        let vt_hevc_kf: &[u8] = &[
+            0, 0, 0, 1, 0x40, 0x01, 0xaa,
+            0, 0, 0, 1, 0x42, 0x01, 0xbb,
+            0, 0, 0, 1, 0x44, 0x01, 0xcc,
+            0, 0, 0, 1, 0x28, 0x01, 0xdd,
+        ];
+        let vt_hevc_delta: &[u8] = &[0, 0, 0, 1, 0x02, 0x01, 0xee];
+
+        let server = TestServer::start().await?;
+        let (reader, mut writer) = std::io::pipe()?;
+        let (sink, mut events) = channel_sink();
+
+        let helper = tokio::spawn(run_cli(Vec::new(), reader, sink));
+
+        let config = json!({
+            "host": server.address,
+            "pin": server.pin,
+            "session": server.session,
+            "channel": server.channel,
+            "track": 15,
+            "audioEnabled": false,
+            "width": 1920,
+            "height": 1080,
+            "fps": 60,
+            "codec": "hevc",
+            "paused": true
+        });
+        writeln!(writer, "{config}")?;
+        writer.flush()?;
+
+        let ready =
+            read_event_until(&mut events, Duration::from_secs(5), |e| e["event"] == "ready")
+                .await?;
+        assert_eq!(ready["codec"], "h265");
+        assert_eq!(ready["paused"], true);
+
+        let fp = invite::parse_pin(&server.pin)?;
+        let (watch_ep, watch_conn) =
+            client::connect_with(&server.address, fp, NativeTransport::Udp).await?;
+        let _ = client::publish::member_request(
+            &watch_conn,
+            &server.session,
+            "media",
+            json!({"channel": server.channel, "role": {"kind": "watch", "tracks": [15]}}),
+        )
+        .await?;
+
+        // Frames sent while initially paused must not reach the watcher.
+        writer.write_all(&encode_video_frame(true, 10_000, vt_hevc_kf))?;
+        writer.flush()?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), watch_conn.accept_uni())
+                .await
+                .is_err(),
+            "initially paused HEVC share must not forward frames"
+        );
+
+        // Resume triggers keyframe("resume") and delivers the first fresh HEVC keyframe.
+        writer.write_all(&encode_packet_frame(PKT_RESUME, &[]))?;
+        writer.flush()?;
+        let _ = read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["event"] == "keyframe" && e["reason"] == "resume"
+        })
+        .await?;
+
+        writer.write_all(&encode_video_frame(true, 90_000, vt_hevc_kf))?;
+        writer.flush()?;
+        let mut s0 =
+            tokio::time::timeout(Duration::from_secs(3), watch_conn.accept_uni()).await??;
+        let u0 = media::decode(Bytes::from(s0.read_to_end(64 * 1024).await?))?;
+        assert_eq!(u0.codec, Codec::H265);
+        assert!(u0.keyframe);
+        assert_eq!(u0.rtp_time, 90_000);
+        assert_eq!(u0.payload.as_ref(), vt_hevc_kf);
+
+        // Format change with staged GOP overflow discards the partial GOP, requests
+        // a fresh HEVC keyframe, drops stray deltas, and recovers cleanly.
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1280u16.to_be_bytes());
+        fmt.extend_from_slice(&720u16.to_be_bytes());
+        fmt.extend_from_slice(&30u16.to_be_bytes());
+        writer.write_all(&encode_packet_frame(PKT_VIDEO_FORMAT, &fmt))?;
+        writer.write_all(&encode_video_frame(true, 180_000, vt_hevc_kf))?;
+        for i in 1..=MAX_STAGED_FRAMES {
+            writer.write_all(&encode_video_frame(
+                false,
+                180_000 + i as u32 * 3000,
+                vt_hevc_delta,
+            ))?;
+        }
+        writer.flush()?;
+
+        let kf_req = read_event_until(&mut events, Duration::from_secs(5), |e| {
+            e["event"] == "keyframe" && e["reason"] == "format"
+        })
+        .await?;
+        assert_eq!(kf_req["reason"], "format");
+
+        writer.write_all(&encode_video_frame(false, 250_000, vt_hevc_delta))?;
+        writer.write_all(&encode_video_frame(true, 260_000, vt_hevc_kf))?;
+        writer.flush()?;
+
+        let mut s1 =
+            tokio::time::timeout(Duration::from_secs(3), watch_conn.accept_uni()).await??;
+        let u1 = media::decode(Bytes::from(s1.read_to_end(64 * 1024).await?))?;
+        assert_eq!(u1.codec, Codec::H265);
+        assert!(u1.keyframe);
+        assert_eq!(u1.rtp_time, 260_000);
+        assert_eq!(u1.payload.as_ref(), vt_hevc_kf);
+
+        drop(writer);
+        let ended =
+            read_event_until(&mut events, Duration::from_secs(3), |e| e["event"] == "ended")
+                .await?;
+        assert_eq!(ended["reason"], "eof");
+        let code = tokio::time::timeout(Duration::from_secs(3), helper).await??;
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        watch_ep.close(0u8.into(), b"test done");
+        server.stop().await;
+        Ok(())
+    }
+
+    #[test]
+    fn format_drain_deadline_disabled_while_update_in_flight() {
+        let fmt = noise_relay::client::publish::VideoFormat {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            color: noise_relay::client::publish::VideoColor::Sdr,
+        };
+        let elapsed = tokio::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(tokio::time::Instant::now);
+        // While a format update is in flight, an elapsed pending drain deadline
+        // must never be armed (otherwise select! would busy-loop).
+        assert_eq!(format_drain_deadline(true, Some((fmt, fmt, elapsed))), None);
+        assert_eq!(
+            format_drain_deadline(false, Some((fmt, fmt, elapsed))),
+            Some(elapsed)
+        );
+        assert_eq!(format_drain_deadline(false, None), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn format_update_a_b_a_serializes_in_flight_reannounces_a_and_suppresses_intermediate_events()
+    -> Result<()> {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let units = split_hevc_access_units(REAL_H265_STREAM);
+        let hevc_kf = strip_leading_hevc_aud(units[0]);
+        let hevc_delta = strip_leading_hevc_aud(units[1]);
+
+        let server = TestServer::start().await?;
+        let (reader, mut writer) = std::io::pipe()?;
+        let (sink, mut events) = channel_sink();
+
+        // Gate the first update_format (B) *after* the real server applies B so
+        // the client receives A while B is still in flight on the wire.
+        let (b_applied_tx, b_applied_rx) = oneshot::channel::<()>();
+        let (release_b_tx, release_b_rx) = oneshot::channel::<()>();
+        let b_applied_tx = Arc::new(Mutex::new(Some(b_applied_tx)));
+        let release_b_rx = Arc::new(Mutex::new(Some(release_b_rx)));
+        let active_rpcs = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let rpc_log = Arc::new(Mutex::new(Vec::<(u16, u16, u16)>::new()));
+
+        let updater: FormatUpdateFn = {
+            let b_applied_tx = b_applied_tx.clone();
+            let release_b_rx = release_b_rx.clone();
+            let active_rpcs = active_rpcs.clone();
+            let max_concurrent = max_concurrent.clone();
+            let rpc_log = rpc_log.clone();
+            Arc::new(move |publisher, announced| {
+                let b_applied_tx = b_applied_tx.clone();
+                let release_b_rx = release_b_rx.clone();
+                let active_rpcs = active_rpcs.clone();
+                let max_concurrent = max_concurrent.clone();
+                let rpc_log = rpc_log.clone();
+                Box::pin(async move {
+                    let prev = active_rpcs.fetch_add(1, Ordering::SeqCst);
+                    max_concurrent.fetch_max(prev + 1, Ordering::SeqCst);
+                    rpc_log
+                        .lock()
+                        .unwrap()
+                        .push((announced.width, announced.height, announced.fps));
+                    let res = publisher.update_format(announced).await;
+                    if let Some(tx) = b_applied_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_b_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    active_rpcs.fetch_sub(1, Ordering::SeqCst);
+                    res
+                })
+            })
+        };
+
+        let helper = tokio::spawn(run_cli_with_format_updater(
+            Vec::new(),
+            reader,
+            sink,
+            updater,
+        ));
+
+        // Start at format A: 1920x1080@60 HEVC.
+        let config = json!({
+            "host": server.address,
+            "pin": server.pin,
+            "session": server.session,
+            "channel": server.channel,
+            "track": 16,
+            "audioEnabled": false,
+            "width": 1920,
+            "height": 1080,
+            "fps": 60,
+            "codec": "h265"
+        });
+        writeln!(writer, "{config}")?;
+        writer.flush()?;
+        let _ = read_event_until(&mut events, Duration::from_secs(5), |e| e["event"] == "ready")
+            .await?;
+
+        let fp = invite::parse_pin(&server.pin)?;
+        let (watch_ep, watch_conn) =
+            client::connect_with(&server.address, fp, NativeTransport::Udp).await?;
+        let _ = client::publish::member_request(
+            &watch_conn,
+            &server.session,
+            "media",
+            json!({"channel": server.channel, "role": {"kind": "watch", "tracks": [16]}}),
+        )
+        .await?;
+
+        // Send initial HEVC keyframe at A to clear cold-start NEEDS_FIRST.
+        writer.write_all(&encode_video_frame(true, 10_000, hevc_kf))?;
+        writer.flush()?;
+        let mut s0 =
+            tokio::time::timeout(Duration::from_secs(3), watch_conn.accept_uni()).await??;
+        let _ = media::decode(Bytes::from(s0.read_to_end(256 * 1024).await?))?;
+
+        // Send format B (1280x720@30) and wait until the real server has applied B,
+        // while B's response is still held in flight.
+        let mut fmt_b = Vec::new();
+        fmt_b.extend_from_slice(&1280u16.to_be_bytes());
+        fmt_b.extend_from_slice(&720u16.to_be_bytes());
+        fmt_b.extend_from_slice(&30u16.to_be_bytes());
+        writer.write_all(&encode_packet_frame(PKT_VIDEO_FORMAT, &fmt_b))?;
+        writer.write_all(&encode_video_frame(true, 50_000, hevc_kf))?;
+        writer.flush()?;
+
+        tokio::time::timeout(Duration::from_secs(5), b_applied_rx)
+            .await
+            .context("timed out waiting for server to apply B")??;
+
+        // While B is in flight, revert back to A (1920x1080@60) and stage A's HEVC GOP.
+        let mut fmt_a = Vec::new();
+        fmt_a.extend_from_slice(&1920u16.to_be_bytes());
+        fmt_a.extend_from_slice(&1080u16.to_be_bytes());
+        fmt_a.extend_from_slice(&60u16.to_be_bytes());
+        writer.write_all(&encode_packet_frame(PKT_VIDEO_FORMAT, &fmt_a))?;
+        writer.write_all(&encode_video_frame(true, 90_000, hevc_kf))?;
+        writer.write_all(&encode_video_frame(false, 91_500, hevc_delta))?;
+        // The audio acknowledgement fences ingestion of A's frames without
+        // spending most of the 75 ms frame budget sleeping on Windows.
+        writer.write_all(&encode_packet_frame(PKT_AUDIO_CONFIG, &[0]))?;
+        writer.flush()?;
+        read_event_until(&mut events, Duration::from_secs(3), |e| {
+            assert_ne!(e["reason"], "format", "format B still in flight");
+            e["event"] == "status" && e["reason"] == "audio"
+        })
+        .await?;
+
+        // Release B's response -> helper must NOT emit status/keyframe for B, and
+        // must immediately reannounce A to the server.
+        let _ = release_b_tx.send(());
+
+        let mut seen_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let final_fmt_ev = loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .context("timed out waiting for final format A status")?
+                .context("events closed")?;
+            if ev["event"] == "status" && ev["reason"] == "format" {
+                break ev;
+            }
+            seen_events.push(ev);
+        };
+        assert_eq!(final_fmt_ev["width"], 1920);
+        assert_eq!(final_fmt_ev["height"], 1080);
+        assert_eq!(final_fmt_ev["fps"], 60);
+        let expired = final_fmt_ev["awaitingKeyframe"] == true;
+        let requests = seen_events
+            .iter()
+            .filter(|e| e["event"] == "keyframe" && e["reason"] == "format")
+            .count();
+        assert_eq!(
+            requests,
+            usize::from(expired),
+            "only expired A needs a replacement"
+        );
+        let expected = if expired {
+            // A slow real relay may outlive the staging budget. In that case
+            // the old GOP must be discarded and a fresh keyframe requested.
+            writer.write_all(&encode_video_frame(true, 120_000, hevc_kf))?;
+            writer.write_all(&encode_video_frame(false, 121_500, hevc_delta))?;
+            writer.flush()?;
+            120_000
+        } else {
+            90_000
+        };
+
+        // Verify strictly serialized RPCs [B, A] with max concurrency 1.
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *rpc_log.lock().unwrap(),
+            vec![(1280, 720, 30), (1920, 1080, 60)]
+        );
+
+        // Verify the real server's presence converged back to A (not stuck at B).
+        let (_check_ep, check_conn) =
+            client::connect_with(&server.address, fp, NativeTransport::Udp).await?;
+        let presence = client::publish::member_request(
+            &check_conn,
+            &server.session,
+            "presence",
+            json!({"channel": server.channel}),
+        )
+        .await?;
+        let track = presence["tracks"]
+            .as_array()
+            .and_then(|tracks| tracks.iter().find(|t| t["track"] == 16 && t["kind"] == "video"))
+            .context("track 16 missing from presence")?;
+        assert_eq!(track["codec"], "h265");
+        assert_eq!(track["format"]["width"], 1920);
+        assert_eq!(track["format"]["height"], 1080);
+        assert_eq!(track["format"]["fps"], 60);
+
+        // Watcher must receive only A's current GOP, never B's 50_000 frame.
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let mut s =
+                tokio::time::timeout(Duration::from_secs(3), watch_conn.accept_uni()).await??;
+            got.push(media::decode(Bytes::from(s.read_to_end(256 * 1024).await?))?);
+        }
+        got.sort_by_key(|u| u.rtp_time);
+        assert_eq!(got[0].codec, Codec::H265);
+        assert!(got[0].keyframe);
+        assert_eq!(got[0].rtp_time, expected);
+        assert_eq!(got[1].codec, Codec::H265);
+        assert!(!got[1].keyframe);
+        assert_eq!(got[1].rtp_time, expected + 1_500);
+
+        writer.write_all(&encode_packet_frame(PKT_STOP, &[]))?;
+        writer.flush()?;
+        let _ = read_event_until(&mut events, Duration::from_secs(3), |e| e["event"] == "ended")
+            .await?;
+
+        drop(writer);
+        let code = tokio::time::timeout(Duration::from_secs(3), helper).await??;
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        watch_ep.close(0u8.into(), b"test done");
+        server.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn format_update_a_b_c_a_while_paused_coalesces_without_busy_loop_or_keyframes()
+    -> Result<()> {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let units = split_hevc_access_units(REAL_H265_STREAM);
+        let hevc_kf = strip_leading_hevc_aud(units[0]);
+
+        let server = TestServer::start().await?;
+        let (reader, mut writer) = std::io::pipe()?;
+        let (sink, mut events) = channel_sink();
+
+        let (b_applied_tx, b_applied_rx) = oneshot::channel::<()>();
+        let (release_b_tx, release_b_rx) = oneshot::channel::<()>();
+        let b_applied_tx = Arc::new(Mutex::new(Some(b_applied_tx)));
+        let release_b_rx = Arc::new(Mutex::new(Some(release_b_rx)));
+        let active_rpcs = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let rpc_log = Arc::new(Mutex::new(Vec::<(u16, u16, u16)>::new()));
+
+        let updater: FormatUpdateFn = {
+            let b_applied_tx = b_applied_tx.clone();
+            let release_b_rx = release_b_rx.clone();
+            let active_rpcs = active_rpcs.clone();
+            let max_concurrent = max_concurrent.clone();
+            let rpc_log = rpc_log.clone();
+            Arc::new(move |publisher, announced| {
+                let b_applied_tx = b_applied_tx.clone();
+                let release_b_rx = release_b_rx.clone();
+                let active_rpcs = active_rpcs.clone();
+                let max_concurrent = max_concurrent.clone();
+                let rpc_log = rpc_log.clone();
+                Box::pin(async move {
+                    let prev = active_rpcs.fetch_add(1, Ordering::SeqCst);
+                    max_concurrent.fetch_max(prev + 1, Ordering::SeqCst);
+                    rpc_log
+                        .lock()
+                        .unwrap()
+                        .push((announced.width, announced.height, announced.fps));
+                    let res = publisher.update_format(announced).await;
+                    if let Some(tx) = b_applied_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_b_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    active_rpcs.fetch_sub(1, Ordering::SeqCst);
+                    res
+                })
+            })
+        };
+
+        let helper = tokio::spawn(run_cli_with_format_updater(
+            Vec::new(),
+            reader,
+            sink,
+            updater,
+        ));
+
+        let config = json!({
+            "host": server.address,
+            "pin": server.pin,
+            "session": server.session,
+            "channel": server.channel,
+            "track": 17,
+            "audioEnabled": false,
+            "width": 1920,
+            "height": 1080,
+            "fps": 60,
+            "codec": "h265",
+            "paused": true
+        });
+        writeln!(writer, "{config}")?;
+        writer.flush()?;
+        let ready =
+            read_event_until(&mut events, Duration::from_secs(5), |e| e["event"] == "ready")
+                .await?;
+        assert_eq!(ready["paused"], true);
+
+        let fp = invite::parse_pin(&server.pin)?;
+        let (watch_ep, watch_conn) =
+            client::connect_with(&server.address, fp, NativeTransport::Udp).await?;
+        let _ = client::publish::member_request(
+            &watch_conn,
+            &server.session,
+            "media",
+            json!({"channel": server.channel, "role": {"kind": "watch", "tracks": [17]}}),
+        )
+        .await?;
+
+        // While paused, send B (1280x720@30), wait until server applies B, then
+        // queue C (1440x900@60) and A (1920x1080@60), and hold B past
+        // FORMAT_DRAIN_TIMEOUT so any obsolete drain deadline would be elapsed.
+        let encode_fmt = |w: u16, h: u16, fps: u16| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(6);
+            buf.extend_from_slice(&w.to_be_bytes());
+            buf.extend_from_slice(&h.to_be_bytes());
+            buf.extend_from_slice(&fps.to_be_bytes());
+            encode_packet_frame(PKT_VIDEO_FORMAT, &buf)
+        };
+        writer.write_all(&encode_fmt(1280, 720, 30))?;
+        writer.flush()?;
+        tokio::time::timeout(Duration::from_secs(5), b_applied_rx)
+            .await
+            .context("timed out waiting for server to apply B while paused")??;
+
+        writer.write_all(&encode_fmt(1440, 900, 60))?;
+        writer.write_all(&encode_fmt(1920, 1080, 60))?;
+        writer.flush()?;
+
+        // Hold B beyond FORMAT_DRAIN_TIMEOUT while A is queued.
+        tokio::time::sleep(FORMAT_DRAIN_TIMEOUT + Duration::from_millis(50)).await;
+        let _ = release_b_tx.send(());
+
+        let mut seen_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let fmt_ev = loop {
+            let ev = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .context("timed out waiting for paused format A status")?
+                .context("events closed")?;
+            if ev["event"] == "status" && ev["reason"] == "format" {
+                break ev;
+            }
+            seen_events.push(ev);
+        };
+        assert_eq!(fmt_ev["paused"], true);
+        assert_eq!(fmt_ev["width"], 1920);
+        assert_eq!(fmt_ev["height"], 1080);
+        assert_eq!(fmt_ev["fps"], 60);
+        assert_eq!(fmt_ev["awaitingKeyframe"], true);
+        assert!(
+            !seen_events.iter().any(|e| e["event"] == "keyframe"),
+            "no keyframe event may be emitted while paused: {seen_events:?}"
+        );
+
+        // C was coalesced away; server saw strictly serialized [B, A].
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *rpc_log.lock().unwrap(),
+            vec![(1280, 720, 30), (1920, 1080, 60)]
+        );
+
+        // Server presence is back at A, and nothing was sent while paused.
+        let (_check_ep, check_conn) =
+            client::connect_with(&server.address, fp, NativeTransport::Udp).await?;
+        let presence = client::publish::member_request(
+            &check_conn,
+            &server.session,
+            "presence",
+            json!({"channel": server.channel}),
+        )
+        .await?;
+        let track = presence["tracks"]
+            .as_array()
+            .and_then(|tracks| tracks.iter().find(|t| t["track"] == 17 && t["kind"] == "video"))
+            .context("track 17 missing from presence")?;
+        assert_eq!(track["format"]["width"], 1920);
+        assert_eq!(track["format"]["height"], 1080);
+        assert_eq!(track["format"]["fps"], 60);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), watch_conn.accept_uni())
+                .await
+                .is_err(),
+            "no frame may be sent while paused"
+        );
+
+        // Resume delivers a fresh HEVC keyframe cleanly.
+        writer.write_all(&encode_packet_frame(PKT_RESUME, &[]))?;
+        writer.flush()?;
+        let _ = read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["event"] == "keyframe" && e["reason"] == "resume"
+        })
+        .await?;
+        writer.write_all(&encode_video_frame(true, 120_000, hevc_kf))?;
+        writer.flush()?;
+        let mut s =
+            tokio::time::timeout(Duration::from_secs(3), watch_conn.accept_uni()).await??;
+        let u = media::decode(Bytes::from(s.read_to_end(256 * 1024).await?))?;
+        assert_eq!(u.codec, Codec::H265);
+        assert!(u.keyframe);
+        assert_eq!(u.rtp_time, 120_000);
 
         writer.write_all(&encode_packet_frame(PKT_STOP, &[]))?;
         writer.flush()?;

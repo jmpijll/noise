@@ -56,6 +56,24 @@ enum CaptureAudioChoice: Equatable, Sendable {
 
 typealias CaptureActiveAudio = CaptureAudioChoice
 
+enum CaptureVideoCodec: String, Sendable {
+    /// Hardware first, with Apple's software encoder as a fallback (W191).
+    case h264
+    /// Hardware only. The pipeline fails instead of changing codec.
+    case h265
+
+    var displayName: String { self == .h264 ? "H.264" : "H.265" }
+}
+
+/// A tested mode only describes one encoder configuration. Window resizes
+/// and frame-rate changes must make a fresh choice.
+struct HardwareEncoderMode: Equatable, Sendable {
+    let width: Int
+    let height: Int
+    let fps: Int
+    let lowLatency: Bool
+}
+
 struct CaptureSettings: Equatable, Sendable {
     /// Upper bounds. The source is scaled down to fit and never enlarged.
     var maxWidth = 1920
@@ -63,6 +81,8 @@ struct CaptureSettings: Equatable, Sendable {
     var framesPerSecond = 60
     var bitrateKbps = 8_000
     var showsCursor = true
+    var codec: CaptureVideoCodec = .h264
+    var hevcProbe: HardwareEncoderMode?
 }
 
 struct CaptureEngineConfiguration: Sendable {
@@ -74,7 +94,7 @@ struct CaptureEngineConfiguration: Sendable {
 }
 
 struct CaptureVideoPacket: Sendable {
-    /// One H.264 Annex B access unit.
+    /// One Annex B access unit in the codec chosen in `CaptureSettings`.
     let data: Data
     let isKeyframe: Bool
     let width: Int
@@ -99,6 +119,7 @@ struct CaptureEncoderInfo: Equatable, Sendable {
     let isLowLatency: Bool
     let width: Int
     let height: Int
+    var codec: CaptureVideoCodec = .h264
 }
 
 struct CaptureStats: Equatable, Sendable {
@@ -130,6 +151,7 @@ enum CaptureEndReason: Equatable, Sendable {
     case displayDisconnected
     /// Stopped from the macOS screen sharing menu.
     case stoppedInSystem
+    case encoderFailed
     case captureFailed(String)
 }
 

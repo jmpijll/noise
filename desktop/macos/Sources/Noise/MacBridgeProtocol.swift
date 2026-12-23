@@ -1,4 +1,5 @@
 import Foundation
+import VideoToolbox
 
 struct MacBridgeError: LocalizedError, Equatable {
     let message: String
@@ -87,7 +88,10 @@ enum MacBridgeScript {
             catch (error) { return Promise.reject(error); }
           };
           const fixed = (name, value) => Object.defineProperty(window, name, { value: Object.freeze(value) });
-          fixed('noiseMac', { request });
+          fixed('noiseMac', { request,
+            av1HardwareDecode: \(VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)),
+            hevcHardwareDecode: \(VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
+          });
           fixed('__noiseDesktop', {
             saveSession: session => request('saveSession', { session: JSON.stringify(session || {}) }),
             loadSession: () => request('loadSession').then(session => session ? JSON.parse(session) : null),

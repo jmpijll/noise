@@ -347,9 +347,9 @@ final class CaptureEngine {
             filter: pick.filter,
             configuration: CaptureStreamSession.videoConfiguration(
                 width: size.width, height: size.height, settings: settings),
-            type: .screen, queue: pipeline.queue,
+            type: .screen, queue: pipeline.sampleQueue,
             handlers: handlers(generation: generation, picture: { [weak pipeline] buffer, time in
-                pipeline?.submit(buffer, at: time)
+                pipeline?.offer(buffer, at: time)
             }, stopped: { [weak self] error in
                 gate.close(generation)
                 DispatchQueue.main.async { [weak self] in self?.videoStopped(error, generation: generation) }
@@ -465,6 +465,7 @@ final class CaptureEngine {
 
     func update(settings: CaptureSettings) async throws {
         guard share != nil else { throw CaptureFailure.notSharing }
+        guard share?.settings.codec == settings.codec else { throw CaptureFailure.busy }
         guard lifecycle.startToken == nil else { throw CaptureFailure.busy }
         shared.setBitrate(nil)
         share?.settings = settings
@@ -592,7 +593,9 @@ final class CaptureEngine {
     }
 
     private func pipelineFailed(_ message: String, generation: UInt64) {
-        if isLive(generation) { end(.captureFailed(message)) }
+        if isLive(generation) {
+            end(share?.settings.codec == .h265 ? .encoderFailed : .captureFailed(message))
+        }
     }
 
     private func videoStopped(_ error: NSError, generation: UInt64) {

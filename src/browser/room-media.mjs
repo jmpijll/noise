@@ -1,4 +1,5 @@
 import { nativeCodecs, startNativeView } from './native-watch.mjs';
+import { isMacApp } from './mac-settings.mjs';
 import { DeviceProfiles, knownDefaultInput } from './device-profiles.mjs';
 import { createPersonalMixer } from './personal-mixer.mjs';
 export { knownDefaultInput };
@@ -83,9 +84,16 @@ function labelButton(label, symbol, click) {
 
 function codecs(kind, codec, sending = false) {
   const rtp = sending ? globalThis.RTCRtpSender : globalThis.RTCRtpReceiver;
-  return rtp?.getCapabilities?.(kind)?.codecs.filter(
-    (c) => c.mimeType.toLowerCase() === kind + '/' + codec,
-  ) || [];
+  return rtp?.getCapabilities?.(kind)?.codecs.filter(c => {
+    if (c.mimeType.toLowerCase() !== kind + '/' + codec) return false;
+    // The relay sends Main (including 10-bit 4:2:0). An omitted profile
+    // means Main. High/Professional alone can't receive this stream.
+    if (!sending && codec === 'av1' && isMacApp()) {
+      const profile = /(?:^|;)\s*profile\s*=\s*([^;]*)/i.exec(c.sdpFmtpLine)?.[1];
+      return profile == null || profile.trim() === '0';
+    }
+    return true;
+  }) || [];
 }
 
 function mediaError(err) {
@@ -189,6 +197,24 @@ export function preferredCodecs(kind, codec, sending = false, preferBaseline = f
   const rtp = sending ? globalThis.RTCRtpSender : globalThis.RTCRtpReceiver;
   const rtx = rtp?.getCapabilities?.(kind)?.codecs.filter((c) => c.mimeType.toLowerCase() === 'video/rtx') || [];
   return [...chosen, ...rtx];
+}
+
+// VideoToolbox knows about the chip, not WebKit's RTP codec factory.
+// Check the same recvonly preferences that Peer.start uses. No local
+// description is installed, so this never gathers ICE or contacts a host.
+async function macReceiveOffer(codec, pc) {
+  const allowed = preferredCodecs('video', codec);
+  if (!allowed.length) return false;
+  const tx = pc.addTransceiver('video', {direction:'recvonly'});
+  if (!tx.setCodecPreferences) return false;
+  try { tx.setCodecPreferences(allowed); }
+  catch (error) {
+    if (['InvalidModificationError','NotSupportedError'].includes(error.name)) return false;
+    throw error;
+  }
+  const {sdp} = await pc.createOffer();
+  return /^a=recvonly\s*$/m.test(sdp) && sdp.split(/\r?\n/).some(line =>
+    /^a=rtpmap:\d+\s+(\w+)\/90000\s*$/i.exec(line)?.[1].toLowerCase() === codec);
 }
 
 // RFC 7587 §6.1: `stereo=1` is a receive-side Opus parameter. Chromium's
@@ -6927,17 +6953,35 @@ export class RoomMedia {
   }
 
   async decoderInfo(codec,format) {
-    let timer;
+    let timer, pc;
     try {
-      const probe = navigator.mediaCapabilities?.decodingInfo({type:'webrtc',video:{
+      const mac = (codec === 'av1' || codec === 'h265') && isMacApp();
+      if (mac) {
+        if (!codecs('video',codec).length) return {supported:false};
+        pc = new RTCPeerConnection({iceServers:[],bundlePolicy:'max-bundle'});
+      }
+      const estimate = navigator.mediaCapabilities?.decodingInfo({type:'webrtc',video:{
         contentType:'video/' + codec.toUpperCase(),width:format.width,height:format.height,
         framerate:format.fps || 60,bitrate:format.bitrate || 15000000}});
-      if (!probe) return null;
-      return await Promise.race([probe, new Promise(resolve => {
-        timer = setTimeout(() => resolve(null), 1000);
+      if (!estimate) return null;
+      const probe = Promise.all([estimate, mac ? macReceiveOffer(codec,pc) : true]);
+      const [info, offered] = await Promise.race([probe, new Promise(resolve => {
+        timer = setTimeout(() => resolve([null,true]), 1000);
       })]);
+      if (!offered) return {supported:false};
+      if (!mac || !info) return info;
+      // WebKit can under-report AV1 power efficiency (bug 311593).
+      // This is a room capability, never a measurement of live playback.
+      const hardware = codec === 'av1' ? window.noiseMac.av1HardwareDecode : window.noiseMac.hevcHardwareDecode;
+      // Some Mac WebKit builds return an empty file estimate for the AV1
+      // WebRTC query. It says nothing about RTP. Trust the actual recvonly
+      // offer plus VideoToolbox in that case, never a negative RTC result.
+      if (codec === 'av1' && info.configuration?.type === 'file' && !info.configuration.video)
+        return hardware === true ? {supported:true,powerEfficient:true} : null;
+      if (info.supported !== true) return info.supported === false ? info : null;
+      return {...info, powerEfficient:hardware === true};
     } catch { return null; }
-    finally { clearTimeout(timer); }
+    finally { clearTimeout(timer); pc?.close(); }
   }
 
   async reportDecoders(call) {

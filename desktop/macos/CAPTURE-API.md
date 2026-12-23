@@ -65,7 +65,11 @@ Create and call the engine on the main actor. These are safe from any thread: `h
 
 ## Media
 
-`CaptureVideoPacket`: `data` is one H.264 Annex B access unit with four-byte start codes. Key frames begin with SPS and PPS. No B-frames. `isKeyframe`, `width`, `height`, `timestampMicroseconds` (host clock, strictly increasing within one engine) and `generation`.
+`CaptureVideoPacket` carries one Annex B access unit with four-byte start codes in `data`. The publication fixes `CaptureSettings.codec` before capture. H.264 key frames begin with SPS and PPS. HEVC Main key frames include VPS, SPS, PPS and IDR. Both disable frame reordering. The packet also carries `isKeyframe`, `width`, `height`, `timestampMicroseconds` (host clock, strictly increasing within one engine) and `generation`.
+
+ScreenCaptureKit hands off each picture to a single pending slot on the encoder. A newer picture can replace one waiting for VideoToolbox. Closing the generation still fences all media delivery. HEVC requires a hardware encoder. If the startup probe fails, start the publisher in H.264. A failure during a live HEVC publication must never put H.264 bytes on the same track.
+
+The HEVC probe checks three blank frames before publishing. The encoder reuses the successful mode for matching dimensions and frame rate. Above the pixel rate of 1440p60 it tries ordinary real-time hardware first. At lower rates it tries dedicated low-latency hardware first. If creation fails it tries the other mode. A missing initial frame after 1.5 seconds, a missing forced IDR or an encoder error also triggers a retry with the alternate mode first. Four consecutive failures end the share. A new share then uses H.264 for the rest of the app session.
 
 - `generation` changes on every start, resume and switch. The first packet of a generation is a key frame.
 - Dimensions can change within a generation after a resize. That packet is a key frame. Call the host's format update before sending it.

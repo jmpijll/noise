@@ -13,7 +13,8 @@ Both server entry buttons call openLauncher. The native launcher and title bar o
 
 ## Sharing
 
-- shareStart takes startId (UUID), channel, room, track, audioTrack, session, pin, fps, resolution and kbps. It returns shareId when the picker opens. Only native code sees the picker catalog and private preview. Native code obtains the relay address directly from the authenticated presence response.
+- shareStart takes startId (UUID), channel, room, track, audioTrack, session, pin, fps, resolution, kbps and an optional codec preference. It returns shareId when the picker opens. Only native code sees the picker catalog and private preview. Native code obtains the relay address directly from the authenticated presence response. The live event carries the actual wire codec (`h264` or `h265`).
+- The origin-bound bridge exposes `av1HardwareDecode` and `hevcHardwareDecode` as read-only VideoToolbox capabilities. The web client also checks the receive offer in WebKit. Neither flag is an encoder or live playback statistic.
 - shareChange requires startId, sourceRevision and change. Supported actions are source, audio, quality, review, mute, resume, restoreAudio and dismiss. Mute also checks the previous muted state. shareStop requires startId.
 - Share events identify startId and shareId. Live and paused events carry sourceRevision, canResume, screen, audio, muted and quality readings. Ended, cancelled and error retire the transaction. Ignore stale events after a switch.
 - The native transaction posts set_publication, set_paused and end_publication for its own track and generation. Only generic Window and Screen titles reach the server. Pause stops local delivery immediately, before the HTTP acknowledgement. Resume keeps the publication and requests a fresh keyframe.

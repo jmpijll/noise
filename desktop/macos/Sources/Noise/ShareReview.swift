@@ -27,8 +27,12 @@ struct QualityPreset: Identifiable {
             ("Data saver", 720, 30, 8000), ("Balanced", 1080, 60, 12000), ("High", 1440, 60, 15000)
         ]
         return options.map { name, height, fps, rate in
-            QualityPreset(name: name, settings: CaptureSettings(maxWidth: height * 16 / 9,
-                maxHeight: height, framesPerSecond: fps, bitrateKbps: rate))
+            var settings = current
+            settings.maxWidth = height * 16 / 9
+            settings.maxHeight = height
+            settings.framesPerSecond = fps
+            settings.bitrateKbps = rate
+            return QualityPreset(name: name, settings: settings)
         } + [QualityPreset(name: "Custom", settings: current)]
     }
 }

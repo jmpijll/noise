@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ScreenShare, videoCodecOrder, chooseVideoCodec, preferMotionBaseline } from '../src/browser/screen-share.mjs';
-import { RoomMedia } from '../src/browser/room-media.mjs';
+import { RoomMedia, preferredCodecs } from '../src/browser/room-media.mjs';
 
 const all = ['av1','h265','h264','vp9','vp8'];
 const hd = {height:1080, fps:60, bitrate:12_000_000};
@@ -139,6 +139,114 @@ test('a complete Windows playback bridge adds hardware HEVC even when browser pl
   member.occupancy++;
   await refresh();
   assert.equal(stats.posts[1].reports.find(r=>r.codec==='h265').state,'unsupported');
+});
+
+function macReceiver(t) {
+  const {media,stats,refresh,member} = decoderFixture(t);
+  delete media.decoderInfo;
+  const bridge = {request(){}, av1HardwareDecode:true, hevcHardwareDecode:true};
+  replace(t,globalThis,'window',{noiseMac:bridge});
+  const profile = n => ({mimeType:'video/AV1',sdpFmtpLine:'level-idx=13;profile='+n});
+  const caps = {codecs:[profile(1),profile(0),{mimeType:'video/H265'},{mimeType:'video/rtx'}]};
+  RTCRtpReceiver.getCapabilities = () => caps;
+  replace(t,globalThis,'RTCRtpSender',RTCRtpReceiver);
+  replace(t,globalThis,'navigator',{mediaCapabilities:{
+    decodingInfo:async()=>({supported:true,powerEfficient:false,smooth:false}),
+  }});
+  const rtc = {opened:0, closed:0};
+  replace(t,globalThis,'RTCPeerConnection',class {
+    constructor() { rtc.opened++; }
+    addTransceiver(kind,{direction}) {
+      if (kind === 'video' && direction === 'recvonly')
+        return {setCodecPreferences:allowed=>{
+          if (rtc.reject) throw new DOMException('Denied','NotSupportedError');
+          this.codec = allowed[0].mimeType.slice(6);
+        }};
+    }
+    async createOffer() {
+      if (rtc.hang) return new Promise(()=>{});
+      return {sdp:'m=video 9 UDP/TLS/RTP/SAVPF 96\r\na='+(rtc.direction ?? 'recvonly')+
+        '\r\na=rtpmap:96 '+(rtc.codec ?? this.codec)+'/90000\r\n'};
+    }
+    close() { rtc.closed++; }
+  });
+  const reports = async () => {
+    member.occupancy++;
+    await refresh();
+    clearTimeout(media.call.decoderReporting.timer);
+    return Object.fromEntries(stats.posts.at(-1).reports.map(r=>[r.codec,r.state]));
+  };
+  const watch = () => media.decodeState({codec:'av1',format:{width:3840,height:2160,fps:60}});
+  return {rtc,caps,bridge,reports,watch};
+}
+
+test('Mac room reports combine VideoToolbox and WebRTC without granting an encoder',async t=>{
+  const {rtc,caps,bridge,reports,watch} = macReceiver(t);
+  assert.deepEqual(preferredCodecs('video','av1'),[caps.codecs[1],caps.codecs[3]]);
+  assert.deepEqual(preferredCodecs('video','av1',true),[caps.codecs[0],caps.codecs[1],caps.codecs[3]]);
+  const states = await reports();
+  assert.equal(states.av1,'hardware');
+  assert.equal(states.h265,'hardware');
+  assert.equal(await watch(),null);
+  const first = async state => (await videoCodecOrder('auto',{height:2160},
+    room({...state,h264:'hardware'}),['av1','h264']))[0];
+  assert.equal(await first(states),'av1');
+  bridge.av1HardwareDecode = false;
+  assert.equal(await watch(),'heavy');
+  navigator.mediaCapabilities.decodingInfo = async()=>({supported:true,powerEfficient:true,smooth:true});
+  delete bridge.hevcHardwareDecode;
+  const software = await reports();
+  assert.equal(software.av1,'software');
+  assert.equal(software.h265,'software');
+  assert.equal(await first(software),'h264');
+  assert.equal(rtc.opened,rtc.closed);
+});
+
+test('Mac AV1 requires Main, accepted preferences and an actual AV1 offer',async t=>{
+  const {rtc,caps,reports,watch} = macReceiver(t);
+  caps.codecs.splice(1,1);
+  assert.equal((await reports()).av1,'unsupported');
+  assert.equal(await watch(),'unsupported');
+  caps.codecs.push({mimeType:'video/AV1'});
+  assert.equal((await reports()).av1,'hardware');
+  rtc.reject = true;
+  assert.equal((await reports()).av1,'unsupported');
+  rtc.reject = false;
+  rtc.codec = 'H264';
+  assert.equal(await watch(),'unsupported');
+  delete rtc.codec;
+  navigator.mediaCapabilities.decodingInfo = async()=>({supported:false});
+  assert.equal(await watch(),'unsupported');
+  delete navigator.mediaCapabilities;
+  assert.equal((await reports()).av1,'unknown');
+  navigator.mediaCapabilities = {decodingInfo:async()=>({supported:true})};
+  rtc.hang = true;
+  const pending = watch();
+  assert.equal(rtc.opened,rtc.closed+1);
+  t.mock.timers.tick(1000);
+  assert.equal(await pending,null);
+  assert.equal(rtc.opened,rtc.closed);
+});
+
+test('M4 WebKit empty file result cannot veto a working WebRTC AV1 offer',async t=>{
+  const {rtc,bridge,reports,watch} = macReceiver(t);
+  navigator.mediaCapabilities.decodingInfo = async()=>({
+    supported:false,smooth:false,powerEfficient:false,configuration:{type:'file'},
+  });
+  assert.equal((await reports()).av1,'hardware');
+  assert.equal(await watch(),null);
+  bridge.av1HardwareDecode = false;
+  assert.equal((await reports()).av1,'unknown');
+  bridge.av1HardwareDecode = true;
+  rtc.direction = 'inactive';
+  assert.equal((await reports()).av1,'unsupported');
+  rtc.direction = 'recvonly';
+  rtc.codec = 'H264';
+  assert.equal(await watch(),'unsupported');
+  delete rtc.codec;
+  navigator.mediaCapabilities.decodingInfo = async()=>({supported:false,configuration:{type:'webrtc'}});
+  assert.equal((await reports()).av1,'unsupported');
+  assert.equal(await watch(),'unsupported');
 });
 
 test('a transient HEVC unknown can recover without posting identical reports on refresh',async t=>{

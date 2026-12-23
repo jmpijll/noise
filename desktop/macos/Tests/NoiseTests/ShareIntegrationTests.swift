@@ -41,6 +41,47 @@ final class ShareIntegrationTests: XCTestCase {
         }
     }
 
+    func testAutoRequiresCompletePositiveRemoteReports() throws {
+        func preview(_ states: [String], truncated: Bool = false) -> [String: Any] {
+            ["codec": "h265", "decoder_truncated": truncated,
+             "decoders": states.map { ["state": $0] }]
+        }
+        XCTAssertFalse(ShareRequest.canUseHEVC(preview(["hardware", "software"])))
+        for unavailable in [preview([]), preview(["unknown"]), preview(["hardware", "unsupported"]),
+                            preview(["hardware"], truncated: true), [:]] {
+            XCTAssertFalse(ShareRequest.canUseHEVC(unavailable))
+        }
+        XCTAssertTrue(ShareRequest.canUseHEVC(preview(["hardware", "hardware"])))
+    }
+
+    func testCodecSurvivesQualityChangesAndMatchesPublisher() throws {
+        var input = payload
+        input["codec"] = "h264"
+        let high = CaptureSettings(maxWidth: 2560, maxHeight: 1440)
+        XCTAssertFalse(try ShareRequest(origin: server, payload: input).considerHEVC(high))
+        input["codec"] = "h265"
+        XCTAssertTrue(try ShareRequest(origin: server, payload: input).considerHEVC(CaptureSettings()))
+        let request = try ShareRequest(origin: server, payload: payload)
+        XCTAssertFalse(request.considerHEVC(CaptureSettings()))
+        XCTAssertTrue(request.considerHEVC(high))
+        XCTAssertFalse(CaptureVideoPipeline.useRealtimeHEVC(width: 2560, height: 1440, fps: 60))
+        XCTAssertTrue(CaptureVideoPipeline.useRealtimeHEVC(width: 2560, height: 1440, fps: 120))
+        XCTAssertTrue(CaptureVideoPipeline.useRealtimeHEVC(width: 3840, height: 2160, fps: 60))
+        for codec in [CaptureVideoCodec.h264, .h265] {
+            for preset in QualityPreset.choices(CaptureSettings(codec: codec)) {
+                let config = try request.configuration(presence: [:], settings: preset.settings, audio: false)
+                XCTAssertEqual(config["codec"] as? String, codec.rawValue)
+            }
+        }
+    }
+
+    func testProbedHEVCStillMatchesHighPreset() {
+        let mode = HardwareEncoderMode(width: 2560, height: 1440, fps: 60, lowLatency: true)
+        let live = CaptureSettings(maxWidth: 2560, maxHeight: 1440, framesPerSecond: 60,
+                                   bitrateKbps: 15000, showsCursor: false, codec: .h265, hevcProbe: mode)
+        XCTAssertEqual(QualityPreset.choices(live).first { $0.settings == live }?.name, "High")
+    }
+
     func testMetadataMatchesServerContract() {
         let initial = SharePublication(window: true, rate: 8000)
         let update = SharePublication(window: true, rate: 15000)

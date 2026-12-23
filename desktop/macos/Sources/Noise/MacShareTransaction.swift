@@ -4,6 +4,9 @@ import AppKit
 /// previous reply, media pipe, pending audio choice, or launch credential.
 @MainActor
 final class MacShareTransaction {
+    // Retry on a new publication only. Reusing an old picker result after
+    // a failure would bypass the user's review of which source is shared.
+    private static var hevcFailed = false
     let id = UUID().uuidString
     let request: ShareRequest
     var onEnd: (() -> Void)?
@@ -199,7 +202,10 @@ final class MacShareTransaction {
             paused = true
         case .resumeAvailability(let value): resumable = value
         case .ended(let reason):
-            if case .captureFailed = reason { finish("error", "Capture stopped. Choose a source to share again.") }
+            if reason == .encoderFailed {
+                Self.hevcFailed = true
+                finish("error", "HEVC encoding stopped. Choose Go live again to share with H.264.")
+            } else if case .captureFailed = reason { finish("error", "Capture stopped. Choose a source to share again.") }
             else { finish("ended") }
             return
         case .audioActive(let choice):
@@ -240,7 +246,8 @@ final class MacShareTransaction {
         case "keyframe": capture.requestKeyframe(); return
         case "ready", "status":
             if event["event"] as? String == "ready" {
-                guard let gen = event["generation"] as? NSNumber else {
+                guard let gen = event["generation"] as? NSNumber,
+                      event["codec"] as? String == settings.codec.rawValue else {
                     finish("error", "Couldn’t confirm the stream with the server."); return
                 }
                 ready = true
@@ -289,7 +296,7 @@ final class MacShareTransaction {
             "type": "share", "shareId": id, "startId": request.startID,
             "state": paused ? "paused" : "live", "sourceRevision": revision,
             "screen": screen, "title": screen ? "Entire screen" : source?.appName ?? "Window",
-            "audio": audio, "muted": muted, "canResume": canResume, "codec": "h264",
+            "audio": audio, "muted": muted, "canResume": canResume, "codec": settings.codec.rawValue,
             "fps": settings.framesPerSecond, "resolution": settings.maxHeight,
             "kbps": settings.bitrateKbps, "metrics": actual
         ]
@@ -410,10 +417,17 @@ final class MacShareTransaction {
             }
             guard !stopped, !locked else { return }
             do {
+                // A publication has exactly one wire codec. Presets, a new source
+                // and Resume must all retain the one announced to the relay.
+                var target = target
+                target.codec = settings.codec
                 switch step {
                 case .start, .source:
                     if step == .start {
                         let room = try await request.post("presence", [:])
+                        guard !stopped, !locked else { return }
+                        target.hevcProbe = Self.hevcFailed ? nil : await request.probeHEVC(presence: room, target: target)
+                        target.codec = target.hevcProbe == nil ? .h264 : .h265
                         guard !stopped, !locked else { return }
                         let config = try request.configuration(presence: room, settings: target, audio: false)
                         try pipe.start(config: config, local: request.local)

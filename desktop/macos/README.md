@@ -1,6 +1,6 @@
 # Noise on Apple Silicon
 
-Use a Mac with an M1 or newer Apple chip and macOS 14 or later. This development build uses AppKit and the system WebKit for the Noise workspace, ScreenCaptureKit for sharing, VideoToolbox for H.264 and a bundled Rust publisher for the Noise relay. The Mac app gets its web client from the server you join. Use the same revision of the server for the Mac controls and the paused picture.
+Use a Mac with an M1 or newer Apple chip and macOS 14 or later. This development build uses AppKit and the system WebKit for the Noise workspace, ScreenCaptureKit for sharing, VideoToolbox for H.264 and HEVC, and a bundled Rust publisher for the Noise relay. The Mac app gets its web client from the server you join. Use the same revision of the server for the Mac controls and the paused picture.
 
 ## Build and run
 
@@ -21,6 +21,16 @@ To prepare a distribution archive, set `NOISE_MAC_IDENTITY` to a Developer ID Ap
 - Registered sessions use Keychain up to the original seven-day deadline. You can sign in for the current launch if Keychain is unavailable.
 - The system picker leads to a private review. Check the room, source and audio before going live. App audio can include other tabs and windows. A whole display starts silent. This WebKit host withholds All Mac audio because playback may run in another process and could include the call.
 - Minimising or locking pauses the picture and stream sound. Restore the window and choose Resume. Closing the source ends the share. Keep Presenter Overlay off. Noise pauses when macOS reports it, but a frame could arrive before that signal.
+
+## Video codecs
+
+The Mac chooses a codec after source review. Auto starts with H.264 through 1080p and above 60 fps. For 1440p and 4K at up to 60 fps it tries hardware HEVC. An existing H.264 preference stays in effect. An HEVC preference still requires a successful hardware probe and a complete set of hardware decoder reports from the other people in voice. An empty room, a missing report or an older host falls back to H.264.
+
+The relay fixes the codec for the life of the publication. Viewers outside voice and late arrivals are absent from the estimate. If a viewer cannot play a stream, stop and start again with that viewer in voice. If the HEVC encoder fails during a stream, Go live again uses H.264 for the rest of the app session and requires a fresh source review.
+
+Watching AV1 requires WebKit receiver support. Noise also checks VideoToolbox before reporting hardware capability. The live decoder is chosen by WebKit. The Mac publisher never encodes AV1.
+
+See the [M4 measurements and reproduction steps](../../docs/benchmarks/macos-codecs.md).
 
 ## Device checks before distribution
 

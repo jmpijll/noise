@@ -114,6 +114,7 @@ export class MacShare {
       Object.assign(active, {track, audioTrack, ...options});
       const result = await this.bridge.request('shareStart', {
         startId, channel, room:room?.name || 'this room', track, audioTrack, pin, session,
+        codec:['h264','h265'].includes(share.preferences.codec) ? share.preferences.codec : 'auto',
         ...options,
       });
       if (active !== share.active) { this.stop(active); return; }
@@ -301,7 +302,7 @@ export class MacShare {
       if (share.active !== active || revision !== active.sourceRevision) return;
       const viewers = Number.isInteger(active.viewers) ? ' · ' + active.viewers + ' watching' : '';
       heading.firstChild.textContent = 'Sharing ' + active.title + viewers;
-      heading.querySelector('.share-path').textContent = 'Mac · ' + active.codec.toUpperCase();
+      heading.querySelector('.share-path').textContent = active.codec === 'h265' ? 'Mac · HEVC' : 'Mac · H.264';
       if (!active.canResume && resume === document.activeElement) source.focus();
       resume.hidden = !active.canResume;
       resume.querySelector('span').textContent = 'Resume ' + active.title;
