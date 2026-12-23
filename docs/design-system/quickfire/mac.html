@@ -253,6 +253,23 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 .signin .reminder:not(.toast){margin-bottom:6px}
 .signin .reminder.toast{position:absolute;bottom:10px;right:10px;left:68px;box-shadow:0 5px 12px #0005}
 @media(max-width:390px){.signin .account{flex-wrap:wrap}.signin .account small{width:100%}.signin .frame{min-height:334px}}
+
+.signin .recovery{margin-bottom:0}
+.signin .recovery summary{color:var(--fg2)}
+.broadcast .frame{min-height:256px}
+.broadcast .panel{max-width:415px}
+.broadcast .scope{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding:9px 0;margin-top:8px}
+.broadcast .scope b{margin-right:3px}
+.broadcast .status-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0 8px}
+.broadcast .tag{font-weight:750;font-size:11px;letter-spacing:.3px;border-radius:4px;padding:2px 6px;background:var(--bg4);color:var(--fg)}
+.broadcast .tag.on{background:var(--red);color:var(--bg0)}
+.broadcast .tag.paused{color:var(--amber)}
+.broadcast .status-line .dim{margin-left:auto}
+.broadcast .split .chip{font-size:12px;padding:6px 9px}
+.broadcast .hint-box{border-radius:8px;background:var(--bg4);padding:10px 12px;font-size:13px;margin:9px 0;line-height:1.45}
+.broadcast .meter{height:4px;border-radius:4px;background:var(--bg4);margin:10px 0}
+.broadcast .meter span{display:block;width:45%;background:var(--amber);height:100%;border-radius:inherit}
+@media(max-width:390px){.broadcast .frame{min-height:306px}.broadcast .scope{gap:4px}.broadcast .scope .chip{font-size:12px;padding:5px 7px}}
 </style>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -274,7 +291,7 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/></symbol>
 </defs></svg>
 <main>
-<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button><button id="W180" data-page="180">W180 · Devices</button><button id="W181" data-page="181">W181 · Live mic</button><button id="W182" data-page="182">W182 · Bluetooth</button><button id="W183" data-page="183">W183 · Remember</button><button id="W184" data-page="184">W184 · Recovery</button><button id="W185" data-page="185">W185 · Other servers</button></nav>
+<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button><button id="W180" data-page="180">W180 · Devices</button><button id="W181" data-page="181">W181 · Live mic</button><button id="W182" data-page="182">W182 · Bluetooth</button><button id="W183" data-page="183">W183 · Remember</button><button id="W184" data-page="184">W184 · Recovery</button><button id="W185" data-page="185">W185 · Other servers</button><button id="W186" data-page="186">W186 · Screen audio</button><button id="W187" data-page="187">W187 · Switch</button><button id="W188" data-page="188">W188 · No audio</button></nav>
 <div class="heading"><h2></h2><div class="switch" role="group" aria-label="Simulated microphone"><button data-muted="false">Mic on</button><button data-muted="true">Muted</button></div></div>
 <div class="switch" id="viewer-mode" role="group" aria-label="Viewer device" hidden><button data-device="Mac">Mac</button><button data-device="Windows">Windows</button><button data-device="Phone">Phone</button></div>
 <p class="note"></p>
@@ -288,6 +305,18 @@ const icon=name=>'<svg aria-hidden="true" class="'+name+'" viewBox="0 0 24 24" f
 let muted=false;
 let device='Mac';
 const pages={
+  186:['Which audio choices belong beside a whole screen?', 'You selected a display in the Mac picker. Stream audio starts off. Your call mic stays separate. Only supported sources appear.',[
+    ['A · Picture only','Simple and private. You have to share a window instead to include app sound.'],
+    ['B · Off or one app','Share your game’s sound while showing the desktop. Can’t combine sound from several apps.'],
+    ['C · Also offer all Mac audio','Useful when several apps contribute sound. Requires an explicit choice and a warning about notifications.']]],
+  187:['What should viewers see when you change windows?', 'Sketchbook is live. You open Change source and pick a game. The game stays private until you confirm. This assumes Sketchbook stays open and visible.',[
+    ['A · Keep the old window live','No break in playback. People still see and hear the original source while you choose.'],
+    ['B · Pause while choosing','Hide the original picture and sound immediately. Cancelling leaves the stream paused until you press Resume.'],
+    ['C · Ask each time','Pick whether to pause before the Mac picker opens. More control, with an extra step on every switch.']]],
+  188:['What if the requested app audio can’t start?', 'You pressed Go live. Noise can capture the picture but couldn’t start the game’s audio. A quiet game alone never triggers this. Your call mic is unchanged.',[
+    ['A · Go live without sound','The picture starts immediately. A persistent notice lets you fix the audio, but viewers might watch in silence.'],
+    ['B · Ask before going live','Retry sound or start with video only. Prevents a surprise silent stream at the cost of one click.'],
+    ['C · Retry once automatically','Wait up to two seconds for sound. If it still fails, ask before sending video. A short wait can save a click.']]],
   183:['Should Noise remember you after you quit on Mac?', 'Registered accounts still need to sign in after seven days. Closing the window keeps Noise running. Remembering saves the session in Keychain, never your password.',[
     ['A · Remember automatically','Matches Windows. Convenient on a personal Mac, but you need to sign out on a shared login.'],
     ['B · Checked by default','Stay signed in across launches. Untick it to end local access when you quit.'],
@@ -385,8 +414,8 @@ const pages={
     ['B · Stay connected, mute','Protects a live mic on close. You’ll need to unmute to continue talking.'],
     ['C · Ask each time','You decide before the window closes. Adds a step every time.']]]
 };
-const rec={183:1,184:1,185:0};
-const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0,180:0,181:0,182:0};
+const rec={186:2,187:1,188:1};
+const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0,180:0,181:0,182:0,183:0,184:0,185:0};
 function badge(mode,state){
  const shape=mode===2?'':state===0?(mode===1?'quiet':'active'):['','active','muted','deaf'][state];
  return '<span class="badge">'+icon('mark')+(shape?'<i class="'+shape+'"></i>':'')+'</span>';
@@ -546,9 +575,34 @@ function macSession(id,i){
   const fallback='<span class="chip">Use password</span>';
   const retry='<span class="chip">Retry Keychain</span>';
   const oneTime='<span class="chip cta">Sign in for now</span>';
-  content='<div class="warning">Can’t access Mara’s saved sign-in in Keychain.</div>'+(i===1?'<div class="info">Retry or sign in with your password until you quit Noise.</div>':password)+'<div class="line pair">'+[oneTime,fallback+'<span class="chip cta">Retry Keychain</span>',retry+oneTime][i]+'</div>'+(i===0?'<div class="info">More options ⌄</div>':'');
+  content='<div class="warning">Can’t access Mara’s saved sign-in in Keychain.</div>'+(i===1?'<div class="info">Retry or sign in with your password until you quit Noise.</div>':password)+'<div class="line pair">'+[oneTime,fallback+'<span class="chip cta">Retry Keychain</span>',retry+oneTime][i]+'</div>'+'<details class="info recovery"><summary>More options</summary><div class="line">'+(i===0?retry:'')+'<span class="chip">Use a different account</span></div></details>';
  }
  return head+'<div class="frame"><div class="panel noise">'+title+content+'</div></div>';
+}
+function macBroadcast(id,i){
+ const chip=(label,style='')=>'<span class="chip '+style+'">'+label+'</span>';
+ const title=label=>'<div class="cap-header">'+icon('share')+label+'<small>Lounge</small></div>';
+ const actions=body=>'<div class="line split">'+body+'</div>';
+ const source=(label,name,sound,style='')=>'<div class="status-line"><span class="tag '+style+'">'+label+'</span><b>'+name+'</b><span class="dim">'+sound+'</span></div>';
+ const info=text=>'<div class="hint-box">'+text+'</div>';
+ const primary=label=>chip(label,'cta');
+ const cancel=chip('Cancel');
+ let body;
+ if(id===186){
+  const audio=chip('Off','chosen')+(i?chip('One app…'):'')+(i===2?chip('All Mac audio'):'');
+  const help=['Share a window to include sound.','Choose one app to include its audio across all windows.','All Mac audio includes other apps and notification sounds. Noise is excluded.'][i];
+  body=title('Go live · Entire screen')+'<div class="scope">'+icon('vol')+'<b>Audio</b>'+audio+'</div><div class="info '+(i===2?'warning':'')+'">'+help+'</div><div class="info">Anyone who can open Lounge can watch without joining.</div>'+actions(cancel+primary('Go live'));
+ }else if(id===187){
+  const current=i===1?source('PAUSED','Sketchbook','Audio paused','paused'):source('LIVE','Sketchbook','App audio on','on');
+  const detail=i===2?'How should we handle Sketchbook while you choose?':'<b>New window · Starbound Ridge</b><div class="info">All game windows · Audio starts on confirmation</div>';
+  body=title('Change source')+current+info(detail)+actions(cancel+(i===2?chip('Keep live')+primary('Pause first'):primary('Switch to game')));
+ }else{
+  const state=[source('LIVE','Starbound Ridge','Video only','on'),source('NOT LIVE','Starbound Ridge','No audio'),source('NOT LIVE','Starbound Ridge','Retrying…')][i];
+  const message=['Game audio couldn’t start. Viewers can see the game without sound.','Game audio couldn’t start. Retry or share just the picture.','Trying game audio once more…'][i];
+  const buttons=[chip('Dismiss')+primary('Change audio…'),cancel+chip('Video only')+primary('Retry audio'),cancel+chip('Video only')][i];
+  body=title(i?'Go live':'Sharing video only')+state+info(message)+(i===2?'<div class="meter"><span></span></div>':'')+actions(buttons);
+ }
+ return bar(3,false)+'<div class="frame"><div class="panel noise">'+body+'</div></div>';
 }
 function draw(){
  const page=Number(location.hash.replace('#W',''))||163;
@@ -564,8 +618,8 @@ function draw(){
  document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-pressed',+b.dataset.page===id));
  document.querySelectorAll('[data-muted]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.muted===String(muted)));
  $('#options').innerHTML=options.map(([name,desc],i)=>{
-  let scene=id>=183?macSession(id,i):id>=180?macEquipment(id,i):id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
-  return '<article><div class="mac '+(id>=183?'capture signin':id>=180?'capture equipment '+(id===182?'bt':id===181?'live-mic':''):id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
+  let scene=id>=186?macBroadcast(id,i):id>=183?macSession(id,i):id>=180?macEquipment(id,i):id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
+  return '<article><div class="mac '+(id>=186?'capture broadcast':id>=183?'capture signin':id>=180?'capture equipment '+(id===182?'bt':id===181?'live-mic':''):id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
  }).join('');
 }
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{location.hash='W'+b.dataset.page;draw()});

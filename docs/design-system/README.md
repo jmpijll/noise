@@ -638,6 +638,16 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 **W182 · Option A · Selected 23 December 2026.** In Check devices, when using a Bluetooth headset’s microphone may reduce playback quality, explain it directly under Microphone. Let the user choose a different input from the existing list. Keep the output unchanged. No additional prompt or automatic switch.
 
+### Noise 2.3 · Mac sign-in
+
+[Compare sign-in and recovery](quickfire/mac.html#W183). Keep the W101 host identity, W102 account boundaries and W120 server deadline.
+
+**W183 · Option A · Selected 23 December 2026.** Automatically remember a registered account on Mac as on Windows. Store the session credential in Keychain, never the password. Restore only for the matching server and account until the original seven-day deadline. Signing out clears that account’s credential. Keep the browser opt-in and guest rules unchanged.
+
+**W184 · Option A · Selected 23 December 2026.** When Keychain is temporarily unreadable, show the password field first. Put Retry Keychain and Use a different account under More options. A password sign-in during this outage lasts for this launch at most. Keep the unreadable entry untouched and never fall back to unprotected storage.
+
+**W185 · Option A · Selected 23 December 2026.** If the session on another Mac server expires with no active call or share there, show a lock on that server icon and include the sign-in requirement in its accessible name. Keep the current server and focus unchanged. Selecting the locked server opens sign-in. W109 still applies if expiry stops capture.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.
