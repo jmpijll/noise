@@ -51,7 +51,8 @@ iconutil -c icns "$icons" -o "$app/Contents/Resources/Noise.icns"
 args=(--force --sign "$identity" --options runtime)
 if [[ "$identity" != - ]]; then args+=(--timestamp); fi
 for file in "$app/Contents/Helpers/noise-mac-publish" "$app/Contents/MacOS/Noise"; do
-  lipo -verify_arch arm64 "$file"
+  # Older Xcode treats everything after -verify_arch as an architecture.
+  lipo "$file" -verify_arch arm64
   if otool -L "$file" | tail -n +2 | grep -Ev '^[[:space:]]+(/System/|/usr/lib/|@rpath/libswift)' ; then
     echo "Unexpected external library in $file" >&2
     exit 1
