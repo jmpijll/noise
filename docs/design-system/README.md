@@ -648,6 +648,16 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 **W185 · Option A · Selected 23 December 2026.** If the session on another Mac server expires with no active call or share there, show a lock on that server icon and include the sign-in requirement in its accessible name. Keep the current server and focus unchanged. Selecting the locked server opens sign-in. W109 still applies if expiry stops capture.
 
+### Noise 2.3 · Mac share sources and audio
+
+[Compare screen audio and source changes](quickfire/mac.html#W186). Keep the call microphone independent of outgoing stream audio.
+
+**W186 · Option C · Selected 23 December 2026.** Start each whole-screen share with audio Off. Offer One app and All Mac audio where supported. Explain that one app can include all its windows and tabs. Warn visibly that All Mac audio includes other apps and notification sounds. Exclude Noise itself and withhold the all-audio choice if that exclusion cannot be guaranteed. Never broaden capture on failure. W169’s saved per-app choice applies to window shares only.
+
+**W187 · Option B · Selected 23 December 2026.** When changing from one live Mac window to another, pause picture and stream audio before opening the picker. Use W171’s viewer placeholder. Review the new source and audio before sending either. Preserve a deliberate mute. Cancelling leaves viewers connected and the original share paused until explicit Resume on the same available window. W173 still ends the stream if the original window closes before the switch.
+
+**W188 · Option A · Selected 23 December 2026.** If the user presses Go live and the picture is ready but requested audio fails to start, start video immediately. Keep a Sharing video only warning with the reason, Change audio and Dismiss until dismissed, audio is restored, the source changes or sharing ends. Cancelling the audio picker keeps the warning. Silence, Off and deliberate mute never trigger it. Do not retry with a different source. Keep the saved per-app audio preference unchanged.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.

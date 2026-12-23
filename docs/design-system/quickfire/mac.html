@@ -111,7 +111,7 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 .capture .chip svg{width:15px;height:15px}
 .capture .spread{justify-content:space-between}
 
-#viewer-mode{width:fit-content;margin:8px 0}
+#viewer-mode,#game-mode{width:fit-content;margin:8px 0}
 .watching{background:var(--bg1);color:var(--fg);font:13px/1.35 var(--ui)}
 .watching.phone{max-width:342px;width:100%;margin:auto}
 .watching .device-top{display:flex;align-items:center;gap:8px;background:var(--bg2);height:32px;padding:0 12px;border-bottom:1px solid var(--line2)}
@@ -291,8 +291,9 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/></symbol>
 </defs></svg>
 <main>
-<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button><button id="W180" data-page="180">W180 · Devices</button><button id="W181" data-page="181">W181 · Live mic</button><button id="W182" data-page="182">W182 · Bluetooth</button><button id="W183" data-page="183">W183 · Remember</button><button id="W184" data-page="184">W184 · Recovery</button><button id="W185" data-page="185">W185 · Other servers</button><button id="W186" data-page="186">W186 · Screen audio</button><button id="W187" data-page="187">W187 · Switch</button><button id="W188" data-page="188">W188 · No audio</button></nav>
+<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button><button id="W180" data-page="180">W180 · Devices</button><button id="W181" data-page="181">W181 · Live mic</button><button id="W182" data-page="182">W182 · Bluetooth</button><button id="W183" data-page="183">W183 · Remember</button><button id="W184" data-page="184">W184 · Recovery</button><button id="W185" data-page="185">W185 · Other servers</button><button id="W186" data-page="186">W186 · Screen audio</button><button id="W187" data-page="187">W187 · Switch</button><button id="W188" data-page="188">W188 · No audio</button><button id="W189" data-page="189">W189 · Access</button><button id="W190" data-page="190">W190 · App closed</button><button id="W191" data-page="191">W191 · Encoder</button></nav>
 <div class="heading"><h2></h2><div class="switch" role="group" aria-label="Simulated microphone"><button data-muted="false">Mic on</button><button data-muted="true">Muted</button></div></div>
+<div class="switch" id="game-mode" role="group" aria-label="Game state" hidden><button data-game="closed">Game closed</button><button data-game="back">Game reopened</button></div>
 <div class="switch" id="viewer-mode" role="group" aria-label="Viewer device" hidden><button data-device="Mac">Mac</button><button data-device="Windows">Windows</button><button data-device="Phone">Phone</button></div>
 <p class="note"></p>
 <div id="options"></div>
@@ -303,8 +304,21 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 const $=s=>document.querySelector(s);
 const icon=name=>'<svg aria-hidden="true" class="'+name+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#i-'+name+'" width="24" height="24"/></svg>';
 let muted=false;
+let gameBack=true;
 let device='Mac';
 const pages={
+  189:['After you allow screen capture, how should you continue?', 'You returned from System Settings. Noise checks access again when possible. Every option still requires you to pick a source, review it and press Go live.',[
+    ['A · Retry manually','One button checks access and reopens the picker. You may need to try again if the change hasn’t taken effect.'],
+    ['B · Show when it’s ready','Noise checks when you return and offers the picker once access works. You control when it opens.'],
+    ['C · Reopen the picker','If access is ready, go straight to the picker on return. Saves a tap but may interrupt you.']]],
+  190:['What if the app supplying sound quits?', 'You’re sharing the whole screen with sound from one game. The game closes, then reopens. Noise stops its audio immediately. Sound only returns with your approval.',[
+    ['A · Choose audio again','Keep video live and show Change audio. You select the app again even if it’s the same game.'],
+    ['B · Offer the game when it returns','Keep video live. If Noise can verify the same app, restore its sound in one tap. The desktop stays visible while you wait.'],
+    ['C · Pause the share','Hide the desktop when the game quits. Review audio before resuming. Viewers lose the picture too.']]],
+  191:['How visible should a switch to software encoding be?', 'While sharing a game window, hardware encoding stops. In this example software keeps up at 1080p60. The selected preset stays Balanced. Software may use more CPU.',[
+    ['A · Under Details in Sharing','Keeps Sharing compact. You have to expand Details to see why CPU use changed.'],
+    ['B · Show it in Sharing','Put the change beside quality in Sharing. Easy to check without a pop-up, but you might miss it.'],
+    ['C · Tell me once','Show a brief in-app notice with Review. Useful if the game slows down, but it can distract you.']]],
   186:['Which audio choices belong beside a whole screen?', 'You selected a display in the Mac picker. Stream audio starts off. Your call mic stays separate. Only supported sources appear.',[
     ['A · Picture only','Simple and private. You have to share a window instead to include app sound.'],
     ['B · Off or one app','Share your game’s sound while showing the desktop. Can’t combine sound from several apps.'],
@@ -414,8 +428,8 @@ const pages={
     ['B · Stay connected, mute','Protects a live mic on close. You’ll need to unmute to continue talking.'],
     ['C · Ask each time','You decide before the window closes. Adds a step every time.']]]
 };
-const rec={186:2,187:1,188:1};
-const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0,180:0,181:0,182:0,183:0,184:0,185:0};
+const rec={189:1,190:1,191:1};
+const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0,180:0,181:0,182:0,183:0,184:0,185:0,186:2,187:1,188:0};
 function badge(mode,state){
  const shape=mode===2?'':state===0?(mode===1?'quiet':'active'):['','active','muted','deaf'][state];
  return '<span class="badge">'+icon('mark')+(shape?'<i class="'+shape+'"></i>':'')+'</span>';
@@ -596,13 +610,28 @@ function macBroadcast(id,i){
   const current=i===1?source('PAUSED','Sketchbook','Audio paused','paused'):source('LIVE','Sketchbook','App audio on','on');
   const detail=i===2?'How should we handle Sketchbook while you choose?':'<b>New window · Starbound Ridge</b><div class="info">All game windows · Audio starts on confirmation</div>';
   body=title('Change source')+current+info(detail)+actions(cancel+(i===2?chip('Keep live')+primary('Pause first'):primary('Switch to game')));
+ }else if(id===189){
+  const access=['Check screen recording access again to choose what to share.','Screen recording access is ready. Choose what to share.',''][i];
+  body=i===2?'<div class="cap-header">Choose what to share<small>Mac picker</small></div><div class="choices line">'+chip('Entire screen')+chip('Window','chosen')+'</div>'+info('<b>Starbound Ridge</b>')+actions(cancel+primary('Select')):
+    title('Go live')+info(access)+'<div class="info">You’ll review the source in Noise before going live.</div>'+actions(cancel+primary(i?'Choose source…':'Retry'));
+ }else if(id===190){
+  const state=i===2?source('PAUSED','Entire screen','Audio off','paused'):source('LIVE','Entire screen','Video only','on');
+  const message=gameBack?['The game reopened. Choose an app to share sound again.','Starbound Ridge is open again. Its audio includes all game windows.','The game reopened. Check your audio before resuming the desktop.'][i]:
+    ['The game closed. Choose another app to share sound.','The game closed. When it returns, you can share its audio again.','The game closed. Viewers see your avatar until you resume.'][i];
+  const buttons=[chip('Dismiss')+primary('Change audio…'),gameBack?chip('Keep off')+primary('Share game audio'):chip('Dismiss')+primary('Change audio…'),chip('Stop sharing')+primary('Review share…')][i];
+  body=title(i===2?'Sharing paused':'Sharing video only')+state+info(message)+actions(buttons);
+ }else if(id===191){
+  const quality=source('LIVE','Starbound Ridge','Balanced','on');
+  const stats='<div class="line"><b>Encoder</b><span class="dim">H.264 · Software</span></div><div class="line"><b>Sending</b><span class="dim">1080p · 60 fps</span></div>';
+  const detail=info('Switched to software encoding. Noise may use more CPU.');
+  body=[title('Sharing')+quality+'<div class="line"><b>▾ Details</b></div>'+stats+actions(chip('Quality…')),title('Sharing')+quality+'<div class="line"><b>Quality</b><span class="dim">1080p · 60 fps</span></div>'+detail+actions(chip('Quality…')),title('Stream encoder changed')+quality+detail+actions(chip('Dismiss')+primary('Review'))][i];
  }else{
   const state=[source('LIVE','Starbound Ridge','Video only','on'),source('NOT LIVE','Starbound Ridge','No audio'),source('NOT LIVE','Starbound Ridge','Retrying…')][i];
   const message=['Game audio couldn’t start. Viewers can see the game without sound.','Game audio couldn’t start. Retry or share just the picture.','Trying game audio once more…'][i];
   const buttons=[chip('Dismiss')+primary('Change audio…'),cancel+chip('Video only')+primary('Retry audio'),cancel+chip('Video only')][i];
   body=title(i?'Go live':'Sharing video only')+state+info(message)+(i===2?'<div class="meter"><span></span></div>':'')+actions(buttons);
  }
- return bar(3,false)+'<div class="frame"><div class="panel noise">'+body+'</div></div>';
+ return bar(3,false)+'<div class="frame"><div class="panel noise '+(id===189&&i===2?'native':'')+'">'+body+'</div></div>';
 }
 function draw(){
  const page=Number(location.hash.replace('#W',''))||163;
@@ -610,6 +639,8 @@ function draw(){
  const [title,subtitle,options]=pages[id];
  $('.switch').hidden=id!==164&&id!==165&&id!==180;
  $('#viewer-mode').hidden=id!==171;
+ $('#game-mode').hidden=id!==190;
+ document.querySelectorAll('[data-game]').forEach(b=>b.setAttribute('aria-pressed',(b.dataset.game==='back')===gameBack));
  document.querySelectorAll('[data-device]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.device===device));
  $('#earlier').hidden=id!==163;
  $('#earlier div').innerHTML=pages.original[2].map(([name,desc],i)=>'<article><div class="mac">'+bar(i,false)+'<div class="back"></div></div><aside><h3>'+name+'</h3><p>'+desc+'</p></aside></article>').join('');
@@ -625,5 +656,6 @@ function draw(){
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{location.hash='W'+b.dataset.page;draw()});
 document.querySelectorAll('[data-muted]').forEach(b=>b.onclick=()=>{muted=b.dataset.muted==='true';draw()});
 document.querySelectorAll('[data-device]').forEach(b=>b.onclick=()=>{device=b.dataset.device;draw()});
+document.querySelectorAll('[data-game]').forEach(b=>b.onclick=()=>{gameBack=b.dataset.game==='back';draw();b.focus()});
 addEventListener('hashchange',draw);draw();
 </script></body></html>
