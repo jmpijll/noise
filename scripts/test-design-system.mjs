@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { test } from 'node:test';
+import { Script } from 'node:vm';
 import { file as soundFile, renderSounds } from './design-sound-preview.mjs';
 
 test('offline sound comparisons use the client synthesizer', () => {
@@ -64,6 +65,30 @@ test('all 18 voice trials retain three options and match the 2.2 design record',
     const options = [...trial.matchAll(/<strong>([ABC])<\/strong>(<em>Selected<\/em>)?/g)];
     assert.deepEqual(options.map(match => match[1]), ['A', 'B', 'C'], id);
     assert.deepEqual(options.filter(match => match[2]).map(match => match[1]), [decision[1]], id);
+  }
+});
+
+test('all 32 Mac trials retain their alternatives and match the 2.3 design record', () => {
+  const spec = read('../../docs/design-system/README.md');
+  const page = read('../../docs/design-system/quickfire/mac.html');
+  const script = page.split('<script>')[1].split('</script>')[0];
+  new Script(script, { filename: 'mac.html' }); // Parse without running the DOM code.
+  const selections = script.match(/const selected=\{([^}]+)\}/)[1];
+  const selected = new Map([...selections.matchAll(/(\d+):(\d+)/g)].map(([, id, index]) => [id, Number(index)]));
+  const trials = script.split('const pages={')[1].split('\n};')[0].split(/\n\s*(?=\w+:\[)/);
+  const options = key => {
+    const trial = trials.find(block => block.startsWith(key + ':['));
+    assert.ok(trial, key + ' has no comparison');
+    return [...trial.matchAll(/\['([A-F]) · /g)].map(match => match[1]).join('');
+  };
+  assert.equal(options('original'), 'ABC', 'W163 original alternatives');
+  for (let n = 163; n <= 194; n++) {
+    const id = 'W' + n;
+    assert.ok(page.includes('id="' + id + '" data-page="' + n + '"'), id + ' is unreachable');
+    const choices = options(n);
+    assert.equal(choices, n === 163 ? 'DEF' : 'ABC', id);
+    const choice = choices[selected.get(String(n))];
+    assert.ok(choice && spec.includes('**' + id + ' · Option ' + choice + ' · Selected'), id);
   }
 });
 

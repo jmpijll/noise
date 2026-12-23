@@ -668,6 +668,16 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 **W191 · Option B · Selected 23 December 2026.** If hardware encoding gives way to software during a Mac stream and quality holds steady, show the change and possible higher CPU use beside quality in Sharing. Keep W89’s sender health information and the selected preset. No separate alert. Show the actual current encoder and remove the notice when hardware encoding returns.
 
+### Noise 2.3 · Mac lock and sleep
+
+[Compare locking and waking the Mac](quickfire/mac.html#W192). These choices apply to a valid session. If the session ends, W109 stops the call and share and sign-in never restarts either.
+
+**W192 · Option A · Selected 23 December 2026.** Locking an awake Mac leaves an active call’s microphone and listening state unchanged. A live mic can still transmit while locked. Preserve mute, deafen and Listen only through unlock. Device loss and permission changes still apply. Unlocking alone never opens a mic.
+
+**W193 · Option B · Selected 23 December 2026.** At lock, stop sending the shared picture and stream audio immediately, including for whole-screen shares. Keep viewers connected with the W171 paused view. Never show the lock screen or the last frame. No lock timer. After unlock, offer Resume for the same verified source in the W172 menu and in Noise. Require explicit Resume, preserve any stream mute and keep Stop sharing available. Closing the source window still ends the stream under W173. W192 governs call audio independently.
+
+**W194 · Option B · Selected 23 December 2026.** After unlock, if sleep ended a call, offer Dismiss and one-click Rejoin muted for the named room with the current output shown. Recheck the account, room, access and output before rejoining. Respect device-loss safeguards. Dismiss leaves the user disconnected. Never reconnect automatically, open the mic or restart a share. A surviving call needs no rejoin offer.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.

@@ -313,7 +313,7 @@ const pages={
     ['C · Deafen and mute','Stop sound in both directions. Undeafen to listen again, then unmute to speak. Two steps to get back.']]],
   193:['What happens to a live share when you lock your Mac?', 'Picture and stream audio stop immediately. You unlock 20 seconds later. The source is still available. Your mic was already muted before lock. Viewers never see your lock screen or the last frame.',[
     ['A · End sharing','Viewers disconnect at lock. Starting again requires picking and reviewing a source.'],
-    ['B · Pause until Resume','Viewers see your avatar and a paused message. Resume the same source from the menu bar. Viewers may wait if you stay away.'],
+    ['B · Pause until Resume','Viewers see your avatar until you resume. They may wait if you stay away. In this example you muted your mic before locking.'],
     ['C · Pause for one minute','Resume within a minute or the stream ends. Limits waiting, but a short break can mean starting over.']]],
   194:['What if your call ended while your Mac slept?', 'You’ve unlocked your Mac. Lounge is still open, your session is valid and the same headphones are available. No option turns your mic back on or restarts sharing.',[
     ['A · Offer the usual join prompt','Review devices and choose how to join. More control, with an extra step.'],
@@ -440,8 +440,7 @@ const pages={
     ['B · Stay connected, mute','Protects a live mic on close. You’ll need to unmute to continue talking.'],
     ['C · Ask each time','You decide before the window closes. Adds a step every time.']]]
 };
-const rec={192:1,193:1,194:1};
-const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0,180:0,181:0,182:0,183:0,184:0,185:0,186:2,187:1,188:0,189:1,190:1,191:1};
+const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0,180:0,181:0,182:0,183:0,184:0,185:0,186:2,187:1,188:0,189:1,190:1,191:1,192:0,193:1,194:1};
 function badge(mode,state){
  const shape=mode===2?'':state===0?(mode===1?'quiet':'active'):['','active','muted','deaf'][state];
  return '<span class="badge">'+icon('mark')+(shape?'<i class="'+shape+'"></i>':'')+'</span>';
@@ -677,7 +676,7 @@ function draw(){
  document.querySelectorAll('[data-muted]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.muted===String(muted)));
  $('#options').innerHTML=options.map(([name,desc],i)=>{
   let scene=id===192?lockCall(i):id>=186?macBroadcast(id,i):id>=183?macSession(id,i):id>=180?macEquipment(id,i):id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
-  return '<article><div class="mac '+(id===192?'':id>=186?'capture broadcast':id>=183?'capture signin':id>=180?'capture equipment '+(id===182?'bt':id===181?'live-mic':''):id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
+  return '<article><div class="mac '+(id===192?'':id>=186?'capture broadcast':id>=183?'capture signin':id>=180?'capture equipment '+(id===182?'bt':id===181?'live-mic':''):id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
  }).join('');
 }
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{location.hash='W'+b.dataset.page;draw()});
