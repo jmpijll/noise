@@ -188,6 +188,34 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 .rollout .stage.update{min-height:290px}
 .rollout .stage.install{min-height:266px}
 @media(max-width:390px){.rollout .stage.update{min-height:355px}.rollout .stage.install{min-height:315px}.rollout .window{font-size:12px}.rollout .dialog .chip{padding:5px;font-size:12px}}
+
+.equipment .frame{min-height:272px;padding:10px;justify-content:center;align-items:center}
+.equipment .panel{width:min(100%,324px);align-self:center}
+.equipment .heading-row{font-size:12px;color:#ccc8d5;padding:4px 10px 3px}
+.equipment .menu-choice{padding:4px 10px;display:flex;align-items:center;gap:8px;min-height:26px}
+.equipment .tick{width:14px;flex-shrink:0;text-align:center}
+.equipment .source-title{font-size:15px;display:flex;align-items:center;gap:7px}
+.equipment .field{display:flex;justify-content:space-between;margin-top:8px;align-items:center;gap:6px;flex-wrap:wrap}
+.equipment .field>span:first-child{flex:1}
+.equipment .field .chip{padding:5px 8px;min-height:30px}
+.equipment .signal{color:var(--green);font-weight:600}
+.equipment .note-box{border-radius:8px;padding:9px 10px;background:var(--bg4);margin-top:10px}
+.equipment .note-box .info{margin-top:0;color:var(--fg)}
+.equipment .note-box .line{margin-top:7px}
+.equipment .note-box .chip{background:var(--bg2)}
+.equipment .muted{color:var(--red)}
+.equipment .test{font-weight:600}
+.equipment .test svg{width:12px;height:12px}
+.equipment .live-state{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.equipment .live-state small{font-size:12px}
+.equipment .wide{width:min(100%,410px)}
+.equipment .action-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin-top:8px}
+.equipment .action-grid .chip{white-space:normal;text-align:center;font-size:12px;line-height:1.35;padding:6px}
+.equipment .choice-note{font-size:12px;margin-top:10px;color:var(--fg2)}
+.equipment .disabled{color:var(--fg2)}
+.equipment.bt .frame{min-height:342px}
+.equipment.live-mic .frame{min-height:218px}
+@media(max-width:390px){.equipment.bt .frame{min-height:416px}.equipment .field>span:first-child{flex-basis:100%}.equipment .field{justify-content:flex-start}.equipment .wide{padding:10px}.equipment .split .chip{font-size:12px}}
 </style>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -208,7 +236,7 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></symbol>
 </defs></svg>
 <main>
-<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button></nav>
+<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button><button id="W180" data-page="180">W180 · Devices</button><button id="W181" data-page="181">W181 · Live mic</button><button id="W182" data-page="182">W182 · Bluetooth</button></nav>
 <div class="heading"><h2></h2><div class="switch" role="group" aria-label="Simulated microphone"><button data-muted="false">Mic on</button><button data-muted="true">Muted</button></div></div>
 <div class="switch" id="viewer-mode" role="group" aria-label="Viewer device" hidden><button data-device="Mac">Mac</button><button data-device="Windows">Windows</button><button data-device="Phone">Phone</button></div>
 <p class="note"></p>
@@ -222,6 +250,18 @@ const icon=name=>'<svg aria-hidden="true" class="'+name+'" viewBox="0 0 24 24" f
 let muted=false;
 let device='Mac';
 const pages={
+  180:['What should Audio devices open?', 'You’re in Lounge with a USB mic and AirPods. This is the next view from the Noise menu in the Mac menu bar.',[
+    ['A · One list, two groups','See every mic and output together. Quick to switch, but the menu grows with each device.'],
+    ['B · Separate submenus','The current pair stays visible in a short list. Open one more menu to see alternatives.'],
+    ['C · Voice & audio settings','Get device tests and more controls. Brings Noise in front of your current app.']]],
+  181:['How should you switch mics while speaking?', 'Your USB mic is live and working. You want to use the MacBook mic in this call. Muted and Listen only users always stay off when picking a device.',[
+    ['A · Switch in one click','An explicit “Switch live” command moves your voice immediately. A stray click could put a different mic on air.'],
+    ['B · Confirm the named mic','See which mic the room will hear before switching. One extra click. Your USB mic stays live until you confirm.'],
+    ['C · Mute first','Selecting the new mic mutes you. Unmute when ready. Safer for a private space, but interrupts speech.']]],
+  182:['How should Noise flag a Bluetooth audio trade-off?', 'You selected AirPods for both input and output in Check devices. Using their mic may lower playback quality. Nothing starts recording or changes automatically.',[
+    ['A · Explain under Microphone','Keeps the panel compact. Choose another mic from the list yourself.'],
+    ['B · Offer the MacBook mic','One click changes the input and keeps sound in AirPods. Only offer it if that mic is available.'],
+    ['C · Ask which matters more','Make the trade-off explicit before finishing. Adds a decision even if you’re happy with your setup.']]],
   177:['Where should Mac users discover the desktop app?', 'You’re using Noise in a browser on a Mac. Settings always offers the Apple Silicon download. You can keep using the web app.',[
     ['A · Settings only','Keeps the workspace clear. You have to know to look for the Mac app.'],
     ['B · First time you share','Offer once when you open Go live. The benefit is clear here, but it adds a line before sharing.'],
@@ -295,8 +335,8 @@ const pages={
     ['B · Stay connected, mute','Protects a live mic on close. You’ll need to unmute to continue talking.'],
     ['C · Ask each time','You decide before the window closes. Adds a step every time.']]]
 };
-const rec={177:1,178:1,179:2};
-const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0};
+const rec={180:0,181:1,182:1};
+const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0};
 function badge(mode,state){
  const shape=mode===2?'':state===0?(mode===1?'quiet':'active'):['','active','muted','deaf'][state];
  return '<span class="badge">'+icon('mark')+(shape?'<i class="'+shape+'"></i>':'')+'</span>';
@@ -315,9 +355,9 @@ function sharing(i){
 function keys(i){
  return bar(3,false)+'<div class="frame"><div class="panel noise"><div class="line">'+icon('mic')+'<b>Mute or unmute</b><span class="choice">⌃ ⇧ M</span></div><div class="item">'+(i===1?'Use shortcut in':'Use in other apps')+'<span class="choice">'+['Off','Choose… ⌄','On'][i]+'</span></div><p>'+['Only while Noise is in front.','Noise only  /  Any app during calls','Active in any app while you’re in a call.'][i]+'</p></div></div>';
 }
-function bar(style,off,open=false){
+function bar(style,off,open=false,speaking=false){
  const symbol=icon(off?'micoff':'mic');
- return '<div class="bar"><span class="status '+(open?'selected':'')+'">'+(style===4?icon('mark'):style===3?badge(1,off?2:0):style===0?symbol:icon('mark')+(style===1?symbol:(off?'Muted':'Mic on')))+'</span>'+icon('battery')+icon('wifi')+'<span class="time">Tue 19:42</span></div>';
+ return '<div class="bar"><span class="status '+(open?'selected':'')+'">'+(style===4?icon('mark'):style===3?badge(1,off?2:speaking?1:0):style===0?symbol:icon('mark')+(style===1?symbol:(off?'Muted':'Mic on')))+'</span>'+icon('battery')+icon('wifi')+'<span class="time">Tue 19:42</span></div>';
 }
 const row=(sym,label,tail='')=>'<div class="item">'+icon(sym)+label+'<span class="space dim">'+tail+'</span></div>';
 function panel(i){
@@ -409,6 +449,34 @@ function macRollout(id,i){
  }else body=dialog(i);
  return head+'<div class="stage '+(id===177?'':id===178?'install':'update')+'">'+body+'</div>';
 }
+function macEquipment(id,i){
+ const chip=(text,style='')=>'<span class="chip '+style+'">'+text+'</span>';
+ const title=(symbol,text)=>'<b class="source-title">'+icon(symbol)+text+'</b>';
+ const choice=(name,selected=false)=>'<div class="menu-choice"><span class="tick">'+(selected?'✓':'')+'</span>'+name+'</div>';
+ const heading=text=>'<div class="heading-row">'+text+'</div>';
+ const menu=content=>'<div class="panel">'+content+'</div>';
+ const card=content=>'<div class="panel noise wide">'+content+'</div>';
+ const field=(label,value)=>'<div class="field"><span>'+label+'</span>'+chip(value+' ⌄')+chip(icon('play')+'Test','test')+'</div>';
+ const controls=buttons=>'<div class="line split">'+buttons+'</div>';
+ let content;
+ if(id===180){
+  if(i===0)content=menu(heading('Microphone')+choice('USB mic',true)+choice('MacBook mic')+choice('AirPods mic')+'<hr>'+heading('Output')+choice('AirPods',true)+choice('MacBook speakers')+'<hr>'+row('gear','Voice & audio…'));
+  if(i===1)content=menu(heading('Audio devices')+row('mic','Microphone','USB mic  ›')+row('head','Output','AirPods  ›')+'<hr>'+row('gear','Voice & audio…'));
+  if(i===2)content=card(title('gear','Voice & audio')+field('Microphone','USB mic')+field('Output','AirPods')+controls(chip('Saved setups  ›')));
+ }else if(id===181){
+  const current='<div class="live-state">'+icon(i===2?'micoff':'mic')+'<b>Lounge</b><small class="space '+(i===2?'muted':'signal')+'">'+(i===2?'Muted':'USB mic · Live')+'</small></div>';
+  if(i===0)content=menu(heading('Lounge · Microphone')+choice('USB mic · Live',true)+'<hr>'+row('mic','Switch live to MacBook mic')+row('mic','Switch live to AirPods mic'));
+  if(i===1)content=card(current+title('mic','Switch to MacBook mic?')+'<div class="info">People in Lounge will hear the MacBook mic when you switch.</div>'+controls(chip('Cancel')+chip('Switch to MacBook mic','cta')));
+  if(i===2)content=card(current+title('micoff','MacBook mic selected')+'<div class="info">You’re muted until you turn on the new mic.</div>'+controls(chip('Stay muted')+chip('Unmute MacBook mic','cta')));
+ }else{
+  const warning='Using the AirPods mic may lower headphone sound quality.';
+  const hint=i===0?'<div class="info warning">'+warning+'</div>':'';
+  const actions=i===1?'<div class="line">'+chip('Use MacBook mic','chosen')+'</div>':'<div class="action-grid">'+chip('Headset convenience<br>AirPods mic')+chip('Playback quality<br>MacBook mic')+'</div>';
+  const offer=i===0?'':'<div class="note-box"><div class="info">'+warning+'</div>'+actions+'</div>';
+  content=card(title('head','Check devices')+field('Microphone','AirPods mic')+hint+field('Output','AirPods')+offer+'<div class="choice-note">☐ &nbsp;Use as my defaults</div>'+controls(chip('Done',i===2?'disabled':'cta')));
+ }
+ return bar(id===182?4:3,id===181&&i===2,id===180&&i!==2||id===181&&i===0,id===181&&i!==2)+'<div class="frame">'+content+'</div>';
+}
 function draw(){
  const page=Number(location.hash.replace('#W',''))||163;
  const id=Object.hasOwn(pages,page)?page:163;
@@ -423,8 +491,8 @@ function draw(){
  document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-pressed',+b.dataset.page===id));
  document.querySelectorAll('[data-muted]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.muted===String(muted)));
  $('#options').innerHTML=options.map(([name,desc],i)=>{
-  let scene=id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
-  return '<article><div class="mac '+(id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
+  let scene=id>=180?macEquipment(id,i):id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
+  return '<article><div class="mac '+(id>=180?'capture equipment '+(id===182?'bt':id===181?'live-mic':''):id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
  }).join('');
 }
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{location.hash='W'+b.dataset.page;draw()});

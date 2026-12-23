@@ -618,6 +618,16 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 **W176 · Option A · Selected 23 December 2026.** While Noise shares a whole screen on Mac, suppress Noise’s DM and voice invite banners. Keep unread messages and invitations accessible in Noise. Preserve the user’s sound preferences. This decision covers Noise’s own banners only.
 
+### Noise 2.3 · Getting and updating the Mac app
+
+[Compare desktop downloads and updates](quickfire/mac.html#W177). Keep W97’s Later, Escape and Skip this version behaviour, Settings dot and shared installation flow.
+
+**W177 · Option B · Selected 23 December 2026.** In a browser on Mac, offer the Apple Silicon app once when the user first opens Go live. Keep sharing in the browser available without installing anything. Keep the download in Settings.
+
+**W178 · Option B · Selected 23 December 2026.** If the Mac app discovers an update during a call or share, wait until both have ended. Show a quiet reminder with Review that opens the usual dialog. Keep the conversation and keyboard focus intact.
+
+**W179 · Option A · Selected 23 December 2026.** Offer “Update and restart” as the only installation action for a verified Mac update. Neither closing the window nor quitting queues an update. Recheck that calls and shares have ended before restarting.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.
