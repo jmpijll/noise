@@ -658,6 +658,16 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 **W188 · Option A · Selected 23 December 2026.** If the user presses Go live and the picture is ready but requested audio fails to start, start video immediately. Keep a Sharing video only warning with the reason, Change audio and Dismiss until dismissed, audio is restored, the source changes or sharing ends. Cancelling the audio picker keeps the warning. Silence, Off and deliberate mute never trigger it. Do not retry with a different source. Keep the saved per-app audio preference unchanged.
 
+### Noise 2.3 · Mac sharing recovery
+
+[Compare permissions, game audio and encoder changes](quickfire/mac.html#W189).
+
+**W189 · Option B · Selected 23 December 2026.** If the user went to System Settings for screen recording access, recheck access when they return to the pending share. Show Choose source when ready. Keep recovery instructions visible if still blocked. Don’t automatically reopen the picker or resume a cancelled request. W168’s source review and Go live action still apply.
+
+**W190 · Option B · Selected 23 December 2026.** During a whole-screen share with audio from one app, keep the picture live if that app quits. Stop its sound and show the video-only notice with Change audio. When the same app is verified again, offer Share [app] audio in one tap, with the reminder about other windows. Never restart audio automatically. Recheck the app and current share at activation. Retire the offer on dismissal, deliberate mute, source change or end of sharing. Never fall back to all Mac audio. Closing a shared window still follows W173.
+
+**W191 · Option B · Selected 23 December 2026.** If hardware encoding gives way to software during a Mac stream and quality holds steady, show the change and possible higher CPU use beside quality in Sharing. Keep W89’s sender health information and the selected preset. No separate alert. Show the actual current encoder and remove the notice when hardware encoding returns.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.

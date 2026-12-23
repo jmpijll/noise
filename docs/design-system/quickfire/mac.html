@@ -291,7 +291,7 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/></symbol>
 </defs></svg>
 <main>
-<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button><button id="W180" data-page="180">W180 · Devices</button><button id="W181" data-page="181">W181 · Live mic</button><button id="W182" data-page="182">W182 · Bluetooth</button><button id="W183" data-page="183">W183 · Remember</button><button id="W184" data-page="184">W184 · Recovery</button><button id="W185" data-page="185">W185 · Other servers</button><button id="W186" data-page="186">W186 · Screen audio</button><button id="W187" data-page="187">W187 · Switch</button><button id="W188" data-page="188">W188 · No audio</button><button id="W189" data-page="189">W189 · Access</button><button id="W190" data-page="190">W190 · App closed</button><button id="W191" data-page="191">W191 · Encoder</button></nav>
+<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button><button id="W180" data-page="180">W180 · Devices</button><button id="W181" data-page="181">W181 · Live mic</button><button id="W182" data-page="182">W182 · Bluetooth</button><button id="W183" data-page="183">W183 · Remember</button><button id="W184" data-page="184">W184 · Recovery</button><button id="W185" data-page="185">W185 · Other servers</button><button id="W186" data-page="186">W186 · Screen audio</button><button id="W187" data-page="187">W187 · Switch</button><button id="W188" data-page="188">W188 · No audio</button><button id="W189" data-page="189">W189 · Access</button><button id="W190" data-page="190">W190 · App closed</button><button id="W191" data-page="191">W191 · Encoder</button><button id="W192" data-page="192">W192 · Lock</button><button id="W193" data-page="193">W193 · Sharing</button><button id="W194" data-page="194">W194 · Wake</button></nav>
 <div class="heading"><h2></h2><div class="switch" role="group" aria-label="Simulated microphone"><button data-muted="false">Mic on</button><button data-muted="true">Muted</button></div></div>
 <div class="switch" id="game-mode" role="group" aria-label="Game state" hidden><button data-game="closed">Game closed</button><button data-game="back">Game reopened</button></div>
 <div class="switch" id="viewer-mode" role="group" aria-label="Viewer device" hidden><button data-device="Mac">Mac</button><button data-device="Windows">Windows</button><button data-device="Phone">Phone</button></div>
@@ -307,13 +307,25 @@ let muted=false;
 let gameBack=true;
 let device='Mac';
 const pages={
+  192:['When you lock your Mac, what happens to call audio?', 'Your mic was on in Lounge. The Mac stayed awake and connected. Here’s the menu just after unlocking. An already muted mic always stays muted.',[
+    ['A · Keep talking','Keep your mic and headphones as they were. You can walk away with a headset, but others could still hear the room.'],
+    ['B · Mute the mic','You can still listen. Unlocking leaves you muted until you unmute. Nearby people could hear the call on speakers.'],
+    ['C · Deafen and mute','Stop sound in both directions. Undeafen to listen again, then unmute to speak. Two steps to get back.']]],
+  193:['What happens to a live share when you lock your Mac?', 'Picture and stream audio stop immediately. You unlock 20 seconds later. The source is still available. Your mic was already muted before lock. Viewers never see your lock screen or the last frame.',[
+    ['A · End sharing','Viewers disconnect at lock. Starting again requires picking and reviewing a source.'],
+    ['B · Pause until Resume','Viewers see your avatar and a paused message. Resume the same source from the menu bar. Viewers may wait if you stay away.'],
+    ['C · Pause for one minute','Resume within a minute or the stream ends. Limits waiting, but a short break can mean starting over.']]],
+  194:['What if your call ended while your Mac slept?', 'You’ve unlocked your Mac. Lounge is still open, your session is valid and the same headphones are available. No option turns your mic back on or restarts sharing.',[
+    ['A · Offer the usual join prompt','Review devices and choose how to join. More control, with an extra step.'],
+    ['B · Offer Rejoin muted','One click returns you to Lounge with your mic muted. You choose when the call becomes audible again.'],
+    ['C · Rejoin in Listen only','Reconnect automatically after unlock. You hear the room right away, even if you weren’t ready to return.']]],
   189:['After you allow screen capture, how should you continue?', 'You returned from System Settings. Noise checks access again when possible. Every option still requires you to pick a source, review it and press Go live.',[
     ['A · Retry manually','One button checks access and reopens the picker. You may need to try again if the change hasn’t taken effect.'],
     ['B · Show when it’s ready','Noise checks when you return and offers the picker once access works. You control when it opens.'],
     ['C · Reopen the picker','If access is ready, go straight to the picker on return. Saves a tap but may interrupt you.']]],
   190:['What if the app supplying sound quits?', 'You’re sharing the whole screen with sound from one game. The game closes, then reopens. Noise stops its audio immediately. Sound only returns with your approval.',[
     ['A · Choose audio again','Keep video live and show Change audio. You select the app again even if it’s the same game.'],
-    ['B · Offer the game when it returns','Keep video live. If Noise can verify the same app, restore its sound in one tap. The desktop stays visible while you wait.'],
+    ['B · Offer the game when it returns','Keep video live. After Noise verifies the same app, one tap shares sound from all its windows. The desktop stays visible while you wait.'],
     ['C · Pause the share','Hide the desktop when the game quits. Review audio before resuming. Viewers lose the picture too.']]],
   191:['How visible should a switch to software encoding be?', 'While sharing a game window, hardware encoding stops. In this example software keeps up at 1080p60. The selected preset stays Balanced. Software may use more CPU.',[
     ['A · Under Details in Sharing','Keeps Sharing compact. You have to expand Details to see why CPU use changed.'],
@@ -428,8 +440,8 @@ const pages={
     ['B · Stay connected, mute','Protects a live mic on close. You’ll need to unmute to continue talking.'],
     ['C · Ask each time','You decide before the window closes. Adds a step every time.']]]
 };
-const rec={189:1,190:1,191:1};
-const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0,180:0,181:0,182:0,183:0,184:0,185:0,186:2,187:1,188:0};
+const rec={192:1,193:1,194:1};
+const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0,180:0,181:0,182:0,183:0,184:0,185:0,186:2,187:1,188:0,189:1,190:1,191:1};
 function badge(mode,state){
  const shape=mode===2?'':state===0?(mode===1?'quiet':'active'):['','active','muted','deaf'][state];
  return '<span class="badge">'+icon('mark')+(shape?'<i class="'+shape+'"></i>':'')+'</span>';
@@ -448,9 +460,9 @@ function sharing(i){
 function keys(i){
  return bar(3,false)+'<div class="frame"><div class="panel noise"><div class="line">'+icon('mic')+'<b>Mute or unmute</b><span class="choice">⌃ ⇧ M</span></div><div class="item">'+(i===1?'Use shortcut in':'Use in other apps')+'<span class="choice">'+['Off','Choose… ⌄','On'][i]+'</span></div><p>'+['Only while Noise is in front.','Noise only  /  Any app during calls','Active in any app while you’re in a call.'][i]+'</p></div></div>';
 }
-function bar(style,off,open=false,speaking=false){
+function bar(style,off,open=false,speaking=false,deaf=false){
  const symbol=icon(off?'micoff':'mic');
- return '<div class="bar"><span class="status '+(open?'selected':'')+'">'+(style===4?icon('mark'):style===3?badge(1,off?2:speaking?1:0):style===0?symbol:icon('mark')+(style===1?symbol:(off?'Muted':'Mic on')))+'</span>'+icon('battery')+icon('wifi')+'<span class="time">Tue 19:42</span></div>';
+ return '<div class="bar"><span class="status '+(open?'selected':'')+'">'+(style===4?icon('mark'):style===3?badge(1,deaf?3:off?2:speaking?1:0):style===0?symbol:icon('mark')+(style===1?symbol:(off?'Muted':'Mic on')))+'</span>'+icon('battery')+icon('wifi')+'<span class="time">Tue 19:42</span></div>';
 }
 const row=(sym,label,tail='')=>'<div class="item">'+icon(sym)+label+'<span class="space dim">'+tail+'</span></div>';
 function panel(i){
@@ -593,6 +605,12 @@ function macSession(id,i){
  }
  return head+'<div class="frame"><div class="panel noise">'+title+content+'</div></div>';
 }
+function lockCall(i){
+ const state=['Mic on','Muted','Deafened'][i];
+ const mic=i===2?'':row(i?'micoff':'mic',i?'Unmute':'Mute');
+ const controls=mic+row('head',i===2?'Undeafen':'Deafen')+row('share','Share screen')+row('gear','Audio devices','›')+row('phoneoff','Leave call');
+ return bar(3,!!i,true,false,i===2)+'<div class="frame"><div class="panel"><div class="item dim">Lounge · '+state+'</div><hr>'+controls+'<hr>'+row('mark','Open Noise')+'</div></div>';
+}
 function macBroadcast(id,i){
  const chip=(label,style='')=>'<span class="chip '+style+'">'+label+'</span>';
  const title=label=>'<div class="cap-header">'+icon('share')+label+'<small>Lounge</small></div>';
@@ -625,13 +643,22 @@ function macBroadcast(id,i){
   const stats='<div class="line"><b>Encoder</b><span class="dim">H.264 · Software</span></div><div class="line"><b>Sending</b><span class="dim">1080p · 60 fps</span></div>';
   const detail=info('Switched to software encoding. Noise may use more CPU.');
   body=[title('Sharing')+quality+'<div class="line"><b>▾ Details</b></div>'+stats+actions(chip('Quality…')),title('Sharing')+quality+'<div class="line"><b>Quality</b><span class="dim">1080p · 60 fps</span></div>'+detail+actions(chip('Quality…')),title('Stream encoder changed')+quality+detail+actions(chip('Dismiss')+primary('Review'))][i];
- }else{
+ }else if(id===188){
   const state=[source('LIVE','Starbound Ridge','Video only','on'),source('NOT LIVE','Starbound Ridge','No audio'),source('NOT LIVE','Starbound Ridge','Retrying…')][i];
   const message=['Game audio couldn’t start. Viewers can see the game without sound.','Game audio couldn’t start. Retry or share just the picture.','Trying game audio once more…'][i];
   const buttons=[chip('Dismiss')+primary('Change audio…'),cancel+chip('Video only')+primary('Retry audio'),cancel+chip('Video only')][i];
   body=title(i?'Go live':'Sharing video only')+state+info(message)+(i===2?'<div class="meter"><span></span></div>':'')+actions(buttons);
+ }else if(id===193){
+  const state=i?source('PAUSED','Sketchbook',i===2?'0:40 left':'Audio paused','paused'):source('ENDED','Sketchbook','Audio stopped');
+  const message=['Sharing ended when you locked your Mac. Viewers disconnected.','Viewers see your avatar. Resume to share Sketchbook again.','Viewers see your avatar. Sharing ends in 40 seconds unless you resume.'][i];
+  body=title(i?'Sharing paused':'Sharing ended')+state+info(message)+actions(i?chip('Stop sharing')+primary('Resume Sketchbook'):chip('Dismiss')+primary('Share again…'));
+ }else if(id===194){
+  const heading=i===2?'Back in Lounge':'Call ended during sleep';
+  const state=source(i===2?'LISTEN ONLY':'DISCONNECTED','Lounge','Studio headphones');
+  const message=['Check your mic and output before joining Lounge again.','Rejoin with your microphone muted. You can unmute in the call.','You rejoined after unlocking. You can hear the room. Your mic is off.'][i];
+  body='<div class="cap-header">'+icon('head')+heading+'</div>'+state+info(message)+actions([chip('Dismiss')+primary('Review and join…'),chip('Dismiss')+primary('Rejoin muted'),chip('Leave call')+primary('Open call')][i]);
  }
- return bar(3,false)+'<div class="frame"><div class="panel noise '+(id===189&&i===2?'native':'')+'">'+body+'</div></div>';
+ return (id===193?bar(3,true):id===194?bar(i===2?3:4,i===2):bar(3,false))+'<div class="frame"><div class="panel noise '+(id===189&&i===2?'native':'')+'">'+body+'</div></div>';
 }
 function draw(){
  const page=Number(location.hash.replace('#W',''))||163;
@@ -649,8 +676,8 @@ function draw(){
  document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-pressed',+b.dataset.page===id));
  document.querySelectorAll('[data-muted]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.muted===String(muted)));
  $('#options').innerHTML=options.map(([name,desc],i)=>{
-  let scene=id>=186?macBroadcast(id,i):id>=183?macSession(id,i):id>=180?macEquipment(id,i):id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
-  return '<article><div class="mac '+(id>=186?'capture broadcast':id>=183?'capture signin':id>=180?'capture equipment '+(id===182?'bt':id===181?'live-mic':''):id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
+  let scene=id===192?lockCall(i):id>=186?macBroadcast(id,i):id>=183?macSession(id,i):id>=180?macEquipment(id,i):id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
+  return '<article><div class="mac '+(id===192?'':id>=186?'capture broadcast':id>=183?'capture signin':id>=180?'capture equipment '+(id===182?'bt':id===181?'live-mic':''):id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
  }).join('');
 }
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{location.hash='W'+b.dataset.page;draw()});
