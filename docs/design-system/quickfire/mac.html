@@ -147,8 +147,8 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 .alerts .offer .action{margin-top:8px}
 .alerts .offer .action span{min-height:28px;display:inline-flex;align-items:center}
 .alerts .offer .action .primary{color:var(--bg0)}
-.alerts .off{margin-left:auto;display:inline-flex;align-items:center;gap:6px;color:var(--fg2);font-size:12px}
-.alerts .off:after{content:'';width:30px;height:18px;border-radius:20px;background:radial-gradient(circle at 9px 50%,var(--fg) 6px,transparent 7px),var(--bg1);border:1px solid var(--line2)}
+:is(.alerts,.equipment) .off{margin-left:auto;display:inline-flex;align-items:center;gap:6px;color:var(--fg2);font-size:12px}
+:is(.alerts,.equipment) .off:after{content:'';width:30px;height:18px;border-radius:20px;background:radial-gradient(circle at 9px 50%,var(--fg) 6px,transparent 7px),var(--bg1);border:1px solid var(--line2)}
 .alerts .banner{display:flex;align-items:center;gap:12px;max-width:336px;margin:0 0 7px auto;padding:10px 12px;border-radius:15px;background:#272836f5;box-shadow:0 6px 12px #0003,inset 0 0 0 1px #ffffff20;line-height:1.35}
 .banner .logo{width:34px;height:34px;flex-shrink:0;border-radius:9px;background:var(--bg1);color:var(--amber);display:grid;place-items:center}
 .banner .logo svg{width:28px;height:28px}
@@ -207,6 +207,8 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 .equipment .test{font-weight:600}
 .equipment .test svg{width:12px;height:12px}
 .equipment .live-state{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.equipment .restore{display:flex;align-items:center;gap:8px;margin-top:10px}
+.equipment .restore small{display:block;color:var(--fg2);font-size:12px}
 .equipment .live-state small{font-size:12px}
 .equipment .wide{width:min(100%,410px)}
 .equipment .action-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin-top:8px}
@@ -462,7 +464,9 @@ function macEquipment(id,i){
  if(id===180){
   if(i===0)content=menu(heading('Microphone')+choice('USB mic',true)+choice('MacBook mic')+choice('AirPods mic')+'<hr>'+heading('Output')+choice('AirPods',true)+choice('MacBook speakers')+'<hr>'+row('gear','Voice & audio…'));
   if(i===1)content=menu(heading('Audio devices')+row('mic','Microphone','USB mic  ›')+row('head','Output','AirPods  ›')+'<hr>'+row('gear','Voice & audio…'));
-  if(i===2)content=card(title('gear','Voice & audio')+field('Microphone','USB mic')+field('Output','AirPods')+controls(chip('Saved setups  ›')));
+  if(i===2)content=card(title('gear','Voice & audio')+field('Microphone','USB mic')+field('Output','AirPods')+
+    '<div class="restore"><div>Restore on reconnect<small>AirPods</small></div><span class="off" role="switch" aria-label="Restore on reconnect for AirPods" aria-checked="false" aria-disabled="true">Off</span></div>'+
+    controls(chip('Saved setups  ›')));
  }else if(id===181){
   const current='<div class="live-state">'+icon(i===2?'micoff':'mic')+'<b>Lounge</b><small class="space '+(i===2?'muted':'signal')+'">'+(i===2?'Muted':'USB mic · Live')+'</small></div>';
   if(i===0)content=menu(heading('Lounge · Microphone')+choice('USB mic · Live',true)+'<hr>'+row('mic','Switch live to MacBook mic')+row('mic','Switch live to AirPods mic'));
