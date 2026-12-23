@@ -578,6 +578,14 @@ Check devices, Settings and the in-call controls share one private test. Mute be
 
 Check the capture path before labelling a comparison. Ask the browser to disable its own suppression for the test. Some browsers keep the live call’s processing on a second track from the same microphone. If suppression stays on, use the W155 meter fallback. Do not stack Strong on top of it. Describe requested but unconfirmed effects separately from confirmed ones.
 
+### Noise 2.3 · Mac menu bar
+
+[Compare the Mac call controls](quickfire/mac.html). W163 is open. The example uses a provisional badge to illustrate W164–W167.
+
+**W164 · Option A · Selected 23 December 2026.** Clicking the Noise menu bar item during a call opens a native Mac menu with labelled actions. Name the room and current mic state in text. Keep Mute or Unmute, Deafen or Undeafen, Audio devices, Sharing, Leave call and Open Noise reachable by keyboard. Respect the existing microphone and mute guards.
+
+**W165 · Option A · Selected 23 December 2026.** Closing the Mac window keeps the call connected and leaves the microphone as it was. On the first close during a call, say the call continues and show the actual mic state. Mention any ongoing screen share. Closing never starts capture. Quit Noise disconnects and ends capture.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.

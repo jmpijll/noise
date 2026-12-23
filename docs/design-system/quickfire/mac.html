@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noise 2.3 · Mac call controls</title>
+<link rel="stylesheet" href="../../../src/browser/tokens.css">
+<style>
+@font-face{font-family:Figtree;src:url('../../../assets/fonts/figtree/Figtree-Variable.woff2') format('woff2');font-weight:300 900}
+*{box-sizing:border-box}
+body{margin:0;color:var(--fg);background:var(--bg0);font:14px/1.4 var(--ui)}
+main{max-width:780px;margin:auto}
+button{color:inherit;font:inherit;background:transparent;border:0;cursor:pointer}
+nav,.switch,.line,.status,.item,.tools,.heading,.bar,.title,.action,.dock{display:flex;align-items:center;gap:8px}
+nav{gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--border,var(--line2))}
+nav button{padding:10px 8px;min-height:44px;font-weight:650;font-size:13px}
+button[aria-pressed=true]{color:var(--foreground,var(--fg));box-shadow:inset 0 -2px var(--primary,var(--amber))}
+button:focus-visible{outline:2px solid var(--ring,var(--amber));outline-offset:-2px}
+button:hover{background:var(--secondary,var(--bg4))}
+h2,h3,p{margin:0}h2{font-size:18px;line-height:1.2}h3{font-size:15px;margin-bottom:4px}
+.heading{justify-content:space-between;flex-wrap:wrap;margin:15px 0 5px}
+.switch{gap:0;border:1px solid var(--border,var(--line2));border-radius:8px;overflow:hidden}
+.switch button{font-size:12px;padding:7px 10px}
+.note,article p,nav,footer{font-size:13px;color:var(--muted-foreground,var(--fg2))}
+.note{margin-bottom:10px}
+article{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(170px,1fr);align-items:center;gap:16px;padding:11px 0;border-top:1px solid var(--border,var(--line2))}
+aside small{display:inline-block;font-size:11px;font-weight:680;letter-spacing:.3px;margin:0 0 4px;color:var(--success,var(--green))}
+footer{border-top:1px solid var(--border,var(--line2));padding-top:8px}
+.mac{position:relative;overflow:hidden;border-radius:11px;isolation:isolate;color:#fff;background:radial-gradient(ellipse at 86% 152%,#e0ad98 2%,#ba777f 34%,transparent 35%),radial-gradient(ellipse at 30% 145%,#944f80 29%,#623970 55%,transparent 56%),linear-gradient(115deg,#183d65,#475da3 44%,#9176ac);box-shadow:inset 0 0 0 1px #ffffff18;font:13px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.mac svg{width:17px;height:17px;flex:none;display:block}
+.bar{background:#1218298c;height:30px;justify-content:flex-end;gap:14px;padding:0 12px;font-weight:550;white-space:nowrap}
+.bar .status{gap:5px;height:25px;padding:0 5px;border-radius:5px}
+.bar .status svg:first-child{width:20px;height:20px}
+.bar .selected{background:#ffffff30}
+.space{margin-left:auto}
+.bar .time{font-variant-numeric:tabular-nums}
+.mac .bar .battery{width:23px}
+.back{height:44px;padding:12px 14px;display:flex;gap:8px;align-items:center;font-size:12px;color:#ffffffda}
+.back svg{opacity:.9;width:14px}
+.frame{padding:4px 8px 10px;display:flex;justify-content:flex-end;min-height:226px}
+.panel{width:258px;align-self:flex-start;border-radius:12px;box-shadow:0 6px 18px #0005,inset 0 0 0 1px #ffffff21;background:#262533f5;padding:6px;color:#fafafa}
+.item{padding:4px 9px;min-height:26px}
+hr{border:none;border-top:1px solid #ffffff24;margin:4px 6px}
+.dim{color:#ccc8d5;font-size:12px}
+.noise{background:var(--bg2);font:13px/1.35 var(--ui);color:var(--fg);padding:12px}
+.noise .dim{color:var(--fg2)}
+.live{color:var(--green)}
+.dock{justify-content:space-between;margin:10px 0 6px;gap:6px}
+.dock span{display:grid;place-items:center;flex:1;background:var(--bg4);border:1px solid var(--line2);border-radius:7px;height:33px}
+.dock .leave{color:var(--red)}
+.noise .item{padding:4px 0}
+.close .frame{min-height:198px;padding-top:10px}
+.close .window+.frame{min-height:158px}
+.notice{width:292px;margin:0 0 0 auto;padding:10px 12px}
+.notice .title{margin-bottom:4px}
+.title b{font-weight:650}
+.notice .subtitle{margin:4px 0 6px}
+.action{justify-content:flex-end;margin-top:8px;gap:6px}
+.action span{border:1px solid #ffffff18;color:#fff;background:#ffffff14;padding:5px 9px;border-radius:6px;font-weight:550;font-size:12px}
+.action .primary{background:var(--amber);color:var(--bg0)}
+.red{color:var(--red)}
+.window{background:var(--bg1);height:40px;padding:0 12px;display:flex;align-items:center;gap:7px;font:600 13px var(--ui);border-bottom:1px solid var(--line2)}
+.window i{height:12px;width:12px;display:grid;place-items:center;color:#630000;background:#ff6058;border-radius:50%;font:12px/10px sans-serif}
+.window i+i{background:#ffbf40}.window i+i+i{background:#2aca4c;margin-right:8px}
+.window svg{width:15px}
+details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}summary{cursor:pointer;padding:5px 0}
+@media(max-width:565px){article{grid-template-columns:1fr;gap:7px}article aside{grid-row:1}nav button{font-size:12px;padding:8px 5px}h3{display:inline;margin-right:6px}aside small{margin-right:7px}.bar{gap:11px}.heading{margin-top:11px}.frame{min-height:0}}
+
+[hidden]{display:none!important}
+.samples{display:grid;grid-template-columns:repeat(4,1fr);padding:10px 0 16px}
+.sample{text-align:center;font-size:12px}
+.sample+.sample{border-left:1px solid #ffffff44}
+.sample .bar{margin:8px 0 0;padding:0;justify-content:center;height:32px}
+.badge{width:21px;height:20px;position:relative;display:inline-grid;place-items:center}
+.badge i{position:absolute;width:9px;height:9px;bottom:-1px;right:-2px;border-radius:50%;box-shadow:0 0 0 1.4px #22263f;background:var(--green)}
+.badge .quiet{background:#242943;border:1.75px solid white}
+.badge .muted{background:var(--red)}
+.badge .muted:before,.badge .deaf:before,.badge .deaf:after{content:'';position:absolute;top:3.5px;left:1px;height:2px;width:7px;transform:rotate(-45deg);background:#201725}
+.badge .deaf{background:var(--amber)}
+.badge .deaf:before,.badge .deaf:after{transform:none;width:2px;left:2px;top:2px;height:5px}
+.badge .deaf:after{left:5px}
+.toolsheet .frame{min-height:288px}
+.toolsheet .panel{width:280px}
+.keys .frame{min-height:150px;padding:12px;justify-content:center}
+.keys .panel{width:335px}
+.keys .item{border-top:1px solid var(--line2);margin-top:8px;padding:9px 0 0}
+.keys .choice{background:var(--bg4);border:1px solid var(--line2);padding:5px 8px;border-radius:6px;margin-left:auto}
+.keys p{font-size:12px;color:var(--fg2);margin-top:9px}
+.heading .switch button{min-height:32px}
+@media(max-width:365px){.sample{font-size:11px}}
+</style>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5Z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/></symbol>
+<symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+<symbol id="i-micoff" viewBox="0 0 24 24"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></symbol>
+<symbol id="i-head" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+<symbol id="i-share" viewBox="0 0 24 24"><path d="m9 10 3-3 3 3"/><path d="M12 13V7"/><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M12 17v4"/><path d="M8 21h8"/></symbol>
+<symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-phoneoff" viewBox="0 0 24 24"><path d="M10.1 13.9a14 14 0 0 0 3.732 2.668 1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2 18 18 0 0 1-12.728-5.272"/><path d="M22 2 2 22"/><path d="M4.76 13.582A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 .244.473"/></symbol>
+<symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2 8q10-8 20 0M5 12q7-6 14 0M8 16q4-4 8 0M12 20h.1"/></symbol>
+<symbol id="i-battery" viewBox="0 0 28 16"><rect x="1" y="1" width="23" height="14" rx="4" stroke-width="1.3"/><path d="M27 6v4"/><rect x="3" y="3" width="16" height="10" rx="2" fill="currentColor" stroke="none"/></symbol>
+<symbol id="i-mark" viewBox="0 0 64 64"><g stroke="none" fill="currentColor"><path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
+<path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/></g></symbol>
+<symbol id="i-square" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="1"/></symbol>
+</defs></svg>
+<main>
+<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button></nav>
+<div class="heading"><h2></h2><div class="switch" role="group" aria-label="Simulated microphone"><button data-muted="false">Mic on</button><button data-muted="true">Muted</button></div></div>
+<p class="note"></p>
+<div id="options"></div>
+<details hidden id="earlier"><summary>Original W163 options A–C · Mic on</summary><div></div></details>
+<footer>Noise 2.3 · Mac concepts with synthetic data. The other tabs use the proposed E badge. No live call or microphone access.</footer>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+const icon=name=>'<svg aria-hidden="true" class="'+name+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><use href="#i-'+name+'" width="24" height="24"/></svg>';
+let muted=false;
+const pages={
+  163:['What should the dot on the Noise logo mean?', 'Four close-ups of the same menu bar. The menu always names your exact state. Outside a call the mark is plain.',[
+    ['D · Green when mic is on','Steady even between words. Red with a slash means muted. Orange with two bars means deafened.'],
+    ['E · Green when speaking','A hollow dot means mic on but quiet. Green follows your voice. The extra movement can distract.'],
+    ['F · Plain Noise logo','No visual changes. Open the menu to check if people can hear you.']]],
+  166:['Where should Stop sharing sit?', 'You’re presenting Sketchbook in Lounge. Compare the labelled Mac menus with a live mic.',[
+    ['A · Under Sharing','The shortest menu. Open Sharing for Stop sharing, audio and source controls.'],
+    ['B · Directly below Sharing','Stop immediately without opening a submenu. Leave call stays in its own group.'],
+    ['C · Sharing controls first','Mute stream audio and Stop sharing are both direct. More rows separate you from the call controls.']]],
+  167:['When should the mute shortcut work outside Noise?', 'The key combination is an example. The shortcut can mute or unmute you during a call.',[
+    ['A · Only after I opt in','Keeps the keys free in other apps. Enable background mute in Settings before your first game.'],
+    ['B · Ask when I set the keys','Choose the scope as you set the shortcut. One extra choice, with no need to find a separate setting.'],
+    ['C · During calls by default','Works immediately from a game. The keys could already be in use by another app.']]],
+  original:['What sits in the Mac menu bar?', 'You’re in Lounge with Noise in the background. Switch between Mic on and Muted.',[
+    ['A · Mic only','Smallest option. The mic replaces the Noise mark during a call.'],
+    ['B · Noise + mic','Recognisable in a crowded menu bar. The slash shows mute without relying on colour.'],
+    ['C · Noise + words','Easiest to read at a glance. Uses more space beside other apps.']]],
+  164:['What opens when you click?', 'You’re in Lounge. Compare how easily you can mute, switch devices or leave.',[
+    ['A · Mac menu','Familiar labels and keyboard navigation. Device changes take another step.'],
+    ['B · Compact call panel','Mute, deafen, share and leave use familiar Noise icons. You still open Output to change speakers.'],
+    ['C · Devices in reach','Check both devices immediately. The panel covers more of the app underneath.']]],
+  165:['What does the red close button do?', 'You’re in a voice call without sharing. These show the first close. Quit Noise always disconnects.',[
+    ['A · Keep the call as is','Matches Windows. A first-close notice shows whether others can still hear you.'],
+    ['B · Stay connected, mute','Protects a live mic on close. You’ll need to unmute to continue talking.'],
+    ['C · Ask each time','You decide before the window closes. Adds a step every time.']]]
+};
+const rec={163:1,166:1,167:1};
+const selected={164:0,165:0};
+function badge(mode,state){
+ const shape=mode===2?'':state===0?(mode===1?'quiet':'active'):['','active','muted','deaf'][state];
+ return '<span class="badge">'+icon('mark')+(shape?'<i class="'+shape+'"></i>':'')+'</span>';
+}
+function samples(i){
+ return '<div class="samples">'+['Mic on','Speaking','Muted','Deafened'].map((state,j)=>'<div class="sample">'+state+'<div class="bar">'+badge(i,j)+'</div></div>').join('')+'</div>';
+}
+function sharing(i){
+ const call=row('mic','Mute microphone')+row('head','Deafen')+row('gear','Audio devices','›');
+ const group=row('share','Sharing · Sketchbook','›')+(i===2?row('vol','Mute stream audio'):'')+(i?row('square','Stop sharing'):'');
+ return bar(3,false,true)+'<div class="frame"><div class="panel"><div class="item dim">Lounge · Mic on</div><hr>'+(i===2?group+'<hr>'+call:call+'<hr>'+group)+'<hr>'+row('phoneoff','Leave call')+row('mark','Open Noise')+'</div></div>';
+}
+function keys(i){
+ return bar(3,false)+'<div class="frame"><div class="panel noise"><div class="line">'+icon('mic')+'<b>Mute or unmute</b><span class="choice">⌃ ⇧ M</span></div><div class="item">'+(i===1?'Use shortcut in':'Use in other apps')+'<span class="choice">'+['Off','Choose… ⌄','On'][i]+'</span></div><p>'+['Only while Noise is in front.','Noise only  /  Any app during calls','Active in any app while you’re in a call.'][i]+'</p></div></div>';
+}
+function bar(style,off,open=false){
+ const symbol=icon(off?'micoff':'mic');
+ return '<div class="bar"><span class="status '+(open?'selected':'')+'">'+(style===3?badge(1,off?2:0):style===0?symbol:icon('mark')+(style===1?symbol:(off?'Muted':'Mic on')))+'</span>'+icon('battery')+icon('wifi')+'<span class="time">Tue 19:42</span></div>';
+}
+const row=(sym,label,tail='')=>'<div class="item">'+icon(sym)+label+'<span class="space dim">'+tail+'</span></div>';
+function panel(i){
+ const state=muted?'Muted':'Mic on', mic=muted?'micoff':'mic', act=muted?'Unmute':'Mute';
+ const context='<div class="line"><b>Lounge</b><span class="space '+(muted?'dim':'live')+'">'+state+'</span></div>';
+ const dock='<div class="dock"><span>'+icon(mic)+'</span><span>'+icon('head')+'</span><span>'+icon('share')+'</span><span class="leave">'+icon('phoneoff')+'</span></div>';
+ if(i===0)return '<div class="panel"><div class="item dim">Lounge · '+state+'</div><hr>'+row(mic,act)+row('head','Deafen')+row('share','Share screen')+row('gear','Audio devices','›')+row('phoneoff','Leave call')+'<hr>'+row('mark','Open Noise')+'</div>';
+ return '<div class="panel noise">'+context+dock+(i===1?row('head','Output','›'):row('mic','USB microphone','⌄')+row('head','Studio headphones','⌄'))+'<hr>'+row('mark','Open Noise')+'</div>';
+}
+function closeView(i){
+ const off=muted||i===1, ask=i===2;
+ const title=ask?'Close Noise?':i===1&&!muted?'Mic muted · Still in Lounge':'Still in Lounge';
+ const text=ask?'Your mic is '+(muted?'muted.':'on.')+' Stay connected after closing this window?':off?'Your mic is muted. Open Noise from the menu bar.':'Your mic is on. People in Lounge can still hear you.';
+ const buttons=ask?'<span>Cancel</span><span>Leave call</span><span class="primary">Stay in call</span>':off?'<span>Open Noise</span><span>Unmute</span>':'<span>Open Noise</span><span>Mute</span>';
+ return bar(3,off)+(ask?'<div class="window"><i>×</i><i></i><i></i>'+icon('vol')+'Lounge</div>':'')+'<div class="frame"><div class="panel notice '+(ask?'noise':'')+'"><div class="title">'+icon('mark')+'<b>Noise</b><span class="space dim">'+(ask?'':'now')+'</span></div><b>'+title+'</b><div class="subtitle">'+text+'</div><div class="action">'+buttons+'</div></div></div>';
+}
+function draw(){
+ const page=Number(location.hash.replace('#W',''))||163;
+ const id=Object.hasOwn(pages,page)?page:163;
+ const [title,subtitle,options]=pages[id];
+ $('.switch').hidden=id!==164&&id!==165;
+ $('#earlier').hidden=id!==163;
+ $('#earlier div').innerHTML=pages.original[2].map(([name,desc],i)=>'<article><div class="mac">'+bar(i,false)+'<div class="back"></div></div><aside><h3>'+name+'</h3><p>'+desc+'</p></aside></article>').join('');
+ $('h2').textContent=title;
+ $('.note').textContent=subtitle;
+ document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-pressed',+b.dataset.page===id));
+ document.querySelectorAll('[data-muted]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.muted===String(muted)));
+ $('#options').innerHTML=options.map(([name,desc],i)=>{
+  let scene=id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
+  return '<article><div class="mac '+(id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
+ }).join('');
+}
+document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{location.hash='W'+b.dataset.page;draw()});
+document.querySelectorAll('[data-muted]').forEach(b=>b.onclick=()=>{muted=b.dataset.muted==='true';draw()});
+addEventListener('hashchange',draw);draw();
+</script></body></html>
