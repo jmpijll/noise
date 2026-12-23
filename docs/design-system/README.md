@@ -580,11 +580,17 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 ### Noise 2.3 · Mac menu bar
 
-[Compare the Mac call controls](quickfire/mac.html). W163 is open. The example uses a provisional badge to illustrate W164–W167.
+[Compare the Mac call controls](quickfire/mac.html).
+
+**W163 · Option E · Selected 23 December 2026.** Keep the Noise mark in the Mac menu bar. During a call show a hollow badge for an open but quiet mic and green while speaking. Use red with a slash for muted and orange with two bars for deafened. Deafen takes precedence over mute and both override speaking. Show the state in words in the menu and accessible label. Outside a call use the plain mark.
 
 **W164 · Option A · Selected 23 December 2026.** Clicking the Noise menu bar item during a call opens a native Mac menu with labelled actions. Name the room and current mic state in text. Keep Mute or Unmute, Deafen or Undeafen, Audio devices, Sharing, Leave call and Open Noise reachable by keyboard. Respect the existing microphone and mute guards.
 
 **W165 · Option A · Selected 23 December 2026.** Closing the Mac window keeps the call connected and leaves the microphone as it was. On the first close during a call, say the call continues and show the actual mic state. Mention any ongoing screen share. Closing never starts capture. Quit Noise disconnects and ends capture.
+
+**W166 · Option B · Selected 23 December 2026.** While sharing on Mac, put Stop sharing immediately below the Sharing submenu in the menu bar. Keep Leave call in a separate group. Stop sharing ends the picture and stream audio without changing the call or microphone.
+
+**W167 · Option B · Selected 23 December 2026.** When assigning the Mac mute and unmute shortcut, let the user choose Noise only or Any app during calls. Never enable background use without that choice. Respect the existing mic guards in both cases.
 
 ### Reading and sending decisions
 
