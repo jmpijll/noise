@@ -138,6 +138,29 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
  .returning .indent{position:absolute;top:-5px;right:calc(100% + 9px);margin:0;padding:5px;border:1px solid #ffffff24;background:#262533;border-radius:10px;box-shadow:0 6px 18px #0005;white-space:nowrap}
 }
 .replacing .frame{min-height:200px}
+
+.alerts .frame{min-height:218px;padding:12px;align-items:center}
+.alerts .panel{width:100%;margin:auto}
+.alerts .panel .line{margin:0 0 10px}
+.alerts .offer{background:var(--bg4);border:1px solid var(--line2);border-radius:8px;padding:10px}
+.alerts .offer .line{margin-bottom:3px}
+.alerts .offer .action{margin-top:8px}
+.alerts .offer .action span{min-height:28px;display:inline-flex;align-items:center}
+.alerts .offer .action .primary{color:var(--bg0)}
+.alerts .off{margin-left:auto;display:inline-flex;align-items:center;gap:6px;color:var(--fg2);font-size:12px}
+.alerts .off:after{content:'';width:30px;height:18px;border-radius:20px;background:radial-gradient(circle at 9px 50%,var(--fg) 6px,transparent 7px),var(--bg1);border:1px solid var(--line2)}
+.alerts .banner{display:flex;align-items:center;gap:12px;max-width:336px;margin:0 0 7px auto;padding:10px 12px;border-radius:15px;background:#272836f5;box-shadow:0 6px 12px #0003,inset 0 0 0 1px #ffffff20;line-height:1.35}
+.banner .logo{width:34px;height:34px;flex-shrink:0;border-radius:9px;background:var(--bg1);color:var(--amber);display:grid;place-items:center}
+.banner .logo svg{width:28px;height:28px}
+.banner .copy{flex:1}
+.banner .line{margin:0 0 2px;justify-content:space-between}
+.alerts .desk{min-height:145px;padding:10px;position:relative;isolation:isolate}
+.alerts .desk.presenting{min-height:181px}
+.alerts .canvas{position:absolute;inset:20px 19% 0 -18px;z-index:-1;background:#e8e4de;color:#293d48;box-shadow:0 8px 18px #13141b55;border-radius:9px;overflow:hidden}
+.alerts .canvas .toolbar{background:#242534;color:#ddd;padding:7px 30px;font-size:12px}
+.alerts .canvas b{display:block;font:600 19px/1.35 var(--ui);margin:18px 0 4px 36px}
+.alerts .canvas .shape{height:60px;margin-left:36px;border-radius:40px 0 0 0;background:linear-gradient(125deg,#2c5059 32%,#8caca1 32% 56%,#dda070 56% 74%,#b65743 74%)}
+@media(max-width:420px){.alerts .frame{min-height:260px}.alerts .desk.presenting{min-height:201px}}
 </style>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -154,9 +177,10 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/></g></symbol>
 <symbol id="i-square" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="1"/></symbol>
 <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></symbol>
+<symbol id="i-bell" viewBox="0 0 24 24"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></symbol>
 </defs></svg>
 <main>
-<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button></nav>
+<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button></nav>
 <div class="heading"><h2></h2><div class="switch" role="group" aria-label="Simulated microphone"><button data-muted="false">Mic on</button><button data-muted="true">Muted</button></div></div>
 <div class="switch" id="viewer-mode" role="group" aria-label="Viewer device" hidden><button data-device="Mac">Mac</button><button data-device="Windows">Windows</button><button data-device="Phone">Phone</button></div>
 <p class="note"></p>
@@ -170,6 +194,18 @@ const icon=name=>'<svg aria-hidden="true" class="'+name+'" viewBox="0 0 24 24" f
 let muted=false;
 let device='Mac';
 const pages={
+  174:['When should Noise offer Mac notifications?', 'Choosing Enable opens the macOS permission prompt. You can always change this in Settings. Local sounds stay separate.',[
+    ['A · After signing in','Matches Windows. Covers your first invite, but adds a decision during setup.'],
+    ['B · First DM or call','Offer once after you send a DM or join a call. You’ll know what the alert is for, but might miss an earlier invite.'],
+    ['C · In Settings only','No interruption. People who never open Settings may miss replies.']]],
+  175:['What should a Mac DM alert reveal?', 'Mara sent a direct message while you were working in another app. These examples assume macOS allows previews and you’re not sharing.',[
+    ['A · No names','Keeps the sender and server private. Open Noise to see who wrote.'],
+    ['B · Sender and server','Matches Windows. Recognise the sender and server without showing the message.'],
+    ['C · Include a preview','Decide whether to reply immediately. Someone looking over your shoulder can read it too.']]],
+  176:['What should get through while you share your whole screen?', 'A DM and a voice invite arrive. Compare Noise banners if macOS allows them. No names or message text appear. Your sound settings stay the same.',[
+    ['A · Hide both banners','Keeps interruptions off the shared screen. Check unread messages and invites in Noise.'],
+    ['B · Show a generic invite only','Time-sensitive invites still get your attention. Viewers may see that someone invited you.'],
+    ['C · Show both without names','You’ll see both events, but viewers may see when you receive messages too.']]],
   171:['What do viewers see while you’re paused?', 'Mara minimised her shared window. Viewers stay connected. The previous frame, app name and window title stay private.',[
     ['A · Simple pause','A clear pause mark keeps attention on the call. The name stays in the corner.'],
     ['B · Avatar and name','Easy to tell whose video paused when watching two streams. Viewers know it will return here.'],
@@ -179,7 +215,7 @@ const pages={
     ['B · In the main Mac menu','One click after opening the menu. The restored window is named and Stop sharing stays separate.'],
     ['C · On a notification','Resume without leaving Sketchbook. If notifications are silenced, use Sharing instead.']]],
   173:['What if you close the shared window?', 'You closed Sketchbook instead of minimising it. Capture stops immediately. Your call stays connected. Any replacement needs your review.',[
-    ['A · End the stream','Everyone stops watching. You can start again, but viewers need to rejoin.'],
+    ['A · End the stream','Everyone stops watching. If you share again, viewers need to press Watch again.'],
     ['B · Give me a minute','Viewers stay connected for 60 seconds while you choose another source. End immediately if you’re done.'],
     ['C · Wait until I decide','No time pressure to find a replacement. Viewers could be left waiting if you forget.']]],
   168:['What opens first when you share on Mac?', 'You’re in Lounge. Every route uses the macOS picker. Nothing goes to viewers until you press Go live in Noise.',[
@@ -219,8 +255,8 @@ const pages={
     ['B · Stay connected, mute','Protects a live mic on close. You’ll need to unmute to continue talking.'],
     ['C · Ask each time','You decide before the window closes. Adds a step every time.']]]
 };
-const rec={171:1,172:1,173:1};
-const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1};
+const rec={174:1,175:1,176:0};
+const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0};
 function badge(mode,state){
  const shape=mode===2?'':state===0?(mode===1?'quiet':'active'):['','active','muted','deaf'][state];
  return '<span class="badge">'+icon('mark')+(shape?'<i class="'+shape+'"></i>':'')+'</span>';
@@ -241,7 +277,7 @@ function keys(i){
 }
 function bar(style,off,open=false){
  const symbol=icon(off?'micoff':'mic');
- return '<div class="bar"><span class="status '+(open?'selected':'')+'">'+(style===3?badge(1,off?2:0):style===0?symbol:icon('mark')+(style===1?symbol:(off?'Muted':'Mic on')))+'</span>'+icon('battery')+icon('wifi')+'<span class="time">Tue 19:42</span></div>';
+ return '<div class="bar"><span class="status '+(open?'selected':'')+'">'+(style===4?icon('mark'):style===3?badge(1,off?2:0):style===0?symbol:icon('mark')+(style===1?symbol:(off?'Muted':'Mic on')))+'</span>'+icon('battery')+icon('wifi')+'<span class="time">Tue 19:42</span></div>';
 }
 const row=(sym,label,tail='')=>'<div class="item">'+icon(sym)+label+'<span class="space dim">'+tail+'</span></div>';
 function panel(i){
@@ -293,8 +329,24 @@ function resumeView(i){
 }
 function closedView(i){
  const state=['Stream ended','Sharing paused · 1:00','Sharing paused'][i];
- const detail=['Viewers have disconnected.','Viewers will disconnect in one minute.','Viewers are waiting for you to choose a source.'][i];
+ const detail=['Viewers stopped watching. Your call continues.','Viewers will disconnect in one minute.','Viewers are waiting for you to choose a source.'][i];
  return bar(3,false)+'<div class="frame"><div class="panel noise"><div class="cap-header">'+icon('share')+state+'<small>Lounge</small></div><div class="line"><b>Sketchbook closed</b></div><div class="info">'+detail+'</div><div class="line split"><span class="chip">'+(i?'Stop sharing':'Dismiss')+'</span><span class="chip cta">'+(i?'Choose source…':'Go live…')+'</span></div></div></div>';
+}
+function macAlerts(id,i){
+ const top=bar(id===176?3:4,false);
+ if(id===174){
+  const settings=i===2;
+  const heading=['Welcome to Northstar','Mara · Direct messages','Settings · Notifications'][i];
+  const actions=settings?'':'<div class="action"><span>Not now</span><span class="primary">Enable…</span></div>';
+  const context=i===1?'<div class="line dim">You · Can you join us for a game?</div>':'';
+  return top+'<div class="frame"><div class="panel noise"><div class="line"><b>'+heading+'</b></div>'+context+'<div class="offer"><div class="line">'+icon('bell')+'<b>Desktop notifications</b>'+(settings?'<span class="off">Off</span>':'')+'</div><div class="dim">Get alerts for DMs, mentions and voice invites while Noise is in the background.</div>'+actions+'</div></div></div>';
+ }
+ const banner=(name,body)=>'<div class="banner"><span class="logo">'+icon('mark')+'</span><div class="copy"><div class="line"><b>'+name+'</b><span class="dim">now</span></div>'+body+'</div></div>';
+ const dm=banner('Noise','New direct message');
+ const invite=banner('Noise','New voice invite');
+ const previews=[dm,banner('Northstar','New message from Mara'),banner('Mara · Northstar','Can you join us for a game?')];
+ const scene='<div class="canvas"><div class="toolbar">Sketchbook</div><b>Coastal colours</b><div class="shape"></div></div>';
+ return top+'<div class="desk '+(id===176?'presenting':'')+'">'+scene+(id===175?previews[i]:[ '',invite,invite+dm ][i])+'</div>';
 }
 function draw(){
  const page=Number(location.hash.replace('#W',''))||163;
@@ -310,8 +362,8 @@ function draw(){
  document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-pressed',+b.dataset.page===id));
  document.querySelectorAll('[data-muted]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.muted===String(muted)));
  $('#options').innerHTML=options.map(([name,desc],i)=>{
-  let scene=id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
-  return '<article><div class="mac '+(id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
+  let scene=id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
+  return '<article><div class="mac '+(id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
  }).join('');
 }
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{location.hash='W'+b.dataset.page;draw()});

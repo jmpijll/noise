@@ -602,6 +602,12 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 **W170 · Option B · Selected 23 December 2026.** Minimising a shared Mac window pauses the picture and stream audio. Keep viewers connected without showing the last frame. Restoring the window alone never resumes the share. Require Resume on the same restored window and preserve any stream mute. Leave the call and microphone unchanged.
 
+**W171 · Option B · Selected 23 December 2026.** While a Mac window share is paused, show viewers the sharer’s avatar, display name and a paused message in place of the picture. Keep Stop watching available. Keep the last frame, window title and app name out of the placeholder. [Compare viewer states](quickfire/mac.html#W171).
+
+**W172 · Option B · Selected 23 December 2026.** After the same window is restored, offer Resume with the source name in the main Noise menu in the Mac menu bar, above Sharing. Keep W164’s call controls, W166’s Stop sharing and the controls inside Noise. Verify the source is still available when Resume is chosen.
+
+**W173 · Option A · Selected 23 December 2026.** Closing the shared window ends the stream immediately for everyone. Stop picture and stream audio, leave the call and microphone unchanged, and never pick a replacement automatically. A new share starts at W168. Minimising an existing window still follows W170.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.
