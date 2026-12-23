@@ -608,6 +608,16 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 **W173 · Option A · Selected 23 December 2026.** Closing the shared window ends the stream immediately for everyone. Stop picture and stream audio, leave the call and microphone unchanged, and never pick a replacement automatically. A new share starts at W168. Minimising an existing window still follows W170.
 
+### Noise 2.3 · Mac notifications
+
+[Compare Mac notification options](quickfire/mac.html#W174). Keep W116’s one-alert rule and existing notification and mute preferences.
+
+**W174 · Option A · Selected 23 December 2026.** Offer desktop notifications once after the first successful sign-in on this Mac, as on Windows. Request macOS permission only after the user chooses Enable. Keep Not now available and allow changes in Settings.
+
+**W175 · Option B · Selected 23 December 2026.** When the user is not sharing, default Mac DM notifications to the sender and server without message text. Respect any stricter macOS preview settings.
+
+**W176 · Option A · Selected 23 December 2026.** While Noise shares a whole screen on Mac, suppress Noise’s DM and voice invite banners. Keep unread messages and invitations accessible in Noise. Preserve the user’s sound preferences. This decision covers Noise’s own banners only.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.

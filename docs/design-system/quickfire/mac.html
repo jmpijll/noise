@@ -161,6 +161,33 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 .alerts .canvas b{display:block;font:600 19px/1.35 var(--ui);margin:18px 0 4px 36px}
 .alerts .canvas .shape{height:60px;margin-left:36px;border-radius:40px 0 0 0;background:linear-gradient(125deg,#2c5059 32%,#8caca1 32% 56%,#dda070 56% 74%,#b65743 74%)}
 @media(max-width:420px){.alerts .frame{min-height:260px}.alerts .desk.presenting{min-height:201px}}
+
+.rollout{background:var(--bg0);font:13px/1.35 var(--ui);color:var(--fg)}
+.rollout .window{background:var(--bg2);font-weight:600}
+.rollout .window .space{color:var(--fg2);display:flex;align-items:center;gap:6px}
+.rollout .dot{width:7px;height:7px;border-radius:50%;background:var(--amber)}
+.rollout .stage{display:grid;align-content:center;min-height:218px;padding:12px;gap:12px}
+.rollout .panel{border:1px solid var(--line2);box-shadow:none}
+.rollout .info{margin:4px 0 0}
+.rollout .line{margin:0;gap:8px}
+.rollout .callout{display:flex;align-items:center;gap:10px;padding:10px;background:var(--bg4);border:1px solid var(--line2);border-radius:8px;flex-wrap:wrap}
+.rollout .callout div{flex:1;min-width:140px}
+.rollout .link{color:var(--amber);font-weight:600}
+.rollout .chip{flex:none}
+.rollout .foot{margin-top:12px;padding-top:10px;border-top:1px solid var(--line2);justify-content:flex-end}
+.rollout .person{display:grid;place-items:center;width:32px;height:32px;background:#58457a;color:white;border-radius:50%}
+.rollout .compose{padding:9px 12px;color:var(--fg2);background:var(--bg2);border:1px solid var(--line2);border-radius:8px}
+.rollout .dialog{max-width:390px;justify-self:center;text-align:center;padding:16px}
+.rollout .dialog>.download{width:48px;height:48px;padding:12px;color:var(--amber);background:color-mix(in srgb,var(--amber) 14%,transparent);border-radius:15px;margin:0 auto 10px}
+.rollout .dialog>b{font-size:18px}
+.rollout .dialog .info{line-height:1.5;text-wrap:balance}
+.rollout .dialog .line{margin-top:16px}
+.rollout .dialog .chip{min-height:44px;flex:auto;padding:6px 9px}
+.rollout .dialog .skip{color:var(--fg2);background:none;border-color:transparent;font-size:12px}
+.rollout .dialog .both{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.rollout .stage.update{min-height:290px}
+.rollout .stage.install{min-height:266px}
+@media(max-width:390px){.rollout .stage.update{min-height:355px}.rollout .stage.install{min-height:315px}.rollout .window{font-size:12px}.rollout .dialog .chip{padding:5px;font-size:12px}}
 </style>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -178,15 +205,16 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 <symbol id="i-square" viewBox="0 0 24 24"><rect width="16" height="16" x="4" y="4" rx="1"/></symbol>
 <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></symbol>
 <symbol id="i-bell" viewBox="0 0 24 24"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></symbol>
 </defs></svg>
 <main>
-<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button></nav>
+<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button></nav>
 <div class="heading"><h2></h2><div class="switch" role="group" aria-label="Simulated microphone"><button data-muted="false">Mic on</button><button data-muted="true">Muted</button></div></div>
 <div class="switch" id="viewer-mode" role="group" aria-label="Viewer device" hidden><button data-device="Mac">Mac</button><button data-device="Windows">Windows</button><button data-device="Phone">Phone</button></div>
 <p class="note"></p>
 <div id="options"></div>
 <details hidden id="earlier"><summary>Original W163 options A–C · Mic on</summary><div></div></details>
-<footer>Noise 2.3 · Mac concepts with synthetic data. No microphone, window or audio capture.</footer>
+<footer>Noise 2.3 · Mac concepts with synthetic data. No capture, downloads or installs. Version numbers are illustrative.</footer>
 </main>
 <script>
 const $=s=>document.querySelector(s);
@@ -194,6 +222,18 @@ const icon=name=>'<svg aria-hidden="true" class="'+name+'" viewBox="0 0 24 24" f
 let muted=false;
 let device='Mac';
 const pages={
+  177:['Where should Mac users discover the desktop app?', 'You’re using Noise in a browser on a Mac. Settings always offers the Apple Silicon download. You can keep using the web app.',[
+    ['A · Settings only','Keeps the workspace clear. You have to know to look for the Mac app.'],
+    ['B · First time you share','Offer once when you open Go live. The benefit is clear here, but it adds a line before sharing.'],
+    ['C · After first sign-in','Everyone sees the app early, even if they never share. Adds a prompt on arrival.']]],
+  178:['An update arrived during your call. What happens after?', 'You’ve finished calling and sharing. Noise is in front and you’re not typing. Every option keeps the update dot in Settings.',[
+    ['A · Open the update dialog','Hard to miss. You have to dismiss it before going back to chat.'],
+    ['B · Show a quiet reminder','Review opens the usual dialog. You can keep chatting without dismissing anything.'],
+    ['C · Wait for next launch','No interruption today. You might go days without seeing the prompt if you leave Noise running.']]],
+  179:['When should the Mac app install an update?', 'You’ve opened the update dialog. Closing the window keeps Noise running. Quit exits the app. No update interrupts a call or share.',[
+    ['A · Update and restart now','One clear action. You have to leave what you’re doing to install.'],
+    ['B · Install on Quit','Finish your session first. If you only close the window, the update waits.'],
+    ['C · Offer both','Restart now or queue the update for Quit. One extra button, with control over timing.']]],
   174:['When should Noise offer Mac notifications?', 'Choosing Enable opens the macOS permission prompt. You can always change this in Settings. Local sounds stay separate.',[
     ['A · After signing in','Matches Windows. Covers your first invite, but adds a decision during setup.'],
     ['B · First DM or call','Offer once after you send a DM or join a call. You’ll know what the alert is for, but might miss an earlier invite.'],
@@ -255,8 +295,8 @@ const pages={
     ['B · Stay connected, mute','Protects a live mic on close. You’ll need to unmute to continue talking.'],
     ['C · Ask each time','You decide before the window closes. Adds a step every time.']]]
 };
-const rec={174:1,175:1,176:0};
-const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0};
+const rec={177:1,178:1,179:2};
+const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0};
 function badge(mode,state){
  const shape=mode===2?'':state===0?(mode===1?'quiet':'active'):['','active','muted','deaf'][state];
  return '<span class="badge">'+icon('mark')+(shape?'<i class="'+shape+'"></i>':'')+'</span>';
@@ -348,6 +388,27 @@ function macAlerts(id,i){
  const scene='<div class="canvas"><div class="toolbar">Sketchbook</div><b>Coastal colours</b><div class="shape"></div></div>';
  return top+'<div class="desk '+(id===176?'presenting':'')+'">'+scene+(id===175?previews[i]:[ '',invite,invite+dm ][i])+'</div>';
 }
+function macRollout(id,i){
+ const chip=(text,style='')=>'<span class="chip '+style+'">'+text+'</span>';
+ const panel=body=>'<div class="panel noise">'+body+'</div>';
+ const title=id===177?['Settings','Go live','Northstar'][i]:id===178?'# general':'Noise';
+ const head='<div class="window"><i></i><i></i><i></i>'+icon('mark')+title+(id===177?'<span class="space">Web</span>':'<span class="space">'+icon('gear')+' Settings<span class="dot"></span></span>')+'</div>';
+ const download='<div class="callout">'+icon('download')+'<div><b>Noise for Mac</b><div class="info">Apple Silicon · App audio and menu bar controls</div></div><span class="link">Download</span>'+(i?' <span class="dim">×</span>':'')+'</div>';
+ const chat='<div class="line"><span class="person">M</span><div><b>Mara</b><div class="info">Same time tomorrow?</div></div></div><div class="compose">Message #general</div>';
+ function dialog(mode){
+  const now=chip('Update and restart','cta'), quit=chip('Install on Quit',mode===1?'cta':'');
+  const controls=chip('Skip this version','skip')+chip('Later')+(mode===0?now:mode===1?quit:quit+now);
+  return '<div class="panel noise dialog">'+icon('download')+'<b>Mac update available</b><div class="info">Noise 2.3.0 → 2.3.1'+(mode===0?'':'<br>Closing the window won’t install the update.')+'</div><div class="line '+(mode===2?'both':'')+'">'+controls+'</div></div>';
+ }
+ let body;
+ if(id===177){
+  body=[panel('<div class="cap-header">Desktop app</div><div class="info">Get the app for this Mac.</div><br>'+download),panel('<div class="cap-header">Go live<small>Lounge</small></div><div class="info">Anyone who can open Lounge can watch without joining.</div><br>'+download+'<div class="line foot">'+chip('Cancel')+chip('Share in browser…','cta')+'</div>'),'<b>Welcome to Northstar</b>'+download+chat][i];
+ }else if(id===178){
+  const nudge='<div class="callout">'+icon('download')+'<div><b>Mac update available</b><div class="info">Noise 2.3.1</div></div>'+chip('Review')+'</div>';
+  body=i===0?dialog(0):(i===1?nudge:'')+chat;
+ }else body=dialog(i);
+ return head+'<div class="stage '+(id===177?'':id===178?'install':'update')+'">'+body+'</div>';
+}
 function draw(){
  const page=Number(location.hash.replace('#W',''))||163;
  const id=Object.hasOwn(pages,page)?page:163;
@@ -362,8 +423,8 @@ function draw(){
  document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-pressed',+b.dataset.page===id));
  document.querySelectorAll('[data-muted]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.muted===String(muted)));
  $('#options').innerHTML=options.map(([name,desc],i)=>{
-  let scene=id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
-  return '<article><div class="mac '+(id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
+  let scene=id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
+  return '<article><div class="mac '+(id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
  }).join('');
 }
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{location.hash='W'+b.dataset.page;draw()});
