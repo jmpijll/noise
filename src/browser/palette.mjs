@@ -1139,6 +1139,7 @@ export class ShortcutSheet {
 export function sheetWhere(s, desktop) {
   if (s.sheetWhere) return s.sheetWhere;
   if (s.where) return s.where;
+  if (globalThis.window?.noiseMac?.request && s.global) return s.id === 'mute' ? 'scope in Keybinds' : 'in Noise';
   // The mockup's words: "(web; Right Alt in the app)".
   if (s.id === 'ptt') {
     if (desktop?.pttEnabled) return 'web; ' + (desktop.pttLabel || 'no key yet') + ' in the app';
@@ -1161,6 +1162,7 @@ function sheetKeys(id, desktop) {
 // { text, global } or null for plain "in the app".
 export function whereText(s, desktop) {
   if (s.where) return { text: s.where, global: false };
+  if (globalThis.window?.noiseMac?.request && s.global) return null;
   if (s.id === 'ptt') {
     if (desktop) return desktop.pttEnabled
       ? { text: 'in the app; global: ' + (desktop.pttLabel || 'set a key'), global: true }

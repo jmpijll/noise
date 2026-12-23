@@ -11,7 +11,8 @@
 // offline so they are never retained on disk.
 
 export const REMEMBER_SESSION_MS = 7 * 24 * 60 * 60 * 1000;
-const expiredLead = globalThis.window?.__noiseDesktop
+const expiredLead = globalThis.window?.noiseMac?.request ? 'Your 7-day sign-in on this Mac ended'
+  : globalThis.window?.__noiseDesktop
   ? 'Your 7-day sign-in on this PC ended'
   : 'Your 7-day sign-in on this browser ended';
 export const EXPIRED_SESSION_MESSAGE = `${expiredLead}. Sign in again.`;

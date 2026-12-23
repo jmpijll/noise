@@ -2,6 +2,7 @@ import { Peer, allocateTracks, settleable, streamTitle } from './room-media.mjs'
 import { picker, sharingMenu, senderHealth, senderConstraintText, toast, jpegUrl, selectVideoRtp, videoCandidatePair, hasStreamingBridge, INACTIVE_SHARE_MESSAGE } from './streaming.mjs';
 import { removeSurface } from './extras.mjs';
 import { icon, setIcon } from './icons.mjs';
+import { MacShare, offerMacApp, preloadMacOffer } from './mac-share.mjs';
 
 const VOICE_SHARE_CONFLICT = 'conflict:voice_share_channel';
 const shareConflict = message => typeof message === 'string' && message.includes(VOICE_SHARE_CONFLICT);
@@ -398,7 +399,9 @@ export class ScreenShare {
     this.nativeRooms = new Set();
     this.getNativeCredentials = getNativeCredentials;
     const desktop = window.__noiseDesktop;
-    if (desktop?.startNativeShare && getNativeCredentials) {
+    if (window.noiseMac?.request && getNativeCredentials) {
+      this.mac = new MacShare(this, window.noiseMac);
+    } else if (desktop?.startNativeShare && getNativeCredentials) {
       this.nativeCheck = 'pending';
       this.nativeNotice = 'The NVIDIA encoder check is still running.';
       desktop.getState().then((state) => {
@@ -421,6 +424,8 @@ export class ScreenShare {
         this.nativeCheckFinished();
       });
       window.addEventListener('noise-desktop-share', (event) => this.nativeStatus(event.detail), { signal: store.cancel.signal });
+    } else {
+      preloadMacOffer(this);
     }
     window.addEventListener('pagehide', () => this.stop(), { signal: store.cancel.signal });
     this.store.cancel.signal.addEventListener('abort', () => this.close(), { once: true });
@@ -436,7 +441,8 @@ export class ScreenShare {
     // Transition announcements use the call’s live region. These metrics update in place.
     parent.append(control, status);
     this.rooms.set(room.channel_id, { control, status, tracks: presence.tracks });
-    control.onclick = () => this.active ? this.stop() : this.begin(room.channel_id, control);
+    control.onclick = () => this.mac ? this.activate(room.channel_id, control)
+      : this.active ? this.stop() : this.begin(room.channel_id, control);
     this.draw();
   }
 
@@ -469,7 +475,7 @@ export class ScreenShare {
     const current = this.active?.channel === channel;
     const dock = control.dataset.action === 'share-voice-screen';
     const live = current && this.active.live;
-    control.title = current ? (dock ? (live ? 'Sharing' : 'Cancel share') : 'Stop sharing') : this.browserRetry === channel ? 'Use the system picker' : 'Share screen';
+    control.title = current ? (dock || this.mac ? (live ? 'Sharing' : 'Cancel share') : 'Stop sharing') : this.browserRetry === channel ? 'Use the system picker' : 'Share screen';
     // The voice panel's Go live button names itself with visible text.
     const label = control.querySelector('.vc-label');
     if (label) {
@@ -477,7 +483,7 @@ export class ScreenShare {
       setIcon(control, live ? 'radio' : 'share');
       if (live && !control.querySelector('.share-caret')) control.append(icon('down',12,'share-caret'));
       if (!live) control.querySelector('.share-caret')?.remove();
-      control.setAttribute('aria-haspopup',live || (!current && this.caps) ? 'dialog' : 'false');
+      control.setAttribute('aria-haspopup',live || (!current && (this.caps || this.mac)) ? 'dialog' : 'false');
       // The voice panel's icon-only Go live: its name is its word, its
       // tooltip what a click does.
       if (control.classList.contains('vc-icon')) control.setAttribute('aria-label', label.textContent);
@@ -487,6 +493,7 @@ export class ScreenShare {
       // tooltip also carries the share's detail (encoder, codec, rate),
       // which no longer runs under your row (rc.4 owner feedback).
       control.setAttribute('aria-label',control.title);
+      if (this.mac) control.setAttribute('aria-haspopup','dialog');
       if (current && this.active.status) control.title += ' · ' + this.active.status;
     }
     control.setAttribute('aria-pressed',String(!!current));
@@ -495,11 +502,12 @@ export class ScreenShare {
     // Stop remains reachable through the offline grace period even if
     // starting another capture is currently impossible.
     control.disabled = !current && (!!this.active || !!this.networkOffline ||
-      (!(this.nativeAvailable && this.preferences.nativeGpu !== false) &&
+      (!this.mac && !(this.nativeAvailable && this.preferences.nativeGpu !== false) &&
         (!navigator.mediaDevices?.getDisplayMedia || !globalThis.RTCPeerConnection)));
   }
 
   draw() {
+    this.menu?.refreshMac?.();
     const health = this.menu?.querySelector?.('.sender-health');
     if (health && this.active) health.textContent = senderHealth(this.active).details;
     const summary = this.menu?.querySelector?.('.share-diagnostics div');
@@ -586,7 +594,10 @@ export class ScreenShare {
   begin(channel, from = document.activeElement) {
     if (this.blocked?.(channel)) return Promise.resolve(false);
     if (this.active) return this.active.channel === channel ? this.active.settled.promise : Promise.resolve(false);
-    if (this.networkOffline) return Promise.resolve(false);
+    if (this.networkOffline || this.store?.cancel?.signal.aborted) return Promise.resolve(false);
+    if (this.mac) return this.mac.begin(channel, from);
+    const offer = offerMacApp(this, channel, from);
+    if (offer) return offer;
     const preferred = this.preferences.codec;
     const suggestion = this.nativeSuggestion(channel);
     const nativeCodec = !!suggestion || !preferred || preferred === 'auto' || this.caps?.codecs?.includes(preferred);
@@ -2185,6 +2196,7 @@ export class ScreenShare {
   stop() {
     const active = this.active;
     this.active = null;
+    if (active?.mac) this.mac.stop(active);
     if (active?.stream) globalThis.window?.__noiseDesktop?.reportBrowserShare?.(false);
     if (active) {
       this.onStopReporting?.(active);

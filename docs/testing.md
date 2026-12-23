@@ -9,6 +9,8 @@ cargo build --locked --release --bin noise-server
 
 The runner uses disposable data, isolated browser profiles and generated media. It can exercise the client without capturing a real microphone or desktop. Omit `-Suite Journeys` for the full client suite. Rebuild the binary after changing embedded web assets.
 
+For macOS, run the [native publisher, app build and device checks](../desktop/macos/README.md). The cross-platform checks `node scripts/browser/mac-call.mjs` and `node --test scripts/test-mac-share.mjs scripts/test-auth-persistence.mjs` simulate the bridge. Set `NOISE_TEST_SERVER_BINARY` to a matching server to include real sign-in and revocation. The streaming integration suite `cargo test --locked --test streaming` covers the HTTP requests for publication, pause and resume.
+
 ## What users should experience
 
 | Journey | Evidence required |
@@ -16,6 +18,8 @@ The runner uses disposable data, isolated browser profiles and generated media. 
 | Sign in again on a phone or PC | Remember is optional. A new tab restores a remembered account without extending its deadline. Revocation locks the workspace. An unrelated invite preserves the original guest. |
 | Lose connectivity while chatting | The recipient gets the queued message once. It is still there once after reopening the chat. The draft survives a trip into a call. |
 | Catch up on DMs | Muted and unread states remain distinct while filtering the inbox and jumping to the next unread conversation. |
+| Close Noise or lock the Mac in a call | Closing keeps the call and its mic state. Locking pauses a share. A viewer sees the paused state until explicit Resume or Stop. An interrupted call offers muted rejoin after wake. |
+| Switch a shared Mac window | Audio and picture pause before selection. Cancelling leaves the old source paused. Closing it ends the share. Failed audio never switches to a wider source. |
 | Watch two streams and return from chat | The viewer sees two distinct sources and both players advance again. Voice and game audio arrive together. |
 | Switch audio sources mid-share | A receiver measures the voice and game tones. A failed handover recovers or reports missing audio. The old source stops and changing game volume leaves voice volume alone. |
 | Use the installed web app | Touch scrolling, rotation, keyboard and safe-area changes preserve access to chat. Stopping a stream returns to chat. Reloading offline keeps private content locked until reconnect. |

@@ -18,7 +18,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use noise_relay::{
     accounts, control,
     identity, product, transport,
@@ -749,6 +752,7 @@ async fn streaming_flag_off_is_stock() -> Result<()> {
                 preview(VOICE, 15_000),
                 json!({"op":"report_decoders","channel":VOICE,"occupancy":1,"client_id":"x","reports":[]}),
                 json!({"op":"set_publication","channel":VOICE,"track":21,"generation":1,"title":"x","requested_kbps":1}),
+                json!({"op":"set_paused","channel":VOICE,"track":21,"generation":generation,"paused":true}),
                 json!({"op":"end_publication","channel":VOICE,"track":21,"generation":generation}),
             ] {
                 denied(&rig.streaming(&owner, command).await?, "invalid_request");
@@ -3053,6 +3057,333 @@ async fn browser_source_change_game_audio_cleans_up_on_host_stop_and_move() -> R
             );
             sleep(Duration::from_millis(25)).await;
         }
+        rig.stop().await
+    })
+    .await
+}
+
+const STILL_BASELINE: &[u8] = include_bytes!("fixtures/stills/baseline.jpg");
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_paused_owner_generation_bounds_and_presence() -> Result<()> {
+    bounded(async {
+        let rig = Rig::with(Some(BUDGET), web_hooks).await?;
+        let other = rig.voice_room("Studio").await?;
+        let (mara, _) = rig.member("Mara").await?;
+        let (theo, _) = rig.member("Theo").await?;
+        let laptop = rig.second_session(&mara, "mara").await?;
+        let mut role = video(21);
+        role["audio_track"] = json!(22);
+        let _live = rig.media(&mara, VOICE, role).await?;
+        control::video_target(&_live.conn, 25_000).await?;
+        let presence = rig.presence(&mara, VOICE).await?;
+        let initial_track = root(&presence, 21);
+        assert!(initial_track.get("paused").is_none(), "paused defaults absent: {initial_track}");
+        let generation = initial_track["generation"].clone();
+        let _game = rig
+            .media(
+                &mara,
+                VOICE,
+                json!({"kind":"audio","track":22,"codec":"opus",
+                    "audio_source":{"kind":"game","video_track":21},"video_generation":generation}),
+            )
+            .await?;
+
+        let write = json!({"op":"set_paused","channel":VOICE,"track":21,"generation":generation,"paused":true});
+        let with = |field: &str, value: Value| {
+            let mut c = write.clone();
+            c[field] = value;
+            c
+        };
+        // Only the exact publishing session owns the root video on that channel.
+        for session in [&theo, &laptop, &rig.owner_session] {
+            denied(&rig.streaming(session, write.clone()).await?, "forbidden");
+            denied(
+                &rig.streaming(session, json!({"op":"set_paused","channel":VOICE,"track":21,"paused":true})).await?,
+                "forbidden",
+            );
+        }
+        for (field, value) in [
+            ("channel", json!(other)),
+            ("generation", json!(generation.as_u64().unwrap() + 1)),
+            ("generation", json!(-1)),
+            ("track", json!(22)), // game audio track, not root video
+            ("track", json!(23)),
+            ("track", json!(300)),
+            ("track", json!(-21)),
+        ] {
+            denied(&rig.streaming(&mara, with(field, value)).await?, "forbidden");
+        }
+        for (field, value) in [
+            ("track", json!("21")),
+            ("track", Value::Null),
+            ("generation", json!("1")),
+            ("generation", json!(1.5)),
+            ("paused", json!("true")),
+            ("paused", json!(1)),
+            ("paused", Value::Null),
+        ] {
+            denied(&rig.streaming(&mara, with(field, value)).await?, "invalid_request");
+        }
+        // Missing `paused` is invalid_request for the owner.
+        denied(
+            &rig.streaming(&mara, json!({"op":"set_paused","channel":VOICE,"track":21})).await?,
+            "invalid_request",
+        );
+        // Unchanged after all refusals.
+        assert!(root(&rig.presence(&theo, VOICE).await?, 21).get("paused").is_none());
+
+        // Swift SharePublication sends generic titles only. Check both the initial
+        // announcement and a later quality change over the native HTTP path.
+        let addr = rig.http_addr().await?;
+        for (title, rate) in [("Window", 8000), ("Screen", 15000)] {
+            let request = json!({"op":"set_publication","channel":VOICE,"track":21,
+                "generation":generation,"title":title,"requested_kbps":rate});
+            let (status, _, body) = http(addr, &mara, "streaming", request, None).await?;
+            assert_eq!(status, 200);
+            assert_eq!(body["ok"], true, "{body}");
+            assert_eq!(root(&rig.presence(&theo, VOICE).await?, 21)["title"], title);
+        }
+
+        // Pause with explicit generation via HTTP /api/v1/request (native URLSession path).
+        let before = rig.presence(&theo, VOICE).await?;
+        let cursor = rig.preview_cursor(&theo).await?;
+        let (status, _, body) = http(addr, &mara, "streaming", write.clone(), None).await?;
+        assert_eq!((status, body["ok"].clone(), body["result"].clone()), (200, json!(true), json!({})), "{body}");
+        assert!(rig.told(&theo, cursor, VOICE).await?, "viewer notified on pause");
+        let paused_presence = rig.presence(&theo, VOICE).await?;
+        assert!(rev(&paused_presence) > rev(&before), "preview_rev advances on pause");
+        assert_eq!(root(&paused_presence, 21)["paused"], true);
+        assert_eq!(root(&rig.presence(&mara, VOICE).await?, 21)["paused"], true);
+
+        // Idempotent pause emits no spurious preview invalidation.
+        let cursor = rig.preview_cursor(&theo).await?;
+        assert_eq!(ok(rig.streaming(&mara, write.clone()).await?), json!({}));
+        assert!(
+            !rig.told_within(&theo, cursor, VOICE, Duration::from_millis(120)).await?,
+            "idempotent pause should not emit a spurious invalidation"
+        );
+
+        // Resume with omitted (optional) generation clears `paused` back to absent.
+        let cursor = rig.preview_cursor(&theo).await?;
+        assert_eq!(
+            ok(rig.streaming(&mara, json!({"op":"set_paused","channel":VOICE,"track":21,"paused":false})).await?),
+            json!({})
+        );
+        assert!(rig.told(&theo, cursor, VOICE).await?, "viewer notified on resume");
+        let resumed_presence = rig.presence(&theo, VOICE).await?;
+        assert!(rev(&resumed_presence) > rev(&paused_presence), "preview_rev advances on resume");
+        assert!(root(&resumed_presence, 21).get("paused").is_none(), "{resumed_presence}");
+
+        // Pause with omitted generation and null generation, then resume with explicit generation.
+        assert_eq!(
+            ok(rig.streaming(&mara, json!({"op":"set_paused","channel":VOICE,"track":21,"paused":true})).await?),
+            json!({})
+        );
+        assert_eq!(root(&rig.presence(&theo, VOICE).await?, 21)["paused"], true);
+        assert_eq!(
+            ok(rig.streaming(&mara, json!({"op":"set_paused","channel":VOICE,"track":21,"generation":Value::Null,"paused":false})).await?),
+            json!({})
+        );
+        assert!(root(&rig.presence(&theo, VOICE).await?, 21).get("paused").is_none());
+
+        rig.stop().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_paused_scoped_to_publication_lifetime_and_blocks_stale_writes() -> Result<()> {
+    bounded(async {
+        let (rig, gates) = gated_rig().await?;
+        let _opens = gates.opens();
+        let (mara, mara_id) = rig.member("Mara").await?;
+        let (theo, _) = rig.member("Theo").await?;
+        let live = rig.publish(&mara, VOICE, 21, 25_000).await?;
+        let generation = root(&rig.presence(&mara, VOICE).await?, 21)["generation"].clone();
+
+        // 1. A `set_paused` WITHOUT generation held after its read check must
+        //    not mutate a replacement publication that started on the same track.
+        gates.write.arm(1);
+        let stale_without_gen = {
+            let client = Client::connect(rig.host()).await?;
+            let command = json!({"op":"set_paused","channel":VOICE,"track":21,"paused":true});
+            let mara = mara.clone();
+            tokio::spawn(async move { client.call(Some(&mara), "streaming", command).await })
+        };
+        gates.write.reached(1).await?;
+
+        assert_eq!(
+            ok(rig.streaming(&mara, json!({"op":"end_publication","channel":VOICE,"track":21,"generation":generation})).await?),
+            json!({})
+        );
+        timeout(WAIT, live.conn.closed()).await.context("old root closed")?;
+        let second = rig.publish(&mara, VOICE, 21, 25_000).await?;
+        let second_gen = root(&rig.presence(&mara, VOICE).await?, 21)["generation"].clone();
+        assert_ne!(second_gen, generation);
+
+        gates.write.release();
+        denied(&stale_without_gen.await??, "forbidden");
+        assert!(
+            root(&rig.presence(&theo, VOICE).await?, 21).get("paused").is_none(),
+            "stale write without generation must not pause replacement root"
+        );
+
+        // 2. Ending a paused publication leaves the next publication unpaused.
+        assert_eq!(
+            ok(rig.streaming(&mara, json!({"op":"set_paused","channel":VOICE,"track":21,"generation":second_gen,"paused":true})).await?),
+            json!({})
+        );
+        assert_eq!(root(&rig.presence(&theo, VOICE).await?, 21)["paused"], true);
+        assert_eq!(
+            ok(rig.streaming(&mara, json!({"op":"end_publication","channel":VOICE,"track":21,"generation":second_gen})).await?),
+            json!({})
+        );
+        timeout(WAIT, second.conn.closed()).await.context("second root closed")?;
+        let third = rig.publish(&mara, VOICE, 21, 25_000).await?;
+        let third_track = root(&rig.presence(&theo, VOICE).await?, 21);
+        assert!(third_track.get("paused").is_none(), "fresh publication must start unpaused: {third_track}");
+        drop(third);
+
+        // 3. A `set_paused` held across channel access revocation is refused.
+        let (room, role) = rig.crew_room("PrivateStage", mara_id).await?;
+        let _private_live = rig.publish(&mara, room, 21, 25_000).await?;
+        gates.write.arm(1);
+        let revoked_write = {
+            let client = Client::connect(rig.host()).await?;
+            let command = json!({"op":"set_paused","channel":room,"track":21,"paused":true});
+            let mara = mara.clone();
+            tokio::spawn(async move { client.call(Some(&mara), "streaming", command).await })
+        };
+        gates.write.reached(1).await?;
+        rig.owner("account", json!({"op":"unassign_role","role_id":role,"member_id":mara_id})).await?;
+        gates.write.release();
+        denied(&revoked_write.await??, "forbidden");
+
+        rig.stop().await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_paused_suppresses_stored_previews_and_blocks_still_uploads() -> Result<()> {
+    bounded(async {
+        let elapsed = Arc::new(std::sync::atomic::AtomicI64::new(100_000));
+        let put_checked_gate = Arc::new(Gate::default());
+        let still_validated_gate = Arc::new(Gate::default());
+        let _open = Opens(vec![put_checked_gate.clone(), still_validated_gate.clone()]);
+        let rig = Rig::with(Some(BUDGET), {
+            let elapsed = elapsed.clone();
+            let put_checked_gate = put_checked_gate.clone();
+            let still_validated_gate = still_validated_gate.clone();
+            move |hooks| {
+                let elapsed = elapsed.clone();
+                let put_checked_gate = put_checked_gate.clone();
+                let still_validated_gate = still_validated_gate.clone();
+                hooks
+                    .with_preview_elapsed(Arc::new(move || {
+                        elapsed.load(std::sync::atomic::Ordering::Relaxed)
+                    }))
+                    .with_preview_pause(Arc::new(move |point| {
+                        match point {
+                            "put_checked" => put_checked_gate.hit(),
+                            "still_validated" => still_validated_gate.hit(),
+                            _ => {}
+                        }
+                        true
+                    }))
+            }
+        })
+        .await?;
+        let (mara, _) = rig.member("Mara").await?;
+        let (theo, _) = rig.member("Theo").await?;
+        let _live = rig.publish(&mara, VOICE, 21, 25_000).await?;
+        let generation = root(&rig.presence(&mara, VOICE).await?, 21)["generation"].clone();
+
+        // Consented publisher uploads a still; viewer sees it in presence & stills.
+        ok(rig.call(&mara, "voice_preview", json!({"op":"set_previews","channel":VOICE,"enabled":true})).await?);
+        let jpeg = STANDARD.encode(STILL_BASELINE);
+        let put = json!({"op":"put_still","channel":VOICE,"track":21,"generation":generation,"jpeg":jpeg});
+        ok(rig.call(&mara, "voice_preview", put.clone()).await?);
+        assert!(rig.hooks.preview_still_bytes() > 0);
+        let before = rig.presence(&theo, VOICE).await?;
+        assert_eq!(before["voice_preview"]["stills"].as_array().map(Vec::len), Some(1), "{before}");
+        let stills_before = ok(rig.call(&theo, "voice_preview", json!({"op":"stills","channel":VOICE})).await?);
+        assert_eq!(stills_before["stills"].as_array().map(Vec::len), Some(1), "{stills_before}");
+
+        // Pause immediately evicts the stored still and suppresses it from presence & stills.
+        ok(rig.streaming(&mara, json!({"op":"set_paused","channel":VOICE,"track":21,"generation":generation,"paused":true})).await?);
+        assert_eq!(rig.hooks.preview_still_bytes(), 0);
+        let paused = rig.presence(&theo, VOICE).await?;
+        assert_eq!(root(&paused, 21)["paused"], true);
+        assert_eq!(paused["voice_preview"]["stills"], json!([]), "stored still must be suppressed on pause: {paused}");
+        let stills_paused = ok(rig.call(&theo, "voice_preview", json!({"op":"stills","channel":VOICE})).await?);
+        assert_eq!(stills_paused["stills"], json!([]), "{stills_paused}");
+
+        // Uploading a new still while paused is refused.
+        elapsed.fetch_add(15_000, std::sync::atomic::Ordering::Relaxed);
+        denied(&rig.call(&mara, "voice_preview", put.clone()).await?, "forbidden");
+        assert_eq!(rig.hooks.preview_still_bytes(), 0);
+        assert_eq!(rig.presence(&theo, VOICE).await?["voice_preview"]["stills"], json!([]));
+
+        // Resume allows still uploads again.
+        ok(rig.streaming(&mara, json!({"op":"set_paused","channel":VOICE,"track":21,"generation":generation,"paused":false})).await?);
+        ok(rig.call(&mara, "voice_preview", put.clone()).await?);
+        assert!(rig.hooks.preview_still_bytes() > 0);
+        assert_eq!(rig.presence(&theo, VOICE).await?["voice_preview"]["stills"].as_array().map(Vec::len), Some(1));
+
+        // Race 1: an in-flight put_still paused before the writer (`put_checked`)
+        // is refused once `set_paused(true)` commits ahead of it.
+        elapsed.fetch_add(15_000, std::sync::atomic::Ordering::Relaxed);
+        put_checked_gate.arm(1);
+        let put_before_pause = {
+            let client = Client::connect(rig.host()).await?;
+            let mara = mara.clone();
+            let put = put.clone();
+            tokio::spawn(async move { client.call(Some(&mara), "voice_preview", put).await })
+        };
+        put_checked_gate.reached(1).await?;
+        ok(rig.streaming(&mara, json!({"op":"set_paused","channel":VOICE,"track":21,"generation":generation,"paused":true})).await?);
+        put_checked_gate.release();
+        denied(&put_before_pause.await??, "forbidden");
+        assert_eq!(rig.hooks.preview_still_bytes(), 0);
+        assert_eq!(rig.presence(&theo, VOICE).await?["voice_preview"]["stills"], json!([]));
+
+        // Race 2: an in-flight put_still already on the writer (`still_validated`)
+        // finishes, then `set_paused(true)` serializes behind it on the writer and
+        // immediately evicts the stored still.
+        ok(rig.streaming(&mara, json!({"op":"set_paused","channel":VOICE,"track":21,"generation":generation,"paused":false})).await?);
+        elapsed.fetch_add(15_000, std::sync::atomic::Ordering::Relaxed);
+        still_validated_gate.arm(1);
+        let put_on_writer = {
+            let client = Client::connect(rig.host()).await?;
+            let mara = mara.clone();
+            let put = put.clone();
+            tokio::spawn(async move { client.call(Some(&mara), "voice_preview", put).await })
+        };
+        still_validated_gate.reached(1).await?;
+        let pause_task = {
+            let client = Client::connect(rig.host()).await?;
+            let mara = mara.clone();
+            let generation = generation.clone();
+            tokio::spawn(async move {
+                client
+                    .call(
+                        Some(&mara),
+                        "streaming",
+                        json!({"op":"set_paused","channel":VOICE,"track":21,"generation":generation,"paused":true}),
+                    )
+                    .await
+            })
+        };
+        still_validated_gate.release();
+        ok(put_on_writer.await??);
+        ok(pause_task.await??);
+        assert_eq!(rig.hooks.preview_still_bytes(), 0);
+        let after_race = rig.presence(&theo, VOICE).await?;
+        assert_eq!(root(&after_race, 21)["paused"], true);
+        assert_eq!(after_race["voice_preview"]["stills"], json!([]), "{after_race}");
+
         rig.stop().await
     })
     .await

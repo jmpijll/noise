@@ -1,7 +1,7 @@
 //! Streaming v1 host transport (UX work package 8, "Host transport" in
 //! `docs/ux-hillclimb/IMPLEMENTATION.md`): `streaming_version` in presence,
 //! the `streaming` area (`report_decoders`, `set_publication`,
-//! `end_publication`, `preview`),
+//! `set_paused`, `end_publication`, `preview`),
 //! the allocator projection and the publisher-only allocation.
 //!
 //! Enabled by default unless `NOISE_STREAMING_V1=0` ([`ENV`]) and needs
@@ -108,6 +108,15 @@ pub(super) enum Command {
         title: Value,
         #[serde(default)]
         requested_kbps: Value,
+    },
+    SetPaused {
+        channel: i64,
+        #[serde(default)]
+        track: Value,
+        #[serde(default)]
+        generation: Value,
+        #[serde(default)]
+        paused: Value,
     },
     EndPublication {
         channel: i64,
@@ -295,6 +304,87 @@ impl State {
                     })
                     .await?;
                 self.announce(product, channel);
+                Ok(json!({}))
+            }
+            Command::SetPaused {
+                channel,
+                track,
+                generation,
+                paused,
+            } => {
+                let prod = product.clone();
+                let token = session.clone();
+                let pause_gate = preview.clone();
+                let (track, generation, paused) = product
+                    .with_read_db(move |db| {
+                        let member = access(db, &token, channel)?;
+                        let Some(track) = publication_id(&track)? else {
+                            return Err(forbidden());
+                        };
+                        let Ok(track) = u8::try_from(track) else {
+                            return Err(forbidden());
+                        };
+                        let requested_generation = if generation.is_null() {
+                            None
+                        } else {
+                            let Some(generation) = publication_id(&generation)? else {
+                                return Err(forbidden());
+                            };
+                            Some(generation)
+                        };
+                        let live_generation = {
+                            let peers = prod.live.lock().unwrap();
+                            peers
+                                .values()
+                                .find(|p| {
+                                    p.member == member
+                                        && owns_root_matching(
+                                            p,
+                                            &token,
+                                            channel,
+                                            track,
+                                            requested_generation,
+                                        )
+                                })
+                                .map(|p| p.generation)
+                        };
+                        let Some(generation) = live_generation else {
+                            return Err(forbidden());
+                        };
+                        let paused = paused.as_bool().ok_or_else(invalid)?;
+                        pause_gate.pause("streaming_write");
+                        Ok((track, generation, paused))
+                    })
+                    .await?;
+                let prod = product.clone();
+                let changed = product
+                    .with_write_db(move |db| {
+                        // The write boundary (see the module notes): on the
+                        // writer, a fresh access check (no revocation can
+                        // commit until this write is done), then ownership
+                        // under the live lock pinned to the exact generation
+                        // (a publication that ended or was replaced meanwhile
+                        // gets nothing), then the state update and preview
+                        // still eviction while still holding `live`.
+                        let _changes = prod.lock_changes();
+                        let member = access(db, &session, channel)?;
+                        preview.pause("streaming_checked");
+                        let mut peers = prod.live.lock().unwrap();
+                        let Some(peer) = peers.values_mut().find(|p| {
+                            p.member == member && owns_root(p, &session, channel, track, generation)
+                        }) else {
+                            return Err(forbidden());
+                        };
+                        let changed = peer.paused != paused;
+                        peer.paused = paused;
+                        let evicted =
+                            paused && preview.evict_still((channel, member, track, generation));
+                        Ok(changed || evicted)
+                    })
+                    .await?;
+                if changed {
+                    self.announce(product, channel);
+                }
                 Ok(json!({}))
             }
             Command::EndPublication {
@@ -603,16 +693,28 @@ impl State {
     }
 }
 
-/// Whether `p` is `session`'s live root video publication `track` at
-/// `generation` in `channel`.
-fn owns_root(p: &Live, session: &str, channel: i64, track: u8, generation: u64) -> bool {
+/// Whether `p` is `session`'s live root video publication `track` in
+/// `channel`, optionally pinned to `generation`.
+fn owns_root_matching(
+    p: &Live,
+    session: &str,
+    channel: i64,
+    track: u8,
+    generation: Option<u64>,
+) -> bool {
     p.channel == channel
         && p.session == session
         && p.track == Some((track, "video"))
         && p.rendition_of.is_none()
         && !p.worker
-        && p.generation == generation
+        && generation.is_none_or(|g| p.generation == g)
         && p.connection.close_reason().is_none()
+}
+
+/// Whether `p` is `session`'s live root video publication `track` at
+/// `generation` in `channel`.
+fn owns_root(p: &Live, session: &str, channel: i64, track: u8, generation: u64) -> bool {
+    owns_root_matching(p, session, channel, track, Some(generation))
 }
 
 /// Live, non-worker root video publications `(channel, track, generation)`

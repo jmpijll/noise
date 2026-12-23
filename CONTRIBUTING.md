@@ -33,9 +33,11 @@ Read the [spec](docs/design-system/README.md) first. Use the existing component 
 
 ## Submit and review
 
+For Mac work, follow the [Apple Silicon build and device checks](desktop/macos/README.md). Use a matching server revision. Distinguish real capture and permission checks from tests with synthetic media.
+
 Complete the pull request template. Give one reproducible user journey, the checks you ran, and outstanding risks. Include a regression test for bug fixes. For performance claims give comparable before and after results. For data or protocol changes include upgrade and recovery steps.
 
-The contribution check reads PR metadata and changed paths using the base branch policy. The main test workflow covers Windows, Linux and concurrent usage. Resolve failures and obtain maintainer review before merge. The maintainer reviews dependency changes, permission changes and updates to CI or release tooling directly. External contributions never need deployment credentials.
+The contribution check reads PR metadata and changed paths using the base branch policy. The main test workflow covers Windows, macOS, Linux and concurrent usage. Resolve failures and obtain maintainer review before merge. The maintainer reviews dependency changes, permission changes and updates to CI or release tooling directly. External contributions never need deployment credentials.
 
 ## Releasing
 

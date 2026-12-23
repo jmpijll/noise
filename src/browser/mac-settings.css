@@ -1,0 +1,16 @@
+#mac-keychain, #mac-session-note, #mac-options { font-size:var(--fs-5); color:var(--fg2); }
+#mac-update-reminder { overflow-wrap:anywhere; }
+#mac-update-reminder button { min-height:var(--ctl-h-md); }
+#mac-options summary { cursor:pointer; padding-block:var(--sp-4); }
+#mac-options > div { display:flex; flex-wrap:wrap; gap:var(--action-gap); }
+#mac-options .btn { flex:1 1 auto; min-height:var(--ctl-h-md); }
+.stream-toast[data-kind="mac-notify"] { flex-wrap:wrap; gap:var(--action-gap); }
+.stream-toast[data-kind="mac-notify"] > div { flex:1 1 80%; }
+.stream-toast[data-kind="mac-notify"] small { color:var(--fg2); }
+.stream-toast[data-kind="mac-notify"] button { min-height:var(--ctl-h-md); }
+.stream-toast[data-kind="mac-notify"] button + button { margin-left:0; color:var(--amber-ink); background:var(--amber); }
+.kbrow-wrap .mac-scope { display:flex; align-items:center; flex-wrap:wrap; gap:var(--action-gap); margin:0; color:var(--fg2); font-size:var(--fs-5); }
+.kbrow-wrap .mac-scope select { margin-left:auto; max-width:100%; }
+@media (pointer:coarse) {
+  #mac-options :is(summary,.btn), .stream-toast[data-kind="mac-notify"] button, .kbrow-wrap .mac-scope select, #mac-update-reminder button { min-height:var(--tap); }
+}

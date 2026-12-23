@@ -1671,3 +1671,142 @@ test(
     }
   },
 );
+
+test('Mac Keychain recovery, notification permission, shortcut scope and update guard', { timeout: 60000 }, async () => {
+  const host = createMockHost();
+  await new Promise(resolve => host.server.listen(0, '127.0.0.1', resolve));
+  const client = 'http://127.0.0.1:' + host.server.address().port + '/client/';
+  const b = await launchBrowser({ label: 'mac-account', disableGpu: true });
+  const read = code => b.evaluate(code);
+  const click = selector => read("document.querySelector(" + JSON.stringify(selector) + ").click()");
+  const login = async () => {
+    await read("username.value='ari'; password.value='correct-pass-99'; login.requestSubmit()");
+    await waitFor(b, 'Mac sign-in', "!document.getElementById('panes').hidden && document.querySelectorAll('#feed [data-seq]').length >= 2");
+  };
+  try {
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 800, deviceScaleFactor: 1.5, mobile: false });
+    await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      Object.defineProperty(navigator,'platform',{value:'MacIntel'});
+      window.calls = [];
+      window.__noiseDesktop = {
+        loadSession: async () => {
+          calls.push(['load']);
+          if (location.search === '?locked' && !window.recovered) throw Error('Keychain unavailable');
+          return window.stored;
+        },
+        saveSession: async s => {
+          if (location.search === '?locked' && !window.recovered) {
+            calls.push(['memory']); window.launchSession = s; return false;
+          }
+          calls.push(['save']); window.stored = s; return true;
+        },
+        clearSession: async token => { calls.push(['clear', token]); return true; },
+        discardExpiredSession: async token => { calls.push(['discard', token]); }
+      };
+      window.noiseMac = {request: async (method, payload) => {
+        calls.push([method, payload]);
+        if (method === 'notificationState') return { offered: !!window.offered, enabled: !!window.allowed };
+        if (method === 'requestNotifications') return window.allowed = !window.deny;
+        if (method === 'notificationsOff') window.allowed = false;
+        if (method === 'getHotkey') return {global:false};
+        if (method === 'checkUpdate') return window.offer;
+        if (method === 'installUpdate') return false;
+      }};
+    ` });
+    await b.navigate(client);
+    await clientSettled(b);
+    assert.ok(await read("document.getElementById('login-remember-field').hidden"));
+    await click('#entry-server');
+    assert.equal(await read("calls.some(c=>c[0]==='openLauncher')"), true);
+    await login();
+    const saved = await read('window.stored');
+    assert.equal(saved.memberId, 1);
+    assert.equal(saved.username, 'ari');
+    assert.equal(saved.pin, PIN);
+    assert.ok(saved.expiresAt > Date.now() && saved.expiresAt - saved.createdAt <= REMEMBER_SESSION_MS);
+    assert.equal(await read("sessionStorage.getItem('noise.web.session.v1')"), null);
+    assert.equal(await read("JSON.stringify(localStorage).includes(stored.token)"), false);
+    assert.equal(await readIdbRecord(b), null);
+    assert.equal(await read("calls.some(c=>c[0]==='requestNotifications')"), false);
+    await click('[data-kind="mac-notify"] button:last-of-type');
+    assert.equal(await read("calls.filter(c=>c[0]==='requestNotifications').length"), 1);
+    await click('#open-settings');
+    await click('[data-page="notif"]');
+    assert.ok(await read("document.getElementById('notif-desktop').checked"));
+    await click('#notif-desktop');
+    await read("window.deny=true");
+    await click('#notif-desktop');
+    assert.equal(await read("document.getElementById('notif-desktop').checked"), false);
+    assert.match(await read("document.getElementById('notif-desktop-state').textContent"), /System Settings/);
+    await click('[data-page="desktop"]');
+    assert.deepEqual(await read("['mac-controls','windows-controls','windows-get'].map(id=>document.getElementById(id).checkVisibility())"), [true,false,false]);
+    await click('#mac-mute-settings');
+    await waitFor(b, 'Mac scope loaded', "!document.getElementById('mac-mute-scope').disabled");
+    assert.equal(await read("document.getElementById('mac-mute-scope').value"), 'local');
+    await read("const scope = document.getElementById('mac-mute-scope');scope.value='global';scope.dispatchEvent(new Event('change'))");
+    assert.deepEqual(await read("calls.find(c=>c[0]==='hotkey')?.[1]"), { key:'KeyM', modifiers:['command','shift'], global:true });
+    await click('#binding-mute');
+    await read("document.getElementById('binding-mute').dispatchEvent(new KeyboardEvent('keydown',{key:'Y',code:'KeyY',metaKey:true,shiftKey:true,bubbles:true}))");
+    assert.equal(await read("calls.filter(c=>c[0]==='hotkey').at(-1)?.[1].global"), false, 'new key does not inherit background use');
+    for (const theme of ['dark','paper','contrast']) {
+      assert.equal(await read(`(() => {
+        document.body.dataset.theme='${theme}';
+        const scope=document.getElementById('mac-mute-scope');
+        return scope.offsetWidth>0 && scope.closest('.kbrow-wrap').scrollWidth<=scope.closest('.kbrow-wrap').clientWidth;
+      })()`), true, theme + ' mute scope fits');
+    }
+    await click('#settings-close');
+    await read(`(async () => {
+      const updates = await import('/client/pwa.mjs');
+      window.activity = true;
+      updates.setUpdateGuard(() => !window.activity, async () => !window.activity);
+      window.offer = {version:'2.3.1'};
+      document.getElementById('mac-check-updates').click();
+    })()`);
+    assert.equal(await read("!!document.getElementById('mac-update-reminder')"), false);
+    await read("window.activity = false; import('/client/pwa.mjs').then(m=>m.renderUpdate())");
+    assert.equal(await read("document.getElementById('mac-update-reminder').checkVisibility()"), true);
+    assert.equal(await read("!!document.querySelector('#update-banner[open]')"), false);
+    await click('#mac-review');
+    assert.equal(await read("document.getElementById('update-mac').textContent"), 'Update and restart');
+    await read("window.activity = true; document.getElementById('update-mac').click()");
+    assert.equal(await read("calls.some(c=>c[0]==='installUpdate')"), false);
+    await read("window.activity = false; import('/client/pwa.mjs').then(m=>m.renderUpdate())");
+    await click('#mac-review');
+    await click('#update-mac');
+    assert.deepEqual(await read("calls.find(c=>c[0]==='installUpdate')?.[1]"), {version:'2.3.1'});
+    await click('#update-skip');
+    assert.equal(await read("localStorage.getItem('noise.update.skippedMac.v1')"), '2.3.1');
+    assert.equal(await read("document.querySelector('[data-page=desktop] .update-dot').hidden"), false);
+    assert.equal(await read("!!document.getElementById('mac-update-reminder')"), false);
+    await b.navigate(client + '?locked');
+    await clientSettled(b);
+    assert.deepEqual(await read("[username.value,document.activeElement.id,document.getElementById('mac-options').hidden]"), ['ari','password',false]);
+    await login();
+    assert.equal(await read("calls.some(c=>c[0]==='save')"), false);
+    assert.equal(await read("calls.some(c=>c[0]==='memory') && !!window.launchSession.token"), true);
+    assert.equal(await read("sessionStorage.getItem('noise.web.session.v1')"), null);
+    await click('[data-kind="mac-notify"] button:first-of-type');
+    assert.equal(await read("calls.some(c=>c[0]==='requestNotifications')"), false);
+    await b.navigate(client + '?locked');
+    await clientSettled(b);
+    await click('#mac-switch');
+    assert.deepEqual(await read("[username.value,username.readOnly,document.activeElement.id]"), ['',false,'username']);
+    await read("window.recovered=true;window.stored=" + JSON.stringify({...saved,memberId:2}));
+    await click('#mac-retry');
+    await waitFor(b, 'reject a mismatched account', "document.getElementById('login-status').textContent.includes('does not match')");
+    assert.ok(await read(SIGNED_OUT));
+    await b.navigate(client + '?locked');
+    await clientSettled(b);
+    await read("window.recovered=true;window.stored=" + JSON.stringify(saved));
+    await click('#mac-retry');
+    await waitFor(b, 'Mac Keychain retry', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
+    assert.equal(await read("calls.some(c=>c[0]==='save')"), false);
+    await click('#logout');
+    await waitFor(b, 'token-scoped logout', SIGN_OUT_DONE);
+    assert.equal(await read("calls.find(c=>c[0]==='clear')?.[1]"), saved.token);
+  } finally {
+    await b.close().catch(() => {});
+    host.server.close();
+  }
+});

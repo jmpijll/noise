@@ -1,10 +1,12 @@
 import { Settings, DESKTOP_KEYS_STORE, saveProfile, encodePicture, windowsDownload } from './settings.mjs';
+import { isMacApp, macAccountHint, setMacAccountHint, setMacNotifications } from './mac-settings.mjs';
 import { icon, setIcon } from './icons.mjs';
 import { textEl as element, cssPx, visibleView, placePopup, followViewport } from './dom.mjs';
 import { actionLabel, Palette, ShortcutSheet } from './palette.mjs';
 import { composing, desktopDedupe, desktopToggleFor, inAppKey, installShortcuts, paintHints } from './shortcuts.mjs';
 import { NoiseOffline, unreachable } from '../offline.mjs';
 import { RoomMedia, syncRangeFill, streamTitle, serverMutedMark } from './room-media.mjs';
+import { installMacCall } from './mac-call.mjs';
 import { formatDuration as spanText } from './voice-preview.mjs';
 import { sendMetrics, toast } from './streaming.mjs';
 import { qualityReporter } from './stream-quality.mjs';
@@ -398,6 +400,7 @@ function markSynced(partial = false) {
 const entryBlocked = !window.isSecureContext || !navigator.locks || !window.indexedDB
   ? 'Open this host over HTTPS or loopback to use chat.' : '';
 let sessionAttempt = 0;
+let keychainUnavailable = false;
 function loginScreen(message = '', resume = false) {
   sessionAttempt++;
   clearSessionExpiry();
@@ -672,6 +675,11 @@ function serverExpiryMs(signedIn) {
 }
 const canRememberBrowserDevice = () => !window.__noiseDesktop && !entryBlocked;
 function syncRememberFields() {
+  if (isMacApp()) {
+    $('mac-session-note').hidden = keychainUnavailable;
+    $('mac-keychain').hidden = $('mac-options').hidden = joining || !keychainUnavailable;
+    $('submit-login').textContent = joining ? 'Continue' : keychainUnavailable ? 'Sign in for this launch' : 'Sign in';
+  }
   const showLogin = !joining && canRememberBrowserDevice();
   $('login-remember-field').hidden = !showLogin;
   $('login-remember').disabled = !showLogin;
@@ -698,6 +706,7 @@ function enterLock() {
   const endedListenOnly = !!(media?.call ? media.call.listening : media?.pendingMove?.mode === 'listen');
   const endedShare = hasActiveShare();
   lockedMedia = { call: endedCall, share: endedShare, listenOnly: endedListenOnly, expired: expiredNow };
+  if (isMacApp()) window.noiseMac.request('sessionExpired').catch(() => {});
   syncSessionBanner();
   if (store?.token) {
     forgetGuest(store.token).catch(() => {});
@@ -847,6 +856,22 @@ function dropSession(token = store?.token, { clearRemembered = false, keepIdenti
   // only that credential, just as on local expiry. An explicit sign-out
   // or membership removal still clears the server's local identity link.
   const desktop = window.__noiseDesktop;
+  if (isMacApp()) {
+    // The host clears only this token, including an in-memory sign-in
+    // after a failed write. A prior, unreadable token stays untouched.
+    if (!token) return;
+    if (keepIdentity) {
+      desktop.discardExpiredSession(token).catch(() => {});
+      window.noiseMac.request('sessionExpired').catch(() => {});
+    } else {
+      desktop.clearSession(token).then(cleared => {
+        if (cleared === true && !store && !keychainUnavailable) setMacAccountHint();
+      }).catch(() => {
+        if (!store) $('login-status').textContent = 'Couldn’t remove the saved sign-in. Unlock Keychain and try again.';
+      });
+    }
+    return;
+  }
   if (keepIdentity && token && desktop?.discardExpiredSession) {
     desktop.discardExpiredSession(token).catch(() => {});
   } else {
@@ -1988,6 +2013,25 @@ async function followLink() {
 // muted. Unhandled, with the opt-in on and the browser's permission given,
 // a Notification names the channel and nothing of the message.
 const NOTIFY_KEY = 'noise.notify.desktop.v1';
+let macOffered = false, sharingMacScreen = false, macNotificationsOn = false;
+if (isMacApp()) {
+  window.addEventListener('noise-mac', ({ detail }) => {
+    if (detail?.type === 'notification' && !sessionLocked) openNotified(detail.channelId);
+    if (detail?.type === 'notifications') {
+      macNotificationsOn = detail.enabled === true;
+      $('notif-desktop').checked = macNotificationsOn;
+    }
+    if (detail?.type === 'share') sharingMacScreen = !!detail.screen && !['ended', 'cancelled', 'error'].includes(detail.state);
+  });
+  window.addEventListener('noise:session-cleared', () => {
+    document.querySelector('.stream-toast[data-kind="mac-notify"]')?.remove();
+    sharingMacScreen = false;
+  });
+}
+function notificationsOn() {
+  if (isMacApp()) return macNotificationsOn;
+  try { return localStorage.getItem(NOTIFY_KEY) === 'on'; } catch { return false; }
+}
 // What notifies is the arrival itself (chat.mjs arrival: a message from
 // someone else, or a mention, newer than any this page has dealt with),
 // never a count going up: the counts stop at the host's cap. Progress is
@@ -2044,23 +2088,28 @@ function notifyArrival(c, kind) {
   if (!window.dispatchEvent(new CustomEvent('noise:notify', { cancelable: true, detail }))) return;
   // One short cue for a batch. Let the OS handle background notification
   // audio when enabled so a single message does not ring twice.
-  let on = false;
-  try { on = localStorage.getItem(NOTIFY_KEY) === 'on'; } catch {}
-  if (!remoteVoice && (focused || (media?.call?.connected && !on)) && !store?.offlineView) {
+  const on = notificationsOn();
+  if (!remoteVoice && (focused || (media?.call?.connected && !on) || (isMacApp() && on)) && !store?.offlineView) {
     if (performance.now() - lastMessageCue > 800 || (mention && !lastWasMention)) {
       lastMessageCue = performance.now();
       lastWasMention = mention;
       interactionCue(detail.kind);
     }
   }
-  if (focused || !on) return;
+  if (focused || !on || (c.isDm && sharingMacScreen)) return;
   const where = c.isDm ? 'from ' + c.name : 'in #' + c.name;
-  systemNotification((mention ? 'You were mentioned ' : 'New message ') + where, c.channel_id, 'noise:' + c.channel_id);
+  systemNotification((mention ? 'You were mentioned ' : 'New message ') + where, c.channel_id, 'noise:' + c.channel_id, { kind: c.isDm ? 'dm' : 'other' });
 }
 // A system notification naming `channelId`, whose click shows it. Noise for
 // Windows shows its own, branded notification (rc.3 F-10), from this page
 // whether or not it is the server shown; a browser uses its permission.
-function systemNotification(body, channelId, tag, { silent = false } = {}) {
+function systemNotification(body, channelId, tag, { silent = false, kind = 'other' } = {}) {
+  if (isMacApp()) {
+    // macOS enforces the app-wide opt-in and whole-screen guard across
+    // servers. Noise's own cues honor the sound and volume preferences.
+    window.noiseMac.request('notify', { title: serverProfile.name || 'Noise', body, channelId, silent: true, kind }).catch(() => {});
+    return;
+  }
   const desktop = window.__noiseDesktop;
   if (desktop?.notify) {
     desktop.notify({ title: serverProfile.name || 'Noise', body, channelId, silent });
@@ -2090,9 +2139,9 @@ function notifyVoiceInvite(invite) {
   if (!window.dispatchEvent(new CustomEvent('noise:notify', { cancelable: true, detail }))) return;
   const played = interactionCue('invite');
   const focused = document.hasFocus() && !document.hidden;
-  let on = false;
-  try { on = localStorage.getItem(NOTIFY_KEY) === 'on'; } catch {}
-  if (focused || !on || store?.offlineView) return;
+  const on = notificationsOn();
+  if (focused || !on || store?.offlineView || sharingMacScreen) return;
+  if (isMacApp()) return systemNotification(invite.who + ' invites you to ' + invite.room, invite.channel_id, '', { kind: 'invite' });
   systemNotification(invite.who + ' invites you to ' + invite.room, invite.channel_id, 'noise:invite:' + invite.invite_id, { silent: played });
 }
 // Its click shows Noise on that conversation.
@@ -2102,6 +2151,34 @@ window.addEventListener('noise-desktop-notification', (e) => openNotified(e.deta
 // names the conversation (and a DM's sender) on screen, so it is opt-in.
 // Settings › Notifications changes it later.
 function offerDesktopNotifications() {
+  if (isMacApp()) {
+    if (macOffered || !store || store.offlineView || sessionLocked) return;
+    macOffered = true;
+    const current = store;
+    window.noiseMac.request('notificationState', { offer: true }).then(state => {
+      if (current !== store || sessionLocked) return;
+      macNotificationsOn = state.enabled === true;
+      if (state.offered !== false || state.enabled) return;
+      const box = toast('mac-notify', 'Show Mac notifications?', 'Get mentions, direct messages and voice invites in the background. DMs show the sender and server only.', 'Enable', async button => {
+        later.disabled = button.disabled = true;
+        try {
+          await setMacNotifications(true);
+          box.remove();
+        } catch (error) {
+          box.querySelector('small').textContent = error.message || 'Check System Settings → Notifications and try again.';
+          later.disabled = button.disabled = false;
+        }
+      }, { persistent: true });
+      box.setAttribute('role', 'status');
+      box.querySelector('svg')?.replaceWith(icon('bell'));
+      const later = document.createElement('button');
+      later.type = 'button';
+      later.textContent = 'Not now';
+      later.onclick = () => box.remove();
+      box.querySelector('button').before(later);
+    }).catch(() => { macOffered = false; });
+    return;
+  }
   if (!window.__noiseDesktop?.notify) return;
   try {
     if (localStorage.getItem(NOTIFY_KEY) != null) return;
@@ -2121,6 +2198,7 @@ function notifyListedArrivals() {
 // (asking the browser's permission, so send it from a click) or off.
 window.addEventListener('noise:desktop-notifications', (e) => {
   const on = !!e.detail?.on;
+  if (isMacApp()) { macNotificationsOn = on; return; }
   try { localStorage.setItem(NOTIFY_KEY, on ? 'on' : 'off'); } catch {}
   if (on && typeof Notification === 'function' && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
 });
@@ -10514,7 +10592,7 @@ async function connect(
   isCurrent = () => true,
   guest = null,
   locked = null,
-  { remember = 'keep', createdAt = null, expiresAt = null } = {},
+  { remember = 'keep', createdAt = null, expiresAt = null, expectedMember = null } = {},
 ) {
   // Opening the store asks the host who this is first: a busy host is asked
   // again, as the join or sign-in before it was (a guest just admitted
@@ -10533,6 +10611,10 @@ async function connect(
     current.close();
     if (locked) retireUnusedSession(token, locked.pin);
     return;
+  }
+  if (expectedMember != null && (who.member_id !== expectedMember || !who.username || current.pin !== pin)) {
+    current.close();
+    throw Error('This saved sign-in does not match your account. Sign in again.');
   }
   let place;
   let endedMedia = null;
@@ -10731,6 +10813,11 @@ async function connect(
   share.openRoom = id => media.openRoom?.(id);
   share.bannerParent = () => media.stage;
   media.screenShare = share;
+  if (window.noiseMac) installMacCall(media, {
+    valid: () => store === current && !sessionLocked,
+    remoteVoice: () => remoteVoice,
+    verifyVoice: () => refreshOnline(current, null, true),
+  });
   clearSessionExpiry();
   // Attach all store event listeners synchronously before any async storage
   // work so a lock, sign-out, or removal from another tab is never missed.
@@ -10850,7 +10937,7 @@ async function connect(
     }
     if (sessionLocked) {
       if (guestSaved) forgetGuest(token).catch(() => {});
-    } else if (!guestSaved && !window.__noiseDesktop) {
+    } else if (!guestSaved && (!window.__noiseDesktop || isMacApp())) {
       guestSaveFailed = true;
     }
   } else if (!window.__noiseDesktop) {
@@ -10910,12 +10997,29 @@ async function connect(
   const tabPayload = sessionMeta?.expiresAt != null
     ? { token, pin: current.pin, createdAt: sessionMeta.createdAt, expiresAt: sessionMeta.expiresAt }
     : { token, pin: current.pin };
-  try {
-    sessionStorage.setItem(sessionKey, JSON.stringify(tabPayload));
-  } catch {}
-  window.__noiseDesktop?.saveSession?.(tabPayload).catch(() => {});
-  if (sessionMeta?.expiresAt != null && !sessionLocked) {
-    scheduleSessionExpiry(current, sessionMeta.expiresAt);
+  if (isMacApp()) {
+    // Arm the deadline before an asynchronous Keychain prompt.
+    if (sessionMeta?.expiresAt != null && !sessionLocked) scheduleSessionExpiry(current, sessionMeta.expiresAt);
+    // The Mac host keeps an outage sign-in in memory for this launch only.
+    // Never use tab storage or extend the original deadline.
+    if (!sessionLocked && !current.view && !current.offlineView && who.username && remember !== 'keep') {
+      try {
+        if (!sessionMeta || await window.__noiseDesktop.saveSession({
+          ...tabPayload, username: who.username, memberId: who.member_id,
+        }) === false) throw Error();
+        if (store === current && !sessionLocked) setMacAccountHint({ username: who.username, pin: current.pin });
+      } catch {
+        rememberSaveFailed = !keychainUnavailable;
+        keychainUnavailable = true;
+      }
+      if (store !== current) return;
+    }
+  } else {
+    try {
+      sessionStorage.setItem(sessionKey, JSON.stringify(tabPayload));
+    } catch {}
+    window.__noiseDesktop?.saveSession?.(tabPayload).catch(() => {});
+    if (sessionMeta?.expiresAt != null && !sessionLocked) scheduleSessionExpiry(current, sessionMeta.expiresAt);
   }
   if (sessionLocked) {
     renderFeed().catch(() => {});
@@ -10929,6 +11033,14 @@ async function connect(
   status(current.offlineView ? '' : 'Loading channels…');
   await refreshExtras(current);
   await refresh();
+  if (store === current && !sessionLocked && !current.view && isMacApp()) {
+    // Let queued notification clicks resolve only after loading channels.
+    window.noiseMac.request('signedIn').catch(() => {});
+    window.dispatchEvent(new Event('noise:mac-signed-in'));
+  }
+  const saveFailedNotice = rememberSaveFailed
+    ? (isMacApp() ? 'Couldn’t save your sign-in in Keychain. Sign in again next launch.' : 'Couldn’t remember this browser. You’ll need to sign in next time.')
+    : guestSaveFailed ? 'Couldn’t save your guest sign-in in this browser. Set a password or rejoin next time.' : '';
   if (store === current && !sessionLocked && !current.offlineView) {
     startEventLoop(current);
     mgmt?.loadPendingVoiceInvites?.();
@@ -10939,23 +11051,13 @@ async function connect(
       if (document.body.dataset.layout !== 'phone') $('message').focus({ preventScroll: true });
     }
     const resumedNotice = endedMedia ? sessionLockCopy(endedMedia).resumedStatus : '';
-    const saveFailedNotice = rememberSaveFailed
-      ? 'Couldn’t remember this browser. You’ll need to sign in next time.'
-      : guestSaveFailed
-        ? 'Couldn’t save your guest sign-in in this browser. Set a password or rejoin next time.'
-        : '';
     if (saveFailedNotice) {
       status(saveFailedNotice, { kept: true });
     } else if (resumedNotice && store === current && !sessionLocked) {
       status(resumedNotice, { kept: true });
     }
-  } else if ((rememberSaveFailed || guestSaveFailed) && store === current && !sessionLocked) {
-    status(
-      rememberSaveFailed
-        ? 'Couldn’t remember this browser. You’ll need to sign in next time.'
-        : 'Couldn’t save your guest sign-in in this browser. Set a password or rejoin next time.',
-      { kept: true },
-    );
+  } else if (saveFailedNotice && store === current && !sessionLocked) {
+    status(saveFailedNotice, { kept: true });
   }
 }
 // What whoami says of this member and the host: at start, and again when a
@@ -11107,7 +11209,7 @@ $('forgot-continue').onclick = async () => {
   $('forgot-continue').disabled = true;
   $('forgot-status').textContent = 'Signing in…';
   try {
-    await connect(pending.token, pending.pin, pending.attempt, () => true, null, null, { remember: 'clear' });
+    await connect(pending.token, pending.pin, pending.attempt, () => true, null, null, { remember: 'clear', expiresAt: pending.expiresAt });
     resetForgotForm();
   } catch (err) {
     $('forgot-status').textContent = errorMessage(err);
@@ -11150,7 +11252,7 @@ $('forgot-form').onsubmit = async (e) => {
     if (attempt !== sessionAttempt) return;
     $('forgot-new-password').value = $('forgot-confirm-password').value = '';
     $('forgot-recovery-code').value = $('forgot-reset-code').value = '';
-    forgotPending = { token: result.token, pin: pin || result.server_pin, attempt };
+    forgotPending = { token: result.token, pin: pin || result.server_pin, attempt, expiresAt: isMacApp() ? serverExpiryMs(result) : null };
     $('forgot-new-recovery').value = result.recovery_code || '';
     $('forgot-copy-recovery').textContent = 'Copy';
     $('forgot-mode').hidden = true;
@@ -11315,7 +11417,7 @@ $('login').onsubmit = async (e) => {
   const attempt = ++sessionAttempt;
   $('login-status').textContent = 'Signing in…';
   try {
-    const pin = invitePage.identity?.pin;
+    const pin = invitePage.identity?.pin || (keychainUnavailable && $('username').readOnly ? macAccountHint()?.pin : undefined);
     const signedIn = await passwordSignIn($('username').value.trim(), $('password').value, pin, { remember });
     if (attempt !== sessionAttempt) {
       retireUnusedSession(signedIn.token, pin || signedIn.server_pin);
@@ -12365,7 +12467,7 @@ palette = new Palette({
 // applyDesktopState); with none saved, the app's defaults. A field an older
 // app does not report is its fixed default.
 function desktopKeys() {
-  if (!window.__noiseDesktop) return null;
+  if (!window.__noiseDesktop || isMacApp()) return null;
   let d = desktopState();
   if (!d) {
     try { d = JSON.parse(localStorage.getItem(DESKTOP_KEYS_STORE) || 'null'); } catch { d = null; }
@@ -12463,7 +12565,7 @@ installShortcuts({
 paintHints();
 window.addEventListener('noise:keybinds', () => { paintHints(); syncNavFold(); media?.drawStage?.(); });
 // Noise for Windows (WebView2) injects `window.__noiseDesktop`; browsers see none of this.
-if (window.__noiseDesktop) {
+if (window.__noiseDesktop && !isMacApp()) {
   const openLauncher = () => {
     try { $('server-menu')?.hidePopover?.(); } catch {}
     try { Promise.resolve(window.__noiseDesktop.openLauncher?.()).catch(() => {}); } catch {}
@@ -12684,13 +12786,30 @@ bindSidebar();
 bindChannelHeader();
 const invitePin = readInviteFromLocation();
 window.addEventListener('hashchange', readInviteFromLocation);
-if (entryBlocked) {
-  $('submit-login').disabled = true;
-} else {
+if (isMacApp()) {
+  $('mac-switch').onclick = () => {
+    $('username').readOnly = false;
+    $('username').value = $('password').value = '';
+    $('mac-options').open = false;
+    $('username').focus();
+  };
+  $('mac-retry').onclick = async () => {
+    if ($('submit-login').disabled || store) return;
+    $('mac-switch').disabled = $('mac-retry').disabled = $('submit-login').disabled = true;
+    $('login-status').textContent = 'Checking Keychain…';
+    try { await restoreSavedSession(true); }
+    finally { $('mac-switch').disabled = $('mac-retry').disabled = $('submit-login').disabled = false; }
+  };
+}
+if (entryBlocked) $('submit-login').disabled = true;
+else await restoreSavedSession();
+
+async function restoreSavedSession(retry = false) {
+  const restoringAt = sessionAttempt;
   let saved = null;
   let expiredSession = null;
   let desktopLoaded = false;
-  try {
+  if (!isMacApp()) try {
     const rawTab = JSON.parse(sessionStorage.getItem(sessionKey));
     const tab = normalizeTabSession(rawTab);
     if (tab.status === 'valid') saved = tab.session;
@@ -12701,9 +12820,37 @@ if (entryBlocked) {
     }
   } catch {}
   if (!saved) {
-    // Noise for Windows: the sign-in it kept for this server (rc.3 F-11).
-    const stored = normalizeTabSession(await window.__noiseDesktop?.loadSession?.().catch(() => null));
-    if (stored.status === 'valid') saved = stored.session;
+    let raw;
+    if (isMacApp()) {
+      $('submit-login').disabled = true;
+      try {
+        raw = await window.__noiseDesktop.loadSession();
+        keychainUnavailable = false;
+        $('username').readOnly = false;
+        if (retry) $('login-status').textContent = raw ? '' : 'No saved sign-in. Use your password.';
+      } catch {
+        keychainUnavailable = true;
+        const hint = macAccountHint();
+        if (!retry && hint && !$('username').value && (!invitePin || invitePin === hint.pin)) {
+          $('username').value = hint.username;
+          $('username').readOnly = true;
+        }
+        if (retry) $('login-status').textContent = 'Keychain is still unavailable.';
+        if (!joining && !invitePage.link && !store) $($('username').value ? 'password' : 'username').focus();
+        return;
+      } finally {
+        $('submit-login').disabled = false;
+        syncRememberFields();
+      }
+    } else raw = await window.__noiseDesktop?.loadSession?.().catch(() => null);
+    const stored = normalizeTabSession(raw);
+    if (stored.status === 'valid' && isMacApp()) {
+      if (!stored.session.remembered || !Number.isSafeInteger(raw.memberId)) {
+        $('login-status').textContent = 'This saved sign-in couldn’t be verified. Use your password.';
+        return;
+      }
+      saved = { ...stored.session, expectedMember: raw.memberId };
+    } else if (stored.status === 'valid') saved = stored.session;
     else if (stored.status === 'expired') {
       expiredSession = stored;
       await window.__noiseDesktop?.discardExpiredSession?.(stored.token).catch(() => {});
@@ -12718,18 +12865,18 @@ if (entryBlocked) {
   if (expiredSession && navigator.onLine) {
     retireUnusedSession(expiredSession.token, expiredSession.pin);
   }
-  if (sessionAttempt > 1 || store) {
+  if (sessionAttempt !== restoringAt || store) {
     saved = null;
     expiredSession = null;
   } else if (!saved && !expiredSession) {
     if (invitePin !== null) {
       try { saved = await rememberedGuest({ expectedPin: invitePin }); } catch {}
-      if (sessionAttempt > 1 || store) saved = null;
+      if (sessionAttempt !== restoringAt || store) saved = null;
     }
   } else if (expiredSession && !saved) {
     // Never fall back to a stale guest account when the active session expired.
     await forgetGuest(null).catch(() => {});
-    if (sessionAttempt > 1 || store) expiredSession = null;
+    if (sessionAttempt !== restoringAt || store) expiredSession = null;
   } else if (saved) {
     // Migrate a legacy plaintext guest record only when it belongs to this
     // restored session; discard any stale guest for a different account without
@@ -12740,9 +12887,10 @@ if (entryBlocked) {
       alreadyProtectedToken: desktopLoaded ? saved.token : null,
       discardOtherProtected: desktopLoaded || !!saved.remembered,
     }).catch(() => {});
-    if (sessionAttempt > 1 || store) saved = null;
+    if (sessionAttempt !== restoringAt || store) saved = null;
   }
   if (!saved && expiredSession) {
+    if (isMacApp()) window.noiseMac.request('sessionExpired').catch(() => {});
     $('login-status').textContent = EXPIRED_SESSION_MESSAGE;
   }
   if (saved?.token && saved?.pin && (invitePin === undefined || invitePin === saved.pin)) {
@@ -12753,6 +12901,7 @@ if (entryBlocked) {
         remember: 'keep',
         createdAt: saved.createdAt ?? null,
         expiresAt: saved.expiresAt ?? null,
+        expectedMember: saved.expectedMember,
       });
       if (attempt === sessionAttempt && reloadIntent) void resumeAfterUpdate(reloadIntent);
     } catch (e) {
@@ -12765,6 +12914,7 @@ if (entryBlocked) {
           : saved.remembered && e.message === 'unauthenticated'
             ? (Number.isFinite(saved.expiresAt) && Date.now() >= saved.expiresAt
               ? EXPIRED_SESSION_MESSAGE
+              : isMacApp() ? 'Your saved sign-in on this Mac ended. Sign in again.'
               : window.__noiseDesktop ? 'Your saved sign-in on this PC ended. Sign in again.'
                 : 'Your saved sign-in on this browser ended. Sign in again.')
             : errorMessage(e);

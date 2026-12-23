@@ -149,6 +149,8 @@ pub(super) struct Live {
     pub(super) worker: bool,
     /// Publisher title of a root video publication.
     pub(super) title: Option<String>,
+    /// Whether a root video publication is declared paused by its publisher.
+    pub(super) paused: bool,
     /// The audio lane a root video publication reserves (streaming v1).
     pub(super) audio_lane: Option<u8>,
 }
@@ -176,6 +178,9 @@ impl Live {
                             }))
                     .find_map(|p| p.track.map(|(id, _)| id))
             );
+            if self.paused && self.rendition_of.is_none() && !self.worker {
+                value["paused"] = json!(true);
+            }
         } else if let Some(source) = self.audio_source {
             value["audio_kind"] = json!(match source {
                 crate::rtc::AudioSource::Microphone => "microphone",
@@ -881,6 +886,7 @@ impl Product {
                             voice_receiver: matches!(audio_watch, Some(AudioWatch::Microphone { .. } | AudioWatch::Soundboard { .. })),
                             worker: worker_info.is_some(),
                             title,
+                            paused: false,
                             audio_lane,
                         },
                     );

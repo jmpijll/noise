@@ -22,6 +22,8 @@
 //   the host.
 // - The browser's theme colour follows the theme's header surface.
 import { icon } from './icons.mjs';
+import { isMacApp } from './mac-settings.mjs';
+import { toast } from './streaming.mjs';
 
 const sw = navigator.serviceWorker;
 const desktopApp = !!window.__noiseDesktop;
@@ -79,13 +81,14 @@ function syncThemeColor() {
 new MutationObserver(syncThemeColor).observe(document.body, { attributes: true, attributeFilter: ['data-theme', 'data-tone', 'style'] });
 syncThemeColor();
 
-const bridge = window.__noiseDesktop;
+const mac = isMacApp();
+const bridge = mac ? null : window.__noiseDesktop;
 const build = document.querySelector('meta[name="noise-build"]')?.content;
 let registration = null, reloading = false, checking = false, checked = 0;
 let prompt, offeredBuild = '', serverBuild = '', workerOffer = '', skippedBuild = '', nativeVersion = '', currentVersion = '';
 // The Windows choice belongs to this server origin on this device. A shell
 // update can still be offered independently, including during a resumable call.
-const skipKey = 'noise.update.skippedWindows.v1', buildKey = 'noise.update.skippedBuild.v1';
+const skipKey = mac ? 'noise.update.skippedMac.v1' : 'noise.update.skippedWindows.v1', buildKey = 'noise.update.skippedBuild.v1';
 let skippedWindows = '', laterWindows = '', laterBuild = '', reviewing = false;
 try {
   skippedWindows = localStorage.getItem(skipKey) || '';
@@ -95,6 +98,8 @@ try {
 } catch { /* Storage is optional. */ }
 let desktopBusy = false, working = false, problem = '';
 let idle = () => true, confirmIdle = async () => true;
+let deferredMac = '', checkingMac = false, signedInMac = false, lastMacCheck = 0, reminder;
+const MAC_CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 
 // The app supplies local and account-wide call state, including listen-only.
 // A UI-only reload may resume this exact call. Desktop Setup still needs
@@ -180,7 +185,7 @@ function makeUpdatePrompt() {
   const skip = button('update-skip', 'Skip this version', () => dismiss(true));
   const later = button('update-later', 'Later', () => dismiss());
   const reload = button('update-reload', 'Reload', applyUpdate);
-  const install = button('update-windows', '', () => updateWindows(nativeVersion));
+  const install = button(mac ? 'update-mac' : 'update-windows', '', () => mac ? installMacUpdate(nativeVersion) : updateWindows(nativeVersion));
   install.classList.add('primary');
   dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
   document.body.append(dialog);
@@ -215,13 +220,13 @@ document.addEventListener('close', event => {
 
 const offerId = () => (offeredBuild || workerOffer) + '/' + nativeVersion;
 export function renderUpdate() {
-  const available = !!(workerOffer || serverBuild);
-  const windows = !!bridge && newerWindows(nativeVersion, currentVersion);
+  const available = !!(workerOffer || serverBuild) && !(mac && nativeVersion);
+  const native = mac ? signedInMac && !!nativeVersion : !!bridge && newerWindows(nativeVersion, currentVersion);
   const id = offeredBuild || workerOffer;
   const reload = available && (reviewing || (skippedBuild !== id && laterBuild !== id));
   const rejoin = reload && navigator.onLine !== false && !!resumeCall();
-  const install = !rejoin && windows && (reviewing || (skippedWindows !== nativeVersion && laterWindows !== nativeVersion));
-  const hideNotice = !available && !windows;
+  const install = !rejoin && native && (reviewing || (skippedWindows !== nativeVersion && laterWindows !== nativeVersion));
+  const hideNotice = !available && !native;
   for (const control of notices) {
     if (control.hidden !== hideNotice) control.hidden = hideNotice;
     if (control.hidden) continue;
@@ -231,7 +236,29 @@ export function renderUpdate() {
       if (control.textContent !== label) control.textContent = label;
     }
   }
-  if ((!reload && !install) || (!rejoin && !canUpdate())) {
+  // An offer discovered in a call must never take focus on hang-up.
+  // Keep the Settings dot after Later, Escape and Skip this version.
+  if (mac && install && (desktopBusy || !idle()) && !working) deferredMac = nativeVersion;
+  const quiet = mac && install && !reviewing && !working && deferredMac === nativeVersion;
+  if (quiet && canUpdate()) {
+    if (!reminder?.isConnected) {
+      reminder = toast('mac-update', 'Mac update available', nativeVersion, 'Review', () => {
+        if (!canUpdate()) return;
+        reviewing = true;
+        problem = '';
+        renderUpdate();
+      }, { persistent: true });
+      reminder.setAttribute('role', 'status');
+      reminder.id = 'mac-update-reminder';
+      reminder.querySelector('button').id = 'mac-review';
+      reminder.querySelector('svg')?.replaceWith(icon('download'));
+    }
+    if (reminder.querySelector('small').textContent !== nativeVersion) reminder.querySelector('small').textContent = nativeVersion;
+  } else if (reminder) {
+    reminder.remove();
+    reminder = null;
+  }
+  if (quiet || (!reload && !install) || (!rejoin && !canUpdate())) {
     reviewing = false;
     if (prompt?.dialog.open) prompt.dialog.close();
     if (!working) problem = '';
@@ -243,9 +270,9 @@ export function renderUpdate() {
         (focus?.matches(textField) && focus.value)) return;
   }
   prompt ??= makeUpdatePrompt();
-  const title = install ? 'Windows update available' : 'Noise update available';
+  const title = install ? mac ? 'Mac update available' : 'Windows update available' : 'Noise update available';
   const message = problem || (working ? 'Preparing update…' : [
-    install && 'Update Noise for Windows from ' + currentVersion + ' to ' + nativeVersion + '.',
+    install && (mac ? 'Update Noise for Mac to ' + nativeVersion + ' and restart the app.' : 'Update Noise for Windows from ' + currentVersion + ' to ' + nativeVersion + '.'),
     reload && (install ? 'You can also reload just the interface.' : workerOffer || 'A new version of Noise is ready.'),
     rejoin && 'You’ll briefly disconnect and rejoin your call.',
   ].filter(Boolean).join(' '));
@@ -256,7 +283,7 @@ export function renderUpdate() {
   prompt.reload.classList.toggle('primary', !install);
   prompt.install.hidden = !install;
   prompt.skip.hidden = !install && !offeredBuild;
-  prompt.install.textContent = bridge?.prepareUpdate && bridge.installUpdate ? 'Update Windows app' : 'Get Windows update';
+  prompt.install.textContent = mac ? 'Update and restart' : bridge?.prepareUpdate && bridge.installUpdate ? 'Update Windows app' : 'Get Windows update';
   prompt.reload.disabled = prompt.install.disabled = prompt.later.disabled = prompt.skip.disabled = working;
   if (!prompt.dialog.open) prompt.dialog.showModal();
 }
@@ -265,6 +292,70 @@ async function verifiedIdle() {
   if (!canUpdate() || !(await confirmIdle())) return false;
   if (bridge?.getState) desktopState(await bridge.getState());
   return canUpdate();
+}
+
+// The native updater is the source of verified Mac versions and checks
+// all open servers again before installation. No install-on-quit path.
+async function checkMacUpdate(manual = false) {
+  if (checkingMac || working || !signedInMac) return;
+  if (!manual && (document.hidden || Date.now() - lastMacCheck < MAC_CHECK_INTERVAL)) return;
+  const button = document.getElementById('mac-check-updates');
+  const status = document.getElementById('mac-update-status');
+  if (!navigator.onLine) {
+    status.textContent = 'Reconnect to check for updates.';
+    return;
+  }
+  checkingMac = true;
+  lastMacCheck = Date.now();
+  button.disabled = true;
+  status.textContent = 'Checking…';
+  try {
+    const offer = await window.noiseMac.request('checkUpdate');
+    if (offer != null && !release(offer.version)) throw Error();
+    if (offer?.version !== nativeVersion) problem = '';
+    nativeVersion = offer?.version || '';
+    status.textContent = nativeVersion ? 'Noise ' + nativeVersion + ' is available.' : 'No updates available.';
+    renderUpdate();
+  } catch {
+    status.textContent = 'Couldn’t check for updates. Try again when online.';
+  } finally { button.disabled = checkingMac = false; }
+}
+async function installMacUpdate(version) {
+  if (working || !version) return;
+  if (!canUpdate()) { renderUpdate(); return; }
+  working = true;
+  problem = '';
+  renderUpdate();
+  try {
+    if (!await verifiedIdle() || nativeVersion !== version || !canUpdate()) {
+      problem = 'Finish your call or share and try again.';
+      return;
+    }
+    if (await window.noiseMac.request('installUpdate', { version }) === false) throw Error();
+    problem = 'Restarting Noise…';
+  } catch {
+    problem = 'Couldn’t install the update. Check your connection and finish any calls or shares, then try again.';
+  } finally {
+    working = false;
+    renderUpdate();
+  }
+}
+if (mac) {
+  document.getElementById('mac-check-updates').onclick = () => checkMacUpdate(true);
+  window.addEventListener('noise:mac-signed-in', () => {
+    signedInMac = true;
+    renderUpdate();
+    checkMacUpdate();
+  });
+  window.addEventListener('noise:session-cleared', () => { signedInMac = false; renderUpdate(); });
+  window.addEventListener('noise-mac', ({ detail }) => {
+    if (detail?.type !== 'activity') return;
+    desktopBusy = !!detail.busy;
+    renderUpdate();
+  });
+  window.addEventListener('online', () => checkMacUpdate());
+  document.addEventListener('visibilitychange', () => checkMacUpdate());
+  setInterval(() => checkMacUpdate(), CHECK_EVERY);
 }
 
 // /client/version.json identifies the server's build, not a published
@@ -398,7 +489,7 @@ async function checkBuild(force = false) {
     if (typeof next?.build !== 'string' || !/^[a-f0-9]{16}$/.test(next.build)) return;
     if (bridge?.getState && !currentVersion) desktopState(await bridge.getState());
     const previous = offerId();
-    nativeVersion = release(next.windows) ? next.windows : '';
+    if (!mac) nativeVersion = release(next.windows) ? next.windows : '';
     offeredBuild = next.build !== build ? next.build : '';
     if (previous !== offerId()) problem = '';
     // A controlling worker answers navigation from its own cache. Wait

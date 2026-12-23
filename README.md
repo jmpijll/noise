@@ -54,6 +54,10 @@ These are captures of the web client with sample conversations and generated vid
 
 </details>
 
+## Try the Mac app from source
+
+The [Apple Silicon build guide](desktop/macos/README.md) covers M1 and newer Macs running macOS 14 or later. Use a matching development server to try the menu bar call controls, screen sharing and paused viewer display.
+
 ## Host a server
 
 Noise is open source and self-hosted. A single Rust server stores accounts, channels, messages and attachments. Friends connect to that server directly.

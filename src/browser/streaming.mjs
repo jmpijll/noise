@@ -232,6 +232,7 @@ function btn(text, fn, cls) {
   return b;
 }
 export function sendMetrics(active, dimensions = false) {
+  if (active.mac && active.paused) return 'Sharing paused';
   const m = active.metrics || {};
   return [m.codec?.toUpperCase(), m.height && (dimensions && m.width ? m.width + '×' + m.height : tier(m.height)),
     Number.isFinite(m.fps) && m.fps + ' fps', Number.isFinite(m.mbps) && m.mbps.toFixed(1) + ' Mbps up',
@@ -336,7 +337,7 @@ function browserAudio(active) {
 }
 
 function captureLabel(active) {
-  const path = active.nativePending || active.nativeReady ? 'NVIDIA NVENC' : 'Browser capture';
+  const path = active.mac ? 'Mac' : active.nativePending || active.nativeReady ? 'NVIDIA NVENC' : 'Browser capture';
   const codec = active.metrics?.codec || active.codec;
   return codec ? path + ' · ' + codec.toUpperCase() : path;
 }
@@ -345,7 +346,7 @@ export function senderHealth(active) {
   const m = active.metrics || {};
   const reason = senderConstraintText(active);
   const waiting = reason === 'Waiting for viewers';
-  const full = waiting ? reason : sendMetrics(active) || 'Measuring upload…';
+  const full = active.mac && active.paused ? 'Sharing paused' : waiting ? reason : sendMetrics(active) || 'Measuring upload…';
   const idle = waiting || !Number.isFinite(m.mbps);
   const target = m.effective_kbps ?? active.committedKbps ?? active.options?.bitrate * 1000;
   const grant = active.allocation ? grantText(active.allocation)
@@ -393,6 +394,45 @@ export function sharingMenu(share, from, grantFocus = false) {
   health.dataset.grant = '';
   health.tabIndex = -1;
   menu.append(heading,health);
+  if (active.mac) share.mac.menuControls(active, menu, row, close, heading);
+  else captureControls(share, active, menu, row, close, from);
+  menu.append(el('hr'));
+  const stop = row('x','Stop sharing','', () => {
+    if (active.mac && (share.active !== active || !menu.matches(':popover-open'))) return;
+    close();
+    share.stop();
+  });
+  stop.classList.add('danger');
+  const key = keyLabel('golive');
+  if (key) stop.querySelector('small').append(el('kbd',key));
+  if (document.body.dataset.shareDetails === 'on' && active.diagnostics) {
+    const details = el('details', '', 'share-diagnostics');
+    details.append(el('summary', 'Sender statistics'), el('div', active.diagnostics));
+    menu.append(details);
+  }
+  document.body.append(menu);
+  menu.surfaceSource = from;
+  window.NoiseShell.showFrom(menu, from);
+  // Above its trigger (below when there is no room), inside the visible
+  // view, no taller than it (it scrolls); placed again on every resize.
+  const place = (again = false) => {
+    if (!menu.matches(':popover-open')) return;
+    if (again === true && (!from.isConnected || !from.getClientRects().length)) { menu.hidePopover(); return; }
+    placePopup(menu, { anchor: from.getBoundingClientRect(), side: 'above-left', capHeight: true });
+  };
+  place();
+  const resizes = new AbortController();
+  followViewport(() => place(true), resizes.signal);
+  if (active.mac) {
+    const observer = new ResizeObserver(() => place(true));
+    observer.observe(menu);
+    resizes.signal.addEventListener('abort', () => observer.disconnect());
+  }
+  (grantFocus ? health : menu.querySelector('button:not(:disabled):not([hidden])')).focus();
+  menu.addEventListener('toggle', e => { if (e.newState === 'closed') { resizes.abort(); removeSurface(menu); } });
+}
+
+function captureControls(share, active, menu, row, close, from) {
   const edit = mode => { close(); share.configure(active.channel, from, mode); };
   const supported = active.nativePending ? !!share.caps : !!active.peer?.pc;
   const change = row('win','Change source…','', () => edit('source'));
@@ -458,31 +498,6 @@ export function sharingMenu(share, from, grantFocus = false) {
   preview.disabled = !(active.stream || active.previewFrame || active.previewUrl);
   preview.title = preview.disabled ? 'This capture helper does not provide a local preview'
     : 'Only on this device. Pauses when Noise loses focus.';
-  menu.append(el('hr'));
-  const stop = row('x','Stop sharing','', () => { close(); share.stop(); });
-  stop.classList.add('danger');
-  const key = keyLabel('golive');
-  if (key) stop.querySelector('small').append(el('kbd',key));
-  if (document.body.dataset.shareDetails === 'on' && active.diagnostics) {
-    const details = el('details', '', 'share-diagnostics');
-    details.append(el('summary', 'Sender statistics'), el('div', active.diagnostics));
-    menu.append(details);
-  }
-  document.body.append(menu);
-  menu.surfaceSource = from;
-  window.NoiseShell.showFrom(menu, from);
-  // Above its trigger (below when there is no room), inside the visible
-  // view, no taller than it (it scrolls); placed again on every resize.
-  const place = (again = false) => {
-    if (!menu.matches(':popover-open')) return;
-    if (again === true && (!from.isConnected || !from.getClientRects().length)) { menu.hidePopover(); return; }
-    placePopup(menu, { anchor: from.getBoundingClientRect(), side: 'above-left', capHeight: true });
-  };
-  place();
-  const resizes = new AbortController();
-  followViewport(() => place(true), resizes.signal);
-  (grantFocus ? health : menu.querySelector('button:not(:disabled)')).focus();
-  menu.addEventListener('toggle', e => { if (e.newState === 'closed') { resizes.abort(); removeSurface(menu); } });
 }
 
 // The page's theme colours for the bundled picker frame (it accepts plain

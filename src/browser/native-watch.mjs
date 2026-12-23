@@ -69,7 +69,7 @@ export function startNativeView(media, view, {ready, fallback, ended}) {
   const {channel, track, video, figure} = view;
   const pop = figure.querySelector('[data-stream-action=pop]');
   const oldPop = pop.disabled;
-  let stalledSamples = 0;
+  let stalledSamples = 0, lastFrames = 0, pauseFrames = 0;
   let closed = false, started = false, previous, timer, observer, refresh, lastLayout, frame;
   const current = () => !closed && !view.stopping && media.watching.get(view.key) === view;
   const stop = () => {
@@ -94,7 +94,7 @@ export function startNativeView(media, view, {ready, fallback, ended}) {
   const position = () => {
     frame = null;
     if (!current() || !started) return;
-    const layout = panelLayout(video);
+    const layout = view.paused ? null : panelLayout(video);
     const signature = JSON.stringify(layout);
     if (signature === lastLayout) return;
     lastLayout = signature;
@@ -115,6 +115,7 @@ export function startNativeView(media, view, {ready, fallback, ended}) {
     if (detail.event !== 'frame') { fail(); return; }
     const {width,height,frames,watchId,presented,elapsedMs,bytes,keys} = detail;
     if (!(width > 0 && height > 0 && Number.isSafeInteger(frames) && frames > 0)) return;
+    lastFrames = frames;
     const now = Number.isFinite(elapsedMs) ? elapsedMs : performance.now();
     const intervalMs = previous ? now - previous.now : 0;
     const fps = intervalMs >= 500 && intervalMs < 4000 && frames >= previous.frames
@@ -157,17 +158,25 @@ export function startNativeView(media, view, {ready, fallback, ended}) {
       refresh = setInterval(position, 250);
     }
     clearTimeout(timer);
-    timer = setTimeout(fail, 7000);
+    if (!view.track.paused) timer = setTimeout(fail, 7000);
+    if (view.resumeFrame && frames > pauseFrames) view.resumeFrame();
     media.paintChip(view);
     if (!view.statsBox.hidden) media.paintViewStats(view);
     media.reportQuality?.(media.rooms.get(channel), view, view.publication, false);
     schedule();
   };
   window.addEventListener('noise-native-watch', onUpdate);
-  timer = setTimeout(fail, 15000);
+  const pause = paused => {
+    clearTimeout(timer);
+    if (paused) {
+      pauseFrames = lastFrames;
+      position();
+    } else timer = setTimeout(fail, started ? 7000 : 15000);
+  };
+  if (!view.track.paused) timer = setTimeout(fail, 15000);
   try {
     desktop.startNativeWatch({id,channel,track:track.track,generation:track.generation,
       codec:track.codec,...media.getNativeCredentials()}).catch(fail);
   } catch { queueMicrotask(fail); }
-  return {stop};
+  return {stop,pause};
 }

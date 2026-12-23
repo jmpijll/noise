@@ -222,6 +222,7 @@ fn benchmark_presence_tracker_10k_rooms_one_tick() -> Result<()> {
                         voice_receiver: false,
                         worker: false,
                         title: None,
+                        paused: false,
                         audio_lane: None,
                     },
                 );

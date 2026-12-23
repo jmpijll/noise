@@ -679,7 +679,7 @@ impl Inner {
                     && !view
                         .roots
                         .iter()
-                        .any(|(member, track, generation, _)| (key.1, key.2, key.3) == (*member, *track, *generation))
+                        .any(|(member, track, generation, _, _)| (key.1, key.2, key.3) == (*member, *track, *generation))
             })
             .copied()
             .collect();
@@ -745,8 +745,9 @@ struct Level {
 /// What the presence reply needs from the live peers of one room.
 #[derive(Default)]
 pub(super) struct LiveView {
-    /// Root video publications in publication order.
-    roots: Vec<(i64, u8, u64, Option<String>)>,
+    /// Root video publications in publication order:
+    /// (member, track, generation, title, paused).
+    roots: Vec<(i64, u8, u64, Option<String>, bool)>,
     pub(super) viewers: BTreeMap<(i64, u8, u64), usize>,
     /// Live receiver bindings of each root's own track (streaming v1's
     /// copies): open, receiving, not a worker.
@@ -985,8 +986,8 @@ pub(super) fn is_open_mic(peer: &Live) -> bool {
         && peer.connection.close_reason().is_none()
 }
 
-/// Whether `key` is a live root publication (any member's open video leg
-/// at that generation that is not a rendition).
+/// Whether `key` is a live, unpaused root publication (any member's open
+/// video leg at that generation that is not a rendition).
 fn owns(peers: &HashMap<usize, Live>, key: PubKey) -> bool {
     let (room, member, track, generation) = key;
     peers.values().any(|p| {
@@ -997,6 +998,7 @@ fn owns(peers: &HashMap<usize, Live>, key: PubKey) -> bool {
             && !p.worker
             && p.generation == generation
             && p.connection.close_reason().is_none()
+            && !p.paused
     })
 }
 
@@ -1567,10 +1569,17 @@ impl State {
         !self.count_sessions || occ.session.is_none_or(|s| s == viewer)
     }
 
-    /// Something streaming v1 shows in `room` changed (a committed title or
-    /// target, a grant, a rendition): its revision moves and readers are told.
+    /// Something streaming v1 shows in `room` changed (a committed title,
+    /// pause state or target, a grant, a rendition): its revision moves and
+    /// readers are told.
     pub(super) fn streaming_changed(&self, room: i64) {
         self.change(|inner| inner.invalidate(room));
+    }
+
+    /// Evict any stored preview still for `key` (for example when a root
+    /// video publication pauses). Returns whether a still was removed.
+    pub(super) fn evict_still(&self, key: PubKey) -> bool {
+        self.change(|inner| inner.evict_still(&key, &self.still_bytes))
     }
 
     // ----- Speaking (C2) -----
@@ -2261,14 +2270,14 @@ impl State {
     }
 }
 
-/// The first [`MAX_STILLS`] root publications of `room` whose publisher has
-/// consented, in publication order.
+/// The first [`MAX_STILLS`] unpaused root publications of `room` whose
+/// publisher has consented, in publication order.
 fn eligible<'a>(inner: &'a Inner, room: i64, view: &'a LiveView) -> impl Iterator<Item = PubKey> + 'a {
     view.roots
         .iter()
-        .filter(move |(member, ..)| inner.consent.contains(&(*member, room)))
+        .filter(move |(member, .., paused)| !paused && inner.consent.contains(&(*member, room)))
         .take(MAX_STILLS)
-        .map(move |(member, track, generation, _)| (room, *member, *track, *generation))
+        .map(move |(member, track, generation, _, _)| (room, *member, *track, *generation))
 }
 
 /// Root publications and viewer counts (C5) of `room` from the live peers.
@@ -2335,7 +2344,7 @@ pub(super) fn live_view(peers: &HashMap<usize, Live>, room: i64, sessions: bool)
     LiveView {
         roots: roots
             .iter()
-            .map(|(p, id)| (p.member, *id, p.generation, p.title.clone()))
+            .map(|(p, id)| (p.member, *id, p.generation, p.title.clone(), p.paused))
             .collect(),
         viewers: watchers.into_iter().map(|(k, v)| (k, v.len())).collect(),
         copies,
@@ -2356,10 +2365,10 @@ pub(super) fn annotate_tracks(tracks: &mut [Value], view: &LiveView) {
             continue;
         };
         let Ok(id) = u8::try_from(id) else { continue };
-        let Some((.., title)) = view
+        let Some((_, _, _, title, _)) = view
             .roots
             .iter()
-            .find(|(m, t, g, _)| *m == member && *t == id && *g == generation)
+            .find(|(m, t, g, _, _)| *m == member && *t == id && *g == generation)
         else {
             continue;
         };
@@ -2564,7 +2573,7 @@ mod tests {
         let state = bare_state(10, 100);
         let mut view = LiveView::default();
         for (member, track) in [(7, 11), (8, 12), (7, 13)] {
-            view.roots.push((member, track, 1, None));
+            view.roots.push((member, track, 1, None, false));
             let mut inner = state.lock();
             inner.consent.insert((member, 3));
             inner.stills.insert(

@@ -59,7 +59,7 @@ export async function migrateLegacyGuest({
   origin,
   cryptoApi,
   idb,
-  desktop = globalThis.window?.__noiseDesktop,
+  desktop = globalThis.window?.noiseMac ? null : globalThis.window?.__noiseDesktop,
 } = {}) {
   const normActivePin = typeof activePin === 'string' && PIN_HEX.test(activePin) ? activePin.toLowerCase() : null;
   let discarded = false;
@@ -244,7 +244,7 @@ export async function rememberJoinedGuest(identity, opts = {}) {
     await forgetProtectedGuest(null, opts).catch(() => {});
   }
   let desktopSaved = false;
-  const desktop = opts.desktop === undefined ? globalThis.window?.__noiseDesktop : opts.desktop;
+  const desktop = opts.desktop === undefined && !globalThis.window?.noiseMac ? globalThis.window?.__noiseDesktop : opts.desktop;
   if (desktop?.saveSession) {
     try {
       await desktop.saveSession({ token: norm.token, pin: norm.pin });

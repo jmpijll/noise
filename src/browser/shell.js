@@ -16,8 +16,9 @@
   const panes = $('panes'), handle = $('split-left'), menu = $('server-menu');
   const read = key => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };
   const save = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} };
-  const desktop = window.__noiseDesktop || null;
-  if (desktop) body.dataset.platform = 'windows';
+  const desktop = window.noiseMac ? null : window.__noiseDesktop || null;
+  if (window.noiseMac) body.dataset.platform = 'mac';
+  else if (desktop) body.dataset.platform = 'windows';
 
   // ---------------------------------------------------------- breakpoints
   // The numbers live in tokens.css (--bp-*); everything else keys on
@@ -207,7 +208,7 @@
     url.pathname = '/client/';
     return url;
   }
-  const key = 'noise.serverShortcuts.v1', stored = read(key);
+  const key = 'noise.serverShortcuts.v1', stored = window.noiseMac ? [] : read(key);
   // origin → saved name (desktop launcher list) or '' (browser shortcuts).
   const origins = new Map([[location.origin, '']]);
   for (const entry of (Array.isArray(stored) ? stored : []).slice(0,40)) {
@@ -467,8 +468,12 @@
   };
   const picker = $('server-picker');
   $('entry-server').onclick = $('add-server').onclick = async () => {
-    if (desktop?.openLauncher) {
-      try { await desktop.openLauncher(); return; }
+    if (window.noiseMac || desktop?.openLauncher) {
+      try {
+        if (window.noiseMac) await window.noiseMac.request('openLauncher');
+        else await desktop.openLauncher();
+        return;
+      }
       catch { $('login-status').textContent = 'Could not open the server list. Try again.'; return; }
     }
     const saved = $('entry-saved');

@@ -1,0 +1,40 @@
+/* W177 · Keep browser capture reachable through a fresh user gesture. */
+.stream-sheet.mac-offer { max-width: 480px; }
+.mac-offer .share-body { padding: 0 var(--panel-pad) var(--panel-pad); }
+.mac-offer p, .sharing-menu .mac-encoder {
+  color: var(--fg2);
+  font: 400 var(--fs-6)/1.45 var(--ui);
+  overflow-wrap: anywhere;
+}
+.mac-offer p { margin: 0 0 var(--panel-pad); }
+.mac-offer .mac-download {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--action-gap);
+  padding: var(--sp-4) var(--control-pad-x);
+  background: var(--bg3);
+  border: 1px solid var(--line2);
+  border-radius: var(--control-radius);
+  font-size: var(--fs-7);
+}
+.mac-download > div { flex: 1 1 160px; }
+.mac-download small { display: block; color: var(--fg2); font-size: var(--fs-5); }
+.mac-download a { display: inline-flex; min-height: var(--tap); align-items: center; color: var(--fg); }
+.mac-download .dismiss { width: var(--tap); height: var(--tap); }
+.mac-offer footer { justify-content: flex-end; flex-wrap: wrap; }
+.sharing-menu .mac-encoder { margin: 0 var(--sp-5) var(--sp-3) calc(2 * var(--sp-5) + var(--sp-8)); }
+
+/* Pausing and app audio interruptions can last until explicitly resolved. */
+.stream-toast-stack:has([data-kind^="mac-"]):has(> :nth-child(2)),
+.stream-toast[data-kind^="mac-"] {
+  max-height: calc(100dvh - var(--subbar-h) - var(--panel-pad));
+  overflow-y: auto;
+}
+.stream-toast[data-kind="mac-pause"] { flex-wrap: wrap; overflow-wrap: anywhere; }
+.stream-toast[data-kind="mac-pause"] div { flex: 1 1 152px; min-width: 0; }
+.stream-toast[data-kind="mac-pause"] small { color: var(--fg2); }
+.stream-toast[data-kind^="mac-"] button { max-width: 100%; min-height: var(--tap); height: auto; overflow-wrap: anywhere; white-space: normal; }
+.stream-toast[data-kind^="mac-"] button[hidden] { display: none; }
+.stream-toast .mac-resume, .stream-toast .mac-restore { background:var(--amber); color:var(--amber-ink); }
+body[data-layout="phone"] .stream-toast .mac-restore { grid-column: 2 / -1; margin: 0; justify-self: start; }

@@ -1,0 +1,108 @@
+# Mac capture engine
+
+`CaptureEngine` picks, captures and encodes one share. The coordinator owns the review window, audience, menus, wording and publishing. Implements W168–W173, W186–W191 and W193. macOS 14+, Swift 5 mode, internal to the `Noise` target.
+
+Link `ScreenCaptureKit`, `VideoToolbox`, `CoreMedia`, `CoreVideo`, `CoreGraphics` and `AppKit`. All are auto-linked by `import`.
+
+## Setup
+
+```swift
+let engine = CaptureEngine(
+    configuration: CaptureEngineConfiguration(
+        // true ONLY if room audio is rendered inside this process.
+        // A helper process or WKWebView does not qualify. Default false,
+        // which withholds All Mac audio (W186).
+        noisePlaybackIsInProcess: false,
+        excludedBundleIDs: []),            // Noise's own ID is always added
+    onVideo: { (packet: CaptureVideoPacket) in },   // encoder thread
+    onAudio: { (packet: CaptureAudioPacket) in })   // audio capture queue
+engine.onEvent = { (event: CaptureEvent) in }       // main actor, in order
+```
+
+Create and call the engine on the main actor. These are safe from any thread: `haltOutput(_:)`, `requestKeyframe()`, `setBitrate(kbps:)`, `stats`.
+
+## Calls
+
+| Call | Effect |
+| --- | --- |
+| `chooseSource() throws` | Opens the macOS picker at once. If a share is live it pauses first (W187). |
+| `cancelPicker()` | Abandons an open picker. |
+| `previewImage(for: source, maxPixels:) async throws -> CGImage` | One local still for the review window. Never send it. |
+| `goLive(sourceID, audio:, settings:) async throws` | Starts the reviewed source. Returns once video capture runs. Audio failure does not throw (W188). |
+| `discardPendingSource()` | Drops a reviewed source. An original share stays paused. |
+| `pause()` | Pauses picture and stream audio. |
+| `resume() async throws` | Resumes the same source after checking it again. |
+| `stop()` | Ends the share. |
+| `setAudioMuted(_:)` | Deliberate mute. Survives pause, resume and source changes. Reset by `stop()` or an ended share. |
+| `changeAudio(_:) async throws` | Off, window app, one app or all Mac audio. Throws and leaves audio off on failure. |
+| `chooseAudioApp() throws` | Opens the picker in app mode. macOS 15.2+. |
+| `listAudioApps() async throws -> [CaptureAudioApp]` | Fallback list. Needs screen recording access and never prompts for it. |
+| `dismissAudioOffer()` | Retires the W190 offer. |
+| `stopFailedAudio()` | Main actor, synchronous. Cuts stream audio and keeps the picture when the publisher fails. Sets the choice to Off and clears the W190 offer without an event. A `changeAudio` in progress throws `.superseded`. Mute is unchanged. |
+| `update(settings:) async throws` | Changes size, frame rate, bitrate or cursor while live. |
+| `requestKeyframe()` | Next picture is independent. A still source re-encodes its current picture. |
+| `haltOutput(_ reason:)` | Closes the output gate on the calling thread, then pauses. |
+| `CaptureEngine.hasScreenRecordingAccess` | Silent check for W189. The picker itself does not need this access. |
+| `allMacAudioAvailable` | Whether to offer All Mac audio. |
+
+## Events
+
+| Event | Meaning |
+| --- | --- |
+| `.sourceSelected(CaptureSource)` | Open review. Pass `source.id` to `goLive`. |
+| `.pickerCancelled(CapturePickerPurpose)` | `.source` or `.audioApp`. A paused original stays paused. |
+| `.pickerFailed(purpose, CaptureFailure)` | The picker could not open, or the choice could not be verified. |
+| `.audioAppSelected(CaptureAudioApp)` | Pass it to `goLive` or `changeAudio(.app(app))`. |
+| `.live(CaptureSource)` | Capture runs. Sent after start, resume and switch. |
+| `.paused(CapturePauseReason)` | Show W171 now. No media follows until `.live`. |
+| `.resumeAvailability(Bool)` | Show or hide Resume (W172, W193). |
+| `.ended(CaptureEndReason)` | The share is over. Never restarts or picks another source. |
+| `.audioActive(CaptureActiveAudio)` | What audio is captured now, including `.off`. Clear the video-only notice when the requested sound is active. |
+| `.audioUnavailable(CaptureAudioFailure)` | Show Sharing video only (W188) or the app-quit notice (W190). |
+| `.audioAppAvailable(CaptureAudioApp)` | The same app runs again. Offer Share [app] audio. Nothing starts by itself. |
+| `.audioOfferRetired` | Remove that offer. |
+| `.encoderChanged(CaptureEncoderInfo)` | Actual encoder, at start and on every change (W191). |
+
+## Media
+
+`CaptureVideoPacket`: `data` is one H.264 Annex B access unit with four-byte start codes. Key frames begin with SPS and PPS. No B-frames. `isKeyframe`, `width`, `height`, `timestampMicroseconds` (host clock, strictly increasing within one engine) and `generation`.
+
+- `generation` changes on every start, resume and switch. The first packet of a generation is a key frame.
+- Dimensions can change within a generation after a resize. That packet is a key frame. Call the host's format update before sending it.
+- No periodic key frames. Forward viewer requests to `requestKeyframe()`.
+- A still source produces no packets.
+
+`CaptureAudioPacket`: `data` is interleaved little-endian Float32, 48 kHz stereo, `frameCount` frames, on the same clock.
+
+## Callback rules
+
+- `pause()`, `stop()`, `haltOutput(_:)` and a detected lock close a gate that covers both callbacks. After one returns, no further packet is delivered. A callback already running finishes first.
+- Never block in a media callback and never call `DispatchQueue.main.sync` from one. Copy to a queue and return. Calling `haltOutput` from a callback is allowed.
+- The helper may still hold bytes received before the pause. Drop that queue on `.paused` and `.ended`.
+
+## Behaviour to know
+
+- Nothing leaves the engine before `goLive`. Nothing resumes except through `resume()`, `goLive` or `changeAudio`.
+- Closing the original window ends the share even while the picker or review is open. The pending choice is dropped too.
+- When a window leaves the screen, output is held at once. If a Space change explains it, the share continues after about half a second. Otherwise `.paused(.windowHidden)` follows. macOS does not say publicly whether a window was minimised, so an app that hides its window instead of closing it also pauses.
+- Presenter Overlay would add the camera, so it pauses the share with `.presenterOverlay`. Resume becomes available when macOS reports that it is off, and never starts by itself. Until then one local stream stays open to hear that report. Its pictures are discarded, and lock, sleep, a source change or stop closes it.
+- If that stream closes early, Resume can be offered while the overlay is still on. The next start then waits 0.75 seconds before sending anything. `resume()` and `goLive` throw `.presenterOverlay` if the overlay is on. Ask the user to turn it off and try again.
+- On macOS 14.0–15.1 the picker does not say which window was chosen. The engine matches its frame against the window list. If two windows match, the choice fails with `.sourceUnverified` and nothing is shared.
+- App audio covers every window and tab of that app.
+- When a relaunched app is offered, `changeAudio(.app(app))` needs screen recording access to find it again. Without access it throws `.audio(.screenRecordingAccessNeeded)`. Offer `chooseAudioApp()` instead.
+- A window minimised or hidden during review cannot go live. `goLive` throws `.sourceNotRestored` and starts no picture or sound. The choice stays valid: ask the user to restore the window, then call `goLive` again. A window in another Space still works if it was seen on screen after it was picked. `goLive` can take about half a second to decide.
+- Failures that happen while stream audio is muted send `.audioActive(.off)` without `.audioUnavailable`. If the app quits while muted, or its offer was retired by a mute, it is not offered again after unmuting.
+- `listAudioApps()` and the audio picker refuse Noise, its helpers and WebKit's shared processes.
+
+## Check on real Macs
+
+The engine has not run on macOS yet. Check these on both macOS 14 and 15.2 or later, on M1 and a newer chip:
+
+1. Lock with a moving and a still source. Record the viewer side and confirm that no lock screen picture arrives. Lock detection uses undocumented session keys.
+2. Minimise, hide with Command-H, close, and switch Space with a full-screen game. Only the Space change should stay live.
+3. Start a picker choice with screen recording access denied, then pause and resume it. The engine starts a new stream from the same choice.
+4. Window audio includes that app only. One-app audio survives a busy display share, and quitting the app keeps the picture.
+5. All Mac audio excludes Noise. Leave `noisePlaybackIsInProcess` false until a recording proves it.
+6. The reported encoder is hardware, viewers decode the first packet after start, resume and resize, and a still window answers a key frame request.
+7. Resize a window, move it between Retina and standard displays, and unplug the shared display.
+8. Presenter Overlay pauses the share before the camera reaches viewers. macOS reports it through a callback, so a first frame may slip through when it is turned on while live or before a new share. Confirm that turning it off offers Resume, that nothing resumes by itself, and that 0.75 seconds is long enough for a new stream to report it.

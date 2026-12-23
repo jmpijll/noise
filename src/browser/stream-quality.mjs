@@ -139,7 +139,8 @@ export function qualityReporter(store, enabled, clock = () => performance.now(),
   const seen = new WeakMap();
   const pending = new Set();
   const report = (room, leg, publication, sending) => {
-    if (!leg) return;
+    // The host currently accepts only NVENC and browser sender paths.
+    if (!leg || (sending && leg.mac)) return;
     const measurement = sending ? leg.metrics : leg.stats;
     const fresh = measurement && seen.get(leg) !== measurement;
     if (measurement) seen.set(leg, measurement);

@@ -43,6 +43,7 @@ try {
     # original suites and run once each in All.
     if ($Suite -ne 'Browser') {
         Invoke-NoiseNodeCheck @('--test','scripts/test-auth-persistence.mjs') 'Sign in, restore and revoke sessions'
+        Invoke-NoiseNodeCheck @('scripts/browser/mac-call.mjs') 'Mac call menu, muted rejoin and paused viewer'
     }
     if ($Suite -ne 'Unit') {
         Invoke-NoiseNodeCheck @('scripts/test-web-rooms.mjs','--binary',$server) 'Invite, reconnect, chat and watch two streams'

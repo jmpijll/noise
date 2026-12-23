@@ -9,6 +9,7 @@ import { icon } from './icons.mjs';
 import * as Keys from './shortcuts.mjs';
 import { whereText } from './palette.mjs';
 import { el, kbd } from './dom.mjs';
+import { isMacApp, macHotkey } from './mac-settings.mjs';
 
 
 // options:
@@ -24,6 +25,7 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
   let recording = null; // { id }
   let warning = null; // { id, conflict, combo, reset }
   let drawing = false; // a redraw moves focus; that blur is not the user's
+  let muteCombo = Keys.binding('mute'), muteCode = '', macGlobal = false, savingScope = isMacApp();
   const live = el('p', 'kb-feedback');
   live.setAttribute('role', 'status');
   live.id = 'keybinds-status';
@@ -102,6 +104,7 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     const keys = el('span', 'k');
     const globalFixed = d?.globalHotkeys && Keys.DESKTOP_GLOBAL[s.id];
     const combo = globalFixed ? Keys.DESKTOP_GLOBAL[s.id] : Keys.binding(s.id);
+    const macMute = isMacApp() && s.id === 'mute';
     const where = whereText(s, d);
     if (globalFixed) {
       const button = el('button', 'kb-key');
@@ -150,7 +153,7 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
       chip.id = 'kb-where-' + s.id;
       chip.title = where.text;
       keys.append(chip);
-    } else {
+    } else if (!macMute) {
       const chip = el('span', 'scope', 'in app');
       chip.id = 'kb-where-' + s.id;
       keys.append(chip);
@@ -192,6 +195,18 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     }
     line.append(keys);
     wrap.append(line);
+    if (macMute) {
+      const label = el('label', 'mac-scope', 'Use shortcut in');
+      const scope = el('select');
+      scope.id = 'mac-mute-scope';
+      scope.dataset.ctl = 'scope:mute';
+      scope.append(new Option('Noise only', 'local'), new Option('Any app during calls', 'global'));
+      scope.value = macGlobal ? 'global' : 'local';
+      scope.disabled = savingScope || !combo;
+      scope.onchange = () => saveScope(scope.value === 'global');
+      label.append(scope);
+      wrap.append(label);
+    }
     // Where it works, in words, under the row.
     const notes = [];
     if (where && where.text !== 'global' && where.text !== 'outside text fields') notes.push(where.text);
@@ -397,6 +412,7 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     const typed = kind !== 'types' ? null : e.key === 'Dead'
       ? { kind: 'typed', title: Keys.keyLabel(combo) + ' starts an accent on this layout', text: 'Text fields need it. Pick another combination.' }
       : { kind: 'typed', title: Keys.keyLabel(combo) + ' is AltGr: it types “' + e.key + '” on this layout', text: 'Text fields need it. Pick another combination.' };
+    if (isMacApp() && s.id === 'mute' && !typed && !Keys.conflict(s.id, combo)) muteCode = e.code;
     const problem = typed || Keys.setBinding(s.id, combo, { desktop: desktop() });
     if (problem) {
       // As the mockup draws it: the row keeps recording and the warning
@@ -414,10 +430,45 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     list.querySelector('[data-record="' + s.id + '"]')?.focus();
   }
 
+  async function saveScope(global) {
+    const scope = list.querySelector('#mac-mute-scope');
+    const focused = document.activeElement === scope;
+    savingScope = true;
+    desktopError = null;
+    if (scope) scope.disabled = true;
+    if (global) list.querySelector('#binding-mute').disabled = true;
+    try {
+      const payload = macHotkey(muteCombo, global, muteCode);
+      if (await window.noiseMac.request('hotkey', payload) === false) throw Error('This shortcut is unavailable. Try another combination.');
+      macGlobal = global;
+      say(global ? 'Mute works in any app during calls.' : 'Mute works in Noise only.');
+    } catch (error) {
+      desktopError = { id: 'mute', message: error.message || 'Couldn’t change the shortcut. Try again.' };
+    } finally {
+      savingScope = false;
+      if (!signal?.aborted) {
+        draw();
+        if (focused && document.activeElement === document.body) list.querySelector('#mac-mute-scope')?.focus();
+      }
+    }
+  }
+  if (isMacApp()) {
+    window.noiseMac.request('getHotkey').then(hotkey => {
+      macGlobal = hotkey?.global === true;
+      if (hotkey?.key) muteCode = hotkey.key;
+    }).catch(() => {
+      desktopError = { id: 'mute', message: 'Couldn’t read the Mac shortcut. Choose a scope to try again.' };
+    }).finally(() => { savingScope = false; if (!signal?.aborted) draw(); });
+  }
   // A change here or in another tab: draw again (focus stays on the same
-  // control, draw), and an open warning is checked against the new
-  // bindings.
+  // control) and recheck any open warning against the new bindings.
   window.addEventListener('noise:keybinds', () => {
+    if (isMacApp() && muteCombo !== Keys.binding('mute')) {
+      muteCombo = Keys.binding('mute');
+      if (!recording || recording.id !== 'mute') muteCode = '';
+      // Changing or resetting a key never opts a new binding into global use.
+      saveScope(false);
+    }
     const changedWarning = recheck();
     draw();
     if (changedWarning) say(warning.conflict.title + '.');

@@ -1,4 +1,5 @@
 import { renderInviteManagement } from './invite-management.mjs';
+import { isMacApp, isMacBrowser, macDownloadURL, setMacNotifications } from './mac-settings.mjs';
 import { icon } from './icons.mjs';
 import { createPrivateMicTester, playOutputTest, syncRangeFill, NoiseFloor } from './room-media.mjs';
 import { searchSettings } from './settings-search.mjs';
@@ -38,7 +39,7 @@ const PAGE_TITLES = {
   media: ['Voice & audio', 'This device'], stream: ['Streaming', 'This device'], keybinds: ['Keybinds', 'This device'],
   accessibility: ['Accessibility', 'This device'], developer: ['Developer', 'This device'],
   install: ['Install Noise', 'This device'],
-  notif: ['Notifications', 'This device'], appearance: ['Appearance', 'This device'], desktop: ['Windows app', 'This device'],
+  notif: ['Notifications', 'This device'], appearance: ['Appearance', 'This device'], desktop: [isMacApp() || isMacBrowser() ? 'Mac app' : 'Windows app', 'This device'],
   diag: ['Diagnostics', 'This device'], health: ['Overview & health', 'Server'], overview: ['Name & icon', 'Server'],
   server: ['Channels', 'Server'], access: ['Roles & permissions', 'Server'], members: ['Members', 'Server'],
   invites: ['Invites', 'Server'], bans: ['Bans', 'Server'], emojis: ['Emoji & sounds', 'Server'],
@@ -1639,6 +1640,20 @@ export class Settings {
       const wanted = box.checked;
       state.className = 'sst';
       state.replaceChildren();
+      if (isMacApp()) {
+        box.disabled = true;
+        try {
+          await setMacNotifications(wanted);
+          document.querySelector('.stream-toast[data-kind="mac-notify"]')?.remove();
+          if (!signal.aborted) this.toast(wanted ? 'Mac notifications on' : 'Mac notifications off');
+        } catch (error) {
+          if (signal.aborted) return;
+          box.checked = !wanted;
+          state.className = 'sst err';
+          state.textContent = error.message || 'Couldn’t change Mac notifications. Try again.';
+        } finally { if (!signal.aborted) box.disabled = false; }
+        return;
+      }
       if (typeof Notification !== 'function') {
         box.checked = false;
         state.className = 'sst err';
@@ -1675,6 +1690,18 @@ export class Settings {
   }
 
   notifFields() {
+    if (isMacApp()) {
+      const box = $('notif-desktop'), state = $('notif-desktop-state');
+      $('sd-dn').textContent = 'Background alerts for mentions, direct messages and voice invites. DMs show the sender and server only. Sharing a whole screen hides DM and voice invite alerts.';
+      box.disabled = true;
+      state.textContent = '';
+      window.noiseMac.request('notificationState').then(result => {
+        if (!this.life.signal.aborted) box.checked = !!result.enabled;
+      }).catch(() => {
+        if (!this.life.signal.aborted) state.textContent = 'Couldn’t read Mac notification settings. Open this page again to retry.';
+      }).finally(() => { if (!this.life.signal.aborted) box.disabled = false; });
+      return;
+    }
     let on = false;
     try { on = localStorage.getItem(NOTIFY_KEY) === 'on'; } catch {}
     const supported = typeof Notification === 'function';
@@ -1692,7 +1719,7 @@ export class Settings {
     const rows = [];
     const yes = (v) => (v ? 'Yes' : 'No');
     const bridge = window.__noiseDesktop;
-    rows.push(['App', bridge ? 'Noise for Windows' : 'Browser']);
+    rows.push(['App', isMacApp() ? 'Noise for Mac' : bridge ? 'Noise for Windows' : 'Browser']);
     rows.push(['Browser', (navigator.userAgentData?.brands || []).filter((b) => !/not.?a.?brand/i.test(b.brand)).map((b) => b.brand + ' ' + b.version).join(', ') || navigator.userAgent]);
     rows.push(['Server', location.host]);
     rows.push(['Connection', (navigator.onLine ? 'Online' : 'Offline') + (navigator.connection?.effectiveType ? ' · ' + navigator.connection.effectiveType : '')]);
@@ -1822,7 +1849,7 @@ export class Settings {
       if (page === 'keybinds') return !(this.desktop?.globalHotkeys && DESKTOP_GLOBAL[target.replace(/^binding-/, '')]); // Mounted when opened.
       const el = $(target);
       if (!el || el.matches(':disabled, [aria-disabled=true]')) return false;
-      if (target === 'notif-desktop' && typeof Notification !== 'function') return false;
+      if (target === 'notif-desktop' && !isMacApp() && typeof Notification !== 'function') return false;
       for (let node = el; node && !node.hasAttribute('data-settings'); node = node.parentElement) {
         if (node.hidden && node.id !== 'prefs-more') return false;
       }
@@ -2239,7 +2266,13 @@ export class Settings {
     if (page === 'connection') $('connection-host').textContent = location.host;
     // In a browser, the Windows app page offers this server's installer
     // (looked up when the page first opens, not at start).
-    if (page === 'desktop' && !window.__noiseDesktop) windowsDownload().then((d) => {
+    if (page === 'desktop' && isMacBrowser()) macDownloadURL().then(href => {
+      if (this.life.signal.aborted) return;
+      $('mac-get').hidden = !href;
+      if (href) $('mac-get-link').href = href;
+      $('set-t-desktop').nextElementSibling.textContent = href ? 'Noise for Mac requires Apple Silicon.' : 'No Mac download is available from this server. You can keep using Noise in your browser.';
+    });
+    else if (page === 'desktop' && !window.__noiseDesktop) windowsDownload().then((d) => {
       const link = $('windows-get-link');
       link.href = d.href;
       if (d.local) link.setAttribute('download', '');
@@ -2261,7 +2294,7 @@ export class Settings {
   // here once per session; work package 10's settings mount it the same way.
   keybindsPage() {
     if (!this.keybinds) {
-      const bridge = window.__noiseDesktop;
+      const bridge = isMacApp() ? null : window.__noiseDesktop;
       this.keybinds = mountKeybinds($('keybinds-page'), {
         toast: (...args) => this.toast(...args),
         desktop: () => bridge ? { ...this.desktop, globalHotkeys: this.desktop?.globalHotkeys !== false, pttEnabled: !!this.desktop?.pttEnabled, pttLabel: this.desktop?.pttLabel || '' } : null,
@@ -2307,6 +2340,20 @@ export class Settings {
     window.addEventListener('noise:layout', syncPages, { signal });
     window.addEventListener('noise:keybinds', syncPages, { signal });
     syncPages();
+    if (isMacApp() || isMacBrowser()) {
+      this.link('desktop').querySelector('.jl').textContent = 'Mac app';
+      $('set-t-desktop').firstChild.textContent = 'Mac app ';
+      $('set-t-desktop').nextElementSibling.textContent = isMacApp()
+        ? 'Closing the window keeps your call connected. Quit Noise to disconnect.'
+        : 'Checking for the Apple Silicon download…';
+      $('windows-controls').hidden = $('windows-explanation').hidden = $('windows-get').hidden = true;
+      $('mac-controls').hidden = !isMacApp();
+      $('mac-mute-settings').addEventListener('click', () => {
+        this.page('keybinds');
+        $('binding-mute')?.focus();
+      }, { signal });
+      return;
+    }
     $('windows-controls').hidden = !bridge;
     $('windows-explanation').hidden = !!bridge;
     $('windows-get').hidden = !!bridge;

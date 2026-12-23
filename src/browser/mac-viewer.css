@@ -1,0 +1,54 @@
+/* A paused Mac broadcast is private on every viewer, including Windows'
+   separate decoder surface. Keep the existing Stop action in the tab order. */
+.media-tile.stream-paused .stream-picture > :not(.stream-paused-cover,.stream-actions),
+.media-tile.stream-paused .stream-picture .stream-actions > :not(.stream-stop),
+.media-tile.stream-paused .watched-preview-footer {
+  visibility:hidden;
+  pointer-events:none;
+}
+.media-tile.stream-paused .stream-picture .stream-actions > :not(.stream-stop) { display:none !important; }
+body .voice-stage .media-tile.stream-paused .stream-picture > .ov.br.stream-actions {
+  display:flex;
+  opacity:1;
+  pointer-events:auto;
+}
+body .voice-stage .media-tile.stream-paused .stream-picture .stream-actions > .stream-stop {
+  display:inline-flex;
+  pointer-events:auto;
+}
+.stream-paused-cover {
+  position:absolute;
+  inset:0;
+  background:var(--media-bg);
+  color:var(--on-media);
+  display:flex;
+  flex-direction:column;
+  gap:var(--control-gap);
+  align-items:center;
+  justify-content:center;
+  padding:var(--action-gap) var(--panel-pad) var(--tap);
+  font-size:var(--fs-7);
+}
+.stream-paused-cover > .avatar {
+  width:clamp(var(--ctl-h-md),12cqw,72px);
+  height:clamp(var(--ctl-h-md),12cqw,72px);
+}
+.stream-paused-cover > b {
+  max-width:100%;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+.stream-paused-cover > span:last-child { color:var(--on-media2); }
+@container pic (max-width:260px) {
+  .stream-paused-cover {
+    display:grid;
+    grid-template-columns:auto minmax(0,1fr);
+    align-content:center;
+    padding:var(--action-gap);
+    padding-right:calc(var(--tap) + var(--panel-pad));
+    gap:0 var(--control-gap);
+    font-size:var(--fs-5);
+  }
+  .stream-paused-cover > .avatar { grid-row:span 2; }
+}

@@ -1,0 +1,110 @@
+import CoreMedia
+import CoreVideo
+import XCTest
+
+@testable import Noise
+
+final class ShareIntegrationTests: XCTestCase {
+    private let server = URL(string: "https://noise.example")!
+    private var payload: [String: Any] {
+        ["startId": UUID().uuidString, "room": "Studio\n", "channel": 2, "track": 21,
+         "audioTrack": 22, "pin": String(repeating: "a", count: 64), "session": "local-test"]
+    }
+
+    func testNativeEndpointBelongsToPresence() throws {
+        var input = payload
+        input["nativeHost"] = "unused.example"
+        let request = try ShareRequest(origin: server, payload: input)
+        XCTAssertEqual(request.room, "Studio")
+        let config = try request.configuration(presence: ["native_host": "2001:db8::1",
+            "native_port": 4111, "streaming_version": 1], settings: request.settings, audio: false)
+        XCTAssertEqual(config["host"] as? String, "[2001:db8::1]:4111")
+        XCTAssertEqual(config["audioLane"] as? Bool, true)
+        XCTAssertEqual(config["audioEnabled"] as? Bool, false)
+        let legacy = try request.configuration(presence: [:], settings: request.settings, audio: false)
+        XCTAssertEqual(legacy["host"] as? String, "noise.example:47990")
+        XCTAssertEqual(legacy["audioLane"] as? Bool, false)
+        for presence: [String: Any] in [["native_port": 65536], ["native_host": "::1"],
+                                       ["native_port": false], ["native_host": "bad/path"]] {
+            XCTAssertThrowsError(try request.configuration(presence: presence, settings: request.settings, audio: false))
+        }
+        let local = try ShareRequest(origin: URL(string: "http://[::1]:8080")!, payload: input)
+        XCTAssertTrue(local.local)
+    }
+
+    func testInvalidRequestNeverStartsPicker() {
+        for (field, value) in ["startId": "invalid", "channel": 1.5, "track": true, "audioTrack": 21,
+                               "session": "", "pin": "123", "fps": 121, "resolution": 0, "kbps": -1] as [String: Any] {
+            var input = payload
+            input[field] = value
+            XCTAssertThrowsError(try ShareRequest(origin: server, payload: input), field)
+        }
+    }
+
+    func testMetadataMatchesServerContract() {
+        let initial = SharePublication(window: true, rate: 8000)
+        let update = SharePublication(window: true, rate: 15000)
+        XCTAssertNotEqual(initial, update)
+        let fields = update.fields(track: 21, generation: 7)
+        XCTAssertEqual(fields["title"] as? String, "Window")
+        XCTAssertEqual(fields["requested_kbps"] as? Int, 15000)
+        XCTAssertEqual(fields["generation"] as? Int, 7)
+        XCTAssertEqual(fields["op"] as? String, "set_publication")
+        XCTAssertEqual(SharePublication(window: false, rate: 8000)
+            .fields(track: 21, generation: 7)["title"] as? String, "Screen")
+    }
+
+    @MainActor
+    func testLockRejectsStartBeforePicker() async {
+        let service = MacServices(origin: server, emit: { _ in XCTFail("No share should start") },
+                                  isIdle: { true }, changed: {})
+        service.lock()
+        do {
+            _ = try await service.handle("shareStart", payload)
+            XCTFail("Share started under lock")
+        } catch MacRequestError.busy {} catch { XCTFail("Unexpected error \(error)") }
+        XCTAssertFalse(service.active)
+    }
+
+    // Exercise the real encoder without requesting capture or reading any display pixels.
+    func testSyntheticFrameThroughVideoToolbox() throws {
+        let shared = CaptureEngine.Shared()
+        let gate = shared.gate
+        let generation = gate.arm()
+        let received = expectation(description: "Initial H.264 keyframe")
+        let pipeline = CaptureVideoPipeline(generation: generation, settings: CaptureSettings(), gate: gate,
+            sink: { packet in
+                XCTAssertTrue(packet.isKeyframe)
+                XCTAssertEqual(packet.generation, generation)
+                XCTAssertEqual(packet.width, 640)
+                XCTAssertEqual(packet.height, 360)
+                XCTAssertTrue(packet.data.starts(with: [0, 0, 0, 1]))
+                received.fulfill()
+            }, onEncoder: { info in
+                print("Synthetic frame hardware encoder: \(info.isHardware)")
+            }, onFailure: { error in XCTFail(error) })
+        defer { gate.close(); pipeline.invalidate() }
+        var image: CVPixelBuffer?
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        XCTAssertEqual(CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                           attrs, &image), kCVReturnSuccess)
+        let frame = try XCTUnwrap(image)
+        CVPixelBufferLockBaseAddress(frame, [])
+        for plane in 0..<2 {
+            memset(CVPixelBufferGetBaseAddressOfPlane(frame, plane)!, plane == 0 ? 16 : 128,
+                   CVPixelBufferGetBytesPerRowOfPlane(frame, plane) * CVPixelBufferGetHeightOfPlane(frame, plane))
+        }
+        CVPixelBufferUnlockBaseAddress(frame, [])
+        XCTAssertTrue(gate.open(generation))
+        // The helper grants less bandwidth after pipeline creation but
+        // before ScreenCaptureKit has completed the first start.
+        shared.setBitrate(3000)
+        shared.setPipeline(pipeline)
+        pipeline.queue.sync { XCTAssertEqual(pipeline.bitrateKbps, 3000) }
+        pipeline.activate()
+        pipeline.queue.sync { pipeline.submit(frame, at: CMClockGetTime(CMClockGetHostTimeClock())) }
+        wait(for: [received], timeout: 10)
+        shared.setBitrate(6000)
+        pipeline.queue.sync { XCTAssertEqual(pipeline.bitrateKbps, 6000) }
+    }
+}

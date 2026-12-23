@@ -20,6 +20,11 @@ name = "Noise"
 path = "src/desktop/main.rs"
 required-features = ["windows-desktop"]
 
+[[bin]]
+name = "noise-mac-publish"
+path = "src/bin/noise-mac-publish.rs"
+required-features = ["opus-audio"]
+
 [features]
 # Local synthetic replay only. No timing hooks in the shipping binaries.
 replay-timing = []

@@ -64,7 +64,10 @@
   <link rel="stylesheet" href="/client/live.css">
   <link rel="stylesheet" href="/client/room-media.css">
   <link rel="stylesheet" href="/client/streaming.css">
+  <link rel="stylesheet" href="/client/mac-share.css">
+  <link rel="stylesheet" href="/client/mac-viewer.css">
   <link rel="stylesheet" href="/client/settings.css">
+  <link rel="stylesheet" href="/client/mac-settings.css">
   <link rel="stylesheet" href="/client/health.css">
   <link rel="stylesheet" href="/client/management.css">
   <link rel="stylesheet" href="/client/search.css">
@@ -174,12 +177,19 @@
       <label>Username<input id="username" autocomplete="username" required></label>
       <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
       <label class="auth-remember" id="login-remember-field"><input id="login-remember" type="checkbox"><span>Remember this device for 7 days</span></label>
+      <small id="mac-session-note" hidden>Noise saves your sign-in in Keychain for up to 7 days.</small>
+      <small id="mac-keychain" role="status" hidden>Can’t access Keychain. Sign in with your password for this launch only.</small>
       </fieldset>
       <fieldset id="guest-fields" hidden disabled>
         <label>Invite link<input id="invite-link" type="password" autocomplete="off" required></label>
       </fieldset>
       <p id="login-status" role="status"></p>
-      <button id="submit-login">Sign in</button><button type="button" id="entry-mode">Join with an invite</button><button type="button" id="forgot-password">Forgot password?</button>
+      <button id="submit-login">Sign in</button>
+      <details id="mac-options" hidden><summary>More options</summary><div>
+        <button type="button" class="btn" id="mac-retry">Retry Keychain</button>
+        <button type="button" class="btn" id="mac-switch">Use a different account</button>
+      </div></details>
+      <button type="button" id="entry-mode">Join with an invite</button><button type="button" id="forgot-password">Forgot password?</button>
     </form><form id="forgot-form" hidden>
       <div class="brand-lockup" aria-hidden="true"><img src="/client/icon.svg" width="36" height="36" alt=""><img class="wordmark" src="/client/wordmark.svg" width="102" alt=""></div>
       <h1 id="forgot-title">Reset your password</h1>
@@ -847,6 +857,11 @@
       <p class="set-sub">Noise for Windows settings on this computer.</p>
       <button type="button" class="btn review-update" hidden>Review update</button>
       <p id="windows-explanation" hidden>The Windows app can run in the system tray, use global hotkeys and check for updates. Open Noise for Windows to change these settings.</p>
+      <p id="mac-get" class="windows-get" hidden><a id="mac-get-link" rel="noopener noreferrer" download>Download Noise for Mac (Apple Silicon)</a></p>
+      <div id="mac-controls" class="card pad" hidden>
+        <div class="desktop-updates"><button type="button" class="btn" id="mac-check-updates">Check for updates</button><p id="mac-update-status" role="status"></p></div>
+        <button type="button" class="btn" id="mac-mute-settings">Mute shortcut and scope</button>
+      </div>
       <p id="windows-get" class="windows-get" hidden><a id="windows-get-link" href="https://github.com/jmpijll/noise/releases/download/v2.2.1/Noise-Setup.exe" rel="noopener">Download Noise for Windows</a><small>The installer is not signed yet: if Windows warns, choose More info, then Run anyway. <span id="windows-get-sum" class="mono"></span></small></p>
       <div id="windows-controls" class="card pad">
         <div class="desktop-toggles">
