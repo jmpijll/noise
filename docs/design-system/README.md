@@ -628,6 +628,16 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 **W179 · Option A · Selected 23 December 2026.** Offer “Update and restart” as the only installation action for a verified Mac update. Neither closing the window nor quitting queues an update. Recheck that calls and shares have ended before restarting.
 
+### Noise 2.3 · Mac audio devices
+
+[Compare Mac audio controls](quickfire/mac.html#W180).
+
+**W180 · Option A · Selected 23 December 2026.** In the Mac menu bar, Audio devices opens one list with separate Microphone and Output groups. Mark the current device in each group and keep Voice & audio available.
+
+**W181 · Option A · Selected 23 December 2026.** When a working microphone is already live, offer “Switch live to [mic name]”. This explicit command switches immediately without another confirmation. Recheck the live state, target and permissions at activation. Never start or resume capture through an ordinary selection, a stale command, a reconnect or a lost-mic fallback. Preserve mute, deafen, moderator restrictions, push-to-talk and Listen only.
+
+**W182 · Option A · Selected 23 December 2026.** In Check devices, when using a Bluetooth headset’s microphone may reduce playback quality, explain it directly under Microphone. Let the user choose a different input from the existing list. Keep the output unchanged. No additional prompt or automatic switch.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.

@@ -218,6 +218,41 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 .equipment.bt .frame{min-height:342px}
 .equipment.live-mic .frame{min-height:218px}
 @media(max-width:390px){.equipment.bt .frame{min-height:416px}.equipment .field>span:first-child{flex-basis:100%}.equipment .field{justify-content:flex-start}.equipment .wide{padding:10px}.equipment .split .chip{font-size:12px}}
+
+.signin{font:13px/1.35 var(--ui);background:var(--bg0);color:var(--fg)}
+.signin .frame{min-height:296px;align-items:center;justify-content:center;padding:12px}
+.signin .panel{width:min(350px,100%);align-self:center;border:1px solid var(--line2);box-shadow:none;padding:15px}
+.signin .line{flex-wrap:wrap}
+.signin .mark{color:var(--amber)}
+.signin .account{font-size:16px;display:flex;align-items:center;gap:8px;margin-bottom:12px}
+.signin .account small{font-weight:450;color:var(--fg2);margin-left:auto;font-size:12px;overflow-wrap:anywhere}
+.signin .input{margin:4px 0 8px;padding:7px 10px;background:var(--bg0);border-radius:7px;border:1px solid var(--line2)}
+.signin .save{display:flex;align-items:center;gap:7px;margin:10px 0;color:var(--fg2)}
+.signin .check{width:15px;height:15px;display:grid;place-items:center;flex:none;font-weight:bold;line-height:1;background:var(--bg0);border-radius:4px;border:1px solid var(--fg2)}
+.signin .check.on{background:var(--amber);color:var(--bg0);border-color:var(--amber)}
+.signin .warning{margin-bottom:10px}
+.signin .cta.full{width:100%;margin-top:4px}
+.signin .pair{justify-content:flex-end}
+.signin .servers{display:grid;grid-template-columns:58px 1fr;min-height:244px}
+.signin .rail{display:flex;flex-direction:column;align-items:center;gap:10px;padding-bottom:10px}
+.signin .brand{height:52px;display:grid;place-items:center;width:40px;border-bottom:1px solid var(--line2);color:var(--amber)}
+.signin .brand svg{width:27px;height:27px}
+.signin .server{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;background:#394a56;font-size:16px;font-weight:700;position:relative;color:white}
+.signin .server.active{background:#654787;border-radius:12px}
+.signin .active:before{content:'';position:absolute;left:-10px;width:4px;height:23px;border-radius:2px;background:var(--fg)}
+.signin .server em{position:absolute;right:-4px;bottom:-3px;border-radius:50%;background:var(--bg0);color:var(--amber);padding:3px}
+.signin .server em svg{width:14px;height:14px}
+.signin .sidebar{background:var(--bg1);padding:0 10px 12px}
+.signin .server-name{height:52px;display:flex;align-items:center;font-size:15px;padding-left:6px;border-bottom:1px solid var(--line2);margin-bottom:9px}
+.signin .channel{display:flex;align-items:center;gap:10px;border-radius:6px;padding:7px 8px;color:var(--fg2)}
+.signin .channel span,.signin .channel svg{width:16px;text-align:center}
+.signin .channel{gap:8px;padding-inline:6px}
+.signin .channel.current{color:var(--fg);background:var(--bg4)}
+.signin .reminder{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:10px;border:1px solid var(--line2);border-radius:8px;background:var(--bg2);font-size:12px}
+.signin .reminder strong{color:var(--amber);margin-left:auto}
+.signin .reminder:not(.toast){margin-bottom:6px}
+.signin .reminder.toast{position:absolute;bottom:10px;right:10px;left:68px;box-shadow:0 5px 12px #0005}
+@media(max-width:390px){.signin .account{flex-wrap:wrap}.signin .account small{width:100%}.signin .frame{min-height:334px}}
 </style>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -236,9 +271,10 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></symbol>
 <symbol id="i-bell" viewBox="0 0 24 24"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/></symbol>
 <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/></symbol>
 </defs></svg>
 <main>
-<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button><button id="W180" data-page="180">W180 · Devices</button><button id="W181" data-page="181">W181 · Live mic</button><button id="W182" data-page="182">W182 · Bluetooth</button></nav>
+<nav aria-label="Mac trials"><button id="W163" data-page="163">W163 · Badge</button><button id="W164" data-page="164">W164 · Controls</button><button id="W165" data-page="165">W165 · Close</button><button id="W166" data-page="166">W166 · Sharing</button><button id="W167" data-page="167">W167 · Shortcuts</button><button id="W168" data-page="168">W168 · Source</button><button id="W169" data-page="169">W169 · Audio</button><button id="W170" data-page="170">W170 · Minimise</button><button id="W171" data-page="171">W171 · Viewers</button><button id="W172" data-page="172">W172 · Resume</button><button id="W173" data-page="173">W173 · Close window</button><button id="W174" data-page="174">W174 · Enable alerts</button><button id="W175" data-page="175">W175 · DM previews</button><button id="W176" data-page="176">W176 · Sharing</button><button id="W177" data-page="177">W177 · Get Noise</button><button id="W178" data-page="178">W178 · After a call</button><button id="W179" data-page="179">W179 · Install</button><button id="W180" data-page="180">W180 · Devices</button><button id="W181" data-page="181">W181 · Live mic</button><button id="W182" data-page="182">W182 · Bluetooth</button><button id="W183" data-page="183">W183 · Remember</button><button id="W184" data-page="184">W184 · Recovery</button><button id="W185" data-page="185">W185 · Other servers</button></nav>
 <div class="heading"><h2></h2><div class="switch" role="group" aria-label="Simulated microphone"><button data-muted="false">Mic on</button><button data-muted="true">Muted</button></div></div>
 <div class="switch" id="viewer-mode" role="group" aria-label="Viewer device" hidden><button data-device="Mac">Mac</button><button data-device="Windows">Windows</button><button data-device="Phone">Phone</button></div>
 <p class="note"></p>
@@ -252,6 +288,18 @@ const icon=name=>'<svg aria-hidden="true" class="'+name+'" viewBox="0 0 24 24" f
 let muted=false;
 let device='Mac';
 const pages={
+  183:['Should Noise remember you after you quit on Mac?', 'Registered accounts still need to sign in after seven days. Closing the window keeps Noise running. Remembering saves the session in Keychain, never your password.',[
+    ['A · Remember automatically','Matches Windows. Convenient on a personal Mac, but you need to sign out on a shared login.'],
+    ['B · Checked by default','Stay signed in across launches. Untick it to end local access when you quit.'],
+    ['C · Off by default','Matches the browser. Shared logins stay private after Quit, but you have to opt in on a personal Mac.']]],
+  184:['What if Noise can’t read a saved sign-in?', 'You reopened Noise and Keychain is temporarily unavailable. Noise leaves the saved sign-in alone. You need to authenticate before the workspace opens.',[
+    ['A · Password first','Your password signs you in until you quit. Retrying the saved sign-in takes another step.'],
+    ['B · Retry first','Try Keychain again without typing. You can still sign in manually for this launch.'],
+    ['C · Show both paths','Keep the password field and Retry together. Both are easy to find, but the form is busier.']]],
+  185:['What if sign-in expires on another server?', 'You’re reading Northstar. Harbour expires with no active call or share there. Your chat stays open. Select Harbour to sign in again.',[
+    ['A · Lock on the server icon','Visible whenever the rail is open. No interruption, but a small marker can be missed.'],
+    ['B · Lock and brief notice','Names the server immediately without moving focus. Adds a temporary interruption.'],
+    ['C · Lock and persistent reminder','Keep a sign-in action in the sidebar until dismissed. Easier to spot, but takes space in another server.']]],
   180:['What should Audio devices open?', 'You’re in Lounge with a USB mic and AirPods. This is the next view from the Noise menu in the Mac menu bar.',[
     ['A · One list, two groups','See every mic and output together. Quick to switch, but the menu grows with each device.'],
     ['B · Separate submenus','The current pair stays visible in a short list. Open one more menu to see alternatives.'],
@@ -337,8 +385,8 @@ const pages={
     ['B · Stay connected, mute','Protects a live mic on close. You’ll need to unmute to continue talking.'],
     ['C · Ask each time','You decide before the window closes. Adds a step every time.']]]
 };
-const rec={180:0,181:1,182:1};
-const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0};
+const rec={183:1,184:1,185:0};
+const selected={163:1,164:0,165:0,166:1,167:1,168:0,169:1,170:1,171:1,172:1,173:0,174:0,175:1,176:0,177:1,178:1,179:0,180:0,181:0,182:0};
 function badge(mode,state){
  const shape=mode===2?'':state===0?(mode===1?'quiet':'active'):['','active','muted','deaf'][state];
  return '<span class="badge">'+icon('mark')+(shape?'<i class="'+shape+'"></i>':'')+'</span>';
@@ -462,7 +510,7 @@ function macEquipment(id,i){
  const controls=buttons=>'<div class="line split">'+buttons+'</div>';
  let content;
  if(id===180){
-  if(i===0)content=menu(heading('Microphone')+choice('USB mic',true)+choice('MacBook mic')+choice('AirPods mic')+'<hr>'+heading('Output')+choice('AirPods',true)+choice('MacBook speakers')+'<hr>'+row('gear','Voice & audio…'));
+  if(i===0)content=menu(heading('Microphone')+choice(muted?'USB mic · Muted':'USB mic · Live',true)+(muted?choice('MacBook mic')+choice('AirPods mic'):row('mic','Switch live to MacBook mic')+row('mic','Switch live to AirPods mic'))+'<hr>'+heading('Output')+choice('AirPods',true)+choice('MacBook speakers')+'<hr>'+row('gear','Voice & audio…'));
   if(i===1)content=menu(heading('Audio devices')+row('mic','Microphone','USB mic  ›')+row('head','Output','AirPods  ›')+'<hr>'+row('gear','Voice & audio…'));
   if(i===2)content=card(title('gear','Voice & audio')+field('Microphone','USB mic')+field('Output','AirPods')+
     '<div class="restore"><div>Restore on reconnect<small>AirPods</small></div><span class="off" role="switch" aria-label="Restore on reconnect for AirPods" aria-checked="false" aria-disabled="true">Off</span></div>'+
@@ -479,13 +527,34 @@ function macEquipment(id,i){
   const offer=i===0?'':'<div class="note-box"><div class="info">'+warning+'</div>'+actions+'</div>';
   content=card(title('head','Check devices')+field('Microphone','AirPods mic')+hint+field('Output','AirPods')+offer+'<div class="choice-note">☐ &nbsp;Use as my defaults</div>'+controls(chip('Done',i===2?'disabled':'cta')));
  }
- return bar(id===182?4:3,id===181&&i===2,id===180&&i!==2||id===181&&i===0,id===181&&i!==2)+'<div class="frame">'+content+'</div>';
+ return bar(id===182?4:3,id===180?muted:id===181&&i===2,id===180&&i!==2||id===181&&i===0,id===181&&i!==2)+'<div class="frame">'+content+'</div>';
+}
+function macSession(id,i){
+ const head='<div class="window"><i></i><i></i><i></i>'+icon('mark')+'Noise</div>';
+ if(id===185){
+  const rail='<div class="rail"><span class="brand">'+icon('mark')+'</span><span class="server active">N</span><span class="server" aria-label="Harbour · Sign in again">H<em>'+icon('lock')+'</em></span></div>';
+  const message='<div class="reminder '+(i===1?'toast':'')+'">'+icon('lock')+'Harbour needs sign-in'+(i===2?'<strong>Sign in</strong> &nbsp; ×':'')+'</div>';
+  return head+'<div class="servers">'+rail+'<div class="sidebar"><b class="server-name">Northstar</b>'+(i===2?message:'')+'<div class="channel current"><span>#</span>general</div><div class="channel"><span>#</span>game-night</div><div class="channel">'+icon('vol')+'Lounge</div></div></div>'+(i===1?message:'');
+ }
+ const title='<b class="account"><span class="mark">'+icon('mark')+'</span>Sign in<small>northstar.example</small></b>';
+ const password='Password<div class="input">••••••••••••</div>';
+ let content='';
+ if(id===183){
+  const save=i===0?'Stay signed in for up to 7 days on this Mac.':'<span class="check '+(i===1?'on':'')+'">'+(i===1?'✓':'')+'</span>Remember this Mac for 7 days';
+  content='Username<div class="input">Mara</div>'+password+'<div class="save">'+save+'</div><span class="chip cta full">Sign in</span>';
+ }else{
+  const fallback='<span class="chip">Use password</span>';
+  const retry='<span class="chip">Retry Keychain</span>';
+  const oneTime='<span class="chip cta">Sign in for now</span>';
+  content='<div class="warning">Can’t access Mara’s saved sign-in in Keychain.</div>'+(i===1?'<div class="info">Retry or sign in with your password until you quit Noise.</div>':password)+'<div class="line pair">'+[oneTime,fallback+'<span class="chip cta">Retry Keychain</span>',retry+oneTime][i]+'</div>'+(i===0?'<div class="info">More options ⌄</div>':'');
+ }
+ return head+'<div class="frame"><div class="panel noise">'+title+content+'</div></div>';
 }
 function draw(){
  const page=Number(location.hash.replace('#W',''))||163;
  const id=Object.hasOwn(pages,page)?page:163;
  const [title,subtitle,options]=pages[id];
- $('.switch').hidden=id!==164&&id!==165;
+ $('.switch').hidden=id!==164&&id!==165&&id!==180;
  $('#viewer-mode').hidden=id!==171;
  document.querySelectorAll('[data-device]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.device===device));
  $('#earlier').hidden=id!==163;
@@ -495,8 +564,8 @@ function draw(){
  document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-pressed',+b.dataset.page===id));
  document.querySelectorAll('[data-muted]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.muted===String(muted)));
  $('#options').innerHTML=options.map(([name,desc],i)=>{
-  let scene=id>=180?macEquipment(id,i):id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
-  return '<article><div class="mac '+(id>=180?'capture equipment '+(id===182?'bt':id===181?'live-mic':''):id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
+  let scene=id>=183?macSession(id,i):id>=180?macEquipment(id,i):id>=177?macRollout(id,i):id>=174?macAlerts(id,i):id===171?pausedView(i):id===172?resumeView(i):id===173?closedView(i):id>=168?capture(id,i):id===163?samples(i):id===166?sharing(i):id===167?keys(i):id===164?bar(3,muted,true)+'<div class="frame">'+panel(i)+'</div>':closeView(i);
+  return '<article><div class="mac '+(id>=183?'capture signin':id>=180?'capture equipment '+(id===182?'bt':id===181?'live-mic':''):id>=177?'capture rollout':id>=174?'alerts':id===171?'watching '+device.toLowerCase():id===172?'returning':id===173?'capture replacing':id===169?'capture audio-case':id>=168?'capture':id===165?'close':id===166?'toolsheet':id===167?'keys':'')+'">'+scene+'</div><aside>'+(selected[id]===i?'<small>SELECTED</small>':rec[id]===i?'<small>RECOMMENDED</small>':'')+'<h3>'+name+'</h3><p>'+desc+'</p></aside></article>';
  }).join('');
 }
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>{location.hash='W'+b.dataset.page;draw()});
