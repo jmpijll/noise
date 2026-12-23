@@ -127,14 +127,15 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 .watching .glass{background:var(--bg4);border:1px solid var(--line2);border-radius:8px;padding:4px 9px;color:var(--fg)}
 .watching .pause{display:inline-block;width:17px;height:21px;border-inline:6px solid var(--fg2)}
 .watching .clock{font:600 23px/1.2 var(--ui);font-variant-numeric:tabular-nums;color:var(--amber)}
-.returning .frame{min-height:233px;padding-top:10px}
+.returning .frame{min-height:322px;padding-top:10px}
 .returning .notice{width:320px}
 .returning .resume-item{background:#2365c4;border-radius:5px}
 .returning{container-type:inline-size}
 .returning .indent{margin:4px 0 4px 22px;border-left:2px solid #fff4}
 @container (min-width:420px){
- .returning .panel:not(.notice){width:220px;position:relative}
- .returning .indent{position:absolute;top:38px;right:calc(100% + 3px);margin:0;padding:5px;border:1px solid #ffffff24;background:#262533;border-radius:10px;box-shadow:0 6px 18px #0005;white-space:nowrap}
+ .returning .panel:not(.notice){width:220px}
+ .returning .submenu{position:relative}
+ .returning .indent{position:absolute;top:-5px;right:calc(100% + 9px);margin:0;padding:5px;border:1px solid #ffffff24;background:#262533;border-radius:10px;box-shadow:0 6px 18px #0005;white-space:nowrap}
 }
 .replacing .frame{min-height:200px}
 </style>
@@ -227,8 +228,11 @@ function badge(mode,state){
 function samples(i){
  return '<div class="samples">'+['Mic on','Speaking','Muted','Deafened'].map((state,j)=>'<div class="sample">'+state+'<div class="bar">'+badge(i,j)+'</div></div>').join('')+'</div>';
 }
+function callControls(){
+ return row('mic','Mute microphone')+row('head','Deafen')+row('gear','Audio devices','›');
+}
 function sharing(i){
- const call=row('mic','Mute microphone')+row('head','Deafen')+row('gear','Audio devices','›');
+ const call=callControls();
  const group=row('share','Sharing · Sketchbook','›')+(i===2?row('vol','Mute stream audio'):'')+(i?row('square','Stop sharing'):'');
  return bar(3,false,true)+'<div class="frame"><div class="panel"><div class="item dim">Lounge · Mic on</div><hr>'+(i===2?group+'<hr>'+call:call+'<hr>'+group)+'<hr>'+row('phoneoff','Leave call')+'<hr>'+row('mark','Open Noise')+'</div></div>';
 }
@@ -283,7 +287,7 @@ function resumeView(i){
  const stop=row('square','Stop sharing');
  const source=row('share','Sharing · Sketchbook',i===0?'‹':'›');
  const resume=row('play','Resume Sketchbook').replace('class="item"','class="item resume-item"');
- const menu='<div class="panel"><div class="item dim">Lounge · Mic on · Sharing paused</div><hr>'+(i===0?source+'<div class="indent">'+resume+'</div>':resume+source)+stop+'<hr>'+row('phoneoff','Leave call')+'<hr>'+row('mark','Open Noise')+'</div>';
+ const menu='<div class="panel"><div class="item dim">Lounge · Mic on · Sharing paused</div><hr>'+callControls()+'<hr>'+(i===0?'<div class="submenu">'+source+'<div class="indent">'+resume+'</div></div>':resume+source)+stop+'<hr>'+row('phoneoff','Leave call')+'<hr>'+row('mark','Open Noise')+'</div>';
  const notice='<div class="panel notice"><div class="title">'+icon('mark')+'<b>Noise</b><span class="space dim">now</span></div><b>Sketchbook is back</b><div class="subtitle">Sharing is paused in Lounge.</div><div class="action"><span>Dismiss</span><span>Resume Sketchbook</span></div></div>';
  return bar(3,false,i!==2)+'<div class="frame">'+(i===2?notice:menu)+'</div>';
 }
