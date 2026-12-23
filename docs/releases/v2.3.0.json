@@ -1,0 +1,36 @@
+{
+  "label": "PUBLIC PLAYTEST   /   2.3.0",
+  "headline": "Noise comes to Apple Silicon",
+  "cards": [
+    [
+      "MAC APP",
+      "Calls in the menu bar",
+      "See when you’re speaking, switch audio devices or mute your mic. Close the window and stay in the call."
+    ],
+    [
+      "SHARING",
+      "Review before sharing",
+      "Pick a window or display, then check the picture and app audio before going live."
+    ],
+    [
+      "PRIVACY",
+      "Pause a share",
+      "Viewers see a pause screen when you minimise a window or lock your Mac."
+    ],
+    [
+      "NOTIFICATIONS",
+      "Fewer banners",
+      "Sharing a whole screen hides DM and voice invite banners. Channel alerts can appear."
+    ],
+    [
+      "VIDEO",
+      "Hardware video",
+      "Share in HEVC at 1440p and 4K in compatible rooms, with H.264 as a fallback. Watch AV1 on supported Macs."
+    ],
+    [
+      "SETTINGS",
+      "Sign in and update",
+      "Keychain saves sign-ins for up to seven days. Check for stable updates in Settings."
+    ]
+  ]
+}

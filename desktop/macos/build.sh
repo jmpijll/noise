@@ -31,6 +31,13 @@ helper="${CARGO_TARGET_DIR:-$root/target}"
 install -m 755 "$helper/aarch64-apple-darwin/release/noise-mac-publish" "$app/Contents/Helpers/"
 install -m 644 Info.plist "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
+install -m 644 "$root/LICENSE" "$app/Contents/Resources/LICENSE"
+if [[ -n "$profile" ]]; then
+  # Include the locked publisher's dependency notices before signing.
+  python3 "$root/scripts/release-notices.py" --target aarch64-apple-darwin \
+    --features opus-audio --output-dir "$stage/notices"
+  install -m 644 "$stage/notices/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/"
+fi
 icons="$stage/Noise.iconset"
 mkdir "$icons"
 for size in 16 32 128 256 512; do

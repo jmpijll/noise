@@ -6,7 +6,7 @@ Maximum performance, highest audio/video quality, and lowest possible latency â€
 
 ## Noise 2.x release plan
 
-**The 2.2 public playtest adds voice processing and a personal mixer.** Version 2.2.1 fixes periodic detail loss in Windows HEVC streams. [Compare all 18 design choices](docs/design-system/quickfire/voice.html). Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
+**The 2.3.0 public playtest adds the Apple Silicon client and native Mac sharing.** [Explore the 32 Mac decisions](docs/design-system/quickfire/mac.html) or [compare the M4 codec measurements](docs/benchmarks/macos-codecs.md). Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
 
 ### 2.1.0 Â· Foundations
 

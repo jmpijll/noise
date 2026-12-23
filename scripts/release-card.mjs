@@ -44,6 +44,14 @@ if (tag === 'v2.2.0') {
   art[4] = sliders;
   art[5] = '<path d="M6 24h11L32 11v42L17 40H6zM42 22a14 14 0 0 1 0 20M52 13a27 27 0 0 1 0 38"/>';
 }
+if (tag === 'v2.3.0') {
+  art[0] = '<rect x="7" y="9" width="50" height="36" rx="5"/><path d="M4 51h56l-4 5H8zM19 26v4m6-10v15m7-19v23m7-19v15m6-9v4"/>';
+  art[1] = '<rect x="5" y="8" width="54" height="40" rx="6"/><path d="M23 56h18M32 48v8M21 29l8 8 15-17"/>';
+  art[2] = '<rect x="6" y="10" width="52" height="44" rx="6"/><path d="M6 22h52M15 16h1M23 16h1M25 31v14M39 31v14"/>';
+  art[3] = '<path d="M42 43H9l6-9V23a17 17 0 0 1 31-10M26 51a7 7 0 0 0 12 0M6 6l51 51M49 32v-8"/>';
+  art[4] = '<rect x="5" y="8" width="54" height="38" rx="6"/><path d="M22 55H42M32 46V55M26 18L41 27L26 36Z"/>';
+  art[5] = '<rect x="11" y="27" width="42" height="31" rx="6"/><path d="M20 27V17a12 12 0 0 1 24 0v10M32 39v7"/>';
+}
 if (tag === 'v2.2.1') {
   art[0] = '<rect x="5" y="8" width="54" height="38" rx="6"/><path d="M22 55H42M32 46V55M26 18L41 27L26 36Z"/>';
   art[1] = '<circle cx="32" cy="33" r="24"/><path d="M32 17V33L43 39"/>';
@@ -74,7 +82,7 @@ footer strong{color:#f1eee8}
 <main>${cards.map(([category,title,body],i)=>`<section style="--color:${colors[i]}">
 <div class="top">${esc(category)}<svg viewBox="0 0 66 64" stroke="currentColor" fill="none" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round">${art[i]}</svg></div>
 <h2>${esc(title)}</h2><p>${esc(body)}</p></section>`).join('')}</main>
-<footer><strong>github.com/jmpijll/noise</strong>Windows &nbsp; / &nbsp; Web &nbsp; / &nbsp; Self-hosted &nbsp; · &nbsp; ${esc(tag)}</footer>`;
+<footer><strong>github.com/jmpijll/noise</strong>${tag === 'v2.3.0' ? 'Mac &nbsp; / &nbsp; ' : ''}Windows &nbsp; / &nbsp; Web &nbsp; / &nbsp; Self-hosted &nbsp; · &nbsp; ${esc(tag)}</footer>`;
 const page = await launchBrowser({ label:'release-card', headless:true, disableGpu:true });
 try {
   await page.send('Emulation.setDeviceMetricsOverride',{width:1800,height,deviceScaleFactor:1,mobile:false});

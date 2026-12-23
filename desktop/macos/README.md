@@ -1,10 +1,10 @@
 # Noise on Apple Silicon
 
-Use a Mac with an M1 or newer Apple chip and macOS 14 or later. This development build uses AppKit and the system WebKit for the Noise workspace, ScreenCaptureKit for sharing, VideoToolbox for H.264 and HEVC, and a bundled Rust publisher for the Noise relay. The Mac app gets its web client from the server you join. Use the same revision of the server for the Mac controls and the paused picture.
+Use a Mac with an M1 or newer Apple chip and macOS 14 or later. Open the [public playtest ZIP](https://github.com/jmpijll/noise/releases/download/v2.3.0/Noise-macOS-arm64.zip), drag Noise to Applications and open it. Paste the HTTPS address of your server or a private invite. The Mac app gets its web client from the server you join. Use a matching 2.3.0 server for the Mac controls and the paused picture.
 
 ## Build and run
 
-Install Xcode with the macOS SDK, the native arm64 Rust toolchain (Rust 1.94 or later) and CMake. In a native terminal at the repository root, run
+Install Xcode with the macOS SDK, the native arm64 Rust toolchain (Rust 1.94 or later) and CMake. Distribution builds also need Python 3 and the Rust notices supplied by `rustup component add rust-docs`. In a native terminal at the repository root, run
 
 ```sh
 cargo test --locked --features opus-audio --bin noise-mac-publish
