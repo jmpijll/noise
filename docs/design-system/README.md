@@ -592,6 +592,16 @@ Check the capture path before labelling a comparison. Ask the browser to disable
 
 **W167 · Option B · Selected 23 December 2026.** When assigning the Mac mute and unmute shortcut, let the user choose Noise only or Any app during calls. Never enable background use without that choice. Respect the existing mic guards in both cases.
 
+### Noise 2.3 · Mac screen sharing
+
+[Compare Mac sharing choices](quickfire/mac.html#W168).
+
+**W168 · Option A · Selected 23 December 2026.** Open the macOS picker immediately when starting a share. Return to Noise to review the source, audience, audio and quality. Send no picture or stream audio to viewers until the user chooses Go live. Cancelling leaves the call alone.
+
+**W169 · Option B · Selected 23 December 2026.** On the first window share for each app, ask whether to include that app’s audio. Remember the choice for that app on this Mac. Show the choice and explain that sound can include other windows and tabs of the same app before every share. Let the user change it. Never silently broaden capture to other apps. Keep the call microphone separate.
+
+**W170 · Option B · Selected 23 December 2026.** Minimising a shared Mac window pauses the picture and stream audio. Keep viewers connected without showing the last frame. Restoring the window alone never resumes the share. Require Resume on the same restored window and preserve any stream mute. Leave the call and microphone unchanged.
+
 ### Reading and sending decisions
 
 **R01 · Option C · Selected 17 December 2026.** In desktop channel chat, leave 4 px between consecutive messages in a group. Before the next group, leave 16 px in Compact, 22 px at default density and 28 px in Comfy. Measure between the last line box of one plain message and the next line box or author heading. Keep adjacent backgrounds continuous within each group.
