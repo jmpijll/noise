@@ -78,7 +78,7 @@ details{font-size:12px;margin:10px 0;color:var(--muted-foreground,var(--fg2))}su
 .badge .deaf{background:var(--amber)}
 .badge .deaf:before,.badge .deaf:after{transform:none;width:2px;left:2px;top:2px;height:5px}
 .badge .deaf:after{left:5px}
-.toolsheet .frame{min-height:288px}
+.toolsheet .frame{min-height:300px}
 .toolsheet .panel{width:280px}
 .keys .frame{min-height:150px;padding:12px;justify-content:center}
 .keys .panel{width:335px}
@@ -153,7 +153,7 @@ function samples(i){
 function sharing(i){
  const call=row('mic','Mute microphone')+row('head','Deafen')+row('gear','Audio devices','›');
  const group=row('share','Sharing · Sketchbook','›')+(i===2?row('vol','Mute stream audio'):'')+(i?row('square','Stop sharing'):'');
- return bar(3,false,true)+'<div class="frame"><div class="panel"><div class="item dim">Lounge · Mic on</div><hr>'+(i===2?group+'<hr>'+call:call+'<hr>'+group)+'<hr>'+row('phoneoff','Leave call')+row('mark','Open Noise')+'</div></div>';
+ return bar(3,false,true)+'<div class="frame"><div class="panel"><div class="item dim">Lounge · Mic on</div><hr>'+(i===2?group+'<hr>'+call:call+'<hr>'+group)+'<hr>'+row('phoneoff','Leave call')+'<hr>'+row('mark','Open Noise')+'</div></div>';
 }
 function keys(i){
  return bar(3,false)+'<div class="frame"><div class="panel noise"><div class="line">'+icon('mic')+'<b>Mute or unmute</b><span class="choice">⌃ ⇧ M</span></div><div class="item">'+(i===1?'Use shortcut in':'Use in other apps')+'<span class="choice">'+['Off','Choose… ⌄','On'][i]+'</span></div><p>'+['Only while Noise is in front.','Noise only  /  Any app during calls','Active in any app while you’re in a call.'][i]+'</p></div></div>';
