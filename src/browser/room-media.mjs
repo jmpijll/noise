@@ -6425,6 +6425,12 @@ export class RoomMedia {
     if (!move || this.networkOffline) return false;
     const room = this.rooms.get(move.to);
     if (!room || room.unavailable) return false;
+    // A room made a moment ago can be listed before this member's rights in it
+    // are read. Unknown is not refused: ask for them once and keep waiting.
+    if (this.joinUnsure?.(move.to)) {
+      if (!move.asked) { move.asked = true; this.armMove(move); }
+      return false;
+    }
     const blocked = this.joinBlocked?.(move.to, { ignoreChannel: move.from });
     if (blocked) {
       const accessBlocked = !!this.joinBlocked?.(move.to, { accessOnly: true });

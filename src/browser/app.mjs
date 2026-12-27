@@ -11221,6 +11221,8 @@ async function connect(
   media.inviteVoice = (id, from) => mgmt.openVoiceInvite(id, from);
   media.inviteVoiceBlock = (id) => mgmt.inviteVoiceBlock(id);
   media.joinBlocked = joinBlock;
+  media.joinUnsure = (id) => !!mgmt?.state.loaded && !mgmt.state.channels.has(id) && !mgmt.canIn(id, 'view_channels') &&
+    !!settings?.channels?.some((c) => c.channel_id === id && c.accessible);
   media.serverMuted = () => !!settings?.me?.server_muted;
   media.onMicFeedback = message => { if (store === current) status(message, {kept:true}); };
   media.onMemberMenu = (id, anchor, e) => openMemberMenu(id, anchor, e);

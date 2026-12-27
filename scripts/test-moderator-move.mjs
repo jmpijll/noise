@@ -269,6 +269,31 @@ test('RoomMedia: immediate move waits for destination without intermediate leave
       mListen.close();
     }
 
+    // The new room is listed before this member's rights in it are read:
+    // ask once, keep waiting, and never call it a refusal.
+    const mUnsure = makeRoomMediaFixture();
+    try {
+      let known = false;
+      mUnsure.joinUnsure = () => !known;
+      mUnsure.joinBlocked = () => (known ? null : 'You can’t see this voice channel any more.');
+      mUnsure.renderRoom(makeElement('div'), { channel_id: 8, name: 'New Room' }, { voice_members: [11], tracks: [] }, new Map([[11, 'Viewer']]));
+      assert.equal(mUnsure.followMove(2, 8, { refreshBaseline: 1 }), true);
+      assert.equal(mUnsure.failedMove, null, 'unknown rights are not a refusal');
+      assert.equal(mUnsure.pendingMove?.to, 8);
+      const asked = mUnsure.refreshRequests;
+      assert.ok(asked >= 1, 'asks for the rights');
+      mUnsure.handleOnlineValidated([2, 8], { authoritative: true, pass: 2 });
+      assert.equal(mUnsure.pendingMove?.to, 8, 'keeps waiting');
+      assert.equal(mUnsure.refreshRequests, asked, 'asks once');
+      assert.equal(mUnsure.roomChanges, 0, 'the server slot is kept');
+      known = true;
+      mUnsure.handleOnlineValidated([2, 8], { authoritative: true, pass: 3 });
+      assert.equal(mUnsure.pendingMove, null);
+      assert.equal(mUnsure.call?.channel, 8);
+    } finally {
+      mUnsure.close();
+    }
+
     // Slow destination load timer offers Try again + Cancel without releasing the server slot,
     // and still completes automatically when the room arrives.
     const mSlow = makeRoomMediaFixture();
