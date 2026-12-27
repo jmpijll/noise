@@ -20,11 +20,17 @@ final class GameFollowTests: XCTestCase {
     }
 
     func testWindowServerMetadataIncludesInvisibleBaselineButOnlyOffersVisibleWindows() {
-        let rows: [[String: Any]] = (1...5).map { id in
-            [kCGWindowNumber as String: NSNumber(value: id), kCGWindowOwnerPID as String: NSNumber(value: 20),
-             kCGWindowLayer as String: id == 2 ? 1 : 0, kCGWindowIsOnscreen as String: NSNumber(value: id != 3),
-             kCGWindowAlpha as String: id == 4 ? 0.0 : 1.0,
-             kCGWindowBounds as String: CGRect(x: -50, y: 0, width: id * 100, height: 100).dictionaryRepresentation]
+        // Built step by step: older compilers give up on one large literal.
+        let rows: [[String: Any]] = (1...5).map { (id: Int) -> [String: Any] in
+            let bounds = CGRect(x: -50, y: 0, width: CGFloat(id) * 100, height: 100)
+            var row: [String: Any] = [:]
+            row[kCGWindowNumber as String] = NSNumber(value: id)
+            row[kCGWindowOwnerPID as String] = NSNumber(value: 20)
+            row[kCGWindowLayer as String] = id == 2 ? 1 : 0
+            row[kCGWindowIsOnscreen as String] = NSNumber(value: id != 3)
+            row[kCGWindowAlpha as String] = id == 4 ? 0.0 : 1.0
+            row[kCGWindowBounds as String] = bounds.dictionaryRepresentation
+            return row
         }
         var lookups = 0
         let result = GameScan.collect(rows, life: .alive) { _ in
