@@ -1,6 +1,6 @@
 # Generator for the FTS5 unicode61 tables in src/browser/search.mjs
 # (FTS5_SEPARATORS, FTS5_FOLDS), from the bundled SQLite's sqlite3.c
-# (libsqlite3-sys 0.35.0, SQLite 3.50.2, in the cargo registry): ports
+# (libsqlite3-sys 0.39.1, SQLite 3.54.1, in the cargo registry): ports
 # sqlite3Fts5UnicodeCategory, sqlite3Fts5UnicodeFold and
 # fts5_remove_diacritic over their own arrays. Writes the two encoded
 # tables to the current directory:
@@ -17,7 +17,7 @@ def source():
     return os.path.join(os.path.dirname(pkg['manifest_path']), 'sqlite3', 'sqlite3.c')
 F = source()
 s = open(F, encoding='utf-8', errors='replace').read()
-assert '#define SQLITE_VERSION        "3.50.2"' in s
+assert '#define SQLITE_VERSION        "3.54.1"' in s
 def nums(body):
     return [int(x, 0) for x in re.findall(r'0x[0-9A-Fa-f]+|\d+', body)]
 def arr(name):

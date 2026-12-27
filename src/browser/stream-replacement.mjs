@@ -11,6 +11,44 @@ function current(media, channel, track) {
     t.rendition_of === track.rendition_of);
 }
 
+// Probe only renditions of this publication. A decoder query can outlive the
+// source or the room, so look up both generations again after each await.
+export async function smoothRendition(media, channel, track) {
+  if (!(track.format?.height >= 2160) || !current(media, channel, track)) return null;
+  const candidates = media.rooms.get(channel).tracks.filter(t => t.kind === 'video' &&
+    t.member_id === track.member_id && t.rendition_of === track.track &&
+    t.format?.height > 0 && t.format.height < track.format.height)
+    .sort((a,b) => b.format.height - a.format.height);
+  for (const candidate of candidates) {
+    const problem = await media.decodeState(candidate);
+    if (current(media, channel, track)?.format?.height !== track.format.height) return null;
+    const live = current(media, channel, candidate);
+    if (!problem && live?.format?.height === candidate.format.height && live.format.width === candidate.format.width) return live;
+  }
+  return null;
+}
+
+// A deliberate upgrade reuses replacement recovery and leaves any other
+// watch untouched. Keep muted game audio muted across both connection legs.
+export async function watchOriginal(media, view) {
+  const { channel, key, track, publication, name, origin } = view;
+  if (media.watching.get(key) !== view || view.stopping || !view.connected ||
+      publication.track === track.track || !(current(media, channel, track)?.format?.height >= 2160)) return;
+  const autoSound = media.game?.view === view;
+  const previous = { channel, key, track, publication, name, origin, autoSound };
+  const attempt = { previous, publication: track, autoSound };
+  await media.stopWatch(key);
+  if (media.networkOffline || media.life.signal.aborted || media.watching.has(key) || media.watching.size >= 2) return;
+  const live = current(media, channel, track);
+  if (live?.format?.height !== track.format.height) {
+    attempt.failure = 'ended';
+    return finishReplacement(media, { name, track, replacement: attempt }, true);
+  }
+  media.watch(channel, live, attempt);
+  const next = media.watching.get(key);
+  if (next) { next.origin = origin; next.figure.focus({ preventScroll: true }); }
+}
+
 function reason(name, track) {
   const codec = ({h265:'HEVC', h264:'H.264'})[track.codec] || track.codec.toUpperCase();
   return 'This device can’t play ' + name + '’s stream. No ' + codec + ' decoder.';
@@ -52,7 +90,7 @@ export async function finishReplacement(media, view, focused) {
       : 'Couldn’t restart ' + name + '’s stream.');
     return;
   }
-  const retry = { publication: version };
+  const retry = { publication: version, autoSound: previous.autoSound };
   const ready = media.watch(channel, source, retry);
   const restored = media.watching.get(key);
   if (restored) restored.origin = origin;
@@ -62,7 +100,12 @@ export async function finishReplacement(media, view, focused) {
   feedback(title, ok ? 'You’re watching ' + name + ' again.' : 'Couldn’t reconnect to ' + name + '’s stream.');
 }
 
-export function chooseReplacement(media, channel, track, anchor) {
+export function chooseReplacement(media, channel, track, from) {
+  // W200: a menu row, the palette or a hidden row has no button to stand by.
+  const shown = n => n?.isConnected && n !== document.body && n.getClientRects().length > 0;
+  const tag = '[data-ctl="room:' + channel + ':member:' + track.member_id + ':live"]';
+  let anchor = [from, document.querySelector(tag), document.activeElement, document.getElementById('channel-name')].find(shown);
+  if (!anchor) return;
   const open = media.replacementChooser;
   open?.close();
   if (open?.anchor === anchor || !current(media, channel, track) || track.member_id === media.memberId) return;
@@ -143,6 +186,7 @@ export function chooseReplacement(media, channel, track, anchor) {
     if (!sameVersion(version)) {
       const message = version.format.height + 'p is no longer available.';
       const text = el('p', 'quality-reason', message);
+      if (!low) return dismiss(message);
       low.replaceWith(text);
       status.textContent = message + ' Both original streams are still playing.';
       focusCancel();
@@ -153,7 +197,7 @@ export function chooseReplacement(media, channel, track, anchor) {
     close(false);
     await media.stopWatch(view.key);
     if (media.life.signal.aborted || media.networkOffline || media.watching.size >= 2) return;
-    const attempt = { previous, publication: version };
+    const attempt = { previous, publication: version, allowOriginal: selected === view };
     if (sameVersion(track) && sameVersion(version)) {
       media.startWatching(channel, source(), attempt);
     } else {
@@ -177,7 +221,7 @@ export function chooseReplacement(media, channel, track, anchor) {
       if (problem || !sameVersion(version)) continue;
       const label = version.format.height + 'p';
       low = button('Watch at ' + label, () => switchTo(selected, version));
-      low.classList.add('pri');
+      low.classList.add('btn-accent');
       choices.prepend(low);
       place();
       status.textContent = label + ' is available.';
@@ -193,10 +237,16 @@ export function chooseReplacement(media, channel, track, anchor) {
     if (signal.aborted) return;
     const problem = native?.has(track.codec) && media.nativePlayback !== false ? null : await media.decodeState(track);
     if (signal.aborted) return;
+    const smooth = problem ? await smoothRendition(media, channel, track) : null;
+    if (signal.aborted) return;
     panel.removeAttribute('aria-busy');
     busy = false;
     if (!unchanged()) return dismiss('The streams you’re watching changed.');
     if (!sameVersion(track)) return dismiss(name + '’s stream changed.');
+    if (smooth) {
+      if (problem === 'heavy') selected = view;
+      return switchTo(view, smooth);
+    }
     if (problem === 'unsupported') return dismiss(reason(name, track));
     if (problem !== 'heavy') return switchTo(view, track);
     selected = view;
@@ -217,7 +267,7 @@ export function chooseReplacement(media, channel, track, anchor) {
       queueMicrotask(() => {
         if (signal.aborted) return;
         if (!anchor.isConnected) {
-          const next = document.querySelector('[data-ctl="room:' + channel + ':member:' + track.member_id + ':live"]');
+          const next = document.querySelector(tag);
           if (next) { anchor = next; anchor.setAttribute('aria-expanded', 'true'); place(); }
         }
         offerLower();

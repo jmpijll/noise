@@ -9,9 +9,9 @@ Risk: <!-- Regressions, privacy, compatibility and rollback -->
 
 <!-- Pick one value. See CONTRIBUTING.md. -->
 UI impact: <!-- unchanged, existing or new -->
-Design rationale: <!-- For client work, cite the decision or explain why appearance is unchanged. -->
+Design rationale: <!-- For client work, name the rules or decisions followed, such as confirm or W104, or explain why appearance is unchanged. -->
 
-<!-- For visible changes paste different HTTPS links. New includes spec changes. -->
+<!-- For visible changes paste different HTTPS links. New means it changes a rule or needs a decision. -->
 Before:
 After:
 Design checks: <!-- Themes, focus, touch, scaling and device coverage -->

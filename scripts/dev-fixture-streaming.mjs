@@ -413,6 +413,9 @@ function installBridge(art, trustedOrigin) {
         if (old!==active) return {state:'cancelled'};
         changed.media.image=image; changed.media.stream.getAudioTracks()[0].enabled=changed.config.audioMode!=='off';
         active=changed; metrics(changed,'metrics');
+        // The app measures once a second, so a reading also follows the reply
+        // (the page drops its old reading when the reply arrives).
+        setTimeout(()=>{ if (active===changed) metrics(changed,'metrics'); },300);
         return {state:'ready',title:source.title,audioMode:changed.config.audioMode,audioNotice:changed.audioNotice};
       } catch(e) { if(e.message==='cancelled') return {state:'cancelled'}; throw e; }
       finally { cancelledUpdates.delete(c.requestId); if (pending===c.requestId) pending=null; }

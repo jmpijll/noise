@@ -14,7 +14,16 @@ const resize = async width => {
   await read('new Promise(resolve => requestAnimationFrame(() => resolve(true)))');
   await settle();
 };
-const settle = () => read('Promise.allSettled(document.getAnimations().filter(a => a instanceof CSSTransition).map(a => a.finished)).then(() => true)');
+// Chromium can leave a captured transition's .finished promise pending
+// after its playState reaches "finished". Check the live set each frame,
+// including replacements, and keep the normal evaluation timeout.
+const settle = () => read(`(async () => {
+  while (document.getAnimations().some(a => a instanceof CSSTransition &&
+    (a.pending || !['finished', 'idle'].includes(a.playState)))) {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  }
+  return true;
+})()`);
 const out = process.env.NOISE_DESIGN_SHOTS;
 async function capture(name) {
   if (!out) return;
@@ -25,17 +34,23 @@ async function capture(name) {
   await writeFile(out + '/' + name + '.png', Buffer.from(data, 'base64'));
 }
 
-try {
+async function checkLibrary() {
   await resize(728);
   // The full library renders the comparison frames, including native picker examples.
   await page.navigate(new URL('../../docs/design-system/index.html', import.meta.url).href, 60000);
   await read('document.fonts.ready.then(() => true)');
   const themes = await read('[...document.querySelector("#theme").options].map(o=>o.value)');
   assert.equal(themes.length, 9);
+  // Split slow runs with NOISE_DESIGN_PART=<theme> and then "components".
+  // The latter starts at the same final width, theme and density as a full run.
+  const part = process.env.NOISE_DESIGN_PART;
+  const components = part === 'components';
+  if (part && !components) assert.ok(themes.includes(part), 'Unknown theme ' + part);
   const widths = [320, 390, 667, 728, 1240];
-  for (const width of widths) {
+  const selected = !part ? themes : components ? themes.slice(-1) : [part];
+  for (const width of components ? widths.slice(-1) : widths) {
     await resize(width);
-    for (const theme of themes) {
+    for (const theme of selected) {
       for (const size of ['standard', 'roomy']) {
         await read(`(() => {
           for (const [id, value] of [['theme','${theme}'], ['density','${size}']]) {
@@ -66,7 +81,11 @@ try {
                 }
                 if (!clip || clip === document.body) throw Error('Outside frame ' + e.outerHTML.slice(0,160));
               }
-              const overhang = e.matches('.wo-top button') ? Math.max(0, -parseFloat(getComputedStyle(e,'::after').right) || 0) : 0;
+              // W241: the invite card's picture button carries its pencil badge
+              // over the corner; that badge has no text either.
+              const badge = e.matches('.invc .face') ? e.querySelector('.pencil') : null;
+              const overhang = e.matches('.wo-top button') ? Math.max(0, -parseFloat(getComputedStyle(e,'::after').right) || 0)
+                : badge ? Math.max(0, -parseFloat(getComputedStyle(badge).right) || 0) : 0;
               if (e.scrollWidth > e.clientWidth + overhang + 1) throw Error('Content overflow ' + e.scrollWidth + '/' + e.clientWidth + ' ' + e.outerHTML.slice(0,180));
               return true;
             })];
@@ -78,6 +97,10 @@ try {
         if (width === 728 && ['dark','paper'].includes(theme)) await capture(theme + '-' + size);
       }
     }
+  }
+  if (part && !components) {
+    console.log('PASS library · ' + part + ' × 5 widths × 2 densities');
+    return;
   }
   for (const width of [320, 390, 1240]) {
     await resize(width);
@@ -280,6 +303,18 @@ try {
     }
   }
   await read(`document.querySelector('#demo .join-actions > .ghost').click()`);
+  // W240. A and both earlier layouts keep the setting and show its correct home.
+  for (const trial of ['before', 'B', 'A']) {
+    assert.deepEqual(await read(`(() => {
+      const layout = document.querySelector('#example-layout');
+      layout.value = '${trial}';
+      layout.dispatchEvent(new Event('change'));
+      document.querySelector('#example-find-rate').click();
+      const fold = document.querySelector('#example-advanced');
+      return [document.querySelectorAll('#example-pages li').length, fold.open,
+        fold.querySelector('small').textContent, document.activeElement.id];
+    })()`), trial === 'A' ? [11,true,'2 settings','example-rate'] : [18,false,'1 setting','example-rate']);
+  }
   assert.deepEqual(await read(`[document.querySelector('#preference-trial').value,
     document.querySelectorAll('#join-mode label small').length,
     document.querySelector('#join-mode [value=setup]').getAttribute('aria-label')]`),
@@ -889,7 +924,7 @@ try {
       assert.equal(row.buttons,1);
       assert(row.opens&&!row.pressed&&row.height>=44&&row.overflow<=1,choice+' '+JSON.stringify(row));
       assert(row.name.includes('Lounge and late-night games'));
-      assert(row.name.includes(['Listening only','Mic on','Deafened','Muted by a moderator','Muted','Connecting','Push to talk','Listening only'][i]));
+      assert(row.name.includes(['Listening only','Mic on','Deafened','Muted by a moderator','Muted','Connecting','Push-to-talk','Listening only'][i]));
     }
   }
   // V30. One explicit action on the phone stage, with the same name at every width.
@@ -2167,7 +2202,7 @@ try {
     assert.deepEqual(prompt.names,expectedOld);
     assert.equal(prompt.focus,'sample-limit-cancel');
     assert.deepEqual(prompt.controls,trial==='A'?['Dismiss']:trial==='B'?['Watch in 4K','Cancel']:['1080p unavailable','Watch in 4K','Cancel']);
-    assert.equal(await read("document.querySelectorAll('#sample-limit .pri').length"),0);
+    assert.equal(await read("document.querySelectorAll('#sample-limit .btn-accent').length"),0);
     assert.match(await read("document.getElementById('quality-update').textContent"),/1080p is no longer available/);
     if(trial!=='A'){
       assert.ok(before.every((v,i)=>Math.abs(v-after[i])<=.5),'W38 moved a button at '+w+' '+trial);
@@ -4509,7 +4544,7 @@ try {
         const states = ['off', 'on'].map(preference => {
           set('edit-keys', preference);
           const cancel = form.querySelector('.ghost').getBoundingClientRect();
-          const save = form.querySelector('.pri').getBoundingClientRect();
+          const save = form.querySelector('.btn-accent').getBoundingClientRect();
           return [save.x, save.left - cancel.right, save.top - cancel.top, cancel.height, save.height,
             form.querySelector('.edit-hint').offsetWidth > 0, form.scrollWidth <= form.clientWidth + 1];
         });
@@ -4590,7 +4625,11 @@ try {
     return [document.body.dataset.layout, ...['.mic-test-toggle','.sel select','.join-actions button']
       .map(s=>document.querySelector(s).offsetHeight)];
   })()`), ['phone',44,44,44]);
-  console.log('PASS library · 9 themes × 5 widths × 2 densities, landscape touch controls, radio keys and dialog focus');
+  console.log('PASS library · ' + (components ? '' : '9 themes × 5 widths × 2 densities, ') +
+    'landscape touch controls, radio keys and dialog focus');
+}
+try {
+  await checkLibrary();
 } finally {
   await page.close();
 }

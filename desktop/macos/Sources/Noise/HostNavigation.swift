@@ -1,5 +1,22 @@
 import Foundation
 
+/// How an open server's page follows a link to itself.
+enum HostLinkStep: Equatable {
+    /// Only the fragment differs: the page and its call stay.
+    case fragment(String)
+    case load
+    /// Loading would end a call or share, so the page only comes to the front.
+    case frontOnly
+
+    static func decide(current: URL?, target: URL, ready: Bool, busy: Bool) -> HostLinkStep {
+        if ready, let current, let fragment = target.fragment(percentEncoded: true), !fragment.isEmpty,
+           document(current) == document(target) { return .fragment(fragment) }
+        return busy ? .frontOnly : .load
+    }
+
+    private static func document(_ url: URL) -> String { String(url.absoluteString.prefix { $0 != "#" }) }
+}
+
 /// Where a page may go. The main frame never leaves its server.
 enum HostNavigation: Equatable {
     case allow
@@ -23,7 +40,8 @@ enum HostNavigation: Equatable {
         default: break
         }
         guard userAction else { return .cancel }
-        if let address = ServerAddress(url.absoluteString), address.origin != origin, saved(address.origin) { return .server(address) }
+        if let address = ServerAddress(url.absoluteString, allowClientLink: true),
+           address.origin == origin || saved(address.origin) { return .server(address) }
         return ["https", "http", "mailto"].contains(scheme) ? .browser(url) : .cancel
     }
 }

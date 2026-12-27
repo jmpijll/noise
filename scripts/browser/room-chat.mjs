@@ -195,11 +195,10 @@ try {
 
   // ---- 3. The empty room's card (Squad up), with who was here lately.
   await A.evaluate(`${q('#channels')}.querySelector('button[data-id="${squad}"]').click()`);
-  // Opening the room asks to join it first: Cancel shows the room itself.
-  // Cancel is the prompt's own ghost button (the Forget/Undo beside the
-  // saved choice is one too, inside .join-memory).
-  await waitFor(A, 'join prompt', `!!${q('.join-actions > button.ghost')}`, 20000);
-  await A.evaluate(`${q('.join-actions > button.ghost')}.click()`);
+  // The first press on a room asks how to join (W238): Close shows the room
+  // itself.
+  await waitFor(A, 'join prompt', `!!${q('.join-prompt [data-action=close-join]')}`, 20000);
+  await A.evaluate(`${q('.join-prompt [data-action=close-join]')}.click()`);
   await waitFor(A, 'quiet card', `!!${q('.quiet-room')}?.checkVisibility()`, 20000);
   await waitFor(A, 'recently here', `${q('.quiet-room .quiet-recent')}?.textContent.includes('Theo')`, 20000);
   const card = (label) => A.evaluate(`(() => {
@@ -341,8 +340,18 @@ try {
     await mouse(b, 'mouseReleased', p.x, p.y, { button: 'right' });
     await waitFor(b, 'member menu', isOpen('context-menu'));
     await wait(300);
-    return b.evaluate(`({ keys: [...${q('#context-menu')}.querySelectorAll('[data-key]')].map((x) => x.dataset.key), disabled: ${q('#context-menu')}.querySelectorAll('[aria-disabled="true"]').length,
+    const read = () => b.evaluate(`({ keys: [...${q('#context-menu')}.querySelectorAll('[data-key]')].map((x) => x.dataset.key), disabled: ${q('#context-menu')}.querySelectorAll('[aria-disabled="true"]').length,
       note: ${q('#context-menu .menu-foot')}?.textContent || '' })`);
+    // W210: the moderation actions, or why there are none, are under Moderate.
+    const top = await read();
+    if (!top.keys.includes('moderate')) return top;
+    const at = await center(b, `${q('#context-menu')}.querySelector('[data-key=moderate]')`);
+    await mouse(b, 'mousePressed', at.x, at.y);
+    await mouse(b, 'mouseReleased', at.x, at.y);
+    await waitFor(b, 'Moderate menu', `${isOpen('context-menu')} && !${q('#context-menu [data-key=moderate]')}`);
+    await wait(300);
+    const inside = await read();
+    return { keys: [...top.keys, ...inside.keys], disabled: top.disabled + inside.disabled, note: inside.note };
   };
   const onOwner = await menuOn(B, jamieRow);
   check('5 (06). a moderator’s menu on the owner: no disabled moderation actions, one line says why',

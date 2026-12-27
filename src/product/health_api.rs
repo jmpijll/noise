@@ -107,7 +107,7 @@ pub(super) struct HealthState {
     image_ref: Option<String>,
     feed: String,
     origins: Vec<String>,
-    webrtc_public: Option<SocketAddr>,
+    gateway: std::sync::Weak<crate::rtc::Gateway>,
     sample: Mutex<Sample>,
     /// The last update check. Held only to read or store the value, never
     /// across the feed fetch, so `overview` never waits on the network.
@@ -132,8 +132,7 @@ impl HealthState {
     pub(super) fn new(
         budget: Option<u32>,
         origins: Vec<String>,
-        webrtc_public: Option<SocketAddr>,
-        gateway_leg: Option<u16>,
+        gateway: Option<&Arc<crate::rtc::Gateway>>,
         probes: Arc<ProbeTokens>,
         egress: &'static EgressMeter,
         stream_metrics: &'static StreamMetrics,
@@ -159,7 +158,7 @@ impl HealthState {
             egress,
             stream_metrics,
             probes,
-            gateway_leg,
+            gateway_leg: gateway.and_then(|g| g.upstream_port()),
             native_public,
             started_ms: now_ms(),
             budget,
@@ -184,7 +183,7 @@ impl HealthState {
             image_ref: health::parse_image_ref(env("NOISE_IMAGE_REF").as_deref()),
             feed: env("NOISE_UPDATE_FEED_URL").unwrap_or_else(|| health::DEFAULT_FEED.to_owned()),
             origins,
-            webrtc_public,
+            gateway: gateway.map(Arc::downgrade).unwrap_or_default(),
             sample: Mutex::new(Sample {
                 history: EgressHistory::new(),
                 last_total: 0,
@@ -197,6 +196,10 @@ impl HealthState {
             update_flight: tokio::sync::Mutex::new(()),
             volume: Mutex::new(None),
         }
+    }
+
+    fn webrtc_public(&self) -> Option<SocketAddr> {
+        self.gateway.upgrade().map(|g| g.public_addr()).filter(|a| !a.ip().is_unspecified())
     }
 
     /// A relay connection from the browser gateway's own loopback endpoint:
@@ -419,7 +422,7 @@ fn endpoints(product: &Product) -> Endpoints {
     let origin = public_origin(product);
     let transport = native_transport_name(product);
     Endpoints {
-        webrtc: product.health.webrtc_public.map(|a| format!("{a}/udp")),
+        webrtc: product.health.webrtc_public().map(|a| format!("{a}/udp")),
         native: match &product.health.native_public {
             Err(_) => None,
             Ok(Some((host, port))) => Some(format!("{host}:{port}/{transport}")),
@@ -532,7 +535,8 @@ pub(super) async fn request(
             let session = session_of(session)?;
             let now = now_ms();
             answer(product, session, request_id, now, true).await?;
-            let token = product.health.probes.issue(request_id)?;
+            let webrtc = product.health.webrtc_public();
+            let token = product.health.probes.issue_for_endpoint(request_id, webrtc)?;
             product.emit(ServerEvent::Health);
             let listeners = &product.listeners;
             Ok(json!({
@@ -552,7 +556,7 @@ pub(super) async fn request(
                         "transport": listeners.native_transport,
                     }),
                 },
-                "webrtc": product.health.webrtc_public.map(|a| a.to_string()),
+                "webrtc": webrtc.map(|a| a.to_string()),
                 "expires_at_ms": now + REPORT_TTL_MS,
             }))
         }
@@ -571,8 +575,7 @@ pub(super) async fn request(
             // The host's observations are read, not consumed: the token
             // lives until the report is committed, so a failed save can be
             // retried with the same observations.
-            let seen = product.health.probes.peek(request_id);
-            let tested_webrtc = product.health.webrtc_public.is_some();
+            let (seen, tested_webrtc) = product.health.probes.peek_with_endpoint(request_id);
             // Each result keeps the endpoint it tested: it counts only while
             // that is still the current one.
             let ep = endpoints(product);
@@ -582,7 +585,7 @@ pub(super) async fn request(
             };
             let stored = json!({
                 "native": on(health::leg(results.native, seen.native), &ep.native),
-                "webrtc": tested_webrtc.then(|| on(health::leg(results.webrtc, seen.webrtc), &ep.webrtc)),
+                "webrtc": tested_webrtc.map(|a| on(health::leg(results.webrtc, seen.webrtc), &Some(format!("{a}/udp")))),
                 // The HTTPS origin usually ends at a proxy the host cannot
                 // see behind: this leg is the app's own reading, of the
                 // origin it names.
@@ -918,14 +921,24 @@ fn checks(product: &Product, reports: &[Report], now: i64) -> Vec<Check> {
     }
 
     // Browser voice and video (WebRTC gateway).
-    let webrtc_ep = health
-        .webrtc_public
+    let webrtc_public = health.webrtc_public();
+    let webrtc_ep = webrtc_public
         .map_or_else(|| "—".into(), |a| format!("{}/udp", a.port()));
     let mut webrtc = check("webrtc", "Browser voice and video", webrtc_ep, "untested", "server", "WebRTC");
-    match (listeners.webrtc_udp, health.webrtc_public) {
-        (None, _) | (_, None) => {
+    match (listeners.webrtc_udp, webrtc_public) {
+        (None, _) => {
             webrtc.state = "warn".into();
-            webrtc.detail = "off · set NOISE_RTC_ADDR and NOISE_RTC_PUBLIC_ADDR".into();
+            webrtc.detail = "off · set NOISE_RTC_ADDR to enable browser calls".into();
+            webrtc.source = "config".into();
+        }
+        (Some(_), None) => {
+            webrtc.state = "warn".into();
+            webrtc.detail = "Waiting for a public IPv4 address · check DNS or set NOISE_RTC_PUBLIC_ADDR".into();
+            webrtc.source = "config".into();
+        }
+        (Some(_), Some(_)) if health.gateway.upgrade().is_some_and(|g| g.dns_stale()) => {
+            webrtc.state = "warn".into();
+            webrtc.detail = "DNS has not confirmed the call address for 15 minutes. Check DNS or set NOISE_RTC_PUBLIC_ADDR before the address expires after 24 hours.".into();
             webrtc.source = "config".into();
         }
         (Some(_), Some(public)) if health::vantage(public.ip()) == "inside" => {
@@ -980,7 +993,7 @@ fn checks(product: &Product, reports: &[Report], now: i64) -> Vec<Check> {
         .load(std::sync::atomic::Ordering::Relaxed)
     {
         rows.push(check("forwarding", "Forwarded client IP ignored", "—", "warn", "config",
-            "A private peer sent forwarding headers. This may be a direct client. If you run a proxy, check NOISE_WEB_TRUSTED_PROXIES or clients may share a rate limit. Clears on restart."));
+            "An untrusted peer sent forwarding headers. This may be a direct client. If you run a proxy, check NOISE_WEB_TRUSTED_PROXIES or clients may share a rate limit. Clears on restart."));
     }
     if !product.klipy.is_enabled() {
         rows.push(check("gifs", "GIF search is off", "—", "warn", "config", "optional · set NOISE_KLIPY_API_KEY"));
@@ -1121,7 +1134,7 @@ async fn overview(product: &Arc<Product>, session: String) -> Result<Value> {
         "reachability": {
             "last": stored.reports.first().map(|r| json!({"by": r.by, "at_ms": r.at, "vantage": r.vantage})),
             "open": stored.requests,
-            "webrtc_tested": health.webrtc_public.is_some(),
+            "webrtc_tested": health.webrtc_public().is_some(),
         },
         "checkpoint": checkpoint,
         "recovery": recovery,

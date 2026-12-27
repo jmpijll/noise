@@ -11,7 +11,7 @@ import { writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { parseMarkdown, visibleText } from '../src/browser/chat.mjs';
+import { parseMarkdown, visibleLinks, visibleText } from '../src/browser/chat.mjs';
 
 const count = Number(process.argv[2] || 50_000);
 let seed = Number(process.argv[3] || 1) >>> 0;
@@ -25,19 +25,36 @@ const rand = () => {
 const pick = (list) => list[Math.floor(rand() * list.length)];
 let n = 0;
 const secret = () => 's' + ++n + 'x';
+const tagged = () => {
+  const tag = pick(['b', 'strong', 'i', 'em', 'u', 'ins', 's', 'del', 'code', 'kbd', 'sub', 'sup', 'mark', 'small', 'details', 'summary']);
+  return pick(['<' + tag + '>', '</' + tag + '>', '<' + tag + ' title="x">', '<' + tag + '>' + secret() + '</' + tag + '>',
+    '<' + tag + '>||' + secret() + '||</' + tag + '>', '<code>**' + secret() + '**</code>', '<br>', '<hr>',
+    '<details><summary>' + secret() + '</summary>' + secret() + '</details>']);
+};
+const table = () => '\n| A | B |\n| :--- | ---: |\n| ' + pick(['||', '`', '\\|', '<code>', '']) + secret() +
+  ' | ' + secret() + pick(['||', '`', '</code>', '']) + ' |\n';
 const piece = () => pick([
+  tagged, tagged, tagged, table, () => '\n' + pick(['# ', '## ', '### ', '-# ', '>>> ', '---\n', '- [ ] ', '- [x] ', '- one\n  1. ', '1. two\n    * ']) + secret(),
+  () => '\n<details>' + pick(['', '\n']) + '<summary>' + secret() + '</summary>\n- ||' + secret() + '||\n</details>\n',
+  () => '\nA|B\n---|---\n' + secret() + '|<code>' + secret() + '</code>\n',
   secret, secret, secret, () => ' ', () => ' ', () => '\n', () => '\n\n', () => '||', () => '||', () => '|', () => '`', () => '``', () => '\n```\n', () => '```',
   () => '\n> ', () => '> ', () => '\n- ', () => '\n1. ', () => '**', () => '*', () => '_', () => '~~', () => '\\', () => '\\||', () => '@Jamie ',
-  () => 'https://x.y/' + secret(), () => '<https://x.y/' + secret() + '>', () => '[' + secret() + '](https://x.y/' + secret() + ')', () => ':wave:', () => '\n||\n', () => '   ',
+  () => 'https://x.y/' + secret(), () => '<https://x.y/' + secret() + '>', () => '[' + secret() + '](https://x.y/' + secret() + ')',
+  () => '[**' + secret() + '**](https://x.y/' + secret() + ')', () => '[' + secret() + '](https://аpple.com/' + secret() + ')',
+  () => '[bank.example ' + secret() + '](https://x.y/' + secret() + ')', () => '[||' + secret() + '||](https://x.y/' + secret() + ')',
+  () => '[' + secret() + '](https://x.y/a_(b)/' + secret() + ')', () => '[  \u200b  ](https://x.y/' + secret() + ')',
+  () => ':wave:', () => '\n||\n', () => '   ',
 ]);
 const words = (text) => new Set((text.toLowerCase().match(/s\d+x/g) || []));
 const cases = [];
 let hidden = 0;
 for (let i = 0; i < count; i++) {
   const body = Array.from({ length: 1 + Math.floor(rand() * 16) }, () => piece()()).join('');
-  const shown = words(visibleText(parseMarkdown(body)));
+  const blocks = parseMarkdown(body);
+  const text = visibleText(blocks).trimEnd();
+  const shown = words(text);
   hidden += [...words(body)].filter((w) => !shown.has(w)).length;
-  cases.push({ body, shown: [...shown] });
+  cases.push({ body, shown: [...shown], text, links: visibleLinks(blocks) });
 }
 const file = join(tmpdir(), `noise-visible-fuzz-${process.pid}.json`);
 writeFileSync(file, JSON.stringify({ cases }));

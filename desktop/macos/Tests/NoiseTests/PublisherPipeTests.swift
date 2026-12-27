@@ -37,9 +37,9 @@ final class PublisherPipeTests: XCTestCase {
         XCTAssertTrue(done(), what)
     }
 
-    private func picture(_ size: Int = 4) -> CaptureVideoPacket {
+    private func picture(_ size: Int = 4, generation: UInt64 = 1) -> CaptureVideoPacket {
         CaptureVideoPacket(data: Data(repeating: 1, count: size), isKeyframe: true,
-                           width: 1280, height: 720, timestampMicroseconds: 0, generation: 1)
+                           width: 1280, height: 720, timestampMicroseconds: 0, generation: generation)
     }
 
     func testMediaReachesTheHelperAndStopIsClean() throws {
@@ -64,9 +64,10 @@ final class PublisherPipeTests: XCTestCase {
         let sent = try JSONSerialization.jsonObject(with: file("config")) as? [String: Any]
         XCTAssertEqual(sent?["session"] as? String, "session-secret")
 
+        pipe.resume(capture: 1)
         pipe.video(picture())
-        // VIDEO_FORMAT (11), then the frame (14).
-        wait("video") { self.file("wire").count == 25 }
+        // VIDEO_FORMAT (11), then the frame (22).
+        wait("video") { self.file("wire").count == 33 }
         pipe.stop()
         wait("exit") { FileManager.default.fileExists(atPath: self.folder.path + "/done") }
         XCTAssertEqual(file("wire").suffix(5), Data([8, 0, 0, 0, 0]))
@@ -99,6 +100,7 @@ final class PublisherPipeTests: XCTestCase {
         try pipe.start(config: PublisherQueueTests.config, local: true)
         wait("ready") { ready }
         let started = Date()
+        pipe.resume(capture: 1)
         let large = picture(500_000)
         for _ in 0..<200 { pipe.video(large) }
         pipe.pause()
@@ -108,6 +110,72 @@ final class PublisherPipeTests: XCTestCase {
             String(decoding: file("pid"), as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)))
         wait("killed") { kill(pid, 0) != 0 }
+    }
+
+    func testRevocationBypassesBlockedMediaWriter() throws {
+        let url = try helper("""
+            echo '{"event":"ready"}'
+            dd bs=1 count=30 of=header 2>/dev/null
+            dd bs=1 count=3 of=signals <&2 2>/dev/null
+            touch drained
+            """)
+        var ready = false
+        let pipe = PublisherPipe(helperURL: url) { _ in ready = true }
+        try pipe.start(config: PublisherQueueTests.config, local: true)
+        wait("ready") { ready }
+        pipe.resume(capture: 1)
+        pipe.video(picture(1_500_000))
+        wait("writer in the middle of a packet") { self.file("header").count == 30 }
+        pipe.switchSource()
+        pipe.resume(capture: 2)
+        pipe.pause()
+        pipe.stop()
+        wait("switch, pause and stop bypass stdin") {
+            FileManager.default.fileExists(atPath: self.folder.path + "/drained")
+        }
+        XCTAssertEqual(file("signals"), Data([1, 1, 1]))
+    }
+
+    func testOnlyCurrentSourceConfirmationReleasesSound() throws {
+        let url = try helper("""
+            echo '{"event":"ready"}'
+            dd bs=1 count=55 of=video 2>/dev/null
+            echo '{"event":"status","reason":"resume","keyframesSent":0,"awaitingKeyframe":true}'
+            echo '{"event":"sourceKeyframe","sourceGeneration":0}'
+            echo '{"event":"status","reason":"old","keyframesSent":1,"awaitingKeyframe":false}'
+            dd bs=1 count=10 of=rate 2>/dev/null
+            echo '{"event":"sourceKeyframe","sourceGeneration":1}'
+            echo '{"event":"status","reason":"new"}'
+            cat > audio
+            touch done
+            """)
+        var state = ""
+        let pipe = PublisherPipe(helperURL: url) { event in
+            XCTAssertFalse(event["event"] as? String == "sourceKeyframe")
+            state = (event["reason"] ?? event["event"]) as? String ?? ""
+        }
+        try pipe.start(config: PublisherQueueTests.config, local: true)
+        wait("ready") { state == "start" }
+        pipe.resume(capture: 1)
+        pipe.switchSource()
+        pipe.resume(capture: 2)
+        pipe.video(picture(generation: 2))
+        wait("switch and first IDR") { state == "old" }
+        func sound(_ id: UInt64, _ byte: UInt8) {
+            pipe.audio(.init(data: Data(repeating: byte, count: 8), frameCount: 1,
+                             timestampMicroseconds: 0, generation: id))
+        }
+        pipe.video(picture())
+        sound(2, 1)
+        pipe.update(fps: 60, kbps: 4500)
+        wait("matching IDR") { state == "new" }
+        XCTAssertEqual(file("rate").first, 6)
+        sound(1, 2)
+        sound(2, 3)
+        wait("current PCM") { self.file("audio").count >= 21 }
+        pipe.stop()
+        wait("exit") { FileManager.default.fileExists(atPath: self.folder.path + "/done") }
+        XCTAssertEqual(file("audio"), Data([2,0,0,0,16, 0,0,0,0,0,0,0,1] + Array(repeating: 3, count: 8) + [8,0,0,0,0]))
     }
 
     func testMissingHelperThrows() {

@@ -210,13 +210,14 @@ const press = async (root, label) => {
 const settle = () => new Promise((r) => setTimeout(r, 5));
 
 // One page: a person on one server, in the browser or in Noise for Windows.
-function page(host, who, { signer = null, servers = [], answers = [], dms = null, failing = null } = {}) {
+function page(host, who, { mac = null, guest = false, signer = null, servers = [], answers = [], dms = null, failing = null } = {}) {
   const store = new Map();
   globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
   const clipboard = [];
   Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: async (t) => { clipboard.push(t); } } }, configurable: true });
   const opened = [];
   globalThis.window = { __noiseDesktop: signer || undefined, NoiseShell: { otherServers: () => servers, openServerInbox: (o, at) => opened.push([o, at]) } };
+  if (mac) window.noiseMac = { features: mac, request() { throw Error('Use the shared signer'); } };
   globalThis.location = { origin: host.origin };
   const { $, element } = dom();
   const said = [];
@@ -225,7 +226,7 @@ function page(host, who, { signer = null, servers = [], answers = [], dms = null
   const composer = Object.assign(new FakeNode('textarea'), { id: 'message' });
   const call = host.as(who);
   const x = createCrossDm({
-    $, element, host: (cmd) => failing?.has(cmd.op) ? Promise.reject(new Error(failing.get?.(cmd.op) || 'offline')) : call(cmd), restFocus: () => composer, me: () => ({ member_id: who, display_name: 'Sam' }), features: () => ['cross_server_dms'],
+    $, element, host: (cmd) => failing?.has(cmd.op) ? Promise.reject(new Error(failing.get?.(cmd.op) || 'offline')) : call(cmd), restFocus: () => composer, me: () => ({ member_id: who, display_name: 'Sam', username: guest ? null : 'sam' }), features: () => ['cross_server_dms'],
     serverName: () => host.name || 'Alpha', status: (t) => said.push(t), changed: () => changes++, locked: () => false,
     select: (id) => { if (id !== host.channel) return false; selected = id; return true; }, openInbox: () => inbox++,
     dmWith: (memberId) => (dms || [dm]).find((d) => d.peer_id === memberId) || null, profileChanged: () => cards++,
@@ -329,6 +330,35 @@ test('every route state has one view', () => {
 });
 
 // ------------------------------------------------------------ two servers
+test('Mac Noise ID uses the same deferred confirmation, signing and unlinking as Windows', async () => {
+  const { sam, pat, alpha } = world();
+  await patLinks(alpha, pat);
+  const signer = fakeSigner(sam, alpha);
+  const browser = page(alpha, 2);
+  await browser.x.load();
+  assert.match(browser.$('noise-id-card').textContent, /Link in the Noise app/);
+  for (const options of [{ mac: [] }, { mac: ['noiseId'], guest: true }]) {
+    const earlier = page(alpha, 2, { signer, ...options });
+    await earlier.x.load();
+    assert.deepEqual(buttons(earlier.$('noise-id-card')), []);
+    assert.doesNotMatch(earlier.$('noise-id-card').textContent, /Windows|PC|Back up|Restore/);
+  }
+  const mac = page(alpha, 2, { signer, mac: ['noiseId'] });
+  await mac.x.load();
+  assert.deepEqual(buttons(mac.$('noise-id-card')).map(b => b.textContent), ['Link Noise ID…']);
+  await press(mac.$('noise-id-card'), 'Link Noise ID…');
+  assert.deepEqual(signer.signed, ['bind', 'commit']);
+  assert.equal(signer.bound.get(alpha.origin), 2);
+  await mac.x.show(mac.dm);
+  await press(mac.$('dm-route'), 'Make this home…');
+  assert.equal(alpha.proposal.epoch, 1);
+  const unlinking = press(mac.$('noise-id-card'), 'Unlink');
+  await mac.answer(true);
+  await unlinking;
+  assert.equal(signer.bound.has(alpha.origin), false);
+  assert.equal(alpha.ids.has(2), false);
+});
+
 test('two servers: link on both, agree on Alpha as home, copy the route to Bravo', async () => {
   const { sam, pat, alpha, bravo } = world();
   await patLinks(alpha, pat);
@@ -337,7 +367,7 @@ test('two servers: link on both, agree on Alpha as home, copy the route to Bravo
   // Sam on Alpha, in Noise for Windows.
   const a = page(alpha, 2, { signer: fakeSigner(sam, alpha) });
   await a.x.load();
-  assert.match(a.$('noise-id-card').textContent, /Link your account/);
+  assert.match(a.$('noise-id-card').textContent, /Link Noise ID…/);
   await press(a.$('noise-id-card'), 'Link Noise ID…');
   assert.equal(alpha.ids.get(2).fingerprint, sam.fp);
   assert.match(a.$('noise-id-card').textContent, new RegExp(shortNoiseId(sam.fp)));
@@ -375,7 +405,7 @@ test('two servers: link on both, agree on Alpha as home, copy the route to Bravo
   const b = page(bravo, 7, { servers: [{ origin: 'https://alpha.example', name: 'Alpha' }, { origin: 'https://other.example', name: 'Other' }] });
   await b.x.load();
   await b.x.show(b.dm);
-  assert.match(b.$('dm-route').textContent, /needs Noise for Windows/);
+  assert.match(b.$('dm-route').textContent, /needs the Noise app/);
   assert.equal(buttons(b.$('dm-route')).some((n) => n.textContent === 'Make this home…'), false, 'no signing without the signer');
   const pasting = press(b.$('dm-route'), 'Paste route…');
   await b.answer(copied);
@@ -441,7 +471,8 @@ test('two servers: link on both, agree on Alpha as home, copy the route to Bravo
   const back = page(alpha, 2, { signer: fakeSigner(sam, alpha) });
   back.x.arrive(alpha.pin, 10, digest);
   await back.x.load();
-  await settle();
+  // load() does not wait for the arrival, which asks the host and hashes.
+  for (let i = 0; i < 80 && back.selected === null; i++) await new Promise((done) => setTimeout(done, 25));
   assert.equal(back.selected, 10);
 });
 
@@ -565,7 +596,7 @@ test('Pat suggests Alpha; Sam agrees in Windows, or is told how on the web', asy
 
   const web = page(alpha, 2);
   await web.x.load(); await web.x.show(web.dm);
-  assert.match(web.$('dm-route').textContent, /Agreeing needs Noise for Windows/);
+  assert.match(web.$('dm-route').textContent, /Agreeing needs the Noise app/);
   assert.deepEqual(buttons(web.$('dm-route')).map((n) => n.textContent), ['Decline']);
 
   globalThis.window.__noiseDesktop = fakeSigner(sam, alpha);
@@ -622,7 +653,7 @@ test('stale and unlinked: unlinking stops the home; a new key needs a fresh link
   await a.x.show(a.dm);
   assert.match(a.$('dm-route').textContent, /No home conversation/);
   assert.equal(a.x.sendBlocked(a.dm), null);
-  assert.match(a.$('noise-id-card').textContent, /Link your account/);
+  assert.match(a.$('noise-id-card').textContent, /Link Noise ID…/);
 
   // Sam restores a different Noise ID on this PC: the card says so.
   const other = person();
@@ -652,7 +683,7 @@ test('a recreated account on the same server asks before this PC links it instea
   s.bound.set(alpha.origin, 5);
   const a = page(alpha, 2, { signer: s });
   await a.x.load();
-  assert.match(a.$('noise-id-card').textContent, /Servers you link can tell these accounts belong to the same Noise ID/);
+  assert.match(a.$('noise-id-card').textContent, /servers you link can recognise your account across servers/);
   let linking = press(a.$('noise-id-card'), 'Link Noise ID…');
   await a.answer(false);
   await linking;
@@ -855,7 +886,7 @@ test('propose guards safe integer overflow and rejects out-of-range signer epoch
   await a.x.show(a.dm);
   await press(a.$('dm-route'), 'Make this home…');
   assert.equal(alpha.proposal, null);
-  assert.match(a.said.at(-1), /cannot create another home route/);
+  assert.match(a.said.at(-1), /can’t create another home route/);
 });
 
 // ------------------------------------------------------------ review fixes (medium DM findings)

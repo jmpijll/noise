@@ -49,7 +49,7 @@ const registeredContexts = new WeakMap();
 
 async function fetchBuffer(url) {
   const res = await fetch(url, { credentials: 'omit' });
-  if (!res.ok) throw Error('Failed to fetch voice model asset: ' + res.status);
+  if (!res.ok) throw Error('Couldn’t load the voice model: ' + res.status);
   return res.arrayBuffer();
 }
 

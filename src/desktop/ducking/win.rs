@@ -90,10 +90,10 @@ impl RecoveryStore for FileRecoveryStore {
         }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("Could not create ducking recovery directory: {e}"))?;
+                .map_err(|e| format!("Couldn’t create ducking recovery directory: {e}"))?;
         }
         let json = serde_json::to_string(entries)
-            .map_err(|e| format!("Could not encode ducking recovery journal: {e}"))?;
+            .map_err(|e| format!("Couldn’t encode ducking recovery journal: {e}"))?;
         let tmp = self.path.with_extension("json.tmp");
         let write_res = (|| -> std::io::Result<()> {
             let mut file = fs::File::create(&tmp)?;
@@ -104,7 +104,7 @@ impl RecoveryStore for FileRecoveryStore {
         })();
         if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp);
-            return Err(format!("Could not save ducking recovery journal: {err}"));
+            return Err(format!("Couldn’t save ducking recovery journal: {err}"));
         }
         Ok(())
     }

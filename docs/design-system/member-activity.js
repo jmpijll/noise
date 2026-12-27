@@ -73,12 +73,12 @@ function activityProfile(button,name,detail,live,room,reason){
   card.setAttribute('role','dialog');
   card.setAttribute('aria-label',name);
   card.innerHTML='<strong>'+name+'</strong><p>'+(reason?'Streaming in '+room:detail)+'</p>'+
-    (live?'<button class="btn pri" type="button">Watch</button> ':'')+'<button type="button" class="btn">Close</button>';
+    (live?'<button class="btn btn-accent" type="button">Watch</button> ':'')+'<button type="button" class="btn">Close</button>';
   if(reason)sampleProfileMute(card.querySelector('p'),reason);
   card.querySelector('p').id='ma-profile-status';
   card.setAttribute('aria-describedby','ma-profile-status');
   card.lastElementChild.onclick=()=>card.hidePopover();
-  if(live)card.querySelector('.pri').onclick=()=>card.querySelector('p').textContent='Preview only · Watch '+name+'’s stream in '+room;
+  if(live)card.querySelector('.btn-accent').onclick=()=>card.querySelector('p').textContent='Preview only · Watch '+name+'’s stream in '+room;
   card.onbeforetoggle=event=>{
     if(event.newState==='closed'){
       button.setAttribute('aria-expanded','false');

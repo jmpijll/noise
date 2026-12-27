@@ -12,7 +12,9 @@
 // but disabled, with the reason in its tooltip (never just missing), and the
 // host's refusal shows inline where the action was asked for.
 import { icon } from './icons.mjs';
-import { textElIf as el, hintTitle } from './dom.mjs';
+import { appendToast } from './streaming.mjs';
+import { textElIf as el, hintTitle, dateTime, settingInfo } from './dom.mjs';
+import { keyLabel } from './shortcuts.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -69,6 +71,12 @@ const ERRORS = {
   'conflict:section_exists': 'A section with that name already exists.',
   'conflict:already_in_channel': 'Someone you picked is already in this voice channel.',
   'conflict:not_in_voice': 'They are not in a voice channel any more.',
+  'conflict:emoji_exists': 'An emoji with that name already exists.',
+  'conflict:emoji_limit': 'Server emoji limit reached. Remove one first.',
+  'conflict:pending': 'Another change is still running. Try again in a moment.',
+  file_too_large: 'That file is too large for this server.',
+  request_too_large: 'That is too large for this server.',
+  unauthenticated: 'Sign in again to make changes.',
   'invalid_input:name': 'Enter a name (1–32 characters for a role, up to 64 for a channel or section).',
   'invalid_input:color': 'Pick a colour.',
   'invalid_input:permissions': 'One of those permissions can’t be set on this role.',
@@ -90,7 +98,7 @@ export function errorText(e) {
     return 'Too many invites just now. Try again in ' + s + (s === 1 ? ' second.' : ' seconds.');
   }
   if (code === 'Failed to fetch' || e?.name === 'TypeError' || e?.name === 'TimeoutError') return 'Can’t reach the server. Check your connection and try again.';
-  return ERRORS[code] || (code.startsWith('invalid_input:') ? 'Check the ' + code.slice(14).replace(/_/g, ' ') + '.' : 'Not saved: ' + code + '.');
+  return ERRORS[code] || (code.startsWith('invalid_input:') ? 'Check the ' + code.slice(14).replace(/_/g, ' ') + '.' : 'Not saved. Try again.');
 }
 
 function button(text, className, run, symbol = '') {
@@ -145,7 +153,8 @@ export function openDialog({ title, lead = '', body = [], actions = [], opener =
   const d = dialogShell();
   if (d.open) { d.opener = null; d.close(); }
   d.life?.abort();
-  d.life = new AbortController();
+  const life = d.life = new AbortController();
+  const active = () => d.open && d.life === life && !life.signal.aborted;
   d.className = 'mgmt-dialog' + (className ? ' ' + className : '');
   d.opener = opener instanceof HTMLElement ? opener : null;
   const heading = el('h2', title);
@@ -166,9 +175,9 @@ export function openDialog({ title, lead = '', body = [], actions = [], opener =
   let cancel;
   let submit = null;
   const api = {
-    dialog: d, form, signal: d.life.signal,
+    dialog: d, form, signal: life.signal,
     error(text) { error.textContent = text || ''; error.hidden = !text; },
-    close() { if (d.open) d.close(); },
+    close() { if (active()) d.close(); },
     busy(on) { for (const b of buttons) b.disabled = on || !!b.dataset.reason; form.setAttribute('aria-busy', String(!!on)); },
   };
   for (const a of actions) {
@@ -184,16 +193,16 @@ export function openDialog({ title, lead = '', body = [], actions = [], opener =
       continue;
     }
     const go = async () => {
-      if (b.disabled || form.getAttribute('aria-busy') === 'true') return;
+      if (!active() || b.disabled || form.getAttribute('aria-busy') === 'true') return;
       api.error('');
       api.busy(true);
       try {
         const keep = await a.run(api);
         if (keep !== false) api.close();
       } catch (e) {
-        if (d.open) api.error(errorText(e));
+        if (active()) api.error(errorText(e));
       } finally {
-        if (d.open) api.busy(false);
+        if (active()) api.busy(false);
       }
     };
     b.onclick = go;
@@ -230,17 +239,35 @@ function input(value = '', { maxLength = 64, placeholder = '', required = false,
   if (name) i.name = name;
   return i;
 }
-function switchRow(labelText, hint, checked, onChange) {
-  const row = el('label', '', 'mgmt-switch');
-  const copy = el('span', '', 'mgmt-switch-copy');
-  copy.append(el('b', labelText), el('small', hint));
+function switchRow(labelText, hint, checked, onChange, info) {
+  const row = el(info ? 'div' : 'label', '', 'mgmt-switch');
+  const copy = el(info ? 'label' : 'span', '', 'mgmt-switch-copy');
+  const title = el('b', labelText), help = el('small', hint);
+  copy.append(title, help);
   const box = el('input');
   box.type = 'checkbox';
   box.className = 'sw';
   box.setAttribute('role', 'switch');
   box.checked = !!checked;
   if (onChange) box.onchange = () => onChange(box.checked, box);
-  row.append(copy, box);
+  row.append(copy);
+  if (info) {
+    const { id, expanded } = info;
+    copy.htmlFor = id;
+    title.id = id + '-name';
+    box.setAttribute('aria-labelledby', title.id);
+    help.id = id + '-help';
+    const { button, expand } = settingInfo(title, help);
+    button.dataset.ctl = 'about:' + id;
+    expand(expanded.has(id));
+    button.onclick = () => {
+      if (help.hidden) expanded.add(id);
+      else expanded.delete(id);
+      expand(help.hidden);
+    };
+    row.append(button);
+  }
+  row.append(box);
   return [row, box];
 }
 
@@ -371,7 +398,7 @@ export function createManagement(ctx) {
     ctx.refresh();
   }
 
-  // ------------------------------------------------ Settings › Roles & permissions
+  // ------------------------------------------------ Settings › People › Roles & permissions
   const rolesView = { root: null, selected: null, error: '', drag: null, request: 0, list: [], creating: '', recipient: null, edits: new Map() };
   async function renderRoles(root = rolesView.root, { fresh = true } = {}) {
     if (!root) return;
@@ -410,6 +437,7 @@ export function createManagement(ctx) {
     rail.setAttribute('role', 'listbox');
     rail.setAttribute('aria-label', 'Roles, highest first');
     rail.id = 'role-rail';
+    rail.title = 'Higher roles outrank those below. Drag to reorder, or use Move up and Move down.';
     const movable = (role) => !role.is_everyone && !roleBlock(role);
     for (const role of ordered) {
       const li = el('li', '', 'role-row');
@@ -424,7 +452,7 @@ export function createManagement(ctx) {
       const count = el('small', role.is_everyone ? 'all' : String(role.member_ids?.length || 0), 'role-count tabular');
       li.append(grip, roleDot(role), name, count);
       if (role.is_everyone) li.title = 'Every member has this role';
-      else if (movable(role)) hintTitle(li, 'Drag to reorder', 'Alt ↑ / Alt ↓');
+      else if (movable(role)) hintTitle(li, 'Drag to reorder', keyLabel('Alt+ArrowUp') + ' / ' + keyLabel('Alt+ArrowDown'));
       else li.title = roleBlock(role) || '';
       li.setAttribute('aria-label', (role.is_everyone ? '@everyone' : role.name) + ', ' + (role.is_everyone ? 'every member' : (role.member_ids?.length || 0) + ' members') + (role.builtin ? ', built in' : ''));
       li.onclick = () => {
@@ -488,7 +516,7 @@ export function createManagement(ctx) {
     nameInput.oninput = () => { rolesView.creating = nameInput.value; };
     nameInput.id = 'role-create-name';
     nameInput.setAttribute('aria-label', 'New role name');
-    const add = button('Create role', 'btn', null, 'plus');
+    const add = button('Create role', 'btn btn-accent', null, 'plus');
     add.type = 'submit';
     const createBlock = can('manage_roles') ? null : 'You need the Manage roles permission.';
     disable(add, createBlock); disable(nameInput, createBlock);
@@ -604,11 +632,13 @@ export function createManagement(ctx) {
     const color = el('input');
     color.type = 'color';
     const shade = 'color' in edit ? edit.color : role.color;
+    color.id = 'role-color';
     color.dataset.ctl = 'role:color';
     color.setAttribute('aria-label', 'Role colour');
     disable(color, block);
     const status = el('p', '', 'mgmt-note role-state');
-    status.textContent = edit.pending.size ? 'Saving…' : edit.errors.size ? 'Changes not saved' : edit.name != null ? 'Unsaved name' : edit.saved ? 'Saved' : 'Changes save automatically.';
+    status.textContent = edit.pending.size ? 'Saving…' : edit.errors.size ? 'Changes not saved' : edit.name != null ? 'Unsaved name' : edit.saved ? 'Saved' : '';
+    name.title = 'Changes save as you edit.';
     const swatches = el('div', '', 'role-swatches');
     swatches.setAttribute('role', 'group');
     swatches.setAttribute('aria-label', 'Colours');
@@ -689,8 +719,18 @@ export function createManagement(ctx) {
     if (role.is_everyone) head.append(el('p', 'Every member has this role. Its permissions are the defaults everyone starts from.', 'mgmt-note'));
     if (block && !role.is_everyone) head.append(el('p', block, 'mgmt-note is-warn'));
     box.append(head);
-    // Permissions, grouped.
+    // Keep an explicit collapse and open help across roster refreshes.
+    edit.help ??= new Set();
     const perms = new Set(role.permissions || []);
+    const permissions = el('details', '', 'settings-fold');
+    permissions.id = 'role-advanced';
+    const summary = el('summary', 'Permissions', 'card-h');
+    summary.dataset.ctl = 'role:permissions';
+    summary.append(el('small', String(Object.keys(PERM_INFO).length)), icon('down', 16));
+    permissions.append(summary);
+    permissions.open = edit.expanded !== false || edit.errors.size > 0;
+    permissions.ontoggle = () => { if (permissions.isConnected) edit.expanded = permissions.open; };
+    box.append(permissions);
     for (const [group, keys] of PERM_GROUPS) {
       const set = el('fieldset', '', 'perm-group');
       set.append(el('legend', group));
@@ -699,9 +739,11 @@ export function createManagement(ctx) {
         if (key === 'manage_invites') hint = 'See and revoke everyone’s invite links.';
         if (key === 'manage_expressions') hint = 'Delete anyone’s custom emoji and soundboard clips.';
         const reason = block || grantBlock(key, role);
+        const idForKey = 'role-permission-' + key;
+        const risky = key === 'administrator' || (role.is_everyone && /^(manage_|kick_|ban_|move_|mute_)/.test(key));
         const [row, box2] = switchRow(label, hint, edit.pending.get(key)?.value ?? perms.has(key), (on, sw) => {
           const save = () => saveRole(id, edit, key, on);
-          if (on && (key === 'administrator' || (role.is_everyone && /^(manage_|kick_|ban_|move_|mute_)/.test(key)))) {
+          if (on && risky) {
             sw.checked = false;
             openDialog({
               title: 'Grant ' + label + ' to ' + (role.is_everyone ? '@everyone' : role.name) + '?',
@@ -709,7 +751,8 @@ export function createManagement(ctx) {
               opener: sw, actions: [{ label: 'Cancel', kind: 'cancel' }, { label: 'Grant permission', kind: 'danger', key: 'grant', run: save }],
             });
           } else save();
-        });
+        }, risky ? null : { id: idForKey, expanded: edit.help });
+        box2.id = idForKey;
         box2.dataset.perm = key;
         box2.dataset.ctl = 'perm:' + key;
         disable(box2, reason);
@@ -718,10 +761,11 @@ export function createManagement(ctx) {
         set.append(row);
         showError(set, key);
       }
-      box.append(set);
+      permissions.append(set);
     }
     // Members.
     const who = el('section', '', 'role-members');
+    who.id = 'role-members';
     who.append(el('h4', 'Members'));
     if (role.is_everyone) who.append(el('p', 'Everyone on the server has this role.', 'mgmt-note'));
     else {
@@ -842,15 +886,18 @@ export function createManagement(ctx) {
     const memberBlock = hierarchyBlockForRoles(target);
     let dlg = null;
     for (const role of assignable) {
-      const row = el('label', '', 'mgmt-check');
-      const box = el('input');
+      const row = el('label', '', 'mgmt-switch');
+      const box = el('input', '', 'sw');
       box.type = 'checkbox';
+      box.setAttribute('role', 'switch');
       box.checked = (role.member_ids || []).includes(memberId);
       box.dataset.roleId = String(role.role_id);
       const reason = memberBlock || roleBlock(role);
       disable(box, reason);
       if (reason) row.title = reason;
-      row.append(box, roleDot(role), el('span', role.name));
+      const name = el('span', role.name, 'role-name');
+      name.prepend(roleDot(role));
+      row.append(name, box);
       box.onchange = async () => {
         box.disabled = true;
         try {
@@ -863,20 +910,27 @@ export function createManagement(ctx) {
       };
       rows.append(row);
     }
-    if (!assignable.length) rows.append(el('p', 'There are no roles yet. Create one in Settings › Roles & permissions.', 'mgmt-note'));
-    dlg = openDialog({ title: 'Roles · ' + target.display_name, lead: memberBlock || 'Changes save as you tick them.', body: [rows], opener,
+    if (!assignable.length) rows.append(el('p', 'There are no roles yet. Create one in Settings › People › Roles & permissions.', 'mgmt-note'));
+    dlg = openDialog({ title: 'Roles · ' + target.display_name, lead: memberBlock, body: [rows], opener,
       actions: [{ label: 'Done', kind: 'cancel' }] });
   }
 
-  // ------------------------------------------------ Settings › Bans
+  // ------------------------------------------------ Settings › People › Bans
   async function renderBans(root) {
     if (!root) return;
     const list = el('ul', '', 'ban-list');
     list.id = 'bans-list';
     list.tabIndex = -1;
+    // A search jump (or Tab) may be on the list when the reply replaces it:
+    // focus stays on the same Unban button, else on the new list.
+    const draw = (first, ...rest) => {
+      const held = root.contains(document.activeElement) ? document.activeElement : null;
+      root.replaceChildren(first, ...rest);
+      if (held) ([...first.querySelectorAll('[data-ctl]')].find((x) => x.dataset.ctl === held.dataset.ctl) || first).focus({ preventScroll: true });
+    };
     let bans;
     try { bans = (await host('list_bans')).bans || []; }
-    catch (e) { root.replaceChildren(el('p', 'Could not load bans: ' + errorText(e), 'mgmt-error')); return; }
+    catch (e) { const failed = el('p', 'Couldn’t load bans: ' + errorText(e), 'mgmt-error'); failed.tabIndex = -1; draw(failed); return; }
     $('bans-count') && ($('bans-count').textContent = String(bans.length));
     const status = el('p', '', 'sst');
     status.setAttribute('role', 'status');
@@ -884,7 +938,7 @@ export function createManagement(ctx) {
       const li = el('li', '', 'ban-row');
       li.append(ctx.badge('member', { member_id: b.member_id, display_name: b.display_name }));
       const who = el('div', '', 'ban-who');
-      who.append(el('b', b.display_name), el('small', (b.username ? '@' + b.username + ' · ' : '') + 'Banned by ' + (b.banned_by_name || 'a moderator') + ' · ' + new Date(b.banned_at * (b.banned_at < 1e12 ? 1000 : 1)).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })));
+      who.append(el('b', b.display_name), el('small', (b.username ? '@' + b.username + ' · ' : '') + 'Banned by ' + (b.banned_by_name || 'a moderator') + ' · ' + dateTime(b.banned_at * (b.banned_at < 1e12 ? 1000 : 1))));
       if (b.reason) who.append(el('q', b.reason, 'ban-reason'));
       const unban = button('Unban', 'btn', async () => {
         unban.disabled = true;
@@ -902,7 +956,7 @@ export function createManagement(ctx) {
       list.append(li);
     }
     if (!bans.length) list.append(el('li', 'No one is banned.', 'ban-empty'));
-    root.replaceChildren(list, status);
+    draw(list, status);
   }
 
   // ------------------------------------------------ moderation
@@ -928,12 +982,13 @@ export function createManagement(ctx) {
         entries.push({ symbol: 'adduser', label: 'Invite to ' + room.name, key: 'invite-voice', channelId, run: () => {
           const current = ctx.media()?.call;
           if (!current?.connected || current.channel !== channelId || !memberById(memberId) ||
+              channelById(channelId)?.name !== room.name ||
               inVoice(memberId)?.channelId === channelId || !canInviteVoice(channelId)) {
             ctx.status('Voice call changed. No invite sent.');
             return;
           }
           // The host checks the recipient's current channel permissions.
-          return sendInvite(channelId, [memberId]);
+          return sendInvite(channelId, [memberId], null, true);
         } });
       }
     }
@@ -960,7 +1015,6 @@ export function createManagement(ctx) {
     }
     if (can('manage_roles')) mod.push({ symbol: 'shield', label: 'Roles…', key: 'roles', popup: 'dialog', run: (from) => openMemberRoles(memberId, from) });
     if (!block) {
-      if (isOwner()) mod.push({ symbol: 'keys', label: 'Reset password…', key: 'reset-password', popup: 'dialog', run: (from) => openResetPassword(target, from) });
       if (can('kick_members')) mod.push({ symbol: 'x', label: 'Kick…', key: 'kick', popup: 'dialog', danger: true, run: (from) => openKick(target, from) });
       if (can('ban_members')) mod.push({ symbol: 'alert', label: 'Ban…', key: 'ban', popup: 'dialog', danger: true, run: (from) => openBan(target, from) });
     } else if (mutes || moves || can('kick_members') || can('ban_members')) {
@@ -968,7 +1022,11 @@ export function createManagement(ctx) {
       note.dataset.key = 'mod-block';
       mod.push(note);
     }
-    if (mod.length) entries.push(...(entries.length ? ['sep'] : []), ...mod);
+    if (mod.length) {
+      const firstDanger = mod.findIndex(entry => entry.danger);
+      if (firstDanger > 0) mod.splice(firstDanger, 0, 'sep');
+      entries.push(...(entries.length ? ['sep'] : []), ...mod);
+    }
     return entries;
   }
   // Drag a member between voice rooms in the channel list (owner feedback
@@ -1092,7 +1150,7 @@ export function createManagement(ctx) {
     document.body.classList.remove('is-moving-member');
     for (const n of document.querySelectorAll('#channels :is(.drop-target, .drop-refused, .drop-over, .is-dragging, .is-held)')) n.classList.remove('drop-target', 'drop-refused', 'drop-over', 'is-dragging', 'is-held');
   }
-  // Settings › Members: a member's roles and removal, as buttons (a menu
+  // Settings › People: a member's roles and removal, as buttons (a menu
   // would sit under the modal Settings).
   function memberTools(m) {
     if (!m) return null;
@@ -1184,7 +1242,7 @@ export function createManagement(ctx) {
         copyBtn.dataset.ctl = 'reset-code:copy';
         const row = el('div', '', 'copy-code-row');
         row.append(codeInput, copyBtn);
-        const expiry = res.expires_at ? new Date(res.expires_at * 1000).toLocaleString() : '24 hours from now';
+        const expiry = res.expires_at ? dateTime(res.expires_at * 1000) : '24 hours from now';
         const hint = 'Expires in 24 hours (' + expiry + ').' + (res.has_account === false ? ' They will also choose a username when redeeming it.' : '');
         openDialog({
           title: 'Reset code for ' + target.display_name, opener, className: 'mod-dialog',
@@ -1201,7 +1259,7 @@ export function createManagement(ctx) {
     const reason = reasonField('Optional. They see it, and it stays in the ban list.');
     openDialog({
       title: 'Ban ' + target.display_name + '?', opener, className: 'mod-dialog',
-      lead: 'They leave ' + ctx.serverName() + ' at once and can’t rejoin until someone unbans them in Settings › Bans.',
+      lead: 'They leave ' + ctx.serverName() + ' at once and can’t rejoin until someone unbans them in Settings › People › Bans.',
       body: [field('Reason', reason, 'Shown to them, and kept with the ban.')],
       actions: [{ label: 'Cancel', kind: 'cancel' }, { label: 'Ban', kind: 'danger', key: 'ban', run: async () => {
         await host('ban_member', { member_id: target.member_id, ...(reason.value.trim() ? { reason: reason.value.trim() } : {}) });
@@ -1223,7 +1281,7 @@ export function createManagement(ctx) {
     if (canInviteVoice(channelId)) return null;
     return 'Join ' + (channelById(channelId)?.name || 'the channel') + ' to invite members to it.';
   }
-  async function sendInvite(channelId, ids, dlg = null) {
+  async function sendInvite(channelId, ids, dlg = null, direct = false) {
     const room = channelById(channelId);
     try {
       const res = await host('invite_to_voice', { channel_id: channelId, member_ids: ids });
@@ -1231,7 +1289,7 @@ export function createManagement(ctx) {
       const offlineCount = (res?.invites || []).filter((i) => i.offline).length;
       if (res?.invites?.some(i => !i.offline)) ctx.onVoiceInviteSent?.();
       const suffix = offlineCount > 0 ? ' (offline members will see it when they come online)' : '';
-      ctx.status('Invited ' + listFormat(names.length > 3 ? [...names.slice(0, 3), (names.length - 3) + ' more'] : names) + ' to ' + (room?.name || 'voice') + suffix + '.');
+      (direct && !offlineCount ? ctx.announce : ctx.status)('Invited ' + listFormat(names.length > 3 ? [...names.slice(0, 3), (names.length - 3) + ' more'] : names) + ' to ' + (room?.name || 'voice') + suffix + '.');
       return true;
     } catch (e) {
       if (dlg) throw e;
@@ -1414,8 +1472,6 @@ export function createManagement(ctx) {
       return;
     }
     const who = ev.inviter_name || nameOf(ev.inviter_id);
-    let stack = document.querySelector('.stream-toast-stack');
-    if (!stack) { stack = el('div', '', 'stream-toast-stack'); document.body.append(stack); }
     const card = el('aside', '', 'voice-invite-card');
     card.dataset.inviteId = String(ev.invite_id);
     if (ev.offline) card.dataset.offline = 'true';
@@ -1471,7 +1527,7 @@ export function createManagement(ctx) {
     }
     inviteCards.set(ev.invite_id, { card, remove, channel: ev.channel_id, expires });
     syncVoiceInviteMarks();
-    stack.prepend(card);
+    appendToast(card, true);
     if (!ev.offline) ctx.onVoiceInvite?.({ invite_id: ev.invite_id, channel_id: ev.channel_id, inviter_id: ev.inviter_id, who, room });
     tick();
     ctx.announce?.(who + ' invites you to ' + room + '. Join or dismiss in the card at the bottom right.');
@@ -1706,12 +1762,15 @@ export function createManagement(ctx) {
       else if (control?.dataset.ctl) dlg?.dialog.querySelector('[data-ctl="' + control.dataset.ctl + '"]')?.focus();
     }
     drawWho(); drawPick(); drawGrid();
-    const pickRow = field('Overrides for', pick, 'A role or a member. • marks the ones with overrides here.');
+    const priority = isChannel ? 'Channel overrides take priority over the section and server roles.'
+      : 'Channels inherit these permissions unless they have their own overrides.';
+    pick.title = '• marks a role or member with overrides here. ' + priority;
+    const pickRow = field('Overrides for', pick, pick.title);
+    pickRow.querySelector('small').hidden = true;
     body.append(priv, pickRow, grid);
     dlg = openDialog({
       title: 'Permissions · ' + label, opener, className: 'ovr-dialog',
-      lead: isChannel ? (target.section_id != null ? 'Overrides here win over the server’s roles and the section’s overrides.' + (sectionHidden ? ' The section’s own aren’t shown: you can’t see every channel in it.' : '') : 'Overrides here win over the server’s roles.')
-        : 'Every channel in this section inherits these, unless the channel overrides them.',
+      lead: sectionHidden ? 'Section overrides are hidden because you can’t see every channel in it.' : '',
       body: [body], actions: [{ label: 'Done', kind: 'cancel' }],
       focus: () => privBox.disabled ? pick : privBox,
     });
@@ -1743,7 +1802,7 @@ export function createManagement(ctx) {
   }
   // What a move does and does not do: the host keeps who may see the channel
   // as it was and never adopts the destination section's grants for it.
-  const MOVE_KEEPS_ACCESS = 'Existing channel access is kept; the new section’s access is not applied.';
+  const MOVE_KEEPS_ACCESS = 'Existing channel access is kept; the new section’s access isn’t applied.';
   async function moveChannel(c, sectionId, position = undefined) {
     try {
       // No position: the end (the host clamps it; this host also needs one).
@@ -1761,19 +1820,18 @@ export function createManagement(ctx) {
     if (block && !can('manage_roles')) return [];
     const list = neighbours(c);
     const at = list.findIndex((x) => x.channel_id === c.channel_id);
-    const what = 'channel';
-    const e = [];
-    if (!block) {
-      e.push({ symbol: 'edit', label: 'Rename', key: 'rename', popup: 'dialog', run: (from) => renameChannel(c, from) });
-      e.push({ symbol: 'chat', label: 'Edit topic', key: 'topic', popup: 'dialog', run: (from) => editTopic(c, from) });
-      e.push({ symbol: 'image', label: 'Change icon', key: 'icon', popup: 'dialog', run: (from) => changeIcon(c, from) });
-      e.push({ symbol: 'right', label: 'Move to section', key: 'move-section', popup: 'menu', run: (from) => openSectionMenu(c, from) });
-      e.push({ symbol: 'up', label: 'Move up', key: 'move-up', disabled: at <= 0 ? 'Already at the top of its section.' : null, run: () => moveStep(c, -1) });
-      e.push({ symbol: 'down', label: 'Move down', key: 'move-down', disabled: at < 0 || at >= list.length - 1 ? 'Already at the bottom of its section.' : null, run: () => moveStep(c, 1) });
-    }
-    e.push({ symbol: 'shield', label: 'Permissions', key: 'permissions', popup: 'dialog', run: (from) => openOverrides({ kind: 'channel', id: c.channel_id, opener: from }) });
-    if (!block) e.push({ symbol: 'trash', label: 'Delete ' + what, key: 'delete', popup: 'dialog', danger: true, run: (from) => deleteChannel(c, from) });
-    return e;
+    const permissions = from => openOverrides({ kind: 'channel', id: c.channel_id, opener: from });
+    if (block) return [{ symbol:'shield', label:'Permissions…', key:'permissions', popup:'dialog', run:permissions }];
+    const move = from => ctx.openMenu(from, null, 'Move ' + c.name, [
+      { symbol:'right', label:'Move to section', key:'move-section', popup:'menu', run: anchor => openSectionMenu(c, anchor) },
+      { symbol:'up', label:'Move up', key:'move-up', disabled:at <= 0 ? 'Already at the top of its section.' : null, run: () => moveStep(c, -1) },
+      { symbol:'down', label:'Move down', key:'move-down', disabled:at < 0 || at >= list.length - 1 ? 'Already at the bottom of its section.' : null, run: () => moveStep(c, 1) },
+    ]);
+    return [
+      { symbol:'edit', label:'Edit channel…', key:'edit', popup:'dialog', run: from => editChannel(c, from, permissions) },
+      { symbol:'up', label:'Move', key:'move', popup:'menu', run:move },
+      'sep', { symbol:'trash', label:'Delete channel', key:'delete', popup:'dialog', danger:true, run: from => deleteChannel(c, from) },
+    ];
   }
   function openSectionMenu(c, anchor) {
     const sections = [...(ctx.sections() || [])].sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
@@ -1786,30 +1844,13 @@ export function createManagement(ctx) {
         disabled: s.section_id === c.section_id ? 'It is in ' + s.name + ' now.' : null, run: () => moveChannel(c, s.section_id) })),
     ]);
   }
-  function renameChannel(c, opener) {
-    const name = input(c.name, { maxLength: 64, required: true });
-    openDialog({ title: 'Rename ' + (c.kind === 'voice' ? c.name : '#' + c.name), opener, body: [field('Name', name)],
-      actions: [{ label: 'Cancel', kind: 'cancel' }, { label: 'Rename', kind: 'primary', key: 'rename', run: async () => {
-        const v = name.value.trim();
-        if (!v) throw Error('invalid_input:name');
-        if (v !== c.name) await host('rename_channel', { channel_id: c.channel_id, name: v });
-        ctx.status('Renamed to ' + v + '.');
-        ctx.refresh();
-      } }], focus: () => { name.select(); return name; } });
-  }
-  function editTopic(c, opener) {
+  function editChannel(c, opener, permissions) {
+    const id = c.channel_id;
+    const name = input(c.name, { maxLength:64, required:true });
     const topic = el('textarea');
     topic.maxLength = 120;
     topic.rows = 2;
     topic.value = c.topic || '';
-    openDialog({ title: 'Topic · ' + (c.kind === 'voice' ? c.name : '#' + c.name), opener, body: [field('Topic', topic, 'Shown in the channel header. Up to 120 characters; leave empty to clear.')],
-      actions: [{ label: 'Cancel', kind: 'cancel' }, { label: 'Save topic', kind: 'primary', key: 'topic', run: async () => {
-        await host('set_channel_topic', { channel_id: c.channel_id, topic: topic.value.trim() || null });
-        ctx.status(topic.value.trim() ? 'Topic saved.' : 'Topic cleared.');
-        ctx.refresh();
-      } }] });
-  }
-  function changeIcon(c, opener) {
     const file = el('input');
     file.type = 'file';
     file.accept = 'image/png,image/jpeg,image/webp';
@@ -1819,28 +1860,69 @@ export function createManagement(ctx) {
     preview.append(ctx.badge('channel', c));
     const state = el('small', c.icon_hash ? 'Custom icon' : 'Using the default icon', 'mgmt-hint');
     state.setAttribute('role', 'status');
-    let picked = null;
+    let picked = null, encoding = false;
+    let savedName = c.name, savedTopic = c.topic || '';
     const choose = button('Choose image…', 'btn', () => file.click(), 'image');
+    const reset = button('Use default', 'btn', () => {
+      picked = '';
+      file.value = '';
+      state.textContent = 'Default icon selected';
+    });
+    const row = el('div', '', 'mgmt-icon-row');
+    row.append(preview, choose, file, reset);
+    const save = async api => {
+      if (encoding) { api.error('Wait for the image to load.'); return false; }
+      const nextName = name.value.trim(), nextTopic = topic.value.trim();
+      if (!nextName) { api.error('Enter a channel name.'); name.focus(); return false; }
+      if (!manage() || !channelById(id)) { api.error('This channel can’t be edited now.'); return false; }
+      // The server saves one field at a time. On partial failure retain the
+      // draft and retry only the fields that did not finish.
+      name.readOnly = topic.readOnly = choose.disabled = reset.disabled = true;
+      try {
+        if (nextName !== savedName) {
+          await host('rename_channel', { channel_id:id, name:nextName });
+          savedName = nextName;
+        }
+        if (nextTopic !== savedTopic) {
+          await host('set_channel_topic', { channel_id:id, topic:nextTopic || null });
+          savedTopic = nextTopic;
+        }
+        if (picked !== null) {
+          await host('set_channel_icon', { channel_id:id, rgba:picked });
+          picked = null;
+        }
+        ctx.announce('Channel saved.');
+      } finally {
+        name.readOnly = topic.readOnly = choose.disabled = reset.disabled = false;
+        ctx.refresh();
+      }
+    };
+    const dlg = openDialog({ title:'Edit ' + (c.kind === 'voice' ? c.name : '#' + c.name), opener,
+      body:[field('Name', name), field('Topic', topic), row, state],
+      actions:[{ label:'Cancel', kind:'cancel' }, { label:'Permissions…', key:'permissions', run: api => {
+        if (encoding || name.value !== savedName || topic.value !== savedTopic || picked !== null) {
+          api.error('Save your changes before editing permissions.');
+          return false;
+        }
+        api.close();
+        permissions(opener);
+        return false;
+      } }, { label:'Save', kind:'primary', key:'save-channel', run:save }],
+      focus:() => { name.select(); return name; } });
     file.onchange = async () => {
       const f = file.files[0];
       if (!f) return;
-      try { picked = await ctx.encodePicture(f); state.textContent = 'Selected · ' + (f.name || 'image'); dlg.error(''); }
-      catch (e) { picked = null; dlg.error(e.message); }
+      encoding = choose.disabled = reset.disabled = true;
+      try {
+        picked = await ctx.encodePicture(f);
+        state.textContent = 'Selected · ' + (f.name || 'image');
+        dlg.error('');
+      } catch (e) {
+        picked = null;
+        state.textContent = 'Icon unchanged';
+        dlg.error(e.message);
+      } finally { encoding = choose.disabled = reset.disabled = false; }
     };
-    const row = el('div', '', 'mgmt-icon-row');
-    row.append(preview, choose, file);
-    const dlg = openDialog({ title: 'Icon · ' + (c.kind === 'voice' ? c.name : '#' + c.name), opener, body: [row, state],
-      actions: [{ label: 'Cancel', kind: 'cancel' },
-        { label: 'Use default', key: 'icon-default', kind: 'secondary', disabled: c.icon_hash ? null : 'It already uses the default icon.', run: async () => {
-          await host('set_channel_icon', { channel_id: c.channel_id, rgba: '' });
-          ctx.status('Default icon restored.'); ctx.refresh();
-        } },
-        { label: 'Save icon', kind: 'primary', key: 'icon-save', run: async (api) => {
-          if (!picked) { api.error('Choose an image first.'); return false; }
-          await host('set_channel_icon', { channel_id: c.channel_id, rgba: picked });
-          ctx.status('Channel icon saved.'); ctx.refresh();
-        } }],
-      focus: () => choose });
   }
   async function deleteChannel(c, opener) {
     let first;
@@ -1934,7 +2016,7 @@ export function createManagement(ctx) {
         const v = name.value.trim();
         if (!v) throw Error('invalid_input:name');
         if (v !== s.name) await host('rename_section', { section_id: s.section_id, name: v });
-        ctx.status('Section renamed to ' + v + '.');
+        ctx.announce('Section renamed to ' + v + '.');
         ctx.refresh();
       } }], focus: () => { name.select(); return name; } });
   }
@@ -1975,9 +2057,12 @@ export function createManagement(ctx) {
     const list = [...(ctx.sections() || [])].sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
     const at = list.findIndex((x) => x.section_id === s.section_id);
     if (!block) {
+      e.push({ symbol: 'plus', label: 'Create section', key: 'create-section', popup: 'dialog', run: from => createSection(from) });
       e.push({ symbol: 'edit', label: 'Rename', key: 'rename-section', popup: 'dialog', run: (from) => renameSection(s, from) });
-      e.push({ symbol: 'up', label: 'Move up', key: 'section-up', disabled: at <= 0 ? 'Already the first section.' : null, run: () => moveSection(s, -1) });
-      e.push({ symbol: 'down', label: 'Move down', key: 'section-down', disabled: at >= list.length - 1 ? 'Already the last section.' : null, run: () => moveSection(s, 1) });
+      e.push({ symbol: 'up', label: 'Move', key: 'move', popup: 'menu', run: from => ctx.openMenu(from, null, 'Move ' + s.name, [
+        { symbol: 'up', label: 'Move up', key: 'section-up', disabled: at <= 0 ? 'Already the first section.' : null, run: () => moveSection(s, -1) },
+        { symbol: 'down', label: 'Move down', key: 'section-down', disabled: at >= list.length - 1 ? 'Already the last section.' : null, run: () => moveSection(s, 1) },
+      ]) });
     }
     e.push({ symbol: 'shield', label: 'Permissions', key: 'permissions', popup: 'dialog', run: (from) => openOverrides({ kind: 'section', id: s.section_id, opener: from }) });
     if (!block) e.push('sep', { symbol: 'trash', label: 'Delete section', key: 'delete-section', popup: 'dialog', danger: true, run: (from) => deleteSection(s, from) });
@@ -2074,7 +2159,7 @@ export function createManagement(ctx) {
   }
   // The foot of the channel list: Create section.
   function listFooter() {
-    if (!manage()) return null;
+    if (!manage() || ctx.sections().length > 1) return null;
     const b = button('Create section', 'channels-create-section', (e) => createSection(e.currentTarget), 'plus');
     b.dataset.ctl = 'channels:create-section';
     b.setAttribute('aria-haspopup', 'dialog');

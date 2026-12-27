@@ -193,6 +193,7 @@ enum CaptureFailure: Error, Equatable, Sendable {
 
 enum CaptureEvent: Equatable, Sendable {
     case sourceSelected(CaptureSource)
+    case pendingSourceLost(UUID)
     case pickerCancelled(CapturePickerPurpose)
     case pickerFailed(CapturePickerPurpose, CaptureFailure)
     case audioAppSelected(CaptureAudioApp)

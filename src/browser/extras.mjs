@@ -4,6 +4,7 @@
 // - GIF library (favorites, server-shared GIFs, URL paste, file upload)
 // - WebCodecs Opus soundboard encoder (no duration limit) & soundboard popover
 
+import { isMacApp } from './mac-settings.mjs';
 import { parseMarkdown, renderBlocks, visibleLinks, mentions } from './chat.mjs';
 
 const GIF_FAVORITES_KEY = 'noise.web.gifs.v1';
@@ -33,9 +34,9 @@ export function removeSurface(...els) {
 // A yes-or-no question that does not block the page. `window.confirm`
 // stops the page's script while it is open, and with it the Windows app's
 // liveness check (rc.3 F-04), so Noise asks in a modal <dialog> instead (the
-// delete question's look). Resolves true when the person picks `action`,
+// delete question's look). `title` is the question. Resolves true when the person picks `action`,
 // false on Cancel or Esc; focus returns to where it was.
-export function askConfirm({ title, lead = '', action = 'OK', danger = false } = {}) {
+export function askConfirm({ title, lead = '', action, danger = false } = {}) {
   return new Promise((resolve) => {
     const opener = document.activeElement;
     const id = 'ask-' + Math.random().toString(36).slice(2);
@@ -57,7 +58,7 @@ export function askConfirm({ title, lead = '', action = 'OK', danger = false } =
     cancel.textContent = 'Cancel';
     const ok = document.createElement('button');
     ok.type = 'button';
-    ok.className = 'ask-ok' + (danger ? ' is-danger' : '');
+    ok.className = 'ask-ok ' + (danger ? 'is-danger' : 'btn-accent');
     ok.textContent = action;
     actions.append(cancel, ok);
     dialog.append(heading, text, actions);
@@ -78,7 +79,7 @@ export function askConfirm({ title, lead = '', action = 'OK', danger = false } =
     dialog.addEventListener('close', () => finish(false), { once: true });
     document.body.append(dialog);
     dialog.showModal();
-    (danger ? cancel : ok).focus();
+    cancel.focus(); // design: confirm
   });
 }
 // themes.js is a classic script: it asks through this.
@@ -92,7 +93,7 @@ export const cueGroups = {
     join: 'You join voice', leave: 'You leave voice', move: 'You are moved',
     lost: 'Connection lost', restored: 'Reconnected',
     mute: 'Mute', unmute: 'Unmute', deafen: 'Deafen', undeafen: 'Undeafen',
-    press: 'Push to talk on', release: 'Push to talk off',
+    press: 'Push-to-talk on', release: 'Push-to-talk off',
   },
   interactionSounds: {
     live: 'Someone starts streaming', ended: 'Someone stops streaming',
@@ -212,6 +213,27 @@ export function cueTones(kind, style = 'clear') {
         partials: [[2, .22, .8]] });
 }
 
+// Firefox, Safari and the Mac app route only an audio element, not an audio
+// context: there a sound for a chosen output goes through one. It plays only
+// while the sound does.
+let chimeOut = null;
+async function chimeDestination(outputId, seconds) {
+  if (!outputId || chimeCtx.setSinkId || !globalThis.HTMLMediaElement?.prototype.setSinkId) return chimeCtx.destination;
+  try {
+    if (chimeOut?.ctx !== chimeCtx) {
+      const node = chimeCtx.createMediaStreamDestination(), audio = new Audio();
+      audio.srcObject = node.stream;
+      chimeOut = { ctx: chimeCtx, node, audio, id: '' };
+    }
+    const { audio, node } = chimeOut;
+    if (chimeOut.id !== outputId) { await audio.setSinkId(outputId); chimeOut.id = outputId; }
+    if (audio.paused) await audio.play();
+    clearTimeout(chimeOut.timer);
+    chimeOut.timer = setTimeout(() => audio.pause(), seconds * 1000 + 500);
+    return node;
+  } catch { return chimeCtx.destination; }
+}
+
 // `outputId`: the speaker the call uses (an empty one is the default).
 let cueGeneration = 0;
 export async function playChime(kind, enabled = true, outputId = '', volume = 100, style = 'clear') {
@@ -232,9 +254,10 @@ export async function playChime(kind, enabled = true, outputId = '', volume = 10
       await chimeCtx.resume();
       if (generation !== cueGeneration || performance.now() - requested > 250) return;
     }
-    const now = chimeCtx.currentTime;
     const tones = cueTones(kind, style);
     if (!tones) return;
+    const out = await chimeDestination(outputId, Math.max(...tones.map((n) => n.t + n.d)));
+    const now = chimeCtx.currentTime;
     const level = Math.min(1, volume / 100);
     // One oscillator per note, and one per overtone. Overtones set their
     // pitch as a value: only a note's own pitch is scheduled.
@@ -248,7 +271,7 @@ export async function playChime(kind, enabled = true, outputId = '', volume = 10
       gain.gain.linearRampToValueAtTime(g, now + t + 0.008);
       gain.gain.exponentialRampToValueAtTime(g * hold, now + t + d * .38);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + t + d);
-      osc.connect(gain).connect(chimeCtx.destination);
+      osc.connect(gain).connect(out);
       osc.start(now + t);
       osc.stop(now + t + d + 0.02);
     };
@@ -559,10 +582,13 @@ function bytesToBase64(bytes) {
   return btoa(out);
 }
 
+// Why this device cannot prepare a clip, or '' when it can.
+export const clipUploadBlock = () => typeof globalThis.AudioEncoder === 'function' && typeof globalThis.AudioData === 'function' ? ''
+  : isMacApp() ? 'Adding sounds needs macOS 26 or later on this Mac.'
+    : 'This browser can’t add sounds. Use a current version of Chrome, Edge, Firefox or Safari on a computer.';
+
 export async function encodeAudioFileToOpus(file, onProgress = () => {}) {
-  if (typeof globalThis.AudioEncoder !== 'function' || typeof globalThis.AudioData !== 'function') {
-    throw Error('WebCodecs AudioEncoder is required to upload soundboard clips in this browser. Try Chrome, Edge, or the Windows desktop app.');
-  }
+  if (clipUploadBlock()) throw Error(clipUploadBlock());
   const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
   if (!Ctx) throw Error('Web Audio API is unavailable.');
   onProgress('Decoding audio…');

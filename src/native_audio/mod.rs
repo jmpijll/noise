@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "opus-audio")]
+use crate::share_bridge::PauseGate;
+
 pub mod endpoint;
 mod loopback;
 
@@ -261,6 +264,34 @@ pub async fn publish_game_live(
     bound: Option<tokio::sync::oneshot::Sender<()>>,
     feeds: mpsc::Receiver<Feed>,
 ) -> Result<u64> {
+    publish_game_live_gated(
+        login,
+        channel,
+        track,
+        video,
+        first,
+        stop,
+        bound,
+        feeds,
+        PauseGate::default(),
+    )
+    .await
+}
+
+/// [`publish_game_live`] with the same submission gate as the video track.
+#[cfg(feature = "opus-audio")]
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_game_live_gated(
+    login: &crate::client::Login,
+    channel: i64,
+    track: u8,
+    video: crate::client::playback::Publication,
+    first: Feed,
+    stop: impl Future<Output = ()>,
+    bound: Option<tokio::sync::oneshot::Sender<()>>,
+    feeds: mpsc::Receiver<Feed>,
+    gate: PauseGate,
+) -> Result<u64> {
     tokio::pin!(stop);
     let Some(sender) = open_game_with_retry(stop.as_mut(), || {
         crate::client::audio::Publisher::open_game(login, channel, track, video)
@@ -269,7 +300,7 @@ pub async fn publish_game_live(
     else {
         return Ok(0);
     };
-    drive_game_lane(sender, first, stop, bound, feeds, Capture::open_until).await
+    drive_game_lane(sender, first, stop, bound, feeds, Capture::open_until, gate).await
 }
 
 /// The lane a game-audio binding sends on: the published audio track
@@ -277,7 +308,7 @@ pub async fn publish_game_live(
 #[cfg(feature = "opus-audio")]
 trait GameLane: Send + 'static {
     fn game_active(&self) -> Result<bool>;
-    fn send(&mut self, first_sample: u64, pcm: &[i16]) -> Result<()>;
+    fn send(&mut self, first_sample: u64, pcm: &[i16], gate: &PauseGate, epoch: u64) -> Result<()>;
 }
 
 #[cfg(feature = "opus-audio")]
@@ -286,8 +317,8 @@ impl GameLane for crate::client::audio::Publisher {
         crate::client::audio::Publisher::game_active(self)
     }
 
-    fn send(&mut self, first_sample: u64, pcm: &[i16]) -> Result<()> {
-        crate::client::audio::Publisher::send(self, first_sample, pcm)
+    fn send(&mut self, first_sample: u64, pcm: &[i16], gate: &PauseGate, epoch: u64) -> Result<()> {
+        self.send_gated(first_sample, pcm, Some((gate, epoch)))
     }
 }
 
@@ -330,6 +361,7 @@ async fn drive_game_lane<L, C, O>(
     mut bound: Option<tokio::sync::oneshot::Sender<()>>,
     feeds: mpsc::Receiver<Feed<C>>,
     open_source: O,
+    gate: PauseGate,
 ) -> Result<u64>
 where
     L: GameLane,
@@ -342,6 +374,7 @@ where
     let (active, cancelled) = mpsc::channel::<()>();
     let mut worker = tokio::task::spawn_blocking(move || {
         let active = || matches!(cancelled.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let is_paused = || gate.is_paused();
         if !active() || !lane.game_active()? {
             return Ok(0);
         }
@@ -359,6 +392,7 @@ where
         let mut dropped = 0;
         let mut stamps = Restamp::default();
         let mut pending = None;
+        let mut was_paused = is_paused();
         while active() && lane.game_active()? {
             while let Some(feed) = pending.take().or_else(|| feeds.try_recv().ok()) {
                 if let Some(old) = capture.take() {
@@ -369,9 +403,13 @@ where
                 stamps.rebase();
             }
             let Some(current) = capture.as_mut() else {
+                if is_paused() {
+                    was_paused = true;
+                }
                 thread::sleep(Duration::from_millis(10));
                 continue;
             };
+            let epoch = gate.epoch();
             let read = current.recv_timeout(Duration::from_millis(20));
             // A switch can land during the blocking read. Neither the old
             // samples nor an exit error belongs to the new source.
@@ -379,9 +417,22 @@ where
             if pending.is_some() {
                 continue;
             }
+            // A whole pause/resume can fit inside a single blocking read.
+            if !gate.allows(epoch) {
+                was_paused = true;
+                let _ = read;
+                continue;
+            }
+            if was_paused {
+                stamps.rebase();
+                was_paused = false;
+            }
             if let Some(pcm) = read?
                 && active()
-                && let Err(error) = lane.send(stamps.stamp(pcm.first_frame, Instant::now()), &pcm.samples)
+                && gate.allows(epoch)
+                && let Err(error) = lane.send(
+                    stamps.stamp(pcm.first_frame, Instant::now()), &pcm.samples, &gate, epoch,
+                )
             {
                 if !lane.game_active()? {
                     break;
@@ -591,7 +642,7 @@ mod tests {
             Ok(true)
         }
 
-        fn send(&mut self, _: u64, _: &[i16]) -> Result<()> {
+        fn send(&mut self, _: u64, _: &[i16], _: &PauseGate, _: u64) -> Result<()> {
             Ok(())
         }
     }
@@ -683,6 +734,7 @@ mod tests {
                 None,
                 feeds,
                 gated_open(opening.clone(), gate),
+                PauseGate::default(),
             ));
             let started = tokio::time::timeout(CLEANUP, async {
                 tokio::select! {
@@ -723,7 +775,7 @@ mod tests {
             fn game_active(&self) -> Result<bool> {
                 Ok(!self.1)
             }
-            fn send(&mut self, stamp: u64, pcm: &[i16]) -> Result<()> {
+            fn send(&mut self, stamp: u64, pcm: &[i16], _: &PauseGate, _: u64) -> Result<()> {
                 self.0.send((stamp, pcm[0]))?;
                 self.1 = pcm[0] == 3;
                 Ok(())
@@ -768,11 +820,105 @@ mod tests {
                 None,
                 feeds,
                 |_, _| unreachable!(),
+                PauseGate::default(),
             ).await.unwrap();
             let frames: Vec<_> = received.into_iter().collect();
             assert_eq!(frames.iter().map(|(_, sample)| *sample).collect::<Vec<_>>(), [1, 3]);
             assert!(frames[1].0 >= FRAMES_PER_PACKET as u64);
         }
+    }
+
+    /// N1b B1: the shared pause gate blocks `lane.send` both when set
+    /// before startup/announcement and when a source switch installs a new
+    /// capture while paused. Fails without the `lane.send` gate.
+    #[cfg(feature = "opus-audio")]
+    #[tokio::test]
+    async fn pause_gate_blocks_audio_on_startup_and_mid_switch_until_resumed() {
+        struct CountingLane {
+            sent: Arc<std::sync::Mutex<Vec<(u64, i16)>>>,
+            paused_at_send: Arc<AtomicBool>,
+        }
+        impl GameLane for CountingLane {
+            fn game_active(&self) -> Result<bool> {
+                Ok(true)
+            }
+            fn send(&mut self, first_sample: u64, pcm: &[i16], gate: &PauseGate, epoch: u64) -> Result<()> {
+                if !gate.allows(epoch) {
+                    self.paused_at_send.store(true, Ordering::SeqCst);
+                }
+                self.sent.lock().unwrap().push((first_sample, pcm[0]));
+                Ok(())
+            }
+        }
+        struct StreamSrc {
+            tag: i16,
+            frame: u64,
+        }
+        impl PcmSource for StreamSrc {
+            fn recv_timeout(&mut self, _: Duration) -> Result<Option<PcmFrame>> {
+                let f = self.frame;
+                self.frame += FRAMES_PER_PACKET as u64;
+                thread::sleep(Duration::from_millis(5));
+                Ok(Some(PcmFrame {
+                    samples: [self.tag; FRAMES_PER_PACKET * CHANNELS],
+                    first_frame: f,
+                    qpc_100ns: None,
+                    discontinuity: false,
+                }))
+            }
+            fn dropped_packets(&self) -> u64 {
+                0
+            }
+            fn stop(self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        // Case 1: Paused before audio binds/starts with Feed::Open -> zero packets sent.
+        let gate = PauseGate::new(true);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paused_at_send = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel::<()>();
+        let (feeds_tx, feeds_rx) = mpsc::channel();
+        let lane = CountingLane {
+            sent: sent.clone(),
+            paused_at_send: paused_at_send.clone(),
+        };
+        let handle = tokio::spawn(drive_game_lane(
+            lane,
+            Feed::Open(Source::ProcessTree(1)),
+            async move { let _ = stop_rx.await; },
+            Some(bound_tx),
+            feeds_rx,
+            |_, _| Ok(StreamSrc { tag: 10, frame: 0 }),
+            gate.clone(),
+        ));
+        bound_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "zero audio packets may leave while paused before announcement"
+        );
+
+        // Case 2: Source switch installs a new Capture while paused -> still zero packets.
+        feeds_tx.send(Feed::Capture(StreamSrc { tag: 20, frame: 0 })).unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "a source switch installed while paused must not send any packet"
+        );
+
+        // Unpause -> packets from the new source flow cleanly.
+        assert!(gate.request(1, false));
+        assert!(gate.resume(1));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = stop_tx.send(());
+        handle.await.unwrap().unwrap();
+        assert!(!paused_at_send.load(Ordering::SeqCst));
+        let captured = sent.lock().unwrap();
+        assert!(!captured.is_empty(), "audio resumes once gate clears");
+        assert!(captured.iter().all(|(_, tag)| *tag == 20));
     }
 
     #[test]

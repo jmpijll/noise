@@ -76,6 +76,11 @@ struct PublisherQueue {
     private var pcm: [Data] = []
     private var audioBytes = 0
     private var awaitingKeyframe = true
+    private var switchingSource = false
+    private var retireAudio = false
+    // Per helper, distinct from the relay publication and capture stream IDs.
+    private(set) var source: UInt64 = 0
+    private(set) var capture: UInt64?
     private var unsupported = false
 
     init(config: [String: Any]) throws {
@@ -125,7 +130,7 @@ struct PublisherQueue {
             guard Self.supports(width: width, height: height) else {
                 awaitingKeyframe = true
                 keyframeNeeded = nil
-                if !unsupported { notice = "This picture size cannot be shared." }
+                if !unsupported { notice = "Can’t share this picture size." }
                 unsupported = true
                 return
             }
@@ -150,7 +155,7 @@ struct PublisherQueue {
     }
 
     mutating func audio(data: Data) {
-        guard accepting, audioEnabled, !data.isEmpty,
+        guard accepting, audioEnabled, !switchingSource, !data.isEmpty,
               data.count.isMultiple(of: 8), data.count <= Self.maxAudioPacketBytes
         else { return }
         pcm.append(data)
@@ -160,8 +165,31 @@ struct PublisherQueue {
         }
     }
 
+    /// Flush both queues and reset the helper's GOP and PCM buffers on the
+    /// existing publication. Sound cannot overtake the new source's first IDR.
+    mutating func switchSource() {
+        pause()
+        switchingSource = true
+        // PAUSE clears partial PCM but an old worker can still own complete
+        // packets. Retire it before RESUME and reuse the same reserved lane.
+        if hasAudioTrack && (audioEnabled || audioPending) {
+            retireAudio = true
+            audioPending = audioEnabled
+        }
+        resume()
+    }
+
+    mutating func confirmedKeyframe(source: UInt64) {
+        if canWrite(source) { switchingSource = false }
+    }
+
+    /// Check again after taking a packet out of the queue, before writing its header.
+    func canWrite(_ selected: UInt64) -> Bool { accepting && source == selected }
+
     mutating func pause() {
-        guard !paused else { return }
+        guard !paused, !stopping else { return }
+        source += 1
+        capture = nil
         paused = true
         if !sentPaused { pausePending = true }
         clearVideo()
@@ -171,7 +199,10 @@ struct PublisherQueue {
     }
 
     /// The helper asks for the key frame once it has read RESUME.
-    mutating func resume() { paused = false }
+    mutating func resume(capture: UInt64? = nil) {
+        self.capture = capture
+        paused = false
+    }
 
     mutating func setAudio(_ enabled: Bool) {
         guard hasAudioTrack else { return }
@@ -198,6 +229,8 @@ struct PublisherQueue {
     }
 
     mutating func stop() {
+        guard !stopping else { return }
+        source += 1
         stopping = true
         clearVideo()
         clearAudio()
@@ -228,6 +261,10 @@ struct PublisherQueue {
             sentPaused = true
             return .write(head: Self.packet(0x03), body: nil)
         }
+        if retireAudio {
+            retireAudio = false
+            return .write(head: Self.packet(0x07, [0]), body: nil)
+        }
         if sentPaused, !paused {
             sentPaused = false
             return .write(head: Self.packet(0x04), body: nil)
@@ -244,7 +281,7 @@ struct PublisherQueue {
         if !pcm.isEmpty {
             let data = pcm.removeFirst()
             audioBytes -= data.count
-            return .write(head: Self.header(0x02, length: data.count), body: data)
+            return .write(head: mediaHeader(0x02, length: data.count), body: data)
         }
         return nextFrame(now: now)
     }
@@ -265,7 +302,7 @@ struct PublisherQueue {
         }
         frames.removeFirst()
         frameBytes -= frame.data.count
-        var head = Self.header(0x01, length: 5 + frame.data.count)
+        var head = mediaHeader(0x01, length: 5 + frame.data.count)
         head.append(frame.isKeyframe ? 1 : 0)
         head.append(contentsOf: Self.be32(frame.rtpTime))
         return .write(head: head, body: frame.data)
@@ -298,6 +335,12 @@ struct PublisherQueue {
     /// 90 kHz clock, wrapping at 32 bits. Split to avoid overflow.
     static func rtpTime(_ microseconds: Int64) -> UInt32 {
         UInt32(truncatingIfNeeded: microseconds / 100 * 9 + microseconds % 100 * 9 / 100)
+    }
+
+    private func mediaHeader(_ type: UInt8, length: Int) -> Data {
+        var head = Self.header(type, length: length + 8)
+        withUnsafeBytes(of: source.bigEndian) { head.append(contentsOf: $0) }
+        return head
     }
 
     private static func packet(_ type: UInt8, _ payload: [UInt8] = []) -> Data {

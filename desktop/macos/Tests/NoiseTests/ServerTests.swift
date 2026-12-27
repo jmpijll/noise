@@ -4,6 +4,25 @@ import XCTest
 final class ServerTests: XCTestCase {
     private func origin(_ text: String) -> ServerOrigin { ServerAddress(text)!.origin }
 
+    func testSavedNameIsBoundToOneOriginAndSingleLine() {
+        var disk: Data?
+        let store = ServerStore(read: { disk }, write: { disk = $0 })
+        let a = origin("afterhours.example"), b = origin("lan.example")
+        XCTAssertTrue(store.add(a))
+        XCTAssertTrue(store.add(b))
+        store.setName(" \nAfter\u{202e}Hours ", for: a)
+        store.setName(String(repeating: "x", count: 200), for: b)
+        store.setName("A" + String(repeating: "\u{301}", count: 600), for: a)
+        let reloaded = ServerStore(read: { disk }, write: { _ in })
+        XCTAssertEqual(reloaded.displayName(a), "After Hours")
+        XCTAssertEqual(reloaded.displayName(b).count, 80)
+        reloaded.setName("\n", for: a)
+        XCTAssertEqual(reloaded.displayName(a), a.host)
+        reloaded.remove(b)
+        reloaded.setName("LAN Club", for: b)
+        XCTAssertNil(reloaded.server(b.key))
+    }
+
     func testAddresses() {
         XCTAssertEqual(ServerAddress(" Noise.Example.org ")?.origin.key, "https://noise.example.org")
         XCTAssertEqual(ServerAddress("https://a.example:443/client/")?.origin.key, "https://a.example")
@@ -22,6 +41,51 @@ final class ServerTests: XCTestCase {
         let address = ServerAddress("https://a.example/#" + invite)
         XCTAssertEqual(address?.page.absoluteString, "https://a.example/client/#" + invite)
         XCTAssertEqual(address?.origin.key, "https://a.example")
+        XCTAssertEqual(address?.invite, invite)
+        XCTAssertNil(address?.clientLink)
+    }
+
+    func testVoiceRoomInvitesAndClientLinks() {
+        let base = String(repeating: "a", count: 64) + "." + String(repeating: "B", count: 43)
+        for room in ["1", "42", "9007199254740991"] {
+            let voiceInvite = base + "~" + room
+            let address = ServerAddress("https://a.example/client/#" + voiceInvite)
+            XCTAssertEqual(address?.invite, voiceInvite)
+            XCTAssertEqual(address?.page.absoluteString, "https://a.example/client/#" + voiceInvite)
+            XCTAssertEqual(address?.origin.key, "https://a.example")
+        }
+        for badRoom in ["", "0", "01", "12345678901234567", "abc", "1~2", "%31"] {
+            XCTAssertNil(ServerAddress("https://a.example/client/#" + base + "~" + badRoom), badRoom)
+        }
+
+        let pin = String(repeating: "a", count: 64)
+        let digest = String(repeating: "f", count: 64)
+        let validLinks = [
+            "c=12",
+            "m=12.345",
+            "m=12.345.100",
+            "dms",
+            "dm-home=\(pin).42.\(digest)",
+        ]
+        for link in validLinks {
+            XCTAssertNil(ServerAddress("https://a.example/client/#" + link), "requires saved server: \(link)")
+            let address = ServerAddress("https://a.example/client/#" + link, allowClientLink: true)
+            XCTAssertNil(address?.invite)
+            XCTAssertEqual(address?.clientLink, link)
+            XCTAssertEqual(address?.page.absoluteString, "https://a.example/client/#" + link)
+        }
+        let badLinks = [
+            "c=", "c=abc", "c=12345678901234567",
+            "m=12", "m=12.34.56.78", "m=12.abc",
+            "dms=1", "dms/",
+            "dm-home=\(pin.uppercased()).42.\(digest)",
+            "dm-home=\(pin).1234567890123456.\(digest)",
+            "dm-home=short.42.\(digest)",
+            "c=%31",
+        ]
+        for bad in badLinks {
+            XCTAssertNil(ServerAddress("https://a.example/client/#" + bad, allowClientLink: true), bad)
+        }
     }
 
     func testSecurityOriginSpelling() {
@@ -50,6 +114,27 @@ final class ServerTests: XCTestCase {
         XCTAssertFalse(store.servers[0].needsSignIn(at: Date()))
         store.remove(a)
         XCTAssertNil(store.last)
+    }
+
+    func testAddingAServerAgainIsANewRegistration() throws {
+        var disk: Data?
+        let store = ServerStore(read: { disk }, write: { disk = $0 })
+        let a = origin("a.example"), b = origin("b.example")
+        XCTAssertNil(store.registration(a))
+        _ = store.add(a)
+        _ = store.add(b)
+        let first = try XCTUnwrap(store.registration(a))
+        XCTAssertNotEqual(store.registration(b), first)
+        _ = store.add(a)
+        XCTAssertEqual(store.registration(a), first, "it was never removed")
+        store.remove(a)
+        XCTAssertNil(store.registration(a))
+        _ = store.add(a)
+        XCTAssertNotNil(store.registration(a))
+        XCTAssertNotEqual(store.registration(a), first)
+        let again = ServerStore(read: { disk }, write: { _ in })
+        XCTAssertNotNil(again.registration(a))
+        XCTAssertNotEqual(again.registration(a), again.registration(b))
     }
 
     func testALaunchOnlySignInLeavesTheKeptLock() {
@@ -99,5 +184,14 @@ final class ServerTests: XCTestCase {
         XCTAssertEqual(pages.show(all[5]) { $0 == all[1] }, [all[2]])
         XCTAssertEqual(pages.show(all[6]) { _ in true }, [], "nothing idle to close")
         XCTAssertEqual(pages.shown, all[6])
+    }
+
+    func testStoreSanitizesUntrustedServerNames() {
+        let raw = Data("{\"servers\":[{\"origin\":\"https://a.example\",\"name\":\"Bad\\u0007\\n\\u202EName\",\"locked\":false}]}".utf8)
+        let store = ServerStore(read: { raw }, write: { _ in })
+        XCTAssertEqual(store.displayName(origin("a.example")), "Bad   Name")
+        let blank = Data("{\"servers\":[{\"origin\":\"https://a.example\",\"name\":\"\\n\\t\",\"locked\":false}]}".utf8)
+        let fallback = ServerStore(read: { blank }, write: { _ in })
+        XCTAssertEqual(fallback.displayName(origin("a.example")), "a.example")
     }
 }

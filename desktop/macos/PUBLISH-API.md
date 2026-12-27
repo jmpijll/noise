@@ -15,7 +15,7 @@ cargo build --features opus-audio --bin noise-mac-publish
 - **Environment:**
   - `NOISE_DESKTOP_HELPER_ORIGIN`: set to `local` when the active Noise server is on loopback, or `remote` for non-loopback hosts (enforces DNS target safety before connecting).
   - `NOISE_NATIVE_TRANSPORT`: optional `udp` (default) or `tcp` override.
-- **Stderr:** diagnostic text only (never secrets). Parent must drain or discard stderr so it never blocks.
+- **Descriptor 2 on macOS** carries the read end of a dedicated revocation pipe. The helper duplicates it and redirects diagnostics to `/dev/null` before connecting. The app and helper ship together and require matching pipe versions.
 - **EOF / parent exit:** closing stdin (including parent crash) immediately shuts down audio/video QUIC connections, emits `ended`, and exits.
 
 ## Stdin protocol
@@ -79,8 +79,8 @@ Every packet after the config line's `\n` uses a 5-byte header:
 
 | Type | Name | Length | Payload layout | Behavior |
 | --- | --- | --- | --- | --- |
-| `0x01` | `VIDEO_FRAME` | `6..=2_097_149` | `[flags: u8][rtp_time_90khz: u32 BE][annex_b_au: 1..=2_097_144 B]` | `flags` bit `0x01` = keyframe (bits `1..7` must be `0`). H.264 keyframes must carry Annex B start-code-prefixed SPS + PPS + IDR NALUs; HEVC (`h265`) keyframes must carry Annex B start-code-prefixed VPS + SPS + PPS + IDR NALUs (no frame reordering / B-frames). Helper assigns monotonic mod-256 sequence numbers and sends on per-frame QUIC uni-streams tagged with the publication's codec. Dropped immediately when paused or awaiting a keyframe after resume/format change. |
-| `0x02` | `AUDIO_PCM` | `0..=384_000`, multiple of `8` | Interleaved stereo 48 kHz `f32` LE (`[L0, R0, L1, R1, ...]`, nominal `[-1.0, 1.0]`) | Non-finite values are clamped to `0`. Reframed internally to 10 ms (`480` stereo frames) and Opus-encoded (160 kbps fullband stereo) into QUIC datagrams on `audioTrack`. Silently dropped when paused or audio is not `"bound"`. |
+| `0x01` | `VIDEO_FRAME` | `14..=2_097_157` | `[source: u64 BE][flags: u8][rtp_time_90khz: u32 BE][annex_b_au: 1..=2_097_144 B]` | `flags` bit `0x01` = keyframe (bits `1..7` must be `0`). H.264 keyframes must carry Annex B start-code-prefixed SPS + PPS + IDR NALUs; HEVC (`h265`) keyframes must carry Annex B start-code-prefixed VPS + SPS + PPS + IDR NALUs (no frame reordering / B-frames). Helper assigns monotonic mod-256 sequence numbers and sends on per-frame QUIC uni-streams tagged with the publication's codec. Dropped immediately when paused or awaiting a keyframe after resume/format change. |
+| `0x02` | `AUDIO_PCM` | `8..=384_008`, multiple of `8` | `[source: u64 BE]` followed by interleaved stereo 48 kHz `f32` LE (`[L0, R0, L1, R1, ...]`, nominal `[-1.0, 1.0]`) | Non-finite values are clamped to `0`. Reframed internally to 10 ms (`480` stereo frames) and Opus-encoded (160 kbps fullband stereo) into QUIC datagrams on `audioTrack`. Silently dropped when paused or audio is not `"bound"`. |
 | `0x03` | `PAUSE` | `0` | — | Immediately stops sending video and audio, flushes queued frames and partial PCM, and keeps QUIC connections alive so viewers remain connected. Never re-sends a previous frame. (Parent updates server-side pause state separately.) |
 | `0x04` | `RESUME` | `0` | — | Resumes forwarding, rebases audio RTP clock on wall time, drops deltas until a fresh keyframe arrives, and emits `keyframe` (`reason: "resume"`). |
 | `0x05` | `VIDEO_FORMAT` | `6` | `[width: u16 BE][height: u16 BE][fps: u16 BE]` | Drains in-flight video sends, calls host `video_format` (keeping declared `fps` if host lacks `format_fps`), preserves a short contiguous staged keyframe+delta GOP if all frames remain fresh (otherwise discards it and emits `keyframe` with `reason: "format"`). If the host rejects the format update, emits fatal `error` (`scope: "format"`) and ends the share without sending frames at the unaccepted geometry. |
@@ -89,6 +89,12 @@ Every packet after the config line's `\n` uses a 5-byte header:
 | `0x08` | `STOP` | `0` | — | Graceful shutdown: closes audio and video connections, emits `ended` (`reason: "stop"`), exits `0`. |
 
 Protocol errors (unknown packet type, invalid length, invalid header flags/fields) emit a fatal `error` + `ended` (`reason: "protocol"`) and exit non-zero.
+
+### Source revocation
+
+The local source generation starts at zero for each helper and is independent of the relay publication ID. On a pause (including lock or hide), automatic handover or stop, Swift closes capture delivery, clears its queues and advances the generation. It writes one byte (`0x01`) per advance to the separate nonblocking pipe. A write failure closes that pipe and stops publication. Resume uses the new generation. Rapid changes may coalesce stdin controls without losing revocations.
+
+Swift rechecks each selected packet before writing its header. A packet already in progress finishes framing. The helper drains pending revocations before accepting media, on every poll of a video send, before submitting an Opus datagram and before counting a video confirmation. Only an exact generation match can pass. EOF on the revocation pipe blocks all media. Stop cancels outstanding sends. Bytes already accepted by QUIC cannot be recalled.
 
 ## Stdout JSONL protocol
 
@@ -111,6 +117,10 @@ Request that VideoToolbox force an immediate IDR keyframe (with SPS + PPS for H.
 ```
 
 `reason` values: `"viewer"` (relay keyframe request), `"delivery_drop"` (frame expired or QUIC send failed, rate-limited), `"viewer_recovery"` (steep viewer bitrate drop), `"resume"`, `"format"`.
+
+### `sourceKeyframe`
+
+The helper emits `{"event":"sourceKeyframe","sourceGeneration":1}` when QUIC confirms a keyframe for that source, including a keyframe staged during a format change. Swift consumes this event privately. After a handover, only a confirmation for the current live source releases sound. The cumulative `keyframesSent` counter remains a statistic.
 
 ### `status`
 

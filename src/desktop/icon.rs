@@ -53,12 +53,15 @@ impl TrayStatus {
             Voice::Idle => return pixels,
             Voice::Live => [12, 12, 45, 33, 30, 12, 30], // microphone
             Voice::Muted => [0, 33, 18, 12, 18, 33, 0], // cross
-            Voice::Deafened => [30, 33, 33, 51, 51, 51, 0], // headphones
+            // W163 / N05: orange with two vertical bars for deafened so it
+            // never collides with W54's plain headphones for Listen only.
+            Voice::Deafened => [0, 18, 18, 18, 18, 18, 0], // two vertical bars
         };
         dot(22, 22, 10, match self.voice {
             Voice::Live => [62, 207, 142, 255],
             Voice::Muted => [242, 95, 92, 255],
-            _ => [122, 167, 255, 255],
+            Voice::Deafened => [245, 158, 11, 255], // W163 orange
+            Voice::Idle => unreachable!(),
         });
         for (row, bits) in glyph.into_iter().enumerate() {
             for x in 0..12 {

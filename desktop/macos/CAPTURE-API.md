@@ -1,6 +1,6 @@
 # Mac capture engine
 
-`CaptureEngine` picks, captures and encodes one share. The coordinator owns the review window, audience, menus, wording and publishing. Implements W168–W173, W186–W191 and W193. macOS 14+, Swift 5 mode, internal to the `Noise` target.
+`CaptureEngine` picks, captures and encodes one share. The coordinator owns the review window, audience, menus, wording and publishing. Implements W168–W173, W186–W191, W193, W203 and W239. macOS 14+, Swift 5 mode, internal to the `Noise` target.
 
 Link `ScreenCaptureKit`, `VideoToolbox`, `CoreMedia`, `CoreVideo`, `CoreGraphics` and `AppKit`. All are auto-linked by `import`.
 
@@ -28,7 +28,8 @@ Create and call the engine on the main actor. These are safe from any thread: `h
 | `chooseSource() throws` | Opens the macOS picker at once. If a share is live it pauses first (W187). |
 | `cancelPicker()` | Abandons an open picker. |
 | `previewImage(for: source, maxPixels:) async throws -> CGImage` | One local still for the review window. Never send it. |
-| `goLive(sourceID, audio:, settings:) async throws` | Starts the reviewed source. Returns once video capture runs. Audio failure does not throw (W188). |
+| `requireVisible(sourceID) async throws` | Check that the selected source is still available before starting the helper. |
+| `goLive(sourceID, audio:, settings:) async throws` | Rechecks and starts the selected source. Returns once video capture runs. Audio failure does not throw (W188). |
 | `discardPendingSource()` | Drops a reviewed source. An original share stays paused. |
 | `pause()` | Pauses picture and stream audio. |
 | `resume() async throws` | Resumes the same source after checking it again. |
@@ -49,7 +50,8 @@ Create and call the engine on the main actor. These are safe from any thread: `h
 
 | Event | Meaning |
 | --- | --- |
-| `.sourceSelected(CaptureSource)` | Open review. Pass `source.id` to `goLive`. |
+| `.sourceSelected(CaptureSource)` | With `shareOnPick:true`, proceed directly to `goLive` with the picked ID. Otherwise await native review. |
+| `.pendingSourceLost(UUID)` | Invalidate that choice and any review. Fail an initial start or keep the old share paused. |
 | `.pickerCancelled(CapturePickerPurpose)` | `.source` or `.audioApp`. A paused original stays paused. |
 | `.pickerFailed(purpose, CaptureFailure)` | The picker could not open, or the choice could not be verified. |
 | `.audioAppSelected(CaptureAudioApp)` | Pass it to `goLive` or `changeAudio(.app(app))`. |
@@ -84,17 +86,25 @@ The HEVC probe checks three blank frames before publishing. The encoder reuses t
 - Never block in a media callback and never call `DispatchQueue.main.sync` from one. Copy to a queue and return. Calling `haltOutput` from a callback is allowed.
 - The helper may still hold bytes received before the pause. Drop that queue on `.paused` and `.ended`.
 
+## Following a game (W203)
+
+With existing Screen Recording access, sharing a recognised launcher can follow its game. Only League can also start in a match and return to a separate client. The live watcher uses window IDs, process identity and ancestry. Hidden windows count as pre-existing. A tie between processes, an unverified Java runtime or a Wine wrapper cannot win. Only a selected target causes a ScreenCaptureKit lookup. No bridge request starts a switch.
+
+The engine prepares picture and optional app audio with one window filter behind a closed gate. A fresh scan must confirm the same window and process before commit. The coordinator vetoes changes during user review and flushes the helper on the existing publication. The old audio worker is retired, and new PCM waits for a confirmed keyframe on the same publication. A failed picture or identity check keeps the current source and waits three seconds before retrying that target. Failed game sound leaves the verified picture running with audio off. No launcher sound carries over.
+
+The new window replaces the live pick, monitor and local title together. Resume checks that pick. A missing game window can be replaced inside the same process. Return waits two seconds after exit. Unknown process state counts as alive for up to 30 seconds. A confirmed window closure has a separate hard limit of three seconds for handover, including capture startup.
+
 ## Behaviour to know
 
 - Nothing leaves the engine before `goLive`. Nothing resumes except through `resume()`, `goLive` or `changeAudio`.
-- Closing the original window ends the share even while the picker or review is open. The pending choice is dropped too.
-- When a window leaves the screen, output is held at once. If a Space change explains it, the share continues after about half a second. Otherwise `.paused(.windowHidden)` follows. macOS does not say publicly whether a window was minimised, so an app that hides its window instead of closing it also pauses.
+- Closing the current window ends the share, including during review, subject to the live handover limit above.
+- With access, a minimised known game holds only picture until restored. Hiding the app still pauses. When another window leaves the screen, output is held at once. If a Space change explains it, the share continues after about half a second. Otherwise `.paused(.windowHidden)` follows. macOS does not say publicly whether a window was minimised, so an app that hides its window instead of closing it also pauses.
 - Presenter Overlay would add the camera, so it pauses the share with `.presenterOverlay`. Resume becomes available when macOS reports that it is off, and never starts by itself. Until then one local stream stays open to hear that report. Its pictures are discarded, and lock, sleep, a source change or stop closes it.
 - If that stream closes early, Resume can be offered while the overlay is still on. The next start then waits 0.75 seconds before sending anything. `resume()` and `goLive` throw `.presenterOverlay` if the overlay is on. Ask the user to turn it off and try again.
 - On macOS 14.0–15.1 the picker does not say which window was chosen. The engine matches its frame against the window list. If two windows match, the choice fails with `.sourceUnverified` and nothing is shared.
 - App audio covers every window and tab of that app.
 - When a relaunched app is offered, `changeAudio(.app(app))` needs screen recording access to find it again. Without access it throws `.audio(.screenRecordingAccessNeeded)`. Offer `chooseAudioApp()` instead.
-- A window minimised or hidden during review cannot go live. `goLive` throws `.sourceNotRestored` and starts no picture or sound. The choice stays valid: ask the user to restore the window, then call `goLive` again. A window in another Space still works if it was seen on screen after it was picked. `goLive` can take about half a second to decide.
+- A window minimised or hidden during review cannot go live. `goLive` throws `.sourceNotRestored` and starts no picture or sound. Legacy review can retry after restoration. Direct mode discards the choice and requires a new pick. A window in another Space still works if it was seen on screen after it was picked. `goLive` can take about half a second to decide.
 - Failures that happen while stream audio is muted send `.audioActive(.off)` without `.audioUnavailable`. If the app quits while muted, or its offer was retired by a mute, it is not offered again after unmuting.
 - `listAudioApps()` and the audio picker refuse Noise, its helpers and WebKit's shared processes.
 
@@ -103,7 +113,7 @@ The HEVC probe checks three blank frames before publishing. The encoder reuses t
 The engine has not run on macOS yet. Check these on both macOS 14 and 15.2 or later, on M1 and a newer chip:
 
 1. Lock with a moving and a still source. Record the viewer side and confirm that no lock screen picture arrives. Lock detection uses undocumented session keys.
-2. Minimise, hide with Command-H, close, and switch Space with a full-screen game. Only the Space change should stay live.
+2. Minimise a game and an ordinary window. Compare Command-H and switching Spaces. Follow a launcher into a match and back, checking viewer audio, mute, title, source revision and Resume after lock.
 3. Start a picker choice with screen recording access denied, then pause and resume it. The engine starts a new stream from the same choice.
 4. Window audio includes that app only. One-app audio survives a busy display share, and quitting the app keeps the picture.
 5. All Mac audio excludes Noise. Leave `noisePlaybackIsInProcess` false until a recording proves it.

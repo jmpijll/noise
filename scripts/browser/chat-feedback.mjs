@@ -195,8 +195,8 @@ try {
     !away.bar && away.opacity === 0 && over.opacity === 1 && over.inside && over.near, JSON.stringify({ away, over }));
   check('2. the controls are Download, Share and Close, each named with a tooltip',
     JSON.stringify(over.buttons) === JSON.stringify(['Download|Download', 'Share|Share', 'Close viewer|Close']), JSON.stringify(over.buttons));
-  // Share without a share sheet (headless): the message's link is copied, said by a toast.
-  await b.evaluate(`Object.defineProperty(navigator, 'share', { value: undefined, configurable: true }); ${q('#lightbox-share')}.click()`);
+  // A share sheet that takes no pictures: the message's link is copied, said by a toast.
+  await b.evaluate(`Object.defineProperty(navigator, 'share', { value: async () => {}, configurable: true }); Object.defineProperty(navigator, 'canShare', { value: () => false, configurable: true }); ${q('#lightbox-share')}.click()`);
   const shared = await settles(b, `!${q('#lightbox-toast')}.hidden && ${q('#lightbox-toast')}.textContent === 'Link copied' && (window.copied || '').includes('#m=')`);
   check('2. Share falls back to copying the link, with a toast', shared, await b.evaluate(`({ toast: ${q('#lightbox-toast')}.textContent, copied: window.copied })`));
   // The wheel still zooms (no visible zoom controls).
@@ -297,7 +297,15 @@ try {
   await waitFor(b, 'person menu', isOpen('context-menu'));
   const pm = await b.evaluate(`({ items: ${menuItems('context-menu')}, label: ${q('#context-menu')}.getAttribute('aria-label') })`);
   // rc.4: the owner's moderation entries (roles, kick, ban) replace Manage member.
-  check('7. right-click on an author: Profile, Message, Mention, and the owner\'s Roles, Kick and Ban', pm.label === 'Rik' && ['Profile', 'Message', 'Mention', 'Roles…', 'Kick…', 'Ban…'].every((x) => pm.items.includes(x)), JSON.stringify(pm));
+  // W210: Message, Profile and Mention together; the owner's actions under Moderate.
+  check('7. right-click on an author: Message, Profile, Mention, then Moderate', pm.label === 'Rik' && JSON.stringify(pm.items) === JSON.stringify(['Message', 'Profile', 'Mention', 'Moderate']), JSON.stringify(pm));
+  await b.evaluate(`[...${q('#context-menu')}.querySelectorAll('button')].find((x) => x.textContent === 'Moderate').click()`);
+  await settles(b, `${q('#context-menu')}.getAttribute('aria-label') === 'Moderate Rik'`);
+  const mod = await b.evaluate(menuItems('context-menu'));
+  check('7. Moderate holds the owner\'s Roles, Kick and Ban', ['Roles…', 'Kick…', 'Ban…'].every((x) => mod.includes(x)), JSON.stringify(mod));
+  await press(b, 'Escape');
+  await rightClick(b, whoAt.x, whoAt.y);
+  await waitFor(b, 'person menu again', `${isOpen('context-menu')} && ${q('#context-menu')}.getAttribute('aria-label') === 'Rik'`);
   await b.evaluate(`[...${q('#context-menu')}.querySelectorAll('button')].find((x) => x.textContent === 'Mention').click()`);
   check('7. Mention puts @Rik in the composer', await settles(b, `${q('#message')}.value === '@Rik ' && document.activeElement === ${q('#message')}`), await b.evaluate(`${q('#message')}.value`));
   await b.evaluate(`${q('#message')}.value = ''; ${q('#message')}.dispatchEvent(new Event('input', { bubbles: true }))`);
@@ -305,8 +313,9 @@ try {
   await b.evaluate(`(() => { const r = [...document.querySelectorAll('#online-members .member')].find((m) => m.textContent.includes('Theo')); r.focus(); })()`);
   await press(b, 'F10', 8);
   await waitFor(b, 'member menu by keyboard', `${isOpen('context-menu')} && document.activeElement?.closest('#context-menu') != null`);
-  check('7. Shift F10 on a member row opens their menu with focus on Profile', await b.evaluate(`document.activeElement.textContent === 'Profile' && ${q('#context-menu')}.getAttribute('aria-label') === 'Theo'`));
-  await b.evaluate(`document.activeElement.click()`);
+  // W210: Message leads the contact group, so it takes focus.
+  check('7. Shift F10 on a member row opens their menu with focus on its first item, Message', await b.evaluate(`document.activeElement.textContent === 'Message' && ${q('#context-menu')}.getAttribute('aria-label') === 'Theo'`));
+  await b.evaluate(`[...${q('#context-menu')}.querySelectorAll('button')].find((x) => x.textContent === 'Profile').click()`);
   check('7. Profile opens their card', await settles(b, `${isOpen('member-card')}`));
   await press(b, 'Escape');
   // Channel row: the notification menu with the channel's actions.
@@ -317,22 +326,61 @@ try {
   await rightClick(b, chanAt.x, chanAt.y);
   await waitFor(b, 'channel menu', isOpen('notify-menu'));
   const cm = await b.evaluate(menuItems('notify-menu'));
-  // rc.4: managing the channel (rename, topic, icon, section, order, permissions, delete) replaces Edit channel.
-  check('7. right-click on a channel: levels, mute, Mark as read, Copy link, and managing it',
-    ['All messages', 'Only @mentions', 'Nothing', 'Mark as read', 'Copy link', 'Rename', 'Edit topic', 'Change icon', 'Move to section', 'Permissions', 'Delete channel'].every((x) => cm.includes(x)) && cm.some((x) => x.startsWith('Mute #general')), JSON.stringify(cm));
+  // W207: the usual actions first; mute durations, levels and Move one level
+  // down; Edit channel leads to name, topic, icon and permissions.
+  check('7. right-click on a channel: Mark as read, Mute, Notifications, Copy link, Edit channel, Move, Delete',
+    JSON.stringify(cm) === JSON.stringify(['Mark as read', 'Mute', 'Notifications', 'Copy link', 'Edit channel…', 'Move', 'Delete channel']), JSON.stringify(cm));
+  const inMenu = (id, text) => b.evaluate(`[...${q('#' + id)}.querySelectorAll('button')].find((x) => x.textContent === ${JSON.stringify(text)}).click()`);
+  await inMenu('notify-menu', 'Notifications');
+  const levels = await b.evaluate(menuItems('notify-menu'));
+  check('7. the channel\'s notification levels, the default marked', JSON.stringify(levels) === JSON.stringify(['Back', 'All messages (default)', 'Only @mentions', 'Nothing']), JSON.stringify(levels));
+  await inMenu('notify-menu', 'Back');
+  await inMenu('notify-menu', 'Mute');
+  const durations = await b.evaluate(menuItems('notify-menu'));
+  check('7. the channel\'s mute durations', JSON.stringify(durations) === JSON.stringify(['Back', 'For 15 minutes', 'For 1 hour', 'For 8 hours', 'For 24 hours', 'Until I turn it back on']), JSON.stringify(durations));
+  await inMenu('notify-menu', 'Back');
   await b.evaluate(`[...${q('#notify-menu')}.querySelectorAll('button')].find((x) => x.textContent === 'Mark as read').click()`);
   check('7. Mark as read clears the channel\'s unread', await settles(b, `!${q('#channels')}.querySelector('button[data-id="${ch.general}"]').classList.contains('has-unread')`, 10000));
+  const channelMenu = async () => {
+    const at = await center(b, `${q('#channels')}.querySelector('button[data-id="${ch.general}"]')`);
+    await rightClick(b, at.x, at.y);
+    await waitFor(b, 'channel menu', isOpen('notify-menu'));
+  };
+  await channelMenu();
+  await inMenu('notify-menu', 'Move');
+  await settles(b, isOpenJs('context-menu'));
+  const moves = await b.evaluate(menuItems('context-menu'));
+  check('7. Move holds Move to section, up and down', JSON.stringify(moves) === JSON.stringify(['Move to section', 'Move up', 'Move down']), JSON.stringify(moves));
+  await press(b, 'Escape');
+  await channelMenu();
+  await inMenu('notify-menu', 'Edit channel…');
+  await settles(b, `!!document.querySelector('dialog[open] textarea')`);
+  const editor = await b.evaluate(`(() => { const d = [...document.querySelectorAll('dialog[open]')].at(-1); return d && { name: !!d.querySelector('input:not([type=file])'), topic: !!d.querySelector('textarea'), icon: !!d.querySelector('input[type=file]'), permissions: [...d.querySelectorAll('button')].some((x) => x.textContent === 'Permissions…') }; })()`);
+  check('7. Edit channel has name, topic, icon and Permissions', editor && editor.name && editor.topic && editor.icon && editor.permissions, JSON.stringify(editor));
+  await b.evaluate(`[...document.querySelectorAll('dialog[open] button')].find((x) => x.textContent === 'Cancel').click()`);
+  await settles(b, `!document.querySelector('dialog[open]')`);
   await b.evaluate(`${q('#channels')}.querySelector('button[data-id="${ch.general}"]').click()`);
   await waitFor(b, 'back in general', `!!${post('plain words with a thread')} && !!${media}?.querySelector('img.post-image')`);
-  // rc.4: never the browser's own menu. A text field has the app's Cut,
-  // Copy, Paste and Select all (as fit); selected text Copy.
+  // W199: a text field has the system's own menu (here: the browser's), and
+  // Noise opens nothing over it. An older Windows app has no such menu, so it
+  // gets Cut, Copy, Paste and Select all (as fit): its bridge stands for the
+  // length of one right-click while `__olderApp` is set.
+  const own = await b.evaluate(`(() => {
+    const m = ${q('#message')}; m.value = 'hello there'; m.focus(); m.setSelectionRange(0, 5);
+    const shown = m.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 600 }));
+    return { shown, open: ${isOpen('context-menu')} };
+  })()`);
+  check('7. right-click in the composer of a browser tab: the system\'s menu, none of Noise\'s', own.shown && !own.open, JSON.stringify(own));
+  await b.evaluate(`window.addEventListener('contextmenu', () => { if (!window.__olderApp) return; window.__noiseDesktop = {}; setTimeout(() => delete window.__noiseDesktop); }, true)`);
+  const olderApp = (on) => b.evaluate(`window.__olderApp = ${on}; void 0`);
+  await olderApp(true);
   const field = await b.evaluate(`(() => {
     const m = ${q('#message')}; m.value = 'hello there'; m.focus(); m.setSelectionRange(0, 5);
     const shown = m.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 600 }));
     const hints = [...document.querySelectorAll('#context-menu .menu-meta')].filter(k => k.checkVisibility()).length;
     return { shown, hints, open: ${isOpen('context-menu')}, items: ${menuItems('context-menu')}, label: ${q('#context-menu')}.getAttribute('aria-label') };
   })()`);
-  check('7. right-click in the composer: the app\'s Cut, Copy, Paste, Select all, never the browser\'s', !field.shown && field.open && field.label === 'Edit' &&
+  check('7. right-click in the composer of an older Windows app: Cut, Copy, Paste, Select all, never the page menu', !field.shown && field.open && field.label === 'Edit' &&
     field.hints === 0 && JSON.stringify(field.items) === JSON.stringify(['CutCtrl X', 'CopyCtrl C', 'PasteCtrl V', 'Select allCtrl A']), JSON.stringify(field));
   await b.evaluate(`[...${q('#context-menu')}.querySelectorAll('button')].find((x) => x.dataset.key === 'copy').click()`);
   await settles(b, `window.copied === 'hello'`);
@@ -348,6 +396,7 @@ try {
   await b.evaluate(`[...${q('#context-menu')}.querySelectorAll('button')].find((x) => x.dataset.key === 'select-all').click()`);
   check('7. Select all selects the field\'s text', await settles(b, `${q('#message')}.selectionStart === 0 && ${q('#message')}.selectionEnd === 11`));
   await b.evaluate(`${q('#message')}.value = ''; ${q('#message')}.dispatchEvent(new Event('input', { bubbles: true }))`);
+  await olderApp(false);
   const selected = await b.evaluate(`(() => {
     const text = ${post('plain words with a thread')}.querySelector('.post-text');
     const range = document.createRange(); range.selectNodeContents(text);
@@ -379,6 +428,14 @@ try {
   const shut = () => b.evaluate(`document.querySelectorAll('#context-menu:popover-open, #message-menu:popover-open, #notify-menu:popover-open, #member-card:popover-open').forEach((p) => p.hidePopover())`);
   const surfaces = [];
   const probe = async (name, js, expect = null) => {
+    // A text field: the system's menu in a browser, Noise's in an older app.
+    if (expect === 'context-menu:Edit') {
+      await probe(name + ' (browser)', js, 'system');
+      await olderApp(true);
+      await probe(name + ' (older app)', js, 'context-menu:Edi');
+      await olderApp(false);
+      return;
+    }
     try {
       await shut();
       await b.evaluate(`window.__ctx = null`);
@@ -386,7 +443,8 @@ try {
       await rightClick(b, at.x, at.y);
       await settles(b, 'window.__ctx !== null', 2000);
       const got = await b.evaluate(`({ ctx: window.__ctx, menus: ${menus} })`);
-      const ok = got.ctx?.prevented === true && (!expect || got.menus.some((m) => m.startsWith(expect)));
+      const ok = expect === 'system' ? got.ctx?.prevented === false && !got.menus.some((m) => m.startsWith('context-menu'))
+        : got.ctx?.prevented === true && (!expect || got.menus.some((m) => m.startsWith(expect)));
       surfaces.push([name, ok, got]);
     } catch (e) { surfaces.push([name, false, e.message]); }
     await shut();
@@ -444,7 +502,7 @@ try {
   // The menu works over the modal dialog: focus enters it, its items take
   // real clicks, and Share leaves the lightbox open.
   {
-    await b.evaluate(`window.copied = null; ${q('#lightbox-toast')}.hidden = true; Object.defineProperty(navigator, 'share', { value: undefined, configurable: true })`);
+    await b.evaluate(`window.copied = null; ${q('#lightbox-toast')}.hidden = true; Object.defineProperty(navigator, 'share', { value: async () => {}, configurable: true }); Object.defineProperty(navigator, 'canShare', { value: () => false, configurable: true })`);
     const at = await center(b, q('#lightbox-img'));
     await rightClick(b, at.x, at.y);
     await settles(b, isOpenJs('context-menu'), 2000);
@@ -462,15 +520,17 @@ try {
   // Settings: its nav, its page and a field.
   await b.evaluate(`${q('#open-settings')}.click()`);
   await waitFor(b, 'settings', `${q('#settings-editor')}.open`);
-  await b.evaluate(`${q('.settings-pages [data-page=connection]')}.click()`);
-  await waitFor(b, 'connection page', `!${q('[data-settings=connection]')}.hidden`);
+  await b.evaluate(`${q('.settings-pages [data-page=profile]')}.click()`);
+  await waitFor(b, 'connection page', `!${q('[data-settings=profile]')}.hidden`);
   await probe('settings nav', q('.settings-pages [data-page=media]'));
-  await probe('settings page', `${q('[data-settings=connection]')}.querySelector('.set-sub')`);
+  await probe('settings page', q('#set-t-profile'));
+  await b.evaluate(`${q('#account-advanced')}.open = true`);
   await probe('settings field', q('#connection-alias'), 'context-menu:Edit');
   {
     // Over the settings dialog: Copy takes the selection; Paste of nothing keeps it.
     await b.evaluate(`(() => { window.copied = null; const f = ${q('#connection-alias')}; f.focus(); f.value = 'keep this'; f.dispatchEvent(new Event('input', { bubbles: true })); f.setSelectionRange(0, 4); })()`);
     // (A real right-click would collapse the selection: the event is sent as the browser would, the menu's items take real clicks.)
+    await olderApp(true);
     const openEdit = () => b.evaluate(`(() => { const f = ${q('#connection-alias')}, r = f.getBoundingClientRect(); f.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + r.height / 2 })); })()`);
     await openEdit();
     await settles(b, isOpenJs('context-menu'), 2000);
@@ -487,6 +547,7 @@ try {
     await wait(300);
     check('7. Paste with nothing on the clipboard leaves the selection and the text alone', await b.evaluate(`${q('#connection-alias')}.value === 'keep this'`), await b.evaluate(`${q('#connection-alias')}.value`));
     await b.evaluate(`${q('#context-menu')}.matches(':popover-open') && ${q('#context-menu')}.hidePopover()`);
+    await olderApp(false);
   }
   await b.evaluate(`${q('#settings-close')}.click()`);
   await waitFor(b, 'settings closed', `!${q('#settings-editor')}.open`);
@@ -497,7 +558,7 @@ try {
   await b.evaluate(`${q('#channels')}.querySelector('button[data-id="${ch.general}"]').click()`);
   await waitFor(b, 'back in general', `!!${post('plain words with a thread')}`);
   const missed = surfaces.filter(([, ok]) => !ok);
-  check('7b. right-click on every surface (' + surfaces.length + ') opens an app menu or nothing, never the browser\'s', surfaces.length >= 25 && !missed.length, JSON.stringify(missed));
+  check('7b. right-click on every surface (' + surfaces.length + ') opens an app menu or nothing; only a text field has the system\'s', surfaces.length >= 25 && !missed.length, JSON.stringify(missed));
 
   // ---- 8. Voice commands outside a call say why.
   await b.evaluate(`${q('#message')}.focus()`);
@@ -505,8 +566,9 @@ try {
   await waitFor(b, 'slash list', `!${q('#slash-pop')}.hidden`);
   const slash = await b.evaluate(`Object.fromEntries(['stream', 'leave', 'mute', 'deafen', 'sound', 'watch', 'join', 'stats'].map((n) => { const o = document.getElementById('slash-opt-' + n); return [n, o ? [o.getAttribute('aria-disabled'), o.querySelector('.slash-desc').textContent] : null]; }))`);
   const off = (n, why) => slash[n]?.[0] === 'true' && slash[n][1].includes(why);
-  check('8. outside a call: /stream, /mute, /deafen, /sound need a voice room, /leave says you are not in one, /watch that no one is live; /join works',
-    off('stream', 'Join a voice room first') && off('mute', 'Join a voice room first') && off('deafen', 'Join a voice room first') && off('sound', 'Join a voice room') &&
+  // W222: /stream uses the last voice room (Squad up, opened above) without joining.
+  check('8. outside a call: /mute, /deafen, /sound need a voice room, /leave says you are not in one, /watch that no one is live; /stream and /join work',
+    slash.stream?.[0] !== 'true' && off('mute', 'Join a voice room first') && off('deafen', 'Join a voice room first') && off('sound', 'Join a voice room') &&
     off('leave', 'You are not in a call') && off('watch', 'No one is live') && slash.join?.[0] !== 'true' && slash.stats?.[0] === 'true', JSON.stringify(slash));
   await press(b, 'Escape');
   await b.evaluate(`${q('#message')}.value = ''; ${q('#message')}.dispatchEvent(new Event('input', { bubbles: true }))`);
@@ -534,14 +596,15 @@ try {
     await press(b, 'Escape');
     check('8. in a call, from a text channel: /mute, /deafen, /leave and /stats are offered', live.every((x) => x !== 'true'), JSON.stringify(live));
     const steps = [];
-    for (const [cmd, want] of [['/mute', 'Mic muted.'], ['/mute', 'Mic on.'], ['/deafen', 'Deafened.'], ['/mute', null], ['/deafen', 'Undeafened.']]) {
+    for (const cmd of ['/mute', '/mute', '/deafen', '/mute', '/deafen', '/deafen']) {
       await slashRun(cmd);
       await wait(300);
       steps.push([cmd, await said()]);
     }
-    const blockedWhileDeaf = steps[3][1].includes('Undeafen first');
-    check('8. /mute and /deafen act on the call from #general (and /mute says to undeafen first while deafened)',
-      steps[0][1] === 'Mic muted.' && steps[1][1] === 'Mic on.' && steps[2][1] === 'Deafened.' && blockedWhileDeaf && steps[4][1] === 'Undeafened.' && await b.evaluate(inGeneral), JSON.stringify(steps));
+    // W206: /mute while deafened clears deafen and unmutes, so the next
+    // /deafen deafens again.
+    check('8. /mute and /deafen act on the call from #general (and /mute while deafened brings back sound and mic)',
+      JSON.stringify(steps.map((s) => s[1])) === JSON.stringify(['Mic muted.', 'Mic on.', 'Deafened.', 'Mic on.', 'Deafened.', 'Undeafened.']) && await b.evaluate(inGeneral), JSON.stringify(steps));
     await slashRun('/stats');
     check('8. /stats opens the connection details', await settles(b, "!!document.querySelector('.connection-pop')?.matches(':popover-open, [open]') || !!document.querySelector('.connection-pop:not([hidden])')", 5000), await said());
     await press(b, 'Escape');

@@ -36,14 +36,23 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 
+#[cfg(unix)]
+use noise_relay::cross_dm;
+
 #[path = "mac_publish/audio.rs"]
 mod audio;
+#[cfg(unix)]
+#[path = "mac_publish/backup.rs"]
+mod backup;
+#[path = "mac_publish/fence.rs"]
+mod fence;
 #[path = "mac_publish/protocol.rs"]
 mod protocol;
 #[path = "mac_publish/rate.rs"]
 mod rate;
 
 use audio::{AudioCounters, AudioEvent, AudioState, AudioTask};
+use fence::SourceFence;
 use protocol::{
     Packet, StartupConfig, ValidatedConfig, VideoFramePacket, emit_stdout, ended_event,
     error_event, keyframe_event, read_config_line, read_packet, redact_secrets,
@@ -54,7 +63,6 @@ const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const FORMAT_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 const FORMAT_UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
-const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(300);
 const SHUTDOWN_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 const FRAME_BUDGET: Duration = Duration::from_millis(75);
 const MAX_IN_FLIGHT: usize = 16;
@@ -208,6 +216,7 @@ enum InputEvent {
 }
 
 struct SendOutcome {
+    source: u64,
     keyframe: bool,
     started: Instant,
     completed: Instant,
@@ -215,6 +224,38 @@ struct SendOutcome {
     wire_bytes: usize,
     offered_kbps: u32,
     ack: Option<bool>,
+}
+
+// Both live frames and frames staged across a format update use this path.
+async fn send_frame(
+    publisher: Arc<VideoPublisher>,
+    fence: SourceFence,
+    seq: u8,
+    frame: VideoFramePacket,
+    deadline: Instant,
+    offered_kbps: u32,
+) -> SendOutcome {
+    let started = Instant::now();
+    let source = frame.source;
+    let ack = if fence.allows(source)
+        && let Ok(packet) =
+            publisher.prepare_frame(seq, frame.rtp_time, frame.keyframe, &frame.payload)
+    {
+        let send = frame::send_video_confirmed(&publisher.connection, packet, deadline);
+        fence.submit(source, send).await.and_then(Result::ok)
+    } else {
+        None
+    };
+    SendOutcome {
+        source,
+        keyframe: frame.keyframe,
+        started,
+        completed: Instant::now(),
+        deadline,
+        wire_bytes: frame.payload.len() + VIDEO_HEADER,
+        offered_kbps,
+        ack,
+    }
 }
 
 struct CloseGuard(quinn::Connection);
@@ -284,7 +325,7 @@ fn spawn_input_reader<R: Read + Send + 'static>(input: R) -> StdinPipe {
                             let _ = input_tx.blocking_send(InputEvent::Packet(Packet::Stop));
                             break;
                         }
-                        Packet::VideoFrame(_) | Packet::AudioPcm(_) => {
+                        Packet::VideoFrame(_) | Packet::AudioPcm(..) => {
                             if paused.load(Ordering::Acquire) {
                                 continue;
                             }
@@ -323,6 +364,10 @@ fn spawn_input_reader<R: Read + Send + 'static>(input: R) -> StdinPipe {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    if args.len() == 1 && args[0] == "--noise-id" {
+        return backup::run();
+    }
     run_cli(args, std::io::stdin(), EventSink::stdout()).await
 }
 
@@ -361,7 +406,15 @@ async fn run_cli<R: Read + Send + 'static>(
     input: R,
     sink: EventSink,
 ) -> ExitCode {
-    run_cli_with_format_updater(args, input, sink, default_format_updater()).await
+    #[cfg(all(unix, not(test)))]
+    let Ok(fence) = SourceFence::inherit() else {
+        sink.error("config", "missing revocation pipe", true, &[]);
+        sink.ended("error", 0, 0, 0, 0, 0);
+        return ExitCode::FAILURE;
+    };
+    #[cfg(any(not(unix), test))]
+    let fence = SourceFence::default();
+    run_cli_with_format_updater(args, input, sink, default_format_updater(), fence).await
 }
 
 async fn run_cli_with_format_updater<R: Read + Send + 'static>(
@@ -369,6 +422,7 @@ async fn run_cli_with_format_updater<R: Read + Send + 'static>(
     input: R,
     sink: EventSink,
     format_updater: FormatUpdateFn,
+    fence: SourceFence,
 ) -> ExitCode {
     let valid_args = args.is_empty() || (args.len() == 1 && args[0] == "-");
     if !valid_args {
@@ -418,6 +472,7 @@ async fn run_cli_with_format_updater<R: Read + Send + 'static>(
         pipe.early_cancel_rx,
         sink,
         format_updater,
+        fence,
     )
     .await
 }
@@ -428,6 +483,7 @@ async fn run_publisher(
     mut early_cancel_rx: watch::Receiver<bool>,
     sink: EventSink,
     format_updater: FormatUpdateFn,
+    fence: SourceFence,
 ) -> ExitCode {
     let secrets = cfg.secrets();
 
@@ -794,29 +850,9 @@ async fn run_publisher(
                                 let wire_bytes = frame.payload.len() + VIDEO_HEADER;
                                 let offered = last_rate.offered_kbps();
                                 uplink.submitting_frame(offered, now, sends.len(), wire_bytes);
-                                let pub_clone = publisher.clone();
-                                sends.spawn(async move {
-                                    let started = Instant::now();
-                                    let ack = pub_clone
-                                        .send_confirmed(
-                                            seq,
-                                            frame.rtp_time,
-                                            frame.keyframe,
-                                            &frame.payload,
-                                            deadline,
-                                        )
-                                        .await
-                                        .ok();
-                                    SendOutcome {
-                                        keyframe: frame.keyframe,
-                                        started,
-                                        completed: Instant::now(),
-                                        deadline,
-                                        wire_bytes,
-                                        offered_kbps: offered,
-                                        ack,
-                                    }
-                                });
+                                sends.spawn(send_frame(
+                                    publisher.clone(), fence.clone(), seq, frame, deadline, offered,
+                                ));
                             }
                         }
                         Err(dropped) => {
@@ -860,6 +896,9 @@ async fn run_publisher(
             }
             Some(done) = sends.join_next(), if !sends.is_empty() => {
                 if let Ok(outcome) = done {
+                    if paused || !fence.allows(outcome.source) {
+                        continue;
+                    }
                     if outcome.offered_kbps == last_rate.offered_kbps()
                         && host_grant == *grant_rx.borrow()
                     {
@@ -874,7 +913,10 @@ async fn run_publisher(
                     }
                     if outcome.ack.is_some() {
                         frames_sent += 1;
-                        keyframes_sent += u64::from(outcome.keyframe);
+                        if outcome.keyframe {
+                            keyframes_sent += 1;
+                            sink.emit(&json!({"event": "sourceKeyframe", "sourceGeneration": outcome.source}));
+                        }
                     } else {
                         frames_dropped += 1;
                         awaiting_keyframe = true;
@@ -921,21 +963,6 @@ async fn run_publisher(
                     break ("protocol", ExitCode::from(1));
                 }
                 Some(InputEvent::Packet(Packet::Stop)) => {
-                    // Briefly let already-submitted frames finish for clean stops.
-                    let drain_end = Instant::now() + STOP_DRAIN_TIMEOUT;
-                    while !sends.is_empty() {
-                        match tokio::time::timeout_at(drain_end, sends.join_next()).await {
-                            Ok(Some(Ok(outcome))) => {
-                                if outcome.ack.is_some() {
-                                    frames_sent += 1;
-                                    keyframes_sent += u64::from(outcome.keyframe);
-                                } else {
-                                    frames_dropped += 1;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
                     break ("stop", ExitCode::SUCCESS);
                 }
                 Some(InputEvent::Packet(Packet::Pause)) => {
@@ -1084,13 +1111,13 @@ async fn run_publisher(
                         awaiting_keyframe,
                     );
                 }
-                Some(InputEvent::Packet(Packet::AudioPcm(pcm))) => {
-                    if !paused && let Some(task) = &audio_task {
-                        task.push_pcm(pcm);
+                Some(InputEvent::Packet(Packet::AudioPcm(source, pcm))) => {
+                    if !paused && fence.allows(source) && let Some(task) = &audio_task {
+                        task.push_pcm(source, pcm, fence.clone());
                     }
                 }
                 Some(InputEvent::Packet(Packet::VideoFrame(frame))) => {
-                    if paused {
+                    if paused || !fence.allows(frame.source) {
                         continue;
                     }
                     if pending_format.is_some() || format_update.is_some() {
@@ -1127,29 +1154,9 @@ async fn run_publisher(
                     let wire_bytes = frame.payload.len() + VIDEO_HEADER;
                     let offered = last_rate.offered_kbps();
                     uplink.submitting_frame(offered, now, sends.len(), wire_bytes);
-                    let pub_clone = publisher.clone();
-                    sends.spawn(async move {
-                        let started = Instant::now();
-                        let ack = pub_clone
-                            .send_confirmed(
-                                seq,
-                                frame.rtp_time,
-                                frame.keyframe,
-                                &frame.payload,
-                                deadline,
-                            )
-                            .await
-                            .ok();
-                        SendOutcome {
-                            keyframe: frame.keyframe,
-                            started,
-                            completed: Instant::now(),
-                            deadline,
-                            wire_bytes,
-                            offered_kbps: offered,
-                            ack,
-                        }
-                    });
+                    sends.spawn(send_frame(
+                        publisher.clone(), fence.clone(), seq, frame, deadline, offered,
+                    ));
                 }
             }
         }
@@ -1450,7 +1457,23 @@ mod tests {
         let (reader, mut writer) = std::io::pipe()?;
         let (sink, mut events) = channel_sink();
 
-        let helper = tokio::spawn(run_cli(vec![OsString::from("-")], reader, sink));
+        #[cfg(unix)]
+        let (fence, mut revoke) = {
+            let (r, w) = std::io::pipe()?;
+            (
+                super::SourceFence::from_pipe(std::os::fd::OwnedFd::from(r).into())?,
+                w,
+            )
+        };
+        #[cfg(not(unix))]
+        let fence = Default::default();
+        let helper = tokio::spawn(run_cli_with_format_updater(
+            vec![OsString::from("-")],
+            reader,
+            sink,
+            super::default_format_updater(),
+            fence,
+        ));
 
         let config = json!({
             "host": server.address,
@@ -1585,6 +1608,43 @@ mod tests {
         assert!(resumed_unit.keyframe);
         assert_eq!(resumed_unit.rtp_time, 210_000);
         assert_eq!(resumed_unit.payload.as_ref(), resumed_kf);
+
+        #[cfg(unix)]
+        {
+            let wait = Duration::from_secs(3);
+            let ack =
+                read_event_until(&mut events, wait, |e| e["event"] == "sourceKeyframe").await?;
+            assert_eq!(ack["sourceGeneration"], 0);
+            // Revoke halfway through a frame, before PAUSE can get through stdin.
+            let old = encode_video_frame(true, 220_000, annex_b_kf);
+            writer.write_all(&old[..14])?;
+            revoke.write_all(&[1])?;
+            writer.write_all(&old[14..])?;
+            writer.write_all(&encode_packet_frame(PKT_AUDIO_PCM, &pcm))?;
+            writer.write_all(&encode_packet_frame(PKT_PAUSE, &[]))?;
+            writer.write_all(&encode_packet_frame(PKT_RESUME, &[]))?;
+            writer.write_all(&old)?;
+            writer.write_all(&encode_packet_frame(PKT_AUDIO_PCM, &pcm))?;
+            let mut fresh = encode_video_frame(true, 230_000, resumed_kf);
+            fresh[5..13].copy_from_slice(&1u64.to_be_bytes());
+            writer.write_all(&fresh)?;
+            let ack =
+                read_event_until(&mut events, wait, |e| e["event"] == "sourceKeyframe").await?;
+            assert_eq!(ack["sourceGeneration"], 1);
+            let mut stream = tokio::time::timeout(wait, watch_conn.accept_uni()).await??;
+            let unit = media::decode(Bytes::from(stream.read_to_end(256 * 1024).await?))?;
+            assert_eq!(unit.rtp_time, 230_000);
+
+            let mut audio = encode_packet_frame(PKT_AUDIO_PCM, &stereo_sine_f32_le(480));
+            audio[5..13].copy_from_slice(&1u64.to_be_bytes());
+            writer.write_all(&audio)?;
+            let stats = read_event_until(&mut events, wait, |e| {
+                e["audioPacketsSent"].as_u64().is_some_and(|n| n >= 3)
+            })
+            .await?;
+            assert_eq!(stats["audioPacketsSent"], 3);
+            revoke.write_all(&[1])?;
+        }
 
         // 6. Live rate update, format update, and live audio disable.
         let mut rate = Vec::new();
@@ -1742,6 +1802,7 @@ mod tests {
 
     fn make_frame(keyframe: bool, rtp_time: u32, payload: &'static [u8]) -> VideoFramePacket {
         VideoFramePacket {
+            source: 0,
             keyframe,
             rtp_time,
             payload: Bytes::from_static(payload),
@@ -1834,7 +1895,11 @@ mod tests {
             })
         });
         let helper = tokio::spawn(run_cli_with_format_updater(
-            Vec::new(), reader, sink, updater,
+            Vec::new(),
+            reader,
+            sink,
+            updater,
+            Default::default(),
         ));
 
         // Startup declares max 1920x1080, matching a macOS window share start.
@@ -2208,6 +2273,13 @@ mod tests {
         .await?;
         assert_eq!(kf_ev["reason"], "viewer");
 
+        // A receiver can see bytes before QUIC confirms them. Wait for the
+        // counters here because PAUSE and STOP cancel unfinished sends.
+        read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["framesSent"] == 2
+        })
+        .await?;
+
         // 4. Pause keeps watchers connected, suppresses viewer keyframe feedback,
         // and drops any incoming HEVC frames without re-sending earlier pictures.
         writer.write_all(&encode_packet_frame(PKT_PAUSE, &[]))?;
@@ -2340,6 +2412,13 @@ mod tests {
         })
         .await?;
         assert_eq!(re_bound["audioState"], "bound");
+
+        // A receiver can see bytes before QUIC confirms them. Wait for the
+        // counters here because PAUSE and STOP cancel unfinished sends.
+        read_event_until(&mut events, Duration::from_secs(3), |e| {
+            e["framesSent"] == 5
+        })
+        .await?;
 
         // 7. Clean STOP.
         writer.write_all(&encode_packet_frame(PKT_STOP, &[]))?;
@@ -2575,6 +2654,7 @@ mod tests {
             reader,
             sink,
             updater,
+            Default::default(),
         ));
 
         // Start at format A: 1920x1080@60 HEVC.
@@ -2801,6 +2881,7 @@ mod tests {
             reader,
             sink,
             updater,
+            Default::default(),
         ));
 
         let config = json!({

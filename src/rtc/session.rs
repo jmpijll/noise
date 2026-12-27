@@ -641,6 +641,8 @@ pub(super) struct Session {
     /// Published video tracks `(track, mid)` on this session (for `TrackBwe` registration).
     pub(super) published_video_tracks: Vec<(u8, Mid)>,
     pub(super) local_ufrag: Option<String>,
+    /// Local address in this session's own ICE answer, even after DNS changes.
+    pub(super) local_candidate: Option<SocketAddr>,
     pub(super) send_buffer_video: usize,
     host_budget_kbps: Option<u32>,
     pub(super) bwe_enabled: bool,
@@ -822,6 +824,7 @@ impl Session {
             watched_video_tracks: Vec::new(),
             published_video_tracks: Vec::new(),
             local_ufrag: None,
+            local_candidate: None,
             send_buffer_video,
             host_budget_kbps,
             bwe_enabled,
@@ -896,6 +899,7 @@ impl Session {
         video_target_kbps: Option<u32>,
     ) -> std::result::Result<String, Error> {
         let candidate = Candidate::host(public, "udp").map_err(|_| Error::UpstreamUnavailable)?;
+        self.local_candidate = Some(public);
         self.rtc.add_local_candidate(candidate);
         let answer = self
             .rtc

@@ -153,7 +153,6 @@ const amounts = new Map([[0, 'Off'], [40, 'A little'], [75, 'A lot']]);
 
 function streamControls(media, call, fill) {
   const root = el('div', 'mix-stream');
-  const none = el('small', 'mix-empty', 'No stream audio');
   const detail = el('div');
   const header = el('div', 'mix-header');
   const title = el('span', 'mix-name');
@@ -176,7 +175,7 @@ function streamControls(media, call, fill) {
     options.append(button);
   }
   choices.append(current, options);
-  root.append(none, detail, choices);
+  root.append(detail, choices);
   let selected, volume;
   const isCurrent = view => media.call === call && media.game?.view === view;
   function bind(view) {
@@ -191,7 +190,7 @@ function streamControls(media, call, fill) {
     const reset = action('', () => {
       if (!isCurrent(view)) return;
       if (!media.resetStreamVolume(view)) {
-        error.textContent = 'Could not clear the saved stream volume.';
+        error.textContent = 'Couldn’t clear the saved stream volume.';
         return;
       }
       pending = null;
@@ -224,7 +223,6 @@ function streamControls(media, call, fill) {
       volume = view ? bind(view) : null;
       if (!view) detail.replaceChildren();
     }
-    none.hidden = !!view;
     detail.hidden = !view;
     if (!view) return;
     const name = view.name + '’s stream';
@@ -248,10 +246,10 @@ function streamControls(media, call, fill) {
 
 export function createPersonalMixer(media, call, fill, visible) {
   const root = el('div', 'personal-mixer');
-  const voice = preference('voice-volume', 'Voice', fill);
+  const voice = preference('voice-volume', 'Voice volume', fill);
   const people = peopleControls(media, call, fill);
   const stream = streamControls(media, call, fill);
-  const soundboard = preference('soundboard-volume', 'Soundboard', fill);
+  const soundboard = preference('soundboard-volume', 'Soundboard volume', fill);
   const cues = preference('cue-volume', 'Notifications', fill);
   const source = document.getElementById('prefs-sounds');
   const off = el('div', 'mix-header');

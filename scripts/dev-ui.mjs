@@ -757,8 +757,14 @@ export async function watchFixtureShare(h) {
 }
 
 export async function confirmBotShare(b) {
-  await until('share confirmation',()=>b.evaluate("!!document.querySelector('.stream-sheet[open] .submit')"));
-  await b.evaluate("document.querySelector('.stream-sheet .submit').click()");
+  // W239: browser capture goes live right after the picker unless a wider-sound
+  // review sheet opens; confirm that sheet only when present.
+  await until('share live or confirmation', () => b.evaluate(
+    "!!document.querySelector('.stream-sheet[open] .submit') || !!document.querySelector('[data-action=share-screen][aria-pressed=true]')?.title.includes('Sharing picture') || !!document.querySelector('.sender-tile')",
+  ));
+  if (await b.evaluate("!!document.querySelector('.stream-sheet[open] .submit')")) {
+    await b.evaluate("document.querySelector('.stream-sheet .submit').click()");
+  }
 }
 
 // noMic joins listen-only, so the member is in the room with no microphone
@@ -791,7 +797,7 @@ export async function startVoiceBot(h, key, { stream = false, noMic = false, roo
     const roomSel = `#voice-room-${room} [data-action=join-voice]`;
     await until(key + ' sees the voice room', () => b.evaluate(`!!document.querySelector(${JSON.stringify(roomSel)}) && !document.querySelector(${JSON.stringify(roomSel)}).disabled`));
     await b.evaluate(`document.querySelector(${JSON.stringify(roomSel)}).click()`);
-    await b.evaluate("document.querySelector('.join-actions button:last-child').click()");
+    await b.evaluate("document.querySelector('.join-prompt [data-action=confirm-voice]')?.click()");
     const joined = noMic ? 'Listening' : 'Voice connected';
     await until(key + ' in voice', () => b.evaluate("document.querySelector('.media-call')?.textContent.includes(" + JSON.stringify(joined) + ')'));
     if (stream) {

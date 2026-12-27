@@ -136,7 +136,6 @@ export async function checkRecovery({clients,host,pub,view,ready,samples,click,u
   await join(pub,'jamie');
   await join(view,'mara');
   await click(pub,liveButton);
-  await click(pub,sheet+' .submit');
   await click(view,'.tile-watch:not(:disabled)');
   await until('reporting after restart',async()=>both(await samples(),false,1));
   assert.ok((await samples()).every(s=>s.generation!==initial));

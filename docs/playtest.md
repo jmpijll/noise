@@ -2,14 +2,14 @@
 
 Ask the person running your server for a private invite. It opens the host's `/client/` page. Keep the whole link, including the part after the `#`.
 
-**Windows.** Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.3.0/Noise-Setup.exe) from the 2.3.0 public playtest and run it. Setup installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing, then Noise for the current Windows user; only the Visual C++ step asks for administrator rights. Setup is unsigned, so SmartScreen may stop it: choose **More info**, then **Run anyway**, after comparing its SHA-256 with `SHA256SUMS.txt` on the release page. For silent installs use the [x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.3.0/Noise-Windows-x64.msi), which needs both runtimes already installed. Open **Noise** from Start, paste the web invite under **Connect to Server** and choose a display name. Noise keeps the server in **Saved Servers** for the next launch. You can uninstall the app in Windows Settings. [Windows client guide](native-client.md)
+**Windows.** Download [Noise-Setup.exe](https://github.com/jmpijll/noise/releases/download/v2.4.0-rc.1/Noise-Setup.exe) from the 2.4.0-rc.1 public playtest and run it. Setup installs the Microsoft Visual C++ x64 runtime and the Microsoft Edge WebView2 Runtime when they are missing, then Noise for the current Windows user; only the Visual C++ step asks for administrator rights. Setup is unsigned, so SmartScreen may stop it: choose **More info**, then **Run anyway**, after comparing its SHA-256 with `SHA256SUMS.txt` on the release page. For silent installs use the [x64 MSI](https://github.com/jmpijll/noise/releases/download/v2.4.0-rc.1/Noise-Windows-x64.msi), which needs both runtimes already installed. Open **Noise** from Start, paste the web invite under **Connect to Server** and choose a display name. Noise keeps the server in **Saved Servers** for the next launch. You can uninstall the app in Windows Settings. [Windows client guide](native-client.md)
 
-**Mac.** Download [Noise for Apple Silicon](https://github.com/jmpijll/noise/releases/download/v2.3.0/Noise-macOS-arm64.zip) on macOS 14 or later with an M1 or newer chip. Open the ZIP, drag Noise to Applications and launch it there. Paste your HTTPS invite or server address. Use the menu bar to mute or leave the call. Closing the window keeps the call connected. Ask your host to update to 2.3.0 for the Mac controls and paused stream view. [Mac guide](../desktop/macos/README.md)
+**Mac.** Download [Noise for Apple Silicon](https://github.com/jmpijll/noise/releases/download/v2.4.0-rc.1/Noise-macOS-arm64.zip) on macOS 14 or later with an M1 or newer chip. Open the ZIP, drag Noise to Applications and launch it there. Paste your HTTPS invite or server address. Use the menu bar to mute or leave the call. Closing the window keeps the call connected. Ask your host to update to 2.4.0-rc.1 for the Mac controls and paused stream view. [Mac guide](../desktop/macos/README.md)
 
 > [!IMPORTANT]
 > **Still on a 1.x server?** Do not install Noise 2.x until your host moves to 2.x—even if the 1.4.4 update check offers a newer GitHub release. 2.x clients cannot connect to 1.x servers, and the 1.x and 2.x MSIs share an upgrade code so Windows Installer blocks downgrades. To return to 1.x on Windows, close Noise, optionally back up `%LOCALAPPDATA%\Noise\desktop.json`, uninstall Noise 2.x in **Windows Settings › Apps › Installed apps**, and reinstall your saved 1.x installer (such as `v1.4.4`).
 
-**Web.** Open your web invite in a current desktop Chromium browser. The invite page shows the server, who invited you and how many people are online; choose a display name to join. Click a voice channel to see who is in it, then join with your microphone or listen only. The call controls let you mute, deafen, go live or watch. Choose a tab with audio to share game audio where the browser offers it. Press **Stop** in the Sharing menu to end capture. [Web client guide](backend.md#web-chat)
+**Web.** Open your web invite in a current desktop Chromium browser. The invite page shows the server, who invited you and how many people are online; choose a display name to join. The rooms show who is in them. Click one to join; the first time on a device you check your microphone or choose to listen only. The call controls let you mute, deafen, go live or watch. Choose a tab with audio to share game audio where the browser offers it. Press **Stop** in the Sharing menu to end capture. [Web client guide](backend.md#web-chat)
 
 **Phone.** Open the web invite in your phone's browser. Chat, voice and watching work in the phone layout; going live does not, because phone browsers cannot share a screen. To keep Noise on your home screen, use **Add to Home Screen** in Safari on iOS or **Install app** in Chrome on Android.
 
@@ -29,37 +29,38 @@ The packaging command writes `target/Noise-Setup.exe`, the MSI, the portable ZIP
 
 ### Offer the Mac app from your server
 
-The Mac browser checks your server’s download manifest before offering the app in Settings or at the first Go live. To offer it, copy the release’s `manifest.json` and every listed file into your configured `NOISE_DOWNLOADS_DIR`. Include `Noise-macOS-arm64.zip` unchanged. Check the files against the release’s `SHA256SUMS.txt` before serving them. Hosts without a download directory can share the [release page](https://github.com/jmpijll/noise/releases/tag/v2.3.0) directly.
+The Mac browser checks your server’s download manifest before offering the app in Settings or at the first Go live. To offer it, copy the release’s `manifest.json` and every listed file into your configured `NOISE_DOWNLOADS_DIR`. Include `Noise-macOS-arm64.zip` unchanged. Check the files against the release’s `SHA256SUMS.txt` before serving them. Hosts without a download directory can share the [release page](https://github.com/jmpijll/noise/releases/tag/v2.4.0-rc.1) directly.
 
 ## Host on Linux or Unraid
 
-The Compose file starts one server with persistent identity, chat and membership. For the public playtest, use the [2.3.0 source tag](https://github.com/jmpijll/noise/tree/v2.3.0) with a fresh volume for a new server. Back up existing 2.x data before upgrading. Existing 2.x playtest hosts keep the default `noise` project, `noise_state` volume and `47990`/`47991`/`47992` ports unchanged. On Unraid this recipe requires the Docker Compose plugin. For a first installation on a clean host, write a private `host.env` outside the checkout with the following settings, replacing the example values.
+Use Docker Compose with a fresh volume, or the Compose plugin on Unraid. These steps need Noise 2.4 or later. For 2.3.0, use its [original setup](https://github.com/jmpijll/noise/blob/v2.3.0/docs/playtest.md#host-on-linux-or-unraid).
 
-```dotenv
-NOISE_PUBLIC_ORIGIN=https://noise.example.org
-NOISE_RTC_PUBLIC_ADDR=203.0.113.10:47991
-NOISE_WEB_BIND_IP=127.0.0.1
-# Set to your reverse proxy's IP (/32) so rate limits track each client IP
-# instead of sharing one bucket behind the proxy (e.g. Nginx Proxy Manager on
-# a shared Docker network: `docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' <npm-container>`).
-NOISE_WEB_TRUSTED_PROXIES=172.18.0.2/32
-```
+1. Point your HTTPS name at the server. Route HTTPS through your proxy to `127.0.0.1:47992` and forward UDP ports `47990` and `47991` to the host. Beside `compose.yaml`, put your own address in a private `.env` file, for example `NOISE_PUBLIC_ORIGIN=https://noise.example.org`.
+2. Run `docker compose up -d`, then `docker compose logs server`.
+3. Open the **latest private owner link** in the log and finish joining. It works once for 24 hours. If it expires before anyone joins, restart the server to replace it. Keep logs private and create separate invites for friends.
 
-If the HTTPS proxy runs on a different machine, set `NOISE_WEB_BIND_IP` to the server's private LAN address and set `NOISE_WEB_TRUSTED_PROXIES` to the proxy's `/32` IP (or `127.0.0.1/32` when proxying over loopback; leave it empty if Noise serves HTTPS directly). On startup, check the host log line confirming the explicit trusted-proxy allowlist. Route the hostname through the proxy to that address on TCP 47992. Publish DNS and a trusted TLS certificate for the browser hostname. WebRTC advertises a numeric public UDP address. Update that setting and recreate the container if the WAN address changes.
+Check **Settings › Overview & health** and try voice both ways with someone outside your network. Keep the HTTP upstream and administration ports private.
 
-```sh
-docker compose --env-file ../host.env pull server || docker compose --env-file ../host.env build server
-docker compose --env-file ../host.env run --rm --no-deps server init /data/identity
-docker compose --env-file ../host.env run --rm --no-deps server bootstrap /data/identity noise.example.org:47990
-docker compose --env-file ../host.env up -d
-docker compose --env-file ../host.env ps
-```
+**Upgrading an existing server?** Back up the entire stopped volume. Keep the same project, volume, ports and env file. If you use `docker compose --env-file ../host.env`, keep that option on every command. An empty volume starts a new server. If the log announces a new server and you expected your old one, stop before opening the link and check the project and data folder. Restore a complete backup if files are missing. A complete unclaimed database from 2.3.0 needs [manual bootstrap](backend.md#first-start-and-ownership).
 
-Run `init` only for an empty volume. Save the single-use owner invite privately, redeem it, and create separate friend invites. On the gateway forward UDP 47990 and UDP 47991 to the Docker host. Browser HTTPS uses the reverse proxy's existing TCP 443 route. Leave the HTTP upstream and host administration ports on the private network.
+### Advanced settings
 
-Check `https://your-host/health` and `/client/` from outside the LAN, then have two clients join the same voice room and test both directions. As the owner, **Settings › Overview & health** shows the server's own checks, and **Ask a member to test** has a friend's Windows app test the ports from their network. Room previews and the streaming extras are on by default; [Room previews and streaming v1](backend.md#room-previews-and-streaming-v1) shows how to turn either off. The desktop and browser synthetic tests cover chat, room membership and media separately. Physical microphone, display, and WAN performance depend on the participating devices and connection. Back up the entire Docker volume while the server is stopped. Keep it when updating or reverting the image.
+| Setting | When to use it |
+| --- | --- |
+| `NOISE_RTC_PUBLIC_ADDR` | Set a reachable IP and UDP port if the HTTPS name points to a proxy, CDN or private address. Otherwise Noise checks its public IPv4 address in DNS every five minutes. A fixed value disables lookup. |
+| `NOISE_WEB_TRUSTED_PROXIES` | Leave empty to share rate limits behind the proxy. For separate limits, confirm the proxy’s socket address and that it replaces untrusted headers. The log suggests exact settings only for private peers. Use one address per proxy, separated by commas. |
+| `NOISE_WEB_BIND_IP`, `NOISE_WEB_PORT` | The default upstream is `127.0.0.1:47992`. Choose a private LAN address if the proxy runs on another machine. |
+| `NOISE_NATIVE_PORT`, `NOISE_RTC_PORT`, `NOISE_NATIVE_PUBLIC_ADDR` | Change the published UDP ports from 47990 and 47991. Set the native host and port if different from the HTTPS hostname on 47990. |
+| `COMPOSE_PROJECT_NAME`, `NOISE_STATE_STORE` | The project defaults to `noise` and its volume to `noise_state`. Isolate a parallel stack with another project or an empty bind path and different ports. Never reuse 1.x data. |
+| `NOISE_DEPLOYMENT`, `NOISE_IMAGE` | Recovery commands use local `.env` by default. A fixed `NOISE_RTC_PUBLIC_ADDR` selects the older `../host.env` convention. Set `NOISE_DEPLOYMENT=compose:server` if you use a fixed address in `.env`, or `compose:server:../host.env` if you remove the fixed address from that file. For another file, substitute its path. Set the image only to override the release pin. |
+| `NOISE_PROXY_NETWORK`, `NOISE_PROXY_ALIAS` | With the optional `compose.proxy.yaml` overlay, name the shared network and choose a unique alias per server. |
+| `NOISE_RTC_MAX_CONNECTIONS`, `NOISE_VIDEO_BUDGET_KBPS`, `NOISE_SERVER_UPLOAD_KBPS` | Adjust the limit of 64 browser media connections or set a video budget or total upload rate in kbps. |
+| `NOISE_VOICE_PREVIEW`, `NOISE_STREAMING_V1` | Both default to 1. Set either to 0 to turn it off. [Streaming extras need previews](backend.md#room-previews-and-streaming-v1). |
+| `NOISE_DOWNLOADS`, `NOISE_KLIPY_API_KEY` | Change the installer directory from `./downloads` or enable GIF search with your own key. |
 
 ### Run 2.0 alongside a pinned 1.x server
+
+The commands below are for the historical 2.0 tag. For a build with automatic setup, keep the same isolation and use the owner link from the running server’s log.
 
 Both Noise 1.x (`v1.4.4`) and Noise 2.0 default to Compose project `noise`, named volume `noise_state`, service `server` and host ports `47990/udp`, `47991/udp` and `127.0.0.1:47992/tcp`. Replacing a 1.x checkout's `compose.yaml` in place causes immediate downtime even though 2.0 refuses 1.x data without modifying it.
 
@@ -202,7 +203,7 @@ Without that environment variable, the `promote` job fails closed even if GitHub
 Promoting a stable release requires manually dispatching **Promote stable server image** (`.github/workflows/promote-latest.yml`) **on the exact `vX.Y.Z` tag ref** with `release_tag` and the exact `sha256:...` `image_digest` reported by **Publish server image**. Before requesting operator approval on `production`, the `verify` job checks that:
 
 - the tag is a stable `vX.Y.Z` release (never an RC or prerelease) and matches the dispatched tag ref,
-- the tagged tree's `Cargo.toml` (`version` and empty `desktop_prerelease = ""`), `compose.yaml` image defaults, `WINDOWS_SETUP_RELEASE`, both `src/browser/index.html` fallback links, and `scripts/test-rc10-ui.mjs` all match `vX.Y.Z`,
+- the tagged tree's `Cargo.toml` (`version` and empty `desktop_prerelease = ""`), `compose.yaml` image defaults, `WINDOWS_SETUP_RELEASE` in `src/browser/settings.mjs`, `MAC_RELEASE` in `src/browser/mac-settings.mjs`, both `src/browser/index.html` fallback links, and `scripts/test-rc10-ui.mjs` all match `vX.Y.Z`,
 - the GitHub release is published, non-draft, non-prerelease, **not yet marked Latest**, and includes `Noise-Setup.exe`, `Noise-Windows-x64.msi` (with MSI `ProductVersion` `<version>.1000`), matching `SHA256SUMS.txt`, and `<tag>.png` matching the tagged tree,
 - the latest tag-push **Tests** run (`linux`, `windows`, `concurrency`) and **Publish server image** (`publish`) succeeded on the exact same commit SHA with no incomplete tag-push runs remaining, and
 - the registry tag's manifest digest and OCI `version`, `revision` and `source` labels match the verified tag and revision.

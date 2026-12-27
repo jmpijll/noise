@@ -188,10 +188,13 @@ try {
   // devices and after a reload.
   await A.evaluate(`${q('#channels')}.querySelector('button[data-id="${ch.lfg}"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 200, clientY: 300 })); void 0`);
   await waitFor(A, 'menu from the row', `${q('#notify-menu')}.matches(':popover-open')`);
+  assert.equal(await A.evaluate(`${q('#notify-menu [data-key=mute]')}.textContent`), 'Mute');
+  await A.evaluate(`${q('#notify-menu [data-key=levels]')}.focus(); void 0`);
+  await key(A, 'ArrowRight');
   const menu = await A.evaluate(`(() => { const m = ${q('#notify-menu')}; return { role: m.getAttribute('role'), label: m.getAttribute('aria-label'), head: m.querySelector('strong').textContent,
     radios: [...m.querySelectorAll('[role=menuitemradio]')].map((x) => [x.textContent, x.getAttribute('aria-checked')]), focus: document.activeElement.textContent,
     mute: m.querySelector('[aria-haspopup]')?.textContent, foot: m.querySelector('.menu-foot')?.textContent }; })()`);
-  assert.deepEqual(menu, { role: 'menu', label: 'Notifications for #lfg', head: '#lfg', radios: [['All messages', 'true'], ['Only @mentions', 'false'], ['Nothing', 'false']], focus: 'All messages', mute: 'Mute #lfg', foot: 'Default: all messages' });
+  assert.deepEqual(menu, { role: 'menu', label: 'Notifications for #lfg', head: 'Notifications for #lfg', radios: [['All messages (default)', 'true'], ['Only @mentions', 'false'], ['Nothing', 'false']], focus: 'All messages (default)' });
   await key(A, 'ArrowDown');
   await key(A, 'ArrowDown');
   assert.equal(await A.evaluate('document.activeElement.textContent'), 'Nothing');
@@ -220,21 +223,26 @@ try {
   const box = await A.evaluate(`(() => { const m = ${q('#notify-menu')}; return { top: m.offsetTop, bottom: m.offsetTop + m.offsetHeight, width: m.offsetWidth, vh: innerHeight }; })()`);
   check('the mute durations stay inside the viewport; the menu is 320 px wide', box.top >= 8 && box.bottom <= box.vh - 8 && box.width === 320, JSON.stringify(box));
   await A.evaluate(`${q('#notify-menu')}.hidePopover(); void 0`);
-  // Mute #dev-builds for an hour from the header bell, by keyboard (looking
+  // Mute #dev-builds for an hour from the channel menu, by keyboard (looking
   // away, so opening it reads nothing).
   await A.evaluate('document.hasFocus = () => false; void 0');
   await click(A, `#channels button[data-id="${ch.devBuilds}"]`);
   await waitFor(A, 'A on #dev-builds', `${q('#message')}.getAttribute('aria-label') === 'Message #dev-builds'`);
-  await A.evaluate(`${q('#head-notifications')}.focus(); void 0`);
-  await A.evaluate(`${q('#head-notifications')}.click(); void 0`);
-  await waitFor(A, 'menu from the bell', `${q('#notify-menu')}.matches(':popover-open') && ${q('#head-notifications')}.getAttribute('aria-expanded') === 'true'`);
+  assert.equal(await A.evaluate(`${q('#head-notifications')}.checkVisibility()`), false);
+  await A.evaluate(`${sideRow(ch.devBuilds)}.focus(); ${contextMenu(ch.devBuilds, 200, 300)}`);
+  await waitFor(A, 'channel menu', menuOpen);
   await A.evaluate(`[...${q('#notify-menu')}.querySelectorAll('button')].find((x) => x.hasAttribute('aria-haspopup')).focus(); void 0`);
   await key(A, 'ArrowRight');
   await waitFor(A, 'durations', `${q('#notify-menu strong')}.textContent === 'Mute #dev-builds'`);
   const durations = await A.evaluate(`[...${q('#notify-menu')}.querySelectorAll('button')].map((x) => x.textContent)`);
   assert.deepEqual(durations, ['Back', 'For 15 minutes', 'For 1 hour', 'For 8 hours', 'For 24 hours', 'Until I turn it back on']);
   await A.evaluate(`[...${q('#notify-menu')}.querySelectorAll('button')].find((x) => x.textContent === 'For 1 hour').click(); void 0`);
-  await waitFor(A, 'menu closed, focus back on the bell', `!${q('#notify-menu')}.matches(':popover-open') && document.activeElement === ${q('#head-notifications')}`);
+  await waitFor(A, 'menu closed, focus back on the row', `!${q('#notify-menu')}.matches(':popover-open') && document.activeElement === ${sideRow(ch.devBuilds)}`);
+  await waitFor(A, 'muted bell visible', `${q('#head-notifications')}.checkVisibility()`);
+  await A.evaluate(`${q('#head-notifications')}.focus(); ${q('#head-notifications')}.click(); void 0`);
+  await waitFor(A, 'muted bell menu', `${menuOpen} && ${q('#head-notifications')}.getAttribute('aria-expanded') === 'true'`);
+  await A.evaluate(`${q('#notify-menu')}.hidePopover(); void 0`);
+  await waitFor(A, 'focus back on muted bell', `document.activeElement === ${q('#head-notifications')}`);
   await click(A, `#channels button[data-id="${ch.general}"]`);
   await A.evaluate('document.hasFocus = window.realHasFocus; void 0');
   for (const [name, b] of [['A', A], ['B', B]])
@@ -462,15 +470,15 @@ try {
   await until('G: the menu for #lfg', async () => { await G.evaluate(contextMenu(ch.lfg, 200, 300)); return G.evaluate(menuOpen); });
   const menuItem = (text) => `[...${q('#notify-menu')}.querySelectorAll('button')].find((x) => x.textContent.startsWith(${JSON.stringify(text)}))`;
   const focusedIs = (text) => `document.activeElement?.closest('#notify-menu') && document.activeElement.textContent.startsWith(${JSON.stringify(text)})`;
-  await G.evaluate(`${menuItem('Only @mentions')}.focus(); void 0`);
+  await G.evaluate(`${menuItem('Notifications')}.click(); ${menuItem('Only @mentions')}.focus(); void 0`);
   await hostApi('jamie', 'history', { op: 'set_notifications', channel_id: ch.lfg, level: 'mentions' });
   const levelShown = await settles(G, `${menuOpen} && ${menuItem('Only @mentions')}?.getAttribute('aria-checked') === 'true' && ${menuItem('All messages')}?.getAttribute('aria-checked') === 'false' && ${focusedIs('Only @mentions')}`);
-  await G.evaluate(`${menuItem('Mute #')}.focus(); void 0`);
+  await G.evaluate(`${menuItem('Back')}.click(); ${menuItem('Mute')}.focus(); void 0`);
   await hostApi('jamie', 'history', { op: 'set_notifications', channel_id: ch.lfg, mute: { minutes: 1 } });
-  const mutedShown = await settles(G, `${menuOpen} && !!${menuItem('Unmute #lfg')} && !${menuItem('Mute #')} && ${focusedIs('Unmute #lfg')}`);
+  const mutedShown = await settles(G, `${menuOpen} && !!${menuItem('Unmute #lfg')} && !${menuItem('Mute')} && ${focusedIs('Unmute #lfg')}`);
   // The minute is up on this page's clock, and the mute timer fires.
   await G.evaluate('window.skew = 120000; for (const fn of window.muteFns.splice(0)) fn(); void 0');
-  const endedShown = await settles(G, `${menuOpen} && !!${menuItem('Mute #lfg')} && !${menuItem('Unmute #')} && ${focusedIs('Mute #lfg')}`);
+  const endedShown = await settles(G, `${menuOpen} && !!${menuItem('Mute')} && !${menuItem('Unmute #')} && ${focusedIs('Mute')}`);
   check('an open notification menu follows a level and a mute set elsewhere and a mute running out, focus kept', levelShown && mutedShown && endedShown, JSON.stringify({ levelShown, mutedShown, endedShown, menu: await G.evaluate(`${q('#notify-menu')}.textContent`) }));
   await G.evaluate(`window.skew = 0; ${q('#notify-menu')}.hidePopover(); void 0`);
   await hostApi('jamie', 'history', { op: 'set_notifications', channel_id: ch.lfg, level: 'all', mute: 'off' });

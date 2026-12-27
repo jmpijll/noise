@@ -24,10 +24,10 @@ For the host, start with `cargo test --locked`. On Windows run `./desktop/build.
 
 ## Design is part of review
 
-Read the [spec](docs/design-system/README.md) first. Use the existing component and [role tokens](src/browser/tokens.css). The [interactive library](docs/design-system/index.html) opens directly in a browser. The same rules apply to the Windows shell, mobile layout, accessibility states and text in controls.
+Read the [design system](docs/design-system/README.md) first. Work that follows its named rules needs no design decision. [Who decides](docs/design-system/README.md#who-decides) draws the line. Use the existing component and [role tokens](src/browser/tokens.css). The [interactive library](docs/design-system/index.html) opens directly in a browser. The same rules apply to the Windows shell, mobile layout, accessibility states and text in controls.
 
 1. For a visible change, include **two distinct links** to matching before and after frames with synthetic data. Keep dimensions, scale, theme and scroll position fixed. Include a phone and Windows caption view when affected. You can generate samples with `node scripts/ui-shots.mjs --no-mockup --only chat,chat-phone --out target/review`.
-2. Cite the applicable spec section or decision. For a new pattern or a change to the spec, show at least three labelled options with trade-offs and get a maintainer decision. Record it in the spec. Keep the alternatives in the library and add a regression check.
+2. Cite the rule or decision you followed, such as `confirm` or W104. For a new pattern or a change to a rule, show at least three labelled options with trade-offs and get a maintainer decision. Record it in [decisions.md](docs/design-system/decisions.md) with the next free ID. Keep the alternatives in the library and add a regression check.
 3. Exercise Dark, Paper, Contrast, long labels, keyboard focus, touch, 150% scaling and reduced motion where relevant. Run the [design checks](docs/design-system/README.md#verification) against both the library and the real feature. Say which checks used a physical device, emulation or inspection.
 4. Use **unchanged** only for work with no user-visible change. Explain why when touching client files. A maintainer checks that classification and the actual visuals. Passing automation alone cannot approve a design.
 

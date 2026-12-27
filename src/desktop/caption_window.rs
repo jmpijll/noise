@@ -42,14 +42,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, BN_CLICKED, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, HMENU, HTTOP, HWND_TOP, IDC_ARROW, IDC_SIZENS, IsIconic, IsWindow, IsZoomed, LWA_ALPHA,
-    LoadCursorW, PostMessageW, RegisterClassExW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
-    WM_COMMAND, WM_ERASEBKGND, WM_KILLFOCUS, WM_SETFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_SETCURSOR, WM_SYSCOMMAND, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_VISIBLE,
+    EnableMenuItem, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetSystemMenu, GetWindow, GetWindowLongPtrW, HMENU, HTTOP, HWND_TOP, IDC_ARROW, IDC_SIZENS, IsIconic,
+    IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, PostMessageW,
+    RegisterClassExW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SW_HIDE,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_COMMAND, WM_ERASEBKGND, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCOMMAND, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -72,6 +74,8 @@ struct State {
     /// The Maximise button's current name (Restore while maximised).
     named_restore: bool,
     header: f64,
+    zoom: f64,
+    zoom_aware: bool,
     colors: Colors,
     layout: Layout,
     hover: Option<Button>,
@@ -93,9 +97,9 @@ fn index(button: Button) -> usize {
 
 fn button_name(button: Button, maximized: bool) -> PCWSTR {
     match button {
-        Button::Minimize => w!("Minimise"),
+        Button::Minimize => w!("Minimize"),
         Button::Maximize if maximized => w!("Restore"),
-        Button::Maximize => w!("Maximise"),
+        Button::Maximize => w!("Maximize"),
         Button::Close => w!("Close"),
     }
 }
@@ -133,6 +137,8 @@ pub fn create(parent: isize) -> windows::core::Result<()> {
             shown: false,
             named_restore: false,
             header: caption::DEFAULT_HEADER,
+            zoom: 1.0,
+            zoom_aware: false,
             colors: Colors::default(),
             layout: caption::layout(0, 1.0, caption::DEFAULT_HEADER, false),
             hover: None,
@@ -153,6 +159,24 @@ pub fn set_style(header: f64, colors: Colors) {
         })
     });
     if shown == Some(true) {
+        relayout();
+        invalidate();
+    }
+}
+
+/// Update the active page zoom factor (W198) and whether the current page
+/// adjusts `--caption-reserve` dynamically; relayout immediately when shown.
+pub fn set_zoom(zoom: f64, zoom_aware: bool) {
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom.clamp(0.8, 2.0) } else { 1.0 };
+    let changed = STATE.with(|s| {
+        s.borrow_mut().as_mut().map(|st| {
+            let diff = (st.zoom - zoom).abs() > 1e-4 || st.zoom_aware != zoom_aware;
+            st.zoom = zoom;
+            st.zoom_aware = zoom_aware;
+            diff && st.shown
+        })
+    });
+    if changed == Some(true) {
         relayout();
         invalidate();
     }
@@ -241,7 +265,14 @@ pub fn relayout() {
             let dpi = GetDpiForWindow(st.parent);
             (if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }, IsZoomed(st.parent).as_bool())
         };
-        st.layout = caption::layout(client.right - client.left, scale, st.header, maximized);
+        st.layout = caption::layout_zoomed(
+            client.right - client.left,
+            scale,
+            st.zoom,
+            st.zoom_aware,
+            st.header,
+            maximized,
+        );
         let rename = (st.named_restore != maximized).then_some(maximized);
         st.named_restore = maximized;
         Some((st.parent, st.container, st.buttons, st.strip, st.layout, rename))
@@ -549,6 +580,14 @@ unsafe extern "system" fn button_proc(
                 result
             }
         }
+        WM_RBUTTONUP => {
+            if inside(lparam)
+                && let Some(parent) = STATE.with(|s| s.try_borrow().ok().and_then(|st| st.as_ref().map(|st| st.parent)))
+            {
+                show_system_menu(parent);
+            }
+            LRESULT(0)
+        }
         BM_CLICK => {
             let parent = STATE.with(|s| s.try_borrow().ok().and_then(|st| st.as_ref().map(|st| st.parent)));
             if let Some(parent) = parent {
@@ -566,6 +605,58 @@ unsafe extern "system" fn button_proc(
         }
         // SAFETY: the button class handles the rest (text, accessibility).
         _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Show the native window system menu (Restore, Move, Size, Minimize,
+/// Maximize, Close) at the pointer when right-clicking the custom caption
+/// buttons or top resize strip.
+fn show_system_menu(parent: HWND) {
+    // SAFETY: queries and popup menu on our own top-level window on its UI thread.
+    unsafe {
+        let menu = GetSystemMenu(parent, false);
+        if menu.is_invalid() {
+            return;
+        }
+        let mut pos = POINT::default();
+        if GetCursorPos(&mut pos).is_err() {
+            return;
+        }
+        let maximized = IsZoomed(parent).as_bool();
+        let _ = EnableMenuItem(
+            menu,
+            SC_RESTORE,
+            MF_BYCOMMAND | if maximized { MF_ENABLED } else { MF_GRAYED },
+        );
+        let _ = EnableMenuItem(
+            menu,
+            SC_MOVE,
+            MF_BYCOMMAND | if maximized { MF_GRAYED } else { MF_ENABLED },
+        );
+        let _ = EnableMenuItem(
+            menu,
+            SC_SIZE,
+            MF_BYCOMMAND | if maximized { MF_GRAYED } else { MF_ENABLED },
+        );
+        let _ = EnableMenuItem(menu, SC_MINIMIZE, MF_BYCOMMAND | MF_ENABLED);
+        let _ = EnableMenuItem(
+            menu,
+            SC_MAXIMIZE,
+            MF_BYCOMMAND | if maximized { MF_GRAYED } else { MF_ENABLED },
+        );
+        let _ = EnableMenuItem(menu, SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pos.x,
+            pos.y,
+            None,
+            parent,
+            None,
+        );
+        if cmd.0 != 0 {
+            let _ = PostMessageW(Some(parent), WM_SYSCOMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
+        }
     }
 }
 
@@ -589,20 +680,21 @@ fn paint(hwnd: HWND, button: Button) {
     let snapshot = STATE.with(|s| {
         let state = s.try_borrow().ok()?;
         let st = state.as_ref()?;
-        Some((st.parent, st.colors, st.hover, st.pressed))
+        Some((st.parent, st.colors, st.hover, st.pressed, st.zoom, st.zoom_aware))
     });
     let mut ps = PAINTSTRUCT::default();
     // SAFETY: a standard WM_PAINT cycle on our own window; every GDI object
     // created here is selected out and deleted before returning.
     unsafe {
         let hdc = BeginPaint(hwnd, &mut ps);
-        if let Some((parent, colors, hover, pressed)) = snapshot {
+        if let Some((parent, colors, hover, pressed, zoom, zoom_aware)) = snapshot {
             let mut rect = RECT::default();
             let _ = GetClientRect(hwnd, &mut rect);
             let active = GetForegroundWindow() == parent;
             let maximized = IsZoomed(parent).as_bool();
             let dpi = GetDpiForWindow(parent);
             let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
+            let glyph_scale = if zoom_aware { scale } else { scale * zoom };
             let look = caption::look(
                 &colors,
                 button,
@@ -614,7 +706,7 @@ fn paint(hwnd: HWND, button: Button) {
             FillRect(hdc, &rect, brush);
             let _ = DeleteObject(HGDIOBJ(brush.0));
             let font = CreateFontW(
-                -((GLYPH_SIZE * scale).round() as i32),
+                -((GLYPH_SIZE * glyph_scale).round() as i32),
                 0,
                 0,
                 0,
@@ -692,6 +784,12 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                         LPARAM(packed as isize),
                     );
                 }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if let Some(parent) = STATE.with(|s| s.try_borrow().ok().and_then(|st| st.as_ref().map(|st| st.parent))) {
+                show_system_menu(parent);
             }
             LRESULT(0)
         }

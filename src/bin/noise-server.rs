@@ -1,7 +1,7 @@
 use std::{env, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
-use noise_relay::{accounts, identity, product, relay, transport};
+use noise_relay::{accounts, identity, invite, product, relay, transport, web};
 
 #[path = "server/lifecycle.rs"]
 mod lifecycle;
@@ -67,23 +67,46 @@ async fn main() -> Result<()> {
             let pin = identity::fingerprint(&Path::new(dir).join("client"))?;
             println!("{}", noise_relay::invite::format_pin(&pin));
         }
-        [cmd, dir, address @ ..] if cmd == "bootstrap" && address.len() <= 1 => {
-            let pin = identity::fingerprint(&Path::new(dir).join("client"))?;
+        [cmd, rest @ ..] if cmd == "bootstrap" => {
+            let json = rest.iter().any(|a| a == "--json");
+            let mut args = rest.iter().filter(|a| *a != "--json");
+            let dir = Path::new(args.next().context("missing identity directory")?);
+            product::check_no_pending_restore(dir)?;
+            let pin = identity::fingerprint(&dir.join("client"))?;
             let transport = transport::NativeTransport::configured()?;
-            let address = address
-                .first()
+            let address = args
+                .next()
                 .map(|s| s.to_str().context("invalid address"))
                 .transpose()?;
+            ensure!(
+                args.next().is_none(),
+                "expected at most one public host and port"
+            );
             if let Some(addr) = address {
                 ensure!(
-                    noise_relay::invite::valid_address(addr),
+                    invite::valid_address(addr),
                     "expected a public host and port"
                 );
             }
-            let mut db = product::open_store(Path::new(dir), true)?;
-            let mut result = accounts::bootstrap(&mut db)?;
+            let origins = env::var_os(web::ENV_ORIGINS)
+                .filter(|s| !s.is_empty())
+                .or_else(|| env::var_os(web::ENV_PUBLIC_ORIGIN))
+                .unwrap_or_default();
+            let origins = web::parse_origins(origins.to_str().context("invalid web origin")?)?;
+            product::setup::prepare(dir)?;
+            let mut db = product::open_store(dir, false)?;
+            let mut result = product::setup::manual_bootstrap(dir, &mut db)?;
+            if let Some(origin) = web::public_https_origin(&origins) {
+                let link = invite::owner_link(
+                    origin,
+                    &pin,
+                    result["invite"].as_str().context("missing invite")?,
+                );
+                result["web_url"] = link.into();
+            }
+            // Legacy native-only callers have no HTTPS address to print.
             if let Some(addr) = address {
-                result["url"] = noise_relay::invite::Invite::new(
+                result["url"] = invite::Invite::new(
                     addr,
                     pin,
                     result["invite"].as_str().context("missing invite")?,
@@ -92,7 +115,16 @@ async fn main() -> Result<()> {
                 .link()
                 .into();
             }
-            println!("{result}");
+            ensure!(
+                accounts::publish_if_current(&mut db, &result, || {
+                    if !json && let Some(link) = result["web_url"].as_str() {
+                        invite::print_owner_link(link);
+                    } else {
+                        println!("{result}");
+                    }
+                })?,
+                "A newer owner link was made. Use the latest bootstrap output."
+            );
         }
         [cmd, dir] if cmd == "admin" => {
             let input = product::read_request(std::io::stdin().lock())?;
@@ -158,7 +190,7 @@ async fn main() -> Result<()> {
                 // Check for a pending restore journal before reading any state
                 // files (such as client/server.der), so recovery instructions
                 // are never hidden behind a missing-certificate error.
-                product::check_no_pending_restore(dir)?;
+                product::setup::prepare(dir)?;
             }
             let addr = address
                 .to_str()
@@ -193,7 +225,7 @@ async fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage: noise-server init|fingerprint|admin|host-status|host-stop <directory> | bootstrap <directory> [host:port] | restore <directory> <backup.tgz> [--check] [--if-schema-newer-than <schema-version>] | host|host-start|serve|check <directory> <ip:port> | web-cert <new-directory> <host>"
+            "usage: noise-server init|fingerprint|admin|host-status|host-stop <directory> | bootstrap <directory> [host:port] [--json] | restore <directory> <backup.tgz> [--check] [--if-schema-newer-than <schema-version>] | host|host-start|serve|check <directory> <ip:port> | web-cert <new-directory> <host>"
         ),
     }
     Ok(())

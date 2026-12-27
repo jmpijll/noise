@@ -348,6 +348,43 @@ async fn collect(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn address_refresh_changes_new_answers_and_keeps_connected_audio() -> Result<()> {
+    bounded(async {
+        let host = Host::start().await?;
+        let gateway = host.gateway(|_| ()).await?;
+        let from = host.member("Talker").await?;
+        let to = host.member("Listener").await?;
+        let later = host.member("Later").await?;
+        let original = gateway.public_addr();
+        let watching = [(Direction::Watch, Kind::Audio, 1)];
+        let pending = SocketAddr::from(([0, 0, 0, 0], original.port()));
+        gateway.set_public_addr(pending)?;
+        assert!(browser(&gateway, &to, &watching).await.is_err());
+        gateway.set_public_addr(original)?;
+        let mut viewer = browser(&gateway, &to, &watching).await?;
+        let mut publisher = browser(&gateway, &from, &[(Direction::Publish, Kind::Audio, 1)]).await?;
+        viewer.wait_connected().await?;
+        publisher.wait_connected().await?;
+
+        let next = SocketAddr::from(([127, 0, 0, 2], original.port()));
+        gateway.set_public_addr(next)?;
+        let (_new_browser, sdp) = connect_browser(
+            &gateway, &later, &watching, None, &[], &[], str0m_config(),
+        ).await?;
+        assert!(sdp.lines().any(|line| line.starts_with("a=candidate:")
+            && line.contains(&format!("127.0.0.2 {} typ host", original.port()))));
+        let mid = viewer.mids[0];
+        for n in 0..30 {
+            publisher.write.send((publisher.mids[0], opus(0xa1, n)))?;
+            sleep(Duration::from_millis(20)).await;
+        }
+        let seen = collect(&mut viewer, |packets| packets.get(&mid).is_some_and(|p| p.len() >= 5)).await;
+        assert!(seen.get(&mid).is_some_and(|packets| packets.len() >= 5));
+        Ok(())
+    }).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn browsers_exchange_opus_and_vp8_with_native_relay() -> Result<()> {
     bounded(async {
         let host = Host::start().await?;

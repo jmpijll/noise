@@ -72,14 +72,14 @@ impl Failure {
     pub fn message(&self) -> String {
         match self {
             Self::Gateway(status) => format!(
-                "The server's proxy answered HTTP {status}: the server is restarting or cannot be reached from its proxy."
+                "Can’t reach the server through its proxy (HTTP {status})."
             ),
             Self::Http(status) => format!("The server answered HTTP {status}."),
             Self::Network(code) => {
-                format!("The server could not be reached (network error {code}).")
+                format!("Can’t reach the server (network error {code}).")
             }
             Self::Refused(code) => format!(
-                "The connection to the server was refused: its certificate or a sign-in was not accepted (error {code})."
+                "Couldn’t connect to the server. Check its certificate or your sign-in (error {code})."
             ),
             Self::NotNoise => "The server answered, but Noise did not start there.".to_owned(),
         }
@@ -148,6 +148,9 @@ pub struct PageLoad {
     pending: Option<Failure>,
     probing: bool,
     /// A retry (automatic or the person's) is loading.
+    /// One attempt for this navigation only, after the probe confirms
+    /// that no Noise page survived. HTTP errors stay on their usual path.
+    offline: bool,
     retrying: bool,
 }
 
@@ -175,10 +178,22 @@ impl PageLoad {
     /// A top-level navigation of the page started (any: the page's own, a
     /// retry, a reload by the watchdog): a retry still waiting is cancelled.
     pub fn navigation_started(&mut self) {
+        self.offline = false;
         self.generation += 1;
         self.probing = false;
         self.scheduled = None;
         self.pending = None;
+    }
+
+    pub fn finished(&mut self, status: Option<u16>, success: bool, web_error: i32) -> Plan {
+        // COREWEBVIEW2_WEB_ERROR_STATUS: no response and an explicit
+        // unreachable server, timeout, lost connection or failed DNS lookup.
+        self.offline = status == Some(0) && !success && matches!(web_error, 6 | 7 | 9..=13);
+        self.completed(classify(status.unwrap_or(0), success, web_error))
+    }
+
+    pub fn take_offline(&mut self) -> bool {
+        std::mem::take(&mut self.offline) && self.invite.is_none()
     }
 
     /// The main document finished loading, with `verdict` (`classify`).
@@ -306,6 +321,32 @@ pub fn parse_probe(result: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_disconnected_main_request_can_use_saved_files_and_only_once() {
+        for error in 0..=19 {
+            let mut page = PageLoad::default();
+            let plan = page.finished(Some(0), false, error);
+            if let Plan::Probe(g) = plan {
+                page.probed(g, Some(false), Instant::now());
+            }
+            assert_eq!(page.take_offline(), matches!(error, 6 | 7 | 9..=13));
+            assert!(!page.take_offline());
+        }
+        let mut page = PageLoad::default();
+        page.finished(None, false, 12);
+        assert!(!page.take_offline(), "unknown HTTP status is not a confirmed outage");
+        for status in [200, 302, 401, 403, 404, 408, 409, 429, 500, 502, 503, 504] {
+            page.finished(Some(status), false, 12);
+            assert!(!page.take_offline());
+        }
+        page.finished(Some(0), false, 13);
+        page.navigation_started();
+        assert!(!page.take_offline());
+        page.replace_request("https://a.example/client/#invitation");
+        page.finished(Some(0), false, 7);
+        assert!(!page.take_offline());
+    }
 
     #[test]
     fn main_document_results_are_classified() {

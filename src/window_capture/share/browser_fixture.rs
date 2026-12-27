@@ -68,6 +68,8 @@ async fn publish_generated_to_browser() -> Result<()> {
         link: None,
         preview: false,
         audio_lane: None,
+        pause_gate: PauseGate::new(false),
+        pause_on_minimize: true,
     };
     let started = Instant::now();
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;

@@ -491,10 +491,19 @@ fn ensure_private_channel_overrides(tx: &Transaction<'_>) -> Result<()> {
 /// invite valid for 24 hours. Running it again before it is redeemed revokes
 /// the previous owner invite.
 pub fn bootstrap(db: &mut Connection) -> Result<Value> {
+    bootstrap_if_empty(db, |_| Ok(true))?.ok_or_else(|| Denied::Conflict("already_bootstrapped").into())
+}
+
+/// Check and rotate under the same write lock as an invite redemption.
+pub(crate) fn bootstrap_if_empty(
+    db: &mut Connection,
+    eligible: impl FnOnce(&Transaction<'_>) -> Result<bool>,
+) -> Result<Option<Value>> {
     let tx = begin(db)?;
-    let members: i64 = tx.query_row("SELECT count(*) FROM members", [], |r| r.get(0))?;
-    if members > 0 {
-        return deny(Denied::Conflict("already_bootstrapped"));
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM members)", [], |r| r.get(0))?
+        || !eligible(&tx)?
+    {
+        return Ok(None);
     }
     let now = now();
     tx.execute(
@@ -510,5 +519,53 @@ pub fn bootstrap(db: &mut Connection) -> Result<Value> {
     )?;
     let invite_id = tx.last_insert_rowid();
     tx.commit()?;
-    Ok(json!({"invite_id": invite_id, "invite": token, "expires_at": expires_at, "max_uses": 1}))
+    Ok(Some(json!({"invite_id": invite_id, "invite": token, "expires_at": expires_at, "max_uses": 1})))
+}
+
+/// Keep publication and later rotations mutually exclusive.
+pub fn publish_if_current(db: &mut Connection, claim: &Value, publish: impl FnOnce()) -> Result<bool> {
+    use anyhow::Context;
+    // Take the same immediate lock as bootstrap and join. Recheck after
+    // startup work, then hold the lock until the complete block is flushed.
+    let tx = begin(db)?;
+    let current: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM invites WHERE id=?1 AND token_hash=?2
+          AND grants_owner=1 AND revoked_at IS NULL AND expires_at>?3 AND uses=0)
+          AND NOT EXISTS(SELECT 1 FROM members)",
+        params![
+            claim["invite_id"].as_i64().context("missing owner invite id")?,
+            hash(INVITE, claim["invite"].as_str().context("missing owner invite")?),
+            now()
+        ],
+        |r| r.get(0),
+    )?;
+    if !current {
+        return Ok(false);
+    }
+    publish();
+    std::io::Write::flush(&mut std::io::stdout())?;
+    tx.commit()?;
+    Ok(true)
+}
+
+#[test]
+fn a_manual_rotation_before_publication_suppresses_the_old_link() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("noise.sqlite3");
+    let mut starting = Connection::open(&path)?;
+    schema(&starting)?;
+    let prior = bootstrap(&mut starting)?;
+    let mut operator = Connection::open(&path)?;
+    let latest = bootstrap(&mut operator)?;
+    let mut printed = false;
+    assert!(!publish_if_current(&mut starting, &prior, || printed = true)?);
+    assert!(!printed);
+    operator.busy_timeout(std::time::Duration::ZERO)?;
+    assert!(publish_if_current(&mut starting, &latest, || {
+        assert!(bootstrap(&mut operator).is_err(), "manual rotation must wait for output");
+        printed = true;
+    })?);
+    assert!(printed);
+    assert!(bootstrap(&mut operator).is_ok());
+    Ok(())
 }

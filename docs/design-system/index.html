@@ -6,6 +6,7 @@
 <link rel="stylesheet" href="../../src/browser/tokens.css">
 <link rel="stylesheet" href="../../src/browser/client.css">
 <link rel="stylesheet" href="../../src/browser/live.css">
+  <link rel="stylesheet" href="../../src/browser/chat.css">
 <link rel="stylesheet" href="../../src/browser/room-media.css">
 <link rel="stylesheet" href="../../src/browser/streaming.css">
 <link rel="stylesheet" href="../../src/browser/mac-share.css">
@@ -59,6 +60,13 @@ html:has(body#library),body#library {position:static;height:auto;min-height:100v
 #phone-landscape-watch .w92-meta {margin:var(--sp-4) 0 0;text-align:center;font:500 var(--fs-3) var(--mono);color:var(--fg3)}
 #phone-landscape-watch .wd-result {margin-top:var(--sp-6);font-size:var(--fs-6);color:var(--fg2)}
 @media (forced-colors:active) {#phone-landscape-watch .w92-device {background:Canvas;border:1px solid CanvasText;box-shadow:none}}
+</style>
+<style id="shared-parts-styles">
+/* Position only: the parts keep the client's own styles. */
+.part-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:var(--panel-pad)}
+.part-grid > div {min-width:0}
+.part-grid h3 {margin:0 0 var(--sp-4);font-size:var(--fs-6)}
+#library .part-grid dialog {position:static;margin:0;width:100%;box-shadow:none}
 </style>
 <style id="file-recovery-styles">
 .file-trial {
@@ -434,6 +442,20 @@ dialog.confirm-example .confirm-content > .unsent-item,
 .confirm-example .confirm-content .group {margin:0}
 </style>
 <style id="voice-selection">
+#w238-join-demo .join-first {margin:auto;max-width:320px}
+#demo .join-options {display:flex;flex-direction:column}
+#demo .join-options [role=radio] {display:flex;align-items:center;gap:var(--sp-5);width:100%;min-height:var(--sp-12);padding:var(--sp-3-5) var(--sp-5);text-align:left;background:transparent;color:var(--fg2);border:0;border-radius:var(--control-radius);font:400 var(--fs-7) var(--ui)}
+#demo .join-options [role=radio]:hover {background:var(--bg3)}
+#demo .join-options [role=radio][aria-checked=true] {background:var(--bg4);color:var(--fg)}
+#demo .join-options [role=radio] > kbd {border:0;background:none;padding:0;width:var(--icon-xs);flex:none;font:600 var(--fs-4) var(--mono);color:var(--fg3)}
+#demo .join-options [role=radio][aria-checked=true] > kbd {color:var(--amber)}
+#demo .join-options .ot {display:flex;flex-direction:column;line-height:1.3;min-width:0}
+#demo .join-options .ot small {color:var(--fg3);font-size:var(--fs-4);font-weight:400}
+#demo .join-options .tag {margin-left:auto;color:var(--fg3);font-size:var(--fs-4)}
+#demo .join-actions .remember {flex:1 1 0;min-width:0;display:flex;align-items:center;gap:var(--action-gap);color:var(--fg2);font-size:var(--fs-6);margin:0}
+#demo .join-actions .remember input {flex:none;width:var(--sp-8);height:var(--sp-8);margin:0;accent-color:var(--amber)}
+body[data-layout="phone"] #demo .join-options [role=radio] {min-height:var(--tap)}
+body[data-layout="phone"] #demo .join-actions .remember {min-height:var(--tap);flex-basis:100%}
 .join-prompt[data-marker] [role=radio] > kbd {order:1;margin-left:auto}
 .join-prompt[data-marker] [role=radio]:has(.tag) > kbd,
 .join-prompt[data-marker="C"] [role=radio] > kbd {margin-left:0}
@@ -663,10 +685,10 @@ body[data-layout="phone"] #settings-editor [data-picker=C] #choose-output {min-h
 }
 .inline-edit-form[data-placement] .edit-hint {margin:0;white-space:nowrap;grid-column:1;grid-row:1}
 .inline-edit-form[data-placement] .ghost {grid-row:1;grid-column:2}
-.inline-edit-form[data-placement] .pri {grid-row:1;grid-column:3}
+.inline-edit-form[data-placement] .btn-accent {grid-row:1;grid-column:3}
 .inline-edit-form[data-placement=A] .edit-actions {grid-template-columns:auto auto minmax(0,1fr)}
 .inline-edit-form[data-placement=A] .ghost {grid-column:1}
-.inline-edit-form[data-placement=A] .pri {grid-column:2}
+.inline-edit-form[data-placement=A] .btn-accent {grid-column:2}
 .inline-edit-form[data-placement=A] .edit-hint {grid-column:3;justify-self:end}
 .inline-edit-form:is([data-placement=A],[data-placement=B]):has(textarea:focus) {outline:none}
 .inline-edit-form:is([data-placement=A],[data-placement=B]) textarea:focus {outline:2px solid var(--focus);outline-offset:1px}
@@ -2323,8 +2345,25 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 </div>
 </header>
 <div id="examples" data-size="standard">
+<section class="sample-area" id="join-voice-current">
+<h2 class="section-label">01 / Join voice · Current (W238)</h2>
+<p>Clicking a voice room, Join, <code>/join</code>, the palette or an opened invite joins at once. The first join on a device asks once with this small card; later joins use the last choice, and the room’s menu offers Join with mic, Join listening only and Show without joining. On a phone this card docks as a bottom sheet above the room chat.</p>
+<div id="w238-join-demo">
+<div class="join-prompt join-first">
+<div class="join-heading">
+<h3><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4zM15 8q4 4 0 8M18 5q7 7 0 14"/></svg>Join Squad up</h3>
+<button type="button" class="icon-button join-close" aria-label="Close"><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6 18 18M18 6 6 18"/></svg></button>
+</div>
+<div class="join-first-actions">
+<button type="button" class="btn-accent join-choice-btn"><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zm7 8a7 7 0 0 1-14 0m7 7v3m-4 0h8"/></svg><span>Join with mic</span></button>
+<button type="button" class="btn join-choice-btn"><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 13a8 8 0 0 1 16 0v5a2 2 0 0 1-2 2h-1v-6h3M4 13v5a2 2 0 0 0 2 2h1v-6H4"/></svg><span>Listen only</span></button>
+<button type="button" class="join-check-link">Check devices</button>
+</div>
+</div>
+</div>
+</section>
 <section class="sample-area">
-<h2 class="section-label">01 / Join voice</h2>
+<h2 class="section-label">01a / Historical comparison · Noise 2.2 join prompt (superseded by W238)</h2>
 <div class="tools">
 <label>Selected voice option · V01 trials<select id="voice-marker"><option value="A">A · Shaded row</option><option value="B" selected>B · Radio buttons (selected)</option><option value="C">C · Checkmark</option></select></label>
 <label>Starting choice · V02 trials<select id="voice-tag"><option value="A">A · Default</option><option value="B" selected>B · Saved for this room (selected)</option><option value="C">C · No label</option></select></label>
@@ -2363,6 +2402,85 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 </section>
 <section class="sample-area">
 <h2 class="section-label">02 / Settings</h2>
+<div id="settings-pages-trial">
+  <h3>W240 · Settings pages</h3>
+  <div class="tools samples">
+    <label>Layout <select id="example-layout">
+      <option value="A">A · Current · 11 pages</option>
+      <option value="before">Before · 18 pages</option>
+      <option value="B">B · Compact rows on 18 pages</option>
+    </select></label>
+    <button class="btn" type="button" id="example-find-rate">Find Frame rate</button>
+  </div>
+  <p id="example-tradeoff"></p>
+  <div class="settings-frame">
+    <div><strong>Settings</strong><ol id="example-pages"></ol></div>
+    <div>
+      <h3 id="example-page"></h3>
+      <div class="card">
+        <label>Microphone <select><option>System default</option><option>Desk mic</option></select></label>
+        <label><span id="example-speaker">Speaker</span> <select><option>System default</option><option>USB headset</option></select></label>
+        <label>Input mode <select><option>Voice activity</option><option>Push-to-talk</option></select></label>
+        <label>Noise suppression <select><option>Off</option><option selected>Standard</option><option>Strong</option></select></label>
+      </div>
+      <div class="card">
+        <label>Voice volume <input type="range" value="100"></label>
+        <label id="example-stream">Stream volume <input type="range" value="100"></label>
+      </div>
+      <details class="card settings-fold" id="example-advanced">
+        <summary class="card-h">Advanced <small></small></summary>
+        <label>Echo cancellation <input class="sw" type="checkbox" role="switch"></label>
+        <label id="example-rate-row">Frame rate <select id="example-rate"><option>30 fps</option><option selected>60 fps</option></select></label>
+      </details>
+      <div id="example-old-share" class="card" hidden><h3>Streaming</h3></div>
+    </div>
+  </div>
+</div>
+<style>
+#settings-pages-trial .settings-frame {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:var(--panel-pad);padding:var(--panel-pad);background:var(--bg2);border-radius:var(--dialog-radius)}
+#settings-pages-trial ol {padding:0;list-style:none;color:var(--fg2)}
+#settings-pages-trial li {padding:var(--action-gap);border-radius:var(--control-radius)}
+#settings-pages-trial [aria-current] {background:var(--bg4);color:var(--amber)}
+#settings-pages-trial .card {padding:var(--panel-pad)}
+#settings-pages-trial :is(.card label,summary) {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--action-gap);min-height:var(--tap)}
+#settings-pages-trial :is(select,input) {max-width:100%;min-width:0}
+#settings-pages-trial [hidden] {display:none}
+</style>
+<script>
+(() => {
+  const part = name => document.getElementById('example-' + name);
+  const old = ['Profile','Account & devices','Voice & audio','Streaming','Keybinds','Notifications','Appearance','Accessibility','Developer','Windows app','Diagnostics','Overview & health','Channels','Roles & permissions','Members','Bans','Invites','Emoji & sounds'];
+  const current = ['Account','Voice & video','Notifications','Appearance','Keybinds','Accessibility','App & support','Overview','Channels','People','Emoji & sounds'];
+  const draw = () => {
+    const trial = part('layout').value, merged = trial === 'A', before = trial === 'before';
+    part('tradeoff').textContent = merged ? 'Voice and stream levels sit together. Sharing quality is one step inside Advanced.'
+      : before ? 'Separate pages make each topic explicit. Finding a second volume takes a page change.'
+      : 'The old page names stay familiar. Stream volume and sharing quality live on different pages.';
+    part('page').textContent = merged ? 'Voice & video' : 'Voice & audio';
+    part('speaker').textContent = before ? 'Output' : 'Speaker';
+    part('pages').replaceChildren(...(merged ? current : old).map(name => {
+      const row = document.createElement('li');
+      row.textContent = name;
+      if (name === part('page').textContent) row.setAttribute('aria-current', 'page');
+      return row;
+    }));
+    const more = part('advanced'), share = part('old-share');
+    more.open = false;
+    share.hidden = merged;
+    (merged ? more : share).append(part('rate-row'));
+    (before ? share : part('advanced').previousElementSibling).append(part('stream'));
+    const count = more.querySelectorAll('label').length;
+    more.querySelector('small').textContent = count + (count === 1 ? ' setting' : ' settings');
+  };
+  part('layout').onchange = draw;
+  part('find-rate').onclick = () => {
+    if (part('advanced').contains(part('rate'))) part('advanced').open = true;
+    part('rate').focus();
+  };
+  draw();
+})();
+</script>
+<h3>Earlier trials · Voice &amp; audio before W238 and W240</h3>
 <div class="tools samples">
 <label>When joining voice · V07 trials<select id="preference-trial"><option value="A">A · Check devices</option><option value="B">B · Ask before using mic</option><option value="C" selected>C · All descriptions (selected)</option></select></label>
 <label>Placement · V08 trials<select id="placement-trial"><option value="A">A · Inside Advanced</option><option value="B" selected>B · Above Advanced (selected)</option><option value="C">C · Before Microphone</option></select></label>
@@ -2451,7 +2569,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 </section>
 <section class="sample-area">
 <h2 class="section-label">03 / Actions and feedback</h2>
-<div class="samples"><button class="btn pri" id="open">Open dialog</button><button class="btn" id="save">Save changes</button><button class="btn ghost" id="reset">Reset</button><button class="btn" disabled>Unavailable</button><span class="badge">3</span><kbd class="kbd">Esc</kbd></div>
+<div class="samples"><button class="btn btn-accent" id="open">Open dialog</button><button class="btn" id="save">Save changes</button><button class="btn ghost" id="reset">Reset</button><button class="btn" disabled>Unavailable</button><span class="badge">3</span><kbd class="kbd">Esc</kbd></div>
 <output id="status">Tab through the controls to inspect focus. Escape closes the dialog.</output>
 </section>
 </div>
@@ -2460,6 +2578,25 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <div id="palette" class="swatches"></div>
 <div id="spacing" class="swatches"></div>
 <p>Use 8 px between actions and 16 px inside panels. The roomy trial is local to this page.</p>
+</section>
+<section class="sample-area" id="shared-parts">
+<h2 class="section-label">04b / Dialogs, questions, files and notices</h2>
+<p>Copy these. They are the shipped classes with no page styles except their position. The rules are <a href="README.md#dialog">dialog</a>, <a href="README.md#confirm">confirm</a>, <a href="README.md#field">field</a> and <a href="README.md#notice">notice</a>.</p>
+<div class="part-grid">
+<div><h3>A short task. × and one primary</h3>
+<dialog open aria-labelledby="part-task"><header class="dialog-head"><h2 id="part-task">Add a server</h2><button type="button" class="icon-button" aria-label="Close" title="Close"><svg class="i xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></header>
+<label>Server address or web invite<input placeholder="https://noise.example.org/client/" autocomplete="off"></label>
+<div class="dialog-actions"><button type="button" class="btn-accent">Open server</button></div></dialog></div>
+<div><h3>A question. Cancel first, the verb again, red when it destroys</h3>
+<dialog open class="delete-dialog" aria-labelledby="part-ask" aria-describedby="part-ask-lead"><h2 id="part-ask">Delete #general?</h2><p class="delete-lead" id="part-ask-lead">Its messages and files are deleted for everyone. This can’t be undone.</p>
+<div class="dialog-actions"><button type="button">Cancel</button><button type="button" class="is-danger">Delete channel</button></div></dialog></div>
+<div><h3>A file. The button opens the picker, the name appears beside it</h3>
+<div class="file-pick" role="group" aria-labelledby="part-file"><span class="field-label" id="part-file">Image, up to 128 KB</span>
+<input class="sr-only" type="file" id="part-file-input" tabindex="-1" aria-hidden="true" accept="image/png,image/webp,image/gif">
+<div class="picture-actions"><button type="button" class="btn" id="part-choose" aria-describedby="part-file-state">Choose image…</button><span class="picture-state" id="part-file-state" role="status"></span></div></div></div>
+<div><h3>A notice. What happened, then one action</h3>
+<aside class="stream-toast" aria-label="Sharing video only"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg><div><b>Sharing video only</b><small>The browser didn’t include audio.</small></div><button type="button">Change source</button><button type="button" class="dismiss" aria-label="Dismiss"><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></aside></div>
+</div>
 </section>
 <section class="sample-area">
 <h2 class="section-label">05 / Unsent attachments · R16 trials</h2>
@@ -2492,7 +2629,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <p class="edit-notice" role="status" hidden>This message was changed elsewhere since you started editing.</p>
 <div class="edit-actions">
 <small class="edit-hint"><span class="kbd">Esc</span> cancel · <span class="kbd">Enter</span> save</small>
-<button type="button" class="btn ghost">Cancel</button><button type="submit" class="btn pri">Save</button>
+<button type="button" class="btn ghost">Cancel</button><button type="submit" class="btn btn-accent">Save</button>
 </div>
 </form>
 </div>
@@ -2509,7 +2646,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <div class="post-text" tabindex="-1" id="return-original">Eight works for me.</div>
 <form class="inline-edit-form" data-placement="C">
 <textarea rows="1" aria-label="Edit example on phone">Let’s start at 8:30.</textarea>
-<div class="edit-actions"><button type="button" class="btn ghost">Cancel</button><button type="submit" class="btn pri">Save</button></div>
+<div class="edit-actions"><button type="button" class="btn ghost">Cancel</button><button type="submit" class="btn btn-accent">Save</button></div>
 </form>
 </div>
 <output id="return-result"></output>
@@ -2523,7 +2660,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <p>Try Return in this sample draft. On a connected keyboard, Ctrl+Enter or ⌘+Enter simulates sending. Your keyboard may ignore a requested label.</p>
 <form id="compose-example">
 <textarea rows="1" aria-label="Phone message or thread reply" placeholder="Write a message">See you at eight!</textarea>
-<button type="submit" class="btn pri">Send</button>
+<button type="submit" class="btn btn-accent">Send</button>
 </form>
 <output id="compose-result"></output>
 </section>
@@ -2825,7 +2962,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <div class="switch-state">No AV1 decoder</div>
 <div class="switch-actions">
 <button type="button" class="btn decode-return">Back to the Lounge call</button>
-<button type="button" class="btn pri decode-watch">Watch Mara again</button>
+<button type="button" class="btn btn-accent decode-watch">Watch Mara again</button>
 </div>
 </div>
 <div class="switch-result" role="status"></div>
@@ -2908,10 +3045,10 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 </select></label>
 <label>Input<select id="prior-input">
 <option value="voice">Voice activity</option>
-<option value="ptt">Push to talk</option>
+<option value="ptt">Push-to-talk</option>
 <option value="denied">Access denied</option>
 </select></label>
-<button type="button" class="btn pri" id="prior-start">Turn on mic</button>
+<button type="button" class="btn btn-accent" id="prior-start">Turn on mic</button>
 <button type="button" class="btn" id="prior-reset">Reset</button>
 </div>
 <div id="prior-sample" class="mic-sample">
@@ -2942,7 +3079,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <option value="page">In-app shortcut</option>
 <option value="global">Windows background key</option>
 </select></label>
-<button type="button" class="btn pri" id="deaf-start">Try turning on mic</button>
+<button type="button" class="btn btn-accent" id="deaf-start">Try turning on mic</button>
 <button type="button" class="btn" id="deaf-restore">Undeafen</button>
 <button type="button" class="btn" id="deaf-reset">Reset</button>
 </div>
@@ -2963,10 +3100,10 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 </select></label>
 <label>Input<select id="moderator-input">
 <option value="voice">Voice activity</option>
-<option value="ptt">Push to talk</option>
+<option value="ptt">Push-to-talk</option>
 <option value="denied">Access denied</option>
 </select></label>
-<button type="button" class="btn pri" id="moderator-start">Try turning on mic</button>
+<button type="button" class="btn btn-accent" id="moderator-start">Try turning on mic</button>
 <button type="button" class="btn" id="moderator-lift">Moderator lifts mute</button>
 <button type="button" class="btn" id="moderator-reset">Reset</button>
 </div>
@@ -2990,7 +3127,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <option value="deaf">Deafened</option>
 <option value="moderator">Moderator mute</option>
 <option value="denied">Access denied on request</option>
-<option value="ptt">Push to talk</option>
+<option value="ptt">Push-to-talk</option>
 </select></label>
 <button type="button" class="btn" id="pill-reset">Reset</button>
 </div>
@@ -3014,7 +3151,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <label>Condition<select id="system-mode">
 <option value="voice">Access granted</option>
 <option value="prior">Previously muted</option>
-<option value="ptt">Push to talk</option>
+<option value="ptt">Push-to-talk</option>
 <option value="permission">Permission needed</option>
 <option value="denied">Access denied</option>
 <option value="missing">No input device</option>
@@ -3023,7 +3160,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <option value="connecting">Connecting</option>
 <option value="unsupported">No command received</option>
 </select></label>
-<button type="button" class="btn pri" id="system-press">Press system mic</button>
+<button type="button" class="btn btn-accent" id="system-press">Press system mic</button>
 <button type="button" class="btn" id="system-return" hidden>Return to Noise</button>
 <button type="button" class="btn" id="system-reset">Reset</button>
 </div>
@@ -3047,7 +3184,7 @@ body[data-layout="phone"] .inline-edit-form[data-placement] textarea {font-size:
 <option value="muted">Muted</option>
 <option value="deaf">Deafened</option>
 <option value="moderator">Moderator mute</option>
-<option value="ptt">Push to talk</option>
+<option value="ptt">Push-to-talk</option>
 <option value="connecting">Connecting</option>
 <option value="missing">No latency yet</option>
 </select></label>
@@ -8042,7 +8179,7 @@ body[data-layout="phone"] #session-remember-lock :is(.srl-secondary, .chrome-btn
 </style>
 <section class="sample-area" id="session-remember-lock">
 <h2 class="section-label">64 / Browser remember &amp; session lock</h2>
-<p>Compare <a href="README.md#desktop-workspace-decisions">W108</a> (optional 7-day browser remembering for registered sign-in and reauth) and <a href="README.md#desktop-workspace-decisions">W109</a> (context-specific lock notice when voice or screen sharing ends). Synthetic preview only; nothing stores credentials or opens devices.</p>
+<p>Compare <a href="decisions.md#w108">W108</a> (optional 7-day browser remembering for registered sign-in and reauth) and <a href="decisions.md#w109">W109</a> (context-specific lock notice when voice or screen sharing ends). Synthetic preview only; nothing stores credentials or opens devices.</p>
 <div class="tools">
   <label>Remember (W108)<select id="srl-remember-trial">
     <option value="A" selected>A · Opt-in checkbox, off by default (Selected)</option>
@@ -8078,7 +8215,7 @@ body[data-layout="phone"] #session-remember-lock :is(.srl-secondary, .chrome-btn
         <button type="button" class="btn" id="srl-switch-server">Switch server</button>
       </div>
       <h4 class="srl-heading" id="srl-auth-title">Sign in to Noise</h4>
-      <p class="srl-note" id="srl-auth-note">Use your account on this host.</p>
+      <p class="srl-note" id="srl-auth-note">Use your account on this server.</p>
       <label class="srl-field" id="srl-user-row">Username<input id="srl-user" value="Mara" autocomplete="off"></label>
       <label class="srl-field" id="srl-pass-row">Password<input id="srl-pass" type="password" value="••••••••" autocomplete="off"></label>
       <label class="srl-field" id="srl-invite-row" hidden>Invite link<input id="srl-invite" type="password" value="••••••••" autocomplete="off"></label>
@@ -8193,7 +8330,7 @@ body[data-layout="phone"] #session-remember-lock :is(.srl-secondary, .chrome-btn
     byId('srl-lock-badge').textContent = lOpt === 'A' ? 'Selected' : 'Alternative ' + lOpt;
     byId('srl-switch-server').textContent = isReauth ? 'Close' : 'Switch server';
     byId('srl-auth-title').textContent = isReauth ? 'Sign in again as Mara' : isGuest ? 'Join with an invite' : 'Sign in to Noise';
-    const authNote = isReauth ? (lOpt === 'A' ? copy.reauthNote : '') : (isGuest ? 'Use an invite link for this host.' : 'Use your account on this host.');
+    const authNote = isReauth ? (lOpt === 'A' ? copy.reauthNote : '') : (isGuest ? 'Use an invite link for this server.' : 'Use your account on this server.');
     byId('srl-auth-note').hidden = !authNote;
     byId('srl-auth-note').textContent = authNote;
     byId('srl-user-row').hidden = isReauth || isGuest;
@@ -8275,7 +8412,509 @@ body[data-layout="phone"] #session-remember-lock :is(.srl-secondary, .chrome-btn
 </script>
 <section class="sample-area" id="shared-rules">
 <h2 class="section-label">65 / Shared interactions</h2>
-<p>Try the same rule in different parts of Noise. The <a href="README.md#rules-across-the-client">scope and exceptions</a> explain where the behaviour changes.</p>
+<p>Try the same rule in different parts of Noise. The <a href="README.md">scope and exceptions</a> explain where the behaviour changes.</p>
+<details><summary>In-game voice overlay · W202</summary>
+<label>In-game voice overlay <select><option>Off</option><option>Top left</option><option>Top right</option><option>Bottom left</option><option>Bottom right</option></select></label>
+<p>Trial A kept this control on Windows alone. The shared row lets people on supported Macs choose the same corner. Sharing a whole display on Mac hides the overlay for privacy.</p></details>
+<details id="settings-disclosure"><summary>Settings and invites · W225–W230, W237</summary>
+  <p>These controls use sample data. Try finding an individual sound or refusing clipboard access.</p>
+  <div class="setting-pair">
+    <article><h3>Before · All options visible</h3>
+      <div><strong>Notifications</strong><p>How this device tells you about messages and calls.</p>
+        <label><input type="checkbox" checked> Notification sounds</label>
+        <label><input type="checkbox" checked> Voice sounds</label>
+        <label><input type="checkbox" checked> Someone joins your channel</label>
+        <label><input type="checkbox"> Push-to-talk on</label>
+      </div>
+      <p>Every cue is in reach. A long list pushes ordinary volume controls down.</p>
+    </article>
+    <article><h3>Selected · Search opens each group</h3>
+      <div><strong>Notifications</strong>
+        <label><input type="checkbox" checked> Notification sounds</label>
+        <details><summary>Advanced · 3 settings</summary>
+          <label><input type="checkbox" checked> Voice sounds</label>
+          <details><summary>Choose voice sounds</summary>
+            <label><input id="example-voice-join" type="checkbox" checked> Someone joins your channel</label>
+            <label><input type="checkbox"> Push-to-talk on</label>
+          </details>
+        </details>
+        <button type="button" class="btn" id="example-find-join">Find “Someone joins your channel”</button>
+      </div>
+      <p>Shorter on phones. Browsing a rare option takes another press. Search takes you straight to it.</p>
+    </article>
+    <article><h3>Before · Create, then copy</h3>
+      <div><strong>Invite a friend</strong>
+        <label>Expires on <input type="date" value="2026-12-27"></label>
+        <label>Number of uses <input type="number" min="1" value="1"></label>
+        <button type="button" class="btn" id="example-create">Create link</button>
+        <button type="button" class="btn" id="example-copy" hidden>Copy link</button>
+        <output></output>
+      </div>
+      <p>Limits stay in sight. A separate copy step follows every creation.</p>
+    </article>
+    <article><h3>Selected · Create and copy</h3>
+      <div><strong>Invite a friend</strong>
+        <span id="example-limits">1 use · Expires tomorrow</span>
+        <details><summary>Advanced</summary>
+          <label>Number of uses <input type="number" min="1" id="example-uses" value="1"></label>
+        </details>
+        <label><input type="checkbox" id="example-deny"> Simulate clipboard refusal</label>
+        <button type="button" class="btn" id="example-both">Create and copy link</button>
+        <input hidden readonly aria-label="Sample link" value="https://example.test/sample" id="example-result">
+        <output></output>
+      </div>
+      <p>One press for the usual link. A group host opens Advanced to change the limit.</p>
+    </article>
+  </div>
+  <h3 id="phone-notifications">Phone notifications · W237</h3>
+  <label>Simulate a phone
+    <select id="example-phone">
+      <option value="ready">Installed app or supported Android browser</option>
+      <option value="blocked">Blocked on iPhone</option>
+      <option value="unavailable">Safari tab on iPhone</option>
+      <option value="offline">Offline after enabling</option>
+    </select>
+  </label>
+  <div class="setting-pair">
+    <article><h3>Before · Install Noise</h3>
+      <div><strong>Notifications</strong>
+        <label><input class="sw" type="checkbox" checked> Interaction sounds</label>
+        <details><summary>Install Noise</summary>Use Share → Add to Home Screen on iPhone.</details>
+      </div>
+      <p>One less setting. Messages can go unnoticed while the phone is locked.</p>
+    </article>
+    <article><h3>Selected · Opt in on this phone</h3>
+      <div><strong>Notifications</strong>
+        <label id="example-phone-row">Phone notifications<input class="sw" id="example-phone-switch" type="checkbox" role="switch" aria-describedby="example-phone-status"></label>
+        <output id="example-phone-status" hidden></output>
+        <label>Interaction sounds<input class="sw" type="checkbox" role="switch" checked></label>
+        <details id="example-phone-install" hidden><summary>Install Noise</summary>Use Share → Add to Home Screen on iPhone.</details>
+        <button class="btn" type="button" id="example-phone-send">Simulate a sent message</button>
+        <div id="example-phone-offer" hidden>
+          <strong>Show phone notifications?</strong>
+          <p>Names can appear on your lock screen for direct messages, mentions and voice invites.</p>
+          <button type="button" class="btn" id="example-phone-later">Not now</button>
+          <button type="button" class="btn btn-accent" id="example-phone-enable">Enable</button>
+        </div>
+      </div>
+      <p>The switch takes a row when delivery is available. The first offer explains what other people might see.</p>
+    </article>
+  </div>
+  <h3 id="server-disclosure">Server overview and role permissions · W225</h3>
+  <label><input id="example-problem" type="checkbox"> Simulate a failed HTTPS check</label>
+  <div class="setting-pair">
+    <article><h3>Before · Readings folded</h3>
+      <div><strong>Overview &amp; health</strong>
+        <details><summary>Advanced</summary>
+          <p>9 online · 2 streams · 8.5 Mbps · 16% CPU</p>
+          <button type="button" class="btn" data-example-check>Check for updates</button><output></output>
+          <p id="example-raw-check">Public HTTPS passed</p>
+          <p>Video history · Backups · Stream diagnostics</p>
+        </details>
+      </div>
+      <p>The short page hides both the readings and the update action.</p>
+    </article>
+    <article><h3>Selected · Readings and fixes first</h3>
+      <div class="health-view"><strong>Overview &amp; health</strong>
+        <div class="hl-kpis">
+          <div class="hl-kpi"><small>Online now</small><b>9</b></div>
+          <div class="hl-kpi"><small>Live streams</small><b>2</b></div>
+          <div class="hl-kpi"><small>Upload</small><b>8.5 <span>Mbps</span></b></div>
+          <div class="hl-kpi"><small>Server</small><b>16<span>% CPU</span></b></div>
+        </div>
+        <button type="button" class="btn" data-example-check>Check for updates</button><output></output>
+        <p id="example-fix" role="status" hidden>Public HTTPS · Check the certificate.</p>
+        <details><summary>Details</summary>
+          <p>Upload counts video sent to each viewer. Server shows CPU and memory use for the Noise container.</p>
+          <p>Update and recovery steps · Reachability · Video history · Backups · Stream diagnostics</p>
+        </details>
+      </div>
+      <p>The tiles take space. The readings, action and any fix are visible on arrival.</p>
+    </article>
+    <article><h3>Before · Role grants folded</h3>
+      <div><strong>Moderator</strong>
+        <details><summary>Advanced · 2 permissions</summary>
+          <label><input type="checkbox" checked> View channels</label>
+          <p>See channels and read their history.</p>
+          <label><input type="checkbox"> Administrator</label>
+          <p>Every permission in every channel. Grant with care.</p>
+        </details>
+      </div>
+      <p>Members appear sooner. Comparing grants takes another press.</p>
+    </article>
+    <article><h3>Selected · Permissions open</h3>
+      <div><strong>Moderator</strong>
+        <details id="example-permissions" open><summary>Permissions · 2</summary>
+          <div class="setting-name">
+            <label><input type="checkbox" checked> View channels</label>
+            <button type="button" id="example-explain" class="btn" aria-label="About View channels" aria-controls="example-grant" aria-expanded="false">i</button>
+          </div>
+          <p id="example-grant" hidden>See channels and read their history.</p>
+          <label><input type="checkbox"> Administrator</label>
+          <p>Every permission in every channel. Grant with care.</p>
+        </details>
+      </div>
+      <p>Routine help takes one press. Risky grants keep the warning beside the switch.</p>
+    </article>
+  </div>
+  <h3 id="desktop-contracts">Desktop controls · W231–W235</h3>
+  <p>These examples simulate the desktop apps. They never register a key, change login settings, open a real preview or install an update.</p>
+  <div class="setting-pair">
+    <article><h3>Before · Mac mute only</h3>
+      <div><strong>Keybinds</strong>
+        <label>Mute <select><option>Noise only</option><option>Any app during calls</option></select></label>
+        <span>Deafen · In Noise</span><span>Push-to-talk · In Noise</span>
+      </div>
+      <p>Fewer controls. Two actions have no background option.</p>
+    </article>
+    <article><h3>Selected · Three voice shortcuts</h3>
+      <div><strong>Keybinds</strong>
+        <label>Mute <select><option>Noise only</option><option>Any app during calls</option></select></label>
+        <label>Deafen <select><option>Noise only</option><option>Any app during calls</option></select></label>
+        <label>Push-to-talk <select id="example-talk"><option>Noise only</option><option>Any app during calls</option></select></label>
+        <button type="button" class="btn" id="example-rebind">Change talk key to F8</button>
+        <output></output>
+      </div>
+      <p>Two more choices. Each key gets its own scope. Changing the key turns off global use.</p>
+    </article>
+  </div>
+  <div class="setting-pair">
+    <article><h3>Before · Windows startup only</h3>
+      <div><strong>Windows app · Advanced</strong>
+        <label><input type="checkbox"> Launch Noise on Windows startup</label>
+        <strong>Sharing · Mac</strong><span>Change source…</span><span>Quality</span>
+      </div>
+      <p>The Mac menu is shorter. It lacks startup control and a private stream preview.</p>
+    </article>
+    <article><h3>Selected · Available controls</h3>
+      <div><strong>App · Advanced</strong>
+        <label>Simulate <select id="example-host"><option>Mac</option><option>Windows</option><option>Older Mac</option></select></label>
+        <label id="example-login-row">Start at login<input type="checkbox" class="sw" role="switch" id="example-login" aria-describedby="example-approval"></label>
+        <output id="example-approval"></output>
+        <strong>Sharing</strong><span>Change source…</span>
+        <button type="button" class="btn" id="example-preview">Preview my stream</button>
+        <output></output><span>Quality</span>
+      </div>
+      <p>Desktop apps use the same login switch. A Mac awaiting approval names the system setting. Live shares gain one menu item on supported Macs.</p>
+    </article>
+  </div>
+  <div class="setting-pair">
+    <article><h3>Before · Two confirmations</h3>
+      <div><strong>Windows update available</strong>
+        <button type="button" class="btn" id="example-update-old">Review update</button><output></output>
+      </div>
+      <p>The page repeats the Windows confirmation. Older apps keep this step.</p>
+    </article>
+    <article><h3>Selected · One confirmation</h3>
+      <div><strong>Noise for Windows 2.4.0 → 2.4.1</strong>
+        <button type="button" class="btn" id="example-update-new">Review update</button>
+        <button type="button" class="btn" id="example-defer">Later</button>
+        <button type="button" class="btn" id="example-skip">Skip this version</button>
+        <output id="example-update-result"></output>
+      </div>
+      <p>Review goes straight to Windows. Version details and deferral choices take a row in Settings.</p>
+    </article>
+  </div>
+  <style>
+    #settings-disclosure .setting-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr)); gap:var(--panel-pad); }
+    #settings-disclosure article { display:grid; grid-template-rows:auto 1fr auto; min-width:0; }
+    #settings-disclosure article > div { display:grid; align-content:start; gap:var(--action-gap); padding:var(--panel-pad); background:var(--bg2); border:1px solid var(--line); border-radius:var(--r-lg); }
+    #settings-disclosure :is(label,summary,button) { display:flex; align-items:center; gap:var(--action-gap); min-height:var(--tap); cursor:pointer; }
+    #settings-disclosure summary { display:list-item; }
+    #settings-disclosure :is(input,select) { min-width:0; max-width:100%; }
+    #settings-disclosure label { flex-wrap:wrap; }
+    #settings-disclosure label:has(> input.sw[role=switch]) { flex-wrap:nowrap; justify-content:space-between; }
+    #settings-disclosure select { min-height:var(--tap); }
+    #settings-disclosure #example-explain { min-width:var(--tap); justify-content:center; }
+    #settings-disclosure [hidden] { display:none; }
+  </style>
+  <script>
+  (() => {
+    const byId = name => document.getElementById('example-' + name);
+    const phone = byId('phone'), phoneSwitch = byId('phone-switch');
+    const offer = byId('phone-offer'), send = byId('phone-send');
+    const phoneState = () => {
+      const mode = phone.value, blocked = mode === 'blocked';
+      byId('phone-row').hidden = mode === 'unavailable';
+      byId('phone-install').hidden = mode !== 'unavailable';
+      byId('phone-status').hidden = !blocked;
+      byId('phone-status').textContent = blocked ? 'Allow Noise in Settings › Notifications.' : '';
+      phoneSwitch.disabled = mode !== 'ready';
+      phoneSwitch.checked = mode === 'offline';
+      offer.hidden = true;
+      send.hidden = phoneSwitch.disabled;
+    };
+    phone.onchange = phoneState;
+    send.onclick = () => { send.hidden = true; offer.hidden = false; byId('phone-later').focus(); };
+    phoneSwitch.onchange = byId('phone-later').onclick = () => {
+      send.hidden = offer.hidden = true;
+      phoneSwitch.focus();
+    };
+    byId('phone-enable').onclick = () => { phoneSwitch.checked = true; phoneSwitch.onchange(); };
+    phoneState();
+    byId('problem').onchange = e => {
+      byId('fix').hidden = !e.target.checked;
+      byId('raw-check').textContent = e.target.checked ? 'Public HTTPS failed' : 'Public HTTPS passed';
+    };
+    for (const button of document.querySelectorAll('[data-example-check]')) {
+      button.onclick = () => { button.nextElementSibling.textContent = 'Sample server is up to date.'; };
+    }
+    byId('explain').onclick = e => {
+      const help = byId('grant');
+      help.hidden = !help.hidden;
+      e.currentTarget.setAttribute('aria-expanded', String(!help.hidden));
+    };
+    byId('rebind').onclick = e => {
+      byId('talk').selectedIndex = 0;
+      e.currentTarget.nextElementSibling.textContent = 'F8 works in Noise only.';
+    };
+    const hostChange = () => {
+      const mac = byId('host').value === 'Mac';
+      byId('login-row').hidden = byId('host').value === 'Older Mac';
+      byId('approval').textContent = mac && byId('login').checked ? 'Approve Noise in System Settings › General › Login Items.' : '';
+      byId('preview').hidden = !mac;
+      byId('preview').nextElementSibling.textContent = '';
+    };
+    byId('host').onchange = () => { byId('login').checked = false; hostChange(); };
+    byId('login').onchange = hostChange;
+    byId('preview').onclick = e => { e.currentTarget.nextElementSibling.textContent = 'Only you can see this preview.'; };
+    byId('update-old').onclick = e => {
+      const button = e.currentTarget;
+      const second = button.textContent === 'Update Windows app';
+      button.nextElementSibling.textContent = second ? 'Windows asks for confirmation.' : 'The page asks for confirmation.';
+      button.textContent = second ? 'Review update' : 'Update Windows app';
+    };
+    byId('update-new').onclick = () => { byId('update-result').textContent = 'Windows asks for confirmation.'; };
+    byId('defer').onclick = () => { byId('update-result').textContent = 'Saved for later.'; };
+    byId('skip').onclick = () => { byId('update-result').textContent = 'Skipped 2.4.1. You can still review it.'; };
+    byId('find-join').onclick = () => {
+      const field = byId('voice-join');
+      for (let el = field.parentElement; el; el = el.parentElement) if (el.matches('details')) el.open = true;
+      field.focus();
+    };
+    byId('create').onclick = () => {
+      byId('copy').hidden = false;
+      byId('copy').nextElementSibling.textContent = 'Sample link created.';
+    };
+    byId('copy').onclick = () => { byId('copy').nextElementSibling.textContent = 'Sample link copied.'; };
+    byId('uses').oninput = e => {
+      const n = e.target.value;
+      byId('limits').textContent = (n ? n + (n === '1' ? ' use' : ' uses') : 'Unlimited uses') + ' · Expires tomorrow';
+    };
+    byId('both').onclick = () => {
+      const result = byId('result'), denied = byId('deny').checked;
+      result.hidden = false;
+      result.nextElementSibling.textContent = denied ? 'Copy the selected link.' : 'Sample link copied.';
+      byId('both').textContent = denied ? 'Copy link' : 'Copy again';
+      if (denied) { result.focus(); result.select(); }
+    };
+  })();
+  </script>
+</details>
+<details id="invite-page-trial"><summary>Open an invite · W241</summary>
+<p>Option A is current: the server, who invited you, a name and <b>Join</b>, with one <b>Sign in</b> link. The picture is folded behind itself; key, version, expiry and uses are behind the information button. Somebody already signed in goes straight in; an invite to a voice room shows them Join first. An expired invite (W100) and a changed server key stay in full view and block joining. All names and addresses are made up.</p>
+<label>Invite state <select id="invite-page-state"><option value="valid">A · Current (name and Join)</option><option value="member">Already signed in, voice room invite (Join only)</option><option value="expired">Expired invite (blocks)</option><option value="mismatch">Changed server key (blocks)</option><option value="prior">Prior · Noise 2.3 invite card</option></select></label>
+<section class="invc" id="invite-page-card" aria-label="Invite example" style="margin:var(--sp-4) 0">
+<div class="sv" aria-hidden="true">AH</div>
+<p class="by" data-invite-when="valid member"><span class="by-av avatar" aria-hidden="true"><img class="default-portrait" alt="" src="../../assets/portraits.svg" style="object-position:33.333% center"></span><span><b>Mara</b> invited you to join</span></p>
+<div class="inv-head" id="invite-page-head">
+<h1>After Hours</h1>
+<p class="addr"><span>after-hours.example</span><button type="button" class="setting-info" data-invite-when="valid member expired" aria-label="About this invite" title="About this invite" aria-controls="invite-page-trust" aria-expanded="false"><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg></button></p>
+</div>
+<div class="trust" id="invite-page-trust" data-invite-when="mismatch" hidden>
+<span class="vf" data-mark="ok" data-invite-when="valid member expired"><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>Server key matches this invite</span>
+<span class="vf" data-mark="bad" data-invite-when="mismatch"><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-8 9-4.5-1.5-8-4-8-9V6c3 0 5-1 8-3 3 2 5 3 8 3z"/></svg>Server key doesn’t match this invite</span>
+<span class="dt" data-invite-when="valid member">Noise 2.4.0 · key 209c…7752</span>
+<span class="dt" data-invite-when="valid member">invite expires in 6 days · 5 uses left</span>
+<span class="dt" data-invite-when="expired">Noise 2.4.0 · key 209c…7752</span>
+<span class="dt" data-invite-when="mismatch">expected key 209c…7752</span>
+</div>
+<div class="invc-form" data-invite-when="valid member">
+<div class="who" data-invite-when="valid">
+<label for="invite-page-name">Your name</label>
+<button type="button" class="face" aria-label="Choose your picture" title="Choose your picture" aria-expanded="false" aria-controls="invite-page-pick"><span class="avatar" aria-hidden="true"><img class="default-portrait" alt="" src="../../assets/portraits.svg" style="object-position:0% center"></span><span class="pencil" aria-hidden="true"><svg class="i xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 7a2.8 2.8 0 0 0-4-4L4 16l-1 5 5-1zM15 5l4 4"/></svg></span></button>
+<input id="invite-page-name" autocomplete="off" value="Rik">
+</div>
+<div class="pick" id="invite-page-pick" role="group" aria-label="Your picture" hidden><button type="button" class="pk avatar" aria-pressed="false" aria-label="Portrait 1"><img class="default-portrait" alt="" src="../../assets/portraits.svg" style="object-position:0% center"></button><button type="button" class="pk avatar" aria-pressed="false" aria-label="Portrait 2"><img class="default-portrait" alt="" src="../../assets/portraits.svg" style="object-position:33.333% center"></button><button type="button" class="pk avatar" aria-pressed="false" aria-label="Portrait 3"><img class="default-portrait" alt="" src="../../assets/portraits.svg" style="object-position:66.667% center"></button><button type="button" class="pk avatar" aria-pressed="false" aria-label="Portrait 4"><img class="default-portrait" alt="" src="../../assets/portraits.svg" style="object-position:100% center"></button><button type="button" class="pk up" aria-label="Upload an image" title="Upload an image"><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M5 21h14"/></svg></button></div>
+<button type="button" class="go btn-accent">Join</button>
+<p class="alt"><a href="#invite-page-trial" aria-label="Sign in to After Hours">Sign in</a></p>
+</div>
+<div class="ist" data-tone="warn" data-invite-when="expired"><b><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 9v4m0 4v.01M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0"/></svg>Invite expired</b><span>It expired on 28 Nov. Ask Mara for a new link.</span></div>
+<div class="ist" data-tone="danger" data-invite-when="mismatch"><b><svg class="i s" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-8 9-4.5-1.5-8-4-8-9V6c3 0 5-1 8-3 3 2 5 3 8 3z"/></svg>Not the server this invite is for</b><span>The address answered with a different server key. Don’t enter anything; tell the person who sent it.</span></div>
+<div data-invite-when="expired" style="margin-top:var(--sp-6)"><button type="button" class="go btn-accent">Use another invite link</button><p class="alt"><a href="#invite-page-trial" aria-label="Sign in to After Hours">Sign in</a></p></div>
+</section>
+<div id="invite-page-prior" data-invite-when="prior" class="invc" style="margin:var(--sp-4) 0" hidden>
+<div class="sv" aria-hidden="true">AH</div>
+<p class="by"><span><b>Mara</b> invited you to join</span></p>
+<h1>After Hours</h1>
+<p>5 online · 9 members · 1 stream live</p>
+<p><b>Your name</b> — <i>What should people call you?</i><br><small>Shown to people in After Hours. Change it any time.</small></p>
+<p><b>Avatar</b> <small>optional</small> — four portraits and an upload, always open</p>
+<button type="button" class="go btn-accent">Join as a guest</button>
+<p><small>Enter a name to join</small></p>
+<p>Your guest identity is saved in this browser. Set a password later to use it on other devices.</p>
+<p>Have an account here? <b>Sign in to After Hours</b></p>
+<p><small>✓ Server key matches this invite<br>after-hours.example · Noise 2.3.0 · key 209c…7752<br>invite expires in 6 days · 5 uses left</small></p>
+</div>
+<p>The guest note moved to where a password is offered. <b>Create an account</b> now reads: <i>As a guest you belong to this browser. Set a password to sign in on other devices.</i> (“this PC” in the Windows app, “this Mac” in the Mac app.)</p>
+<script>
+(() => {
+  const root = document.getElementById('invite-page-trial');
+  const card = document.getElementById('invite-page-card'), trust = document.getElementById('invite-page-trust');
+  const info = card.querySelector('.setting-info'), face = card.querySelector('.face'), pick = document.getElementById('invite-page-pick');
+  const paint = () => {
+    const state = document.getElementById('invite-page-state').value;
+    for (const node of root.querySelectorAll('[data-invite-when]')) node.hidden = !node.dataset.inviteWhen.split(' ').includes(state);
+    card.hidden = state === 'prior';
+    // A changed key is shown unasked; otherwise the details wait for the button.
+    trust.hidden = state !== 'mismatch';
+    (state === 'mismatch' ? card.querySelector('.ist[data-invite-when="mismatch"]') : document.getElementById('invite-page-head')).after(trust);
+    info.setAttribute('aria-expanded', 'false');
+    pick.hidden = true;
+    face.setAttribute('aria-expanded', 'false');
+  };
+  info.onclick = () => { trust.hidden = !trust.hidden; info.setAttribute('aria-expanded', String(!trust.hidden)); };
+  face.onclick = () => { pick.hidden = !pick.hidden; face.setAttribute('aria-expanded', String(!pick.hidden)); };
+  document.getElementById('invite-page-state').onchange = paint;
+  paint();
+})();
+</script>
+</details>
+<details id="share-live-trial"><summary>Share your screen after the picker · W239</summary>
+<p>Option A is current: choosing a source in the picker goes live at once, with a brief summary beside the call controls showing the room, source, sound, <b>Change</b> and <b>Stop</b>. Quality lives in Change and Settings. The sheet stays only when sound reaches wider than chosen (such as All PC audio or whole-screen audio).</p>
+<label>Share flow <select id="share-live-view"><option value="current">A · Current (live at once, summary fades)</option><option value="wide">Wider sound (sheet confirms first)</option><option value="prior">Prior · Review sheet before Go live</option></select></label>
+<div id="share-live-current">
+<aside class="stream-toast" data-kind="share-live" aria-label="Live in Squad up" style="position:static;margin:var(--sp-4) 0;max-width:360px"><span class="live-badge" aria-hidden="true">LIVE</span><div><b>Live in Squad up</b><small>Starfall · with sound</small></div><div class="share-summary-actions"><button type="button" class="share-summary-change" aria-label="Change sharing settings">Change</button><button type="button" class="share-summary-stop" aria-label="Stop sharing">Stop</button></div></aside>
+<p>Stays while hovered or focused, covers no people or controls, and fades after a few seconds.</p>
+</div>
+<div id="share-live-wide" hidden>
+<div class="stream-toast" style="position:static;margin:var(--sp-4) 0;max-width:440px"><div><b>Go live in Squad up</b><small>Viewers hear all apps and notifications except Noise.</small></div><button type="button" class="btn-accent">Go live</button></div>
+<p>All PC audio (W140) and whole-screen browser audio still ask before going live.</p>
+</div>
+<div id="share-live-prior" hidden>
+<div class="stream-toast" style="position:static;margin:var(--sp-4) 0;max-width:440px"><div><b>Go live in Squad up</b><small>Quality · Audio · Visible to everyone in Squad up · Cancel · Go live</small></div></div>
+<p>Prior opened a second window after the picker on every share (W168, W220).</p>
+</div>
+<script>
+document.getElementById('share-live-view').addEventListener('change', event => {
+  for (const view of ['current', 'wide', 'prior']) document.getElementById('share-live-' + view).hidden = event.target.value !== view;
+});
+</script>
+</details>
+<details id="workspace-actions"><summary>Workspace actions · W205–W224</summary>
+<p>Choose a situation. Both trials use the same sample room. These controls affect only the example.</p>
+<label>Situation <select id="workspace-case">
+<option>Channel and section</option><option>Member and invitation</option><option>Message and composer</option><option>Call and rail</option><option>Input and Output</option><option>Watching</option><option>Sharing</option><option>Server and inbox</option><option>Blocked mic on a phone</option><option>Compact voice chat</option><option>Thread reply</option><option>Short Keybinds page</option>
+</select></label>
+<div class="workspace-pair">
+<article><h3>A · Earlier</h3><div></div><p></p></article>
+<article><h3>B · Selected</h3><div></div><p></p></article>
+</div>
+<template>
+<div><b>#clips</b><span>Mark as read · All messages · Only @mentions · Nothing · Mute · Copy link · Rename · Topic · Icon · Move up · Move down · Permissions · Delete</span><span>Default is all messages</span><span>+ Create section</span></div>
+<div><b>#clips</b><span>Mark as read</span><details><summary>Mute</summary>For 15 minutes · For 1 hour · Until I turn it back on</details><details><summary>Notifications</summary>All messages (default) · Only @mentions · Nothing</details><span>Copy link</span><details><summary>Edit channel…</summary>Name · Topic · Icon · Permissions</details><details><summary>Move</summary>Section · Up · Down</details><span>Delete channel</span><details><summary>Section menu</summary>Create section · Move</details></div>
+<div><b>Alex</b><span>Profile · Mention · Message · Watch · Volume · Mute · Move · Kick · Ban</span><details><summary>Show voice invitation</summary><button type="button" data-try="Sent">Invite to Lounge</button></details></div>
+<div><b>Alex</b><span>Volume · Mute · Watch</span><span>Message · Profile · Mention</span><button type="button" data-try="Sent">Invite to Lounge</button><details><summary>Moderate</summary>Move · Kick · Ban</details></div>
+<div><b>See you at eight</b><details><summary>More</summary>React · Reply · Start thread · Pin · Edit · Copy text · Copy link · Delete</details><span>Attach · Emoji · GIF · / Commands</span><span>Spoilers · /spoiler, ||text|| or a line with || above and below</span><span>Welcome to Lounge. Nothing here yet. Write the first message.</span></div>
+<div><b>See you at eight</b><button type="button" data-try="Editing">Edit</button><details><summary>More</summary>React · Reply · Edit · Start thread · Copy text · Copy link · Pin · Delete</details><button type="button" data-try="Choose file">+ Attach a file</button><details><summary>Command palette</summary>Commands</details><details><summary>About spoilers</summary>/spoiler, ||text|| or a line with || above and below</details><span>Emoji · GIF</span><label>Message #clips <input placeholder="Type / for commands"></label></div>
+<div><b>Deafened · Lounge</b><button type="button" disabled>Muted while deafened</button><span>Call · Go live · Invite · Leave</span><span>Mute · Deafen · Settings</span><span>Rail avatar toggles mute</span></div>
+<div><b>Deafened · Lounge</b><button type="button" data-try="Microphone on">Undeafen and unmute</button><details><summary>Listen only</summary>Undeafen first to turn on your mic.</details><span>Voice connected · Go live · Leave</span><span>Profile · Mic</span><span>Invite in the room header</span></div>
+<div><b>Input</b><span>Transmit · Sensitivity · Microphone gain · Echo cancellation</span><span>Lounge can hear you. You’ll stay muted after testing.</span><b>Audio output</b><span>Voice · People · No stream audio</span></div>
+<div><b>Input</b><span>Input mode · Microphone volume</span><details><summary>Advanced</summary>Sensitivity · Echo cancellation</details><button type="button" data-try="Testing · You’ll stay muted">Test microphone</button><b>Output</b><span>Voice volume</span><details><summary>People</summary><label>Alex <input type="range" min="0" max="200" value="100" list="normal-level"><output>100%</output></label><datalist id="normal-level"><option value="100"></option></datalist></details></div>
+<div><b>4K may stutter</b><span>Watch at 1080p · Watch in 4K · Cancel</span><span>Quality · Stats · Pop out · Theater · Fullscreen</span></div>
+<div><b>Alex · LIVE</b><details><summary>1080p60 · Stats</summary><button type="button" data-try="Connecting in 4K">Watch in 4K</button></details><button type="button" data-try="Unmute">Mute</button><details><summary>Playback menu</summary>Volume · Mute · Fullscreen · Theater · Pop out · Focus · Stats · Stop watching</details><span>Only 4K available? Ask before playing.</span></div>
+<div><b>Go live in Lounge</b><span>Custom · HDR · Show cursor</span><span>Your mic stays separate in voice chat. Alex is also live. People who can open Lounge can watch without joining.</span><span>Change source · Quality · Audio · Stop sharing</span></div>
+<div><b>Go live in Lounge</b><span>High · Shared app only · Show cursor</span><details><summary>More</summary>Custom · Prioritize frame rate · HDR</details><details><summary>Visible to everyone in Lounge</summary>People can watch without joining. The room sees the source name.</details><label>Audio <select><option>Shared app only</option><option>All PC audio</option></select></label><span role="status">Viewers hear only this app, including its other windows.</span><details><summary>Sharing</summary>Stop sharing · Change source · Quality · Audio · Preview · Capture and connection</details></div>
+<div><b>Server</b><span>Invite · Server settings · Notifications · Connection · Refresh · Switch · Sign out</span><b>New message</b><span>Pick someone in Members, then choose Message.</span></div>
+<div><b>Server</b><span>Invite · Server settings · Notifications · Switch · Sign out</span><details><summary>Account &amp; devices</summary>Connection · Refresh</details><label>New message <input type="search" placeholder="Search members"></label><span role="status">Alex · Robin · Quinn</span></div>
+<div><b>Microphone blocked</b><span>Listening only. Your mic is off.</span><span>Microphone blocked · Help</span><span>Go live · Leave</span></div>
+<div><b>Microphone blocked</b><span>Listening only</span><details><summary>Show help</summary>Allow microphone access in browser settings.</details><span>Try again</span><span>Go live · Leave</span><button type="button" data-try="✓ Copied">Copy text</button></div>
+<div><b>Message Lounge</b><details><summary>+ Add</summary>Attachment · Emoji · GIF · Commands</details><input aria-label="Message Lounge" placeholder="Type a message"><span>Send</span></div>
+<div><b>Message Lounge</b><button type="button" data-try="Choose file">+ Attach a file</button><details><summary>More</summary>Emoji · GIF</details><input aria-label="Message Lounge" placeholder="Type / for commands"><span>Send</span></div>
+<div><b>Reply in thread</b><input aria-label="Reply in thread" placeholder="Reply"><span>Emoji</span><details><summary>More</summary>GIF · Commands</details></div>
+<div><b>Reply in thread</b><input aria-label="Reply in thread" placeholder="Type / for commands"><button type="button" data-try="Choose file">+ Attach a file</button><span>Emoji · GIF</span><details><summary>Command palette</summary>Commands in thread · Commands in chat</details></div>
+<div><b>Keybinds</b><span>Feedback pinned above the list</span><span role="status">Ctrl Shift D is already deafen.</span><span>Replace · Keep both as they were</span></div>
+<div><b>Keybinds</b><span role="status">Ctrl Shift D is already deafen.</span><button type="button" data-try="Replaced">Replace</button><button type="button" data-try="Unchanged">Keep both as they were</button></div>
+</template>
+</details>
+<style>
+#workspace-actions .workspace-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%, 290px),1fr)); gap:var(--panel-pad); }
+#workspace-actions article { min-width:0; display:grid; grid-template-rows:auto 1fr auto; }
+#workspace-actions article > div { background:var(--bg2); border:1px solid var(--line); border-radius:var(--r-lg); padding:var(--panel-pad); color:var(--fg); }
+#workspace-actions article > div > div { display:grid; align-content:start; gap:var(--action-gap); }
+#workspace-actions :is(select,button,input,summary) { min-height:var(--tap); max-width:100%; }
+#workspace-actions :is(select,button,input) { color:var(--fg); background:var(--bg3); border:1px solid var(--line2); border-radius:var(--control-radius); padding-inline:var(--control-pad-x); }
+#workspace-actions :is(button,summary) { cursor:pointer; }
+</style>
+<script>
+{
+  const area = document.getElementById('workspace-actions');
+  const source = area.querySelector('template').content;
+  const cases = area.querySelector('#workspace-case');
+  const notes = [
+    ['Every setting is visible, requiring more scanning.', 'Frequent actions come first. Levels and moves take a second step.'],
+    ['A second press lets you review the invitation.', 'One press sends to the named room. Check the room before pressing.'],
+    ['Commands have their own button beside the draft.', 'The pencil saves a press. Attach stays direct. Type / or look up Commands in the palette.'],
+    ['The headphones must be restored first.', 'One deliberate press restores both directions in a connected microphone call.'],
+    ['All options stay in view.', 'Matching names shorten the menus. Advanced opens for a manual level.'],
+    ['Choose quality before playback.', 'The smooth version starts sooner. Requesting 4K takes another press.'],
+    ['Scope and capture details stay on screen.', 'Details open on demand. Broad audio warnings remain visible. Review still precedes sharing from a room or /stream.'],
+    ['Maintenance is always available from the server title.', 'Manual refresh moves to Account. Partial sync and pending sends bring back their actions.'],
+    ['Repeating the failure draws attention but competes with Leave.', 'One banner keeps Help near the problem. Copy confirms on the button and announces the result.'],
+    ['Grouping every tool under + leaves more space for text but adds a press to attach a file.', 'Keep + direct even with the keyboard open. More takes space beside it and holds Emoji and GIF.'],
+    ['A narrow reply has no file picker and puts GIF in More.', 'Attach, Emoji and GIF stay available. A narrow thread uses a second row to keep the writing space.'],
+    ['A pinned warning stays visible but can cover controls.', 'The warning can scroll away. Stacked choices fit the narrow page.']
+  ];
+  function drawTrials() {
+    const n = cases.selectedIndex;
+    area.querySelectorAll('article').forEach((frame,i) => {
+      frame.querySelector('div').replaceChildren(source.children[n*2+i].cloneNode(true));
+      frame.querySelector('p').textContent = notes[n][i];
+    });
+  }
+  cases.onchange = drawTrials;
+  area.addEventListener('click', event => {
+    const control = event.target.closest('[data-try]');
+    if (!control) return;
+    const label = control.textContent;
+    control.textContent = control.dataset.try;
+    control.dataset.try = label;
+    if (control.textContent === 'Sent') control.disabled = true;
+  });
+  area.addEventListener('input', ({target}) => {
+    if (target.type === 'range') {
+      if (Math.abs(target.value - 100) < 4) target.value = 100;
+      target.nextElementSibling.textContent = target.value + '%';
+    } else if (target.type === 'search') {
+      target.parentElement.nextElementSibling.textContent = ['Alex','Robin','Quinn'].filter(name => name.toLowerCase().includes(target.value.toLowerCase())).join(' · ') || 'No matching members.';
+    } else if (target.matches('article select')) {
+      target.parentElement.nextElementSibling.textContent = target.selectedIndex ? 'Viewers hear all apps and notifications except Noise.' : 'Viewers hear only this app, including its other windows.';
+    }
+  });
+  drawTrials();
+}
+</script>
+<details id="launcher-comparison"><summary>Saved servers first (W245)</summary>
+<p>A opens a saved server in one click and keeps calls and unread counts in view. Remove takes one more click. The prior layout put the address first and kept backup controls visible.</p>
+<label>Launcher <select><option value="after">A · Current</option><option value="before">Prior · Address first</option></select></label>
+<label>Window <select><option value="launcher-desktop">Desktop</option><option value="launcher-narrow">Narrow desktop</option></select></label>
+<p><img loading="lazy" style="max-width:100%" alt="Saved servers, address field, Noise ID and updates" src="quickfire/selection-launcher/launcher-desktop-after.png"></p>
+</details>
+<details id="selection-comparison"><summary>Format selected text (W243)</summary>
+<p>A shows six tools above selected text and may cover the typing line. B keeps the conversation clear but requires knowing the shortcuts. It looks like the prior version. Touch keeps the system selection menu in every trial.</p>
+<label>Formatting <select><option value="after">A · Current</option><option value="before">Prior · No bar</option><option value="keys">B · Shortcuts only</option></select></label>
+<label>Device <select><option value="format-desktop">Desktop</option><option value="format-phone">Phone</option></select></label>
+<p><img loading="lazy" style="max-width:100%" alt="Selected words in the message composer" src="quickfire/selection-launcher/format-desktop-after.png"></p>
+</details>
+<script>
+for (const frame of document.querySelectorAll('#launcher-comparison, #selection-comparison')) {
+  const [trial, device] = frame.querySelectorAll('select');
+  frame.addEventListener('change', () => {
+    const version = trial.value === 'after' ? 'after' : 'before';
+    frame.querySelector('img').src = 'quickfire/selection-launcher/' + device.value + '-' + version + '.png';
+  });
+}
+</script>
 <details><summary>Account recovery and session boundaries</summary>
 <p>Try <a href="#session-remember-lock">optional 7-day browser remembering and lock notices</a> alongside <a href="quickfire/session-roles.html">W102 in-place reauth</a>. Browser remembering stays off by default, omits guests and Windows, and signing back in after a lock never restarts voice or screen capture automatically.</p></details>
 <details><summary>Touch targets and fitting labels</summary>
@@ -8283,6 +8922,63 @@ body[data-layout="phone"] #session-remember-lock :is(.srl-secondary, .chrome-btn
 <p>Try <a href="#settings-volume-touch">Settings</a>, <a href="#profile-thumb">profile volume</a> and <a href="#stream-level-touch">stream volume</a>. The same 20 px handle works with different scales. Only a narrow video temporarily puts the number in the speaker button.</p></details>
 <details><summary>When a choice expires</summary>
 <p>Try an <a href="#expired-quality">unavailable resolution</a> or a <a href="#profile-move">changed invitation</a>. The explanation takes the place of the old control. A fresh choice takes another tap and protects against sending to the wrong room or switching quality by accident.</p></details>
+<details id="message-formatting"><summary>Message formatting</summary>
+<p>Try the same message in each view (W244). Option A is current: named links always show the real site in grey. Resize the window to scroll the table, or open Route notes with the keyboard.</p>
+<label>Message view <select id="formatting-view"><option value="rendered">A · Current (site shown)</option><option value="source">Prior · Original text</option><option value="unselected">B · Unselected (name only, asks first)</option></select></label>
+<div class="post-main" id="formatting-rendered">
+<div class="post-text"><a class="chat-link is-named" href="https://example.org/patch" target="_blank" rel="noopener noreferrer nofollow"><span class="chat-link-label">Patch notes</span> <span class="chat-link-host">example.org</span></a> are out</div>
+<div class="post-text md-h1">Game night</div>
+<div class="post-text md-small">Friday · 20:00</div>
+<ul class="md-list"><li class="md-task"><span class="md-check" role="img" aria-label="Completed">☑</span>Pick a map<ul class="md-list"><li>Harbor at dusk</li></ul></li><li class="md-task"><span class="md-check" role="img" aria-label="Incomplete">☐</span>Check the lobby</li></ul>
+<hr class="md-rule">
+<div class="md-table" role="region" aria-label="Message table" tabindex="0"><table><thead><tr><th scope="col">Round</th><th scope="col">Map</th><th scope="col">Mode</th><th scope="col">Players</th></tr></thead><tbody><tr><td>1</td><td>Harbor</td><td>Relay</td><td>8</td></tr><tr><td>2</td><td>Meadow</td><td>Sprint</td><td>6</td></tr></tbody></table></div>
+<div class="post-text">Use <kbd>V</kbd> for <mark>voice</mark><details class="md-details"><summary>Route notes</summary>Take the bridge</details></div>
+<blockquote class="md-quote"><div class="post-text">Leave one spot open
+Anyone can join</div></blockquote>
+</div>
+<div class="post-main" id="formatting-source" hidden><div class="post-text">[Patch notes](https://example.org/patch) are out
+# Game night
+-# Friday · 20:00
+- [x] Pick a map
+  - Harbor at dusk
+- [ ] Check the lobby
+---
+| Round | Map | Mode | Players |
+| --- | --- | --- | --- |
+| 1 | Harbor | Relay | 8 |
+| 2 | Meadow | Sprint | 6 |
+Use &lt;kbd&gt;V&lt;/kbd&gt; for &lt;mark&gt;voice&lt;/mark&gt;
+&lt;details&gt;&lt;summary&gt;Route notes&lt;/summary&gt;Take the bridge&lt;/details&gt;
+&gt;&gt;&gt; Leave one spot open
+Anyone can join</div></div>
+<div class="post-main" id="formatting-unselected" hidden>
+<div class="post-text"><a class="chat-link" href="https://example.org/patch" target="_blank" rel="noopener noreferrer nofollow">Patch notes</a> are out</div>
+<div class="post-text md-small">Unselected option B hid the site behind the name and opened a confirmation dialog on unknown hosts.</div>
+</div>
+<p>Prior keeps every mark visible. Option A (current) keeps the destination visible without an extra click. Option B hides the site and costs an extra prompt.</p>
+<script>
+document.getElementById('formatting-view').addEventListener('change', event => {
+  for (const view of ['source', 'rendered', 'unselected']) document.getElementById('formatting-' + view).hidden = event.target.value !== view;
+});
+</script>
+</details>
+<details id="delete-undo-trial"><summary>Delete your own message (W242)</summary>
+<p>Option A is current: deleting your own message removes it at once and shows <b>Undo</b> above the composer for 5 seconds. The prior confirmation question stays for moderators removing someone else’s message.</p>
+<label>Delete flow <select id="delete-undo-view"><option value="current">A · Current (Undo for 5 seconds)</option><option value="prior">Prior · Confirmation dialog</option></select></label>
+<div id="delete-undo-current">
+<aside class="stream-toast" data-kind="delete" role="status" aria-label="Message deleted" style="position:static;margin:var(--sp-4) 0"><svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg><div><b>Message deleted</b></div><button type="button">Undo</button></aside>
+<p>No extra click to delete your own message. Shift+Delete removes it at once without Undo.</p>
+</div>
+<div id="delete-undo-prior" hidden>
+<dialog open class="delete-dialog" style="position:static;margin:var(--sp-4) 0" aria-labelledby="w242-prior-h" aria-describedby="w242-prior-lead"><p id="w242-prior-h" class="post-text md-h2">Delete this message?</p><p class="delete-lead" id="w242-prior-lead">It’s deleted for everyone and can’t be undone.</p><div class="dialog-actions"><button type="button">Cancel</button><button type="button" class="is-danger">Delete</button></div></dialog>
+<p>Prior asked every time for your own message. Moderators removing another person’s message still use this dialog.</p>
+</div>
+<script>
+document.getElementById('delete-undo-view').addEventListener('change', event => {
+  for (const view of ['current', 'prior']) document.getElementById('delete-undo-' + view).hidden = event.target.value !== view;
+});
+</script>
+</details>
 <details><summary>Message actions and recovery</summary>
 <p>Compare <a href="quickfire/messages.html#R03">selecting a message</a>, the <a href="quickfire/messages.html#R06">phone action sheet</a>, <a href="quickfire/messages.html#R13">retry actions</a> and <a href="#confirm-variant">discard confirmation</a>. Try Return on a <a href="#compose-variant">new message</a> and a <a href="#return-variant">sent message</a>. Editing takes an extra tap to save on touch so a newline stays safe.</p></details>
 <details><summary>One person, different kinds of presence</summary>
@@ -8777,7 +9473,7 @@ function previewDeviceError(bar,choice,issue){
     missing:['No microphone found','Connect a microphone or headset.'],
     busy:['Couldn’t open the mic','Close any other app or call using the mic.'],
     saved:['Saved mic unavailable','Reconnect it or try the default mic.'],
-    other:['Couldn’t start the mic','Check your input in Voice & audio.']
+    other:['Couldn’t start the mic','Check your input in Voice & video.']
   }[issue];
   const alternate=issue==='saved'||issue==='busy';
   const actions=bar.querySelector('.banner-actions'), [extra,retry]=actions.querySelectorAll('button');
@@ -8787,7 +9483,7 @@ function previewDeviceError(bar,choice,issue){
   bar.dataset.recovery=choice;
   copy.querySelector('b').textContent=title;
   copy.lastChild.textContent='You’re still listening.'+(choice==='A'||picker?'':' '+advice);
-  hint.textContent=issue==='saved'?'Reconnect your mic or choose another input in Voice & audio.':advice;
+  hint.textContent=issue==='saved'?'Reconnect your mic or choose another input in Voice & video.':advice;
   hint.hidden=field.hidden=true;
   const input=field.querySelector('select');
   input.value=issue==='busy'?'headset':'default';
@@ -8838,7 +9534,7 @@ function previewDenial(bar,toast,choice,repeated=false) {
     hint=document.createElement('p');
     hint.className='mic-help';
     hint.id=bar.closest('#chat-block-demo')?'chat-block-guidance':'denial-guidance';
-    hint.textContent='Allow the mic in your browser’s site settings. Check your input in Voice & audio, then try again.';
+    hint.textContent='Allow the mic in your browser’s site settings. Check your input in Voice & video, then try again.';
     bar.append(hint);
   }
   function expand(open){
@@ -8883,7 +9579,7 @@ function previewTypingChip(header,choice,mode,names) {
   channel.textContent=long?'tournament-announcements':'general';
   channel.title=channel.textContent;
   const state={listen:'Listening only',on:'Mic on',muted:'Muted',deaf:'Deafened',moderator:'Muted by a moderator',
-    ptt:'Push to talk',connecting:'Connecting',missing:'Listening only'}[mode];
+    ptt:'Push-to-talk',connecting:'Connecting',missing:'Listening only'}[mode];
   const ping=['missing','connecting'].includes(mode)?'':long?'1240 ms':'24 ms';
   bars.dataset.quality=mode==='connecting'?'ok':long?'bad':'good';
   chip.dataset.typing=choice;
@@ -9682,7 +10378,7 @@ function failedSwitchSample(tag,previous,variant){
   }else if(variant==='B'){
     const resume=document.createElement('button');
     resume.type='button';
-    resume.className='btn pri';
+    resume.className='btn btn-accent';
     resume.textContent='Watch '+name+' again';
     resume.onclick=()=>{
       closeLimitSample();
@@ -9710,7 +10406,7 @@ function showExpiredQuality(height,variant){
   const copy='Both original streams are still playing.';
   $('sample-limit-copy').textContent=copy;
   $('quality-update').textContent=reason+' '+copy;
-  const low=choices.querySelector('button.pri');
+  const low=choices.querySelector('button.btn-accent');
   if(variant==='A'||!low){
     choices.replaceChildren();
     $('sample-limit-title').textContent=height+' is no longer available';
@@ -9767,7 +10463,7 @@ function previewQuality(variant,switchNow,only4k,late,reopened){
   for(const [label,action] of actions){
     const button=document.createElement('button');
     button.type='button';
-    button.className=action===chooseLow?'btn pri':'btn';
+    button.className=action===chooseLow?'btn btn-accent':'btn';
     button.textContent=label;
     button.onclick=action;
     choices.append(button);
@@ -9782,14 +10478,14 @@ function prepareLateQuality(trial,chooseLow){
   const copy=$('sample-limit-copy'),choices=$('sample-limit-choices'),status=$('quality-update');
   const offer=document.createElement('button');
   offer.type='button';
-  offer.className='btn pri';
+  offer.className='btn btn-accent';
   offer.textContent='Watch at 1080p';
   offer.onclick=chooseLow;
   const original=copy.textContent;
   const updated='Choose a resolution before replacing Mara.';
   const refresh=trial==='C';
   const showOffer=()=>{
-    offer.className='btn pri';
+    offer.className='btn btn-accent';
     offer.textContent='Watch at 1080p';
     offer.onclick=chooseLow;
     copy.textContent=updated;
@@ -10306,7 +11002,7 @@ function makeMicSample(sample) {
     note.textContent=state==='denied'?'Microphone access denied.':listening?'Listening only. Your mic is off.':
       muted?'Mic connected. You’re still muted.':ptt?'Mic ready. Hold to talk.':'Mic on in Lounge.';
     $('prior-outcome').textContent=listening?'Listening only · Earlier mute preserved':muted?
-      'Microphone connected · Unmute to speak':ptt?'Unmuted · Push to talk still applies':'Unmuted · Voice activity enabled';
+      'Microphone connected · Unmute to speak':ptt?'Unmuted · Push-to-talk still applies':'Unmuted · Voice activity enabled';
   }
   function activate(confirmed){
     if(!confirmed) return show('listen');
@@ -11109,6 +11805,8 @@ submit.onclick=()=>{
 document.querySelector('.join-actions > .ghost').onclick=()=>{resetVoiceChoice(); $('status').textContent='Voice choice reset.'};
 $('open').onclick=()=>{$('sample-dialog').returnValue='';$('sample-dialog').showModal()};
 $('sample-dialog').onclose=()=>$('status').textContent=$('sample-dialog').returnValue==='discard'?'Example draft discarded.':'Example draft kept.';
+$('part-choose').onclick=()=>$('part-file-input').click();
+$('part-file-input').onchange=e=>$('part-file-state').textContent=e.target.files[0]?.name||'';
 $('save').onclick=()=>$('status').textContent='Example changes saved.';
 $('reset').onclick=()=>{$('density').selectedIndex=0;$('density').onchange();$('status').textContent='Standard spacing restored.'};
 addEventListener('resize',measure);measure();

@@ -47,7 +47,7 @@ try {
     assert.equal(await b.evaluate(tileText), 'AH');
     assert.equal(await b.evaluate("localStorage.getItem('noise.serverAlias.v1')"), null);
   }
-  assert.equal(await member.evaluate(q('[data-page=overview]') + '.hidden'), true, 'members do not see Overview');
+  assert.equal(await member.evaluate(q('[data-page=health]') + '.hidden'), true, 'members do not see Overview');
   await click(member, '#server-actions');
   assert.equal(await visible(member, '#server-profile-settings'), false, 'members get no server settings item');
   await member.evaluate(q('#server-menu') + '.hidePopover()');
@@ -55,7 +55,7 @@ try {
   await click(owner, '#server-actions');
   await waitFor(owner, 'owner server menu', q('#server-menu') + ".matches(':popover-open') && " + q('#server-profile-settings') + '.checkVisibility()');
   await click(owner, '#server-profile-settings');
-  await waitFor(owner, 'overview page', q('[data-settings=overview]') + '.checkVisibility()');
+  await waitFor(owner, 'overview page', q('#server-identity') + '.checkVisibility()');
   assert.equal(await owner.evaluate(q('#server-name-input') + '.value'), 'After Hours');
   const setName = (value) => owner.evaluate(`${q('#server-name-input')}.value = ${JSON.stringify(value)};
     ${q('#server-name-input')}.dispatchEvent(new Event('input', { bubbles: true })); void 0`);
@@ -190,9 +190,14 @@ try {
   await waitFor(owner, 'menu sync time', '!!' + q('#menu-refresh') + '.dataset.synced');
   assert.equal(await owner.evaluate(`Math.round(${q('#sl-palette')}.getBoundingClientRect().left - ${q('#sl-call')}.getBoundingClientRect().right)`), 20, 'Ctrl K hint sits after the call segment and the mockup’s 20 px spacer (.seg.sp)');
   assert.equal(await owner.evaluate("[...document.querySelectorAll('.statusline .sl-detail')].every(el => el.tagName === 'SPAN')"), true, 'detail segments are text');
-  // Refresh from the menu keeps the roster (no takeover argument leaks in).
+  // A full sync keeps upkeep in Account. Refresh there keeps the roster.
   await click(owner, '#server-actions');
-  await click(owner, '#menu-refresh');
+  assert.equal(await owner.evaluate(q('#menu-refresh') + '.checkVisibility()'), false);
+  await click(owner, '#server-actions');
+  await click(owner, '#open-settings');
+  await click(owner, '[data-page=profile]');
+  await click(owner, '#account-refresh');
+  await click(owner, '#settings-close');
   await wait(800);
   assert.equal(await owner.evaluate(q('#online-members') + ".textContent.includes('unavailable')"), false);
   assert.ok(await owner.evaluate("document.querySelectorAll('#online-members .member').length") > 3);
@@ -216,7 +221,9 @@ try {
   assert.equal(await owner.evaluate(q('#menu-refresh') + '.dataset.synced'), fullSync, 'a partial refresh keeps the last full sync time');
   assert.ok((await owner.evaluate(q('#menu-refresh') + '.title')).includes('partial'), 'the menu item explains it');
   assert.equal(await owner.evaluate("document.querySelectorAll('#online-members .member').length"), rosterSize, 'the roster keeps its last state');
-  await owner.evaluate("window.rosterBusy = false; window.dispatchEvent(new Event('noise:refresh')); void 0");
+  await owner.evaluate("window.rosterBusy = false");
+  await click(owner, '#server-actions');
+  await click(owner, '#menu-refresh');
   await waitFor(owner, 'full refresh again', '!' + q('#menu-refresh') + '.dataset.partial && ' + q('#menu-synced') + ".textContent !== 'partial'", 30000);
   // Notices have their own live region: shown with the statusline off too.
   await owner.evaluate(`${q('#statusline-on')}.click(); void 0`);
@@ -243,7 +250,7 @@ try {
   await owner.evaluate('window.rosterBusy = true; void 0');
   await setTopic('Builds tonight');
   await waitFor(owner, 'topic saved', q('#settings-status') + ".textContent.startsWith('Topic saved.')", 30000);
-  assert.ok((await owner.evaluate(q('#settings-status') + '.textContent')).includes('Part of the page could not refresh'), 'a save says its refresh was partial');
+  assert.ok((await owner.evaluate(q('#settings-status') + '.textContent')).includes('Part of the page couldn’t refresh'), 'a save says its refresh was partial');
   await owner.evaluate('window.rosterBusy = false; void 0');
   await click(owner, '#settings-close');
   await waitFor(member, 'member sees the topic from the event', q('#channel-topic') + ".textContent === 'Builds tonight'", 25000);
@@ -427,7 +434,7 @@ try {
         invoke: async (cmd, payload) => {
           window.desktopCalls.push({ cmd, payload: JSON.parse(JSON.stringify(payload ?? {})) });
           if (cmd === 'captionStyle' && window.refuseChrome) throw new Error('Unknown desktop command');
-          return cmd === 'captionStyle' ? { custom: true } : true;
+          return cmd === 'captionStyle' ? { custom: true, zoom: 1, captionReserve: 138 } : true;
         } };`,
   });
   await win.navigate(h.signInUrl('rik'));
@@ -456,6 +463,14 @@ try {
   assert.ok(reserve.aligned, 'the rightmost header aligns with chat');
   assert.ok(reserve.free >= 3 * 46 + 8, 'header controls stop ' + reserve.free + 'px from the right edge');
   assert.ok(reserve.padding >= 3 * 46, 'header padding reserves ' + reserve.padding + 'px');
+  // W198: the native buttons keep their size, so a zoomed page keeps more or
+  // fewer of its own pixels clear.
+  assert.equal(style.zoomAware, true);
+  assert.deepEqual(await win.evaluate(`[173, 69, 138].map((px) => {
+    window.dispatchEvent(new CustomEvent('noise-desktop-zoom', { detail: { zoom: 138 / px, captionReserve: px } }));
+    const members = ${q('#people .ctx-h')}, head = members.checkVisibility() ? members : ${q('#channel-head')};
+    return parseFloat(getComputedStyle(head).paddingRight) >= px && parseFloat(getComputedStyle(head).paddingRight) < px + 24;
+  })`), [true, true, true]);
   assert.equal(await win.evaluate(`getComputedStyle(${q('#channel-head')}).appRegion`), 'drag');
   assert.equal(await win.evaluate(`getComputedStyle(${q('#head-search')}).appRegion`), 'no-drag');
   // Header presses, a double click and Alt+Space (handled natively by the
@@ -569,7 +584,7 @@ try {
   // The invite page (work package 11) checks the link, then joins.
   await waitFor(guest, 'join form', q('#inv-card') + ".dataset.state === 'valid'");
   await guest.evaluate(`${q('#inv-name')}.value = 'Nova'; ${q('#inv-name')}.dispatchEvent(new Event('input')); ${q('#inv-form')}.requestSubmit(); void 0`);
-  await waitFor(guest, 'busy after the retry budget', q('#inv-status') + ".textContent === 'The host is busy. Try again shortly.' && " + q('#inv-go') + ".textContent === 'Join as a guest'", 40000);
+  await waitFor(guest, 'busy after the retry budget', q('#inv-status') + ".textContent === 'The server is busy. Try again shortly.' && " + q('#inv-go') + ".textContent === 'Join'", 40000);
   assert.equal(await guest.evaluate('window.joinBodies.length'), 8, 'a join retries 8 times before showing busy');
   // Main's busy session check right after the join (whoami) still applies.
   await guest.evaluate(`window.joinBusy = false; window.whoamiBusy = 1; ${q('#inv-form')}.requestSubmit(); void 0`);

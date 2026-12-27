@@ -82,7 +82,6 @@ const closeSettings = async (b) => {
   await click(b, '#settings-close');
   await waitFor(b, 'settings closed', `!${q('#settings-editor')}.open`);
 };
-const toastNow = (b) => b.evaluate(`(() => { const t = ${q('#settings-toast')}; return t.hidden ? null : t.textContent.trim(); })()`);
 const stored = (b) => b.evaluate("JSON.parse(localStorage.getItem('noise.web.media.v1') || '{}')");
 const pickImage = async (browser, id, name) => browser.evaluate(`(async () => {
   const canvas = document.createElement('canvas');
@@ -143,6 +142,8 @@ try {
     const r = await J.evaluate(`(() => { const d = ${q('#settings-editor')}, b = d.getBoundingClientRect(); return { open: d.open, modal: d.matches(':modal'), x: b.x, y: b.y, w: b.width, h: b.height, vw: innerWidth, vh: innerHeight, bg: getComputedStyle(d).backgroundColor }; })()`);
     return r.open && r.modal && r.x === 0 && r.y === 0 && r.w === r.vw && r.h === r.vh && r.bg === 'rgb(18, 18, 20)' || JSON.stringify(r);
   });
+  assert.ok(await J.evaluate("document.querySelector('#prefs-more').hidden && !document.querySelector('#prefs-meter').checkVisibility()"));
+  await click(J, '#more-voice');
   // The toast the mockup draws is the echo of a change; make one the way a person would.
   await radio(J, 'prefs-sens', 'manual');
   await radio(J, 'prefs-ns', 'strong');
@@ -163,34 +164,44 @@ try {
     });
     return bad.length ? key + ': ' + bad.slice(0, 3).join(' | ') : true;
   };
-  // Accessibility and Developer are two new pages in the App group.
-  const linkH = mock.nav[0].h;
-  for (const link of [...mock.nav.slice(7), mock.navh[2]]) link.y += 2 * linkH;
-  mock.nav.splice(7, 0, ...[1,2].map(n => ({...mock.nav[6], y: mock.nav[6].y + linkH * n})));
+  // W240 groups seven personal entries above a single server heading.
+  await step('eleven links retain the mockup row height, width, typography and active colours', async () => {
+    assert.equal(mine.nav.length,11);
+    assert.equal(mine.navh.length,1);
+    const active = mock.nav.find(link => link.text.includes('Voice'));
+    const inactive = mock.nav[0];
+    for (const [i,link] of mine.nav.entries()) {
+      const expected = i === 1 ? active : inactive;
+      assert.ok(near(link.x,expected.x) && near(link.w,expected.w) && near(link.h,expected.h));
+      assert.deepEqual([link.fs,link.color,link.bg],[expected.fs,expected.color,expected.bg]);
+      if (i) assert.ok(link.y >= mine.nav[i-1].y + link.h - 1);
+    }
+    const head = mine.navh[0];
+    assert.ok(near(head.h,mock.navh[2].h) && head.y > mine.nav[6].y && head.y < mine.nav[7].y);
+    return true;
+  });
   // W122 gives both device action buttons a shared 80 px column and an 8 px gap.
   for (const label of [mock.rowb[0],mock.rows[0]]) label.w = mock.row[0].w - 2 * (label.x - mock.row[0].x) - 20 - 256 - 8 - 80;
   for (const [name, key, opts] of [
-    ['nav links (18, with the Windows app): positions, sizes, colours', 'nav', {}],
-    ['nav group headings', 'navh', {}],
     ['search settings: 192x32 at the mockup spot, 13 px, the same colours', 'jump', {}],
-    ['page title 22 px with its scope chip', 'h2', {}],
-    ['scope chip: 11.5 px, same box and colour', 'scope', {}],
-    ['subtitle 14 px', 'sub', {}],
-    // W121 shortens routine advice below the microphone safety note.
-    ['first row position and size', 'row', { count: 1 }],
-    ['first row title', 'rowb', { count: 1 }],
-    ['microphone warning', 'rows', { count: 1 }],
+    ['page title at 22 px', 'h2', {}],
     ['ESC chip: 36 px ring at right 28, top 28', 'esc', {}],
     ['toast: 227x42 at right 24, bottom 42, the mockup\'s colours', 'toast', {}],
   ]) await step(name, async () => compare(key, opts));
-  await step('V08–15 device columns, control sizes, order and type match the selected layout', async () => {
-    assert.equal(mine.card.length,4);
+  await step('W240 device columns, control sizes, order and type match the selected layout', async () => {
+    assert.equal(mine.card.length,3);
+    assert.equal(mine.sub.length,0);
+    assert.equal(mine.h2[0].fs,'22px');
+    assert.equal(mine.rowb[0].text,'Microphone');
+    assert.ok(near(mine.row[0].x,mock.row[0].x) && near(mine.row[0].w,mock.row[0].w));
+    assert.ok(await J.evaluate("document.querySelector('#scope-media').classList.contains('sr-only') && document.querySelector('#sd-mic').hidden && document.querySelector('#prefs-input').getAttribute('aria-describedby').split(' ').includes('sd-mic')"));
     assert.ok(mine.card.every((r,i) => near(r.x,mine.card[0].x) && near(r.w,mine.card[0].w) && (!i || r.y > mine.card[i-1].y + mine.card[i-1].h)));
     assert.ok(mine.cardh[0].h >= 44);
-    assert.equal(mine.row.length,10); // W145 brings automatic gain out of Advanced.
+    assert.equal(mine.row.length, await J.evaluate("document.querySelectorAll('[data-settings=media] [data-row]:not([hidden])').length"));
+    assert.ok(mine.row.length >= 14);
     assert.ok(mine.rowb.every(r=>r.fs==='14px'));
-    assert.equal(mine.seg.length,4);
-    assert.equal(mine.segs.length,10);
+    assert.equal(mine.seg.length,10);
+    assert.equal(mine.segs.length,35);
     assert.ok(mine.segs.every(r=>r.fs==='13px'));
     assert.equal(mine.sel.length,2);
     assert.ok(mine.sel.every((r,i)=> near(r.w,256) && near(r.h,34) && near(r.x,mine.sel[0].x,.5)
@@ -205,14 +216,14 @@ try {
     return (near(m.x, n.x, 6) && near(m.w, n.w) && near(m.h, n.h)) || JSON.stringify({ m, n });
   });
 
-  await step('V08 desktop composition has four visible cards, scrolling if needed, and a quiet Keybinds handoff', async () => {
+  await step('W225 desktop composition has three visible cards, scrolling if needed, and a quiet Keybinds handoff', async () => {
     const r = await J.evaluate(`(() => {
       const pane = document.querySelector('[data-settings=media]'), link = document.querySelector('#mode-keybinds');
       return {cards: [...pane.querySelectorAll('.card')].filter(c => c.checkVisibility()).length,
         overflow: pane.scrollHeight - pane.clientHeight, underline: getComputedStyle(link).textDecorationLine,
         servers: [...document.querySelectorAll('[data-group=server] [data-page]:not([hidden])')].map(e => e.dataset.page)};
     })()`);
-    assert.equal(r.cards, 4, JSON.stringify(r));
+    assert.equal(r.cards, 3, JSON.stringify(r));
     assert.equal(r.underline, 'none', JSON.stringify(r));
     assert.ok(!r.servers.includes('overview'));
     return true;
@@ -220,13 +231,13 @@ try {
   // ---------------------------------------------------------------- nav, groups, scope, titles
   const owner = await hostApi('jamie', 'account', { op: 'list_members' });
   const members = owner.members || owner;
-  await step('nav order and labels are the mockup\'s, in You / App / Server groups', async () => {
+  await step('W240 page order and server grouping', async () => {
     const r = await J.evaluate(`[...document.querySelectorAll('.settings-pages h6, .settings-pages button[data-page]:not([hidden])')].map((e) => e.tagName === 'H6' ? '#' + e.textContent.trim() : e.textContent.trim().replace(/\\s+/g, ' '))`);
-    const want = ['#You', 'Profile', 'Account & devices', '#App', 'Voice & audio', 'Streaming', 'Keybinds', 'Notifications', 'Appearance', 'Accessibility', 'Developer', 'Windows app', 'Diagnostics',
-      '#After Hours', 'Overview & health', 'Channels', 'Roles & permissions', 'Members' + members.length, 'Bans', 'Invites', 'Emoji & sounds'];
+    const want = ['Account', 'Voice & video', 'Notifications', 'Appearance', 'Keybinds', 'Accessibility', 'App & support',
+      '#After Hours', 'Overview', 'Channels', 'People' + members.length, 'Emoji & sounds'];
     return JSON.stringify(r.map((x) => x.replace(/ ●$/, ''))) === JSON.stringify(want) || JSON.stringify(r);
   });
-  await step('the Server group is headed with the server\'s name and icon; Members shows the roster count', async () => {
+  await step('the Server group is headed with the server\'s name and icon; People shows the roster count', async () => {
     const r = await J.evaluate(`({ head: ${q('#settings-server-label')}.textContent.trim(), icon: !!${q('#settings-server-label svg')}, count: ${q('#settings-members-count')}.textContent })`);
     return (r.head === 'After Hours' && r.icon && r.count === String(members.length)) || JSON.stringify(r);
   });
@@ -239,20 +250,20 @@ try {
     return (!r.hidden && r.label === failed + (failed === 1 ? ' check failed' : ' checks failed') && r.bg === 'rgb(255, 181, 98)' && Math.round(r.w) === 7) || JSON.stringify({ failed, ...r });
   });
   const SCOPES = {
-    profile: 'Your account', connection: 'Your account', media: 'This device', stream: 'This device', keybinds: 'This device', notif: 'This device', appearance: 'This device', desktop: 'This device', diag: 'This device',
-    overview: 'Server', server: 'Server', access: 'Server', members: 'Server', bans: 'Server', invites: 'Server', emojis: 'Server',
+    profile: 'Your account', media: 'This device', notif: 'This device', appearance: 'This device',
+    keybinds: 'This device', accessibility: 'This device', desktop: 'This device',
+    health: 'Server', server: 'Server', members: 'Server', emojis: 'Server',
   };
-  await step('every page says where its settings live (This device / Your account / Server) and has a one-line subtitle', async () => {
+  await step('every page preserves scope for assistive technology and omits the repeated subtitle', async () => {
     const bad = [];
     for (const [page, scope] of Object.entries(SCOPES)) {
-      if (page === 'overview') await click(J, '[data-page=health]');
       await click(J, `button[data-page=${page}]`);
       const r = await J.evaluate(`(() => { const s = ${q('[data-settings=' + page + ']')}; return { hidden: s.hidden, scope: s.querySelector('.scope')?.textContent.trim(), sub: s.querySelector('.set-sub')?.textContent.trim() || '', pressed: ${q('button[data-page=' + page + ']')}.getAttribute('aria-pressed') }; })()`);
-      if (r.hidden || r.scope !== scope || !r.sub || r.pressed !== 'true') bad.push(page + ' ' + JSON.stringify(r));
+      if (r.hidden || r.scope !== scope || r.sub || r.pressed !== 'true') bad.push(page + ' ' + JSON.stringify(r));
     }
     return !bad.length || bad.join(' | ');
   });
-  await step('the other pages are hidden while one shows (one page at a time), and Overview & health still mounts (WP12)', async () => {
+  await step('the other pages are hidden while one shows (one page at a time), and Overview still mounts (WP12)', async () => {
     await click(J, '.settings-pages [data-page=health]');
     await waitFor(J, 'health', `${q('.health-view')}?.dataset.health === 'ready'`, 30000);
     const r = await J.evaluate(`({ shown: [...document.querySelectorAll('[data-settings]')].filter((s) => !s.hidden).map((s) => s.dataset.settings), pane: ${q('[data-settings=health]')}.getBoundingClientRect().toJSON() })`);
@@ -260,28 +271,28 @@ try {
   });
   await step('Keybinds mounts (WP9) and the Voice page\'s link opens it', async () => {
     await click(J, '.settings-pages [data-page=media]');
-    await click(J, '[aria-controls=sd-mode]');
+    await radio(J, 'prefs-transmit', 'ptt');
     await click(J, '#mode-keybinds');
     await waitFor(J, 'keybinds', `!${q('[data-settings=keybinds]')}.hidden && ${q('#keybinds-page')}.children.length > 0`);
+    await click(J, '[data-page=media]');
+    await radio(J, 'prefs-transmit', 'vad');
     return true;
   });
 
   // ---------------------------------------------------------------- every existing setting is still reachable
   await step('every setting that existed before is on a page of the nav', async () => {
     const WHERE = {
-      profile: ['profile-name', 'profile-bio', 'profile-choose', 'profile-default'],
-      connection: ['connection-alias', 'create-account', 'logout'].filter(Boolean),
-      media: ['prefs-input', 'settings-mic-test-btn', 'prefs-transmit', 'prefs-gain', 'prefs-echo', 'audio-output', 'choose-output', 'join-mode', 'restore-output', 'manage-setups', 'allow-previews', 'voice-volume', 'soundboard-volume'],
+      profile: ['profile-name', 'profile-bio', 'profile-choose', 'profile-default', 'connection-alias', 'create-account', 'logout'],
+      media: ['prefs-input', 'settings-mic-test-btn', 'prefs-transmit', 'prefs-gain', 'prefs-echo', 'audio-output', 'choose-output',
+        'restore-output', 'manage-setups', 'allow-previews', 'voice-volume', 'soundboard-volume',
+        'share-resolution', 'share-fps', 'share-codec', 'share-bitrate', 'share-audio', 'game-volume'],
       notif: ['prefs-chimes'],
-      stream: ['share-resolution', 'share-fps', 'share-codec', 'share-bitrate', 'share-audio', 'game-volume'],
       appearance: ['theme-library'],
-      developer: ['statusline-on'],
-      desktop: ['desktop-ptt-key', 'desktop-check-updates'],
-      overview: ['server-name-input', 'server-icon-choose'],
+      desktop: ['desktop-check-updates', 'desktop-advanced', 'statusline-on', 'diag-copy'],
+      keybinds: ['desktop-hotkeys', 'desktop-ptt', 'kb-ptt-global'],
+      health: ['server-name-input', 'server-icon-choose'],
       server: ['channel-create-name', 'section-name', 'manage-channel', 'manage-topic', 'channel-kind', 'manage-permissions'],
-      access: ['roles-editor', 'role-create-name'],
-      bans: ['bans-editor'],
-      invites: ['invite-management'],
+      members: ['roles-editor', 'role-create-name', 'bans-editor', 'invite-management'],
       emojis: ['emoji-upload-name', 'sb-upload-name'],
     };
     const bad = [];
@@ -293,10 +304,11 @@ try {
     }
     return !bad.length || bad.join('; ');
   });
-  await step('Appearance has density and themes, Developer has the statusline switch', async () => {
+  await step('Appearance has density and themes, App & support has the statusline switch', async () => {
     await click(J, '.settings-pages [data-page=appearance]');
     await waitFor(J, 'themes', "document.querySelector('#theme-library input')?.checkVisibility()");
-    await click(J, '.settings-pages [data-page=developer]');
+    await click(J, '.settings-pages [data-page=desktop]');
+    await click(J, '#desktop-advanced summary');
     const r = await J.evaluate(`({ density: [...document.querySelectorAll('input[name="noise-density"]')].map((i) => i.value), themes: document.querySelectorAll('#theme-library input').length, sw: ${q('#statusline-on')}.getAttribute('role'), vis: ${q('#statusline-on')}.checkVisibility() })`);
     return (r.density.join() === 'compact,default,comfy' && r.themes >= 10 && r.sw === 'switch' && r.vis) || JSON.stringify(r);
   });
@@ -311,7 +323,7 @@ try {
   const typeSearch = async (b, value) => { await b.evaluate(`(() => { const i = ${q('#settings-search')}; i.focus(); i.value = ${JSON.stringify(value)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`); };
   const resultLabels = (b) => b.evaluate(`[...document.querySelectorAll('#settings-results button')].map((x) => x.querySelector('b').textContent + ' @ ' + x.dataset.goto)`);
   for (const [query, expect] of [
-    ['echo', 'Echo cancellation @ media'], ['bitrate', 'Maximum bitrate @ stream'], ['push to talk', 'Push to talk @ media'], ['mic', 'Microphone @ media'],
+    ['echo', 'Echo cancellation @ media'], ['bitrate', 'Maximum bitrate @ stream'], ['push to talk', 'Push-to-talk @ media'], ['mic', 'Microphone @ media'],
     ['ptt', 'Input mode @ media'], ['theme', 'Themes @ appearance'], ['invite', 'Invites @ invites'], ['agc', 'Automatic gain control @ media'], ['tray', 'Minimize to system tray on close @ desktop'],
   ]) {
     await step(`search "${query}" finds ${expect.split(' @ ')[0]} on ${expect.split(' @ ')[1]}`, async () => {
@@ -363,16 +375,16 @@ try {
     await press(J, 'Home');
     await press(J, 'ArrowDown');
     await press(J, 'Enter');
-    await waitFor(J, 'connection page', `!${q('[data-settings=connection]')}.hidden`, 3000);
-    return (second === 'connection' && last === 'emojis') || JSON.stringify({ second, last });
+    await waitFor(J, 'media page', `!${q('[data-settings=media]')}.hidden`, 3000);
+    return (second === 'media' && last === 'emojis') || JSON.stringify({ second, last });
   });
   await click(J, '.settings-pages [data-page=media]');
 
   // ---------------------------------------------------------------- voice and audio
-  await step('Input mode: Voice activity is the default; Push to talk is the other; the choice saves at once with a toast', async () => {
+  await step('Input mode: Voice activity is the default; Push-to-talk is the other; the choice saves at once with a toast', async () => {
     const was = await checkedValue(J, 'prefs-transmit');
     await radio(J, 'prefs-transmit', 'ptt');
-    await waitFor(J, 'toast', `/Input mode: Push to talk/.test(${q('#settings-toast-text')}.textContent)`);
+    await waitFor(J, 'toast', `/Input mode: Push-to-talk/.test(${q('#settings-toast-text')}.textContent)`);
     const s = await stored(J);
     await radio(J, 'prefs-transmit', 'vad');
     return (was === 'vad' && s.transmit === 'ptt' && (await stored(J)).transmit === 'vad') || JSON.stringify({ was, s });
@@ -495,10 +507,10 @@ try {
   await step('Echo cancellation and Automatic gain control are switches (AGC on by default), saved on change', async () => {
     const before = await J.evaluate(`({ echo: [${q('#prefs-echo')}.getAttribute('role'), ${q('#prefs-echo')}.checked], agc: [${q('#prefs-agc')}.getAttribute('role'), ${q('#prefs-agc')}.checked] })`);
     await click(J, '#prefs-echo');
-    await waitFor(J, 'echo saved', `${q('#settings-toast-text')}.textContent === 'Echo cancellation: On'`);
+    await waitFor(J, 'echo saved', `${q('#settings-status')}.textContent === 'Echo cancellation: On'`);
     await J.evaluate("if (document.querySelector('#prefs-more').hidden) document.querySelector('#more-voice').click()");
     await click(J, '#prefs-agc');
-    await waitFor(J, 'agc saved', `${q('#settings-toast-text')}.textContent === 'Automatic gain control: Off'`);
+    await waitFor(J, 'agc saved', `${q('#settings-status')}.textContent === 'Automatic gain control: Off'`);
     const s = await stored(J);
     await click(J, '#prefs-echo'); await click(J, '#prefs-agc');
     await waitFor(J, 'agc back', `${q('#prefs-agc')}.checked && !${q('#prefs-echo')}.checked`);
@@ -513,14 +525,15 @@ try {
     await waitFor(J, 'saver', `/Data saver: Opus 24 kbps/.test(${q('#sd-q')}.textContent)`);
     await radio(J, 'prefs-quality', 'high');
     const rates = await J.evaluate("import('/client/room-media.mjs').then((m) => [m.voiceBitrate('saver'), m.voiceBitrate('high'), m.voiceBitrate('studio')].join())");
-    return (help0 === 'High: Opus 64 kbps. Game and stream audio are set under Streaming.' && s.quality === 'studio' && rates === '24000,64000,128000') || JSON.stringify({ help0, s, rates });
+    return (help0 === 'High: Opus 64 kbps.' && s.quality === 'studio' && rates === '24000,64000,128000') || JSON.stringify({ help0, s, rates });
   });
-  await step('Output: the helper names the device and format; Play test sound plays through it and says so', async () => {
+  await step('Output shows the device and format, and the test names that device', async () => {
+    const device = await text(J, '#audio-output option:checked');
     const help = await text(J, '#sd-out');
     await click(J, '#play-test-sound');
-    await waitFor(J, 'test sound toast', `/Test sound played on|blocked|Could not play/.test(${q('#settings-toast-text')}.textContent || '')`, 10000);
+    await waitFor(J, 'test sound toast', `/Test sound played on|blocked|Couldn’t play/.test(${q('#settings-toast-text')}.textContent || '')`, 10000);
     const t = await text(J, '#settings-toast-text');
-    return (/^.+ · \d+(\.\d+)? kHz (stereo|mono)$/.test(help) && /^Test sound played on /.test(t)) || JSON.stringify({ help, t });
+    return (device && /^\d+(\.\d+)? kHz (stereo|mono)$/.test(help) && t === 'Test sound played on ' + device) || JSON.stringify({ device, help, t });
   });
   await step('B3 an unavailable selected sink reports a failure without playing through default', async () => {
     await J.evaluate(`const sink = document.querySelector('#audio-output');
@@ -533,10 +546,10 @@ try {
       await J.evaluate("HTMLMediaElement.prototype.setSinkId = async () => { throw Error('unavailable'); };");
       await click(J, '#play-test-sound');
       await waitFor(J, 'test finished', "!document.querySelector('#play-test-sound').disabled");
-      assert.match(await text(J, '#settings-toast-text'), /could not play/i);
+      assert.match(await text(J, '#settings-toast-text'), /couldn’t play/i);
       await J.evaluate("HTMLMediaElement.prototype.setSinkId = async () => { throw new DOMException('Gone','NotFoundError'); }");
       await click(J, '#play-test-sound');
-      await waitFor(J, 'device recovery', "document.querySelector('#sd-out').textContent.includes('choose another output')");
+      await waitFor(J, 'device recovery', "document.querySelector('#sd-out').textContent.includes('choose another speaker')");
     } finally {
       await J.evaluate("HTMLMediaElement.prototype.setSinkId = window.__sink; const s=document.querySelector('#audio-output'); s.value=''; s.dispatchEvent(new Event('change'))");
     }
@@ -544,10 +557,10 @@ try {
   });
   await step('Mic processing stays together and Advanced counts only its own settings', async () => {
     const r = await J.evaluate(`({ head: ${q('#advanced-count')}.textContent, rows: [...${q('#advanced-count')}.closest('.card').querySelectorAll('.row b')].map((b) => b.textContent).join() })`);
-    const count = await J.evaluate("document.querySelectorAll('#prefs-more .row:not([hidden])').length");
-    const cleanup = await J.evaluate("[...document.querySelectorAll('#prefs-microphone .row')].map(row => row.dataset.row).slice(-3)");
-    return (cleanup.join() === 'ns,echo,agc' && [4,5].includes(count) && r.head === count + ' settings' &&
-      r.rows.startsWith('Lower other apps while people talk,')) || JSON.stringify({cleanup, count, ...r});
+    const count = await J.evaluate("document.querySelectorAll('#prefs-more [data-row]:not([hidden]), #prefs-more [data-setting]:not([hidden])').length");
+    const cleanup = await J.evaluate("[...document.querySelectorAll('#prefs-microphone .row')].map(row => row.dataset.row)");
+    return (cleanup.join() === 'mic,out,mode,ns' && count >= 9 && r.head === count + ' settings' &&
+      r.rows.startsWith('Sensitivity,Echo cancellation,Automatic gain control,Voice quality,')) || JSON.stringify({cleanup, count, ...r});
   });
   await step('Lower stream audio while people talk (rc.8): in Advanced, Off by default, A little / A lot saved with the voice settings', async () => {
     const before = await J.evaluate(`({ card: ${q('#prefs-stream-duck')}.closest('.card').id, checked: ${q('#prefs-stream-duck input:checked')}?.value, enabled: [...document.querySelectorAll('#prefs-stream-duck input')].every((i) => !i.disabled) })`);
@@ -593,7 +606,7 @@ try {
       const mic = document.querySelector('#settings-mic-test-btn button'), output = document.querySelector('#play-test-sound');
       return [document.querySelector('#sd-mic').innerText, mic.textContent, mic.ariaLabel, output.textContent, output.ariaLabel, !!document.querySelector('#auto-fallback')];
     })()`);
-    assert.deepEqual(r, ['If it disconnects, your mic stays off until you turn it on.', 'Test', 'Test microphone', 'Test', 'Test output', false]);
+    assert.deepEqual(r, ['If it disconnects, your mic stays off until you turn it on.', 'Test', 'Test microphone', 'Test', 'Test speaker', false]);
     return true;
   });
 
@@ -609,7 +622,7 @@ try {
     await waitFor(J, 'voice volume toast', `${q('#settings-toast-text')}.textContent === 'Voice volume: 60%'`).catch(() => done.push('voice volume'));
     await J.evaluate(`(() => { const r = ${q('#voice-volume')}; r.value = 100; r.dispatchEvent(new Event('input', { bubbles: true })); r.dispatchEvent(new Event('change', { bubbles: true })); })()`);
     const label = await text(J, '#voice-volume-label');
-    await click(J, '.settings-pages [data-page=stream]');
+    if (await J.evaluate("document.querySelector('#prefs-more').hidden")) await click(J, '#more-voice');
     await radio(J, 'share-fps', '30');
     await waitFor(J, 'fps toast', `${q('#settings-toast-text')}.textContent === 'Frame rate: 30 fps'`).catch(() => done.push('fps'));
     await radio(J, 'share-fps', '60');
@@ -617,10 +630,10 @@ try {
     await click(J, 'input[name="noise-density"][value="comfy"]');
     await waitFor(J, 'density toast', `/^Message density: /.test(${q('#settings-toast-text')}.textContent)`).catch(() => done.push('density'));
     await click(J, 'input[name="noise-density"][value="default"]');
-    await click(J, '.settings-pages [data-page=developer]');
+    await click(J, '.settings-pages [data-page=desktop]');
     const next = await J.evaluate("document.querySelector('#statusline-on').checked ? 'Off' : 'On'");
     await click(J, '#statusline-on');
-    await waitFor(J, 'statusline toast', `${q('#settings-toast-text')}.textContent === 'Statusline: ${next}'`).catch(() => done.push('statusline'));
+    await waitFor(J, 'statusline toast', `${q('#settings-status')}.textContent === 'Connection stats: ${next}'`).catch(() => done.push('statusline'));
     const changed = await J.evaluate("document.body.dataset.statusline");
     await click(J, '#statusline-on');
     return (!done.length && label === 'Voice volume · 100%' && changed === next.toLowerCase()) || JSON.stringify({ done, label, changed });
@@ -634,14 +647,14 @@ try {
   });
 
   // ---------------------------------------------------------------- diagnostics
-  await click(J, '.settings-pages [data-page=diag]');
+  await click(J, '.settings-pages [data-page=desktop]');
   await step('Diagnostics lists the browser\'s capabilities and copies them as text', async () => {
     await waitFor(J, 'facts', `${q('#diag-list')}.children.length >= 10`);
-    const r = await J.evaluate(`({ n: ${q('#diag-count')}.textContent, keys: [...document.querySelectorAll('#diag-list dt')].map((d) => d.textContent).join('|') })`);
+    const r = await J.evaluate(`({ n: document.querySelectorAll('#diag-list dt').length, hasCount: !!document.querySelector('#diag-count'), keys: [...document.querySelectorAll('#diag-list dt')].map((d) => d.textContent).join('|') })`);
     await click(J, '#diag-copy');
     await waitFor(J, 'copied', 'window.__copied.length > 0');
     const copied = await J.evaluate('window.__copied.pop()');
-    return (/\d+ facts/.test(r.n) && /Microphone permission/.test(r.keys) && /Secure context/.test(copied) && /Video codecs/.test(copied)) || JSON.stringify({ r, copied: copied.slice(0, 80) });
+    return (r.n >= 15 && !r.hasCount && /IndexedDB API/.test(r.keys) && /Microphone permission/.test(r.keys) && /Secure context/.test(copied) && /Video codecs/.test(copied)) || JSON.stringify({ r, copied: copied.slice(0, 80) });
   });
 
   // ---------------------------------------------------------------- members
@@ -654,7 +667,6 @@ try {
 
   // ---------------------------------------------------------------- server saves: saving, saved, failed
   await click(J, '[data-page=health]');
-  await click(J, '[data-page=overview]');
   const nameInput = (b, v) => b.evaluate(`(() => { const i = ${q('#server-name-input')}; i.value = ${JSON.stringify(v)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   const saveServer = async (b) => { await waitFor(b, 'save enabled', `!${q('#server-profile-save')}.disabled`); await click(b, '#server-profile-save'); };
   await step('a server save shows saving, then saved, next to its field; the title bar and nav take the new name', async () => {
@@ -814,11 +826,11 @@ try {
       await click(J, '[data-page=media]');
       await stubRequest(J, 'list_emojis', busy);
       await click(J, '[data-page=emojis]');
-      await waitFor(J, 'transient emoji list failure', "document.querySelector('#emoji-manager-list').textContent.includes('Could not refresh emojis')");
+      await waitFor(J, 'transient emoji list failure', "document.querySelector('#emoji-manager-list').textContent.includes('Couldn’t refresh custom emoji')");
       await unstub(J);
       await click(J, '[data-page=media]');
       await click(J, '[data-page=emojis]');
-      await waitFor(J, 'emoji list recovered', "!document.querySelector('#emoji-manager-list').textContent.includes('Could not refresh emojis') && !!document.querySelector('#emoji-manager-list [data-name=round_two]')");
+      await waitFor(J, 'emoji list recovered', "!document.querySelector('#emoji-manager-list').textContent.includes('Couldn’t refresh custom emoji') && !!document.querySelector('#emoji-manager-list [data-name=round_two]')");
       assert.equal(await J.evaluate("document.querySelector('#emoji-manager-list [data-name=round_two] .sst-actions button')?.textContent"), 'Retry');
       await click(J,'#emoji-manager-list .sst-actions button');
       await waitFor(J,'deletion receipt',"document.querySelector('#emoji-delete-status .sst.ok')");
@@ -883,7 +895,8 @@ try {
     } finally { await J.evaluate('if (window.__realNow) Date.now = window.__realNow; void 0'); await unstub(J); }
   });
   await step('B6 a created role whose list refresh fails is created once; the editor says so and Try again shows it', async () => {
-    await click(J, '[data-page=access]');
+    await click(J, '[data-page=members]');
+    if (!await J.evaluate("document.querySelector('#people-access').open")) await click(J, '#people-access summary');
     await waitFor(J, 'roles ready', "document.querySelectorAll('#role-rail .role-row').length > 1");
     await J.evaluate('window.roleReads = 0; window.roleCreates = 0');
     await stubRequest(J, '(list_roles|create_role)', "if (/create_role/.test(String(init.body))) window.roleCreates++; else return Response.json({ok:false,error:'forbidden'});");
@@ -911,7 +924,8 @@ try {
         {id:'travel', label:'Travel headset', enabled:true, inputId:'', ns:'standard', echo:true, agc:true}
       ]}));
       const state = window.__noiseDesktop.getState;
-      window.__noiseDesktop.getState = async () => ({ ...await state(), gameOverlay: 'off' });
+      // HDR shares have a switch (and an index entry) only where the app can send HDR.
+      window.__noiseDesktop.getState = async () => ({ ...await state(), gameOverlay: 'off', launchOnStartup:false, streaming: { hdr: true } });
       window.__noiseDesktop.reportGameOverlay = () => {};
       window.__noiseDesktop.nativeWatchCodecs = async () => ['h264'];
     `, desktop: { nativeShareAvailable:true } });
@@ -922,11 +936,16 @@ try {
     await openSettings(P, 'media');
     await click(P, '[data-page=desktop]');
     await waitFor(P, 'native preferences loaded', q('#desktop-hotkeys') + '.checked');
+    await click(P, '#desktop-advanced summary');
     await click(P, '#share-native-gpu');
-    assert.match(await toastNow(P), /Native GPU capture: (On|Off)/i);
+    const gpu = await P.evaluate(`({ on:${q('#share-native-gpu')}.checked, role:${q('#share-native-gpu')}.getAttribute('role') })`);
+    assert.equal(gpu.role, 'switch');
+    assert.equal(await text(P, '#settings-status'), 'Native GPU capture: ' + (gpu.on ? 'On' : 'Off'));
+    await click(P, '[data-page=keybinds]');
     await click(P, '#desktop-hotkeys');
     await waitFor(P, 'global keys released', q('#desktop-hotkeys') + '.disabled === false && !' + q('#desktop-hotkeys') + '.checked');
     await click(P, '[data-page=appearance]');
+    await click(P, '#appearance-advanced summary');
     await click(P, '#settings-create-theme');
     await P.evaluate("document.querySelector('#theme-name').value='Focus test'; document.querySelector('#theme-form').requestSubmit()");
     for (const [file, reset] of [['profile-image', 'profile-default'], ['server-icon-file', 'server-icon-remove'], ['channel-image', 'channel-image-default']]) {
@@ -934,8 +953,9 @@ try {
       await waitFor(P, 'prepared ' + reset, '!' + q('#' + reset) + '.disabled');
     }
     const guest = await open('index-guest', 'mara');
-    await openSettings(guest, 'connection');
-    await click(P, '[data-page=access]');
+    await openSettings(guest, 'profile');
+    await click(P, '[data-page=members]');
+    if (!await P.evaluate("document.querySelector('#people-access').open")) await click(P, '#people-access summary');
     await waitFor(P, 'roles loaded', "document.querySelectorAll('#role-rail .role-row').length > 1");
     const entries = await P.evaluate("import('/client/settings-search.mjs').then(m=>m.SEARCH_ENTRIES)");
     const problems = [];
@@ -946,8 +966,9 @@ try {
       const browser = entry.target === 'create-account' ? guest : P;
       await typeSearch(browser, entry.label);
       const selector = '#settings-results button[data-goto="' + entry.page + '"][data-target="' + entry.target + '"]';
-      if (entry.page === 'install') {
-        assert.equal(await browser.evaluate('!!' + q(selector)), false, 'phone installation is absent on Windows');
+      if (entry.page === 'install' || ['mac-get-link', 'mac-check-updates', 'mac-mute-settings', 'windows-get-link', 'match-output', 'desktop-permissions',
+        'mac-mute-scope', 'mac-deafen-scope', 'mac-ptt-scope', 'notif-phone', 'app-update-review'].includes(entry.target)) {
+        assert.equal(await browser.evaluate('!!' + q(selector)), false, entry.label + ' is absent for this bridge and device state');
         continue;
       }
       if (!await browser.evaluate('!!' + q(selector))) {
@@ -955,10 +976,14 @@ try {
         continue;
       }
       await click(browser, selector);
+      // Health is mounted by the host reply. Copy waits for the device list.
+      if (entry.page === 'health' || entry.target === 'diag-copy') {
+        await waitFor(browser, entry.label + ' ready', `document.getElementById(${JSON.stringify(entry.target)})?.contains(document.activeElement)`);
+      }
       const match = await browser.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
         const a = document.activeElement, target = document.getElementById(${JSON.stringify(entry.target)});
         resolve(!!target && (target === a || target.contains(a)) && a.checkVisibility() &&
-          !a.matches(':disabled,[aria-disabled=true]') && a.matches('input,button,select,textarea,[tabindex]'));
+          !a.matches(':disabled,[aria-disabled=true]') && a.matches('input,button,select,textarea,summary,[tabindex]'));
       })))`);
       if (!match) problems.push(entry.label + ' → ' + await browser.evaluate('document.activeElement.id || document.activeElement.tagName'));
     }
@@ -970,7 +995,7 @@ try {
   // ---------------------------------------------------------------- accessibility
   await step('every control on the device pages has an accessible name, and its scope label is in its description', async () => {
     const bad = [];
-    for (const page of ['media', 'stream', 'notif', 'appearance']) {
+    for (const page of ['media', 'notif', 'appearance']) {
       await click(J, `.settings-pages [data-page=${page}]`);
       const r = await J.evaluate(`(() => { const out = []; const scope = ${JSON.stringify('scope-' + page)};
         const nameOf = (e) => { const lb = e.getAttribute('aria-labelledby'); if (lb) return lb.split(' ').map((i) => document.getElementById(i)?.textContent.trim()).join(' ').trim(); if (e.getAttribute('aria-label')) return e.getAttribute('aria-label'); if (e.labels?.length) return [...e.labels].map((l) => l.textContent.trim()).join(' ').trim(); return (e.textContent || '').trim(); };
@@ -1268,10 +1293,10 @@ try {
   // ---------------------------------------------------------------- the browser (no Windows app): degrades cleanly
   const B = await open('browser', 'mara', { notification: "window.__askedPermission = 0; window.Notification = Object.assign(function () {}, { permission: 'default', requestPermission: async () => { window.__askedPermission++; window.Notification.permission = 'granted'; return 'granted'; } });" });
   await openSettings(B, 'media');
-  await step('in a browser: the Windows app page explains the native controls and Lower other apps says it needs the app (disabled, nothing broken)', async () => {
+  await step('in a browser: App & support explains the native controls and Lower other apps says it needs the app (disabled, nothing broken)', async () => {
     const r = await B.evaluate(`({ nav: ${q('[data-page=desktop]')}.hidden, duck: [...document.querySelectorAll('#prefs-duck input')].every((i) => i.disabled), aria: ${q('#prefs-duck')}.getAttribute('aria-disabled'), say: ${q('#sd-duck')}.textContent, ptt: ${q('#mode-ptt-key')}.textContent })`);
     await click(B, '[data-page=desktop]');
-    const explanation = await B.evaluate("document.querySelector('#windows-explanation')?.checkVisibility() && /system tray/.test(document.querySelector('#windows-explanation').textContent)");
+    const explanation = await B.evaluate("document.querySelector('#windows-explanation')?.checkVisibility() && /Open Noise for Windows/.test(document.querySelector('#windows-explanation').textContent)");
     return (!r.nav && explanation && r.duck && r.aria === 'true' && /Windows app only/.test(r.say) && r.ptt === 'V') || JSON.stringify(r);
   });
   await step('B8 Ctrl+F remains with the active Mute recorder and displays its reserved-key warning', async () => {
@@ -1285,9 +1310,9 @@ try {
     await press(B, 'Escape');
     return true;
   });
-  await step('a member sees You, App and only Emoji & sounds under the server (no owner pages, no Members, no Invites)', async () => {
+  await step('a member sees personal settings and only Emoji & sounds under the server (no owner pages, no Members, no Invites)', async () => {
     const r = await B.evaluate(`[...document.querySelectorAll('.settings-pages button[data-page]:not([hidden])')].map((b) => b.dataset.page).join()`);
-    return r === 'profile,connection,media,stream,keybinds,notif,appearance,accessibility,developer,desktop,diag,emojis' || r;
+    return r === 'profile,media,notif,appearance,keybinds,accessibility,desktop,emojis' || r;
   });
   await step('search does not offer a member the owner\'s pages', async () => {
     await typeSearch(B, 'roles');
@@ -1300,7 +1325,7 @@ try {
   await step('desktop notifications ask the browser once, then turn on and say so; a refusal leaves the switch off with the reason', async () => {
     await click(B, '.settings-pages [data-page=notif]');
     await click(B, '#notif-desktop');
-    await waitFor(B, 'on toast', `${q('#settings-toast-text')}.textContent === 'Desktop notifications: On'`);
+    await waitFor(B, 'on toast', `${q('#settings-status')}.textContent === 'Desktop notifications: On'`);
     const on = await B.evaluate(`({ checked: ${q('#notif-desktop')}.checked, key: localStorage.getItem('noise.notify.desktop.v1'), asked: window.__askedPermission })`);
     await click(B, '#notif-desktop');
     await waitFor(B, 'off', `localStorage.getItem('noise.notify.desktop.v1') === 'off'`);
@@ -1314,10 +1339,10 @@ try {
   await step('B4 a rejected live track change keeps each last-applied microphone setting', async () => {
     await click(B, '#voice-room-' + h.channels.lounge + ' .voice-channel');
     await waitFor(B, 'join prompt', "document.querySelector('.join-prompt')");
-    await click(B, '.join-options > :first-child');
-    await click(B, '.join-actions button:last-child');
+    await click(B, '.join-prompt [data-action=confirm-voice]');
     await waitFor(B, 'connected', "document.querySelector('#voice-dock')?.textContent.includes('Voice connected')");
     await openSettings(B, 'media');
+    await B.evaluate("if (document.querySelector('#prefs-more').hidden) document.querySelector('#more-voice').click()");
     try {
       await B.evaluate("window.__apply = MediaStreamTrack.prototype.applyConstraints; MediaStreamTrack.prototype.applyConstraints = async () => { throw Error('Track refused'); }");
       for (const [id, key, initial] of [['#prefs-agc','agc',true],['#prefs-echo','echo',false],['#prefs-ns input[value=off]','ns','standard']]) {
@@ -1340,26 +1365,25 @@ try {
   await B.navigate(h.signInUrl('jules'));
   await waitFor(B, 'jules signed in', "!document.querySelector('#panes').hidden && !document.querySelector('#message').disabled", 30000);
   await openSettings(B);
-  await step('a moderator also sees Members and Invites, not the owner\'s pages', async () => {
-    const r = await B.evaluate(`[...document.querySelectorAll('.settings-pages button[data-page]:not([hidden])')].map((b) => b.dataset.page).filter((p) => ['health','overview','server','access','members','invites','emojis'].includes(p)).join()`);
-    return r === 'members,invites,emojis' || r;
+  await step('a moderator also sees People and Invites, not the owner\'s pages', async () => {
+    const r = await B.evaluate(`[...document.querySelectorAll('.settings-pages button[data-page]:not([hidden])')].map((b) => b.dataset.page).filter((p) => ['health','server','members','emojis'].includes(p)).join()`);
+    return (r === 'members,emojis' && await B.evaluate("!document.querySelector('#people-invites').hidden && document.querySelector('#people-access').hidden")) || r;
   });
-  // A14: manage_server (a role, not the rank) puts Name & icon in the Server
-  // group, highlighted while it is open; the owner keeps reaching it from
+  // A14. A role granting manage_server unlocks the profile form without exposing owner health.
   // Overview & health.
-  await step('a moderator given manage_server finds Name & icon in the Settings sidebar, highlighted when open', async () => {
+  await step('a moderator given manage_server finds Overview in the Settings sidebar, highlighted when open', async () => {
     const jules = members.find((m) => m.display_name === 'Jules').member_id;
     const role = (await hostApi('jamie', 'account', { op: 'create_role', name: 'Site editors' })).role_id;
     await hostApi('jamie', 'account', { op: 'update_role', role_id: role, permissions: ['manage_server'] });
     await hostApi('jamie', 'account', { op: 'assign_role', role_id: role, member_id: jules });
-    await until('Name & icon in the sidebar', () => B.evaluate(`!!document.querySelector('.settings-pages button[data-page="overview"]:not([hidden])')`), 15000);
+    await until('Overview in the sidebar', () => B.evaluate(`!!document.querySelector('.settings-pages button[data-page="health"]:not([hidden])')`), 15000);
     const r = await B.evaluate(`(() => {
-      document.querySelector('.settings-pages button[data-page="overview"]').click();
+      document.querySelector('.settings-pages button[data-page="health"]').click();
       const pressed = [...document.querySelectorAll('.settings-pages button:not([hidden])[aria-pressed="true"]')].map((b) => b.dataset.page);
-      return { pressed, panel: !document.querySelector('[data-settings="overview"]').hidden, menu: !document.querySelector('#server-profile-settings').hidden };
+      return { pressed, panel: !document.querySelector('[data-settings="health"]').hidden && document.querySelector('#server-identity').checkVisibility() && document.querySelector('#health-content').hidden, menu: !document.querySelector('#server-profile-settings').hidden };
     })()`);
     await hostApi('jamie', 'account', { op: 'delete_role', role_id: role }).catch(() => {});
-    return (JSON.stringify(r.pressed) === '["overview"]' && r.panel) || JSON.stringify(r);
+    return (JSON.stringify(r.pressed) === '["health"]' && r.panel) || JSON.stringify(r);
   });
   await B.close();
 
@@ -1376,7 +1400,7 @@ try {
     await openSettings(O, 'notif');
     const r = await O.evaluate(`({ disabled: ${q('#notif-desktop')}.disabled, say: ${q('#notif-desktop-state')}.textContent })`);
     await O.close();
-    return (r.disabled && /cannot show system notifications/.test(r.say)) || JSON.stringify(r);
+    return (r.disabled && /can’t show system notifications/.test(r.say)) || JSON.stringify(r);
   });
 
   // ---------------------------------------------------------------- rc.4 owner feedback: the layout sweep
@@ -1392,7 +1416,6 @@ try {
         const bad = [];
         const pages = await S.evaluate("[...document.querySelectorAll('#settings-editor button[data-page]:not([hidden])')].map(e => e.dataset.page)");
         for (const page of pages) {
-          if (page === 'overview') await click(S, '[data-page=health]');
           await click(S, `button[data-page=${page}]`);
           if (page === 'health') await waitFor(S, 'health', `${q('.health-view')}?.dataset.health === 'ready'`, 30000);
           else await wait(80);
@@ -1447,8 +1470,8 @@ try {
     const phone = w < 651;
     await step(`${w}x${hgt}: Settings fills the window and nothing overflows sideways on any page`, async () => {
       const bad = [];
-      for (const page of ['profile', 'connection', 'media', 'stream', 'keybinds', 'notif', 'appearance', 'diag', 'overview', 'server', 'access', 'members', 'invites', 'emojis', 'health']) {
-        if (page === 'overview') await click(S, '[data-page=health]');
+      const pages = await S.evaluate("[...document.querySelectorAll('#settings-editor button[data-page]:not([hidden])')].map(e => e.dataset.page)");
+      for (const page of pages) {
         await click(S, `button[data-page=${page}]`);
         if (page === 'health') await waitFor(S, 'health', `${q('.health-view')}?.dataset.health === 'ready'`, 30000);
         else await wait(120);
@@ -1475,13 +1498,12 @@ try {
         const missing = [];
         const pages = await S.evaluate("[...document.querySelectorAll('#settings-editor button[data-page]:not([hidden])')].map(e=>e.dataset.page)");
         for (const page of pages) {
-          if (page === 'overview') await click(S, '[data-page=health]');
           await click(S, 'button[data-page=' + page + ']');
           if (page === 'health') await waitFor(S, 'health ready', "document.querySelector('.health-view')?.dataset.health === 'ready'");
           if (page === 'media') await S.evaluate("const b=document.querySelector('#more-voice'); if(b?.getAttribute('aria-expanded') === 'false') b.click()");
           const small = await S.evaluate(`[...document.querySelectorAll('#settings-editor :is(button,input,select,textarea,summary,a[href],[role=slider])')].flatMap(e=>{
             if (!e.checkVisibility() || e.getAttribute('aria-hidden') === 'true') return [];
-            const target = e.type === 'radio' && e.closest('.theme-card, #join-mode label') || e;
+            const target = e.type === 'radio' && e.closest('.theme-card') || e;
             const r = target.getBoundingClientRect();
             return Math.min(r.width,r.height) < 44 ? [(e.id || e.className || e.tagName)+' '+Math.round(r.width)+'x'+Math.round(r.height)] : [];
           })`);
@@ -1510,11 +1532,11 @@ try {
           return css.outlineStyle==='solid' && parseFloat(css.outlineWidth)>=2 && edge-parseFloat(css.outlineOffset)-parseFloat(css.outlineWidth)>=document.querySelector('.settings-pages').getBoundingClientRect().left;
         })()`);
       });
-      await step('390x844: the page strip scrolls sideways, every control is a 44 px target, selects fill the width', async () => {
+      await step('390x844: the page strip scrolls sideways, every control is a 44 px target, device controls fill the width', async () => {
         const r = await S.evaluate(`(() => { const nav = ${q('.settings-pages')}; const small = [];
           for (const e of document.querySelectorAll('.settings-pages button[data-page]:not([hidden]), .settings-pages input, [data-settings=media] :is(select, button, .seg2 label, input.sw, #prefs-meter)')) {
             if (!e.getClientRects().length) continue; const r = e.getBoundingClientRect(); if (r.height < 43.5 || (r.width < 43.5 && !e.matches('input.sw'))) small.push((e.id || e.className || e.tagName) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height)); }
-          const sel = ${q('#prefs-input')}.getBoundingClientRect(), row = ${q('#prefs-input')}.closest('.row').getBoundingClientRect();
+          const sel = ${q('#prefs-input')}.closest('.ctl').getBoundingClientRect(), row = ${q('#prefs-input')}.closest('.row').getBoundingClientRect();
           return { scrolls: nav.scrollWidth > nav.clientWidth, small: small.slice(0, 6), selFill: sel.width >= row.width - 32 - 1 }; })()`);
         return (r.scrolls && !r.small.length && r.selFill) || JSON.stringify(r);
       });
@@ -1522,10 +1544,10 @@ try {
         await typeSearch(S, 'bitrate');
         const r = await S.evaluate(`({ shown: !${q('#settings-results')}.hidden, rect: ${q('#settings-results')}.getBoundingClientRect().toJSON(), n: ${q('#settings-results')}.children.length })`);
         await click(S, '#settings-results button');
-        await waitFor(S, 'stream page', `!${q('[data-settings=stream]')}.hidden`);
+        await waitFor(S, 'stream settings', `!${q('[data-settings=media]')}.hidden && ${q('#share-bitrate')}.checkVisibility()`);
         return (r.shown && r.n >= 1 && r.rect.left >= 0 && r.rect.right <= 390) || JSON.stringify(r);
       });
-      await step('signing out with Voice & audio open stops the 50 ms meter interval', async () => {
+      await step('signing out with Voice & video open stops the 50 ms meter interval', async () => {
         await S.evaluate(`(() => {
           window.__meterTimers = new Set();
           const origSet = window.setInterval, origClear = window.clearInterval;

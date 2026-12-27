@@ -100,7 +100,7 @@ try {
   await J.evaluate(`${q('#open-settings')}.focus(); void 0`);
   await click(J, '#open-settings');
   assert.equal(await J.evaluate(`${q('[data-page=health]')}.hidden`), false);
-  assert.equal((await text(J, '[data-page=health]')).trim(), 'Overview & health');
+  assert.equal((await text(J, '[data-page=health]')).trim(), 'Overview');
   await click(J, '[data-page=health]');
   await waitFor(J, 'owner health page', view('ready'));
   check('the owner opens Settings › Server › Overview & health', true);
@@ -135,15 +135,18 @@ try {
   const kpis = await J.evaluate(`[...document.querySelectorAll('.hl-kpi')].map((k) => [k.querySelector('small').textContent, k.querySelector('b').textContent, k.querySelector('.hl-kpi-sub').textContent])`);
   const kp = Object.fromEntries(kpis.map(([label, value, sub]) => [label, { value, sub }]));
   check('four KPI cards: online, live streams, video out, container', kpis.length === 4 && kp['Online now'].value === `${o.presence.online} / ${o.presence.members}`
-    && kp['Live streams'].value.trim() === String(o.presence.live_streams) && kp['Container'] && kp['Video payload out'], JSON.stringify(kpis));
+    && kp['Live streams'].value.trim() === String(o.presence.live_streams) && kp['Server'] && kp['Upload'], JSON.stringify(kpis));
   check('the video budget is the uplink minus 10 % (90 → 81 Mbps)', o.video.budget_kbps === 81000 && o.video.budget_source === 'uplink', JSON.stringify(o.video));
   await waitFor(J, 'first video sample', `!${q('.hl-kpis')}.textContent.includes('measuring')`, 30000);
-  const videoSub = await J.evaluate(`[...document.querySelectorAll('.hl-kpi')].find((k) => k.textContent.includes('Video payload')).querySelector('.hl-kpi-sub').textContent`);
+  const videoSub = await J.evaluate(`[...document.querySelectorAll('.hl-kpi')].find((k) => k.getAttribute('aria-label')==='Upload').querySelector('.hl-kpi-sub').textContent`);
   check('video out is shown against the budget', /of 81 Mbps budget/.test(videoSub), videoSub);
-  const container = kp['Container'];
+  const container = kp['Server'];
   check('container CPU and RAM, or unknown where there is no cgroup', o.container.source ? /% CPU/.test(container.value) : container.value === 'Unknown', JSON.stringify(container));
 
-  // 3. The chart.
+  // 3. The chart. W225: it is in Details, with the update steps and checks.
+  check('Details starts closed (W225)', await J.evaluate(`!${q('#health-advanced')}.open`));
+  await click(J, '#health-advanced > summary');
+  await waitFor(J, 'Details open', `${q('#health-advanced')}.open`);
   const chart = await J.evaluate(`(() => {
     const c = ${q('.hl-chart')};
     return { title: c.querySelector('h4').textContent, head: c.querySelector('.hl-card-h small').textContent,
@@ -183,15 +186,18 @@ try {
   assert.equal(o.recovery.kind, 'restore');
   assert.match(o.steps.recovery, /restore '[^']+' '\/backup\/noise-data-[^']+\.tgz' --check/);
   await click(J, '[data-action=save-checkpoint]');
-  await waitFor(J, 'checkpoint saved', `${q('.hl-update')}.textContent.includes('Checkpoint saved')`);
+  await waitFor(J, 'checkpoint saved', `${q('#health-steps')}.textContent.includes('Checkpoint saved')`);
   check('the update check is off by default (no feed request, none after a refresh)', feedHits === 0 && (await hostApi('jamie', 'health', { op: 'overview' })).update === null, String(feedHits));
   check('saving a checkpoint shows it in step 1', true);
   await click(J, '[data-action=check-update]');
   await waitFor(J, 'update found', `${q('#hl-update-title')}.textContent.includes('99.0.0 is available')`);
   const upd = await J.evaluate(`({ title: ${q('#hl-update-title')}.textContent, notes: ${q('.hl-update a.hl-btn')}?.href, open: ${q('.hl-steps-wrap')}.open,
     step2: ${q('.hl-steps > li:nth-child(2)')}.textContent })`);
-  check('clicking checks once and shows the new version with its steps', feedHits === 1 && upd.notes === 'https://github.com/jmpijll/noise/releases/tag/v99.0.0' && upd.open
+  check('clicking checks once and shows the new version; its steps wait, folded, in Details (W225)', feedHits === 1 && upd.notes === 'https://github.com/jmpijll/noise/releases/tag/v99.0.0' && !upd.open
     && upd.title.includes(`you run ${o.version}`) && upd.step2.includes('Pull and start 99.0.0') && upd.step2.includes("--pull always 'server'"), JSON.stringify({ feedHits, upd }));
+  // The reply to the check can draw the steps once more just as they are
+  // opened; open them until they stay open.
+  await waitFor(J, 'steps open', `new Promise((done) => { const d = ${q('#health-steps')}; if (!d.open) d.querySelector('summary').click(); setTimeout(() => done(${q('#health-steps')}.open), 400); })`);
   const setImage = await text(J, '.hl-steps > li:first-child > div > p');
   check('step 1 sets the new image', setImage.includes('NOISE_IMAGE=ghcr.io/jmpijll/noise:99.0.0'), setImage);
 
@@ -296,6 +302,11 @@ try {
     await new Promise((r) => setTimeout(r, 150));
     return J.evaluate(`(() => {
       const box = (sel) => { const el = document.querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), bottom: Math.round(r.bottom), w: Math.round(r.width), h: Math.round(r.height) }; };
+      // As the page opens (W225: Details closed), then with Details open.
+      const details = document.querySelector('#health-advanced'), was = details.open;
+      details.open = false;
+      const closed = { update: box('.hl-update'), summary: box('#health-advanced > summary') };
+      details.open = true;
       const kpiSubs = [...document.querySelectorAll('.hl-kpi-sub')].map((el) => {
         const lh = parseFloat(getComputedStyle(el).lineHeight) || 0;
         const r = el.getBoundingClientRect();
@@ -307,19 +318,26 @@ try {
         };
       });
       const kpiOverflow = [...document.querySelectorAll('.hl-kpi')].some((el) => el.scrollWidth > el.clientWidth + 1);
-      return { viewport: [innerWidth, innerHeight], pane: box('#settings-editor'), head: box('.hl-title'), kpis: box('.hl-kpis'), update: box('.hl-update'), checks: box('.hl-checks'), chart: box('.hl-chart'), backup: box('.hl-backup'), kpiSubs, kpiOverflow };
+      const panel = document.querySelector('[data-settings=health]');
+      const out = { viewport: [innerWidth, innerHeight], pane: box('#settings-editor'), head: box('.hl-title'), kpis: box('.hl-kpis'), update: box('.hl-update'), checks: box('.hl-checks'), chart: box('.hl-chart'), backup: box('.hl-backup'), closed, kpiSubs, kpiOverflow,
+        sideways: panel.scrollWidth > panel.clientWidth + 1 };
+      details.open = was;
+      return out;
     })()`);
   };
   const g1440 = await implGeom(1440, 900);
   const g820 = await implGeom(820, 560);
   await J.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   const within8 = (a, b) => Math.abs(a - b) <= 8;
-  check('1440 × 900: full pane (no centred modal) and card top/bottom match the mockup (±8 px) and fit in viewport',
+  // W225 composition: title, four readings, the update action, then Details
+  // (checks above the chart and the backup, which stay level with each other).
+  const near = (a, b) => a >= b + 8 && a <= b + 24;
+  const composed = (g) => near(g.kpis?.y, g.head.bottom) && near(g.update?.y, g.kpis.bottom) && !g.sideways
+    && g.checks?.y > g.update.bottom && g.chart?.y >= g.checks.bottom && within8(g.chart.y, g.backup?.y) && within8(g.chart.bottom, g.backup.bottom);
+  check('1440 × 900: full pane (no centred modal), the W225 order, and readings, update and Details fit in view',
     g1440.pane?.x === 0 && g1440.pane?.y === 0 && g1440.pane?.w === 1440 && g1440.pane?.h === 900
-    && within8(g1440.head?.y, mockGeom.head.y) && within8(g1440.kpis?.y, mockGeom.kpis.y)
-    && within8(g1440.update?.y, mockGeom.update.y) && within8(g1440.checks?.y, mockGeom.checks.y)
-    && within8(g1440.chart?.y, mockGeom.chart.y) && within8(g1440.chart?.bottom, mockGeom.chart.bottom) && g1440.chart?.bottom <= 900
-    && within8(g1440.backup?.y, mockGeom.backup.y) && within8(g1440.backup?.bottom, mockGeom.backup.bottom) && g1440.backup?.bottom <= 900,
+    && within8(g1440.head?.y, mockGeom.head.y) && composed(g1440)
+    && g1440.closed.update.bottom <= 900 && g1440.closed.summary.y >= g1440.closed.update.bottom && g1440.closed.summary.bottom <= 900,
     JSON.stringify({ mockGeom, g1440 }));
   // RC16 allows .hl-kpi-sub to wrap rather than truncate with ellipsis on
   // narrow desktop columns (e.g. "no cgroup on this host" at 820×560).
@@ -333,15 +351,13 @@ try {
     : 0;
   check('820 × 560: KPI subtitles wrap by at most one line with no clipping or unrelated KPI/update growth (±8 px)',
     extraSubLines820 <= 1 && !g820.kpiOverflow && g820.kpiSubs.every((s) => !s.clipped)
-    && within8(g820.head?.y, mockGeom.head.y) && within8(g820.kpis?.y, mockGeom.kpis.y)
+    && within8(g820.head?.y, mockGeom.head.y)
     && within8(g820.kpis?.h, mockGeom.kpis.h + extraSubWrapPx820)
-    && within8(g820.update?.y, mockGeom.update.y + extraSubWrapPx820)
-    && within8(g820.update?.h, mockGeom.update.h),
+    && near(g820.kpis?.y, g820.head.bottom) && near(g820.update?.y, g820.kpis.bottom) && g820.update.h <= g1440.update.h + 24,
     JSON.stringify({ mockGeom, g820, extraSubLines820, extraSubWrapPx820 }));
-  check('820 × 560: full pane, reachability card near y=475 + measured subtitle wrap (±8 px), and chart/backup align top and bottom',
+  check('820 × 560: full pane, the W225 order with Details reachable in view, and chart/backup align top and bottom',
     g820.pane?.x === 0 && g820.pane?.y === 0 && g820.pane?.w === 820 && g820.pane?.h === 560
-    && within8(g820.checks?.y, mockGeom.checks.y + extraSubWrapPx820)
-    && g820.chart && g820.backup && within8(g820.chart.y, g820.backup.y) && within8(g820.chart.bottom, g820.backup.bottom),
+    && composed(g820) && g820.closed.summary.bottom <= 560,
     JSON.stringify({ mockGeom, g820, extraSubLines820, extraSubWrapPx820 }));
   console.log(`  geometry 1440x900: mockup chart ${mockGeom.chart.y}..${mockGeom.chart.bottom} backup ${mockGeom.backup.y}..${mockGeom.backup.bottom} checks y=${mockGeom.checks.y}; impl chart ${g1440.chart?.y}..${g1440.chart?.bottom} backup ${g1440.backup?.y}..${g1440.backup?.bottom} checks y=${g1440.checks?.y}`);
   console.log(`  geometry 820x560:  mockup checks y=${mockGeom.checks.y} (+${extraSubWrapPx820}px from ${extraSubLines820} extra KPI sub line); impl checks y=${g820.checks?.y} kpis h=${g820.kpis?.h} update h=${g820.update?.h} chart ${g820.chart?.y}..${g820.chart?.bottom} backup ${g820.backup?.y}..${g820.backup?.bottom}`);
@@ -369,7 +385,7 @@ try {
     };
   })()`);
   // Trigger a re-render via `online` refresh while a control in the page holds focus and verify tab stays in view without stealing focus or scrolling the page.
-  await J.evaluate(`document.querySelector('[data-action=ask]')?.focus({ preventScroll: true }); void 0`);
+  await J.evaluate(`document.querySelector('#health-advanced').open = true; document.querySelector('[data-action=ask]')?.focus({ preventScroll: true }); void 0`);
   const focusBeforeRedraw = await J.evaluate(`document.activeElement?.dataset.action ?? null`);
   await J.evaluate(`document.querySelector('.settings-pages').scrollLeft = 0; window.dispatchEvent(new Event('online')); void 0`);
   await waitFor(J, 'tab scrolled back into view on redraw', `(() => { const tr = document.querySelector('#settings-editor .settings-pages [data-page=health][aria-pressed=true]')?.getBoundingClientRect(); return !!tr && tr.left >= 0 && tr.right <= 390; })()`, 1500).catch(() => {});
@@ -408,10 +424,11 @@ try {
       update: box('.hl-update'),
       updateHead: box('.hl-upd'),
       notesBtn: box('[data-key=notes]'),
-      summary: box('.hl-steps-wrap > summary'),
+      summary: box('#health-advanced > summary'),
       stepsOpen: !!panel.querySelector('.hl-steps-wrap')?.open,
       panelScrollW: panel.scrollWidth, panelClientW: panel.clientWidth,
     };
+    panel.querySelector('#health-advanced > summary').click();
     panel.querySelector('.hl-steps-wrap > summary').click();
     await new Promise((r) => setTimeout(r, 20));
     const body = panel.querySelector('[data-key=steps-body]');
@@ -441,6 +458,7 @@ try {
     const store = Object.assign(new EventTarget(), { host: async () => patched });
     window.__phoneView = mountHealth(host, { store, me: { rank: 'owner', member_id: 1 }, serverName: () => 'After Hours' });
     for (let i = 0; i < 100 && !host.querySelector('.hl-worse'); i++) await new Promise((r) => setTimeout(r, 20));
+    host.querySelector('#health-advanced').open = true;
   })(${JSON.stringify(afterCp)})`);
   const phone = await J.evaluate(`(() => {
     const root = document.getElementById('__phone_probe');
@@ -479,12 +497,13 @@ try {
   await J.evaluate(`${q('#open-settings')}.click(); ${q('[data-page=health]')}.click(); void 0`);
   await waitFor(J, 'reopened at desktop', view('ready'));
   await J.evaluate(`document.querySelector('[data-action=check-update]')?.click(); void 0`);
-  await waitFor(J, 'update restored after phone check', `${q('#hl-update-title')}.textContent.includes('99.0.0 is available') && ${q('.hl-steps-wrap')}.open`);
+  await waitFor(J, 'update restored after phone check', `${q('#hl-update-title')}.textContent.includes('99.0.0 is available')`);
+  await J.evaluate(`${q('#health-advanced')}.open = true; ${q('#health-steps')}.open = true; void 0`);
   const k = phone.kpis;
   const kpi2x2 = k.length === 4 && Math.abs(k[0].y - k[1].y) <= 2 && Math.abs(k[2].y - k[3].y) <= 2 && k[2].y > k[0].y && k[0].x < k[1].x && k[2].x < k[3].x;
   const phoneOrder = phone.worse && phone.update && phone.checks && phone.chart && phone.backup
-    && phone.worse.y >= phone.head.bottom - 1 && phone.update.y >= phone.worse.bottom - 1
-    && phone.updateHead.bottom <= 844 && phone.update.bottom <= 844 && phone.checks.y >= phone.update.bottom - 1
+    && phone.update.y >= phone.head.bottom - 1 && phone.worse.y >= phone.update.bottom - 1 && phone.worse.bottom <= 844
+    && phone.updateHead.bottom <= 844 && phone.update.bottom <= 844 && phone.checks.y >= phone.worse.bottom - 1
     && phone.chart.y >= phone.checks.bottom - 1 && phone.backup.y >= phone.chart.bottom - 1;
   check('390 × 844 phone: single column, no horizontal scroll, 2×2 KPIs, worse+update <= 844 fold with summary/actions, 44 px targets',
     phone.docScrollW <= 390 && phone.paneScrollW <= phone.paneClientW && phoneSettings.docScrollW <= 390 && phoneSettings.panelScrollW <= phoneSettings.panelClientW
@@ -530,7 +549,7 @@ try {
     JSON.stringify(copiedSteps) === JSON.stringify([...parts, chain]), JSON.stringify(copiedSteps));
   const note = await text(J, '[data-key=state-placeholder]');
   check('a host whose data folder is not a container path says so, and the commands carry a placeholder, never /data/identity',
-    steps.state_placeholder === true && /not a path inside a container/.test(note || '') && !steps.recovery.includes("'/data/identity'"), JSON.stringify({ note, placeholder: steps.state_placeholder }));
+    steps.state_placeholder === true && /isn’t a path inside a container/.test(note || '') && !steps.recovery.includes("'/data/identity'"), JSON.stringify({ note, placeholder: steps.state_placeholder }));
   await J.evaluate('window.__blockClipboard = true; void 0');
   await click(J, '.hl-cmd [data-copy=cmd-pin]');
   await waitFor(J, 'fallback text', `!!${q('.hl-copy-fallback')}`);
@@ -556,7 +575,7 @@ try {
   await waitFor(M, 'prompt shown', `${q('.reach-prompt')}?.open === true`);
   const prompt = await text(M, '.reach-prompt');
   const probedBefore = await M.evaluate('window.__probes.length');
-  check('the member sees who asked, and nothing runs before they accept', prompt.includes('Jamie asked for a reachability test') && prompt.includes('IP address is not stored') && probedBefore === 0, prompt);
+  check('the member sees who asked, and nothing runs before they accept', prompt.includes('Jamie asked for a reachability test') && prompt.includes('IP address isn’t stored') && probedBefore === 0, prompt);
   await waitFor(J, 'request listed', `${q('.hl-requests')}?.textContent.includes('Mara · waiting')`);
   // The host answers the first report busy: the page sends the finished
   // result again, without running the probes again.
@@ -662,7 +681,7 @@ try {
     delete data.video.watch_samples;
     delete data.video.client_samples;
     await v.refresh();
-    const unavailable = panel().textContent.includes('unavailable on this host') && !panel().textContent.includes('No recent streams');
+    const unavailable = panel().textContent.includes('unavailable on this server') && !panel().textContent.includes('No recent streams');
     v.destroy(); root.remove();
     return { initial, active, report, unconfirmed, unconfirmedLegacy, unavailable };
   })(${JSON.stringify(overview)})`);
@@ -689,15 +708,18 @@ try {
       visible: !!el?.checkVisibility(),
       inDetails: !!el?.closest('details'),
       detailsOpen: !!root.querySelector('.hl-steps-wrap')?.open,
-      aboveUpdate: !!(el && upd && kpis && el.getBoundingClientRect().top >= kpis.getBoundingClientRect().bottom - 1 && el.getBoundingClientRect().bottom <= upd.getBoundingClientRect().top + 1),
+      // W225: readings, update action, then the problem rows with the recovery
+      // warning; the recovery steps follow in Details.
+      placed: !!(el && upd && kpis && upd.getBoundingClientRect().top >= kpis.getBoundingClientRect().bottom - 1 && el.getBoundingClientRect().top >= upd.getBoundingClientRect().bottom - 1
+        && el.getBoundingClientRect().bottom <= root.querySelector('#health-advanced').getBoundingClientRect().top + 1),
     };
     v.destroy(); root.remove();
     return out;
   })(${JSON.stringify(overview)})`);
   check('a removed or replaced check in the worse banner shows its label and endpoint from the checkpoint',
     worseBanner.text.includes('Public HTTPS (b.example:8443)') && worseBanner.text.includes('Public HTTPS (a.example:443)'), JSON.stringify(worseBanner));
-  check('worse banner is visible at top level directly above update/recovery without expanding or checking updates',
-    worseBanner.visible && !worseBanner.inDetails && !worseBanner.detailsOpen && worseBanner.aboveUpdate, JSON.stringify(worseBanner));
+  check('worse banner is visible at top level, below the update action and above the recovery steps in Details, without expanding or checking updates',
+    worseBanner.visible && !worseBanner.inDetails && !worseBanner.detailsOpen && worseBanner.placed, JSON.stringify(worseBanner));
 
   // 11c. Recovery flows: schema-upgraded "restore" and legacy-checkpoint "restore" (with copy_kind/copy_text/copy_steps).
   const restoreFlows = await J.evaluate(`(async (data) => {
@@ -952,7 +974,7 @@ try {
     const dialog = () => document.querySelector('.reach-prompt[data-request="7777"]');
     for (let i = 0; i < 150 && !dialog(); i++) await new Promise((r) => setTimeout(r, 20));
     dialog().querySelector('[data-action=run-test]').click();
-    for (let i = 0; i < 150 && !dialog().querySelector('.hl-note').textContent.startsWith('The test could not finish'); i++) await new Promise((r) => setTimeout(r, 20));
+    for (let i = 0; i < 150 && !dialog().querySelector('.hl-note').textContent.startsWith('The test couldn’t finish'); i++) await new Promise((r) => setTimeout(r, 20));
     await new Promise((r) => setTimeout(r, 1500));
     const out = { ...seen, status: dialog().querySelector('.hl-note').textContent };
     life.abort();

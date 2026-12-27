@@ -48,12 +48,13 @@ use noise_relay::{
     client::{Login, playback::Publication},
     native_audio::{self, Capture, Feed, Source as AudioSource},
     native_video::encoder::{NativeCodec, probe_capture_codecs},
+    share_bridge::pause_ack::PauseAck,
     window_capture::{
         live::{self, Handover, LiveVideo, Locked, SourceRequest, Step},
         selected::SelectedSource,
         share::{
-            CaptureColor, LiveLink, LiveOptions, ShareRateControl, ShareRateMode, ShareRateStatus,
-            ShareSettings,
+            CaptureColor, LiveLink, LiveOptions, PauseGate, ShareRateControl, ShareRateMode,
+            ShareRateStatus, ShareSettings,
         },
     },
 };
@@ -64,6 +65,9 @@ use windows::Win32::{
     Foundation::HWND,
     System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize},
 };
+
+#[path = "share_stills.rs"]
+mod share_stills;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "lowercase")]
@@ -119,6 +123,10 @@ impl Video {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
@@ -128,6 +136,15 @@ struct Config {
     /// Reserve the audio lane with the video join (a streaming host).
     #[serde(default)]
     audio_lane: bool,
+    /// Start paused immediately if the PC locked/slept while starting (N1b B1).
+    #[serde(default)]
+    paused: bool,
+    /// A desktop-owned, per-helper receipt counter. Standalone probes may omit it.
+    pause_ack: Option<String>,
+    /// W170 / N1b I3: whether minimising the shared window pauses capture
+    /// (false for known games and active game-follow shares).
+    #[serde(default = "default_true")]
+    pause_on_minimize: bool,
     source: Value,
     #[serde(flatten)]
     video: Video,
@@ -151,6 +168,55 @@ fn read_line(limit: u64) -> Result<Vec<u8>> {
         "invalid stdin line"
     );
     Ok(line)
+}
+
+/// The stdin reader never waits for the async command loop, a capture stop
+/// or stdout. A full command queue ends the share with both lanes closed.
+fn route_command(
+    line: String,
+    gate: &PauseGate,
+    commands: &mpsc::Sender<String>,
+    ack: Option<&PauseAck>,
+) -> bool {
+    if line == "stop" {
+        return false;
+    }
+    if let Ok(command) = serde_json::from_str::<Value>(&line)
+        && command["op"] == "pause"
+    {
+        let (Some(seq), Some(paused)) = (command["seq"].as_u64(), command["paused"].as_bool()) else {
+            return false;
+        };
+        let accepted = if let Some(ack) = ack {
+            let due = command["due"].as_u64().unwrap_or(0);
+            let Ok(accepted) = ack.request(gate, seq, paused, due) else {
+                // A missed command or deadline is terminal. Do not let a
+                // subsequent Resume hide the miss while the watchdog wakes.
+                return false;
+            };
+            accepted
+        } else {
+            gate.request(seq, paused)
+        };
+        if !accepted {
+            return true;
+        }
+    }
+    commands.try_send(line).is_ok()
+}
+
+fn share_commands(gate: PauseGate, ack: Option<PauseAck>) -> mpsc::Receiver<String> {
+    let (commands, rx) = mpsc::channel(16);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            let line = line.trim_start_matches('\u{feff}').trim_end_matches('\r').to_owned();
+            if !route_command(line, &gate, &commands, ack.as_ref()) {
+                break;
+            }
+        }
+        gate.close();
+    });
+    rx
 }
 
 /// Print what this machine can encode for the bridge's `getState`.
@@ -191,18 +257,69 @@ struct AudioTask<'a> {
     change: Option<u64>,
     /// Replaces what the binding sends (`native_audio::Feed`).
     feeds: std::sync::mpsc::Sender<Feed>,
+    /// Last feed accepted by this binding, including while it is joining.
+    held: bool,
 }
 
 impl AudioTask<'_> {
     /// Send `feed` to a live binding; returns the unsent `Feed` if there is
     /// no live binding or its worker already exited so callers can recover
     /// an already-opened [`Capture`] instead of dropping it.
-    fn feed(task: &Option<Self>, feed: Feed) -> std::result::Result<(), Feed> {
-        match task.as_ref().filter(|t| t.bound.is_none()) {
-            Some(t) => t.feeds.send(feed).map_err(|err| err.0),
+    fn feed(task: &mut Option<Self>, feed: Feed) -> std::result::Result<(), Feed> {
+        match task.as_mut().filter(|t| t.bound.is_none()) {
+            Some(t) => t.queue(feed),
             None => Err(feed),
         }
     }
+
+    fn queue(&mut self, feed: Feed) -> std::result::Result<(), Feed> {
+        let held = matches!(feed, Feed::Hold);
+        self.feeds.send(feed).map_err(|err| err.0)?;
+        self.held = held;
+        Ok(())
+    }
+
+    fn hold_any(task: &mut Option<Self>) {
+        if let Some(t) = task.as_mut() {
+            t.reconcile(true, &Audio::Off);
+        }
+    }
+
+    /// Bound and Resume can arrive in either order. Never reopen an old
+    /// source during a handover or replace an already live prepared capture.
+    fn reconcile(&mut self, paused: bool, current: &Audio) {
+        match current.source().filter(|_| !paused) {
+            None if !self.held => { let _ = self.queue(Feed::Hold); }
+            Some(source) if self.held && self.bound.is_none() => {
+                let _ = self.queue(Feed::Open(source));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_bound(&mut self, paused: bool, current: &Audio) -> Option<u64> {
+        self.bound = None;
+        self.reconcile(paused, current);
+        self.change
+    }
+}
+
+/// Pure B1 audio-feed policy at publication announcement: when paused, always
+/// bind in `Feed::Hold` so zero capture opens or sends before Resume.
+fn initial_audio_feed(paused: bool, source: AudioSource) -> Feed {
+    if paused {
+        Feed::Hold
+    } else {
+        Feed::Open(source)
+    }
+}
+
+/// Pure B1 decision when `Step::Install` lands on a committed source/audio
+/// switch: while paused, drop the prepared capture instead of sending
+/// `Feed::Capture`, keep the audio lane held, and still commit `audio_now` so
+/// Resume opens the new source cleanly.
+fn should_install_capture_now(paused: bool) -> bool {
+    !paused
 }
 
 /// What the share's audio task did.
@@ -221,11 +338,13 @@ fn start_audio<'a>(
     video: Publication,
     first: Feed,
     change: Option<u64>,
+    gate: PauseGate,
 ) -> AudioTask<'a> {
     let (stop, stopped) = oneshot::channel::<()>();
     let (bound, binding) = oneshot::channel::<()>();
     let (feeds, feed) = std::sync::mpsc::channel();
-    let run = native_audio::publish_game_live(
+    let held = matches!(first, Feed::Hold);
+    let run = native_audio::publish_game_live_gated(
         login,
         channel,
         track,
@@ -236,6 +355,7 @@ fn start_audio<'a>(
         },
         Some(bound),
         feed,
+        gate,
     );
     AudioTask {
         stop: Some(stop),
@@ -244,6 +364,7 @@ fn start_audio<'a>(
         deadline: tokio::time::Instant::now() + AUDIO_BIND,
         change,
         feeds,
+        held,
     }
 }
 
@@ -313,6 +434,7 @@ async fn stop_audio_within(task: &mut Option<AudioTask<'_>>, limit: std::time::D
 struct Change {
     audio: Audio,
     title: Option<String>,
+    capture_epoch: u64,
     capture: Option<Capture>,
     handover: Handover,
 }
@@ -320,7 +442,7 @@ struct Change {
 impl Change {
     /// Start tracking change `seq` to `audio`; with `current` the audio
     /// live now. Returns the audio to open first, if it changes.
-    fn new(seq: u64, audio: Audio, title: Option<String>, current: &Audio) -> (Self, Option<AudioOpen>) {
+    fn new(seq: u64, audio: Audio, title: Option<String>, current: &Audio, capture_epoch: u64) -> (Self, Option<AudioOpen>) {
         let mut handover = Handover::new(seq, audio != *current);
         let open = if handover.audio_changes() {
             match audio.source() {
@@ -334,7 +456,7 @@ impl Change {
         } else {
             None
         };
-        (Self { audio, title, capture: None, handover }, open)
+        (Self { audio, title, capture_epoch, capture: None, handover }, open)
     }
 
     fn report(&self, step: Option<Step>) {
@@ -393,7 +515,9 @@ pub async fn run(args: &[OsString]) -> Result<()> {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
     }
     let _apartment = super::share_picker::Apartment;
-    let mut commands = super::audio::desktop_commands();
+    let pause_gate = PauseGate::new(config.paused);
+    let ack = config.pause_ack.as_deref().map(PauseAck::open).transpose()?;
+    let mut commands = share_commands(pause_gate.clone(), ack);
     let source = match SourceRequest::parse(&config.source) {
         Some(SourceRequest::Picker) => {
             emit(json!({"event": "picking"}));
@@ -450,12 +574,15 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             // Local preview works for both SDR (BGRA8) and HDR (tone-mapped scRGB16).
             preview: true,
             audio_lane: config.audio_lane.then_some(config.audio_track),
+            pause_gate: pause_gate.clone(),
+            pause_on_minimize: config.pause_on_minimize,
         },
     );
     tokio::pin!(sharing);
     tokio::pin!(initialized);
     tokio::pin!(announced);
     let mut publication: Option<Publication> = None;
+    let mut stills: Pin<Box<dyn Future<Output = ()>>> = Box::pin(std::future::pending());
     let mut audio_now = config.audio.clone();
     let mut audio: Option<AudioTask<'_>> = None;
     // A change preparing, the new audio it is opening, and a committed
@@ -467,6 +594,7 @@ pub async fn run(args: &[OsString]) -> Result<()> {
     let (mut announced_done, mut ready_done, mut rates_open, mut events_open) = (false, false, true, true);
     loop {
         tokio::select! {
+            _ = &mut stills => { stills = Box::pin(std::future::pending()); }
             report = &mut sharing => {
                 stop_audio(&mut audio).await;
                 report?;
@@ -477,8 +605,21 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                 let video = video.context("missing video publication")?;
                 emit(json!({"event": "published", "track": video.track, "generation": video.generation}));
                 publication = Some(video);
+                stills = Box::pin(share_stills::run(
+                    login.clone(), config.channel, video, worker.clone(), pause_gate.clone(),
+                ));
                 audio = audio_now.source().map(|source| {
-                    start_audio(&login, config.channel, config.audio_track, video, Feed::Open(source), None)
+                    // N1b B1: start held when paused before announcement.
+                    let first = initial_audio_feed(pause_gate.is_paused(), source);
+                    start_audio(
+                        &login,
+                        config.channel,
+                        config.audio_track,
+                        video,
+                        first,
+                        None,
+                        pause_gate.clone(),
+                    )
                 });
             }
             first = &mut initialized, if !ready_done => {
@@ -526,37 +667,45 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                         }
                         Some(Step::Install) => {
                             let l = landing.as_mut().expect("landing change");
+                            let paused_now = pause_gate.is_paused();
                             match (l.audio.source(), l.capture.take()) {
                                 (None, _) => {
                                     stop_audio(&mut audio).await;
                                     audio_now = Audio::Off;
                                     installed = Some(true);
                                 }
-                                (Some(_), Some(capture)) => match AudioTask::feed(&audio, Feed::Capture(capture)) {
-                                    // The same binding takes the new audio.
-                                    Ok(()) => {
-                                        audio_now = l.audio.clone();
-                                        installed = Some(true);
-                                    }
-                                    // No live binding (Off before, or the old binding
-                                    // exited just before Install): keep the already-opened
-                                    // capture and bind it now; it lands when bound.
-                                    Err(Feed::Capture(capture)) => {
-                                        stop_audio(&mut audio).await;
-                                        audio = publication.map(|video| start_audio(
-                                            &login, config.channel, config.audio_track, video,
-                                            Feed::Capture(capture), Some(seq)));
-                                        audio_now = l.audio.clone();
-                                        if audio.is_none() {
-                                            audio_now = Audio::Off;
-                                            installed = Some(false);
+                                (Some(_), Some(_capture)) if !should_install_capture_now(paused_now) => {
+                                    // N1b B1: never install a live capture on
+                                    // the audio lane while paused; record the
+                                    // target source and keep the lane held until
+                                    // explicit Resume.
+                                    AudioTask::hold_any(&mut audio);
+                                    audio_now = l.audio.clone();
+                                    installed = Some(true);
+                                }
+                                (Some(source), Some(capture)) => {
+                                    // Never drain PCM prepared before or during a pause
+                                    // into the resumed binding. Reopen the chosen source.
+                                    let feed = if pause_gate.allows(l.capture_epoch) {
+                                        Feed::Capture(capture)
+                                    } else {
+                                        Feed::Open(source)
+                                    };
+                                    audio_now = l.audio.clone();
+                                    match AudioTask::feed(&mut audio, feed) {
+                                        Ok(()) => installed = Some(true),
+                                        Err(feed) => {
+                                            stop_audio(&mut audio).await;
+                                            audio = publication.map(|video| start_audio(
+                                                &login, config.channel, config.audio_track, video,
+                                                feed, Some(seq), pause_gate.clone()));
+                                            if audio.is_none() {
+                                                audio_now = Audio::Off;
+                                                installed = Some(false);
+                                            }
                                         }
                                     }
-                                    Err(_) => {
-                                        audio_now = Audio::Off;
-                                        installed = Some(false);
-                                    }
-                                },
+                                }
                                 (Some(_), None) => {
                                     audio_now = Audio::Off;
                                     installed = Some(false);
@@ -587,6 +736,12 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                 Some(live::Event::SourceClosed) => {
                     emit(json!({"event": "source-closed"}));
                 }
+                Some(live::Event::Minimized(minimized)) => {
+                    if minimized && pause_gate.is_paused() {
+                        AudioTask::hold_any(&mut audio);
+                    }
+                    emit(json!({"event": "minimized", "minimized": minimized}));
+                }
                 None => events_open = false,
             },
             picked = async {
@@ -600,7 +755,7 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                     Ok(Some(next)) => {
                         let title = next.display_name().ok();
                         let _ = worker.send(live::Command::Prepare { seq: p.seq, source: Some(next), video: p.video });
-                        let (next, open) = Change::new(p.seq, p.audio, title, &audio_now);
+                        let (next, open) = Change::new(p.seq, p.audio, title, &audio_now, pause_gate.epoch());
                         change = Some(next);
                         opening = open.map(|o| (p.seq, o));
                     }
@@ -651,8 +806,8 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             }, if audio.is_some() => match happened {
                 AudioEvent::Bound => {
                     let task = audio.as_mut().expect("audio task");
-                    task.bound = None;
-                    settle_audio(task.change, true, &mut landing);
+                    let change = task.on_bound(pause_gate.is_paused(), &audio_now);
+                    settle_audio(change, true, &mut landing);
                 }
                 AudioEvent::Failed { ended } => {
                     let tag = audio.as_ref().and_then(|t| t.change);
@@ -677,7 +832,7 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                 }
             },
             line = commands.recv() => {
-                let Some(line) = line.filter(|l| l != "stop") else {
+                let Some(line) = line else {
                     if let Some(p) = picking.take() {
                         let _ = p.cancel.try_send("stop".into());
                     }
@@ -700,6 +855,25 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                     continue;
                 }
                 let Some(seq) = command["seq"].as_u64() else { continue };
+                if command["op"] == "pause" {
+                    if command["paused"] == true {
+                        // Already fenced and acknowledged by the reader. Retire
+                        // the old PCM queue before allowing a matching Resume.
+                        AudioTask::hold_any(&mut audio);
+                    } else if pause_gate.resume(seq) {
+                        if let Some(task) = audio.as_mut() {
+                            task.reconcile(false, &audio_now);
+                        } else if let Some(source) = audio_now.source()
+                            && let Some(video) = publication
+                        {
+                            audio = Some(start_audio(
+                                &login, config.channel, config.audio_track, video,
+                                Feed::Open(source), None, pause_gate.clone(),
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 match command["op"].as_str() {
                     Some("prepare") => {
                         // A newer change replaces one still preparing.
@@ -745,7 +919,7 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                             },
                         };
                         let _ = worker.send(live::Command::Prepare { seq, source: next, video: request.video });
-                        let (next, open) = Change::new(seq, next_audio, None, &audio_now);
+                        let (next, open) = Change::new(seq, next_audio, None, &audio_now, pause_gate.epoch());
                         change = Some(next);
                         opening = open.map(|o| (seq, o));
                     }
@@ -762,13 +936,17 @@ pub async fn run(args: &[OsString]) -> Result<()> {
                             if audio.as_ref().is_some_and(|t| t.bound.is_some()) {
                                 settle_audio(audio.as_ref().and_then(|t| t.change), false, &mut landing);
                                 stop_audio(&mut audio).await;
-                                audio_now = Audio::Off;
-                            } else if AudioTask::feed(&audio, Feed::Hold).is_err() {
+                            } else if AudioTask::feed(&mut audio, Feed::Hold).is_err() {
                                 stop_audio(&mut audio).await;
-                                audio_now = Audio::Off;
                             }
+                            // The old source is no longer a valid Resume target.
+                            // Install selects the replacement once its picture lands.
+                            audio_now = Audio::Off;
                         }
-                        let _ = worker.send(live::Command::Commit { seq });
+                        let _ = worker.send(live::Command::Commit {
+                            seq,
+                            pause_on_minimize: command["pauseOnMinimize"].as_bool(),
+                        });
                         landing = Some(c);
                     }
                     Some("abort") => {
@@ -795,6 +973,8 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    use noise_relay::share_bridge::pause_ack::{SECOND, awake_ticks};
+
     #[test]
     fn audio_switch_checks_the_included_or_excluded_process_tree() {
         let app = Audio::App { pid: 40 };
@@ -814,10 +994,112 @@ mod tests {
             (&Audio::Off, app.clone(), true, true),
         ] {
             // Preparation is lazy. Never poll a device-open future here.
-            let (change, open) = Change::new(1, next, None, old);
+            let (change, open) = Change::new(1, next, None, old, 0);
             assert_eq!(change.handover.audio_changes(), changes);
             assert_eq!(open.is_some(), opens);
         }
+    }
+
+    #[test]
+    fn reader_closes_and_confirms_before_a_blocked_command_and_supersedes_stale_resume() {
+        let gate = PauseGate::default();
+        let (tx, mut commands) = mpsc::channel(8);
+        let (confirmations, id) = PauseAck::create().unwrap();
+        let ack = PauseAck::open(&id).unwrap();
+        let read = |command: Value| route_command(command.to_string(), &gate, &tx, Some(&ack));
+        let pause = |seq: u64, paused: bool| read(json!({
+            "op":"pause", "seq":seq, "paused":paused, "due":awake_ticks() + SECOND
+        }));
+        assert!(read(json!({"op":"commit","seq":10})));
+        // No consumer has taken even the first command.
+        assert!(pause(1, true));
+        assert!(gate.is_paused());
+        let epoch = gate.epoch();
+        assert!(confirmations.confirmed(1));
+        assert!(pause(1, true));
+        assert_eq!(gate.epoch(), epoch);
+        assert!(confirmations.confirmed(1) && !confirmations.confirmed(2));
+        assert!(pause(2, false));
+        assert!(gate.is_paused(), "Resume waits for the async Hold");
+        assert!(pause(3, true));
+        assert!(commands.try_recv().unwrap().contains("commit"));
+        assert!(!gate.resume(2), "an earlier Resume cannot undo pause 3");
+        assert!(pause(2, false));
+        assert!(gate.is_paused());
+        assert!(pause(4, false));
+        assert!(gate.resume(4));
+        assert!(pause(3, true));
+        assert!(!gate.is_paused(), "late pause cannot override a newer Resume");
+        assert!(pause(5, true));
+        assert!(pause(6, false));
+        gate.set_minimized(true);
+        assert!(!gate.resume(6));
+        assert!(pause(7, false)); // still in the pipe when the window minimised
+        gate.set_minimized(false);
+        assert!(!gate.resume(7));
+        assert!(gate.is_paused());
+        assert!(pause(8, false));
+        assert!(gate.resume(8));
+    }
+
+    #[test]
+    fn full_command_queue_cannot_block_a_pause() {
+        let gate = PauseGate::default();
+        let (tx, _rx) = mpsc::channel(1);
+        let (confirmations, id) = PauseAck::create().unwrap();
+        let ack = PauseAck::open(&id).unwrap();
+        tx.try_send("busy".to_owned()).unwrap();
+        let line = json!({"op":"pause","seq":1,"paused":true,"due":awake_ticks() + SECOND}).to_string();
+        assert!(!route_command(line, &gate, &tx, Some(&ack)));
+        assert!(gate.is_paused());
+        assert!(confirmations.confirmed(1));
+    }
+
+    /// Exercise the actual stdin thread, with stdout unavailable in the
+    /// child and no stdout reader in the parent. Stderr is just a barrier.
+    #[test]
+    fn pause_receipt_crosses_processes_while_stdout_is_locked() {
+        use std::{io::{BufReader, Write}, os::windows::process::CommandExt, process::{Command, Stdio}};
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        const CHILD: &str = "NOISE_TEST_PAUSE_RECEIPT";
+        if let Ok(id) = std::env::var(CHILD) {
+            let gate = PauseGate::default();
+            let ack = PauseAck::open(&id).unwrap();
+            let _blocked = std::io::stdout().lock();
+            let mut commands = share_commands(gate.clone(), Some(ack));
+            eprintln!("ready");
+            assert!(commands.blocking_recv().is_some());
+            assert!(gate.is_paused());
+            eprintln!("closed");
+            assert!(commands.blocking_recv().is_none());
+            return;
+        }
+
+        let (watch, id) = PauseAck::create().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "share_native::tests::pause_receipt_crosses_processes_while_stdout_is_locked", "--nocapture"])
+            .env(CHILD, id)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (signal, events) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if signal.send(line).is_err() { break; }
+            }
+        });
+        let event = || events.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(event(), "ready");
+        let pause = json!({"op":"pause", "seq":1, "paused":true, "due":awake_ticks() + SECOND});
+        writeln!(child.stdin.as_mut().unwrap(), "{pause}").unwrap();
+        assert_eq!(event(), "closed");
+        assert!(watch.confirmed(1) && !watch.confirmed(2));
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
     }
 
     /// WP14 item 28. A binding that ignores its stop (stuck past the
@@ -847,6 +1129,7 @@ mod tests {
             deadline: tokio::time::Instant::now(),
             change: None,
             feeds,
+            held: false,
         });
         let started = std::time::Instant::now();
         let outer = tokio::time::timeout(
@@ -862,20 +1145,94 @@ mod tests {
 
     #[test]
     fn audio_task_feed_returns_unsent_feed_when_binding_missing_or_exited() {
-        assert!(matches!(AudioTask::feed(&None, Feed::Hold), Err(Feed::Hold)));
+        assert!(matches!(AudioTask::feed(&mut None, Feed::Hold), Err(Feed::Hold)));
 
         let (feeds, rx) = std::sync::mpsc::channel();
         drop(rx);
-        let task = Some(AudioTask {
+        let mut task = Some(AudioTask {
             stop: None,
             run: Box::pin(async { Ok(0) }),
             bound: None,
             deadline: tokio::time::Instant::now(),
             change: None,
             feeds,
+            held: false,
         });
         // Disconnected receiver (old audio worker exited) returns the feed so
         // callers recover an already-opened Capture and rebind cleanly.
-        assert!(matches!(AudioTask::feed(&task, Feed::Hold), Err(Feed::Hold)));
+        assert!(matches!(AudioTask::feed(&mut task, Feed::Hold), Err(Feed::Hold)));
+    }
+
+    /// A single Resume suffices even if the binding finishes later.
+    #[test]
+    fn resume_and_bound_in_either_order_reopen_only_the_current_audio_once() {
+        for initially_held in [false, true] {
+            for resume_first in [false, true] {
+                let (feeds, rx) = std::sync::mpsc::channel();
+                let (_tx, bound) = oneshot::channel();
+                let mut task = AudioTask {
+                    stop: None,
+                    run: Box::pin(async { Ok(0) }),
+                    bound: Some(bound),
+                    deadline: tokio::time::Instant::now(),
+                    change: Some(5),
+                    feeds,
+                    held: initially_held,
+                };
+                let current = Audio::App { pid: 42 };
+                task.reconcile(true, &current);
+                if !initially_held {
+                    assert!(matches!(rx.try_recv(), Ok(Feed::Hold)));
+                }
+                if resume_first {
+                    task.reconcile(false, &current);
+                    assert!(rx.try_recv().is_err(), "still binding");
+                }
+                assert_eq!(task.on_bound(!resume_first, &current), Some(5));
+                if !resume_first {
+                    assert!(rx.try_recv().is_err(), "still paused when Bound arrived");
+                    task.reconcile(false, &current);
+                }
+                // In the Resume-first case, Bound itself must have sent Open.
+                assert!(matches!(rx.try_recv(), Ok(Feed::Open(AudioSource::ProcessTree(42)))));
+                task.reconcile(false, &current);
+                assert!(rx.try_recv().is_err(), "already open");
+                task.reconcile(true, &current);
+                task.reconcile(false, &Audio::Off);
+                assert!(matches!(rx.try_recv(), Ok(Feed::Hold)));
+                assert!(rx.try_recv().is_err(), "source change must not revive the old app");
+            }
+        }
+    }
+
+    /// Startup paused before announcement binds audio in Hold. A handover
+    /// committed while paused must also wait for an explicit Resume.
+    #[test]
+    fn pause_holds_audio_at_announcement_and_skips_install_while_paused() {
+        assert!(matches!(
+            initial_audio_feed(true, AudioSource::ProcessTree(42)),
+            Feed::Hold
+        ));
+        assert!(matches!(
+            initial_audio_feed(false, AudioSource::ProcessTree(42)),
+            Feed::Open(AudioSource::ProcessTree(42))
+        ));
+        assert!(!should_install_capture_now(true));
+        assert!(should_install_capture_now(false));
+
+        // hold_any delivers Feed::Hold even while the audio task is still binding.
+        let (feeds, rx) = std::sync::mpsc::channel();
+        let (_bound_tx, bound_rx) = oneshot::channel();
+        let mut task = Some(AudioTask {
+            stop: None,
+            run: Box::pin(async { Ok(0) }),
+            bound: Some(bound_rx),
+            deadline: tokio::time::Instant::now(),
+            change: Some(1),
+            feeds,
+            held: false,
+        });
+        AudioTask::hold_any(&mut task);
+        assert!(matches!(rx.try_recv(), Ok(Feed::Hold)));
     }
 }

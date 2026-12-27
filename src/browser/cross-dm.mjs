@@ -1,7 +1,7 @@
 // Linked direct messages across independent servers (W113 A, W114 A, W118 A).
 //
 // A person may link their account on a server to their Noise ID: one
-// Ed25519 key kept by Noise for Windows on their PC (the trusted native
+// Ed25519 key kept by the Noise app on their computer (the trusted native
 // signer, window.__noiseDesktop). Linking is opt-in per server, and only
 // the people they have a DM with there can read it (the host's
 // peer_identity). Nicknames stay per server. A matching name never links
@@ -18,13 +18,15 @@
 // this device already lists (window.NoiseShell), and the page there checks
 // that it is the home before showing it (arrive).
 //
-// Wire: area "cross_dm" (src/cross_dm.rs Command). Signer: the Windows
+// Wire: area "cross_dm" (src/cross_dm.rs Command). Signer: the desktop
 // app's server-page bridge (getIdentityStatus, signIdentityBind,
 // signDmRoute, clearIdentityBinding).
 //
 // Both people must have sent each other ordinary messages on a server
 // before either sees the other's Noise ID there or can choose a home
 // (W118): an empty conversation or an invite discloses nothing.
+
+import { isMacApp } from './mac-settings.mjs';
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const B64_32 = /^[A-Za-z0-9_-]{43}$/;
@@ -35,7 +37,7 @@ const safeId = (n) => Number.isSafeInteger(n) && n >= 1;
 
 // The short form of a Noise ID shown on profiles: the first 12 hex digits
 // of the 64-hex fingerprint, upper case, in three groups of four
-// ("3FA9 0C1D 77B2"), as the Windows app's confirmation and launcher show it.
+// ("3FA9 0C1D 77B2"), as the desktop app's confirmation and launcher show it.
 export function shortNoiseId(fingerprint) {
   if (typeof fingerprint !== 'string' || !HEX64.test(fingerprint)) return '';
   const head = fingerprint.slice(0, 12).toUpperCase();
@@ -154,7 +156,7 @@ const unsupported = (e) => /^(unknown_area|unknown_op|invalid_request|bad_reques
 export function createCrossDm({ $, element, host, me, features, serverName, status, changed, locked, select, openInbox, dmWith = () => null, profileChanged = () => {}, restFocus = () => null }) {
   let supported = null;
   let identity = null; // identity_status reply
-  let signerLocal = null; // getIdentityStatus reply (Windows only)
+  let signerLocal = null; // getIdentityStatus reply from the local app
   const routes = new Map(); // channel_id → DmRouteStatus
   const peers = new Map(); // channel_id → peer_identity reply
   let current = null; // the DM on screen
@@ -169,7 +171,11 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
   const unsure = new Set();
   let refocus = null; // the control an action started from (its data-key)
 
+  const mac = isMacApp();
+  const computer = mac ? 'Mac' : 'PC';
   const signer = () => {
+    // The Mac app exposes the Windows methods only for supported accounts.
+    if (mac && (!window.noiseMac.features?.includes('noiseId') || !me()?.username)) return null;
     const d = window.__noiseDesktop;
     return d && typeof d.signIdentityBind === 'function' && typeof d.signDmRoute === 'function' ? d : null;
   };
@@ -421,14 +427,14 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     return code && code.length < 120 && !/[{}<>]/.test(code) ? code : 'That didn’t work. Nothing changed.';
   }
 
-  // Link this account to the Noise ID on this PC. Two replacements are
+  // Link this account to the local Noise ID. Two replacements are
   // never implied; each is asked first, after the person has seen why:
-  //  - this PC last linked another account here (a recreated or switched
+  //  - this computer last linked another account here (a recreated or switched
   //    account): the signer is asked again with replace;
   //  - this account here is linked to a different ID (a restored or new
   //    key): the host is asked to replace it, which stops home
   //    conversations tied to the old ID.
-  // Whatever happens, both the host's and this PC's records are read again.
+  // Whatever happens, both the host's and this computer's records are read again.
   async function link(button) {
     const d = signer();
     if (!d) return;
@@ -440,7 +446,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
         const request = {
           challenge: ch.challenge, serverPin: ch.server_pin, memberId: ch.member_id, origin: ch.origin,
           accountLabel: (me()?.display_name || 'You').slice(0, 80), expiresAt: ch.expires_at, replace: false,
-          // This PC records the link only once the host has accepted it.
+          // This computer records the link only once the host has accepted it.
           ...(typeof d.commitIdentityBinding === 'function' ? { deferCommit: true } : {}),
         };
         let signed;
@@ -448,8 +454,8 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
         catch (e) {
           if (!/^Wrong account for this server/.test(errorCode(e))) throw e;
           if (!(await ask({
-            title: 'Use this PC’s Noise ID for this account?',
-            text: 'This PC last linked its Noise ID to a different account on ' + serverName() + '. Link it to the account you’re signed in to now instead? The other account keeps its server link until it’s unlinked there.',
+            title: `Use this ${computer}’s Noise ID for this account?`,
+            text: `This ${computer} last linked its Noise ID to a different account on ` + serverName() + '. Link it to the account you’re signed in to now instead? The other account keeps its server link until it’s unlinked there.',
             confirm: 'Link to this account',
           }))) throw new Error('Cancelled');
           signed = await d.signIdentityBind({ ...request, replace: true });
@@ -464,7 +470,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
         const send = (replace) => call({ op: 'bind_identity', public_key: signed.publicKey, origin: signed.origin, challenge: signed.challenge, issued_at: signed.issuedAt, signature: signed.signature, replace });
         const confirmReplace = () => ask({
           title: 'Replace the Noise ID linked here?',
-          text: 'This account on ' + serverName() + ' is linked to Noise ID ' + (linked ? shortNoiseId(linked) : 'another ID') + '. This PC’s is ' + shortNoiseId(signed.fingerprint)
+          text: 'This account on ' + serverName() + ' is linked to Noise ID ' + (linked ? shortNoiseId(linked) : 'another ID') + `. This ${computer}’s is ` + shortNoiseId(signed.fingerprint)
             + '. Replacing it stops home conversations tied to the old ID, and your contacts here will see a different ID. Compare the full IDs if you’re not sure.',
           confirm: 'Replace', danger: true,
         });
@@ -507,7 +513,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     if (!d || !peer?.identity || !peer.pair_id || !identity?.bound) return;
     const baseEpoch = Math.max(r?.last_epoch || 0, r?.pending_proposal?.epoch || 0);
     if (!Number.isSafeInteger(baseEpoch) || baseEpoch < 0 || baseEpoch >= Number.MAX_SAFE_INTEGER) {
-      status('This conversation cannot create another home route.');
+      status('This conversation can’t create another home route.');
       return;
     }
     const epoch = baseEpoch + 1;
@@ -627,7 +633,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     const field = input ? document.createElement('textarea') : null;
     if (field) { field.rows = 4; field.spellcheck = false; field.className = 'dm-route-paste'; field.setAttribute('aria-label', 'Home route'); }
     const cancel = element('button', 'Cancel'); cancel.type = 'button';
-    const ok = element('button', confirm, danger ? 'is-danger' : 'btn pri'); ok.type = 'button';
+    const ok = element('button', confirm, danger ? 'is-danger' : 'btn-accent'); ok.type = 'button';
     const actions = element('div', '', 'dialog-actions'); actions.append(cancel, ok);
     dialog.replaceChildren(heading, lead, ...(field ? [field] : []), actions);
     return new Promise((resolve) => {
@@ -647,7 +653,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
   // ---------------------------------------------------------- drawing
   // `write`: signs or changes something on the host (off while unsure).
   const button = (label, onclick, primary = false, write = true) => {
-    const b = element('button', label, primary ? 'btn pri' : 'chrome-btn');
+    const b = element('button', label, primary ? 'btn btn-accent' : 'chrome-btn');
     b.type = 'button';
     b.disabled = busy || (write && !!current && unsure.has(current.channel_id));
     b.dataset.key = label;
@@ -682,7 +688,9 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     drawn.delete(box);
     if (inside) restFocus()?.focus({ preventScroll: true });
   }
-  const signNote = (what) => element('small', what + ' needs Noise for Windows, which keeps your Noise ID on your PC. You can still read and send here.', 'dm-route-note');
+  const signNote = (what) => element('small', what + (mac
+    ? ' needs a signed-in account in an updated Noise app.'
+    : ' needs the Noise app. You can still read and send here.'), 'dm-route-note');
 
   function banner() {
     const box = $('dm-route');
@@ -759,7 +767,7 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     pick.setAttribute('aria-label', 'Which of your servers is home');
     pick.append(new Option('Which server is home?', ''), ...servers.map((s) => new Option(s.name, s.origin)));
     // Choosing acts only on the button: arrow keys on a closed select commit
-    // each step (Windows), so a change alone must not open a question.
+    // each step in the app, so a change alone must not open a question.
     const go = button('Use server…', async () => {
       if (!pick.value || busy) return;
       // Asked first; cancelled, nothing is kept and the choice stays offered.
@@ -782,32 +790,37 @@ export function createCrossDm({ $, element, host, me, features, serverName, stat
     redraw(box, JSON.stringify([identity, signerLocal, !!d, busy, serverName()]), () => cardNodes(d));
   }
   function cardNodes(d) {
-    const parts = [element('h3', 'Noise ID', 'card-t')];
+    const title = element('h3', 'Noise ID', 'card-t');
+    title.title = 'Your nickname stays separate on each server.';
+    const parts = [title];
     const proof = identity.bound ? identity.identity : null;
     if (proof) {
       const row = element('div', '', 'noise-id-row');
       const code = element('span', shortNoiseId(proof.fingerprint), 'noise-id-short mono');
       code.title = proof.fingerprint;
       row.append(element('span', 'Linked', 'noise-id-state'), code, button('Copy full ID', () => copyId(proof.fingerprint)));
-      parts.push(row, element('p', 'People you’ve exchanged direct messages with on ' + serverName() + ' can see it and compare it with what they see elsewhere. Your nickname here stays your own.', 'media-hint'));
+      parts.push(row, element('p', 'People you’ve exchanged direct messages with on ' + serverName() + ' can compare it across servers.', 'media-hint'));
       const stale = d && signerLocal && signerLocal.bound && signerLocal.fingerprint && signerLocal.fingerprint !== proof.fingerprint;
       const unsigned = d && signerLocal && !signerLocal.bound;
-      if (stale) parts.push(element('p', 'This PC has a different Noise ID than the one linked here. Link again to use this PC’s ID; home conversations tied to the old one stop.', 'media-hint noise-id-warn'));
-      else if (unsigned) parts.push(element('p', 'This PC hasn’t confirmed this link. Confirm on this PC to choose home conversations from here. If this PC has a different Noise ID, you’ll be asked before anything is replaced.', 'media-hint'));
+      if (stale) parts.push(element('p', `This ${computer} has a different Noise ID than the one linked here. Link again to use this ${computer}’s ID. Home conversations tied to the old one stop.`, 'media-hint noise-id-warn'));
+      else if (unsigned) parts.push(element('p', `This ${computer} hasn’t confirmed this link. Confirm on this ${computer} to choose home conversations from here. If this ${computer} has a different Noise ID, you’ll be asked before anything is replaced.`, 'media-hint'));
       const actions = element('div', '', 'noise-id-actions');
-      if (stale) actions.append(button('Link this PC’s ID…', (b) => link(b)));
-      else if (unsigned) actions.append(button('Confirm on this PC…', (b) => link(b)));
+      if (stale) actions.append(button(`Link this ${computer}’s ID…`, (b) => link(b)));
+      else if (unsigned) actions.append(button(`Confirm on this ${computer}…`, (b) => link(b)));
       actions.append(button('Unlink', (b) => unlink(b)));
       parts.push(actions);
     } else {
-      parts.push(element('p', 'Link your account here to your Noise ID so the people you message can recognise you across servers. Only people you’ve exchanged direct messages with on ' + serverName() + ' see it, and your nickname stays per server.', 'media-hint'));
-      parts.push(element('p', 'Servers you link can tell these accounts belong to the same Noise ID.', 'media-hint noise-id-warn'));
       if (d) {
+        parts.push(element('p', 'People you message on ' + serverName() + ' and servers you link can recognise your account across servers.', 'media-hint noise-id-warn'));
         const actions = element('div', '', 'noise-id-actions');
         actions.append(button('Link Noise ID…', (b) => link(b), true));
         parts.push(actions);
       } else {
-        parts.push(element('p', 'Linking needs Noise for Windows, which keeps your Noise ID on your PC and asks you to confirm. On this device you can still read, switch and send in home conversations.', 'media-hint'));
+        const message = !mac ? 'Link in the Noise app.' : me()?.username
+          ? 'Update Noise for Mac to link your ID.' : 'Create an account to link a Noise ID.';
+        const hint = element('p', message, 'media-hint');
+        hint.title = 'This device can still read, switch and send in home conversations.';
+        parts.push(hint);
       }
     }
     return parts;

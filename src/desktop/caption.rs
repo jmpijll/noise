@@ -48,10 +48,37 @@ pub struct Layout {
 }
 
 pub fn layout(client_w: i32, scale: f64, header: f64, maximized: bool) -> Layout {
+    layout_zoomed(client_w, scale, 1.0, false, header, maximized)
+}
+
+/// Caption geometry at DPI `scale` and WebView page `zoom` (`0.8..=2.0`, W198).
+///
+/// The header height is always scaled by `scale * zoom` so the buttons match
+/// the zoomed page header edge-for-edge. When `zoom_aware` is true (the page
+/// adjusts `--caption-reserve` to `captionReserve`), each button stays at the
+/// OS-standard `BUTTON_W * scale` physical width; otherwise the buttons scale
+/// horizontally with `zoom` too so an older page's fixed 138 CSS px reserve
+/// never overlaps the Minimize button at < 100 % zoom.
+pub fn layout_zoomed(
+    client_w: i32,
+    scale: f64,
+    zoom: f64,
+    zoom_aware: bool,
+    header: f64,
+    maximized: bool,
+) -> Layout {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let button_w = (BUTTON_W * scale).round() as i32;
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom.clamp(0.8, 2.0) } else { 1.0 };
+    // N1b caption rounding: for legacy pages with a fixed 138 CSS px reserve,
+    // floor each button width so `3 * button_w` is never wider than
+    // `138 * scale * zoom` physical px (e.g. 171 <= 172.5 at 125 % DPI).
+    let button_w = if zoom_aware {
+        (BUTTON_W * scale).round() as i32
+    } else {
+        (BUTTON_W * scale * zoom).floor() as i32
+    };
     let width = (button_w * 3).min(client_w.max(0));
-    let height = (clamp_header(header) * scale).round() as i32;
+    let height = (clamp_header(header) * scale * zoom).round() as i32;
     let buttons = Rect { x: client_w.max(0) - width, y: 0, w: width, h: height };
     let strip = (!maximized && buttons.x > 0).then(|| Rect {
         x: 0,
@@ -249,9 +276,9 @@ mod tests {
         assert_eq!(l.strip.unwrap().h, 6);
         // Maximised: no resize strip.
         assert_eq!(layout(1240, 1.0, 51.0, true).strip, None);
-        // 125 %: rounding keeps three equal buttons.
+        // 125 %: floor keeps three equal buttons inside the 138 CSS px reserve (171 <= 172.5).
         let l = layout(1550, 1.25, 51.0, false);
-        assert_eq!((l.button_w, l.buttons.w, l.buttons.h), (58, 174, 64));
+        assert_eq!((l.button_w, l.buttons.w, l.buttons.h), (57, 171, 64));
     }
 
     #[test]
@@ -357,5 +384,37 @@ mod tests {
         for band in focus_ring(Rect { x: 0, y: 0, w: 3, h: 1 }, 2) {
             assert!(band.w >= 0 && band.h >= 0 && band.x + band.w <= 3 && band.y + band.h <= 1);
         }
+    }
+
+    #[test]
+    fn zoomed_layout_matches_header_height_and_reserve_across_80_to_200_percent() {
+        // Legacy page (fixed 138 CSS px reserve): width floors inside reserve and height tracks zoom.
+        let l80 = layout_zoomed(1240, 1.0, 0.8, false, 51.0, false);
+        assert_eq!((l80.button_w, l80.buttons.w, l80.buttons.h), (36, 108, 41));
+        let l150 = layout_zoomed(1240, 1.0, 1.5, false, 51.0, false);
+        assert_eq!((l150.button_w, l150.buttons.w, l150.buttons.h), (69, 207, 77));
+        let l200 = layout_zoomed(1240, 1.0, 2.0, false, 51.0, false);
+        assert_eq!((l200.button_w, l200.buttons.w, l200.buttons.h), (92, 276, 102));
+
+        // Legacy buttons are never wider than the 138 CSS px reserve at any DPI or zoom.
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for zoom in [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0] {
+                let l = layout_zoomed(2400, scale, zoom, false, 51.0, false);
+                let reserve_phys = 3.0 * BUTTON_W * scale * zoom;
+                assert!(
+                    f64::from(l.buttons.w) <= reserve_phys + 1e-9,
+                    "scale={scale} zoom={zoom}: buttons.w={} > reserve={reserve_phys}",
+                    l.buttons.w
+                );
+            }
+        }
+
+        // Zoom-aware page: buttons keep crisp OS width while matching zoomed header height.
+        let a80 = layout_zoomed(1240, 1.5, 0.8, true, 51.0, false);
+        assert_eq!((a80.button_w, a80.buttons.w, a80.buttons.h), (69, 207, 61));
+        let a200 = layout_zoomed(1240, 1.5, 2.0, true, 51.0, false);
+        assert_eq!((a200.button_w, a200.buttons.w, a200.buttons.h), (69, 207, 153));
+        // Top resize strip stays at OS DPI height rather than zooming.
+        assert_eq!(a200.strip.unwrap().h, 6);
     }
 }

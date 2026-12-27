@@ -47,8 +47,10 @@ mod events;
 mod gates;
 mod media;
 mod presence;
+mod push;
 mod runtime;
 mod serve;
+pub mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -166,6 +168,7 @@ enum Request {
     Streaming(streaming::Command),
     /// Cross-server DM portable identity binding & canonical DM routing (`cross_dm.rs`).
     CrossDm(crate::cross_dm::Command),
+    Push(push::Command),
 }
 
 #[derive(Deserialize)]
@@ -247,6 +250,8 @@ pub type StartupHook = Arc<dyn Fn(&'static str, &Path) + Send + Sync>;
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct PresenceHooks {
+    #[cfg(test)]
+    push_relay: Option<(std::net::SocketAddr, tokio_rustls::TlsConnector)>,
     clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     skip_reconcile: Arc<AtomicBool>,
     skipped_room_reconciles: Arc<AtomicUsize>,
@@ -308,6 +313,8 @@ pub struct PresenceHooks {
 impl Default for PresenceHooks {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            push_relay: None,
             clock_ms: Arc::new(accounts::workspace_presence::clock_ms),
             skip_reconcile: Arc::new(AtomicBool::new(false)),
             skipped_room_reconciles: Arc::new(AtomicUsize::new(0)),
@@ -558,6 +565,7 @@ tokio::task_local! {
 }
 
 struct Product {
+    push: Option<Arc<push::Service>>,
     listeners: HostListeners,
     ignored_forwarding: Arc<AtomicBool>,
     requests: Arc<RequestGate>,

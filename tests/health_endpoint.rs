@@ -541,7 +541,13 @@ async fn overview_does_not_block_on_slow_update_feed() -> Result<()> {
 
         let (feed, hits) = slow_feed(Duration::from_secs(1)).await?;
         // SAFETY: serialized by `SERIAL`; set before the host reads it.
-        unsafe { std::env::set_var("NOISE_UPDATE_FEED_URL", &feed) };
+        // The other test leaves an HTTPS origin behind, with which a host
+        // refuses this unclaimed database that has no setup record.
+        unsafe {
+            std::env::remove_var("NOISE_WEB_HTTP_ADDR");
+            std::env::remove_var("NOISE_WEB_ORIGINS");
+            std::env::set_var("NOISE_UPDATE_FEED_URL", &feed);
+        }
         let host = Host::start(&dir, "native-a.example:47990").await?;
         unsafe { std::env::remove_var("NOISE_UPDATE_FEED_URL") };
         let owner = secret();

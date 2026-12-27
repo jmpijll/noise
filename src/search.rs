@@ -104,7 +104,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5(
 -- Messages with an id below below_id may not be indexed yet (0: done).
 CREATE TABLE IF NOT EXISTS history_search_backfill (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    below_id INTEGER NOT NULL
+    below_id INTEGER NOT NULL,
+    text_version INTEGER NOT NULL DEFAULT 2
 );
 INSERT OR IGNORE INTO history_search_backfill (id, below_id)
     SELECT 1, COALESCE(MAX(id) + 1, 0) FROM history_messages;
@@ -117,6 +118,63 @@ BEGIN DELETE FROM history_search WHERE rowid = OLD.id; END;
 /// everything already stored is indexed by [`backfill`].
 pub(crate) fn schema(tx: &Connection) -> Result<()> {
     tx.execute_batch(SCHEMA)?;
+    // Older indexes include markup and may contain text now concealed by
+    // the message parser. In the history schema transaction, discard only
+    // those derived rows and restart the regular, bounded backfill.
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('history_search_backfill') WHERE name = 'text_version')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(
+            "ALTER TABLE history_search_backfill ADD COLUMN text_version INTEGER NOT NULL DEFAULT 2;
+             DELETE FROM history_search;
+             UPDATE history_search_backfill SET below_id = (SELECT COALESCE(MAX(id) + 1, 0) FROM history_messages), text_version = 2;",
+        )?;
+    } else if tx
+        .query_row(
+            "SELECT COALESCE(MAX(text_version), 0) FROM history_search_backfill",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?
+        < 2
+    {
+        tx.execute_batch(
+            "DELETE FROM history_search;
+             UPDATE history_search_backfill SET below_id = (SELECT COALESCE(MAX(id) + 1, 0) FROM history_messages), text_version = 2;",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_text_is_reindexed_once() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE history_messages (id INTEGER PRIMARY KEY);
+         INSERT INTO history_messages VALUES (7);
+         CREATE TABLE history_search_backfill (id INTEGER PRIMARY KEY, below_id INTEGER NOT NULL);
+         INSERT INTO history_search_backfill VALUES (1, 0);",
+    )?;
+    db.execute_batch(SCHEMA)?;
+    db.execute("INSERT INTO history_search(rowid, body) VALUES (7, 'old')", [])?;
+    schema(&db)?;
+    let state = || db.query_row(
+        "SELECT below_id, (SELECT count(*) FROM history_search) FROM history_search_backfill",
+        [],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    );
+    assert_eq!(state()?, (8, 0));
+    db.execute("INSERT INTO history_search(rowid, body) VALUES (7, 'new')", [])?;
+    schema(&db)?;
+    assert_eq!(state()?, (8, 1));
+    // Upgrading from text_version 1 reindexes once to version 2.
+    db.execute("UPDATE history_search_backfill SET below_id = 0, text_version = 1", [])?;
+    schema(&db)?;
+    assert_eq!(state()?, (8, 0));
+    db.execute("INSERT INTO history_search(rowid, body) VALUES (7, 'v2')", [])?;
+    schema(&db)?;
+    assert_eq!(state()?, (8, 1));
     Ok(())
 }
 

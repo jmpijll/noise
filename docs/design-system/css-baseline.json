@@ -5,17 +5,41 @@
     "type": 1,
     "colour": 0
   },
+  "cross-dm.css": {
+    "spacing": 0,
+    "radius": 0,
+    "type": 0,
+    "colour": 0
+  },
   "health.css": {
-    "spacing": 5,
+    "spacing": 4,
     "radius": 0,
     "type": 1,
     "colour": 0
   },
   "live.css": {
-    "spacing": 5,
+    "spacing": 4,
     "radius": 2,
     "type": 1,
-    "colour": 14
+    "colour": 3
+  },
+  "mac-settings.css": {
+    "spacing": 0,
+    "radius": 0,
+    "type": 0,
+    "colour": 0
+  },
+  "mac-share.css": {
+    "spacing": 0,
+    "radius": 0,
+    "type": 0,
+    "colour": 0
+  },
+  "mac-viewer.css": {
+    "spacing": 0,
+    "radius": 0,
+    "type": 0,
+    "colour": 0
   },
   "management.css": {
     "spacing": 3,
@@ -43,14 +67,52 @@
   },
   "settings.css": {
     "spacing": 5,
-    "radius": 2,
+    "radius": 1,
     "type": 1,
     "colour": 0
   },
   "streaming.css": {
     "spacing": 1,
-    "radius": 2,
+    "radius": 0,
     "type": 1,
     "colour": 0
+  },
+  "reviewed": {
+    "accent": [
+      "client.css button.btn-accent.btn-accent:not(.send, .thread-send), #settings-editor [data-settings] button.btn-accent",
+      "health.css .health-view .hl-btn.hl-accent, #settings-editor .health-view .hl-btn.hl-accent, .reach-prompt .hl-btn.hl-accent",
+      "live.css #settings-editor form button[type=\"submit\"]",
+      "live.css #submit-login, #reauth-submit, #forgot-submit, #forgot-continue",
+      "live.css .comp .send.is-ready",
+      "live.css .thread-send",
+      "room-media.css #voice-dock .vc-btns .vc-turn-on",
+      "room-media.css .call-state.is-listening > button",
+      "room-media.css .media-button[data-action=\"join-voice\"]:enabled, .media-button[data-action=\"confirm-voice\"]",
+      "room-media.css .watch-cta"
+    ],
+    "outline": [
+      "client.css .splitter:focus-visible, .splitter:hover, .splitter.dragging",
+      "client.css [tabindex=\"-1\"]:not(button):focus",
+      "client.css main[tabindex=\"-1\"]:focus",
+      "health.css .health-view .hl-title:focus",
+      "health.css .hl-state-panel h3:focus",
+      "live.css #message",
+      "live.css .inbox-find input",
+      "live.css .inline-edit-form textarea",
+      "live.css .member-card-target:focus-visible",
+      "live.css .pal-in input:focus-visible",
+      "live.css .thread-comp textarea",
+      "live.css .thread-comp textarea:focus-visible",
+      "live.css :is(#split-chat, #split-thread, #split-people):focus-visible",
+      "live.css [data-docked] #jump:focus-visible",
+      "live.css [data-docked] .inbox-find:has(input:focus-visible)",
+      "live.css html[data-input=\"pointer\"] :is(.voice-stage, .media-tile, .voice-participant):focus-visible",
+      "live.css select option:is(:hover, :focus)",
+      "mobile.css #update-title",
+      "search.css .search-box .search-input:focus-visible",
+      "search.css .search-input",
+      "settings.css #settings-editor .set-search input",
+      "streaming.css body:not([data-layout=\"phone\"]) .voice-stage.is-stream-focus[data-stream-count=\"2\"] .media-tile:focus-visible"
+    ]
   }
 }

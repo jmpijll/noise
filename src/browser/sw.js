@@ -436,3 +436,185 @@ self.addEventListener('message', (event) => {
     reply({ type: 'version', version: VERSION });
   }
 });
+
+// ------------------------------------------------------- installed phone app
+// The same transaction that signs out or changes accounts retires the
+// local binding. Read that record and the live profile together. Never
+// create a database from the worker or keep a copy of the user's login.
+function pushOwner(binding, fingerprint, cue) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('noise-offline-v1');
+    open.onupgradeneeded = () => open.transaction.abort();
+    open.onerror = open.onblocked = () => reject(Error('push_storage'));
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const tx = db.transaction(['settings', 'profiles'], cue ? 'readwrite' : 'readonly');
+        let pin = null;
+        tx.oncomplete = () => { db.close(); resolve(pin); };
+        tx.onabort = () => { db.close(); reject(Error('push_storage')); };
+        const request = tx.objectStore('settings').get('phone-push');
+        request.onsuccess = () => {
+          const owner = request.result;
+          if (!owner || owner.binding !== binding || !/^[a-f0-9]{64}:\d+$/.test(owner.p)
+            || (fingerprint !== undefined && owner.fingerprint !== fingerprint)) return;
+          const profile = tx.objectStore('profiles').get(owner.p);
+          profile.onsuccess = () => {
+            const x = profile.result;
+            if (x && !x.locked && x.generation === owner.generation
+              && x.sessions?.includes(owner.session) && !x.revoked?.includes(owner.session)) pin = owner.p.split(':')[0];
+            if (pin && cue) {
+              const recent = owner.cues ?? [];
+              cue.silent = recent.includes(cue.key);
+              if (!cue.silent) {
+                owner.cues = [...recent.slice(-255), cue.key];
+                tx.objectStore('settings').put(owner, 'phone-push');
+              }
+            }
+          };
+        };
+      } catch (error) { db.close(); reject(error); }
+    };
+  });
+}
+function receipt(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
+}
+function noiseWindow(client) {
+  if (!client?.url) return false;
+  const url = new URL(client.url);
+  return url.origin === self.location.origin && url.pathname === PAGE;
+}
+async function noiseWindows() {
+  const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  return clients.filter(noiseWindow).sort((a, b) => Number(b.focused) - Number(a.focused));
+}
+
+// One budget for the complete lookup, including window discovery on a tap.
+// Nothing from a packet or notification is itself a name or navigation URL.
+async function within(ms, task) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    return await Promise.race([task(controller.signal), new Promise(resolve => {
+      timer = setTimeout(() => { controller.abort(); resolve(null); }, ms);
+    })]);
+  } catch { return null; }
+  finally { clearTimeout(timer); controller.abort(); }
+}
+async function currentPush(data, signal) {
+  const { binding, receipt: token } = data ?? {};
+  if (!receipt(binding) || !receipt(token)) return null;
+  // Off can still unsubscribe the browser when a storage write fails.
+  // Never authorize an old address that the browser has retired or replaced.
+  const sub = await self.registration.pushManager.getSubscription();
+  if (!sub || signal.aborted) return null;
+  const bytes = new TextEncoder().encode(JSON.stringify(sub.toJSON()));
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  const fingerprint = btoa(String.fromCharCode(...hash)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+  const pin = await pushOwner(binding, fingerprint);
+  if (!pin || signal.aborted) return null;
+  const response = await fetch('/api/v1/request', {
+    method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error', signal,
+    headers: { 'Content-Type': 'application/json', 'X-Noise-Server-Pin': pin },
+    body: JSON.stringify({ request: { area: 'push', command: { op: 'check', binding, receipt: token } } }),
+  });
+  if (!response.ok) return null;
+  const reply = await response.json();
+  const { sender, place, channel, kind, seq } = reply?.result ?? {};
+  const name = s => typeof s === 'string' && s.trim() && s.length <= 256 && !/[\u0000-\u001f\u007f]/.test(s);
+  if (reply?.ok !== true || !Number.isSafeInteger(channel) || channel <= 0 || !name(sender) || !name(place)
+    || !['dm', 'mention', 'invite'].includes(kind) || await pushOwner(binding) !== pin) return null;
+  return { sender, place, channel, kind, seq, binding, receipt: token };
+}
+
+async function showPush(event) {
+  let data;
+  try { data = event.data.json(); } catch {}
+  const windowsReady = within(300, noiseWindows);
+  const notice = await within(2500, signal => currentPush(data, signal));
+  const windows = await windowsReady;
+  let silent = !!windows?.some(client => client.visibilityState === 'visible');
+  const cue = !silent && notice?.kind !== 'invite' && Number.isSafeInteger(notice?.seq) && notice.seq > 0
+    ? { key: notice.channel + ':' + notice.seq } : null;
+  if (notice && await within(300, () => pushOwner(notice.binding, undefined, cue))) {
+    silent ||= !!cue?.silent;
+    const { sender, place, channel, kind, binding, receipt } = notice;
+    const tag = (kind === 'invite' ? 'noise:invite:' : 'noise:') + channel;
+    const body = kind === 'invite' ? sender + ' invites you to ' + place
+      : kind === 'mention' ? sender + ' mentioned you in ' + place
+      : 'New message from ' + sender;
+    try {
+      await self.registration.showNotification(kind === 'dm' ? place : 'Noise', {
+        body, icon: address(VERSION, '/client/icon-192.png'), silent,
+        tag, data: { binding, receipt },
+      });
+      // Sign-out can close existing alerts while this one is still posting.
+      // The tag may already belong to a newer alert when we get it back.
+      if (!await within(300, () => pushOwner(binding))) {
+        await within(300, async () => {
+          for (const note of await self.registration.getNotifications({ tag })) {
+            if (note.data?.binding === binding && note.data.receipt === receipt) note.close();
+          }
+        });
+      }
+      return;
+    } catch {}
+  }
+  // User-visible-only applies to every push, even a malformed one.
+  await self.registration.showNotification('Noise', { body: 'Open Noise to check your notifications.', silent });
+}
+self.addEventListener('push', event => event.waitUntil(showPush(event)));
+
+function matchingWindow(clients, binding, signal) {
+  // Probe in parallel. Unrelated logins never receive a channel or binding.
+  return new Promise(resolve => {
+    const ports = [];
+    function finish(client) {
+      for (const port of ports) port.close();
+      resolve(client);
+    }
+    signal.addEventListener('abort', () => finish(null), { once: true });
+    for (const client of clients) {
+      try {
+        const { port1, port2 } = new MessageChannel();
+        ports.push(port1);
+        port1.onmessage = ({ data }) => { if (data === binding) finish(client); };
+        client.postMessage({ type: 'noise-push-match' }, [port2]);
+      } catch {}
+    }
+  });
+}
+async function openPush(data) {
+  const target = await within(1500, async signal => {
+    const [notice, clients] = await Promise.all([currentPush(data, signal), noiseWindows()]);
+    if (!notice || signal.aborted) return null;
+    let client = clients.length ? await within(300, probe => matchingWindow(clients, notice.binding, probe)) : null;
+    if (!await pushOwner(notice.binding) || signal.aborted) return null;
+    if (client) {
+      try { await client.focus(); } catch { client = null; }
+    }
+    return { client, notice };
+  });
+  if (target?.client) {
+    try {
+      const { binding, channel } = target.notice;
+      target.client.postMessage({ type: 'noise-push-open', binding, channel });
+      return;
+    } catch {}
+  }
+  // Existing #c links select a channel, including a voice room. They do
+  // not use the join-invite path or perform a call action.
+  await self.clients.openWindow(PAGE + (target ? '#c=' + target.notice.channel : ''));
+}
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil(openPush(event.notification.data));
+});
+self.addEventListener('pushsubscriptionchange', event => {
+  // Renewal is a signed-in operation. If closed, the next page startup
+  // compares the browser subscription and key to the saved opt-in.
+  event.waitUntil(noiseWindows().then(clients => {
+    for (const client of clients) client.postMessage({ type: 'noise-push-changed' });
+  }));
+});

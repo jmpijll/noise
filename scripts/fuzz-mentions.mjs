@@ -54,6 +54,21 @@ const url = () => pick(['http://', 'https://', 'http:/', 'HTTP://', 'http:///', 
 const longUrl = () => 'https://x.y/' + many(1000 + Math.floor(rand() * 1100), () => (rand() < 0.3 ? pick(astral) : 'a')) + pick(['', '@Jamie', ' @Jamie']);
 
 const generators = {
+  formatting: () => many(1 + Math.floor(rand() * 10), () => {
+    const tag = pick(['b', 'strong', 'i', 'em', 'u', 'ins', 's', 'del', 'code', 'kbd', 'sub', 'sup', 'mark', 'small', 'details', 'summary']);
+    const who = mention();
+    const linkLabel = pick([who, 'Patch notes', '**' + who + '**', 'bank.example', 'example.org', 'Release v2.3.0', '   ', '\u200b', '\u202e' + who, 'see:paypal.com', 'pay\u200bpal.com', 'аpple.com', '[' + who + ']']);
+    return pick([
+      '\n' + pick(['# ', '## ', '### ', '-# ', '>>> ', '---\n', '- [ ] ', '- [x] ', '- one\n  1. ', '1. two\n    * ']) + who,
+      '<' + tag + '>' + who + '</' + tag + '>', '<' + tag + '>', '</' + tag + '>', '<' + tag + ' id="' + who + '">',
+      '<br>' + who + '<hr>', '<code>' + who + '</code>', '<details><summary>' + who + '</summary>' + mention() + '</details>',
+      '\n<details>\n<summary>' + who + '</summary>\n- ' + mention() + '\n</details>\n',
+      '\n| ' + who + ' | `a|b` |\n|:--|--:|\n| ||' + mention() + '|| | ' + mention() + ' |\n',
+      '\nA|B\n---|---\n' + who + '|<code>' + mention() + '</code>\n', '||', '\n||\n', '`', '\\|', '*', '__', who, url(),
+      '[' + linkLabel + '](' + url() + ')', '[' + linkLabel + '](https://example.org/a_(b))' + who,
+      '[' + linkLabel + '](https://аpple.com/x)', '**[' + linkLabel + '](' + url() + ')**',
+    ]);
+  }),
   mixed: () => many(1 + Math.floor(rand() * 14), () => pick([
     mention, mention, () => pick(letters), () => pick(punct), () => pick(punct), url, () => '`' + mention() + '`', () => '``' + pick(letters) + '`' + mention() + '``',
     () => '\n```\n' + mention() + '\n```\n', () => '\n> ', () => '\n- ', () => '\n1. ', () => '||', () => '**', () => '~~', () => '\\', () => ':wave:', () => '<' + url() + '>',
@@ -83,7 +98,7 @@ const file = join(tmpdir(), `noise-mentions-fuzz-${process.pid}.json`);
 writeFileSync(file, JSON.stringify({ names, cases }));
 console.log(`${cases.length} bodies (${Object.keys(generators).join(', ')}) in ${file}`);
 const run = spawnSync('cargo', ['test', '--locked', '--lib', 'mentions::tests::differential', '--', '--ignored', '--nocapture'], {
-  stdio: 'inherit', env: { ...process.env, NOISE_MENTIONS_FUZZ: file }, shell: process.platform === 'win32',
+  stdio: 'inherit', env: { ...process.env, NOISE_MENTIONS_FUZZ: file }, shell: process.platform === 'win32', windowsHide: true,
 });
 rmSync(file, { force: true });
 process.exit(run.status ?? 1);

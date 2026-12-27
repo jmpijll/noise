@@ -63,6 +63,7 @@ pub const ENV_MAX_IN_FLIGHT: &str = "NOISE_WEB_MAX_IN_FLIGHT";
 pub const ENV_MAX_PRE_AUTH_PER_IP: &str = "NOISE_WEB_MAX_PRE_AUTH_PER_IP";
 pub const ENV_TRUSTED_PROXIES: &str = "NOISE_WEB_TRUSTED_PROXIES";
 pub const ENV_ORIGINS: &str = "NOISE_WEB_ORIGINS";
+pub const ENV_PUBLIC_ORIGIN: &str = "NOISE_PUBLIC_ORIGIN";
 /// Test harnesses only: `1` serves the browser client with its test hooks on.
 pub const ENV_TEST_HOOKS: &str = "NOISE_WEB_TEST_HOOKS";
 /// Optional directory of installer downloads served publicly under `/download/`.
@@ -249,6 +250,25 @@ pub struct HttpsConfig {
     pub private_key: PathBuf,
 }
 
+/// Bootstrap also runs in a separate process with no listener settings.
+pub fn parse_origins(origins: &str) -> Result<Vec<String>> {
+    let mut allowed = Vec::new();
+    for entry in origins.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let origin = normalize_origin(entry).with_context(|| format!(
+            "web: {ENV_ORIGINS} entry {entry:?} must be an origin such as https://noise.example.com or https://192.168.1.10:8443"
+        ))?;
+        if !allowed.contains(&origin) {
+            allowed.push(origin);
+        }
+    }
+    Ok(allowed)
+}
+
+/// Never derive a credential-bearing URL from a request or a proxy header.
+pub fn public_https_origin(origins: &[String]) -> Option<&str> {
+    origins.iter().find(|o| o.starts_with("https://")).map(String::as_str)
+}
+
 impl WebConfig {
     /// Configuration with the given listeners and default limits.
     pub fn new(http: Option<SocketAddr>, https: Option<HttpsConfig>) -> Self {
@@ -320,7 +340,7 @@ impl WebConfig {
         let max_in_flight = get(ENV_MAX_IN_FLIGHT);
         let max_pre_auth_per_ip = get(ENV_MAX_PRE_AUTH_PER_IP);
         let trusted_proxies_raw = get(ENV_TRUSTED_PROXIES);
-        let origins = get(ENV_ORIGINS);
+        let origins = get(ENV_ORIGINS).or_else(|| get(ENV_PUBLIC_ORIGIN));
         let test_hooks = get(ENV_TEST_HOOKS);
         let downloads_dir = get(ENV_DOWNLOADS_DIR).map(PathBuf::from);
 
@@ -405,20 +425,7 @@ impl WebConfig {
                 trusted_proxies.push(net);
             }
         }
-        let mut allowed_origins = Vec::new();
-        for entry in origins
-            .iter()
-            .flat_map(|v| v.split(','))
-            .map(str::trim)
-            .filter(|e| !e.is_empty())
-        {
-            let origin = normalize_origin(entry).with_context(|| format!(
-                "web: {ENV_ORIGINS} entry {entry:?} must be an origin such as https://noise.example.com or https://192.168.1.10:8443"
-            ))?;
-            if !allowed_origins.contains(&origin) {
-                allowed_origins.push(origin);
-            }
-        }
+        let allowed_origins = parse_origins(origins.as_deref().unwrap_or_default())?;
         let test_hooks = match test_hooks.as_deref() {
             None => false,
             Some("1") => true,

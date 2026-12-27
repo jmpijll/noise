@@ -187,16 +187,16 @@ try {
   assert.equal(await enterText(b), 'message Mara');
   assert.match((await selected(b)).meta, /^After Hours · (online|offline)$/);
   await search(b, 'squad');
-  assert.equal(await enterText(b), 'choose how to join Squad up · Join with mic preselected');
+  assert.equal(await enterText(b), 'choose how to join Squad up');
   assert.ok(await b.evaluate("!!document.querySelector('#palette-foot .pal-more')"), '→ actions for the room');
-  ok('footer: text, DM, person, another room (saved choice named)');
+  ok('footer: text, DM, person, another room (first join on device)');
 
   // ------------------------------------------------ → and Tab, ← back
   await press(b, 'ArrowRight');
   // The chip names the row and is the Back control (touch has no ←).
   assert.deepEqual(await b.evaluate(`[${q('#palette-scope')}.tagName, ${q('#palette-scope')}.textContent, ${q('#palette-scope')}.getAttribute('aria-label')]`), ['BUTTON', 'Squad up', 'Back to results from the actions for Squad up']);
   list = await rows(b);
-  assert.deepEqual(list.map((r) => r.name).slice(0, 2), ['Show Squad up without joining', 'Join Squad up…']);
+  assert.deepEqual(list.map((r) => r.name).slice(0, 3), ['Join Squad up', 'Join Squad up listening only', 'Show Squad up without joining']);
   assert.equal(list[0].group, 'Actions for Squad up');
   await press(b, 'ArrowLeft');
   assert.equal(await b.evaluate(q('#palette-scope') + '.hidden'), true);
@@ -246,36 +246,29 @@ try {
   await click(b, '#me-deafen');
   ok('Enter runs an action');
 
-  // ------------------------------- Enter: another room (join prompt)
+  // ------------------------------- Enter: another room (first-time card, then one-click)
   await openPalette(b);
   await type(b, 'squad');
   await press(b, 'Enter');
-  await waitFor(b, 'join prompt', "!!document.querySelector('.join-prompt')");
-  assert.equal(await b.evaluate("document.activeElement?.dataset.action"), 'confirm-voice', 'saved choice (mic) preselected');
-  assert.equal(await b.evaluate("document.querySelector('.media-call')?.textContent.includes('Voice connected') || false"), false, 'the microphone is not opened by Enter');
-  await b.evaluate("[...document.querySelectorAll('.join-prompt button')].find((x) => x.textContent.startsWith('Cancel')).click()");
-  await waitFor(b, 'prompt cancelled', "!document.querySelector('.join-prompt')");
-  // Saved choice: listen only.
-  await click(b, '#open-settings');
-  await click(b, '[data-page=media]');
-  await click(b, '#join-mode input[value="listen"]');
-  await click(b, '#settings-close');
+  await waitFor(b, 'first-time join card', "!!document.querySelector('.join-prompt.join-first')");
+  assert.equal(await b.evaluate("document.activeElement?.dataset.action"), 'confirm-voice', 'Join with mic focused on first join');
+  assert.equal(await b.evaluate("document.querySelector('.media-call')?.textContent.includes('Voice connected') || false"), false, 'the microphone is not opened before first choice');
+  await click(b, '.join-prompt [data-action=close-join]');
+  await waitFor(b, 'prompt closed', "!document.querySelector('.join-prompt')");
+  // Saved choice: listen only joins at once via Enter.
+  await b.evaluate("localStorage.setItem('noise.voice.join.v1', 'listen')");
   await openPalette(b);
   await type(b, 'squad');
-  assert.equal(await enterText(b), 'choose how to join Squad up · Listen only preselected');
+  assert.equal(await enterText(b), 'join Squad up listening only');
   await press(b, 'Enter');
-  await waitFor(b, 'join prompt (listen)', "!!document.querySelector('.join-prompt') && document.activeElement?.dataset.action === 'listen-only'");
-  await b.evaluate("[...document.querySelectorAll('.join-prompt button')].find((x) => x.textContent.startsWith('Cancel')).click()");
-  await waitFor(b, 'prompt cancelled', "!document.querySelector('.join-prompt')");
-  await click(b, '#open-settings');
-  await click(b, '[data-page=media]');
-  await click(b, '#join-mode input[value="mic"]');
-  await click(b, '#settings-close');
-  ok('Enter on another room opens the join prompt with the saved choice focused');
+  await waitFor(b, 'listening in Squad up', "document.querySelector('.media-call')?.textContent.includes('Listening')", 30000);
+  await click(b, '.dock-leave');
+  await waitFor(b, 'left Squad up', "!document.querySelector('.media-call')?.textContent.includes('Listening')");
+  await b.evaluate("localStorage.setItem('noise.voice.join.v1', 'mic')");
+  ok('Enter on another room asks once on a fresh device, then joins at once with saved choice');
 
   // ---------------------------------------- Enter: the room you are in
   await click(b, `#voice-room-${h.channels.lounge} [data-action=join-voice]`);
-  await click(b, '.join-actions button:last-child');
   await waitFor(b, 'in voice', "document.querySelector('.media-call')?.textContent.includes('Voice connected')", 30000);
   await click(b, `#channels button[data-id="${h.channels.general}"]`);
   await waitFor(b, '#general', q('#channel-name') + ".textContent === 'general'");
@@ -294,7 +287,7 @@ try {
   assert.ok(sugg.includes('Show connection details') && !list.some((r) => r.name === 'Open the Lounge call'), 'suggestions for the room, labelled: ' + sugg);
   assert.ok(!list.some((r) => r.group === 'Actions' && sugg.includes(r.name)), 'a suggestion is never repeated as a match');
   await search(b, 'squad');
-  assert.equal(await enterText(b), 'show Squad up · you stay in Lounge');
+  assert.equal(await enterText(b), 'switch to Squad up');
   await search(b, 'lo');
   await press(b, 'Enter');
   await waitFor(b, 'call open', "!document.querySelector('#palette').open && document.querySelector('#channel-name').textContent === 'Lounge' && document.querySelector('.media-call')?.textContent.includes('Voice connected')");
@@ -319,7 +312,7 @@ try {
   // The mockup's card: its rows in its order (S W after Mark channel read,
   // WP17), no group labels (the S and W stream keys come with WP7).
   assert.deepEqual(sheet.groups, []);
-  assert.deepEqual(sheet.rows, ['Jump to anything', 'Previous / next channel', 'Next unread channel', 'Close the open panel or popup', 'Mark channel read', 'Stream stats / stop watching', 'Mute', 'Deafen', 'Push to talk', 'Pop out / Theater / Fullscreen']);
+  assert.deepEqual(sheet.rows, ['Jump to anything', 'Previous / next channel', 'Next unread channel', 'Close the open panel or popup', 'Mark channel read', 'Stream stats / stop watching', 'Mute', 'Deafen', 'Push-to-talk', 'Pop out / Theater / Fullscreen']);
   assert.deepEqual([sheet.keys.palette, sheet.keys['channel-prev'], sheet.keys['channel-next'], sheet.keys['unread-next'], sheet.keys.close, sheet.keys['mark-read'], sheet.keys.mute, sheet.keys.ptt],
     ['Ctrl K', 'Alt ↑', 'Alt ↓', 'Alt Shift ↓', 'Esc', 'Shift Esc', 'Ctrl Shift M', 'V']);
   assert.equal(sheet.scope.mute, '(global in the Windows app)');
@@ -408,7 +401,7 @@ try {
   // Push to talk takes one plain key.
   await recordKey('ptt');
   await press(b, 'b', { ctrl: true });
-  await waitFor(b, 'single-key warning', "document.querySelector('.kb-warn b')?.textContent === 'Push to talk takes one key'");
+  await waitFor(b, 'single-key warning', "document.querySelector('.kb-warn b')?.textContent === 'Push-to-talk takes one key'");
   // A fixed key.
   await recordKey('mark-read');
   await press(b, 'Enter');
@@ -565,7 +558,8 @@ try {
   assert.deepEqual(wkb, { muteKey: 'Ctrl Shift M', muteButton: true, muteScope: 'global', ptt: 'Right Alt' });
   await click(win, '#kb-ptt-global');
   await waitFor(win, 'global PTT recorded', `document.querySelector('#kb-ptt-global')?.textContent === 'Mouse 4'`);
-  assert.equal(await win.evaluate(q('#desktop-ptt-key') + '.textContent'), 'Mouse 4', 'Settings › Windows app shows the same key');
+  assert.equal(await win.evaluate("document.querySelectorAll('#desktop-ptt-key, #kb-ptt-global').length"), 1, 'one global recorder in Keybinds');
+  assert.equal(await win.evaluate("document.querySelector('[data-settings=keybinds] #kb-ptt-global').textContent"), 'Mouse 4');
   assert.deepEqual(await win.evaluate('window.desktopCalls.map((c) => c[0])'), ['capturePttKey', 'setPrefs']);
   assert.deepEqual(await win.evaluate('window.desktopCalls[1][1]'), { pttVk: 5, pttLabel: 'Mouse 4' });
   await win.evaluate('window.captureError = window.HOOK_REASON');

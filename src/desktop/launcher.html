@@ -4,160 +4,89 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Noise — Servers</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="client.css">
 <style>
-  :root {
-    color-scheme: dark;
-    --bg: #141518;
-    --surface: #1b1d22;
-    --surface-hover: #23262d;
-    --border: rgba(255, 255, 255, 0.08);
-    --text: #f2f4f8;
-    --muted: #98a0b2;
-    --accent: #f5b873;
-    --accent-hover: #f8c68c;
-    --accent-ink: #141518;
-    --danger: #f06e6e;
-    --radius: 12px;
+  /* design: native, rows, menu (W245). Native title bar above this page. */
+  body { min-height:100dvh; display:grid; place-items:center; padding:var(--panel-pad); user-select:none }
+  main { width:min(100%, 440px); min-width:0; overflow-wrap:anywhere } /* W245 launcher column */
+  h1, h2, p { margin:0 }
+  .wordmark { height:var(--sp-10); margin-bottom:var(--sp-9) }
+  #servers, details { background:var(--bg2); border:1px solid var(--line2); border-radius:var(--r-2xl) }
+  #servers { max-height:max(45dvh, var(--subbar-h)); overflow:auto; scrollbar-width:thin; margin-bottom:var(--panel-pad) }
+  #servers:empty { display:none }
+  .server-row, .server-main, summary, .foot, #add-form, .actions, .id-file { display:flex; align-items:center; gap:var(--action-gap) }
+  .server-row { padding-right:var(--sp-5); gap:0 }
+  .server-row + .server-row { border-top:1px solid var(--line) }
+  .server-row:has([aria-current]), .server-row:hover { background:var(--bg3) }
+  .server-main { flex:1; min-width:0; text-align:left; padding:var(--sp-5) var(--control-pad-x); gap:var(--sp-6); flex-wrap:wrap }
+  .server-main[aria-current] { box-shadow:inset var(--rail-pill-w) 0 var(--amber) }
+  .initials { display:grid; place-items:center; width:var(--ctl-h-lg); height:var(--ctl-h-lg); border-radius:var(--r-xl);
+    color:var(--fg2); background:var(--bg4); border:1px solid var(--line3); font-weight:700; font-size:var(--fs-6); overflow:hidden }
+  [aria-current] .initials { color:var(--amber); background:var(--amber-soft); border-color:var(--amber-line) }
+  .server-label { flex:1; min-width:min(6em, 100%) }
+  .server-name, .server-url, #id-file { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+  .server-name { font-weight:600 }
+  .unread .server-name { font-weight:700 }
+  .server-url, .foot, #update-note, #id-print, #id-summary { font-size:var(--fs-4); color:var(--fg3) }
+  .server-state { display:flex; align-items:center; gap:var(--control-gap); font-weight:600; color:var(--green); font-size:var(--fs-5) }
+  .failed, .error, #remove-item { color:var(--red) }
+  #row-menu { position:fixed; right:auto; padding:var(--sp-2); width:max-content; max-width:calc(100% - var(--panel-pad)) }
+  #remove-item { border:0; background:none; font-size:var(--fs-6) }
+  #remove-item:hover { background:var(--red-soft) }
+  #add-form input { flex:1; min-width:0; padding:0 var(--control-pad-x); background:var(--bg1);
+    border:1px solid var(--fg4); border-radius:var(--control-radius) }
+  #add-form > * { height:var(--sp-12) }
+  .btn { max-width:100%; min-height:var(--ctl-h); height:auto; white-space:normal; overflow-wrap:anywhere }
+  details, .foot { margin-top:var(--panel-pad) }
+  summary { list-style:none; padding:var(--sp-6); border-radius:inherit; font-weight:600 }
+  summary svg:last-child { margin-left:auto; color:var(--fg3) }
+  details[open] summary svg:last-child { transform:rotate(180deg) }
+  .id-box { padding:0 var(--control-pad-x) var(--control-pad-x) }
+  .foot { justify-content:space-between; flex-wrap:wrap }
+  #check-update { border:none; color:var(--fg2); padding-inline:var(--sp-1) }
+  #update-note { text-align:right }
+  .id-print { font-family:var(--mono); color:var(--fg); user-select:text }
+  .id-file, .actions { flex-wrap:wrap }
+  #id-file { flex:1; min-width:min(7em, 100%) }
+  .id-compare { display:grid; grid-template-columns:auto 1fr; gap:var(--sp-2) var(--control-pad-x); font-size:var(--fs-6) }
+  .id-compare dt { color:var(--fg2) }
+  .id-compare dd { margin:0 }
+  dialog { max-height:calc(100dvh - var(--panel-pad)); overflow:auto; overflow-wrap:anywhere }
+  dialog label { margin-bottom:var(--sp-2) }
+  dialog input[aria-invalid=true] { border-color:var(--red) }
+  .dialog-actions .is-danger { background:var(--live); color:var(--live-ink) }
+  .dialog-actions .is-danger:hover { background:var(--live); filter:brightness(1.06) }
+  .error, .notice, #id-note, #update-note { user-select:text; font-size:var(--fs-5) }
+  .error:not(:empty), #id-print, #id-note, .actions, #update-note { margin-top:var(--action-gap) }
+  .notice { margin-block:var(--sp-6); padding:var(--sp-6); border-radius:var(--control-radius); border:1px solid var(--amber-line); background:var(--amber-soft) }
+  .detail { color:var(--fg2) }
+  button[aria-disabled=true] { opacity:.46; cursor:default }
+  @media (max-width: 24em) {
+    .server-main { gap:var(--control-gap); padding-inline:var(--action-gap) }
+    .server-row { padding-right:var(--sp-2) }
+    #add-form input { font-size:var(--fs-6); padding-inline:var(--action-gap) }
   }
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0; height: 100%; background: var(--bg); color: var(--text);
-    font: 14px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
-    -webkit-font-smoothing: antialiased;
-    user-select: none;
+  @media (pointer:coarse) {
+    button, .btn, .icon-button, #add-form input { min-width:var(--tap); min-height:var(--tap) }
   }
-  .wrap {
-    min-height: 100%; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; padding: 32px 20px;
-  }
-  .card {
-    width: 100%; max-width: 480px; background: var(--surface);
-    border: 1px solid var(--border); border-radius: 16px;
-    padding: 28px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
-  }
-  .brand {
-    display: flex; align-items: center; gap: 12px; margin-bottom: 20px;
-  }
-  .logo { width: 40px; height: 40px; flex: none; }
-  .wordmark { display: block; width: auto; height: 22px; margin: 2px 0 4px; }
-  .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
-  .brand p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
-  .section-label {
-    font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;
-    color: var(--muted); margin: 18px 0 8px;
-  }
-  .add-form { display: flex; gap: 8px; }
-  input:is([type="text"], [type="password"]) {
-    flex: 1; min-width: 0; background: var(--bg); color: var(--text);
-    border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
-    font: inherit; outline: none; transition: border-color 140ms ease;
-  }
-  input:is([type="text"], [type="password"]):focus { border-color: var(--accent); }
-  input:is([type="text"], [type="password"]):focus-visible,
-  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  input:is([type="text"], [type="password"])::placeholder { color: #8890a4; }
-  button {
-    font: inherit; font-weight: 600; border-radius: 10px; border: 1px solid transparent;
-    cursor: pointer; padding: 9px 14px; transition: background 140ms ease, transform 80ms ease, border-color 140ms ease;
-  }
-  button:enabled:not([aria-disabled="true"]):active { transform: translateY(1px); }
-  button:is(:disabled, [aria-disabled="true"]) { opacity: .48; cursor: not-allowed; }
-  @media (forced-colors: active) {
-    button:is(:disabled, [aria-disabled="true"]) { opacity: 1; color: GrayText; border-color: GrayText; }
-  }
-  .btn-primary { background: var(--accent); color: var(--accent-ink); }
-  .btn-primary:hover { background: var(--accent-hover); }
-  .btn-ghost { background: transparent; color: var(--muted); border-color: var(--border); padding: 7px 11px; font-size: 12.5px; }
-  .btn-ghost:hover { background: var(--surface-hover); color: var(--text); }
-  .back { margin-left: auto; align-self: flex-start; max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .server-state { color: var(--accent); }
-  .btn-danger { background: transparent; color: var(--muted); padding: 6px 8px; font-size: 12px; }
-  .btn-danger:hover { color: var(--danger); background: rgba(240, 110, 110, 0.1); }
-  .servers { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
-  .server-row {
-    display: flex; align-items: center; gap: 10px; padding: 10px 12px;
-    background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
-    transition: border-color 140ms ease, background 140ms ease;
-  }
-  .server-row:hover { border-color: rgba(245, 184, 115, 0.45); background: #181a1f; }
-  .server-main { flex: 1; min-width: 0; cursor: pointer; }
-  .server-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .server-url { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .empty {
-    padding: 18px 14px; border: 1px dashed var(--border); border-radius: var(--radius);
-    text-align: center; color: var(--muted); font-size: 13px;
-  }
-  .error {
-    margin-top: 10px; padding: 9px 12px; border-radius: 10px; font-size: 12.5px;
-    background: rgba(240, 110, 110, 0.12); border: 1px solid rgba(240, 110, 110, 0.35);
-    color: #ffc2c2; display: none;
-  }
-  .error.show { display: block; }
-  .error, .notice, .update-note { user-select: text; overflow-wrap: anywhere; }
-  .remove-dialog, .id-dialog {
-    width: min(390px, calc(100% - 32px)); max-height: calc(100% - 32px); overflow: auto; padding: 20px; border: 1px solid var(--border);
-    border-radius: var(--radius); background: var(--surface); color: var(--text); overflow-wrap: anywhere;
-  }
-  .remove-dialog::backdrop, .id-dialog::backdrop { background: rgb(0 0 0 / 60%); }
-  .remove-dialog h2, .id-dialog h2 { font-size: 17px; margin: 0; }
-  .remove-dialog p { margin: 8px 0 16px; }
-  .remove-dialog .actions, .id-dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
-  #remove-confirm, .btn-destructive { background: var(--danger); color: var(--bg); }
-  /* Noise ID backup (W115 A): local to this PC, never a server page. */
-  .id-box { padding: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); }
-  .id-box p { margin: 0; font-size: 12.5px; color: var(--muted); }
-  .id-box .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-  .id-print { font-family: "Cascadia Mono", Consolas, ui-monospace, monospace; color: var(--text); user-select: text; }
-  .id-note { margin-top: 8px; font-size: 12px; color: var(--text); user-select: text; overflow-wrap: anywhere; }
-  .id-dialog { width: min(420px, calc(100% - 32px)); }
-  .id-dialog p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
-  .id-dialog .notice { margin-top: 12px; }
-  .id-dialog label { display: block; margin: 14px 0 6px; font-size: 12.5px; font-weight: 600; }
-  .id-dialog input { width: 100%; }
-  .id-dialog input[aria-invalid="true"] { border-color: var(--danger); }
-  .id-dialog .hint { margin-top: 6px; font-size: 12px; color: var(--muted); }
-  .id-dialog .error { margin-top: 12px; margin-bottom: -4px; }
-  .id-dialog .actions { margin-top: 16px; flex-wrap: wrap; }
-  .id-file { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 8px 8px 8px 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; }
-  .id-file span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-  .id-compare { margin: 12px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
-  .id-compare dt { color: var(--muted); }
-  .id-compare dd { margin: 0; }
-  @media (pointer: coarse) {
-    button, input:is([type="text"], [type="password"]) { min-width: 44px; min-height: 44px; }
-  }
-  @media (forced-colors: active) {
-    button:focus-visible, input:is([type="text"], [type="password"]):focus-visible { outline-color: Highlight; }
-  }
-  .notice {
-    margin-top: 12px; padding: 10px 12px; border-radius: 10px; font-size: 12.5px;
-    background: rgba(245, 184, 115, 0.1); border: 1px solid rgba(245, 184, 115, 0.35); color: var(--text);
-  }
-  .notice strong { display: block; margin-bottom: 2px; }
-  .notice .detail { color: var(--muted); word-break: break-word; }
-  .notice .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-  .server-state.failed { color: var(--danger); }
-  .update-note { margin-top: 6px; font-size: 11.5px; color: var(--muted); text-align: right; }
-  .foot {
-    margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between;
-    font-size: 12px; color: var(--muted);
+  @media (forced-colors:active) {
+    button:is(:disabled, [aria-disabled=true]) { opacity:1; color:GrayText; border-color:GrayText }
+    [aria-current] .initials { border-color:Highlight }
+    :focus-visible { outline-color:Highlight }
   }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="card">
-    <div class="brand">
-      <svg class="logo" aria-hidden="true" viewBox="0 0 64 64" width="40" height="40">
-        <rect width="64" height="64" rx="15" fill="#ffb562"/>
-        <g fill="#241b17">
-          <path d="M9 35.4 10.4 24c.4-3.1 2.6-5.3 5.9-6.7L30 11.6c7.3-3.1 13.2.1 13.9 6.7l.5 4.3-10.8 4.6c-.5-3.7-3.5-4.6-6.7-3L15.5 30c-2.6 1.4-4.6 3.2-6.5 5.4Z"/>
-          <path d="m8.6 51.3 1-7.5c.6-3.7 2.3-5.6 5.8-7.1L55.4 19l-2.2 17c-.4 3.1-1.6 5.2-4.8 6.6l-10.4 4.3.9-8.5c.3-2.9-1.2-4.1-3.7-3.9l-5.2.4c-2.7.2-4.3 1.6-5 4.2l-1.1 4.2-15.3 8Z"/>
-        </g>
-      </svg>
-      <div>
-        <h1><svg class="wordmark" role="img" aria-label="Noise" viewBox="0 0 1450 405" height="22">
+<svg hidden aria-hidden="true">
+<symbol id="i-vol" viewBox="0 0 24 24"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6A1.4 1.4 0 0 1 5.4 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5Z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.4 18.4a9 9 0 0 0 0-12.8"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+<symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+</svg>
+<main>
+    <h1><svg class="wordmark" role="img" aria-label="Noise" viewBox="0 0 1450 405" height="22">
           <g fill="currentColor" fill-rule="evenodd">
             <path d="m4 399 70-225c12-37 33-55 70-55h178c40 0 62 29 53 68l-55 212H211l50-185c2-9-1-13-10-13h-68c-14 0-22 6-26 20l-49 178Z"/>
             <path d="M432 399c-52 0-83-37-70-89l30-111c14-51 44-80 94-80h143c47 0 74 35 62 82l-33 123c-13 47-43 75-89 75Zm44-88h73c13 0 21-7 25-21l17-65c4-16-3-24-18-24h-69c-15 0-23 8-27 22l-17 66c-4 14 2 22 16 22Z"/>
@@ -166,92 +95,93 @@
             <path d="M1161 399c-42 0-66-31-56-73l36-138c12-45 39-69 82-69h155c44 0 68 29 57 73l-15 60c-2 7-5 10-13 12l-192 36c-8 1-10 15-1 15h202l-55 84Zm65-166 98-18c7-1 9-4 10-10l1-5c1-5-1-8-7-8h-69c-14 0-21 6-25 18Z"/>
           </g>
         </svg></h1>
-        <p>Connect to a Noise server or paste an invite link</p>
-      </div>
-      <button id="back" type="button" class="btn-ghost back" hidden></button>
-    </div>
-
-    <div class="section-label">Connect to Server</div>
-    <form id="add-form" class="add-form">
-      <input id="server-input" type="text" aria-label="Server address" placeholder="noise.example.com or invite link…" autocomplete="off" spellcheck="false" autofocus>
-      <button type="submit" class="btn-primary">Connect</button>
+    <div id="servers" role="group" aria-label="Saved servers"></div>
+    <div id="notices" aria-live="polite"></div>
+    <form id="add-form">
+      <input id="server-input" type="text" aria-label="Server address or invite link" placeholder="Server address or invite link" autocomplete="off" spellcheck="false">
+      <button type="submit" class="btn btn-accent">Open</button>
     </form>
     <div id="error" class="error" role="alert"></div>
-    <div id="notices" aria-live="polite"></div>
 
-    <div class="section-label">Saved Servers</div>
-    <div id="servers" class="servers"></div>
-
-    <section id="noise-id" aria-labelledby="noise-id-label" hidden>
-      <div class="section-label" id="noise-id-label">Noise ID</div>
+    <details id="noise-id" hidden>
+      <summary><svg class="i s" aria-hidden="true"><use href="#i-shield"/></svg>Noise ID<svg class="i s" aria-hidden="true"><use href="#i-down"/></svg></summary>
       <div class="id-box">
-        <p id="id-summary">Your ID stays on this PC. Back it up to a passphrase-protected file in case you lose this PC.</p>
+        <div id="id-notices" aria-live="polite"></div>
+        <p id="id-summary">Backups contain only your Noise ID. Accounts and messages stay on each server.</p>
         <p id="id-print" hidden></p>
         <div class="actions">
-          <button id="id-backup" type="button" class="btn-ghost">Back up your ID</button>
-          <button id="id-restore" type="button" class="btn-ghost">Restore from a backup file</button>
+          <button id="id-backup" type="button" class="btn ghost">Back up…</button>
+          <button id="id-restore" type="button" class="btn ghost">Restore…</button>
         </div>
+        <div id="id-note" role="status" hidden></div>
       </div>
-      <div id="id-note" class="id-note" role="status" hidden></div>
-    </section>
-
+    </details>
     <div class="foot">
       <span id="version">Noise</span>
-      <button id="check-update" type="button" class="btn-ghost">Check for updates</button>
+      <button id="check-update" type="button" class="btn ghost">Check for updates</button>
     </div>
-    <div id="update-note" class="update-note" role="status" hidden></div>
+    <div id="update-note" role="status" hidden></div>
+</main>
+<template id="row">
+  <div class="server-row">
+    <button class="server-main" type="button">
+      <span class="initials" aria-hidden="true"></span>
+      <span class="server-label"><span class="server-name"></span><span class="server-url"></span></span>
+      <span class="server-state"></span><span class="badge tabular"></span>
+    </button>
+    <button class="icon-button" type="button" aria-haspopup="menu" aria-controls="row-menu" aria-expanded="false">
+      <svg class="i s" aria-hidden="true"><use href="#i-more"/></svg>
+    </button>
   </div>
+</template>
+<div class="menu" id="row-menu" role="menu" aria-label="Server actions" hidden>
+  <button id="remove-item" role="menuitem" type="button">Remove…</button>
 </div>
-
 <dialog class="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-detail">
   <h2 id="remove-title"></h2>
   <p id="remove-detail">This closes the server, ends any call or share there and clears your saved sign-in on this device.</p>
-  <div class="actions">
-    <button type="button" class="btn-ghost" id="remove-cancel" autofocus>Cancel</button>
-    <button type="button" id="remove-confirm">Remove</button>
+  <div class="dialog-actions">
+    <button type="button" class="btn ghost" id="remove-cancel" autofocus>Cancel</button>
+    <button type="button" class="is-danger" id="remove-confirm">Remove</button>
   </div>
 </dialog>
 <dialog class="id-dialog" aria-labelledby="id-title">
   <h2 id="id-title"></h2>
   <div data-step="backup" hidden>
-    <p id="id-desc-backup">Saves your Noise ID to a file locked with a passphrase. No server accounts or chat history are included; they stay on each server.</p>
-    <div class="notice"><strong>Keep the file and passphrase safe</strong><span class="detail">If you lose this PC and either one, nobody can recover this ID. Noise cannot reset the passphrase.</span></div>
-    <label for="id-pass">Passphrase</label>
-    <input id="id-pass" type="password" autocomplete="off" spellcheck="false" aria-describedby="id-pass-hint">
-    <div id="id-pass-hint" class="hint">At least 12 characters. A few unrelated words work well.</div>
+    <p id="id-desc-backup">A forgotten passphrase can’t be recovered.</p>
+    <label for="id-pass">Passphrase (at least 12 characters)</label>
+    <input id="id-pass" type="password" autocomplete="off" spellcheck="false">
     <label for="id-pass2">Confirm passphrase</label>
     <input id="id-pass2" type="password" autocomplete="off" spellcheck="false">
-    <div class="actions">
-      <button type="button" class="btn-ghost id-cancel">Cancel</button>
-      <button type="button" class="btn-primary" id="id-save">Save backup…</button>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost id-cancel">Cancel</button>
+      <button type="button" class="btn btn-accent" id="id-save">Save backup…</button>
     </div>
   </div>
   <div data-step="choose" hidden>
-    <p id="id-desc-choose">Restores your Noise ID only. No server accounts or chat history are in the file; sign in to each server as usual.</p>
-    <div class="actions">
-      <button type="button" class="btn-ghost id-cancel">Cancel</button>
-      <button type="button" class="btn-primary" id="id-choose">Choose file…</button>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost id-cancel">Cancel</button>
+      <button type="button" class="btn btn-accent" id="id-choose">Choose file…</button>
     </div>
   </div>
   <div data-step="unlock" hidden>
-    <p id="id-desc-unlock">Enter the passphrase you chose when you saved this backup.</p>
-    <div class="id-file"><span id="id-file"></span><button type="button" class="btn-ghost" id="id-rechoose">Choose another</button></div>
+    <div class="id-file"><span id="id-file"></span><button type="button" class="btn ghost" id="id-rechoose">Choose another…</button></div>
     <label for="id-rpass">Passphrase</label>
     <input id="id-rpass" type="password" autocomplete="off" spellcheck="false">
-    <div class="actions">
-      <button type="button" class="btn-ghost id-cancel">Cancel</button>
-      <button type="button" class="btn-primary" id="id-unlock">Restore</button>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost id-cancel">Cancel</button>
+      <button type="button" class="btn btn-accent" id="id-unlock">Restore</button>
     </div>
   </div>
   <div data-step="replace" hidden>
-    <p id="id-desc-replace">Replacing the current Noise ID removes it from this PC. You can only get it back from a backup. Servers where you linked it will ask you to confirm the change.</p>
+    <p id="id-desc-replace">Restoring replaces your current Noise ID. You’ll need a backup to get it back.</p>
     <dl class="id-compare">
       <dt>On this PC</dt><dd class="id-print" id="id-current"></dd>
       <dt>In the backup</dt><dd class="id-print" id="id-incoming"></dd>
     </dl>
-    <div class="actions">
-      <button type="button" class="btn-ghost id-cancel" id="id-keep">Keep current ID</button>
-      <button type="button" class="btn-destructive" id="id-replace">Replace ID</button>
+    <div class="dialog-actions">
+      <button type="button" class="btn ghost id-cancel" id="id-keep">Keep current ID</button>
+      <button type="button" class="is-danger" id="id-replace">Replace ID</button>
     </div>
   </div>
   <div id="id-error" class="error" role="alert"></div>
@@ -265,7 +195,6 @@
   const errEl = document.getElementById('error');
   const verEl = document.getElementById('version');
   const updBtn = document.getElementById('check-update');
-  const backBtn = document.getElementById('back');
   const noticesEl = document.getElementById('notices');
   const updNote = document.getElementById('update-note');
   const originOf = (url) => { try { return new URL(url).origin; } catch { return url; } };
@@ -286,10 +215,10 @@
   const idErr = $('id-error');
   const pass1 = $('id-pass'), pass2 = $('id-pass2'), rpass = $('id-rpass');
   const idSupported = Boolean(desktop && desktop.backupNoiseId && desktop.chooseNoiseIdBackup && desktop.restoreNoiseId);
-  const ID_TITLES = { backup: 'Back up your Noise ID', choose: 'Restore from a backup file', unlock: 'Restore from a backup file', replace: 'Replace the Noise ID on this PC?' };
+  const ID_TITLES = { backup: 'Back up your Noise ID', choose: 'Restore your Noise ID', unlock: 'Restore your Noise ID', replace: 'Replace the Noise ID on this PC?' };
   const ID_FOCUS = { backup: pass1, choose: $('id-choose'), unlock: rpass, replace: $('id-keep') };
   const ID_REPLACE_DESC = $('id-desc-replace').textContent;
-  const ID_REPLACE_DAMAGED_DESC = 'The current Noise ID file on this PC is damaged. A copy of the damaged file will be kept before installing this backup. Servers where you linked your ID will ask you to confirm the change.';
+  const ID_REPLACE_DAMAGED_DESC = 'Restoring replaces your damaged Noise ID. A copy of the damaged file will be kept.';
   const BAD_FILE = 'That file is not a Noise ID backup, or it is damaged.';
   let idStep = null, idToken = null, idOpener = null, idBusy = false;
 
@@ -306,7 +235,7 @@
       : damaged
         ? 'Noise ID on this PC is damaged. Restore from a backup file to replace it.'
         : unreadable
-          ? 'Could not read the Noise ID on this PC.'
+          ? 'Couldn’t read the Noise ID on this PC.'
           : id && id.fingerprint ? 'On this PC: ' : '';
     if (!none && !damaged && !unreadable && id && id.fingerprint) {
       const print = document.createElement('span');
@@ -317,7 +246,7 @@
   }
   function showIdError(msg) {
     idErr.textContent = msg || '';
-    idErr.classList.toggle('show', Boolean(msg));
+    if (msg) idErr.scrollIntoView({ block: 'nearest' });
   }
   function invalid(field, msg) {
     field.setAttribute('aria-invalid', 'true');
@@ -329,10 +258,11 @@
     idStep = step;
     for (const el of idDialog.querySelectorAll('[data-step]')) el.hidden = el.dataset.step !== step;
     $('id-title').textContent = ID_TITLES[step];
-    idDialog.setAttribute('aria-describedby', 'id-desc-' + step);
+    if ($('id-desc-' + step)) idDialog.setAttribute('aria-describedby', 'id-desc-' + step);
+    else idDialog.removeAttribute('aria-describedby');
     showIdError('');
     // Errors sit just above the step's buttons.
-    idDialog.querySelector('[data-step="' + step + '"] > .actions').before(idErr);
+    idDialog.querySelector('[data-step="' + step + '"] > .dialog-actions').before(idErr);
     ID_FOCUS[step].focus();
   }
   function openId(step, opener) {
@@ -406,7 +336,13 @@
     }
   }
   idBackupBtn.onclick = () => openId('backup', idBackupBtn);
-  idRestoreBtn.onclick = () => openId('choose', idRestoreBtn);
+  idRestoreBtn.onclick = () => {
+    if (idDialog.open || removal.open) return;
+    openId('choose', idRestoreBtn);
+    // Keep the chooser for an invalid/expired file, but start the native
+    // picker on the Restore gesture itself.
+    choose();
+  };
   // Native file dialogs need the click itself: validate first, then call
   // the app before anything awaits.
   $('id-save').onclick = () => {
@@ -419,14 +355,14 @@
       if (status === 'cancelled') return;
       if (status === 'no-id') return showIdError('There is no Noise ID on this PC to back up.');
       if (status === 'weak-passphrase') return invalid(pass1, 'Use at least ' + (res.minLength || ID_MIN) + ' characters.');
-      throw new Error('The backup was not saved. Try again.');
+      throw new Error('Couldn’t save the backup. Try again.');
     });
   };
   const choose = () => idRun(() => desktop.chooseNoiseIdBackup(), (res) => {
     const status = res.status;
     if (status === 'cancelled') return;
     if (status === 'invalid-file') return showIdError(BAD_FILE);
-    if (status !== 'chosen' || !res.token) throw new Error('Could not open that file. Try again.');
+    if (status !== 'chosen' || !res.token) throw new Error('Couldn’t open that file. Try again.');
     dropToken();
     idToken = res.token;
     $('id-file').textContent = res.fileName || 'Backup file';
@@ -465,21 +401,23 @@
         setStep('choose');
         return showIdError(status === 'expired' ? 'Choose the backup file again.' : BAD_FILE);
       }
-      throw new Error('Your Noise ID was not restored. Try again.');
+      throw new Error('Couldn’t restore your Noise ID. Try again.');
     });
   };
   $('id-unlock').onclick = () => restore(false);
   $('id-replace').onclick = () => restore(true);
   // Enter in a passphrase field continues the step (there is no form, so
   // the browser has no submission to offer to save).
-  pass1.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); pass2.value ? $('id-save').click() : pass2.focus(); } });
-  pass2.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('id-save').click(); } });
-  rpass.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('id-unlock').click(); } });
+  pass1.addEventListener('keydown', (e) => { if (!e.isComposing && e.key === 'Enter') { e.preventDefault(); pass2.value ? $('id-save').click() : pass2.focus(); } });
+  pass2.addEventListener('keydown', (e) => { if (!e.isComposing && e.key === 'Enter') { e.preventDefault(); $('id-save').click(); } });
+  rpass.addEventListener('keydown', (e) => { if (!e.isComposing && e.key === 'Enter') { e.preventDefault(); $('id-unlock').click(); } });
 
   function askRemoval(server) {
     if (removing || removal.open || idDialog.open) return;
+    pendingRemoval = server.url;
     document.getElementById('remove-title').textContent = 'Remove ' + (server.name || server.url) + '?';
     document.getElementById('remove-confirm').onclick = async () => {
+      if (!removal.open || removing) return;
       removal.close();
       removing = true;
       showError('');
@@ -489,7 +427,6 @@
         input.focus();
       } catch (err) {
         showError(String(err.message || err));
-        errEl.scrollIntoView({ block: 'nearest' });
       } finally {
         removing = false;
       }
@@ -500,14 +437,14 @@
 
   function showError(msg) {
     errEl.textContent = msg || '';
-    errEl.classList.toggle('show', Boolean(msg));
+    if (msg) errEl.scrollIntoView({ block: 'nearest' });
   }
 
   // A notice: a title, a detail line and buttons ([label, action]).
   // renderNotices collects them and keeps each one already shown (same
   // title and buttons) in place, so a refresh neither moves focus off its
   // buttons nor announces it again.
-  let noticeSpecs = [];
+  let noticeSpecs = [], lastWarning;
   function notice(title, detail, actions) {
     noticeSpecs.push({ title, detail, actions });
   }
@@ -527,7 +464,7 @@
       spec.actions.forEach(([label, , primary], i) => {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = primary ? 'btn-primary' : 'btn-ghost';
+        btn.className = primary ? 'btn btn-accent' : 'btn ghost';
         btn.textContent = label;
         // aria-disabled, not disabled: a disabled button would drop focus.
         btn.onclick = async () => {
@@ -542,7 +479,7 @@
     }
     return box;
   }
-  function showNotices(specs) {
+  function showNotices(noticesEl, specs) {
     const focused = noticesEl.contains(document.activeElement) ? document.activeElement : null;
     const kept = new Map();
     for (const el of noticesEl.children) kept.set(el.dataset.key, el);
@@ -586,13 +523,18 @@
     for (const p of state.loadProblems || []) {
       const when = p.retrying ? 'Retrying now…'
         : p.retryIn != null ? 'Retrying automatically in ' + p.retryIn + ' s.'
-        : p.automatic ? 'Automatic retries stopped; choose Retry now.' : 'Choose Retry now once the server is fixed.';
-      notice('Could not open ' + (p.name || p.url), [p.message, when].filter(Boolean).join(' '), [
-        ['Retry now', () => desktop.invoke('retryServer', { url: p.url }).then(refresh), true],
+        : p.automatic ? 'Automatic retries stopped.' : 'Try again when the server is back online.';
+      notice('Couldn’t open ' + (p.name || p.url), [p.message, when].filter(Boolean).join(' '), [
+        ['Retry', () => desktop.invoke('retryServer', { url: p.url }).then(refresh), true],
       ]);
     }
+    showNotices(noticesEl, noticeSpecs);
+    noticeSpecs = [];
     renderIdRecords(state);
-    showNotices(noticeSpecs);
+    showNotices($('id-notices'), noticeSpecs);
+    const warning = JSON.stringify([state.noiseId?.damaged, state.noiseId?.unreadable, noticeSpecs]);
+    if (warning !== lastWarning && (state.noiseId?.damaged || state.noiseId?.unreadable || noticeSpecs.length)) idSection.open = true;
+    lastWarning = warning;
   }
 
   // Records the app keeps for your Noise ID on this PC (W115): which saved
@@ -602,9 +544,9 @@
   const ID_FOLDER = '%LOCALAPPDATA%\\Noise\\identity';
   const ID_RECORDS = { serverLinks: 'server links', routeHistory: 'home conversation history' };
   const ID_RECOVERED = {
-    serverLinks: 'Your Noise ID server links could not be read, so Noise restored them from their protected copy.',
-    routeHistory: 'Your Noise ID home conversation history could not be read, so Noise restored it from its protected copy.',
-    serverLinksRebuilt: 'Your Noise ID server links could not be read, so Noise rebuilt them from your saved servers.',
+    serverLinks: 'Noise restored your Noise ID server links from a protected copy.',
+    routeHistory: 'Noise restored your Noise ID home conversation history from a protected copy.',
+    serverLinksRebuilt: 'Noise rebuilt your Noise ID links from your saved servers.',
   };
   let idRecovered = [];
   const listNames = (names) => names.length < 2 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names.at(-1);
@@ -627,14 +569,14 @@
     }
     const conflicts = rec.conflicts || [];
     if (rec.serverLinks === 'damaged') {
-      notice('Noise ID signing paused', 'Noise could not read which address holds each Noise ID link on this PC, so it will not link servers or sign home conversations. '
+      notice('Noise ID signing paused', 'Noise couldn’t read which address holds each Noise ID link on this PC, so it will not link servers or sign home conversations. '
         + (conflicts.length
           ? 'Remove the extra address for each server listed below, and Noise rebuilds the links from your saved servers.'
           : 'Fix any other problem shown here, and Noise rebuilds the links from your saved servers. If this stays, restore pin_owners.bin in ' + ID_FOLDER + ' from a backup of this Windows profile.')
         + ' Your ID and sign-ins are not affected.', []);
     }
     if (rec.routeHistory === 'damaged') {
-      notice('Home conversations paused', 'Noise could not read your Noise ID home conversation history and has no safe copy, so it will not sign home conversation changes: it could repeat an earlier one. Restore route_epochs.bin in '
+      notice('Home conversations paused', 'Noise couldn’t read your Noise ID home conversation history and has no safe copy, so it will not sign home conversation changes: it could repeat an earlier one. Restore route_epochs.bin in '
         + ID_FOLDER + ' from a backup of this Windows profile, then restart Noise. Noise has not changed the file. Links and sign-ins still work.', []);
     }
     for (const c of conflicts) {
@@ -653,82 +595,145 @@
     }
   }
 
-  async function refresh() {
-    if (!desktop) return;
-    const state = await desktop.getState();
-    verEl.textContent = 'Noise v' + (state.version || '');
-    renderNotices(state);
-    renderNoiseId(state);
-    const failed = new Set((state.loadProblems || []).map((p) => originOf(p.url)));
-    listEl.textContent = '';
-    const servers = state.servers || [];
-    // Servers open in Noise stay online while this page is shown; Back
-    // returns to the one shown last.
-    const open = new Map((state.openServers || []).map((s) => [originOf(s.url), s]));
-    const last = (state.openServers || []).at(-1);
-    const lastSaved = last && servers.find((s) => originOf(s.url) === originOf(last.url));
-    back = last ? last.url : null;
-    backBtn.hidden = !last;
-    backBtn.textContent = last ? '← Back to ' + ((lastSaved && lastSaved.name) || new URL(last.url).host) : '';
-    if (!servers.length) {
-      const empty = document.createElement('div');
-      empty.className = 'empty';
-      empty.textContent = 'No saved servers yet. Enter a Noise server address or invite link above.';
-      listEl.appendChild(empty);
-      return;
-    }
-    for (const s of servers) {
-      const row = document.createElement('div');
-      row.className = 'server-row';
-      const main = document.createElement('div');
-      main.className = 'server-main';
-      const name = document.createElement('div');
-      name.className = 'server-name';
-      name.textContent = s.name || s.url;
-      const url = document.createElement('div');
-      url.className = 'server-url';
-      url.textContent = s.url;
-      const now = open.get(originOf(s.url));
-      if (now) {
-        const tag = document.createElement('span');
-        tag.className = 'server-state';
-        const down = failed.has(originOf(s.url));
-        tag.className = down ? 'server-state failed' : 'server-state';
-        tag.textContent = down ? ' · Could not open' : now.sharing ? ' · Sharing screen' : now.voice ? ' · In voice' : ' · Online';
-        url.append(tag);
-      }
-      main.append(name, url);
-      main.onclick = async () => {
-        showError('');
-        try { await desktop.openServer(s.url, s.name); }
-        catch (e) { showError(String(e.message || e)); }
-      };
-      const openBtn = document.createElement('button');
-      openBtn.type = 'button';
-      openBtn.className = 'btn-ghost';
-      openBtn.textContent = 'Open';
-      openBtn.onclick = main.onclick;
-      const rmBtn = document.createElement('button');
-      rmBtn.type = 'button';
-      rmBtn.className = 'btn-danger';
-      rmBtn.title = 'Remove server';
-      rmBtn.setAttribute('aria-label', 'Remove ' + (s.name || s.url));
-      rmBtn.textContent = '✕';
-      rmBtn.onclick = () => askRemoval(s);
-      row.append(main, openBtn, rmBtn);
-      listEl.appendChild(row);
-    }
+  const menu = $('row-menu'), item = $('remove-item');
+  let trigger, pendingRemoval;
+  function closeMenu(focus = true) {
+    if (!trigger) return;
+    menu.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    if (focus) trigger.focus({ preventScroll:true });
+    trigger = null;
+  }
+  function positionMenu() {
+    if (!trigger) return;
+    const r = trigger.getBoundingClientRect(), box = listEl.getBoundingClientRect();
+    if (r.bottom < Math.max(0, box.top) || r.top > Math.min(innerHeight, box.bottom)) return closeMenu();
+    const gap = 8, max = innerHeight - menu.offsetHeight - gap;
+    menu.style.left = Math.max(gap, Math.min(innerWidth - gap, r.right) - menu.offsetWidth) + 'px';
+    menu.style.top = Math.max(gap, Math.min(max, r.bottom < max ? r.bottom : r.top - menu.offsetHeight)) + 'px';
+  }
+  function toggleMenu(button) {
+    if (button === trigger) return closeMenu();
+    closeMenu(false);
+    trigger = button;
+    trigger.setAttribute('aria-expanded', 'true');
+    const { name, url } = button.parentElement.server;
+    item.setAttribute('aria-label', 'Remove… ' + (name || new URL(url).host));
+    menu.hidden = false;
+    positionMenu();
+    item.focus({ preventScroll:true });
+  }
+  item.onclick = () => {
+    const server = trigger?.parentElement.server;
+    closeMenu();
+    if (server) askRemoval(server);
+  };
+  addEventListener('resize', positionMenu);
+  document.addEventListener('scroll', positionMenu, true);
+  for (const event of ['pointerdown', 'focusin']) document.addEventListener(event, e => {
+    if (trigger && !trigger.contains(e.target) && !menu.contains(e.target)) closeMenu(false);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.isComposing || e.defaultPrevented || removal.open || idDialog.open) return;
+    if (trigger && e.key === 'Tab') return closeMenu();
+    if (e.key !== 'Escape' || e.repeat) return;
+    if (trigger) closeMenu();
+    else if (back) desktop.openServer(back).catch(err => showError(String(err.message || err)));
+  });
+
+  function makeRow() {
+    const row = $('row').content.firstElementChild.cloneNode(true);
+    const main = row.querySelector('.server-main'), more = row.querySelector('.icon-button');
+    main.onclick = async () => {
+      showError('');
+      try { await desktop.openServer(row.server.url, row.server.name); }
+      catch (err) { showError(String(err.message || err)); }
+    };
+    more.onclick = () => toggleMenu(more);
+    more.onkeydown = e => { if (e.key === 'ArrowDown') { e.preventDefault(); toggleMenu(more); } };
+    return row;
   }
 
-  const goBack = async () => {
-    if (!back) return;
-    try { await desktop.openServer(back); } catch (err) { showError(String(err.message || err)); }
-  };
-  backBtn.addEventListener('click', goBack);
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !e.defaultPrevented && !e.repeat && !removal.open && !idDialog.open) goBack();
-  });
+  function updateRow(row, server, now, problem) {
+    row.server = server;
+    const main = row.querySelector('.server-main'), more = row.querySelector('.icon-button');
+    const address = new URL(server.url).host;
+    const name = server.name || address;
+    const count = (now?.dms || 0) + (now?.mentions || 0);
+    const status = problem ? (problem.retrying ? 'Retrying…' : 'Couldn’t open')
+      : now?.sharing ? 'Sharing screen' : now?.voice ? 'In call' : '';
+    const words = name.trim().split(/\s+/);
+    row.querySelector('.initials').textContent = (words.length > 1
+      ? words.slice(0, 2).map(w => [...w][0]).join('') : [...name].slice(0, 2).join('')).toUpperCase();
+    row.querySelector('.server-name').textContent = name;
+    const url = row.querySelector('.server-url');
+    url.textContent = address;
+    url.hidden = name === address;
+    const tag = row.querySelector('.server-state');
+    tag.hidden = !status;
+    tag.classList.toggle('failed', !!problem);
+    tag.textContent = status;
+    if (!problem && status) {
+      const icon = more.firstElementChild.cloneNode(true);
+      icon.firstElementChild.setAttribute('href', now.sharing ? '#i-monitor' : '#i-vol');
+      tag.prepend(icon);
+    }
+    const badge = row.querySelector('.badge');
+    badge.hidden = !count;
+    badge.textContent = count > 99 ? '99+' : String(count);
+    main.classList.toggle('unread', !!count);
+    if (now && now.url === back) main.setAttribute('aria-current', 'true');
+    else main.removeAttribute('aria-current');
+    main.title = [name, server.url, status || (now && 'Online'), count && count + ' unread'].filter(Boolean).join(' · ');
+    main.setAttribute('aria-label', 'Open ' + main.title);
+    more.title = 'More for ' + name;
+    more.setAttribute('aria-label', more.title);
+  }
+
+  let first = true, request = 0;
+  async function refresh() {
+    if (!desktop) return;
+    const ticket = ++request;
+    const state = await desktop.getState();
+    if (ticket !== request) return;
+    verEl.textContent = 'Noise ' + (state.version || '');
+    renderNoiseId(state);
+    renderNotices(state);
+    const failed = new Map((state.loadProblems || []).map(p => [originOf(p.url), p]));
+    const servers = state.servers || [];
+    const open = new Map((state.openServers || []).map(s => [originOf(s.url), s]));
+    back = state.openServers?.at(-1)?.url;
+    // Keep focus, scroll and an open menu across unread and call updates.
+    const rows = new Map([...listEl.children].map(row => [row.server.url, row]));
+    const focused = document.activeElement;
+    let before = listEl.firstChild;
+    for (const server of servers) {
+      const row = rows.get(server.url) || makeRow();
+      rows.delete(server.url);
+      const origin = originOf(server.url);
+      updateRow(row, server, open.get(origin), failed.get(origin));
+      if (row !== before) listEl.insertBefore(row, before);
+      before = row.nextSibling;
+    }
+    for (const row of rows.values()) row.remove();
+    if (trigger && !trigger.isConnected) closeMenu(false);
+    if (removal.open && !servers.some(s => s.url === pendingRemoval)) removal.close();
+    if ((!servers.length && first && focused === document.body) || !focused.isConnected || (focused === item && !trigger)) input.focus();
+    else if (listEl.contains(focused) && focused !== document.activeElement) focused.focus({ preventScroll:true });
+    first = false;
+    positionMenu();
+  }
   window.addEventListener('noise-desktop-servers', () => { refresh().catch(() => {}); });
+  // Prefill an unsaved server address or invite handed off from a second
+  // launch without auto-connecting (C19: user still confirms via Open).
+  window.addEventListener('noise-desktop-prefill', (e) => {
+    const url = e.detail && typeof e.detail.url === 'string' ? e.detail.url : '';
+    if (!url) return;
+    showError('');
+    input.value = url;
+    input.focus();
+    input.select();
+  });
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();

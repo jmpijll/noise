@@ -351,7 +351,7 @@ fn compose_steps_pin_the_running_image_and_recover_without_pulling() {
     assert_eq!(steps.stop, format!("{dc} stop 'server'"));
     assert_eq!(
         steps.backup,
-        format!("docker run --rm --volumes-from \"$({dc} ps -aq 'server')\" -v \"$PWD:/backup\" busybox tar czf '/backup/noise-data-1.4.4.tgz' -C '/data' --exclude 'identity/host.lock' --exclude 'identity/admin.port' --exclude 'identity/launcher.lock' --exclude 'identity/host.log' --exclude 'identity/.pre-restore-*' --exclude 'identity/.restore-*' --exclude 'identity/.health-probe*' --exclude 'identity/client/.restore-write-probe-*' 'identity'")
+        format!("docker run --rm --volumes-from \"$({dc} ps -aq 'server')\" -v \"$PWD:/backup\" busybox tar czf '/backup/noise-data-1.4.4.tgz' -C '/data' --exclude 'identity/.noise-new' --exclude 'identity/.noise-unclaimed' --exclude 'identity/host.lock' --exclude 'identity/admin.port' --exclude 'identity/launcher.lock' --exclude 'identity/host.log' --exclude 'identity/.pre-restore-*' --exclude 'identity/.restore-*' --exclude 'identity/.health-probe*' --exclude 'identity/client/.restore-write-probe-*' 'identity'")
     );
     assert_eq!(steps.set_image, "Set NOISE_IMAGE=ghcr.io/jmpijll/noise:1.4.5 in ../host.env.");
     assert_eq!(steps.update, format!("{dc} up -d --pull always 'server'"));
@@ -375,6 +375,8 @@ fn steps_without_an_env_file_or_a_deployment() {
     let dep = health::parse_deployment(Some("compose:server"));
     let steps = health::render_steps(&dep, None, "1.4.4", Some("1.4.5"), Path::new("/data/identity"));
     assert_eq!(steps.update, "docker compose up -d --pull always 'server'");
+    assert!(steps.recovery.contains("docker compose stop 'server'"));
+    assert!(!steps.recovery.contains("--env-file"));
     assert_eq!(steps.set_image, "Set NOISE_IMAGE=<the 1.4.5 image> in .env next to compose.yaml.");
     let generic = health::render_steps(&Deployment::Unknown { invalid: false }, None, "1.4.4", None, Path::new("/data/identity"));
     assert!(generic.generic && generic.template);
@@ -387,12 +389,12 @@ fn steps_without_an_env_file_or_a_deployment() {
     assert_eq!(docker.stop, "docker stop 'noise-dev'");
     assert_eq!(docker.update, "docker rm 'noise-dev' && docker run -d --name 'noise-dev' <the options it was started with> <the new image>");
     assert!(docker.backup.contains("-v 'noise-dev-state:/data'") && !docker.backup.contains("--volumes-from"));
-    assert!(docker.backup.ends_with("-C '/data' --exclude 'identity/host.lock' --exclude 'identity/admin.port' --exclude 'identity/launcher.lock' --exclude 'identity/host.log' --exclude 'identity/.pre-restore-*' --exclude 'identity/.restore-*' --exclude 'identity/.health-probe*' --exclude 'identity/client/.restore-write-probe-*' 'identity'"));
+    assert!(docker.backup.ends_with("-C '/data' --exclude 'identity/.noise-new' --exclude 'identity/.noise-unclaimed' --exclude 'identity/host.lock' --exclude 'identity/admin.port' --exclude 'identity/launcher.lock' --exclude 'identity/host.log' --exclude 'identity/.pre-restore-*' --exclude 'identity/.restore-*' --exclude 'identity/.health-probe*' --exclude 'identity/client/.restore-write-probe-*' 'identity'"));
     assert!(docker.recovery.contains("data_volume='noise-dev-state'") && !docker.recovery.contains("--volumes-from"));
     // A state directory that is not a container path gets a placeholder,
     // never a silent /data/identity.
     let native = health::render_steps(&Deployment::Docker { container: Some("noise-dev".into()), volume: None }, None, "1.4.4", None, Path::new("C:/state"));
-    assert!(native.state_placeholder && !native.generic && native.backup.ends_with("-C '<its parent folder>' --exclude '<its name>/host.lock' --exclude '<its name>/admin.port' --exclude '<its name>/launcher.lock' --exclude '<its name>/host.log' --exclude '<its name>/.pre-restore-*' --exclude '<its name>/.restore-*' --exclude '<its name>/.health-probe*' --exclude '<its name>/client/.restore-write-probe-*' '<its name>'"));
+    assert!(native.state_placeholder && !native.generic && native.backup.ends_with("-C '<its parent folder>' --exclude '<its name>/.noise-new' --exclude '<its name>/.noise-unclaimed' --exclude '<its name>/host.lock' --exclude '<its name>/admin.port' --exclude '<its name>/launcher.lock' --exclude '<its name>/host.log' --exclude '<its name>/.pre-restore-*' --exclude '<its name>/.restore-*' --exclude '<its name>/.health-probe*' --exclude '<its name>/client/.restore-write-probe-*' '<its name>'"));
 }
 
 #[test]

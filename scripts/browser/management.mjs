@@ -51,9 +51,31 @@ const drag = (b, from, to, below = false) => b.evaluate(`(() => {
 })()`);
 const setValue = (b, sel, v) => b.evaluate(`(() => { const el = ${q(sel)}; if (!el) throw Error('missing ' + ${JSON.stringify(sel)}); el.value = ${JSON.stringify(v)}; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); })()`);
 const dialogOpen = (b) => b.evaluate("!!document.querySelector('#mgmt-dialog')?.open");
-const dialogAction = async (b, key) => { await waitFor(b, 'dialog ' + key, `!!${q('#mgmt-dialog[open] button[data-action="' + key + '"]:not(:disabled)')}`); await click(b, '#mgmt-dialog[open] button[data-action="' + key + '"]'); };
+// Clicks a dialog action and, unless the dialog is meant to stay (`stays`),
+// waits for it to close. The host can show the result before the action is
+// done, and every dialog shares one element: a late close would shut the next.
+const dialogAction = async (b, key, { stays = false } = {}) => {
+  await waitFor(b, 'dialog ' + key, `!!${q('#mgmt-dialog[open] button[data-action="' + key + '"]:not(:disabled)')}`);
+  await click(b, '#mgmt-dialog[open] button[data-action="' + key + '"]');
+  if (stays) return;
+  try { await waitFor(b, 'dialog closed after ' + key, "!document.querySelector('#mgmt-dialog')?.open"); }
+  catch (e) { throw Error(e.message + ' ' + await b.evaluate("document.querySelector('#mgmt-error')?.textContent || ''")); }
+};
 const menuItem = async (b, key, menu = '#context-menu') => { await waitFor(b, 'menu item ' + key, `!!${q(menu + ' [data-key="' + key + '"]')}`); await click(b, menu + ' [data-key="' + key + '"]'); };
 const menuKeys = (b, menu = '#context-menu') => b.evaluate(`[...document.querySelectorAll('${menu} [data-key]')].map((x) => x.dataset.key + (x.getAttribute('aria-disabled') === 'true' ? '!' : ''))`);
+// Where the actions are (W207, W210, W217): a channel's name, topic, icon and
+// permissions sit in Edit channel, its moves under Move; a section's moves under
+// Move; a person's permission-checked actions under Moderate.
+const openChannelPermissions = async (b, row) => {
+  await contextMenu(b, row);
+  await menuItem(b, 'edit', '#notify-menu');
+  await dialogAction(b, 'permissions', { stays: true });
+  await waitFor(b, 'overrides dialog', "!!document.querySelector('#mgmt-dialog[open] [data-ctl=\"ovr:private\"]')");
+};
+const submenu = async (b, parent, menu, label) => {
+  await menuItem(b, parent, menu);
+  await waitFor(b, label + ' submenu', `document.querySelector('#context-menu').matches(':popover-open') && document.querySelector('#context-menu').getAttribute('aria-label') === ${JSON.stringify(label)}`);
+};
 const closeMenus = (b) => b.evaluate("for (const id of ['context-menu', 'notify-menu']) { try { const m = document.getElementById(id); if (m.matches(':popover-open')) m.hidePopover(); } catch {} } void 0");
 
 // A member's right-click menu in the member list, for that member (never a
@@ -71,6 +93,17 @@ async function memberMenu(b, key) {
   catch (e) { throw Error(e.message + ' ' + JSON.stringify(await b.evaluate(`({ row: !!${q(row)}, people: document.querySelector('#people')?.checkVisibility(), names: [...document.querySelectorAll('#people [data-ctl$=":row"]')].map((x) => x.textContent.trim().slice(0, 20) + (x.checkVisibility() ? '' : '(hidden)')), channel: document.querySelector('#channel-name')?.textContent, removed: !document.querySelector('#removed-screen').hidden })`))); }
   await contextMenu(b, row);
   await waitFor(b, name + '’s menu', `document.querySelector('#context-menu').matches(':popover-open') && document.querySelector('#context-menu').getAttribute('aria-label') === ${JSON.stringify(name)}`);
+}
+// Moderation entries for a member: their menu, then Moderate.
+async function moderate(b, key) {
+  await memberMenu(b, key);
+  const name = { jamie: 'Jamie', theo: 'Theo', rik: 'Rik', sanne: 'Sanne', mara: 'Mara', jules: 'Jules' }[key];
+  await submenu(b, 'moderate', '#context-menu', 'Moderate ' + name);
+}
+// The one entry toggles, so it must name what it will do before it is pressed.
+async function serverMuteEntry(b, label) {
+  await waitFor(b, 'menu offers ' + label, `document.querySelector('#context-menu [data-key=server-mute]')?.textContent.trim() === ${JSON.stringify(label)}`);
+  await menuItem(b, 'server-mute');
 }
 const results = [];
 const check = (name, ok, detail = '') => { results.push([name, ok]); console.log((ok ? 'ok   ' : 'FAIL ') + name + (ok ? '' : ' ' + detail)); };
@@ -125,7 +158,10 @@ const openSettings = async (b, page) => {
     await click(b, '#open-settings');
     await waitFor(b, 'settings open', `${q('#settings-editor')}.open`);
   }
+  const group = ['access','bans'].includes(page) && page;
+  if (group) page = 'members';
   await click(b, `.settings-pages [data-page=${page}]`);
+  if (group && !await b.evaluate(q('#people-' + group) + '.open')) await click(b, '#people-' + group + ' > summary');
   await waitFor(b, page + ' page', `!${q('[data-settings=' + page + ']')}.hidden`);
 };
 const closeSettings = async (b) => {
@@ -156,17 +192,28 @@ try {
     const r = await T.evaluate("({ add: document.querySelectorAll('.sec-add').length, foot: !!document.querySelector('.channels-create-section'), drag: document.querySelectorAll('#channels [draggable=true]').length })");
     return (r.add === 0 && !r.foot && r.drag === 0) || r;
   });
+  // With two or more sections Create section lives on their headings; the foot
+  // button is checked at the end, with one section left (W217).
+  const headingKeys = async (b) => {
+    await closeMenus(b);
+    await contextMenu(b, '#channels [data-section-id], #channels .sec-toggle');
+    await wait(200);
+    const keys = await b.evaluate("document.querySelector('#context-menu').matches(':popover-open') ? [...document.querySelectorAll('#context-menu [data-key]')].map((x) => x.dataset.key) : []");
+    await closeMenus(b);
+    return keys;
+  };
   await step('the owner gets section +, Create section and draggable rows', async () => {
-    const r = await J.evaluate("({ add: document.querySelectorAll('.sec-add').length, foot: !!document.querySelector('.channels-create-section'), drag: document.querySelectorAll('#channels [draggable=true]').length, label: document.querySelector('.sec-add')?.getAttribute('aria-label') })");
-    return (r.add >= 2 && r.foot && r.drag > 4 && /^Create channel in /.test(r.label)) || r;
+    const r = await J.evaluate("({ add: document.querySelectorAll('.sec-add').length, foot: !!document.querySelector('.channels-create-section'), sections: document.querySelectorAll('#channels [data-section-id]').length, drag: document.querySelectorAll('#channels [draggable=true]').length, label: document.querySelector('.sec-add')?.getAttribute('aria-label') })");
+    const owner = await headingKeys(J), member = await headingKeys(T);
+    return (r.add >= 2 && r.sections >= 2 && !r.foot && owner.includes('create-section') && !member.includes('create-section') && r.drag > 4 && /^Create channel in /.test(r.label)) || { r, owner, member };
   });
   await shot(J, 'channels');
-  await step('Theo has no Roles or Bans pages; the owner has both', async () => {
+  await step('Theo has no Roles or Bans groups; the owner has both', async () => {
     await openSettings(T, 'media');
-    const t = await T.evaluate("['access', 'bans'].map((p) => document.querySelector('.settings-pages [data-page=' + p + ']')?.checkVisibility() ?? false)");
+    const t = await T.evaluate("['access', 'bans'].map((p) => document.querySelector('#people-' + p)?.checkVisibility() ?? false)");
     await closeSettings(T);
     await openSettings(J, 'access');
-    const j = await J.evaluate("['access', 'bans'].map((p) => document.querySelector('.settings-pages [data-page=' + p + ']')?.checkVisibility() ?? false)");
+    const j = await J.evaluate("['access', 'bans'].map((p) => document.querySelector('#people-' + p)?.checkVisibility() ?? false)");
     return (!t[0] && !t[1] && j[0] && j[1]) || { t, j };
   });
 
@@ -343,11 +390,9 @@ try {
   const lfg = h.channels.lfg;
   const lounge = h.channels.lounge;
   await step('Permissions on #lfg: Private channel hides it from Theo live', async () => {
-    await contextMenu(J, channelRow(lfg));
-    await menuItem(J, 'permissions', '#notify-menu');
-    await waitFor(J, 'overrides dialog', "!!document.querySelector('#mgmt-dialog[open] [data-ctl=\"ovr:private\"]')");
+    await openChannelPermissions(J, channelRow(lfg));
     await shots(J, 'channel-permissions', async () => {
-      if (!(await dialogOpen(J))) { await contextMenu(J, channelRow(lfg)); await menuItem(J, 'permissions', '#notify-menu'); }
+      if (!(await dialogOpen(J))) await openChannelPermissions(J, channelRow(lfg));
     });
     await J.evaluate("document.querySelector('[data-ctl=\"ovr:private\"]').click()");
     await waitFor(T, '#lfg gone for Theo', `!${q(channelRow(lfg))}`, 15000);
@@ -373,8 +418,9 @@ try {
 
   // ------------------------------------------------------------ channels and sections
   let events = null;
-  await step('Create section from the foot of the list', async () => {
-    await click(J, '.channels-create-section');
+  await step('Create section from a section heading’s menu', async () => {
+    await contextMenu(J, '#channels [data-section-id]');
+    await menuItem(J, 'create-section');
     await waitFor(J, 'section dialog', "!!document.querySelector('#mgmt-dialog[open] input')");
     await setValue(J, '#mgmt-dialog[open] input', 'Events');
     await dialogAction(J, 'create-section');
@@ -397,12 +443,22 @@ try {
   await step('channel menu: Rename', async () => {
     await contextMenu(J, channelRow(night.channel_id));
     const keys = await menuKeys(J, '#notify-menu');
-    for (const k of ['rename', 'topic', 'icon', 'move-section', 'move-up', 'move-down', 'permissions', 'delete']) if (!keys.some((x) => x.startsWith(k))) return keys;
+    for (const k of ['edit', 'move', 'delete']) if (!keys.includes(k)) return { keys };
     await shots(J, 'channel-menu', async () => { if (!(await J.evaluate("document.querySelector('#notify-menu').matches(':popover-open')"))) await contextMenu(J, channelRow(night.channel_id)); });
-    await menuItem(J, 'rename', '#notify-menu');
-    await waitFor(J, 'rename dialog', "!!document.querySelector('#mgmt-dialog[open] input')");
-    await setValue(J, '#mgmt-dialog[open] input', 'game-nights');
-    await dialogAction(J, 'rename');
+    await submenu(J, 'move', '#notify-menu', 'Move game-night');
+    const moves = await menuKeys(J);
+    for (const k of ['move-section', 'move-up', 'move-down']) if (!moves.some((x) => x.startsWith(k))) return { moves };
+    await closeMenus(J);
+    await contextMenu(J, channelRow(night.channel_id));
+    await menuItem(J, 'edit', '#notify-menu');
+    await waitFor(J, 'edit dialog', "!!document.querySelector('#mgmt-dialog[open] input')");
+    const form = await J.evaluate("(() => { const d = document.querySelector('#mgmt-dialog[open]'); return { topic: !!d.querySelector('textarea'), icon: !!d.querySelector('input[type=file]') && /Choose image/.test(d.textContent), perms: !!d.querySelector('button[data-action=permissions]') }; })()");
+    if (!form.topic || !form.icon || !form.perms) return { form };
+    await setValue(J, '#mgmt-dialog[open] input:not([type=file])', 'game-nights');
+    // An unsaved name is not dropped by leaving for the permissions.
+    await dialogAction(J, 'permissions', { stays: true });
+    await waitFor(J, 'save first', "/Save your changes before editing permissions/.test(document.querySelector('#mgmt-dialog[open] #mgmt-error')?.textContent || '')");
+    await dialogAction(J, 'save-channel');
     await until('renamed', async () => (await hostChannels()).some((c) => c.name === 'game-nights'));
     await waitFor(T, 'Theo sees the new name', `${q(channelRow(night.channel_id))}?.textContent.includes('game-nights')`, 15000);
     return true;
@@ -417,7 +473,8 @@ try {
   })()`);
   await step('channel menu: Move to section moves #lfg into Events', async () => {
     await contextMenu(J, channelRow(lfg));
-    await menuItem(J, 'move-section', '#notify-menu');
+    await submenu(J, 'move', '#notify-menu', 'Move lfg');
+    await submenu(J, 'move-section', '#context-menu', 'Move lfg to');
     const accessNote = await J.evaluate("document.querySelector('#context-menu [data-key=move-access-note]')?.textContent ?? null");
     if (!/Existing channel access is kept/.test(accessNote || '')) return { accessNote };
     await menuItem(J, 'section:' + events.section_id);
@@ -432,7 +489,8 @@ try {
     const order0 = await eventsOrder();
     const last = order0.at(-1);
     await contextMenu(J, channelRow(last));
-    await menuItem(J, 'move-up', '#notify-menu');
+    await menuItem(J, 'move', '#notify-menu');
+    await menuItem(J, 'move-up');
     await until('order changed', async () => {
       const order = await eventsOrder();
       return order.indexOf(last) === order0.length - 2;
@@ -466,7 +524,7 @@ try {
   });
   await step('section menu: Move down puts it back (keyboard alternative)', async () => {
     await contextMenu(J, `#channels [data-section-id="${events.section_id}"]`);
-    await waitFor(J, 'section menu', "!!document.querySelector('#context-menu [data-key=section-down]')");
+    await submenu(J, 'move', '#context-menu', 'Move Events');
     const keys = await menuKeys(J);
     await menuItem(J, 'section-down');
     try { await until('Events second', async () => (await api('jamie', { op: 'list_channels' })).sections.sort((a, b) => a.position - b.position)[1].section_id === events.section_id, 8000); }
@@ -510,10 +568,8 @@ try {
   await api('jamie', { op: 'assign_role', role_id: builders.role_id, member_id: id('theo') });
   await step('manage_channels only: Permissions opens in a section with a channel they can’t see', async () => {
     await waitFor(T, 'Theo gets the management controls', "document.querySelectorAll('.sec-add').length > 0", 15000);
-    await contextMenu(T, channelRow(lounge));
-    await menuItem(T, 'permissions', '#notify-menu');
-    try { await waitFor(T, 'overrides dialog', "!!document.querySelector('#mgmt-dialog[open] [data-ctl=\"ovr:private\"]')", 8000); }
-    catch { return { status: await T.evaluate("document.querySelector('#channel-description').textContent") }; }
+    try { await openChannelPermissions(T, channelRow(lounge)); }
+    catch (e) { return { error: e.message, status: await T.evaluate("document.querySelector('#channel-description').textContent") }; }
     const r = await T.evaluate(`(() => {
       const d = document.querySelector('#mgmt-dialog[open]');
       const st = (sel) => { const b = d.querySelector(sel); return b ? (b.disabled ? 'off:' + b.title : 'on') : 'missing'; };
@@ -523,7 +579,7 @@ try {
     await setValue(T, '[data-ctl="ovr:target"]', 'role:' + modRole.role_id);
     const high = await T.evaluate("(() => { const b = document.querySelector('#mgmt-dialog[open] [data-ctl=\"ovr:speak:deny\"]'); return b.disabled ? b.title : 'enabled'; })()");
     await T.evaluate("document.querySelector('#mgmt-dialog').close()");
-    const ok = /aren.t shown/.test(r.lead) && r.viewAllow === 'on' && r.msgDeny === 'on' && /^off:You can only allow manage messages/.test(r.msgAllow) && /roles below your highest role/.test(high);
+    const ok = /Section overrides are hidden because you can.t see every channel in it/.test(r.lead) && r.viewAllow === 'on' && r.msgDeny === 'on' && /^off:You can only allow manage messages/.test(r.msgAllow) && /roles below your highest role/.test(high);
     return ok || { r, high };
   });
   let secret = null;
@@ -553,14 +609,16 @@ try {
   // ------------------------------------------------------------ moderation, invites
   await step('member menu lists moderation entries for the owner, none for Theo', async () => {
     await memberMenu(J, 'rik');
-    const j = await menuKeys(J);
+    const top = await menuKeys(J);
     // (The member list is a drawer below 1440: this menu's shot is the wide one.)
     await shot(J, 'member-menu');
+    await submenu(J, 'moderate', '#context-menu', 'Moderate Rik');
+    const j = await menuKeys(J);
     await closeMenus(J);
     await memberMenu(T, 'rik');
     const t = await menuKeys(T);
     await closeMenus(T);
-    return (['roles', 'kick', 'ban'].every((k) => j.includes(k)) && !t.some((k) => /^(kick|ban|roles)/.test(k))) || { j, t };
+    return (top.includes('moderate') && ['roles', 'kick', 'ban'].every((k) => j.includes(k)) && !t.some((k) => /^(moderate|kick|ban|roles|server-mute|disconnect)/.test(k))) || { top, j, t };
   });
   await step('voice invite: picker, card on Theo, Dismiss tells Jamie', async () => {
     await J.evaluate(`document.querySelector('${channelRow(lounge)}').click()`);
@@ -591,7 +649,7 @@ try {
     await menuItem(J, 'invite-members');
     await waitFor(J, 'Theo listed', `!!${q('#mgmt-dialog[open] input[type=checkbox][value="' + id('theo') + '"]')}`);
     await J.evaluate(`document.querySelector('#mgmt-dialog[open] input[type=checkbox][value="${id('theo')}"]').click()`);
-    await dialogAction(J, 'send-invite');
+    await dialogAction(J, 'send-invite', { stays: true });
     await waitFor(J, 'inline error', "!document.querySelector('#mgmt-error').hidden");
     const t = await J.evaluate("document.querySelector('#mgmt-error').textContent");
     await J.evaluate("document.querySelector('#mgmt-dialog').close()");
@@ -603,17 +661,16 @@ try {
     }, 40000);
     await waitFor(T, 'invite card', "!!document.querySelector('.voice-invite-card [data-action=vi-join]')", 15000);
     await click(T, '.voice-invite-card [data-action=vi-join]');
-    // V04: a fresh device must confirm the microphone choice even on an
-    // explicit invite. Accept that prompt before checking the live call.
-    const confirm = '.join-prompt .join-actions .btn-accent';
+    // W238: a fresh device asks once on the small first-time card.
+    const confirm = '.join-prompt [data-action=confirm-voice]';
     await waitFor(T, 'Join with mic confirmation', `${q(confirm)}?.checkVisibility() && ${q(confirm)}.textContent.includes('Join with mic')`);
     await click(T, confirm);
     await waitFor(T, 'in voice', "!!document.querySelector('#voice-dock')?.checkVisibility() && document.querySelector('#voice-dock').textContent.includes('Voice connected')", 20000);
     return true;
   });
   await step('server mute: Theo sees "Muted by a moderator", Jamie sees the mark', async () => {
-    await memberMenu(J, 'theo');
-    await menuItem(J, 'server-mute');
+    await moderate(J, 'theo');
+    await serverMuteEntry(J, 'Server mute');
     await waitFor(T, 'self server-muted', "document.querySelector('#me-mute')?.classList.contains('is-server-muted')", 15000);
     const t = await T.evaluate("({ disabled: document.querySelector('#me-mute').disabled || document.querySelector('#me-mute').getAttribute('aria-disabled') === 'true', label: document.querySelector('#me-mute').getAttribute('aria-label') || document.querySelector('#me-mute').title })");
     await waitFor(J, 'mark for others', `!!${q('#channels [data-member-id="' + id('theo') + '"][data-server-muted]')}`, 15000);
@@ -622,13 +679,13 @@ try {
     return (t.disabled && /moderator/i.test(t.label)) || t;
   });
   await step('server unmute', async () => {
-    await memberMenu(J, 'theo');
-    await menuItem(J, 'server-mute');
+    await moderate(J, 'theo');
+    await serverMuteEntry(J, 'Server unmute');
     await waitFor(T, 'unmuted', "!document.querySelector('#me-mute')?.classList.contains('is-server-muted')", 15000);
     return true;
   });
   await step('Disconnect takes Theo out of voice', async () => {
-    await memberMenu(J, 'theo');
+    await moderate(J, 'theo');
     await menuItem(J, 'disconnect');
     await waitFor(T, 'out of voice', "!document.querySelector('#voice-dock')?.checkVisibility() || !document.querySelector('#voice-dock').textContent.includes('Voice connected')", 15000);
     return true;
@@ -638,14 +695,14 @@ try {
   // Rik's saved server shortcuts: this server and another.
   await R.evaluate("localStorage.setItem('noise.serverShortcuts.v1', JSON.stringify([location.origin, 'https://other.example'])); window.__removedEvents = 0; addEventListener('noise:server-removed', () => window.__removedEvents++); void 0");
   await step('Kick (confirm): Rik sees the removal screen', async () => {
-    await memberMenu(J, 'rik');
+    await moderate(J, 'rik');
     await menuItem(J, 'kick');
     await waitFor(J, 'Kick starts on Cancel', "document.activeElement.dataset.action === 'cancel'");
     await J.evaluate("document.querySelector('#mgmt-dialog textarea').focus()");
     await press(J, 'Enter');
     await waitFor(J, 'Enter inserts a newline in the reason', "document.querySelector('#mgmt-dialog[open] textarea')?.value === '\\n'");
     await shots(J, 'kick-confirm', async () => {
-      if (!(await dialogOpen(J))) { await memberMenu(J, 'rik'); await menuItem(J, 'kick'); }
+      if (!(await dialogOpen(J))) { await moderate(J, 'rik'); await menuItem(J, 'kick'); }
     });
     await dialogAction(J, 'kick');
     try { await waitFor(R, 'removed screen', "!document.querySelector('#removed-screen').hidden", 15000); }
@@ -660,7 +717,7 @@ try {
   });
   const S = await open('sanne');
   await step('Ban with a reason: Sanne sees it, Bans lists it, Unban', async () => {
-    await memberMenu(J, 'sanne');
+    await moderate(J, 'sanne');
     await menuItem(J, 'ban');
     await waitFor(J, 'ban dialog', "!!document.querySelector('#mgmt-dialog[open] textarea, #mgmt-dialog[open] input')");
     await setValue(J, '#mgmt-dialog[open] textarea, #mgmt-dialog[open] input', 'Spamming links');
@@ -675,6 +732,19 @@ try {
     await until('unbanned', async () => !(await api('jamie', { op: 'list_bans' })).bans.length);
     await closeSettings(J);
     return (/Spamming links/.test(row) && /Jamie/.test(row)) || row;
+  });
+
+  await step('with one section left, Create section stays at the foot of the list', async () => {
+    const sections = (await api('jamie', { op: 'list_channels' })).sections.sort((a, b) => a.position - b.position);
+    for (const s of sections.slice(1)) await api('jamie', { op: 'delete_section', section_id: s.section_id });
+    await waitFor(J, 'foot button', "document.querySelectorAll('#channels [data-section-id]').length === 1 && !!document.querySelector('.channels-create-section')?.checkVisibility()", 30000);
+    const member = await T.evaluate("!!document.querySelector('.channels-create-section')");
+    await click(J, '.channels-create-section');
+    await waitFor(J, 'section dialog', "!!document.querySelector('#mgmt-dialog[open] input')");
+    await setValue(J, '#mgmt-dialog[open] input', 'Later');
+    await dialogAction(J, 'create-section');
+    await until('section on host', async () => (await api('jamie', { op: 'list_channels' })).sections.some((s) => s.name === 'Later'));
+    return !member || 'a member got the button';
   });
 
   for (const b of browsers) {

@@ -34,7 +34,5 @@
 .stream-toast[data-kind="mac-pause"] { flex-wrap: wrap; overflow-wrap: anywhere; }
 .stream-toast[data-kind="mac-pause"] div { flex: 1 1 152px; min-width: 0; }
 .stream-toast[data-kind="mac-pause"] small { color: var(--fg2); }
-.stream-toast[data-kind^="mac-"] button { max-width: 100%; min-height: var(--tap); height: auto; overflow-wrap: anywhere; white-space: normal; }
 .stream-toast[data-kind^="mac-"] button[hidden] { display: none; }
-.stream-toast .mac-resume, .stream-toast .mac-restore { background:var(--amber); color:var(--amber-ink); }
 body[data-layout="phone"] .stream-toast .mac-restore { grid-column: 2 / -1; margin: 0; justify-self: start; }

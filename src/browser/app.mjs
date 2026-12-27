@@ -1,23 +1,25 @@
 import { Settings, DESKTOP_KEYS_STORE, saveProfile, encodePicture, windowsDownload } from './settings.mjs';
-import { isMacApp, macAccountHint, setMacAccountHint, setMacNotifications } from './mac-settings.mjs';
+import { isMacApp, isMobileDevice, isWindowsBrowser, macAccountHint, sendVoiceKey, setMacAccountHint, setMacNotifications, thisDevice } from './mac-settings.mjs';
 import { icon, setIcon } from './icons.mjs';
-import { textEl as element, cssPx, visibleView, placePopup, followViewport } from './dom.mjs';
+import { textEl as element, cssPx, visibleView, placePopup, followViewport, dateTime, growText } from './dom.mjs';
 import { actionLabel, Palette, ShortcutSheet } from './palette.mjs';
-import { composing, desktopDedupe, desktopToggleFor, inAppKey, installShortcuts, paintHints } from './shortcuts.mjs';
-import { NoiseOffline, unreachable } from '../offline.mjs';
+import { installFormatting } from './formatting.mjs';
+import { ariaKeys, composing, desktopDedupe, desktopToggleFor, FORMATTING, inAppKey, installShortcuts, keyLabel, macOwnsKey, paintHints } from './shortcuts.mjs';
+import { NoiseOffline, DELETE_UNDO_MS, unreachable } from '../offline.mjs';
 import { RoomMedia, syncRangeFill, streamTitle, serverMutedMark } from './room-media.mjs';
-import { installMacCall } from './mac-call.mjs';
+import { installMacCall, installWindowsTray } from './mac-call.mjs';
+import { installCallSleep } from './call-sleep.mjs';
 import { formatDuration as spanText } from './voice-preview.mjs';
 import { sendMetrics, toast } from './streaming.mjs';
 import { qualityReporter } from './stream-quality.mjs';
 import { ScreenShare } from './screen-share.mjs';
-import { setUpdateGuard, renderUpdate, updateWindows } from './pwa.mjs';
+import { setUpdateGuard, renderUpdate, showWindowsUpdate } from './pwa.mjs';
 import { syncMobile } from './mobile.mjs';
 import { AttachmentList, fileSize, readChatClipboard } from './attachments.mjs';
 import { canCompress, compressClip } from './chat-video.mjs';
 import { MessageSearch, termSpans } from './search.mjs';
 import { ContextWindow, FeedWindow } from './context-window.mjs';
-import { rememberedGuest, rememberJoinedGuest, forgetGuest, migrateLegacyGuest, inviteParts, redeemInvite, makeInvite, serverInitials } from './invites.mjs';
+import { rememberedGuest, rememberJoinedGuest, forgetGuest, migrateLegacyGuest, serverDestination, inviteParts, redeemInvite, makeInvite, serverInitials } from './invites.mjs';
 import {
   REMEMBER_SESSION_MS,
   EXPIRED_SESSION_MESSAGE,
@@ -28,7 +30,7 @@ import {
   sessionLockCopy,
 } from './device-session.mjs';
 import { createInvitePage } from './invite-page.mjs';
-import { createManagement } from './management.mjs';
+import { createManagement, openDialog } from './management.mjs';
 import { createCrossDm } from './cross-dm.mjs';
 import {
   CustomEmojiCache,
@@ -63,7 +65,6 @@ const reloadIntent = takeReloadIntent();
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const dayLabel = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 const joinedDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-const rememberedUserVolume = new Map();
 let store,
   media,
   share,
@@ -87,7 +88,7 @@ let store,
   inboxOpen = false,
   inboxQuery = '',
   inboxSignature = '',
-  lastServerChannel = null,
+  lastServerChannel = null, lastVoiceRoom = null,
   replyingTo = null,
   lastTypingSent = 0,
   profiles = new Map(),
@@ -276,6 +277,7 @@ let clipJob = null;
 const fileDrafts = new Map(),
   attachmentPolicy = new Map();
 const draftFiles = new AttachmentList(),
+  threadDraftFiles = new AttachmentList(),
   historyFiles = new AttachmentList();
 
 // The host answers a burst beyond its database slots with server_busy before
@@ -308,7 +310,19 @@ function serverName() {
 // (name first); `serverIcon` is the icon that actually loaded. A failed or
 // busy icon read leaves serverIcon behind, so the next report fetches again;
 // a read that returns after a newer report is dropped.
-let serverIcon = { hash: null, url: '' }, serverIconLoading = null;
+let serverIcon = { hash: null, url: '' }, serverIconLoading = null, macSignedInStore = null;
+function reportMacSignedIn(current, who = settings?.me, clearName = false) {
+  if (store !== current || sessionLocked || current.view || !isMacApp()) return;
+  const payload = {};
+  if (who && !who.username && window.noiseMac.features?.includes('upgradeGuest')) {
+    payload.guestMemberId = who.member_id;
+  }
+  const name = typeof serverProfile.name === 'string' ? serverProfile.name.trim() : '';
+  if (name) payload.serverName = name;
+  else if (clearName) payload.serverName = '';
+  macSignedInStore = current;
+  window.noiseMac.request('signedIn', payload).catch(() => {});
+}
 function publishServerProfile() {
   const iconUrl = serverProfile.icon_hash && serverIcon.hash === serverProfile.icon_hash ? serverIcon.url : '';
   settings?.setServerProfile(serverProfile, iconUrl);
@@ -318,9 +332,12 @@ function applyServerProfile(current, server) {
   if (current !== store) return;
   const name = typeof server?.name === 'string' ? server.name : null;
   const hash = typeof server?.icon_hash === 'string' ? server.icon_hash : null;
-  const changed = name !== serverProfile.name || hash !== serverProfile.icon_hash;
+  const hadName = typeof serverProfile.name === 'string' && !!serverProfile.name.trim();
+  const nameChanged = name !== serverProfile.name;
+  const changed = nameChanged || hash !== serverProfile.icon_hash;
   serverProfile = { name, icon_hash: hash };
   if (changed) publishServerProfile();
+  if (nameChanged && macSignedInStore === current) reportMacSignedIn(current, settings?.me, hadName && !name?.trim());
   if (hash && serverIcon.hash !== hash && serverIconLoading !== hash) loadServerIcon(current, hash);
 }
 async function loadServerIcon(current, hash) {
@@ -376,16 +393,17 @@ function status(text, { sticky = false, kept = false } = {}) {
   $('notice').classList.toggle('is-shown', !!text);
   if (text && !sticky) noticeTimer = setTimeout(() => status(''), 6000);
 }
-// The last sync time sits with Refresh in the server menu.
-// The server menu's Refresh item carries the last full sync time. A refresh
+// Account keeps the manual sync and its time. A refresh
 // that kept part of the page from before (a busy host refused the roster or
 // a room's presence) does not move it; the item says it was partial instead.
 function markSynced(partial = false) {
   const item = $('menu-refresh');
+  item.hidden = !partial || !$('offline-banner').hidden;
   if (partial) {
+    $('account-sync').textContent = 'Partial refresh' + (item.dataset.synced ? ' · Last synced ' + item.dataset.synced : '');
     item.dataset.partial = 'true';
     $('menu-synced').textContent = 'partial';
-    item.title = 'The last refresh was partial: the host was busy. ' +
+    item.title = 'The last refresh was partial: the server was busy. ' +
       (item.dataset.synced ? 'Last full sync ' + item.dataset.synced + '.' : 'No full sync yet.');
     return;
   }
@@ -393,15 +411,17 @@ function markSynced(partial = false) {
   delete item.dataset.partial;
   $('menu-synced').textContent = time;
   item.dataset.synced = time;
-  item.title = 'Last synced ' + time;
+  $('account-sync').textContent = item.title = 'Last synced ' + time;
 }
 // Sign-out and account switching clear every draft. Only a verified
 // recovery of the locked profile can replace its controllers in place.
 const entryBlocked = !window.isSecureContext || !navigator.locks || !window.indexedDB
-  ? 'Open this host over HTTPS or loopback to use chat.' : '';
+  ? 'Open this server over HTTPS or loopback to use chat.' : '';
 let sessionAttempt = 0;
 let keychainUnavailable = false;
 function loginScreen(message = '', resume = false) {
+  // A locked page can keep the requested channel only for that same account.
+  if (!resume && store) pendingLink = null;
   sessionAttempt++;
   clearSessionExpiry();
   $('reauth').close();
@@ -439,7 +459,11 @@ function loginScreen(message = '', resume = false) {
   crossDm.reset();
   inboxOpen = false;
   inboxQuery = $('inbox-find').value = '';
-  lastServerChannel = null;
+  lastServerChannel = lastVoiceRoom = null;
+  $('menu-refresh').hidden = true;
+  delete $('menu-refresh').dataset.synced;
+  delete $('menu-refresh').dataset.partial;
+  $('account-sync').textContent = $('menu-synced').textContent = '';
   syncInboxMode();
   renderInbox();
   $('typing-bar').classList.remove('is-active');
@@ -589,6 +613,7 @@ function teardownSession() {
   expandedFiles.clear();
   // A delete question shows a message excerpt: it goes with the session.
   if ($('delete-dialog').open) { $('delete-dialog').opener = null; $('delete-dialog').close(); }
+  clearDeleteUndoUI();
   unsentShown.clear();
   unsentItems = [];
   $('unsent-list').replaceChildren();
@@ -646,7 +671,6 @@ function checkSessionExpiry(expectedStore = store) {
   clearSessionExpiry();
   lockedByExpiry = true;
   lockSession(true);
-  window.__noiseDesktop?.discardExpiredSession?.(token).catch(() => {});
   try { sessionStorage.removeItem(sessionKey); } catch {}
   forgetRememberedSession(token).catch(() => {});
   if (navigator.onLine) retireUnusedSession(token, pin);
@@ -674,17 +698,31 @@ function serverExpiryMs(signedIn) {
   return null;
 }
 const canRememberBrowserDevice = () => !window.__noiseDesktop && !entryBlocked;
+// W201: the installed web app is the person's own. It keeps the account
+// without asking; a browser tab asks (W108).
+const installedWebApp = () => !window.__noiseDesktop && !isMacApp() && (navigator.standalone === true || matchMedia('(display-mode: standalone)').matches);
+const remembers = (box) => canRememberBrowserDevice() && (installedWebApp() || $(box).checked);
+// The installed app saves a protected credential. Native apps keep their
+// own storage and use the same host deadline, including after a reset.
+function signInPolicy(result, remember) {
+  return {
+    remember: remember ? 'save' : 'clear',
+    expiresAt: remember || window.__noiseDesktop ? serverExpiryMs(result) : null,
+  };
+}
 function syncRememberFields() {
   if (isMacApp()) {
-    $('mac-session-note').hidden = keychainUnavailable;
+    if (keychainUnavailable || joining) $('submit-login').removeAttribute('aria-describedby');
+    else $('submit-login').setAttribute('aria-describedby', 'mac-session-note');
     $('mac-keychain').hidden = $('mac-options').hidden = joining || !keychainUnavailable;
     $('submit-login').textContent = joining ? 'Continue' : keychainUnavailable ? 'Sign in for this launch' : 'Sign in';
   }
-  const showLogin = !joining && canRememberBrowserDevice();
+  const asks = canRememberBrowserDevice() && !installedWebApp();
+  const showLogin = !joining && asks;
   $('login-remember-field').hidden = !showLogin;
   $('login-remember').disabled = !showLogin;
   if (!showLogin) $('login-remember').checked = false;
-  const showReauth = !!settings?.me?.username && canRememberBrowserDevice();
+  const showReauth = !!settings?.me?.username && asks;
   $('reauth-remember-field').hidden = !showReauth;
   $('reauth-remember').disabled = !showReauth;
   if (!showReauth) $('reauth-remember').checked = false;
@@ -706,9 +744,12 @@ function enterLock() {
   const endedListenOnly = !!(media?.call ? media.call.listening : media?.pendingMove?.mode === 'listen');
   const endedShare = hasActiveShare();
   lockedMedia = { call: endedCall, share: endedShare, listenOnly: endedListenOnly, expired: expiredNow };
+  media?.releaseVoiceKey?.();
   if (isMacApp()) window.noiseMac.request('sessionExpired').catch(() => {});
   syncSessionBanner();
   if (store?.token) {
+    // Windows retires this sign-in and its offline client, keeping the Noise ID link.
+    if (!isMacApp() || lockedByExpiry) window.__noiseDesktop?.discardExpiredSession?.(store.token).catch(() => {});
     forgetGuest(store.token).catch(() => {});
     forgetRememberedSession(store.token).catch(() => {});
   }
@@ -763,6 +804,9 @@ function authServer(prefix, name) {
   $(prefix + '-name').textContent = name || '';
   $(prefix + '-host').textContent = location.host;
 }
+function signInError(error) {
+  return error?.name === 'TimeoutError' ? 'The server took too long to sign you in.' : errorMessage(error);
+}
 function passwordSignIn(username, password, pin, { remember = false } = {}) {
   // The host spends an attempt even when busy. Retry at most twice,
   // always with the same credentials and the verified key when available.
@@ -781,6 +825,7 @@ function signInAgain() {
   $('reauth-note').textContent = note;
   $('reauth-note').hidden = !note;
   $('reauth-user').value = username || '';
+  $('reauth-forgot').hidden = !username;
   $('reauth-field').hidden = $('reauth-password').disabled = !username;
   // Intentionally off by default on reauth for safety on shared devices.
   $('reauth-remember').checked = false;
@@ -800,7 +845,10 @@ function leaveLockedAccount(guest) {
 $('reauth-switch').onclick = () => leaveLockedAccount(false);
 $('reauth-close').onclick = () => $('reauth').close();
 $('reauth').onclose = () => { $('reauth-password').value = ''; $('reauth-remember').checked = false; };
-$('reauth').oncancel = event => { if ($('reauth-submit').disabled) event.preventDefault(); };
+$('reauth').oncancel = event => {
+  if ($('reauth-submit').disabled || forgotLock) event.preventDefault();
+  if (forgotLock && !forgotPending && !$('forgot-back').disabled) $('forgot-back').click();
+};
 $('reauth-form').onsubmit = async event => {
   event.preventDefault();
   if (!sessionLocked || !store || $('reauth-submit').disabled) return;
@@ -808,9 +856,10 @@ $('reauth-form').onsubmit = async event => {
   if (!username) return leaveLockedAccount(true);
   const locked = store, attempt = ++sessionAttempt;
   const active = () => store === locked && sessionLocked && $('reauth').open;
-  const remember = !!(canRememberBrowserDevice() && $('reauth-remember').checked);
-  $('reauth-submit').disabled = $('reauth-switch').disabled = $('reauth-close').disabled = $('reauth-remember').disabled = true;
+  const remember = remembers('reauth-remember');
+  $('reauth-forgot').disabled = $('reauth-submit').disabled = $('reauth-switch').disabled = $('reauth-close').disabled = $('reauth-remember').disabled = true;
   $('reauth-password').readOnly = true;
+  $('reauth-submit').textContent = 'Sign in';
   $('reauth-status').textContent = 'Signing in…';
   try {
     const signedIn = await passwordSignIn(username, $('reauth-password').value, locked.pin, { remember });
@@ -818,18 +867,16 @@ $('reauth-form').onsubmit = async event => {
       retireUnusedSession(signedIn.token, locked.pin);
       return;
     }
-    await connect(signedIn.token, locked.pin, attempt, active, null, locked, {
-      remember: remember ? 'save' : 'clear',
-      expiresAt: remember || window.__noiseDesktop ? serverExpiryMs(signedIn) : null,
-    });
+    await connect(signedIn.token, locked.pin, attempt, active, null, locked, signInPolicy(signedIn, remember));
   } catch (error) {
     if (!active() || attempt !== sessionAttempt) return;
-    $('reauth-status').textContent = error.message === 'invalid_credentials' ? 'Check your password and try again.' : errorMessage(error);
+    $('reauth-status').textContent = error.message === 'invalid_credentials' ? 'Check your password and try again.' : signInError(error);
+    if (error.name === 'TimeoutError') $('reauth-submit').textContent = 'Try again';
     $('reauth-password').focus();
     $('reauth-password').select();
   } finally {
     $('reauth-password').readOnly = false;
-    $('reauth-submit').disabled = $('reauth-switch').disabled = $('reauth-close').disabled = false;
+    $('reauth-forgot').disabled = $('reauth-submit').disabled = $('reauth-switch').disabled = $('reauth-close').disabled = false;
     syncRememberFields();
   }
 };
@@ -857,6 +904,7 @@ function dropSession(token = store?.token, { clearRemembered = false, keepIdenti
   // or membership removal still clears the server's local identity link.
   const desktop = window.__noiseDesktop;
   if (isMacApp()) {
+    media?.releaseVoiceKey?.();
     // The host clears only this token, including an in-memory sign-in
     // after a failed write. A prior, unreadable token stays untouched.
     if (!token) return;
@@ -878,16 +926,36 @@ function dropSession(token = store?.token, { clearRemembered = false, keepIdenti
     desktop?.clearSession?.().catch(() => {});
   }
 }
+// Only a saved sign-in can take this path. A pin supplied with an invite
+// says nothing about the credential kept for this server.
+function retireChangedPin({ token, pin }) {
+  dropSession(token, { keepIdentity: true });
+  return NoiseOffline.refusedAtStart(token, pin, 'server_identity_changed').catch(() => {});
+}
 function errorMessage(error) {
-  if (isBusy(error)) return 'The host is busy. Try again shortly.';
-  if (/^HTTP 5\d\d$/.test(error?.message)) return 'The host isn’t answering right now. Try again in a moment.';
-  if (unreachable(error)) return 'Can’t reach the host. Check your connection and try again.';
+  if (isBusy(error)) return 'The server is busy. Try again shortly.';
+  if (/^HTTP 5\d\d$/.test(error?.message)) return 'The server isn’t answering right now. Try again in a moment.';
+  if (unreachable(error)) return 'Can’t reach the server. Check your connection and try again.';
   const messages = {
     invalid_credentials: 'Check your username and password.',
-    'conflict:no_account': 'Guests do not have a password yet. Create an account first.',
+    'conflict:no_account': 'Guests don’t have a password yet. Create an account first.',
     'conflict:voice_share_channel': 'Your call and screen share must be in the same channel.',
     'conflict:username_taken': 'That username is already taken.',
     'conflict:invite_limit': 'Active invite limit reached. Revoke an unused invite first.',
+    'conflict:account_exists': 'You already have an account. Sign in with it.',
+    'conflict:already_bootstrapped': 'This server already has an owner. Sign in instead.',
+    'conflict:join_secret_used': 'This invite link was already used here. Sign in, or ask for a new link.',
+    'conflict:not_in_voice': 'They are not in a voice channel any more.',
+    'conflict:emoji_exists': 'An emoji with that name already exists.',
+    'conflict:emoji_limit': 'Server emoji limit reached. Remove one first.',
+    'conflict:dm_redirected': 'This conversation moved to another server.',
+    unsupported_codec: 'This browser and server couldn’t agree on a video codec.',
+    track_busy: 'That was just taken. Try again.',
+    insufficient_space: 'The server is out of space.',
+    file_too_large: 'That file is too large for this server.',
+    request_too_large: 'That is too large for this server.',
+    forbidden: 'You don’t have permission to do that.',
+    not_found: 'That no longer exists.',
     'conflict:soundboard_limit': 'Server soundboard clip limit reached.',
     'conflict:soundboard_clip_too_large': 'Encoded clip exceeds the 4 MB limit.',
     'conflict:soundboard_storage_limit': 'Server soundboard storage limit reached.',
@@ -895,17 +963,24 @@ function errorMessage(error) {
     'invalid_input:username': 'Choose a username (3–32 characters).',
     banned: 'This account is banned from this server.',
     rate_limited: 'Too many attempts. Try again in a few seconds.',
-    server_busy: 'The host is busy. Try again shortly.',
+    server_busy: 'The server is busy. Try again shortly.',
     invite_unavailable: 'This invite has expired, was revoked, or has no uses left.',
-    server_identity_changed: 'This host’s identity has changed. Check with the host owner.',
-    'invalid Noise response': 'The host returned an unexpected response. Check the server address and try again.',
+    server_identity_changed: 'This server’s identity has changed. Check with the server owner.',
+    'invalid Noise response': 'The server returned an unexpected response. Check the server address and try again.',
     'sign in again': 'Sign in again to read your channels on this device.',
     'session refused': 'Sign in again to read your channels on this device.',
     'session revoked': 'Sign in again to read your channels on this device.',
     unauthenticated: 'Sign in again to read your channels on this device.',
-    'Failed to fetch': 'Can’t reach the host. Check your connection and try again.',
+    'Failed to fetch': 'Can’t reach the server. Check your connection and try again.',
   };
-  return messages[error.message] || error.message;
+  if (Object.hasOwn(messages, error.message)) return messages[error.message];
+  // A bare code (conflict:x) is no sentence: say what to do.
+  if (/^[a-z][a-z0-9_]*(:[a-z0-9_]+)*$/.test(error.message)) {
+    const [kind, field] = error.message.split(':');
+    if (kind === 'invalid_input' && field) return 'Check the ' + field.replaceAll('_', ' ') + ' and try again.';
+    return 'The server couldn’t do that. Try again.';
+  }
+  return error.message;
 }
 const REMOVED = 'You are no longer a member of this server.';
 function handleError(error, current) {
@@ -1053,7 +1128,7 @@ $('nav-toggle').onclick = () => {
   setDrawer(document.body.dataset.navOpen === 'true' ? null : 'nav');
 };
 // Watching a stream folds the channel list into the rail, and theater
-// always does (mockup voice `sbt`, W14): Ctrl B or the header's button
+// always does (mockup voice `sbt`): Ctrl B or the header's button
 // brings it back, and that choice is remembered on this device. Folded,
 // your avatar and mic state stay on the rail (`rme`).
 const NAV_FOLD_KEY = 'noise.navFold.v1';
@@ -1070,8 +1145,8 @@ function syncNavFold() {
   if (foldable) {
     const label = folded ? 'Show channels' : 'Hide channels';
     toggle.setAttribute('aria-label', label);
-    toggle.title = document.body.dataset.shortcutHints === 'on' ? label + ' (Ctrl B)' : label;
-    toggle.setAttribute('aria-keyshortcuts', 'Control+B');
+    toggle.title = document.body.dataset.shortcutHints === 'on' ? label + ' (' + keyLabel('Mod+B') + ')' : label;
+    toggle.setAttribute('aria-keyshortcuts', ariaKeys('Mod+B'));
     toggle.setAttribute('aria-expanded', String(!folded));
   } else if (toggle.getAttribute('aria-keyshortcuts')) {
     toggle.setAttribute('aria-label', 'Show channels');
@@ -1082,16 +1157,8 @@ function syncNavFold() {
   const me = $('rail-me');
   me.hidden = !folded;
   if (folded && settings?.me) {
-    const deaf = !!media?.deafened;
-    const muted = !!media?.call?.muted || !media?.call || deaf;
     const name = settings.me.display_name || 'You';
     $('rail-me-avatar').replaceChildren(settings.badge('member', profiles.get(settings.me.member_id) || settings.me, name));
-    setIcon(me.querySelector('.mstate'), muted ? 'micoff' : 'mic');
-    me.title = name + ' · ' + (media?.call ? (deaf ? 'muted while deafened' : muted ? 'microphone off' : 'microphone on') : 'not in a call');
-    me.setAttribute('aria-label', me.title + (media?.call && !deaf ? '. Toggle mute' : ''));
-    me.setAttribute('aria-pressed', String(!!media?.call && muted));
-    me.disabled = !media?.call || deaf;
-    me.classList.toggle('held-by-deafen', deaf);
   }
   if (folded !== was) {
     // A focused control in the list that folds away hands focus to the toggle.
@@ -1109,15 +1176,27 @@ function toggleNavFold() {
   syncNavFold();
   return true;
 }
-$('rail-me').onclick = () => { media?.toggleSelfMute(); syncWorkspaceChrome(); };
+$('rail-me-avatar').onclick = () => settings?.open('profile');
+$('rail-mic').onclick = () => $('me-mute').click();
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'b' && e.key !== 'B') return;
+  if (e.defaultPrevented || (e.key !== 'b' && e.key !== 'B')) return;
   if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || composing(e) || overlayOpen()) return;
   if (toggleNavFold()) e.preventDefault();
 });
 window.addEventListener('noise:layout', () => { if (store) queueMicrotask(syncNavFold); });
 // Whether the last input was a pointer or the keyboard (the stage's ring).
 document.addEventListener('pointerdown', () => { document.documentElement.dataset.input = 'pointer'; }, true);
+// design: slider. Snap a pointer within one step of unity before any linked
+// control sees the change. Arrow keys and assistive actions keep every step.
+const levelDrags = new Map();
+document.addEventListener('pointerdown', e => {
+  if (e.target.matches?.('input[type="range"][max="200"]') && e.button === 0) levelDrags.set(e.pointerId, e.target);
+}, true);
+for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, e => levelDrags.delete(e.pointerId), true);
+window.addEventListener('blur', () => levelDrags.clear());
+document.addEventListener('input', e => {
+  if (levelDrags.size && [...levelDrags.values()].includes(e.target) && Math.abs(e.target.valueAsNumber - 100) <= 5) e.target.value = '100';
+}, true);
 document.addEventListener('keydown', (e) => { if (!e.repeat && !['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) document.documentElement.dataset.input = 'keyboard'; }, true);
 $('nav-close').onclick = () => setDrawer();
 for (const scrim of ['drawer-scrim', 'people-scrim']) $(scrim).onclick = () => setDrawer();
@@ -1267,7 +1346,7 @@ function openHeadMenu(anchor, layoutOnly) {
   if (menu.matches(':popover-open')) { const same = headMenuAnchor === anchor.id; menu.hidePopover(); if (same) return; }
   headMenuAnchor = anchor.id;
   const left = $('stage-view-grid').querySelector('span').textContent;
-  const views = $('stage-view-switcher').hidden ? [] : [['stage-view-grid', left.toLowerCase(), left], ['stage-view-stream', 'focus', 'Focus']].map(([id, symbol, label]) => {
+  const views = !layoutOnly || $('stage-view-switcher').hidden ? [] : [['stage-view-grid', left.toLowerCase(), left], ['stage-view-stream', 'focus', 'Focus']].map(([id, symbol, label]) => {
     const item = element('button', '', 'menu-item');
     item.type = 'button';
     item.setAttribute('role', 'menuitemradio');
@@ -1277,15 +1356,14 @@ function openHeadMenu(anchor, layoutOnly) {
     item.onclick = () => { if ($(id).disabled) return; menu.hidePopover(); $(id).click(); };
     return item;
   });
-  if (views.length && !layoutOnly) views.push(Object.assign(element('div', '', 'menu-sep'), { role: 'separator' }));
   // On a phone Members is here too: the header keeps the mockup's Invite.
   const phoneMembers = document.body.dataset.layout === 'phone' ? [['people-toggle', 'users', 'Members']] : [];
   const actions = layoutOnly ? [] : [
+    ...($('head-search').checkVisibility() ? [] : [['head-search', 'search', 'Search messages']]),
     ...phoneMembers,
     ['head-threads', 'thread', 'Threads'],
     ['head-pins', 'pin', 'Pinned messages'],
     ['head-notifications', 'bell', 'Notification settings'],
-    ...($('head-search').checkVisibility() ? [] : [['head-search', 'search', 'Search messages']]),
   ].map(([id, symbol, label]) => {
     const item = element('button', '', 'menu-item');
     item.type = 'button';
@@ -1385,10 +1463,10 @@ function closeNotifyMenu() {
   try { if (menu.matches(':popover-open')) menu.hidePopover(); } catch {}
 }
 // `view`: 'levels' (the level and the mute) or 'mute' (how long).
-function drawNotifyMenu(c, view = 'levels') {
+function drawNotifyMenu(c, view = 'main') {
   const menu = $('notify-menu');
   const s = stateOf(c.channel_id);
-  const label = (c.isDm ? '@' : '#') + c.name;
+  const label = c.isDm ? '@' + c.name : c.kind === 'voice' ? c.name : '#' + c.name;
   const item = (text, { key, role = 'menuitem', checked = null, symbol = '', meta = '', run }) => {
     const b = element('button', '', 'menu-item');
     b.type = 'button';
@@ -1403,27 +1481,72 @@ function drawNotifyMenu(c, view = 'levels') {
     return b;
   };
   const sep = () => Object.assign(element('div', '', 'menu-sep'), { role: 'separator' });
-  const items = [element('strong', view === 'mute' ? 'Mute ' + label : label)];
-  menu.setAttribute('aria-label', (view === 'mute' ? 'Mute ' : 'Notifications for ') + label);
+  const sub = view !== 'main';
+  const heading = view === 'mute' ? 'Mute ' + label : view === 'levels' ? 'Notifications for ' + label : label;
+  const items = [element('strong', heading)];
+  menu.setAttribute('aria-label', heading);
+  const enter = key => {
+    drawNotifyMenu(c, key);
+    (menu.querySelector('[aria-checked=true]') || menu.querySelectorAll('button')[1])?.focus();
+  };
+  if (sub) items.push(item('Back', { key:'back', symbol:'left', run: () => {
+    drawNotifyMenu(c);
+    menu.querySelector('[data-key="' + view + '"]')?.focus();
+  } }), sep());
   if (view === 'mute') {
-    items.push(item('Back', { key: 'back', symbol: 'left', run: () => { drawNotifyMenu(c); menu.querySelector('[aria-haspopup]')?.focus(); } }), sep());
     for (const [value, text] of MUTE_FOR)
-      items.push(item(text, { key: 'for:' + value, run: () => setNotifications(c, { mute: value === 'forever' ? 'forever' : { minutes: value } }) }));
-  } else {
-    const level = s?.level || 'all';
+      items.push(item(text, { key:'for:' + value, run: () => setNotifications(c, { mute:value === 'forever' ? 'forever' : { minutes:value } }) }));
+  } else if (view === 'levels') {
     for (const [value, text] of LEVELS)
-      items.push(item(text, { key: 'level:' + value, role: 'menuitemradio', checked: level === value, run: () => setNotifications(c, { level: value }) }));
-    items.push(sep());
+      items.push(item(text + (value === 'all' ? ' (default)' : ''), { key:'level:' + value, role:'menuitemradio',
+        checked:(s?.level || 'all') === value, run: () => setNotifications(c, { level:value }) }));
+  } else {
+    if (menu.extras && c.kind === 'voice') {
+      const id = c.channel_id;
+      const joined = media?.call?.channel === id;
+      const openRoom = (fn) => {
+        closeNotifyMenu();
+        const room = settings.channels.find(x => x.channel_id === id && x.accessible !== false);
+        if (!room) return status('That room is no longer available.');
+        selectChannel(room); setDrawer();
+        fn?.(room);
+      };
+      if (joined) {
+        items.push(item('Return to call', { key:'join', symbol:'vol', run: () => openRoom() }));
+        if (media?.call?.listening) {
+          items.push(item('Join with mic', { key:'join-mic', symbol:'mic', run: () => openRoom(() => {
+            if (media?.call?.channel === id && media.call.listening) media.activateMic(media.call);
+          }) }));
+        }
+      } else {
+        items.push(
+          item('Join with mic', { key:'join-mic', symbol:'mic', run: () => openRoom(() => media?.joinExplicit(id, 'mic')) }),
+          item('Join listening only', { key:'join-listen', symbol:'head', run: () => openRoom(() => media?.joinExplicit(id, 'listen')) }),
+          item('Show without joining', { key:'show', symbol:'eye', run: () => openRoom() }),
+        );
+      }
+      if (mgmt) items.push(item('Invite', { key:'invite', symbol:'adduser', run: () => {
+        const from = menu.anchor;
+        closeNotifyMenu();
+        mgmt.openInviteMenu(from, id);
+      } }));
+      items.push(sep());
+    }
+    if (menu.extras && channelHasUnread(c)) items.push(item('Mark as read', { key:'read', symbol:'check', run: () => { closeNotifyMenu(); markChannelRead(c); } }));
     if (s?.muted) items.push(item('Unmute ' + label, { key: 'mute', symbol: 'bell', meta: muteLeft(s), run: () => setNotifications(c, { mute: 'off' }) }));
     else {
-      const mute = item('Mute ' + label, { key: 'mute', symbol: 'bell', meta: '', run: () => { drawNotifyMenu(c, 'mute'); menu.querySelectorAll('button')[1]?.focus(); } });
+      const mute = item('Mute', { key:'mute', symbol:'volx', run: () => enter('mute') });
       mute.setAttribute('aria-haspopup', 'menu');
       mute.append(svgUse('right', 'xs menu-next'));
       items.push(mute);
     }
+    if (!(menu.extras && c.kind === 'voice')) {
+      const levels = item('Notifications', { key:'levels', symbol:'bell', run: () => enter('levels') });
+      levels.setAttribute('aria-haspopup', 'menu');
+      levels.append(svgUse('right', 'xs menu-next'));
+      items.push(levels);
+    }
     if (menu.extras) {
-      items.push(sep());
-      if (channelHasUnread(c)) items.push(item('Mark as read', { key: 'read', symbol: 'check', run: () => { closeNotifyMenu(); markChannelRead(c); } }));
       items.push(item('Copy link', { key: 'link', symbol: 'link', run: () => { closeNotifyMenu(); copyText(channelLink(c.channel_id)); } }));
       // Managing it (rc.4): rename, topic, icon, section, order,
       // permissions, delete; the reason when an entry is not available.
@@ -1439,6 +1562,7 @@ function drawNotifyMenu(c, view = 'levels') {
             it.run(from?.isConnected ? from : $('channels').querySelector('[data-id="' + c.channel_id + '"]'));
           } });
           if (it.popup) b.setAttribute('aria-haspopup', it.popup);
+          if (it.popup === 'menu') b.append(svgUse('right', 'xs menu-next'));
           if (it.danger) b.classList.add('danger');
           if (it.disabled) { b.setAttribute('aria-disabled', 'true'); b.title = it.disabled; b.setAttribute('aria-description', it.disabled); }
           items.push(b);
@@ -1449,15 +1573,13 @@ function drawNotifyMenu(c, view = 'levels') {
         items.push(edit);
       }
     }
-    // There is no server-wide default yet: every channel starts at all.
-    items.push(element('p', 'Default: all messages', 'menu-foot'));
   }
   menu.replaceChildren(...items);
   menu.dataset.view = view;
   menu.dataset.drawn = notifyMenuSignature(s, view, c);
   placeNotifyMenu();
 }
-const notifyMenuSignature = (s, view, c) => [view, s?.level || 'all', !!s?.muted, muteLeft(s), !!$('notify-menu').extras && channelHasUnread(c)].join('|');
+const notifyMenuSignature = (s, view, c) => [view, s?.level || 'all', !!s?.muted, muteLeft(s), !!$('notify-menu').extras && channelHasUnread(c), media?.call?.channel === c.channel_id, !!media?.call?.listening].join('|');
 // An open menu follows its channel's state wherever it changed (another
 // device, the host, a timed mute running out): drawn again from the same
 // state as the sidebar, with keyboard focus on the same item, or on the one
@@ -1469,7 +1591,7 @@ function redrawNotifyMenu() {
   const c = [...(settings?.channels || []), ...dmList].find((x) => x.channel_id === menu.channelId);
   const s = c && stateOf(c.channel_id);
   if (!s) return;
-  const view = menu.dataset.view === 'mute' && !s.muted ? 'mute' : 'levels';
+  const view = menu.dataset.view === 'mute' && s.muted ? 'main' : menu.dataset.view;
   if (menu.dataset.drawn === notifyMenuSignature(s, view, c)) return;
   const before = [...menu.querySelectorAll('button')];
   const at = before.indexOf(document.activeElement);
@@ -1499,7 +1621,7 @@ $('notify-menu').addEventListener('keydown', (e) => {
   const at = items.indexOf(document.activeElement);
   const c = [...(settings?.channels || []), ...dmList].find((x) => x.channel_id === menu.channelId);
   if (e.key === 'ArrowRight' && document.activeElement?.hasAttribute('aria-haspopup')) document.activeElement.click();
-  else if (e.key === 'ArrowLeft' && c && menu.querySelector('strong')?.textContent.startsWith('Mute ')) { drawNotifyMenu(c); menu.querySelector('[aria-haspopup]')?.focus(); }
+  else if (e.key === 'ArrowLeft' && c && menu.dataset.view !== 'main') menu.querySelector('[data-key=back]')?.click();
   else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
     const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : (at + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
     items[next]?.focus();
@@ -1577,6 +1699,7 @@ function contextMenuNodes(menu, anchor, entries) {
     if (it.key) b.dataset.key = it.key;
     if (it.popup) b.setAttribute('aria-haspopup', it.popup);
     b.append(svgUse(it.symbol || 'more', 's'), element('span', it.label));
+    if (it.popup === 'menu') b.append(svgUse('right', 'xs menu-next'));
     if (it.hint) b.append(element('small', it.hint, 'menu-meta shortcut-hint'));
     // Not available to this member (rc.4): shown, with the reason, inert.
     if (it.disabled) {
@@ -1584,6 +1707,19 @@ function contextMenuNodes(menu, anchor, entries) {
       b.title = it.disabled;
       b.setAttribute('aria-description', it.disabled);
       b.onclick = (e) => { e.preventDefault(); status(it.disabled); };
+      return b;
+    }
+    if (it.key === 'invite-voice') {
+      b.onclick = async () => {
+        if (b.hasAttribute('aria-busy') || b.hasAttribute('aria-disabled')) return;
+        b.setAttribute('aria-busy', 'true');
+        const ok = await it.run();
+        b.removeAttribute('aria-busy');
+        if (ok && b.isConnected) {
+          b.querySelector('span').textContent = 'Sent';
+          b.setAttribute('aria-disabled', 'true');
+        }
+      };
       return b;
     }
     b.onclick = () => {
@@ -1610,11 +1746,7 @@ function chromeMenu(e) {
   const t = e.target instanceof Element ? e.target : null;
   if (!t || e.defaultPrevented || !store || sessionLocked) return null;
   const entries = [];
-  if (t.closest('.server-rail')) {
-    entries.push({ symbol: 'chat', label: 'Direct messages', key: 'dms', run: () => openInbox({ focus: true, drawer: true }) });
-    if (clickable('add-server')) entries.push({ symbol: 'plus', label: 'Add a server', key: 'add-server', popup: 'dialog', run: press('add-server') });
-    return ['Server rail', entries];
-  }
+  if (t.closest('.server-rail')) return null;
   if (t.closest('#channel-head') && !t.closest('button, a, input')) {
     if (channel && readStates.has(channel.channel_id)) {
       openNotifyMenu(channel, $('channel-name'), e);
@@ -1626,13 +1758,24 @@ function chromeMenu(e) {
     if (detailsOpen()) entries.push({ symbol: 'link', label: 'Connection details', key: 'connection', popup: 'dialog', run: press('sl-call') });
     entries.push({ symbol: 'search', label: 'Command palette', key: 'palette', popup: 'dialog', run: press('sl-palette') });
     if (!$('sl-shortcuts').hidden) entries.push({ symbol: 'keys', label: 'Keyboard shortcuts', key: 'shortcuts', popup: 'dialog', run: press('sl-shortcuts') });
-    if (settings?.open) entries.push({ symbol: 'gear', label: 'Statusline settings', key: 'appearance', popup: 'dialog', run: () => settings.open('appearance') });
+    if (settings?.pageVisible('developer')) entries.push({ symbol: 'gear', label: 'Statusline settings', key: 'appearance', popup: 'dialog', run: () => {
+      settings.open('developer');
+      settings.goTo('developer', 'statusline-on');
+    } });
     return ['Statusline', entries];
   }
+  // Your own strip is a person, the call panel its room: their menus, not
+  // the channel list's.
+  const strip = t.closest('#me-strip, #voice-dock');
+  if (strip) {
+    if (t.closest('button, a, input') && !t.closest('#my-avatar')) return null;
+    const room = strip.id === 'voice-dock' && settings?.channels?.find((c) => c.channel_id === media?.call?.channel);
+    if (room) openNotifyMenu(room, strip, e);
+    else if (strip.id === 'me-strip' && settings?.me) openMemberMenu(settings.me.member_id, strip, e);
+    return [];
+  }
   if (t.closest('#navigation') && !t.closest('button, a, input, .live-room, .room-member')) {
-    entries.push({ symbol: 'search', label: 'Search or jump to…', key: 'jump', popup: 'dialog', run: press('jump') });
     if (clickable('side-invite')) entries.push({ symbol: 'adduser', label: 'Invite people', key: 'invite', popup: 'dialog', run: press('side-invite') });
-    if (clickable('server-profile-settings')) entries.push({ symbol: 'server', label: 'Server settings', key: 'server-settings', popup: 'dialog', run: press('server-profile-settings') });
     if (mgmt?.can('manage_channels')) {
       entries.push({ symbol: 'plus', label: 'Create channel', key: 'create-channel', popup: 'dialog', run: (from) => mgmt.createChannel({ opener: from }) });
       entries.push({ symbol: 'plus', label: 'Create section', key: 'create-section', popup: 'dialog', run: (from) => mgmt.createSection(from) });
@@ -1644,11 +1787,13 @@ function chromeMenu(e) {
 }
 // Every other right-click (owner feedback rc.4) opens one of the app's
 // menus or none: the browser's own (Back, Reload, Inspect in the Windows
-// app; its page menu on the web) never shows. A text field has Cut, Copy,
-// Paste and Select all; selected text Copy; a link Open link and Copy link;
-// an image Download and Copy image (where the clipboard takes images).
-// Anything else shows nothing. Touch keeps the system's own text handling
-// in a field or a selection (its selection handles and toolbar).
+// app; its page menu on the web) never shows. A text field has the system's
+// menu, with spelling (W199); an older Windows app would show the page menu
+// there, so it gets Cut, Copy, Paste and Select all from us. Selected text
+// has Copy; a link Open link and Copy link; an image Download and Copy image
+// (where the clipboard takes images). Anything else shows nothing. Touch
+// keeps the system's own text handling in a selection.
+const ownTextMenu = () => !!window.__noiseDesktop && !isMacApp() && !window.__noiseDesktop.systemTextMenu;
 const TEXT_FIELD = 'textarea, input:is(:not([type]), [type="text"], [type="search"], [type="url"], [type="email"], [type="tel"], [type="password"], [type="number"]), [contenteditable]:not([contenteditable="false"])';
 function fieldRange(field) {
   try { return field.selectionStart == null ? null : [field.selectionStart, field.selectionEnd]; } catch { return null; }
@@ -1675,15 +1820,15 @@ function editMenu(field) {
   };
   const writeClip = async (text) => { try { await navigator.clipboard.writeText(text); return true; } catch { return false; } };
   const entries = [];
-  if (picked && !locked && !secret) entries.push({ symbol: 'scissors', label: 'Cut', hint: 'Ctrl X', key: 'cut', run: async () => {
+  if (picked && !locked && !secret) entries.push({ symbol: 'scissors', label: 'Cut', hint: keyLabel('Mod+X'), key: 'cut', run: async () => {
     if (await writeClip(picked)) insert('');
     else { back(); if (!document.execCommand('cut')) status('Cut was blocked by the browser.'); }
   } });
-  if (picked && !secret) entries.push({ symbol: 'copy', label: 'Copy', hint: 'Ctrl C', key: 'copy', run: async () => {
+  if (picked && !secret) entries.push({ symbol: 'copy', label: 'Copy', hint: keyLabel('Mod+C'), key: 'copy', run: async () => {
     back();
     if (!(await writeClip(picked)) && !document.execCommand('copy')) status('Copy was blocked by the browser.');
   } });
-  if (!locked) entries.push({ symbol: 'clipboard', label: 'Paste', hint: 'Ctrl V', key: 'paste', run: async () => {
+  if (!locked) entries.push({ symbol: 'clipboard', label: 'Paste', hint: keyLabel('Mod+V'), key: 'paste', run: async () => {
     if (field === $('message')) {
       const current = store, id = channel?.channel_id, value = field.value;
       let paste;
@@ -1692,17 +1837,17 @@ function editMenu(field) {
       if (paste?.text) { insert(paste.text); return; }
       back();
       if (paste?.files) addFiles(paste.files);
-      else status('Can’t read this clipboard item here. Try Ctrl+V or attach the file.');
+      else status('Can’t read this clipboard item here. Try ' + keyLabel('Mod+V') + ' or attach the file.');
       return;
     }
     let text = null;
     try { text = await navigator.clipboard.readText(); } catch {}
-    if (text == null) { back(); status('Paste with Ctrl V: this browser keeps the clipboard from the page.'); return; }
+    if (text == null) { back(); status('Paste with ' + keyLabel('Mod+V') + ': this browser keeps the clipboard from the page.'); return; }
     // Nothing to paste (empty, or not text): the selection stays.
     if (!text) { back(); status('Nothing to paste.'); return; }
     insert(text);
   } });
-  if (plain ? field.value : field.textContent) entries.push({ symbol: 'selectall', label: 'Select all', hint: 'Ctrl A', key: 'select-all', run: () => {
+  if (plain ? field.value : field.textContent) entries.push({ symbol: 'selectall', label: 'Select all', hint: keyLabel('Mod+A'), key: 'select-all', run: () => {
     field.focus({ preventScroll: true });
     if (plain) field.select();
     else getSelection().selectAllChildren(field);
@@ -1746,7 +1891,7 @@ async function downloadPicture(src, name) {
 // clipboard in its place.
 function copyImageEntry(src, img = null) {
   return { symbol: 'image', label: 'Copy image', key: 'copy-image', run: async () => {
-    if (await copyImage(src, img)) status('Image copied.');
+    if (await copyImage(src, img)) copied(null, 'Image copied.');
     else status(canCopyImages() ? COPY_IMAGE_FAILED : 'This browser can’t copy pictures.');
   } };
 }
@@ -1762,17 +1907,17 @@ function linkMenu(a) {
 function fallbackMenu(e, t) {
   const touch = e.pointerType === 'touch';
   const field = t.closest(TEXT_FIELD);
-  if (field) return touch ? 'native' : ['Edit', editMenu(field)];
+  if (field) return touch || !ownTextMenu() ? 'native' : ['Edit', editMenu(field)];
   const sel = getSelection();
   const picked = sel && !sel.isCollapsed ? String(sel).trim() : '';
-  if (picked && sel.containsNode(t, true)) return touch ? 'native' : ['Selection', [{ symbol: 'copy', label: 'Copy', hint: 'Ctrl C', key: 'copy', run: () => copyText(String(sel)) }]];
+  if (picked && sel.containsNode(t, true)) return touch ? 'native' : ['Selection', [{ symbol: 'copy', label: 'Copy', hint: keyLabel('Mod+C'), key: 'copy', run: () => copyText(String(sel)) }]];
   if (t.closest('#lightbox-stage') && lightboxShare) {
     const dl = $('lightbox-download');
     const entries = [];
     if (dl && !dl.hidden) entries.push({ symbol: lightboxShare.external ? 'link' : 'download', label: dl.getAttribute('aria-label') || 'Download', key: 'download', run: () => dl.click() });
     entries.push(copyImageEntry(lightboxShare.src, $('lightbox-img')));
     if (lightboxShare.external) entries.push({ symbol: 'copy', label: 'Copy image link', key: 'link', run: () => copyText(lightboxShare.src) });
-    entries.push({ symbol: 'export', label: 'Share', key: 'share', run: () => shareLightbox() });
+    if (canOpenShareSheet()) entries.push({ symbol: 'export', label: 'Share', key: 'share', run: () => shareLightbox() });
     return [lightboxShare.name || 'Image', entries];
   }
   const a = t.closest('a[href]');
@@ -1862,9 +2007,10 @@ function memberMenuEntries(memberId, anchor) {
   if (!store || !settings || !name) return [];
   const self = memberId === settings.me?.member_id;
   const voiceInfo = media?.memberVoiceInfo(memberId);
-  const entries = [{ symbol: 'user', label: 'Profile', key: 'profile', popup: 'dialog', run: (from) => openMemberCard(memberId, from?.isConnected ? from : anchor, null) }];
-  if (!self) entries.push({ symbol: 'chat', label: 'Message', key: 'message', run: () => openDirectMessage(memberId) });
-  if (!$('message').disabled) entries.push({ symbol: 'at', label: 'Mention', key: 'mention', run: () => mentionInComposer(name) });
+  const contact = [{ symbol: 'user', label: 'Profile', key: 'profile', popup: 'dialog', run: (from) => openMemberCard(memberId, from?.isConnected ? from : anchor, null) }];
+  if (!self) contact.unshift({ symbol: 'chat', label: 'Message', key: 'message', run: () => openDirectMessage(memberId) });
+  const entries = [];
+  if (!$('message').disabled) contact.push({ symbol: 'at', label: 'Mention', key: 'mention', run: () => mentionInComposer(name) });
   // In your call: their volume, for you.
   if (!self && media?.call?.connected && !voiceInfo?.isStreamOnly && voiceInfo?.channelId === media.call.channel) {
     const row = element('div', '', 'menu-volume');
@@ -1876,16 +2022,13 @@ function memberMenuEntries(memberId, anchor) {
     show(media.getUserVolume(memberId));
     slider.oninput = () => {
       const pct = Number(slider.value);
-      if (pct > 0) rememberedUserVolume.set(memberId, pct);
       media.setUserVolume(memberId, pct);
       show(pct);
     };
     row.append(text, slider);
     const muted = media.getUserVolume(memberId) === 0;
-    entries.push('sep', row, { symbol: muted ? 'vol' : 'volx', label: muted ? 'Unmute for me' : 'Mute for me', key: 'mute', run: () => {
-      const now = media.getUserVolume(memberId);
-      if (now > 0) rememberedUserVolume.set(memberId, now);
-      media.setUserVolume(memberId, now === 0 ? (rememberedUserVolume.get(memberId) || 100) : 0);
+    entries.push(row, { symbol: muted ? 'vol' : 'volx', label: muted ? 'Unmute for me' : 'Mute for me', key: 'mute', run: () => {
+      media.toggleUserMute(memberId);
     } });
   }
   const track = !self && voiceInfo?.isStreaming ? liveTrack(voiceInfo.channelId, memberId) : null;
@@ -1893,7 +2036,18 @@ function memberMenuEntries(memberId, anchor) {
   // Invite to your voice channel, and what this member's permissions allow
   // doing to them (rc.4): server mute, move, disconnect, roles, kick, ban.
   const managing = mgmt ? mgmt.memberEntries(memberId, anchor) : [];
-  if (managing.length) entries.push('sep', ...managing);
+  if (entries.length) entries.push('sep');
+  entries.push(...contact);
+  const invite = managing.find(it => it.key === 'invite-voice');
+  if (invite) entries.push(invite);
+  const moderation = () => {
+    const list = mgmt?.memberEntries(memberId, anchor) || [];
+    return list[0]?.key === 'invite-voice' ? list.slice(2) : list;
+  };
+  if (moderation().length) entries.push('sep', {
+    symbol: 'shield', label: 'Moderate', key: 'moderate', popup: 'menu',
+    run: from => openContextMenu(from ?? anchor, null, 'Moderate ' + name, moderation(), { rebuild: moderation }),
+  });
   else if (!self && !mgmt && settings.pageVisible('members')) entries.push('sep', { symbol: 'shield', label: 'Manage member…', key: 'manage', popup: 'dialog', run: () => settings.open('members') });
   return entries;
 }
@@ -1994,17 +2148,37 @@ function parseClientLink(hash) {
   const m = /^#m=(\d+)\.(\d+)(?:\.(\d+))?$/.exec(hash);
   return m ? { channel: Number(m[1]), seq: Number(m[2]), root: m[3] == null ? null : Number(m[3]) } : null;
 }
-async function followLink() {
+async function followLink(fresh = false) {
   const link = pendingLink;
-  if (!link || !store || !settings?.channels) return;
-  pendingLink = null;
+  if (!link || !store || sessionLocked || !readNotifyReady || !settings?.channels) return;
   const target = settings.channels.find((x) => x.channel_id === link.channel && x.accessible) || dmList.find((d) => d.channel_id === link.channel);
+  // A notification can beat the first channel list for a new DM.
+  if (!target && !fresh && !store.offlineView) { requestRefresh(); return; }
+  pendingLink = null;
   if (!target) { status('That link is to a channel you can’t open.'); return; }
-  if (link.seq == null) { selectChannel(target); setDrawer(); return; }
+  if (link.seq == null) {
+    if ($('settings-editor').open) $('settings-editor').close();
+    selectChannel(target);
+    setDrawer();
+    return;
+  }
   const got = await showInFeed(link.channel, link.root ?? link.seq);
   if (got === 'shown' && link.root != null) openThread(link.root, null, { at: link.seq });
   else if (got === 'gone' || got === 'missing') status('That message is no longer here.');
 }
+
+// A message or channel link to this server opens in place (D05). With Ctrl,
+// Cmd, Shift or the middle button it is the browser's, as any link.
+document.addEventListener('click', (e) => {
+  if (e.defaultPrevented || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !store || sessionLocked) return;
+  const a = e.target.closest?.('a[href]');
+  if (!a || a.origin !== location.origin || a.pathname !== location.pathname || a.search) return;
+  const link = parseClientLink(a.hash);
+  if (!link) return;
+  e.preventDefault();
+  pendingLink = link;
+  followLink();
+});
 
 // OS notifications (work package 4 provides the hook; the opt-in belongs to
 // Settings, work package 10). A channel's count going up while the page is
@@ -2013,7 +2187,7 @@ async function followLink() {
 // muted. Unhandled, with the opt-in on and the browser's permission given,
 // a Notification names the channel and nothing of the message.
 const NOTIFY_KEY = 'noise.notify.desktop.v1';
-let macOffered = false, sharingMacScreen = false, macNotificationsOn = false;
+let closeOffer = null, macOffered = false, sharingMacScreen = false, macNotificationsOn = false;
 if (isMacApp()) {
   window.addEventListener('noise-mac', ({ detail }) => {
     if (detail?.type === 'notification' && !sessionLocked) openNotified(detail.channelId);
@@ -2021,15 +2195,21 @@ if (isMacApp()) {
       macNotificationsOn = detail.enabled === true;
       $('notif-desktop').checked = macNotificationsOn;
     }
+    if (detail?.type === 'voice-moved') leftVoice(detail.from);
+    // The Mac keeps trying behind a page it restored without the server.
+    if (detail?.type === 'retryConnection') tryOnline(false);
+    if (detail?.type === 'action' && detail.action === 'settings' && !$('settings-editor').open) $('open-settings')?.click();
     if (detail?.type === 'share') sharingMacScreen = !!detail.screen && !['ended', 'cancelled', 'error'].includes(detail.state);
   });
-  window.addEventListener('noise:session-cleared', () => {
-    document.querySelector('.stream-toast[data-kind="mac-notify"]')?.remove();
-    sharingMacScreen = false;
-  });
+  window.addEventListener('noise:session-cleared', () => { sharingMacScreen = false; });
 }
+// The offer ends with the session, or once Settings has answered it.
+for (const answered of ['noise:session-cleared', 'noise:desktop-notifications'])
+  window.addEventListener(answered, () => closeOffer?.());
 function notificationsOn() {
   if (isMacApp()) return macNotificationsOn;
+  // The phone worker owns system alerts. Keep the existing foreground cue.
+  if (!window.__noiseDesktop && isMobileDevice()) return false;
   try { return localStorage.getItem(NOTIFY_KEY) === 'on'; } catch { return false; }
 }
 // What notifies is the arrival itself (chat.mjs arrival: a message from
@@ -2078,6 +2258,10 @@ function noteArrivals(s, fromEvent = false) {
   if (kind && readNotifyReady) notifyArrival(c, kind);
 }
 let lastMessageCue = -Infinity, lastWasMention = false;
+// Everyone watching a whole shared display would read a notification naming
+// a person (C08). The apps know their own shares; this is the browser's.
+const sharingWholeScreen = () => sharingMacScreen ||
+  share?.active?.stream?.getVideoTracks?.()[0]?.getSettings?.().displaySurface === 'monitor';
 function notifyArrival(c, kind) {
   if (sessionLocked || !readStates.has(c.channel_id)) return;
   const mention = kind === 'mention';
@@ -2093,10 +2277,14 @@ function notifyArrival(c, kind) {
     if (performance.now() - lastMessageCue > 800 || (mention && !lastWasMention)) {
       lastMessageCue = performance.now();
       lastWasMention = mention;
-      interactionCue(detail.kind);
+      if (settings?.alerts && isMobileDevice()) {
+        const state = stateOf(c.channel_id);
+        const seq = mention ? Math.max(state?.last_mention_seq ?? 0, state?.last_thread_mention_seq ?? 0) : state?.last_other_seq;
+        settings.alerts.messageCue(c.channel_id, seq, () => interactionCue(detail.kind));
+      } else interactionCue(detail.kind);
     }
   }
-  if (focused || !on || (c.isDm && sharingMacScreen)) return;
+  if (focused || !on || (c.isDm && sharingWholeScreen())) return;
   const where = c.isDm ? 'from ' + c.name : 'in #' + c.name;
   systemNotification((mention ? 'You were mentioned ' : 'New message ') + where, c.channel_id, 'noise:' + c.channel_id, { kind: c.isDm ? 'dm' : 'other' });
 }
@@ -2112,7 +2300,7 @@ function systemNotification(body, channelId, tag, { silent = false, kind = 'othe
   }
   const desktop = window.__noiseDesktop;
   if (desktop?.notify) {
-    desktop.notify({ title: serverProfile.name || 'Noise', body, channelId, silent });
+    desktop.notify({ title: serverProfile.name || 'Noise', body, channelId, silent, kind });
     return;
   }
   if (typeof Notification !== 'function' || Notification.permission !== 'granted') return;
@@ -2140,13 +2328,13 @@ function notifyVoiceInvite(invite) {
   const played = interactionCue('invite');
   const focused = document.hasFocus() && !document.hidden;
   const on = notificationsOn();
-  if (focused || !on || store?.offlineView || sharingMacScreen) return;
+  if (focused || !on || store?.offlineView || sharingWholeScreen()) return;
   if (isMacApp()) return systemNotification(invite.who + ' invites you to ' + invite.room, invite.channel_id, '', { kind: 'invite' });
-  systemNotification(invite.who + ' invites you to ' + invite.room, invite.channel_id, 'noise:invite:' + invite.invite_id, { silent: played });
+  systemNotification(invite.who + ' invites you to ' + invite.room, invite.channel_id, 'noise:invite:' + invite.invite_id, { silent: played, kind: 'invite' });
 }
 // Its click shows Noise on that conversation.
 window.addEventListener('noise-desktop-notification', (e) => openNotified(e.detail?.channelId));
-// Noise for Windows asks once, after the first sign-in, whether to show
+// The desktop apps ask once, after a conversation, whether to show
 // notifications (rc.3 F-10). They stay off until chosen: a notification
 // names the conversation (and a DM's sender) on screen, so it is opt-in.
 // Settings › Notifications changes it later.
@@ -2156,26 +2344,19 @@ function offerDesktopNotifications() {
     macOffered = true;
     const current = store;
     window.noiseMac.request('notificationState', { offer: true }).then(state => {
-      if (current !== store || sessionLocked) return;
+      if (current !== store || sessionLocked || media?.call || media?.prompt || media?.pendingMove) return;
       macNotificationsOn = state.enabled === true;
       if (state.offered !== false || state.enabled) return;
-      const box = toast('mac-notify', 'Show Mac notifications?', 'Get mentions, direct messages and voice invites in the background. DMs show the sender and server only.', 'Enable', async button => {
+      const { box, later, close } = askNotifications('mac-notify', 'Show Mac notifications?', 'Get mentions, direct messages and voice invites in the background. DMs show the sender and server only.', async button => {
         later.disabled = button.disabled = true;
         try {
           await setMacNotifications(true);
-          box.remove();
+          close();
         } catch (error) {
-          box.querySelector('small').textContent = error.message || 'Check System Settings → Notifications and try again.';
+          box.querySelector('small').textContent = error.message || 'Check System Settings › Notifications, then try again.';
           later.disabled = button.disabled = false;
         }
-      }, { persistent: true });
-      box.setAttribute('role', 'status');
-      box.querySelector('svg')?.replaceWith(icon('bell'));
-      const later = document.createElement('button');
-      later.type = 'button';
-      later.textContent = 'Not now';
-      later.onclick = () => box.remove();
-      box.querySelector('button').before(later);
+      });
     }).catch(() => { macOffered = false; });
     return;
   }
@@ -2184,9 +2365,32 @@ function offerDesktopNotifications() {
     if (localStorage.getItem(NOTIFY_KEY) != null) return;
     localStorage.setItem(NOTIFY_KEY, 'off');
   } catch { return; }
-  const box = toast('notify', 'Show Windows notifications?', 'For mentions and direct messages while Noise is in the background. You can change this in Settings.', 'Turn on',
-    () => window.dispatchEvent(new CustomEvent('noise:desktop-notifications', { detail: { on: true } })));
+  const { close } = askNotifications('notify', 'Show Windows notifications?', 'Get mentions, direct messages and voice invites in the background. You can change this in Settings.', () => {
+    close();
+    window.dispatchEvent(new CustomEvent('noise:desktop-notifications', { detail: { on: true } }));
+  });
+}
+// W174: the same offer in both apps. It waits for Enable or Not now.
+function askNotifications(kind, title, detail, enable) {
+  const previous = document.activeElement;
+  const box = toast(kind, title, detail, 'Enable', enable, { persistent: true });
+  box.setAttribute('role', 'status');
   box.querySelector('svg')?.replaceWith(icon('bell'));
+  const accept = box.querySelector('button');
+  accept.className = 'btn-accent';
+  const later = document.createElement('button');
+  later.type = 'button';
+  later.textContent = 'Not now';
+  const close = () => {
+    const focused = box.contains(document.activeElement);
+    box.remove();
+    if (focused && previous?.isConnected && previous.checkVisibility()) previous.focus({ preventScroll: true });
+    if (closeOffer === close) closeOffer = null;
+  };
+  closeOffer = close;
+  later.onclick = close;
+  accept.before(later);
+  return { box, accept, later, close };
 }
 // A message in a conversation this page did not list yet (a new DM): its
 // state came with the event, its name with this channel list. It notifies
@@ -2260,12 +2464,52 @@ function inboxFocusTarget() {
   const rows = [...$('inbox-list').querySelectorAll('button')].filter((b) => b.checkVisibility?.() ?? true);
   return $('inbox-list').querySelector('button[aria-current=page]') || rows[0] || $('inbox-find');
 }
-// Pick someone in Members, then Message (also the empty inbox's way in).
-function startConversation() {
-  if (!store) return;
-  if (isNarrowRoster()) setDrawer('people');
-  else { rosterOpenDesktop = true; syncRosterVisibility(); }
-  status('Pick someone in Members, then choose Message.');
+function startConversation(event) {
+  const current = store;
+  if (!current || sessionLocked) return;
+  const search = element('input');
+  search.type = 'search';
+  search.maxLength = 64;
+  search.autocomplete = 'off';
+  search.placeholder = 'Search members';
+  search.setAttribute('aria-label', search.placeholder);
+  const list = element('div', '', 'vinvite-list');
+  list.setAttribute('role', 'group');
+  list.setAttribute('aria-label', 'Members');
+  const summary = element('p', '', 'sr-only');
+  summary.setAttribute('role', 'status');
+  const touch = matchMedia('(pointer: coarse)').matches;
+  const dlg = openDialog({ title: 'New message', className: 'vinvite-dialog dm-picker', body: [search, summary, list], opener: event?.currentTarget,
+    actions: [{ kind: 'cancel', label: 'Cancel' }],
+    focus: () => touch ? list.parentNode.querySelector('[data-action=cancel]') : search });
+  const draw = () => {
+    const matches = mentionMatches(mentionPeople(true), search.value.trim().replace(/^@/, ''), 50);
+    list.replaceChildren(...matches.map(({id, name}) => {
+      const row = element('button', '', 'vinvite-row dm-pick');
+      row.type = 'button';
+      row.append(settings.badge('member', profiles.get(id) || { member_id: id }, name), element('span', name));
+      row.onclick = () => {
+        if (store !== current || sessionLocked || !dlg.dialog.open || dlg.signal.aborted) return;
+        if (members.get(id) !== name || id === settings.me.member_id) { draw(); return; }
+        dlg.close();
+        openDirectMessage(id);
+      };
+      return row;
+    }));
+    summary.textContent = matches.length ? 'First match, ' + matches[0].name : 'No matching members.';
+    if (!matches.length) list.append(element('p', summary.textContent, 'mgmt-note'));
+    list.scrollTop = 0;
+  };
+  search.oninput = draw;
+  const choose = event => {
+    event.preventDefault();
+    list.querySelector('button')?.click();
+  };
+  search.onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) choose(event);
+  };
+  dlg.form.onsubmit = choose;
+  draw();
 }
 function inboxRow(c, serverLabel) {
   const button = element('button', '', 'inbox-row dm-channel');
@@ -2278,7 +2522,7 @@ function inboxRow(c, serverLabel) {
   if (when) {
     const stamp = element('span', when, 'inbox-when tabular');
     stamp.setAttribute('aria-hidden', 'true');
-    stamp.title = new Date(c.last_activity_ms).toLocaleString();
+    stamp.title = dateTime(c.last_activity_ms);
     button.append(stamp);
   }
   button.append(element('span', '', 'current-mark'));
@@ -2400,10 +2644,6 @@ window.addEventListener('noise:servers', () => { if (store) renderInbox(); });
 $('me-mute').onclick = () => { media?.toggleSelfMute(); syncWorkspaceChrome(); };
 $('me-deafen').onclick = () => { media?.toggleDeafen(); syncWorkspaceChrome(); };
 $('voice-layout').onclick = () => openHeadMenu($('voice-layout'), true);
-$('voice-pop').onclick = () => {
-  const views = media?.activeViews() || [];
-  (views.find((v) => v.figure.classList.contains('primary-stream')) || views[0])?.figure.querySelector('[data-stream-action=pop]')?.click();
-};
 // A voice room's invite (rc.4): members to this room first, a link second.
 $('voice-invite').onclick = (e) => {
   if (channel?.kind !== 'voice') return;
@@ -2507,7 +2747,10 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (overlayOpen()) return;
-  if (e.key === 'Escape' && channel?.kind === 'voice' && voiceChatOpen) {
+  // The phone's room chat is part of the page, not a dismissible drawer.
+  // Leave the key to Stats even after Tab has moved outside the picture.
+  if (e.key === 'Escape' && media?.lastStats?.statsBox?.isConnected && !media.lastStats.statsBox.hidden) return;
+  if (e.key === 'Escape' && channel?.kind === 'voice' && voiceChatOpen && currentLayout() !== 'phone') {
     e.preventDefault();
     setVoiceChatOpen(false);
     $('voice-chat-toggle').focus();
@@ -2641,13 +2884,23 @@ const touchSidebar = () => !navIsDrawer() && coarsePointer.matches;
 function liveWatchAction(live) {
   return live.closest('.live-room')?.querySelector('.room-media-actions .media-source[data-member-id="' + live.dataset.memberId + '"] [data-action="watch-stream"]');
 }
+// W200: at the two-stream limit, Watch asks which stream to replace.
+function replaceFromTag(live) {
+  const watch = liveWatchAction(live);
+  if (!watch || !(media?.watching.size >= 2) || watch.getAttribute('aria-pressed') === 'true') return false;
+  const room = Number(live.closest('.room-member').dataset.roomId), member = Number(live.dataset.memberId);
+  const track = liveTrack(room, member);
+  if (track) media.chooseReplacement(room, track, live);
+  else status('That stream has ended.');
+  return true;
+}
 function syncLiveTags() {
   for (const live of $('channels').querySelectorAll('button.occupant-live-tag')) {
     const watch = liveWatchAction(live);
     const name = live.closest('.room-member')?.querySelector('.occupant-name')?.textContent || 'Member';
     const watching = watch?.getAttribute('aria-pressed') === 'true';
     const self = Number(live.dataset.memberId) === settings?.me?.member_id;
-    const limit = touchSidebar() && !self && !watching && !!watch && media?.watching.size >= 2;
+    const limit = !self && !watching && !!watch && media?.watching.size >= 2;
     const label = self ? 'Your live stream · Open room' : !watch ? name + '’s stream unavailable'
       : limit ? 'Watch ' + name + '’s stream · Two-stream limit reached. Choose a stream to replace.'
       : (watching ? 'Stop watching ' : 'Watch ') + name + '’s stream';
@@ -2717,7 +2970,7 @@ function gateThreadComposer() {
   input.disabled = sessionLocked || !!blocked;
   if (!input.dataset.placeholder) input.dataset.placeholder = input.placeholder;
   input.placeholder = blocked || input.dataset.placeholder;
-  for (const id of ['thread-emoji', 'thread-gif', 'thread-slash', 'thread-more']) $(id).disabled = sessionLocked || !!blocked;
+  for (const id of ['thread-attach', 'thread-emoji', 'thread-gif']) $(id).disabled = sessionLocked || !!blocked;
 }
 // Why this member may not join a voice channel (null: they may).
 function joinBlock(id, { accessOnly = false, ignoreChannel = null } = {}) {
@@ -2810,6 +3063,7 @@ function syncWorkspaceChrome() {
   syncLiveTags();
   syncEventRows();
   syncNavFold();
+  paintMutedBell();
   const voice = channel?.kind === 'voice';
   const summary = voice ? media?.stageSummary(channel.channel_id) : null;
   // In a voice room members can be invited to it without a link (rc.4):
@@ -2828,8 +3082,6 @@ function syncWorkspaceChrome() {
     const showSwitcher = !!summary?.hasWatched;
     $('stage-view-switcher').hidden = !showSwitcher;
     $('voice-layout').hidden = !showSwitcher;
-    // Pop out from every layout (rc.8), not only Focus.
-    $('voice-pop').hidden = !media.activeViews(channel.channel_id).length;
     $('voice-invite').hidden = $('invite-friend').hidden && !voiceInvites;
     if (showSwitcher) {
       const grid = $('stage-view-grid');
@@ -2847,7 +3099,7 @@ function syncWorkspaceChrome() {
       $('voice-layout').setAttribute('aria-label', 'Layout: ' + left + ' or Focus');
     }
   } else {
-    $('voice-layout').hidden = $('voice-pop').hidden = $('voice-invite').hidden = true;
+    $('voice-layout').hidden = $('voice-invite').hidden = true;
     $('stage-view-switcher').hidden = true;
     if (channel?.isDm) topic = 'Direct message';
     else if (channel?.private) topic = 'Private channel';
@@ -2875,20 +3127,26 @@ function syncWorkspaceChrome() {
     $('me-strip').dataset.presence = navigator.onLine ? 'online' : 'offline';
   }
   const call = media?.call;
-  const micOff = !!(call ? (call.muted || call.listening || media.deafened) : (media?.premuted || media?.deafened));
+  const restricted = call && !call.listening && media.serverMuted?.();
+  const micOff = !!(call ? (restricted || call.muted || call.listening || media.deafened) : (media?.premuted || media?.deafened));
   const deaf = !!media?.deafened;
   const meMute = $('me-mute'), meDeafen = $('me-deafen');
   if (call?.listening) meMute.removeAttribute('aria-pressed');
   else meMute.setAttribute('aria-pressed', String(micOff));
   meMute.classList.toggle('bad', micOff && !call?.listening);
-  // Deafened is muted too, shown at full strength (not faded as disabled):
-  // the mute waits, and undeafening gives back the one from before.
-  meMute.disabled = deaf;
+  meMute.disabled = !!restricted || deaf && !call?.connected;
   meMute.classList.toggle('held-by-deafen', deaf);
-  const muteWord = call?.listening ? 'Turn on microphone' : deaf ? 'Muted while deafened' : micOff ? 'Unmute' : 'Mute';
+  const muteWord = call?.listening ? 'Turn on microphone' : restricted ? 'Muted by a moderator' : deaf ? call?.connected ? 'Undeafen and unmute' : 'Muted while deafened' : micOff ? 'Unmute' : 'Mute';
   meMute.setAttribute('aria-label', muteWord);
   meMute.title = meMute.dataset.title = muteWord;
   meMute.querySelector('use')?.setAttribute('href', micOff ? '#i-micoff' : '#i-mic');
+  const railMic = $('rail-mic');
+  railMic.disabled = !call || meMute.disabled;
+  railMic.title = railMic.dataset.title = call ? muteWord : 'Not in a call';
+  railMic.setAttribute('aria-label', railMic.title);
+  if (call?.listening) railMic.removeAttribute('aria-pressed');
+  else railMic.setAttribute('aria-pressed', String(!!call && micOff));
+  railMic.querySelector('use')?.setAttribute('href', !call || micOff ? '#i-micoff' : '#i-mic');
   meDeafen.setAttribute('aria-pressed', String(deaf));
   meDeafen.classList.toggle('bad', deaf);
   meDeafen.setAttribute('aria-label', deaf ? 'Undeafen' : 'Deafen');
@@ -2912,22 +3170,32 @@ function syncWorkspaceChrome() {
 // Statusline (mockup .sl). Minimal: the call room and ping, or "Not in a call
 // · <server>". On call screens (a voice room is open) it adds the watched
 // stream, voice audio and host · version. Hidden by Appearance → Statusline.
-let statusStats = null, statusTimer = null, statusPolling = false;
+let statusStats = null, statusTimer = null, statusPolling = false, statusPeriod = 0;
 function stopStatusline() {
   clearInterval(statusTimer);
   statusTimer = null;
+  statusPeriod = 0;
   statusStats = null;
 }
 async function pollStatusline() {
-  if (statusPolling || !media) return;
+  if (statusPolling || !media || document.hidden || !statusTimer) return;
+  const timer = statusTimer, healthOnly = statusPeriod === 4000;
   statusPolling = true;
+  let stats;
   try {
-    statusStats = await media.connectionStats();
+    stats = await media.connectionStats({ healthOnly });
   } catch {
-    statusStats = null;
+    stats = null;
   } finally {
     statusPolling = false;
   }
+  if (timer !== statusTimer) return;
+  if (healthOnly) {
+    // The call paints its own signal and warning. Leave the hidden bar alone.
+    if (currentLayout() === 'phone') syncMobile({ media, channel, server: serverName() });
+    return;
+  }
+  statusStats = stats;
   drawStatusline();
 }
 function drawStatusline() {
@@ -2938,10 +3206,17 @@ function drawStatusline() {
   // while the optional statusline is off. Share one poller between both.
   const wantStats = !!(call || watching) && !document.hidden &&
     (document.body.dataset.statusline !== 'off' || media.connectionPop?.matches(':popover-open'));
-  if (wantStats && !statusTimer) {
-    statusTimer = setInterval(pollStatusline, 2000);
-    pollStatusline();
-  } else if (!wantStats && statusTimer) stopStatusline();
+  // Loss and ping belong to the call even with the optional readout off.
+  // Never run a second sampler, or wake one for a hidden page or idle watch.
+  const period = wantStats ? 2000 : call && !document.hidden ? 4000 : 0;
+  if (period !== statusPeriod) {
+    stopStatusline();
+    if (period) {
+      statusPeriod = period;
+      statusTimer = setInterval(pollStatusline, period);
+      pollStatusline();
+    }
+  }
   const stats = wantStats ? statusStats : null;
   const callSeg = $('sl-call');
   callSeg.classList.toggle('is-idle', !call);
@@ -3159,9 +3434,6 @@ function memberCardActions(card, memberId) {
   const message = action('message', 'Message');
   message.firstChild.classList.add('is-active');
   message.onclick = () => { card.hidePopover(); openDirectMessage(memberId); };
-  const show = action('show-invite', 'Show voice invitation', 'adduser');
-  show.setAttribute('aria-expanded', 'false');
-  show.setAttribute('aria-controls', 'member-invitation');
   const watch = action('watch', 'Watch');
   const moderate = action('moderate', 'Moderate', 'shield');
   moderate.setAttribute('aria-haspopup', 'menu');
@@ -3186,77 +3458,56 @@ function memberCardActions(card, memberId) {
   };
 
   let destination = null;
-  // Phones already show the named invitation directly. Keep that action
-  // until a call change retires it, then require a fresh disclosure.
-  let direct = document.body.dataset.layout === 'phone';
-  const collapse = () => {
-    destination = null;
-    send.hidden = true;
-    show.setAttribute('aria-expanded', 'false');
-    placeMemberCard(card);
-    show.focus();
+  let sent = false;
+  card.onkeydown = event => {
+    if (!event.isComposing && event.key === 'Enter' && event.repeat) event.preventDefault();
   };
-  show.onclick = () => {
-    if (destination !== null) { collapse(); return; }
-    const invite = invitation(entries());
-    if (!invite) return;
-    note.hidden = true;
-    destination = invite.channelId;
-    send.textContent = invite.label;
-    send.hidden = false;
-    show.setAttribute('aria-expanded', 'true');
-    placeMemberCard(card);
-    send.focus();
-  };
-  card.onkeydown = (event) => {
-    if (event.isComposing) return;
-    if (event.key === 'Enter' && event.repeat) event.preventDefault();
-    if (event.key === 'Escape' && !direct && destination !== null) {
-      event.preventDefault();
-      event.stopPropagation();
-      collapse();
-    }
-  };
-  send.onclick = () => {
-    if (!card.matches(':popover-open') || !card.contains(send) || send.hidden) return;
+  send.onclick = async () => {
+    if (!card.matches(':popover-open') || !card.contains(send) || send.hidden || sent || send.hasAttribute('aria-busy')) return;
     const invite = invitation(entries());
     if (!invite || invite.channelId !== destination || invite.label !== send.textContent) {
       refreshMemberCard();
       return;
     }
-    card.hidePopover();
-    invite.run();
+    send.setAttribute('aria-busy', 'true');
+    const ok = await invite.run();
+    send.removeAttribute('aria-busy');
+    if (!send.isConnected) return;
+    if (!ok) {
+      if (send.hidden && card.matches(':popover-open')) refreshMemberCard();
+      return;
+    }
+    sent = true;
+    send.setAttribute('aria-disabled', 'true');
+    send.textContent = 'Sent';
+    note.textContent = 'Sent';
+    if (send.hidden) note.hidden = false;
   };
   card.syncActions = (name, info) => {
     const list = entries(), invite = invitation(list);
     const active = document.activeElement;
-    if (direct && destination === null && invite) {
+    if (!sent && destination === null && note.hidden && invite) {
       destination = invite.channelId;
+      send.textContent = invite.label;
       send.hidden = false;
     }
-    if (destination !== null && destination !== invite?.channelId) {
-      // Preserve the entire former target, even after a long name shortens.
+    if (!sent && destination !== null && (destination !== invite?.channelId || invite.label !== send.textContent)) {
+      // W63: retire the whole target in place. Never retarget a pending tap.
       note.style.minHeight = send.offsetHeight + 'px';
       send.hidden = true;
       note.hidden = false;
       destination = null;
-      direct = false;
-      show.setAttribute('aria-expanded', 'false');
     }
-    if (!note.hidden) {
-      const call = media?.call;
-      const room = call?.connected && (media.rooms.get(call.channel)?.name || call.name);
-      const text = room ? 'Now in ' + room + ' · No invite sent' : 'Call changed · No invite sent';
+    if (!sent && !note.hidden) {
+      const room = media?.call?.connected && (media.rooms.get(media.call.channel)?.name || media.call.name);
+      const text = send.hasAttribute('aria-busy') ? 'Sending…' : room ? 'Now in ' + room + ' · No invite sent' : 'Call changed · No invite sent';
       if (note.textContent !== text) note.textContent = text;
     }
-    if (destination !== null && invite.label !== send.textContent) send.textContent = invite.label;
-    show.hidden = direct || (!invite && note.hidden);
-    show.setAttribute('aria-disabled', String(!invite));
     watch.hidden = !info?.isStreaming || !liveTrack(info.channelId, memberId);
     moderate.hidden = !moderation(list).length;
     moderate.title = 'Moderate ' + name;
     moderate.setAttribute('aria-label', moderate.title);
-    if (active === send && send.hidden) show.focus({ preventScroll: true });
+    if (active === send && send.hidden) message.focus({ preventScroll: true });
     else if (active?.hidden && row.contains(active)) message.focus({ preventScroll: true });
   };
   return actions;
@@ -3405,19 +3656,13 @@ function openMemberCard(memberId, anchor, event, { refresh = false } = {}) {
 
     slider.oninput = () => {
       const pct = Number(slider.value);
-      if (pct > 0) rememberedUserVolume.set(memberId, pct);
       media.setUserVolume(memberId, pct);
       syncVolUi(pct);
     };
     muteBtn.onclick = () => {
-      const nowVol = media.getUserVolume(memberId);
-      const next = nowVol === 0 ? (rememberedUserVolume.get(memberId) || 100) : 0;
-      if (nowVol > 0) rememberedUserVolume.set(memberId, nowVol);
-      media.setUserVolume(memberId, next);
-      syncVolUi(next);
+      syncVolUi(media.toggleUserMute(memberId));
     };
     resetBtn.onclick = () => {
-      rememberedUserVolume.set(memberId, 100);
       media.setUserVolume(memberId, 100);
       syncVolUi(100);
       slider.focus({ preventScroll: true });
@@ -3587,7 +3832,7 @@ function refreshOnline(current, claim = null, force = false) {
             const movedCall = call.followingMove ? call : null;
             media.endCall({ moved: true, suppressRoomChange: !!movedCall });
             if (claim && movedCall && !remoteVoice) {
-              media.recordMoveFailure?.(movedCall, 'Your voice connection could not be claimed. Try again.', { canRetry: true });
+              media.recordMoveFailure?.(movedCall, 'Your voice connection couldn’t be claimed. Try again.', { canRetry: true });
             } else {
               status(remoteVoice ? 'Voice is on another device.' : 'This call has ended.');
             }
@@ -3665,7 +3910,7 @@ $('reply-cancel')?.addEventListener('click', () => { setReply(null); $('message'
 // height when empty so the composer does not jump.
 // A typing event says only "typing now" (the host sends one at most every
 // 3 s while someone types): each lasts TYPING_TTL_MS from its arrival on
-// this page's clock (W12). A sweep runs while any is held, so the line
+// this page's clock. A sweep runs while any is held, so the line
 // clears on time on every page, also after a sleep or a throttled timer
 // (visibility, focus and pageshow sweep too).
 const TYPING_TTL_MS = 7000;
@@ -3840,6 +4085,7 @@ function surfaceOpener(box) {
 }
 // The palette and the shortcut sheet (palette.mjs returnTarget) take focus
 // back to the control a popover was opened from: this manager's word.
+if (window.NoiseShell) window.NoiseShell.serverDestination = serverDestination;
 if (window.NoiseShell) window.NoiseShell.surfaceOpener = (box) => (surfaceOpeners.has(box) ? surfaceOpener(box) : null);
 // The opener as drawn now announces the open surface and is its anchor; the
 // one drawn before it (replaced by a redraw) no longer announces anything,
@@ -4186,7 +4432,7 @@ function placePopover(pop, anchor) {
     return;
   }
   // A composer's picker sits above the whole composer card, so the text
-  // being written stays in view (W8, W9, W10).
+  // being written stays in view.
   const card = r && anchor.closest?.('.comp, .thread-comp');
   if (card) {
     const c = card.getBoundingClientRect();
@@ -4589,7 +4835,7 @@ function openEmojiPicker(anchor, onPick, target = null) {
     drawGroups();
     if (focusIn === search) search.focus();
   }).catch(() => {
-    if (wrap.isConnected) body.replaceChildren(element('p', 'Emoji could not load. Close and open the picker to try again.', 'empty'));
+    if (wrap.isConnected) body.replaceChildren(element('p', 'Emoji couldn’t load. Close and open the picker to try again.', 'empty'));
   });
 }
 
@@ -5441,7 +5687,8 @@ const COPY_IMAGE_FAILED = 'Couldn’t copy the picture. Download it, or copy its
 // copies the picture, not its address or the page's selection.
 async function copyFocusedImage(img, done) {
   const src = img.media?.src || img.currentSrc || img.src;
-  done(await copyImage(src, img) ? 'Image copied.' : canCopyImages() ? COPY_IMAGE_FAILED : 'This browser can’t copy pictures.');
+  if (await copyImage(src, img)) return copied(null, 'Image copied.');
+  done(canCopyImages() ? COPY_IMAGE_FAILED : 'This browser can’t copy pictures.');
 }
 document.addEventListener('keydown', (e) => {
   if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'c') return;
@@ -5499,6 +5746,7 @@ export function openImageLightbox({ src, title = 'Image', downloadUrl = null, do
   lightboxOutbox = outbox;
   lightboxShare = { src, name: downloadName || title, external, cid: from?.id ?? null };
   if ($('lightbox-copy')) $('lightbox-copy').hidden = !canCopyImages();
+  if ($('lightbox-share')) $('lightbox-share').hidden = !canOpenShareSheet();
   lightboxState.scale = 1;
   lightboxState.x = 0;
   lightboxState.y = 0;
@@ -5513,6 +5761,8 @@ export function openImageLightbox({ src, title = 'Image', downloadUrl = null, do
       dl.href = downloadUrl;
       const label = downloadName ? 'Download' : 'Open original';
       if (downloadName) dl.setAttribute('download', downloadName); else dl.removeAttribute('download');
+      // A download stays here: a new tab would open blank or be blocked.
+      dl.target = downloadName ? '' : '_blank';
       dl.setAttribute('aria-label', label);
       dl.title = label;
       setIcon(dl, downloadName ? 'download' : 'link');
@@ -5530,18 +5780,20 @@ export function openImageLightbox({ src, title = 'Image', downloadUrl = null, do
 // Copy: the picture itself, as the context menu's Copy image.
 async function copyLightboxImage() {
   if (!lightboxShare) return;
-  if (await copyImage(lightboxShare.src, $('lightbox-img'))) lightboxToast('Image copied');
+  if (await copyImage(lightboxShare.src, $('lightbox-img'))) copied($('lightbox-copy'), 'Image copied.');
   else lightboxToast(canCopyImages() ? 'Couldn’t copy the picture' : 'This browser can’t copy pictures');
 }
 // Share: the platform's share sheet where there is one (the file itself
 // where it takes files, another site's picture by its address); otherwise
 // the picture is copied, or its link, and a toast says which.
+// Without the system's share sheet there is nothing Share could open.
+const canOpenShareSheet = () => typeof navigator.share === 'function';
 async function shareLightbox() {
   const it = lightboxShare;
   if (!it) return;
   const msg = it.cid ? currentMessage(it.cid) : null;
   const link = it.external ? it.src : msg ? messageLink(cidChannel(it.cid), msg) : null;
-  if (typeof navigator.share === 'function') {
+  if (canOpenShareSheet()) {
     try {
       if (!it.external) {
         const blob = await (await fetch(it.src)).blob();
@@ -5662,15 +5914,21 @@ function interactionCue(kind) {
 }
 
 // Copy to the clipboard and say so on the control that asked.
+function copied(control, text = 'Copied.') {
+  const target = $('image-lightbox')?.open ? $('lightbox-copy-status') : $('copy-status');
+  target.replaceChildren(document.createTextNode(text));
+  const icon = control?.querySelector('use');
+  if (!icon) return;
+  const original = icon.getAttribute('href');
+  if (original === '#i-check') return;
+  icon.setAttribute('href', '#i-check');
+  setTimeout(() => { if (icon.getAttribute('href') === '#i-check') icon.setAttribute('href', original); }, 1500);
+}
 async function copyText(text, control) {
   try {
     await navigator.clipboard.writeText(text);
     if (/^https?:/.test(text)) interactionCue('copy');
-    if (control) {
-      const label = control.querySelector('span');
-      if (label) { label.textContent = 'Copied'; setTimeout(() => { if (label.isConnected) label.textContent = 'Copy'; }, 1500); }
-    }
-    status('Copied.');
+    copied(control);
   } catch {
     status('Copy was blocked by the browser.');
   }
@@ -5861,7 +6119,11 @@ function rememberReadStates() {
 // Sidebar rows: bold with a pill for unread, a red count for mentions, and
 // "muted" on muted channels. Painted in place, so a count never rebuilds
 // the sidebar.
+function paintMutedBell() {
+  $('head-notifications').hidden = !channelSupportsChat(channel) || !channelUnread(channel).muted;
+}
 function paintUnread() {
+  paintMutedBell();
   const known = new Map([...(settings?.channels || []), ...dmList].map((c) => [c.channel_id, c]));
   for (const button of sidebarRows()) {
     const c = known.get(Number(button.dataset.id));
@@ -5871,7 +6133,8 @@ function paintUnread() {
     button.classList.toggle('is-muted', view.muted);
     let label = button.querySelector(':scope > .channel-muted');
     if (view.muted && !label) {
-      label = element('span', 'muted', 'channel-muted');
+      label = element('span', '', 'channel-muted');
+      label.append(svgUse('belloff', 's'), element('span', 'muted', 'sr-only'));
       label.setAttribute('aria-hidden', 'true');
       // An inbox row's name sits in its two-line text; the label follows that.
       button.querySelector(':scope > .inbox-text, :scope > .channel-name')?.after(label);
@@ -6087,7 +6350,7 @@ function contextWindowBar() {
   const back = element('button', 'Jump to present', 'feed-window-btn');
   back.type = 'button';
   back.onclick = leaveContextWindow;
-  bar.append(svgUse('search', 'xs'), element('span', 'Viewing older messages from the host. Newer ones follow.', 'feed-window-text'), back);
+  bar.append(svgUse('search', 'xs'), element('span', 'Viewing older messages from the server. Newer ones follow.', 'feed-window-text'), back);
   return bar;
 }
 
@@ -6175,7 +6438,16 @@ async function showInFeed(c, seq, live = () => true, terms = [], root = null) {
   const here = () => current === store && channel?.channel_id === c && !sessionLocked && live();
   // Each draw aims the feed window's run at the row (rc.3).
   const want = { seq: Number(inThread ? root : seq) };
-  const draw = () => { feedWin.aim(want); return renderFeed(); };
+  const draw = async () => {
+    // A concurrent sync can supersede the read before it paints. Aim again
+    // while this result is still wanted, just as when restoring a place.
+    for (let attempt = 0; attempt < 4 && here(); attempt++) {
+      const version = renderVersion + 1;
+      feedWin.aim(want);
+      await renderFeed();
+      if (renderVersion === version || row()) break;
+    }
+  };
   await draw().catch(() => {});
   if (!row() && navigator.onLine && here()) {
     await current.syncOne(c).catch(() => {});
@@ -6190,7 +6462,7 @@ async function showInFeed(c, seq, live = () => true, terms = [], root = null) {
     if (got === 'installed') await draw().catch(() => {});
     if (got !== 'stale') break;
   }
-  if (current !== store || channel?.channel_id !== c || !live()) return 'moved';
+  if (!here()) return 'moved';
   const found = row();
   if (!found) return 'missing';
   markJumped(found, false);
@@ -6247,9 +6519,9 @@ function tallOffset(row, terms, box, end) {
 // here, is the host's mask (▒, which separates words), its words never
 // matched or drawn; a block's ends and an image (a custom emoji) separate
 // words too. The text, with each text node and where it starts in it.
-const BODY_BLOCKS = '.post-main > :is(p.post-text, .spoiler-block, .md-quote, .md-list, .codew)';
-const NOT_WORDS = '.edited, .code-bar, .fade, button, [aria-hidden="true"]';
-const TEXT_BLOCKS = 'p, li, pre, blockquote, div, ol, ul';
+const BODY_BLOCKS = '.post-main > :is(.post-text, .spoiler-block, .md-quote, .md-list, .md-table, .codew)';
+const NOT_WORDS = '.edited, .code-bar, .fade, .md-check, button, [aria-hidden="true"]';
+const TEXT_BLOCKS = 'p, li, pre, blockquote, div, ol, ul, th, td, summary, br, hr';
 function rowWords(row) {
   const nodes = [];
   let text = '';
@@ -6289,12 +6561,12 @@ function firstMatch(row, terms) {
   } catch { /* none: the top */ }
   return null;
 }
-// The first match in a code block wider than its box, out of its sight:
+// The first match in a code block or table wider than its box, out of sight:
 // that block (only) scrolled sideways to put it a third of the way in.
 function codeSideways(row, terms) {
   const range = firstMatch(row, terms);
   const at = range?.commonAncestorContainer;
-  const pre = (at?.nodeType === Node.ELEMENT_NODE ? at : at?.parentElement)?.closest('pre.code');
+  const pre = (at?.nodeType === Node.ELEMENT_NODE ? at : at?.parentElement)?.closest('pre.code, .md-table');
   if (!pre || !row.contains(pre) || pre.scrollWidth <= pre.clientWidth) return;
   const r = range.getBoundingClientRect(), p = pre.getBoundingClientRect();
   if (r.left >= p.left && r.right <= p.left + pre.clientWidth) return;
@@ -6451,12 +6723,238 @@ async function react(msg, emoji) {
     await current.syncOne(selected.channel_id);
   } catch (err) { handleError(err, current); }
 }
-// Deleting asks first (W11); Shift skips the question, as in Discord. The
-// question closes when its message changes or goes.
+// design: confirm, undo, notice (W242). Deleting your own message hides it
+// at once and queues it in the offline outbox for 5 seconds with Undo.
+// Moderators deleting someone else's message keep the confirmation dialog.
+// Shift+Delete (or Shift+Click) deletes at once without Undo or a question.
+const pendingDeleteIdsByChannel = new Map();
+let deleteUndoStack = [];
+let deleteUndoTimer = 0;
+let deleteToastBox = null;
+
+function announceLive(text) {
+  const el = $('copy-status');
+  if (!el) return;
+  el.textContent = '';
+  requestAnimationFrame(() => { if (el) el.textContent = text; });
+}
+
+function clearDeleteUndoUI() {
+  clearTimeout(deleteUndoTimer);
+  deleteUndoTimer = 0;
+  deleteUndoStack = [];
+  pendingDeleteIdsByChannel.clear();
+  if (deleteToastBox) {
+    deleteToastBox.remove();
+    deleteToastBox = null;
+  }
+  document.querySelector('.stream-toast[data-kind="delete"]')?.remove();
+}
+
+function deleteUndoTitle() {
+  if (deleteUndoStack.length > 1) return deleteUndoStack.length + ' messages deleted';
+  const only = deleteUndoStack[0];
+  return only?.replies > 0 ? 'Message and ' + replyCount(only.replies) + ' deleted' : 'Message deleted';
+}
+
+function focusAfterDelete(fallbackKey, inThread = false) {
+  const list = inThread ? $('thread-list') : $('feed');
+  const usable = (el) => !!el && el.isConnected && !el.closest('[inert], [hidden]') && el.checkVisibility?.() !== false;
+  const target = (fallbackKey && list?.querySelector(`:scope > [data-key="${CSS.escape(fallbackKey)}"]`))
+    || list?.querySelector('.post[tabindex="0"]')
+    || [...(list?.querySelectorAll('.post') || [])].pop()
+    || (inThread ? $('thread-message') : $('message'));
+  if (usable(target)) target.focus({ preventScroll: true });
+}
+
+function syncDeleteUndoToast(pendingDeletes = []) {
+  pendingDeleteIdsByChannel.clear();
+  for (const item of pendingDeletes) {
+    let set = pendingDeleteIdsByChannel.get(item.c);
+    if (!set) pendingDeleteIdsByChannel.set(item.c, (set = new Set()));
+    set.add(item.message_id);
+  }
+  const nowMs = Date.now();
+  const byId = new Map(pendingDeletes.map((o) => [o.id, o]));
+  deleteUndoStack = deleteUndoStack.filter((entry) => {
+    const live = byId.get(entry.id);
+    return !!live && (live.send_at ?? 0) > nowMs;
+  });
+  for (const item of pendingDeletes) {
+    if ((item.send_at ?? 0) <= nowMs) continue;
+    if (!deleteUndoStack.some((e) => e.id === item.id)) {
+      deleteUndoStack.push({
+        id: item.id,
+        channel: item.c,
+        message_id: item.message_id,
+        seq: item.seq ?? null,
+        replies: 0,
+        created: item.created ?? nowMs,
+        send_at: item.send_at,
+      });
+    }
+  }
+  deleteUndoStack.sort((a, b) => (a.created - b.created) || (a.send_at - b.send_at));
+  clearTimeout(deleteUndoTimer);
+  deleteUndoTimer = 0;
+  if (!deleteUndoStack.length) {
+    if (deleteToastBox) {
+      const hadFocus = deleteToastBox.contains(document.activeElement);
+      deleteToastBox.remove();
+      deleteToastBox = null;
+      if (hadFocus && !sessionLocked) focusAfterDelete(null, false);
+    }
+    return;
+  }
+  const title = deleteUndoTitle();
+  if (deleteToastBox?.isConnected) {
+    const label = deleteToastBox.querySelector('b');
+    if (label && label.textContent !== title) label.textContent = title;
+    deleteToastBox.setAttribute('aria-label', title);
+  } else {
+    deleteToastBox = toast('delete', title, '', 'Undo', () => undoLatestDelete(), { persistent: true, iconName: 'trash' });
+    deleteToastBox.setAttribute('role', 'status');
+    deleteToastBox.setAttribute('aria-live', 'polite');
+  }
+  const nextExpiry = Math.min(...deleteUndoStack.map((e) => e.send_at));
+  deleteUndoTimer = setTimeout(() => {
+    deleteUndoTimer = 0;
+    const current = store;
+    if (!current || sessionLocked) { clearDeleteUndoUI(); return; }
+    current.outbox().then((items) => {
+      if (store !== current || sessionLocked) return;
+      syncDeleteUndoToast(items.filter((o) => o.kind === 'delete'));
+    }).catch(() => {});
+  }, Math.max(0, nextExpiry - nowMs) + 20);
+}
+
+async function undoLatestDelete() {
+  const current = store;
+  const entry = deleteUndoStack.at(-1);
+  if (!current || !entry || sessionLocked) return;
+  const hadFocus = !!deleteToastBox?.contains(document.activeElement);
+  let res;
+  try {
+    res = await current.undoDelete(entry.id);
+  } catch (err) {
+    handleError(err, current);
+    return;
+  }
+  if (store !== current || sessionLocked) return;
+  deleteUndoStack = deleteUndoStack.filter((e) => e.id !== entry.id);
+  if (!res?.undone) {
+    const items = await current.outbox().catch(() => []);
+    if (store === current) syncDeleteUndoToast(items.filter((o) => o.kind === 'delete'));
+    status('That message was already deleted.');
+    return;
+  }
+  if (entry.replyTo && !replyingTo && channel?.channel_id === entry.channel) setReply(entry.replyTo);
+  await renderFeed();
+  if (store !== current || sessionLocked) return;
+  if (channel?.channel_id === entry.channel) {
+    const feed = $('feed');
+    if (entry.feedPinned) stickFeed();
+    else if (typeof entry.feedScrollTop === 'number') {
+      feedStuck = null;
+      feed.scrollTop = entry.feedScrollTop;
+      feedPinned = false;
+      syncFeedBars();
+    }
+    if (entry.wasThreadOpen && entry.seq != null && threadView.root !== entry.seq) {
+      openThread(entry.seq);
+      if (typeof entry.threadScrollTop === 'number') $('thread-list').scrollTop = entry.threadScrollTop;
+    } else if (entry.inThread && threadView.channel === entry.channel && threadView.root === entry.threadRoot && typeof entry.threadScrollTop === 'number') {
+      $('thread-list').scrollTop = entry.threadScrollTop;
+    }
+  }
+  if (hadFocus) {
+    if (deleteUndoStack.length && deleteToastBox?.isConnected) {
+      deleteToastBox.querySelector('button')?.focus({ preventScroll: true });
+    } else {
+      const restored = feedRowFor(contentId(entry.channel, { message_id: entry.message_id }));
+      if (restored?.isConnected) restored.focus({ preventScroll: true });
+      else focusAfterDelete(null, !!entry.inThread);
+    }
+  }
+  announceLive('Message restored.');
+}
+
+async function queueOwnDelete(msg, cid, opener, { delayMs = DELETE_UNDO_MS } = {}) {
+  const current = store, selected = channel;
+  if (!current || !selected || sessionLocked || msg?.message_id == null) return;
+  const chId = selected.channel_id;
+  const replies = canHaveThread(msg) ? threadSummary(msg, threadData.replies.get(msg.seq) || [])?.count || 0 : 0;
+  const feed = $('feed');
+  const row = feedRowFor(cid);
+  const inThread = !!row?.closest('#thread-list') || isThreadReply(msg);
+  const list = inThread ? $('thread-list') : feed;
+  const posts = [...(list?.querySelectorAll('.post') || [])];
+  const at = row ? posts.indexOf(row) : -1;
+  const fallbackRow = at >= 0 ? (posts[at + 1] || posts[at - 1]) : null;
+  const fallbackKey = fallbackRow?.closest('#feed > [data-key], #thread-list > [data-key]')?.dataset.key ?? null;
+  const hadRowFocus = !!row && (row.contains(document.activeElement) || opener === row || !!opener?.closest?.('.post') === true);
+  const wasThreadOpen = canHaveThread(msg) && threadView.channel === chId && threadView.root === msg.seq;
+  const savedFeedScrollTop = feed.scrollTop;
+  const savedFeedPinned = feedPinned;
+  const savedThreadScrollTop = $('thread-list').scrollTop;
+  // Close any open inline edit on this message so deleting your own message
+  // does not surface a "message was deleted" edit-recovery banner.
+  for (const editor of [...openEditors]) {
+    if (editor.channel === chId && editor.messageId === msg.message_id) editor.close();
+  }
+  editDrafts.delete(editKey(chId, msg.message_id));
+  const replyTo = replyingTo?.seq === msg.seq ? replyingTo : null;
+  if (replyTo) setReply(null);
+  try {
+    const { id, send_at } = await current.queueDelete(chId, msg.message_id, {
+      seq: msg.seq,
+      thread_root_seq: msg.thread_root_seq ?? null,
+      delayMs,
+    });
+    if (store !== current) return;
+    if (delayMs > 0) {
+      deleteUndoStack = deleteUndoStack.filter((e) => e.id !== id);
+      deleteUndoStack.push({
+        id,
+        channel: chId,
+        message_id: msg.message_id,
+        seq: msg.seq,
+        replies,
+        created: Date.now(),
+        send_at,
+        feedScrollTop: savedFeedScrollTop,
+        feedPinned: savedFeedPinned,
+        inThread,
+        threadRoot: msg.thread_root_seq ?? threadView.root,
+        threadScrollTop: savedThreadScrollTop,
+        wasThreadOpen,
+        replyTo,
+      });
+    } else {
+      deleteUndoStack = deleteUndoStack.filter((e) => e.id !== id);
+    }
+    if (wasThreadOpen) closeThread({ focus: false });
+    await renderFeed();
+    if (store !== current) return;
+    if (hadRowFocus || document.activeElement === document.body) focusAfterDelete(fallbackKey, inThread);
+  } catch (err) {
+    handleError(err, current);
+  }
+}
+
 function confirmDelete(cid, opener, skip = false) {
   const msg = currentMessage(cid);
-  if (!msg || sessionLocked) return;
-  if (skip) { deleteMessage(msg); return; }
+  if (!msg || msg.message_id == null || sessionLocked) return;
+  const isOwn = msg.author_id === settings?.me?.member_id;
+  if (skip) {
+    if (isOwn) queueOwnDelete(msg, cid, opener, { delayMs: 0 });
+    else deleteMessage(msg);
+    return;
+  }
+  if (isOwn) {
+    queueOwnDelete(msg, cid, opener, { delayMs: DELETE_UNDO_MS });
+    return;
+  }
   const dialog = $('delete-dialog');
   if (dialog.open) dialog.close();
   dialog.cid = cid;
@@ -6466,7 +6964,7 @@ function confirmDelete(cid, opener, skip = false) {
   const text = excerpt(parseMarkdown(msg.body || ''), 140);
   $('delete-preview').textContent = text || (files ? (files === 1 ? '1 attachment' : files + ' attachments') : '…');
   const replies = canHaveThread(msg) ? threadSummary(msg, threadData.replies.get(msg.seq) || [])?.count || 0 : 0;
-  $('delete-lead').textContent = 'Delete this message' + (replies ? ' and its ' + replyCount(replies) : '') + ' for everyone? This can’t be undone.';
+  $('delete-lead').textContent = (replies ? 'Its ' + replyCount(replies) + ' will go too. ' : '') + 'It’s deleted for everyone and can’t be undone.';
   dialog.unwatch?.();
   dialog.unwatch = onMessageContent(cid, () => { if (dialog.open) dialog.close(); });
   dialog.showModal();
@@ -6616,9 +7114,11 @@ function editMessage(msg, row, draft = null) {
   form.className = 'inline-edit-form';
   const input = document.createElement('textarea');
   input.rows = Math.min(8, (draft?.text ?? msg.body ?? '').split('\n').length);
+  growText(input);
   input.value = draft ? draft.text : msg.body || '';
   input.maxLength = 32768;
   input.setAttribute('aria-label', 'Edit message');
+  input.setAttribute('aria-keyshortcuts', FORMATTING.map(x => ariaKeys(x.keys)).join(' '));
   const hint = element('small', '', 'edit-hint');
   const editTouch = matchMedia('(pointer: coarse)');
   // Keep the action row visible when the editor grows or a soft keyboard
@@ -6633,14 +7133,14 @@ function editMessage(msg, row, draft = null) {
   });
   const syncReturn = () => {
     input.enterKeyHint = editTouch.matches ? 'enter' : 'done';
-    const key = editTouch.matches ? (/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ Enter' : 'Ctrl Enter') : 'Enter';
+    const key = editTouch.matches ? keyLabel('Mod+Enter') : 'Enter';
     hint.replaceChildren(element('span', 'Esc', 'kbd'), document.createTextNode(' cancel · '), element('span', key, 'kbd'), document.createTextNode(' save'));
   };
   syncReturn();
   editTouch.addEventListener('change', syncReturn);
   const cancel = element('button', 'Cancel', 'btn ghost');
   cancel.type = 'button';
-  const save = element('button', 'Save', 'btn pri');
+  const save = element('button', 'Save', 'btn btn-accent');
   save.type = 'submit';
   const actions = element('div', '', 'edit-actions');
   actions.append(hint, cancel, save);
@@ -6735,7 +7235,7 @@ function editMessage(msg, row, draft = null) {
     close();
     if (text !== was) editDrafts.set(key, { text, base: was, ...(window ? { window, seq: msg.seq } : {}) });
   };
-  const entry = { channel: channel?.channel_id ?? null, close, park, inWindow: () => !!form.closest('[data-window]'), form };
+  const entry = { channel: channel?.channel_id ?? null, messageId: msg.message_id, close, park, inWindow: () => !!form.closest('[data-window]'), form };
   openEditors.add(entry);
   // One save at a time: Save or Enter while one is out does nothing. Text
   // typed while it is out is not what was saved: the editor stays open with
@@ -6830,23 +7330,28 @@ function openMessageMenu(cid, anchor, at = null) {
   const items = muted ? [] : [item('smile', 'Add reaction', (m, opener) => openEmojiPicker(opener ?? anchor, (picked) => reactNow(cid, picked), cid), false, 'dialog')];
   // A reply in a thread answers the thread, not one message (one level).
   if (!msg.kind && !isThreadReply(msg)) items.push(item('reply', 'Reply', (m) => setReply(m)));
+  const edit = isOwn && !msg.kind && !muted ? item('edit', 'Edit message', m => {
+    const row = feedRowFor(cid);
+    if (row && m.author_id === settings?.me?.member_id && !sendBlocked(channel)) editMessage(m, row);
+  }) : null;
+  if (edit && !phone) items.push(edit);
   // Threads and pins (work package 6).
   const replies = canHaveThread(msg) ? threadSummary(msg, threadData.replies.get(msg.seq) || [])?.count || 0 : 0;
   if (canHaveThread(msg)) items.push(item('thread', replies ? 'Open thread' : 'Start thread', (m, opener) => openThread(m.seq, opener ?? anchor)));
   const shortcutCount = items.length;
+  if (edit && phone) items.push(edit);
   const author = members.get(msg.author_id) || (isOwn ? myName() : 'Former member');
   if (phone && profiles.has(msg.author_id)) {
     items.push(item('user', 'View ' + author + '’s profile', (m, opener) => openMemberCard(m.author_id, opener ?? anchor), false, 'dialog'));
   }
-  if (canPinMessage(msg) && canPin(settings?.me, channel, managesMessages(channel))) items.push(item('pin', msg.pinned ? 'Unpin message' : 'Pin message', (m) => setPinned(m, !m.pinned)));
-  if (isOwn && !msg.kind && !muted) items.push(item('edit', 'Edit message', (m) => { const row = feedRowFor(cid); if (row) editMessage(m, row); }));
   // What the message shows: an unrevealed spoiler copies as its placeholder.
   items.push(item('copy', 'Copy text', (m) => copyText(visibleText(parseMarkdown(m.body || '')))));
   items.push(item('link', 'Copy link', (m) => copyText(messageLink(cidChannel(cid), m))));
+  if (canPinMessage(msg) && canPin(settings?.me, channel, managesMessages(channel))) items.push(item('pin', msg.pinned ? 'Unpin message' : 'Pin message', (m) => setPinned(m, !m.pinned)));
   if (isOwn || isMod) {
     items.push(Object.assign(element('div', '', 'menu-sep'), { role: 'separator' }));
     // A thread goes with its first message (the host deletes its replies).
-    items.push(item('trash', replies ? 'Delete message and ' + replyCount(replies) : 'Delete message', (m, opener, e) => confirmDelete(cid, opener ?? anchor, !!e?.shiftKey), true, 'dialog'));
+    items.push(item('trash', replies ? 'Delete message and ' + replyCount(replies) : 'Delete message', (m, opener, e) => confirmDelete(cid, opener ?? anchor, !!e?.shiftKey), true, isOwn ? null : 'dialog'));
   }
   if (phone) {
     const header = element('div', '', 'message-sheet-head');
@@ -6991,7 +7496,12 @@ function hoverBar(cid, msg, { inThread = false, replies = 0 } = {}) {
     add.setAttribute('aria-expanded', 'false');
     bar.append(add);
   }
-  if (!kind && !inThread) bar.append(tool('Reply', svgUse('reply', 's'), now((m) => setReply(m)), 'reply'));
+  if (!kind && msg.author_id === settings?.me?.member_id && !sendBlocked(channelById(cidChannel(cid)))) {
+    bar.append(tool('Edit message', svgUse('edit', 's'), now(m => {
+      const row = feedRowFor(cid);
+      if (row && m.author_id === settings?.me?.member_id && !sendBlocked(channelById(cidChannel(cid)))) editMessage(m, row);
+    }), 'edit'));
+  } else if (!kind && !inThread) bar.append(tool('Reply', svgUse('reply', 's'), now((m) => setReply(m)), 'reply'));
   if (inThread) {
     // Nothing more: the pane is the thread.
   } else if (canHaveThread(msg)) {
@@ -7109,8 +7619,8 @@ function inspectable(target, memberId, name) {
 const FAILURE_REASON = {
   file_too_large: 'file too large for this server',
   insufficient_space: 'the server is out of space',
-  invalid_input: 'the host refused the message',
-  conflict: 'the host refused the message',
+  invalid_input: 'the server refused the message',
+  conflict: 'the server refused the message',
   not_found: 'the channel is gone',
 };
 // Refusals that are about the attached files, not the text.
@@ -7155,7 +7665,7 @@ async function recoverMessage(item, current, action) {
     if (store !== current || sessionLocked) return;
     if (error.message !== 'message changed') handleError(error, current);
     recoveryErrors.set(item.id, error.message === 'message changed'
-      ? 'This message changed. Review it again.' : 'Could not complete this action. Try again.');
+      ? 'This message changed. Review it again.' : 'Couldn’t complete this action. Try again.');
   } finally {
     recovering.delete(item.id);
     if (store === current && !sessionLocked) {
@@ -7199,7 +7709,7 @@ function failureText(item) {
   if (item.reason === 'conflict:thread_root_gone:expired') return 'the thread’s first message expired';
   if (item.reason === 'conflict:thread_root_gone') return 'the thread’s first message was deleted';
   if (item.reason === 'conflict:dm_redirected') return 'new messages now go to your home conversation';
-  return FAILURE_REASON[String(item.reason || '').split(':')[0]] || 'the host did not accept it';
+  return FAILURE_REASON[String(item.reason || '').split(':')[0]] || 'the server didn’t accept it';
 }
 function outboxStatus(item, current) {
   const line = element('div', '', 'sst');
@@ -7415,7 +7925,7 @@ try { externalPreviews = localStorage.getItem(PREVIEWS_KEY) !== 'off'; } catch {
     box.addEventListener('change', () => {
       try { localStorage.setItem(PREVIEWS_KEY, box.checked ? 'on' : 'off'); } catch {}
       apply(box.checked);
-      settings?.toast('External previews: ' + (box.checked ? 'On' : 'Off'));
+      settings?.note('External previews: ' + (box.checked ? 'On' : 'Off'));
     });
   }
   window.addEventListener('storage', (e) => {
@@ -7440,7 +7950,7 @@ const quietRow = (m) => m.kind === 'voice_join' || m.kind === 'voice_leave' || (
     box.addEventListener('change', () => {
       try { localStorage.setItem(LIVE_ROWS_KEY, box.checked ? 'on' : 'off'); } catch {}
       apply(box.checked);
-      settings?.toast('Stream activity in chat: ' + (box.checked ? 'On' : 'Off'));
+      settings?.note('Stream activity in chat: ' + (box.checked ? 'On' : 'Off'));
     });
   }
   // Another tab of this server changed it.
@@ -7510,7 +8020,7 @@ function eventRow(msg, readOnly = false) {
   watch.append(svgUse('eye', 's'), element('span', 'Watch'));
   watch.setAttribute('aria-label', 'Watch ' + who + '’s stream');
   watch.hidden = true;
-  watch.onclick = () => { void watchStream(Number(row.dataset.room), Number(row.dataset.member), row.liveIdent ?? eventIdentity(ev)); };
+  watch.onclick = () => { void watchStream(Number(row.dataset.room), Number(row.dataset.member), row.liveIdent ?? eventIdentity(ev), watch); };
   meta.append(watch);
   return row;
 }
@@ -7563,7 +8073,7 @@ function syncInviteRows() {
   }
   if (Number.isFinite(next)) inviteRowTimer = setTimeout(syncInviteRows, next - now + 1);
 }
-// First arrivals in a row are one row (rc.3, W22): "Mara, Jules and 6
+// First arrivals in a row are one row (rc.3): "Mara, Jules and 6
 // others joined After Hours", at the time of the latest; the tooltip names
 // them all.
 function joinRunRow(run, readOnly = false) {
@@ -7622,7 +8132,7 @@ function watchAction(roomId, memberId) {
 // other outcome says why in the status line.
 // Resolves true once the stream is actually being watched (its connection is
 // up), false when it ended, was refused or failed to connect.
-async function watchStream(roomId, memberId, ident = null) {
+async function watchStream(roomId, memberId, ident = null, from = null) {
   const track = liveTrack(roomId, memberId, ident);
   if (!track || !media) {
     status('That stream has ended.');
@@ -7637,7 +8147,7 @@ async function watchStream(roomId, memberId, ident = null) {
       return false;
     }
     if (media.watching?.size >= 2) {
-      status('Stop a stream to watch another.');
+      media.chooseReplacement(roomId, track, from);
       return false;
     }
   }
@@ -7645,7 +8155,7 @@ async function watchStream(roomId, memberId, ident = null) {
   syncLiveTags();
   const ok = await started;
   syncLiveTags();
-  if (!ok && !media.watching.get(key)?.decodeOverlay) status('That stream could not be opened.');
+  if (!ok && !media.watching.get(key)?.decodeOverlay) status('That stream couldn’t be opened.');
   return ok;
 }
 // A row is live while its publication is; only the newest row per member and
@@ -7656,7 +8166,7 @@ function syncEventRows() {
   for (const row of [...$('feed').querySelectorAll('.ev[data-room]')].reverse()) {
     const key = row.dataset.room + ':' + row.dataset.member;
     // The newest row of a member in a room stands for their stream there
-    // now, also one restarted since (a new generation, W15). Offline, no
+    // now, also one restarted since (a new generation). Offline, no
     // stream is known to be live: no Watch until presence is back.
     const room = Number(row.dataset.room), member = Number(row.dataset.member);
     const track = seen.has(key) || !navigator.onLine ? null : liveTrack(room, member, eventIdentity(row.ev)) || liveTrack(room, member);
@@ -7719,7 +8229,7 @@ function newDivider() {
   div.append(element('span', 'NEW'));
   return div;
 }
-// Before a channel's first sync: a quiet loading state (W13).
+// Before a channel's first sync: a quiet loading state.
 function loadingFeed() {
   const box = element('div', '', 'feed-empty emp feed-loading');
   box.setAttribute('aria-busy', 'true');
@@ -7736,7 +8246,7 @@ function emptyFeed(locked, sessionLocked = false, offline = false) {
   const box = element('div', '', 'feed-empty emp');
   const ill = element('div', '', 'ill');
   const action = (label, run, primary = false) => {
-    const go = element('button', '', 'btn pri btn-accent');
+    const go = element('button', '', 'btn btn-accent');
     go.type = 'button';
     if (primary) go.dataset.primaryAction = '';
     go.append(element('span', label));
@@ -7752,7 +8262,7 @@ function emptyFeed(locked, sessionLocked = false, offline = false) {
     } else if (offline) {
       // Reopened without the host (rc.3 FUNC-01): a private channel's
       // history waits until the host has confirmed this session.
-      box.append(element('p', 'Private channels open once the host confirms your session. Reconnect to read this channel’s messages here.'),
+      box.append(element('p', 'Private channels open once the server confirms your session. Reconnect to read this channel’s messages here.'),
         action('Retry', () => tryOnline(true)));
     } else if (navigator.onLine) {
       box.append(element('p', 'This device’s access to the private channel has lapsed. Check again to reload its messages.'),
@@ -7763,13 +8273,14 @@ function emptyFeed(locked, sessionLocked = false, offline = false) {
     return box;
   }
   const dm = !!channel?.isDm;
-  ill.append(svgUse(dm ? 'at' : channel?.kind === 'voice' ? 'chat' : 'hash', 'l'));
-  const title = dm ? 'This is the start of your conversation with ' + channel.name
-    : 'Welcome to ' + (channel?.kind === 'voice' ? channel.name : '#' + channel?.name);
-  const sub = dm ? 'Messages here are only between the two of you.'
-    : channel?.kind === 'voice' ? 'Text chat for people in this room. Nothing here yet.'
-    : 'This is the start of #' + channel?.name + '. Say hi, share a clip, or drop a link.';
-  box.append(ill, element('h3', title), element('p', sub), action(dm ? 'Say hi' : 'Write the first message', () => $('message').focus()));
+  if (dm) {
+    ill.append(svgUse('at', 'l'));
+    box.append(ill, element('h3', 'This is the start of your conversation with ' + channel.name),
+      element('p', 'Messages here are only between the two of you.'), action('Say hi', () => $('message').focus()));
+  } else {
+    box.classList.add('empty-greeting');
+    box.append(element('h3', 'Welcome to ' + (channel?.kind === 'voice' ? channel.name : '#' + channel?.name)));
+  }
   return box;
 }
 
@@ -7969,10 +8480,27 @@ $('feed').addEventListener('focusin', (e) => {
 // The browser's own menu stays shut (Windows sends contextmenu after the
 // key; the open menu has focus by then).
 function messageMenuKey(e) {
-  const menuKey = e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey);
-  if (!menuKey || e.defaultPrevented) return;
+  if (e.defaultPrevented || composing(e)) return;
   const row = e.target.closest?.('.post');
   if (!row || !(e.target === row || e.target.closest('.hovbar'))) return;
+  // W242: Delete on a focused message (own: 5s Undo; other: confirmation);
+  // Shift+Delete deletes at once without Undo or confirmation.
+  if (e.key === 'Delete' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (overlayOpen()) return;
+    const cid = row.dataset.cid;
+    if (!cid) return;
+    const msg = currentMessage(cid);
+    if (!msg || msg.message_id == null || sessionLocked) return;
+    const isOwn = msg.author_id === settings?.me?.member_id;
+    const isMod = !msg.kind && managesMessages(channel);
+    if (!isOwn && !isMod) return;
+    e.preventDefault();
+    e.stopPropagation();
+    confirmDelete(cid, row, e.shiftKey);
+    return;
+  }
+  const menuKey = e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey);
+  if (!menuKey) return;
   const opens = [...row.querySelectorAll(':scope > .hovbar [aria-haspopup="menu"], :scope > .post-more')];
   const more = opens.find((b) => b.checkVisibility?.()) || opens[0];
   if (!more) return;
@@ -8401,6 +8929,7 @@ function openThread(rootSeq, from = null, { at = null, returnList = null } = {})
   }
   keepThreadDraft();
   releaseThreadMarks();
+  if (clipJob?.id === threadKey()) cancelCompression();
   const entry = threadEntry(c, rootSeq);
   if (!entry && stateOf(c)?.threads_more) fetchThreadState(store, c, rootSeq);
   const replies = threadRepliesOf(rootSeq);
@@ -8413,6 +8942,7 @@ function openThread(rootSeq, from = null, { at = null, returnList = null } = {})
   $('thread-list').replaceChildren();
   $('thread-pane').hidden = false;
   document.body.dataset.threadOpen = 'true';
+  drawDraftFiles();
   // Members give way at wide widths; a drawer (channels, members) closes.
   setDrawer();
   drawThreadPane();
@@ -8432,6 +8962,7 @@ function closeThread({ focus = true } = {}) {
   const had = pane.contains(document.activeElement);
   for (const editor of [...openEditors]) if (editor.form && pane.contains(editor.form)) editor.park();
 
+  if (clipJob?.id === threadKey()) cancelCompression();
   threadView = closedThread();
   releaseThreadMarks();
   pane.hidden = true;
@@ -8442,7 +8973,7 @@ function closeThread({ focus = true } = {}) {
   $('thread-message').value = '';
   closeThreadLists();
   threadComp.saved = null;
-  syncThreadSend();
+  drawDraftFiles();
   setDrawer(document.body.dataset.navOpen === 'true' ? 'nav' : document.body.dataset.peopleOpen === 'true' ? 'people' : null);
   paintThreadRows();
   readChanged();
@@ -8644,9 +9175,10 @@ const coarsePointer = matchMedia('(pointer: coarse)');
 const threadDocked = () => ['wide', 'regular'].includes(currentLayout());
 function syncThreadSend() {
   const input = $('thread-message'), send = $('thread-send');
-  const has = !!input.value.trim();
+  const files = fileDrafts.get(threadKey()) || [];
+  const has = !!input.value.trim() || !!files.length;
   send.hidden = !coarsePointer.matches || (!threadDocked() && !has);
-  send.disabled = !has || input.disabled || threadSending;
+  send.disabled = !has || input.disabled || threadSending || filesBlocked(files, threadKey());
 }
 // Measure the actual draft area, including the current font, tool widths,
 // Send and padding. Only a width/pointer change can move these controls.
@@ -8658,26 +9190,11 @@ function fitReplyTools() {
   const key = [width, docked, touch].join('/');
   if (key === replyWidth) return;
   replyWidth = key;
-  const input = $('thread-message'), more = $('thread-more'), menu = $('context-menu');
-  const active = document.activeElement;
-  const inMenu = menu.matches(':popover-open') && surfaceOpener(menu) === more;
-  const gif = $('thread-gif'), slash = $('thread-slash');
+  const input = $('thread-message');
   form.removeAttribute('data-stacked');
-  gif.hidden = slash.hidden = false;
-  more.hidden = true;
   const style = getComputedStyle(input);
-  const writing = () => input.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-  if (docked && writing() < 150) {
-    gif.hidden = slash.hidden = true;
-    more.hidden = false;
-    form.toggleAttribute('data-stacked', touch && writing() < 96);
-  }
-  if (inMenu) {
-    if (more.hidden) menu.hidePopover();
-    else placeMenuAt(menu, more);
-  }
-  if (more.hidden && (inMenu || active === more)) (active.dataset.key === 'slash' ? slash : gif).focus({ preventScroll: true });
-  else if (active === gif || active === slash || active === more) (active.hidden ? more : active).focus({ preventScroll: true });
+  const writing = input.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  form.toggleAttribute('data-stacked', writing < (docked ? 150 : 96));
 }
 const threadListBox = $('thread-list');
 threadListBox.addEventListener('scroll', () => {
@@ -8692,23 +9209,8 @@ coarsePointer.addEventListener('change', () => { syncThreadSend(); fitReplyTools
 window.addEventListener('noise:layout', () => {
   if (threadView.root != null) drawThreadPane();
 });
-function openReplyTools(last = false) {
-  const more = $('thread-more');
-  if (more.hidden || more.disabled) return;
-  openContextMenu(more, null, 'More reply tools', [
-    { key: 'gif', label: 'GIFs', symbol: 'image', popup: 'dialog', run: () => $('thread-gif').click() },
-    { key: 'slash', label: 'Slash commands', symbol: 'codei', run: () => $('thread-slash').click() },
-  ]);
-  if (last) $('context-menu').querySelector('[data-key="slash"]')?.focus();
-}
-$('thread-more').onclick = () => openReplyTools();
-$('thread-more').onkeydown = e => {
-  if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
-  e.preventDefault();
-  openReplyTools(e.key === 'ArrowUp');
-};
 // The reply box has the channel composer's tools (owner feedback rc.4):
-// emoji, GIFs, slash commands and @mentions. A command that would take you
+// files, emoji, GIFs, slash commands and @mentions. A command that would take you
 // out of the thread (to a voice room or a stream) is listed greyed, saying
 // so; the rest run as they do from the channel.
 const threadComp = {
@@ -8718,7 +9220,7 @@ const threadComp = {
   submit: () => $('thread-form').requestSubmit(),
   blocked: (c) => (c.action === 'join' || c.action === 'watch' ? 'Leaves the thread: use it from the channel' : null),
 };
-// The draft the / chip set aside comes back when the list closes without a
+// The draft Commands set aside comes back when the list closes without a
 // command, or after the command ran.
 function restoreThreadDraft() {
   const saved = threadComp.saved;
@@ -8743,13 +9245,7 @@ $('thread-message').addEventListener('keyup', (e) => {
   if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) drawMention(threadComp);
 });
 $('thread-message').addEventListener('click', () => drawMention(threadComp));
-$('thread-message').addEventListener('blur', () => setTimeout(() => {
-  if (document.activeElement === $('thread-message')) return;
-  closeMention(threadComp);
-  if (!slashOpen(threadComp)) return;
-  closeSlash(threadComp);
-  if (/^\/[a-z]*$/i.test($('thread-message').value)) restoreThreadDraft();
-}, 0));
+$('thread-message').addEventListener('blur', () => leaveComposer(threadComp));
 // A virtual keyboard can send a line break without a useful keydown.
 // Both paths honour the same suggestions, composition and Shift+Enter.
 function acceptReturn(input, comp) {
@@ -8760,7 +9256,9 @@ function acceptReturn(input, comp) {
   }
   input.form.requestSubmit();
 }
+installFormatting();
 for (const [input, comp] of [[$('message'), undefined], [$('thread-message'), threadComp]]) {
+  input.setAttribute('aria-keyshortcuts', [input.getAttribute('aria-keyshortcuts'), ...FORMATTING.map(x => ariaKeys(x.keys))].filter(Boolean).join(' '));
   let shifted = false;
   input.addEventListener('keydown', (e) => { shifted = e.key === 'Enter' && e.shiftKey; });
   input.addEventListener('keyup', () => { shifted = false; });
@@ -8803,11 +9301,11 @@ $('thread-message').onkeydown = (e) => {
     }
   }
 };
-$('thread-slash').onclick = () => {
+function openThreadCommands() {
   const input = $('thread-message');
   if (input.disabled) return;
   if (!input.value.startsWith('/')) {
-    if (input.value.trim()) threadComp.saved = input.value;
+    threadComp.saved = input.value;
     input.value = '/';
   }
   input.focus();
@@ -8827,7 +9325,7 @@ $('thread-emoji').addEventListener('click', (e) => {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 });
-$('thread-gif').addEventListener('click', (e) => openGifPicker(e.currentTarget.hidden ? $('thread-more') : e.currentTarget, { send: sendThreadQuick, thread: true }));
+$('thread-gif').addEventListener('click', (e) => openGifPicker(e.currentTarget, { send: sendThreadQuick, thread: true }));
 // A GIF picked in the thread: a reply of its own, the text being written
 // stays.
 async function sendThreadQuick(text) {
@@ -8851,8 +9349,10 @@ $('thread-form').onsubmit = async (e) => {
   closeThreadLists();
   const input = $('thread-message');
   let body = input.value;
-  if (!body.trim() || threadSending || !store || sessionLocked || threadView.root == null) return;
   const current = store, c = threadView.channel, root = threadView.root, key = threadKey();
+  const files = fileDrafts.get(key) || [];
+  if ((!body.trim() && !files.length) || input.disabled || threadSending || !store || sessionLocked ||
+      root == null || c !== channel?.channel_id || filesBlocked(files, key)) return;
   // A command: an action runs (the box clears once it did what it says); a
   // text command becomes the reply.
   const command = parseSlash(body);
@@ -8864,7 +9364,7 @@ $('thread-form').onsubmit = async (e) => {
       threadSending = true;
       syncThreadSend();
       let done = false;
-      try { done = await runSlash(cmd, args, $('thread-slash')); } finally { threadSending = false; syncThreadSend(); }
+      try { done = await runSlash(cmd, args, input); } finally { threadSending = false; syncThreadSend(); }
       if (done && store === current && input.value === body && threadView.root === root) {
         input.value = '';
         restoreThreadDraft();
@@ -8873,16 +9373,18 @@ $('thread-form').onsubmit = async (e) => {
       return;
     }
     body = cmd.text(args);
-    if (!body) { status('Usage: /' + cmd.name + ' ' + cmd.args); return; }
+    if (!body && !files.length) { status('Usage: /' + cmd.name + ' ' + cmd.args); return; }
   }
   const typed = input.value;
   threadSending = true;
   syncThreadSend();
   try {
-    await current.queue(c, body, [], { thread_root_seq: root });
+    await current.queue(c, body, files, { thread_root_seq: root });
     if (current !== store || sessionLocked) return;
+    removeQueuedFiles(key, files);
     if (threadDrafts.get(key) === typed) threadDrafts.delete(key);
     if (threadView.root === root && threadView.channel === c) {
+      drawDraftFiles();
       if (input.value === typed) { input.value = ''; if (command) restoreThreadDraft(); }
       // Sending reads the thread and brings it to its end.
       threadView.newAfter = null;
@@ -9044,7 +9546,7 @@ function drawThreadsMenu() {
       return row;
     },
   }));
-  const foot = rows.length ? null : element('p', 'No threads yet. Start one from a message’s Start thread.', 'menu-foot list-empty');
+  const foot = rows.length ? null : element('p', 'No threads yet.', 'menu-foot list-empty');
   const sig = JSON.stringify([label, threadData.ctx, list.map((t) => [t.root.seq, t.root.body, t.summary, t.unread, ago(t.summary.lastAt)])]);
   fillListMenu(menu, sig, element('strong', label), rows, foot);
 }
@@ -9087,7 +9589,8 @@ function drawPinsMenu() {
   if (pinsFetch?.channel !== id) fetchPins(id);
   const c = channelById(id);
   const mayPin = canPin(settings?.me, c, managesMessages(c));
-  const list = pinnedList(threadData.feed, pinsFetch?.pins ?? null).filter((m) => !goneSeqs.has(m.seq));
+  const hiddenDeletes = pendingDeleteIdsByChannel.get(id);
+  const list = pinnedList(threadData.feed, pinsFetch?.pins ?? null).filter((m) => !goneSeqs.has(m.seq) && !hiddenDeletes?.has(m.message_id));
   const label = 'Pinned in ' + channelLabel(c);
   menu.setAttribute('aria-label', label);
   const head = element('strong', '', 'list-head');
@@ -9122,7 +9625,7 @@ function drawPinsMenu() {
     },
   }));
   const f = pinsFetch;
-  const foot = !rows.length ? element('p', f?.loading ? 'Loading pinned messages…' : 'Nothing pinned yet.' + (mayPin ? ' Pin a message from its More menu.' : ''), 'menu-foot list-empty')
+  const foot = !rows.length ? element('p', f?.loading ? 'Loading pinned messages…' : 'Nothing pinned yet.', 'menu-foot list-empty')
     : f?.failed ? element('p', 'Showing the pins this device holds.', 'menu-foot')
     : null;
   const sig = JSON.stringify([label, mayPin, threadData.ctx, f?.loading, f?.failed, list.map((m) => [m.message_id, m.seq, m.body, m.pinned])]);
@@ -9294,8 +9797,15 @@ async function renderFeed({ reuse = false } = {}) {
     enterLock();
     if (!history.lockPending) { $('session-banner').hidden = false; offerPrimary(); }
   }
+  const pendingDeletes = sessionLocked ? [] : outbox.filter((o) => o.kind === 'delete');
+  const sendOutbox = sessionLocked ? [] : outbox.filter((o) => o.kind !== 'delete');
+  syncDeleteUndoToast(pendingDeletes);
+  const hidingDeletes = pendingDeletes.filter((o) => o.c === selected.channel_id);
+  const hiddenDeleteIds = new Set(hidingDeletes.map((o) => o.message_id));
+  const hiddenDeleteSeqs = new Set(hidingDeletes.map((o) => o.seq).filter((s) => s != null));
+  const isHiddenDelete = (m) => hiddenDeleteIds.has(m.message_id) || (m.thread_root_seq != null && hiddenDeleteSeqs.has(m.thread_root_seq));
   // A preview of a queued item that is no longer queued closes.
-  closeGoneOutboxPreview(outbox);
+  closeGoneOutboxPreview(sendOutbox);
   // A channel the host revoked, its purge not committed yet: locked.
   if (revokedChannels.has(selected.channel_id)) Object.assign(history, { locked: true, messages: [] });
   // A search's window of the host's messages around a result
@@ -9308,10 +9818,10 @@ async function renderFeed({ reuse = false } = {}) {
   // same signals). The NEW divider, the unread counts and feedView come
   // from the kept rows alone. The cache takes rows from its syncs only (a
   // row written past the sync cursor would miss a delete the cursor brings).
-  const kept = history.locked ? [] : history.messages;
+  const kept = history.locked ? [] : history.messages.filter((m) => !isHiddenDelete(m));
   // Work package 6: a window's thread replies (a result in a thread) are
   // never drawn in the feed; the thread pane reads them (threadData).
-  const windowSplit = splitThreads(!history.locked && !sessionLocked && !lapsedChannels.has(selected.channel_id) ? contextWindow.rowsFor(selected.channel_id).filter((m) => !quietRow(m)) : []);
+  const windowSplit = splitThreads(!history.locked && !sessionLocked && !lapsedChannels.has(selected.channel_id) ? contextWindow.rowsFor(selected.channel_id).filter((m) => !quietRow(m) && !isHiddenDelete(m)) : []);
   const windowRows = windowSplit.feed;
   const keptSeqs = new Set(kept.map((m) => m.seq));
   const older = windowRows.filter((m) => !kept.length || m.seq < kept[0].seq);
@@ -9320,14 +9830,14 @@ async function renderFeed({ reuse = false } = {}) {
   // Before any row is patched: surfaces showing a message that changed or
   // went recompute or close in this same task (window rows too).
   // (A window move draws the same read again: noted already.)
-  if (!again) noteContent(selected.channel_id, history.locked ? null : [...shownWindow, ...[...windowSplit.replies.values()].flat().filter((m) => !keptSeqs.has(m.seq)), ...history.messages]);
+  if (!again) noteContent(selected.channel_id, history.locked ? null : [...shownWindow, ...[...windowSplit.replies.values()].flat().filter((m) => !keptSeqs.has(m.seq)), ...kept]);
   if (history.attachmentPolicy) attachmentPolicy.set(selected.channel_id, history.attachmentPolicy);
-  syncUnsent(sessionLocked ? [] : outbox);
+  syncUnsent(sendOutbox);
   const feed = $('feed');
   const atEnd = feedPinned || nearBottom(feed);
   // Work package 6: replies in threads stay out of the feed (their roots
   // carry a thread row; the thread pane shows them).
-  const split = splitThreads(history.locked ? [] : history.messages);
+  const split = splitThreads(kept);
   const messages = split.feed;
   const me = settings.me.member_id;
   // Activity rows (arrivals, legacy voice join/leave, and go-live/stream-end
@@ -9448,7 +9958,7 @@ async function renderFeed({ reuse = false } = {}) {
     items.push(historyItem(g, !g.kind && continuesGroup(prev, g, { breakBefore: place(g, itemKey(g, true)) }), true));
     prev = g;
   };
-  // Consecutive first arrivals fold into the first one's row (W22); the
+  // Consecutive first arrivals fold into the first one's row; the
   // reader's own arrival keeps its row ("Nova joined · invited by Mara",
   // the first-arrival screen), so it neither folds nor starts a run.
   let joins = null;
@@ -9474,7 +9984,7 @@ async function renderFeed({ reuse = false } = {}) {
   }
   while (gapRows.length) fromWindow(gapRows.shift());
   if (!history.locked && !sessionLocked) {
-    for (const item of outbox.filter((o) => o.c === selected.channel_id && o.thread_root_seq == null).sort((a, b) => a.created - b.created)) {
+    for (const item of sendOutbox.filter((o) => o.c === selected.channel_id && o.thread_root_seq == null).sort((a, b) => a.created - b.created)) {
       const pseudo = { author_id: me, created_at_ms: item.created, body: item.body, reply_to_seq: item.reply_to_seq };
       const cont = continuesGroup(prev, pseudo, { breakBefore: place(pseudo, 'o:' + item.id) });
       items.push({
@@ -9490,7 +10000,7 @@ async function renderFeed({ reuse = false } = {}) {
   if (!items.length) {
     const locked = history.locked, sessionLocked = history.sessionLocked;
     // A public channel this device has not synced yet is loading, not
-    // locked (W13).
+    // locked.
     const loading = locked && history.unsynced && !selected.private && !sessionLocked && !history.removed && !revokedChannels.has(selected.channel_id) && !lapsedChannels.has(selected.channel_id);
     const offline = !!history.offlineLocked;
     items.push({ key: 'empty', sig: JSON.stringify([ctx, selected.channel_id, locked, loading, sessionLocked, offline, navigator.onLine]), build: () => loading ? loadingFeed() : emptyFeed(locked, sessionLocked, offline) });
@@ -9528,7 +10038,7 @@ async function renderFeed({ reuse = false } = {}) {
   }
   const liveArrival = wasHydrated && ready && !reuse && !aimed && feedWin.atTail() && arrivedCount > 0 && arrivedCount <= MAX_LIVE_ANNOUNCE;
   patchFeed(feed, drawn, { quiet: !liveArrival });
-  if (!history.locked) reopenEdits(selected.channel_id, history.messages, shownWindow);
+  if (!history.locked) reopenEdits(selected.channel_id, kept, shownWindow);
   pruneGifs(selected.channel_id, history.locked ? new Set() : new Set(items.map((i) => i.key)));
   syncScrollbar(feed);
   const files = new Set();
@@ -9567,14 +10077,14 @@ async function renderFeed({ reuse = false } = {}) {
   const blocked = sendBlocked(selected);
   $('message').disabled = history.locked || history.sessionLocked || sessionLocked || !!blocked;
   $('compose-form').dataset.blocked = blocked ? 'true' : '';
-  $('attach').disabled = $('message').disabled || !history.attachmentPolicy;
+  $('attach').disabled = $('message').disabled;
   if (blocked) $('message').placeholder = blocked;
   syncSend();
   // The thread pane and the Threads and Pinned lists draw from this read.
   threadData = {
     channel: selected.channel_id, feed: messages, replies: split.replies, locked: !!history.locked || sessionLocked, ctx,
     windowFeed: shownWindow, windowReplies: windowSplit.replies,
-    outbox: history.locked || sessionLocked ? [] : outbox.filter((o) => o.c === selected.channel_id && o.thread_root_seq != null),
+    outbox: history.locked || sessionLocked ? [] : sendOutbox.filter((o) => o.c === selected.channel_id && o.thread_root_seq != null),
   };
   drawThreadPane();
   if ($('threads-menu').matches(':popover-open')) drawThreadsMenu();
@@ -9610,6 +10120,7 @@ function syncUnsent(outbox = null) {
   const apply = (items) => {
     if (version !== outboxVersion || current !== store) return;
     if (sessionLocked || current?.lockedNow) items = [];
+    items = items.filter((o) => o.kind !== 'delete');
     closeGoneOutboxPreview(items);
     const check = $('unsent-confirm');
     if (check.open && !items.some((item) => item.id === check.snapshot.id &&
@@ -9668,7 +10179,7 @@ function recoveryFiles(item, current) {
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 60000);
       } catch {
-        if (save.isConnected) size.textContent = 'Could not save. Try again.';
+        if (save.isConnected) size.textContent = 'Couldn’t save. Try again.';
       } finally {
         save.disabled = false;
         if (document.activeElement === document.body || document.activeElement === save.closest('dialog')) save.focus({ preventScroll: true });
@@ -9700,7 +10211,7 @@ function confirmRecovery(item, current, action, opener) {
   const discard = action === 'discard', count = item.files?.length ?? 0;
   confirm.textContent = discard ? 'Discard' : 'Send text only';
   confirm.classList.toggle('is-danger', discard);
-  confirm.classList.toggle('pri', !discard);
+  confirm.classList.toggle('btn-accent', !discard);
   $('unsent-question').textContent = discard ? 'Discard this message?' : 'Send text only?';
   $('unsent-consequence').textContent = discard
     ? 'This removes the message' + (count ? ' and its files' : '') + ' from this device. You can’t undo this.'
@@ -9849,6 +10360,7 @@ function selectChannel(next) {
   composerPlaceholder();
   // The sidebar follows: a DM shows the inbox, a channel the channel list.
   if (next && !next.isDm) lastServerChannel = next.channel_id;
+  if (next?.kind === 'voice') lastVoiceRoom = next.channel_id;
   if (next?.isDm && !inboxOpen) openInbox();
   else if (next && !next.isDm && inboxOpen) closeInbox();
   for (const button of sidebarRows()) {
@@ -10183,6 +10695,8 @@ let lastPresenceStore = null;
 let refreshPass = 0;
 async function refreshOnce(current, scope = 'all') {
   const pass = ++refreshPass;
+  // A list already in flight when a new DM was tapped cannot rule it out.
+  const linkAtStart = pendingLink;
   const notices = statusStamp;
   const epoch = offlineEpoch;
   const offlineStale = () => {
@@ -10384,7 +10898,7 @@ async function refreshOnce(current, scope = 'all') {
               button.dataset.action = 'join-voice';
               button.title = 'Join ' + c.name;
               button.disabled = true;
-              button.onclick = () => { selectChannel(c); setDrawer(); media.showJoin(c.channel_id, true); };
+              button.onclick = () => { selectChannel(c); setDrawer(); if (media.call?.channel !== c.channel_id) media.joinExplicit(c.channel_id); };
               group.append(button);
               node.append(group);
               roomNodes.set(c.channel_id, group);
@@ -10467,12 +10981,7 @@ async function refreshOnce(current, scope = 'all') {
               live.onclick = (e) => {
                 e.stopPropagation();
                 const watch = liveWatchAction(live);
-                if (touchSidebar() && !self && watch && media.watching.size >= 2 && watch.getAttribute('aria-pressed') !== 'true') {
-                  const track = liveTrack(room.channel_id, id);
-                  if (track) media.chooseReplacement(room.channel_id, track, live);
-                  else status('That stream has ended.');
-                  return;
-                }
+                if (!self && replaceFromTag(live)) return;
                 if (watch && !watch.disabled) watch.click();
                 else { selectChannel(room); setDrawer(); }
                 syncLiveTags();
@@ -10489,6 +10998,7 @@ async function refreshOnce(current, scope = 'all') {
             const watchFromRow = () => {
               const watch = liveTag && liveWatchAction(liveTag);
               if (!watch || watch.disabled || watch.getAttribute('aria-pressed') === 'true') return false;
+              if (replaceFromTag(liveTag)) return true;
               watch.click(); syncLiveTags();
               return true;
             };
@@ -10538,8 +11048,9 @@ async function refreshOnce(current, scope = 'all') {
       // A room invite opens its room once (WP7), when this member may see it.
       const invited = pendingRoom != null && rooms.find(c => c.channel_id === pendingRoom && visibleRooms.has(c.channel_id));
       if (pendingRoom != null) {
-        pendingRoom = null;
-        if (invited) { selectChannel(invited); media?.showJoin(invited.channel_id, true); }
+        const join = pendingJoin;
+        setPendingRoom(null);
+        if (invited) { selectChannel(invited); if (join) media?.joinExplicit(invited.channel_id); }
       }
       const selected = allSelectable.find(c => c.channel_id === channel?.channel_id && (c.kind === 'text' || visibleRooms.has(c.channel_id)));
       const resumed = resumePlace.get(current);
@@ -10555,14 +11066,13 @@ async function refreshOnce(current, scope = 'all') {
       mgmt?.syncVoiceInviteMarks?.();
       publishUnread();
       readNotifyReady = true;
-      offerDesktopNotifications();
       flushMarks(current);
       // The open channel and the recently opened first; the rest in the
       // background (rc.3 PERF-04). Nothing to sync while offline.
       if (!current.offlineView) await current.sync({ first: [...new Set([channel?.channel_id, ...current.recent()])].filter(Number.isSafeInteger).slice(0, 6) });
       if (current !== store) return;
       await renderFeed();
-      if (pendingLink) followLink();
+      if (pendingLink && current === store) followLink(pendingLink === linkAtStart);
       if (pendingInbox && current === store) { pendingInbox = false; openInbox({ drawer: true }); }
       if (current === store) crossDm.load();
       // A notice shown while this refresh ran (an invite check, an
@@ -10614,7 +11124,7 @@ async function connect(
   }
   if (expectedMember != null && (who.member_id !== expectedMember || !who.username || current.pin !== pin)) {
     current.close();
-    throw Error('This saved sign-in does not match your account. Sign in again.');
+    throw Error('This saved sign-in doesn’t match your account. Sign in again.');
   }
   let place;
   let endedMedia = null;
@@ -10624,7 +11134,7 @@ async function connect(
     if (store !== locked || !sessionLocked || current.view || current.offlineView || current.p !== locked.p) {
       current.close();
       retireUnusedSession(token, locked.pin);
-      throw Error('This session could not be verified. Try again or use a different account.');
+      throw Error('This session couldn’t be verified. Try again or use a different account.');
     }
     endedMedia = { ...lockedMedia };
     place = feedPlace();
@@ -10651,11 +11161,23 @@ async function connect(
     await refreshing;
     return store === current ? await refresh() : 'ok';
   }, media);
-  settings.updateWindows = updateWindows;
+  settings.showWindowsUpdate = showWindowsUpdate;
   settings.onExtrasChanged = async () => {
     await refreshExtras(current);
     if (store === current) renderFeed().catch(() => {});
   };
+  // A queued draft or a failed join is not a conversation. Wait for a
+  // confirmed send, or leaving a connected call, before making an offer.
+  const canOffer = () => current === store && readNotifyReady && !sessionLocked && !current.offlineView && !pageHidden &&
+    !media.call && !media.pendingMove && !media.prompt && !share?.active && !invitePage.open;
+  const offerAfterConversation = () => {
+    if (!canOffer()) return;
+    settings.offerPhone?.(askNotifications, canOffer, status);
+    offerDesktopNotifications();
+    offerDesktopApp();
+  };
+  current.addEventListener('messagesent', offerAfterConversation);
+  media.onConversationEnd = offerAfterConversation;
   media.onMessage = id => openDirectMessage(id);
   media.canInvite = () => !$('invite-friend').hidden;
   media.liveAnnouncementChannel = id => {
@@ -10710,7 +11232,7 @@ async function connect(
     const id = settings?.entranceId;
     if (store !== current || sessionLocked || media.call !== call || !id || !soundboardClips.some(c => c.clip_id === id)) return;
     current.host('soundboard', { op:'play', channel_id:call.channel, clip_id:id }).catch(() => {
-      if (store === current && media?.call === call) status('Could not play your entrance sound.');
+      if (store === current && media?.call === call) status('Couldn’t play your entrance sound.');
     });
   };
   media.watchOrigin = () => channel && ({id: channel.channel_id, label: (channel.kind === 'text' && !channel.isDm ? '#' : '') + channel.name});
@@ -10813,7 +11335,9 @@ async function connect(
   share.openRoom = id => media.openRoom?.(id);
   share.bannerParent = () => media.stage;
   media.screenShare = share;
-  if (window.noiseMac) installMacCall(media, {
+  const installCall = window.noiseMac ? installMacCall
+    : window.__noiseDesktop?.reportVoiceState ? installWindowsTray : installCallSleep;
+  installCall(media, {
     valid: () => store === current && !sessionLocked,
     remoteVoice: () => remoteVoice,
     verifyVoice: () => refreshOnline(current, null, true),
@@ -10874,6 +11398,28 @@ async function connect(
     syncUnsent();
     renderFeed().catch(() => {});
   });
+  // W242: a pending deletion was refused by the host, sent, or undone.
+  current.addEventListener('deletefailed', (e) => {
+    if (store !== current) return;
+    deleteUndoStack = deleteUndoStack.filter((x) => x.id !== e.detail?.id);
+    current.outbox().then((items) => {
+      if (store === current) syncDeleteUndoToast(items.filter((o) => o.kind === 'delete'));
+    }).catch(() => {});
+    status(e.detail?.reason === 'forbidden'
+      ? 'Couldn’t delete that message. You no longer have permission to delete it.'
+      : 'Couldn’t delete that message. The server didn’t accept it.', { kept: true });
+    renderFeed().catch(() => {});
+  });
+  for (const ev of ['deletesent', 'deleteundone']) {
+    current.addEventListener(ev, (e) => {
+      if (store !== current) return;
+      deleteUndoStack = deleteUndoStack.filter((x) => x.id !== e.detail?.id);
+      current.outbox().then((items) => {
+        if (store === current) syncDeleteUndoToast(items.filter((o) => o.kind === 'delete'));
+      }).catch(() => {});
+      renderFeed().catch(() => {});
+    });
+  }
   // Its content changes signal first, for every channel (noteSynced).
   current.addEventListener('synced', (e) => {
     if (store !== current) return;
@@ -11018,7 +11564,7 @@ async function connect(
     try {
       sessionStorage.setItem(sessionKey, JSON.stringify(tabPayload));
     } catch {}
-    window.__noiseDesktop?.saveSession?.(tabPayload).catch(() => {});
+    if (!current.view && !sessionLocked) window.__noiseDesktop?.saveSession?.(tabPayload).catch(() => {});
     if (sessionMeta?.expiresAt != null && !sessionLocked) scheduleSessionExpiry(current, sessionMeta.expiresAt);
   }
   if (sessionLocked) {
@@ -11027,6 +11573,7 @@ async function connect(
   }
   // The channels this page opens are remembered (sync order, backfill).
   current.trackOpened();
+  settings.startAlerts();
   // Reopened offline (the host unreachable at start, rc.3 FUNC-01): what
   // this device keeps, with the offline banner, until the host answers.
   syncOfflineBanner();
@@ -11035,12 +11582,12 @@ async function connect(
   await refresh();
   if (store === current && !sessionLocked && !current.view && isMacApp()) {
     // Let queued notification clicks resolve only after loading channels.
-    window.noiseMac.request('signedIn').catch(() => {});
+    reportMacSignedIn(current, who);
     window.dispatchEvent(new Event('noise:mac-signed-in'));
   }
   const saveFailedNotice = rememberSaveFailed
     ? (isMacApp() ? 'Couldn’t save your sign-in in Keychain. Sign in again next launch.' : 'Couldn’t remember this browser. You’ll need to sign in next time.')
-    : guestSaveFailed ? 'Couldn’t save your guest sign-in in this browser. Set a password or rejoin next time.' : '';
+    : guestSaveFailed ? 'Couldn’t save your guest sign-in ' + thisDevice() + '. Set a password or rejoin next time.' : '';
   if (store === current && !sessionLocked && !current.offlineView) {
     startEventLoop(current);
     mgmt?.loadPendingVoiceInvites?.();
@@ -11098,6 +11645,7 @@ function tryOnline(asked = true) {
     // emoji, soundboard clips). Then, as at start, this page takes the
     // session over (its start-up refresh could not, offline).
     if (who && typeof who === 'object') applyWho(current, who);
+    if (!sessionLocked) settings.startAlerts();
     await refreshExtras(current);
     if (current !== store) return;
     await refresh();
@@ -11110,12 +11658,12 @@ function tryOnline(asked = true) {
     // The host answered and refused this session (or it was revoked on this
     // device, or the token is someone else's now): not "unreachable".
     if (e?.message === 'identity changed') {
-      dropSession();
+      const retired = retireChangedPin(current);
       loginScreen('Sign in again to read your channels on this device.');
-      return;
+      return retired;
     }
     if (e instanceof Error && ['unauthenticated', 'member_removed', 'session revoked'].includes(e.message)) { handleError(e, current); return; }
-    if (asked) status(unreachable(e) ? 'The host is still unreachable.' : errorMessage(e));
+    if (asked) status(unreachable(e) ? 'The server is still unreachable.' : errorMessage(e));
   }).finally(() => {
     offlineTrying = null;
     $('offline-banner-retry').disabled = false;
@@ -11125,9 +11673,14 @@ function tryOnline(asked = true) {
 }
 const OFFLINE_TEXT = 'You’re offline. Showing messages saved on this device.';
 $('offline-banner-retry').onclick = () => tryOnline(true);
-window.addEventListener('online', () => tryOnline(false));
+window.addEventListener('online', () => {
+  if (store && !sessionLocked) settings?.startAlerts();
+  tryOnline(false);
+});
 let joining = false;
 let forgotPending = null;
+let forgotLock = null;
+const lockCurrent = locked => locked && store === locked && sessionLocked && $('reauth').open && forgotLock === locked;
 function setForgotMode(mode) {
   const redeem = mode === 'redeem';
   $('forgot-recover-fields').hidden = $('forgot-recover-fields').disabled = redeem;
@@ -11136,11 +11689,22 @@ function setForgotMode(mode) {
 }
 function resetForgotForm() {
   forgotPending = null;
+  if (forgotLock) {
+    forgotLock = null;
+    $('entry').append($('forgot-form'));
+    $('reauth-form').hidden = false;
+    $('reauth').setAttribute('aria-labelledby', 'reauth-title');
+    $('reauth').setAttribute('aria-describedby', 'reauth-note');
+    $('forgot-username').readOnly = false;
+    $('forgot-redeem-username').parentElement.hidden = false;
+    $('forgot-title').textContent = 'Reset your password';
+  }
   $('forgot-form').hidden = true;
   $('login').hidden = false;
   $('forgot-form').reset();
   $('forgot-new-recovery').value = '';
   $('forgot-done').hidden = true;
+  $('forgot-actions').append($('forgot-back'));
   $('forgot-actions').hidden = false;
   $('forgot-mode').hidden = false;
   $('forgot-password-fields').hidden = $('forgot-password-fields').disabled = false;
@@ -11158,9 +11722,11 @@ function entryMode(guest) {
   $('guest-fields').disabled = $('guest-fields').hidden = !guest;
   $('forgot-password').hidden = guest;
   $('entry-title').textContent = guest ? 'Join with an invite' : 'Sign in to Noise';
+  $('entry-note').hidden = !guest && !identity;
   $('entry-note').textContent = guest
     ? 'Paste the invite link you were sent.'
-    : identity ? 'Server key matches this invite.' : 'Use your account on this host.';
+    : identity ? 'Server key matches this invite.' : '';
+  $('saved-retry').hidden = true;
   $('submit-login').textContent = guest ? 'Continue' : 'Sign in';
   $('entry-mode').textContent = guest ? 'Sign in with an account' : invitePage.link ? 'Back to the invite' : 'Join with an invite';
   $('login-status').textContent = entryBlocked;
@@ -11173,9 +11739,31 @@ $('forgot-password').onclick = () => {
   $('forgot-username').value = $('username').value.trim();
   ($('forgot-username').value ? $('forgot-recovery-code') : $('forgot-username')).focus();
 };
-$('forgot-back').onclick = () => {
+// W102. Use the same receipt and both recovery methods, bound to the
+// locked account. The host checks the username against an owner's code too.
+$('reauth-forgot').onclick = () => {
+  const name = settings?.me?.username;
+  if (!name || !sessionLocked || !store || !$('reauth').open) return;
   resetForgotForm();
-  $('username').focus();
+  forgotLock = store;
+  $('reauth-password').value = '';
+  $('reauth-form').hidden = true;
+  $('reauth').append($('forgot-form'));
+  $('reauth').setAttribute('aria-labelledby', 'forgot-title');
+  $('reauth').setAttribute('aria-describedby', 'forgot-host forgot-note');
+  $('forgot-title').textContent = 'Reset password for ' + name;
+  $('forgot-host').textContent = location.host;
+  $('forgot-username').value = name;
+  $('forgot-username').readOnly = true;
+  $('forgot-redeem-username').parentElement.hidden = true;
+  $('forgot-form').hidden = false;
+  $('forgot-recovery-code').focus();
+};
+$('forgot-back').onclick = () => {
+  const locked = forgotLock;
+  if (forgotPending) retireUnusedSession(forgotPending.token, forgotPending.pin);
+  resetForgotForm();
+  $(locked ? 'reauth-password' : 'username').focus();
 };
 function inviteKeyChanged(error) {
   if (error?.message !== 'server_identity_changed' || !invitePage.link) return false;
@@ -11188,7 +11776,7 @@ function inviteKeyChanged(error) {
 $('forgot-mode').onchange = (e) => {
   if (e.target.name === 'forgot-mode') {
     setForgotMode(e.target.value);
-    (e.target.value === 'redeem' ? $('forgot-reset-code') : $('forgot-username')).focus();
+    (e.target.value === 'redeem' ? $('forgot-reset-code') : forgotLock ? $('forgot-recovery-code') : $('forgot-username')).focus();
   }
 };
 $('forgot-copy-recovery').onclick = async () => {
@@ -11205,20 +11793,26 @@ $('forgot-copy-recovery').onclick = async () => {
 };
 $('forgot-continue').onclick = async () => {
   const pending = forgotPending;
-  if (!pending) return;
+  if (!pending || $('forgot-continue').disabled) return;
+  const active = () => forgotPending === pending && (!pending.locked || lockCurrent(pending.locked));
+  if (!active()) return;
   $('forgot-continue').disabled = true;
   $('forgot-status').textContent = 'Signing in…';
   try {
-    await connect(pending.token, pending.pin, pending.attempt, () => true, null, null, { remember: 'clear', expiresAt: pending.expiresAt });
-    resetForgotForm();
+    await connect(pending.token, pending.pin, pending.attempt, active, null, pending.locked, pending.policy);
+    if (active()) resetForgotForm();
   } catch (err) {
+    if (!active()) return;
+    if (pending.locked) $('forgot-done').append($('forgot-back'));
     $('forgot-status').textContent = errorMessage(err);
     $('forgot-continue').disabled = false;
   }
 };
 $('forgot-form').onsubmit = async (e) => {
   e.preventDefault();
-  if ($('forgot-submit').disabled) return;
+  const locked = forgotLock;
+  if ($('forgot-submit').disabled || forgotPending || (locked && !lockCurrent(locked))) return;
+  const username = locked ? settings.me.username : null;
   const mode = $('forgot-form').querySelector('input[name="forgot-mode"]:checked')?.value || 'recover';
   const newPassword = $('forgot-new-password').value;
   const confirmPassword = $('forgot-confirm-password').value;
@@ -11235,11 +11829,11 @@ $('forgot-form').onsubmit = async (e) => {
         op: 'redeem_reset',
         reset_code: $('forgot-reset-code').value.trim(),
         new_password: newPassword,
-        ...($('forgot-redeem-username').value.trim() ? { username: $('forgot-redeem-username').value.trim() } : {}),
+        ...(username || $('forgot-redeem-username').value.trim() ? { username: username || $('forgot-redeem-username').value.trim() } : {}),
       }
     : {
         op: 'recover',
-        username: $('forgot-username').value.trim(),
+        username: username || $('forgot-username').value.trim(),
         recovery_code: $('forgot-recovery-code').value.trim(),
         new_password: newPassword,
       };
@@ -11247,12 +11841,19 @@ $('forgot-form').onsubmit = async (e) => {
   const attempt = ++sessionAttempt;
   $('forgot-status').textContent = 'Updating password…';
   try {
-    const pin = invitePage.identity?.pin;
+    const pin = locked?.pin || invitePage.identity?.pin;
     const result = await retryBusy(() => NoiseOffline.request('account', command, { pin }), 3);
-    if (attempt !== sessionAttempt) return;
+    if (attempt !== sessionAttempt || (locked && !lockCurrent(locked))) {
+      retireUnusedSession(result.token, pin || result.server_pin);
+      return;
+    }
+    if (locked && result.member_id !== settings.me.member_id) {
+      retireUnusedSession(result.token, pin);
+      throw Error('This reset doesn’t match your account.');
+    }
     $('forgot-new-password').value = $('forgot-confirm-password').value = '';
     $('forgot-recovery-code').value = $('forgot-reset-code').value = '';
-    forgotPending = { token: result.token, pin: pin || result.server_pin, attempt, expiresAt: isMacApp() ? serverExpiryMs(result) : null };
+    forgotPending = { token: result.token, pin: pin || result.server_pin, attempt, locked, policy: signInPolicy(result, locked ? remembers('reauth-remember') : installedWebApp()) };
     $('forgot-new-recovery').value = result.recovery_code || '';
     $('forgot-copy-recovery').textContent = 'Copy';
     $('forgot-mode').hidden = true;
@@ -11264,7 +11865,7 @@ $('forgot-form').onsubmit = async (e) => {
     $('forgot-status').textContent = '';
     $('forgot-copy-recovery').focus();
   } catch (err) {
-    if (attempt !== sessionAttempt || inviteKeyChanged(err)) return;
+    if (attempt !== sessionAttempt || (!locked && inviteKeyChanged(err))) return;
     $('forgot-status').textContent = err?.message === 'invalid_credentials'
       ? (mode === 'redeem' ? 'Reset code is invalid or expired.' : 'Check your username and recovery code.')
       : errorMessage(err);
@@ -11288,12 +11889,13 @@ const invitePage = createInvitePage({
   join: joinFromInvite,
   replace() {
     invitePage.replaceLink();
-    pendingRoom = null;
+    setPendingRoom(null);
     entryMode(true);
     $('entry').hidden = false;
     $('invite-link').focus();
   },
-  signIn() {
+  signIn(room) {
+    setPendingRoom(room, true);
     invitePage.hide();
     entryMode(false);
     $('entry').hidden = false;
@@ -11301,10 +11903,16 @@ const invitePage = createInvitePage({
   },
   shown() { $('entry').hidden = true; },
 });
+function showInvite(link) {
+  setPendingRoom(null);
+  $('invite-link').value = '';
+  entryMode(false);
+  return invitePage.show(link);
+}
+if (window.NoiseShell) window.NoiseShell.showInvite = showInvite;
 // First arrival (mockup `invite`, note `first`): the guest lands in the
 // first text channel with "Say hi to #…" in an empty composer, no call and no
-// microphone; the chosen avatar is saved, and the Windows app is suggested
-// once, after joining.
+// microphone. The chosen avatar is saved.
 // sayHi: the channel that says "Say hi", or 'next' until the first channel
 // after joining is chosen (a refresh already running may choose it later).
 let sayHi = null;
@@ -11325,7 +11933,7 @@ function composerPlaceholder() {
 const DESKTOP_HINT_KEY = 'noise.web.desktopHint.v1';
 function offerDesktopApp() {
   // Not inside the Windows app, not on phones or tablets, and only once.
-  if (window.__noiseDesktop || document.body.dataset.layout === 'phone' || !/Windows/.test(navigator.userAgent) || matchMedia('(pointer: coarse)').matches) return;
+  if (window.__noiseDesktop || document.body.dataset.layout === 'phone' || !isWindowsBrowser() || matchMedia('(pointer: coarse)').matches) return;
   try {
     if (localStorage.getItem(DESKTOP_HINT_KEY)) return;
     localStorage.setItem(DESKTOP_HINT_KEY, 'shown');
@@ -11360,8 +11968,8 @@ async function joinFromInvite({ link, name, avatar, isCurrent }) {
   // A room invite (WP7) opens its room once joined, for this attempt only.
   let room = null;
   try { room = inviteParts(link).room ?? null; } catch {}
-  pendingRoom = room;
-  const forget = () => { if (room != null && pendingRoom === room) pendingRoom = null; };
+  setPendingRoom(room, true);
+  const forget = () => { if (room != null && pendingRoom === room) setPendingRoom(null); };
   try {
     await connect(joined.token, joined.pin, attempt, isCurrent, joined, null, { remember: 'clear' });
   } catch (e) {
@@ -11371,14 +11979,13 @@ async function joinFromInvite({ link, name, avatar, isCurrent }) {
     // only opens it.
     e.friendly = isBusy(e)
       ? 'You joined, but ' + location.host + ' is busy. Press Join again in a moment.'
-      : 'You joined, but the page could not open: ' + errorMessage(e) + ' Press Join again to open it.';
+      : 'You joined, but the page couldn’t open: ' + errorMessage(e) + ' Press Join again to open it.';
     throw e;
   }
   const current = store;
   if (attempt !== sessionAttempt || current?.token !== joined.token) { forget(); return; }
   sayHi = 'next';
   composerPlaceholder();
-  offerDesktopApp();
   try {
     const picture = await avatar();
     if (picture && store === current) {
@@ -11386,7 +11993,7 @@ async function joinFromInvite({ link, name, avatar, isCurrent }) {
       if (store === current) refresh();
     }
   } catch {
-    if (store === current) status('Your avatar could not be saved. Choose it again in Settings.');
+    if (store === current) status('Your avatar couldn’t be saved. Choose it again in Settings.');
   }
 }
 $('removed-ok').onclick = () => {
@@ -11395,24 +12002,31 @@ $('removed-ok').onclick = () => {
   entryMode(kicked);
   $(joining ? 'invite-link' : 'username')?.focus();
 };
+$('login').addEventListener('input', () => { $('saved-retry').hidden = true; });
 $('login').onsubmit = async (e) => {
   e.preventDefault();
   if ($('submit-login').disabled) return;
   if (joining) {
     // A pasted link opens the invite page, which checks it with the host.
     try {
-      inviteParts($('invite-link').value);
+      const url = serverDestination($('invite-link').value, location, true);
+      if (url.origin === location.origin) return showInvite(url.href);
+      // The token stays in the destination's fragment. Never preview on
+      // the current server or store the invite with saved shortcuts.
+      if (isMacApp()) await window.noiseMac.request('openServer', { url: url.href });
+      else if (window.__noiseDesktop) await window.__noiseDesktop.openServer(url.href);
+      else window.open(url.href, '_blank', 'noopener,noreferrer');
+      $('invite-link').value = '';
     } catch (err) {
       $('login-status').textContent = errorMessage(err);
       return;
     }
-    const link = $('invite-link').value.trim();
-    $('invite-link').value = '';
-    entryMode(false);
-    invitePage.show(link);
     return;
   }
-  const remember = !!(canRememberBrowserDevice() && $('login-remember').checked);
+  const remember = remembers('login-remember');
+  let timedOut = false;
+  $('saved-retry').hidden = true;
+  $('submit-login').textContent = 'Sign in';
   $('entry-server').disabled = $('forgot-password').disabled = $('entry-mode').disabled = $('submit-login').disabled = $('login-remember').disabled = true;
   const attempt = ++sessionAttempt;
   $('login-status').textContent = 'Signing in…';
@@ -11423,24 +12037,29 @@ $('login').onsubmit = async (e) => {
       retireUnusedSession(signedIn.token, pin || signedIn.server_pin);
       return;
     }
-    await connect(signedIn.token, pin || signedIn.server_pin, attempt, () => true, null, null, {
-      remember: remember ? 'save' : 'clear',
-      expiresAt: remember || window.__noiseDesktop ? serverExpiryMs(signedIn) : null,
-    });
+    await connect(signedIn.token, pin || signedIn.server_pin, attempt, () => true, null, null, signInPolicy(signedIn, remember));
   } catch (err) {
     if (attempt !== sessionAttempt || inviteKeyChanged(err)) return;
-    $('login-status').textContent = errorMessage(err);
+    timedOut = err.name === 'TimeoutError';
+    $('login-status').textContent = signInError(err);
     $('password').focus();
     $('password').select();
   } finally {
     $('entry-server').disabled = $('forgot-password').disabled = $('entry-mode').disabled = $('submit-login').disabled = false;
     syncRememberFields();
+    if (timedOut) $('submit-login').textContent = 'Try again';
   }
 };
 // Invite a friend to the server, or to one voice room (header and filmstrip
 // invite): the room's link opens that room after joining.
 let inviteRoom = null;
-let pendingRoom = null;
+// design: mic. An address can only show the room. Joining it, which may turn on
+// a microphone, takes a press of Join or Sign in on the invite page.
+let pendingRoom = null, pendingJoin = false;
+function setPendingRoom(room, join = false) {
+  pendingRoom = room ?? null;
+  pendingJoin = room != null && join;
+}
 function openInvite(room = null) {
   const name = room != null && media?.rooms.get(room)?.name;
   inviteRoom = name ? room : null;
@@ -11454,14 +12073,19 @@ $('invite-friend').onclick = (keep) => {
   $('invite-expiry').max = localMinute(now + 365 * 86400000);
   $('invite-expiry').value = localMinute(now + 86400000);
   $('invite-uses').value = '1';
-  $('share-link').value = $('invite-status').textContent = '';
-  $('share-link-field').hidden = $('copy-invite').hidden = true;
+  inviteRevision++;
+  $('invite-advanced').open = false;
+  $('make-invite').disabled = $('invite-expiry').disabled = $('invite-uses').disabled = false;
+  resetInviteLink();
   $('invite-editor').showModal();
 };
 $('close-invite').onclick = () => $('invite-editor').close();
 $('create-account').onclick = () => {
+  // W241: what a guest is, said where a password is offered.
+  $('account-purpose').textContent = 'As a guest you belong to ' + thisDevice().replace(/^(in|on) /, '') +
+    '. Set a password to sign in on other devices.';
   $('account-form').reset();
-  $('account-form').hidden = false;
+  $('account-form').hidden = $('account-submit').hidden = false;
   $('recovery-field').hidden = $('copy-recovery').hidden = true;
   $('copy-recovery').textContent = 'Copy code';
   $('account-status').textContent = '';
@@ -11484,9 +12108,41 @@ $('account-editor').addEventListener('cancel', (e) => {
 $('account-editor').addEventListener('close', () => {
   $('account-password').value = $('recovery-code').value = '';
 });
+async function upgradeMacGuest(current, credential) {
+  const { token, pin, memberId, username } = credential;
+  const sameMember = () => store === current && !sessionLocked && current.token === token &&
+    current.pin === pin && settings?.me?.member_id === memberId;
+  if (!sameMember()) return;
+  // The host has confirmed the account. Its old guest entry is no longer
+  // a fallback, even if the native save is unavailable on this launch.
+  forgetGuest(token).catch(() => {});
+  const deadline = Date.now() + REMEMBER_SESSION_MS;
+  scheduleSessionExpiry(current, deadline);
+  try {
+    const saved = await window.noiseMac.request('upgradeGuest', { token, pin, username, memberId });
+    if (!sameMember()) return;
+    if (!Number.isFinite(saved?.expiresAt)) throw Error();
+    scheduleSessionExpiry(current, Math.min(saved.expiresAt, deadline));
+    if (!sameMember()) return;
+    if (saved.kept === true) {
+      keychainUnavailable = false;
+      setMacAccountHint({ username, pin });
+      return;
+    }
+  } catch { /* The account and recovery code still work. */ }
+  if (!sameMember()) return;
+  keychainUnavailable = true;
+  const notice = 'Couldn’t save your sign-in in Keychain. Sign in again next launch.';
+  if ($('account-editor').open) $('account-status').textContent = notice;
+  else status(notice, { kept:true });
+}
 $('account-form').onsubmit = async (e) => {
   e.preventDefault();
   const current = store;
+  const memberId = settings?.me?.member_id;
+  const guest = isMacApp() && window.noiseMac.features?.includes('upgradeGuest') &&
+    !settings?.me?.username && Number.isSafeInteger(memberId) && memberId > 0
+    ? { token:current.token, pin:current.pin, memberId } : null;
   $('account-close').disabled = $('account-submit').disabled = true;
   try {
     const result = await current.host('account', {
@@ -11494,13 +12150,17 @@ $('account-form').onsubmit = async (e) => {
       username: $('account-username').value.trim(),
       password: $('account-password').value,
     });
-    if (store !== current || !$('account-editor').open) return;
+    if (store !== current || sessionLocked || !$('account-editor').open) return;
     $('account-password').value = '';
-    $('account-form').hidden = true;
+    $('account-form').hidden = $('account-submit').hidden = true;
     $('account-status').textContent = 'Your account is ready. Store this code before closing.';
     $('recovery-code').value = result.recovery_code;
     $('recovery-field').hidden = $('copy-recovery').hidden = false;
     $('create-account').hidden = true;
+    if (guest && result.member_id === memberId && result.username) {
+      // The code is already visible. Never block copying or closing it on Keychain.
+      void upgradeMacGuest(current, { ...guest, username:result.username });
+    }
     if (settings?.me) {
       settings.me.username = result.username || $('account-username').value.trim();
       settings.me.account = true;
@@ -11514,33 +12174,74 @@ $('account-form').onsubmit = async (e) => {
     $('account-close').disabled = $('account-submit').disabled = false;
   }
 };
+let inviteRevision = 0;
+function resetInviteLink() {
+  const count = $('invite-uses').value;
+  const end = new Date($('invite-expiry').value);
+  const uses = count ? count + (Number(count) === 1 ? ' use' : ' uses') : 'Unlimited uses';
+  const date = Number.isFinite(end.getTime()) ? end.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '—';
+  $('invite-limits').textContent = uses + ' · Expires ' + date;
+  $('share-link').value = $('invite-status').textContent = '';
+  $('share-link-field').hidden = $('copy-invite').hidden = true;
+  $('make-invite').hidden = $('copy-invite').disabled = false;
+}
+$('invite-advanced').oninput = resetInviteLink;
+$('invite-form').addEventListener('invalid', () => { $('invite-advanced').open = true; }, true);
 $('invite-editor').addEventListener('close', () => {
+  if ($('invite-editor').open) return;
+  inviteRevision++;
   $('share-link').value = '';
 });
+async function copyInvite() {
+  const link = $('share-link').value;
+  if (!link || $('copy-invite').disabled) return;
+  const active = () => $('invite-editor').open && $('share-link').value === link;
+  $('copy-invite').disabled = true;
+  try {
+    await navigator.clipboard.writeText(link);
+    if (!active()) return;
+    interactionCue('copy');
+    $('copy-invite').textContent = 'Copy again';
+    $('invite-status').textContent = 'Link copied.';
+    $('copy-invite').disabled = false;
+    if (document.activeElement === document.body) $('copy-invite').focus();
+  } catch {
+    if (!active()) return;
+    $('share-link').focus();
+    $('share-link').select();
+    $('invite-status').textContent = 'Copy the selected link.';
+  } finally {
+    if (active()) $('copy-invite').disabled = false;
+  }
+}
+$('copy-invite').onclick = copyInvite;
 $('invite-form').onsubmit = async (e) => {
   e.preventDefault();
   const current = store;
-  $('make-invite').disabled = true;
+  if (!current || sessionLocked || $('make-invite').disabled || $('make-invite').hidden) return;
+  const revision = inviteRevision;
+  const active = () => revision === inviteRevision && store === current && !sessionLocked && $('invite-editor').open;
+  if ($('invite-friend').hidden || (inviteRoom != null && !media?.rooms.has(inviteRoom))) {
+    $('invite-status').textContent = 'This invite is no longer available.';
+    $('make-invite').disabled = true;
+    return;
+  }
+  $('make-invite').disabled = $('invite-expiry').disabled = $('invite-uses').disabled = true;
+  $('invite-status').textContent = 'Creating link…';
   try {
     const link = await makeInvite(current, $('invite-expiry').value, $('invite-uses').value, inviteRoom);
-    if (store !== current || !$('invite-editor').open) return;
+    if (!active()) return;
     $('share-link').value = link;
-    $('share-link-field').hidden = $('copy-invite').hidden = false;
-    $('invite-status').textContent = 'Link created.';
+    $('share-link-field').hidden = $('copy-invite').hidden = $('copy-invite').disabled = false;
+    $('make-invite').hidden = true;
+    $('copy-invite').textContent = 'Copy link';
+    await copyInvite();
   } catch (e) {
+    if (!active()) return;
+    $('invite-advanced').open = true;
     $('invite-status').textContent = errorMessage(e);
   } finally {
-    $('make-invite').disabled = false;
-  }
-};
-$('copy-invite').onclick = async () => {
-  try {
-    await navigator.clipboard.writeText($('share-link').value);
-    interactionCue('copy');
-    $('invite-status').textContent = 'Link copied.';
-  } catch {
-    $('share-link').select();
-    $('invite-status').textContent = 'Copy the selected link.';
+    if (active()) $('make-invite').disabled = $('invite-expiry').disabled = $('invite-uses').disabled = false;
   }
 };
 // Compression is opt-in. The outbox sees only the file the sender approves.
@@ -11550,11 +12251,19 @@ function cancelCompression() {
   clipJob = null;
   job?.controller.abort();
 }
+// Channel drafts use numeric IDs. Thread drafts use the same per-profile,
+// per-channel and per-root key as their text.
+function removeQueuedFiles(id, sent) {
+  const remaining = fileDrafts.get(id)?.filter(f => !sent.includes(f));
+  if (remaining?.length) fileDrafts.set(id, remaining);
+  else fileDrafts.delete(id);
+}
 function swapDraft(id, before, after) {
   fileDrafts.set(id, fileDrafts.get(id).map(f => f === before ? after : f));
 }
 async function prepareClip(file, id, limit) {
-  if (clipJob || sendOp || sessionLocked || channel?.channel_id !== id) return;
+  if (clipJob || sendOp || threadSending || sessionLocked ||
+      (channel?.channel_id !== id && (threadView.root == null || id !== threadKey()))) return;
   const job = clipJob = { file, id, controller: new AbortController(), percent: 0 };
   drawDraftFiles();
   try {
@@ -11577,21 +12286,21 @@ async function prepareClip(file, id, limit) {
     }
   }
 }
-function draftRow(file, id) {
-  const row = draftFiles.row(file, {
+function draftRow(file, id, thread) {
+  const row = (thread ? threadDraftFiles : draftFiles).row(file, {
     pending: true,
     remove: () => {
       if (file === clipJob?.file) cancelCompression();
       const position = fileDrafts.get(id).indexOf(file);
       fileDrafts.set(id, fileDrafts.get(id).filter(f => f !== file));
       drawDraftFiles();
-      const remaining = $('draft-files').querySelectorAll('.attachment-meta button');
-      (remaining[Math.min(position, remaining.length - 1)] || $('message')).focus({ preventScroll: true });
+      const remaining = $(thread ? 'thread-draft-files' : 'draft-files').querySelectorAll('.attachment-meta button');
+      (remaining[Math.min(position, remaining.length - 1)] || $(thread ? 'thread-message' : 'message')).focus({ preventScroll: true });
       remaining[Math.min(position, remaining.length - 1)]?.scrollIntoView({ block: 'nearest' });
     },
   });
   if (!row.querySelector('img')) row.prepend(svgUse('file', 's'));
-  const limit = attachmentPolicy.get(id)?.bytes;
+  const limit = attachmentPolicy.get(channel?.channel_id)?.bytes;
   const original = compressedOriginals.get(file);
   if (!original && !canCompress(file, limit)) return row;
   const tools = element('div', '', 'clip-tools');
@@ -11603,7 +12312,7 @@ function draftRow(file, id) {
     label.textContent = 'Saved ' + fileSize(original.size - file.size);
     button.textContent = 'Undo';
     button.onclick = () => {
-      if (sendOp) return;
+      if (sendOp || threadSending) return;
       swapDraft(id, file, original);
       drawDraftFiles();
     };
@@ -11624,16 +12333,21 @@ function draftRow(file, id) {
   return row;
 }
 function drawDraftFiles() {
+  draftViewport.disconnect();
   draftFiles.clear();
-  const id = channel?.channel_id;
-  const tray = $('draft-files');
+  threadDraftFiles.clear();
+  drawFileTray($('draft-files'), channel?.channel_id, false);
+  drawFileTray($('thread-draft-files'), threadView.root == null ? null : threadKey(), true);
+  syncSend();
+  syncThreadSend();
+}
+function drawFileTray(tray, id, thread) {
   const files = sessionLocked ? [] : fileDrafts.get(id) || [];
   const top = tray.querySelector('.draft-rows')?.scrollTop || 0;
-  draftViewport.disconnect();
   tray.replaceChildren();
   if (files.length) {
     const list = element('div', '', 'draft-rows');
-    list.append(...files.map(file => draftRow(file, id)));
+    list.append(...files.map(file => draftRow(file, id, thread)));
     if (files.length > 1) {
       const count = element('small', files.length + ' files', 'draft-count');
       tray.append(count);
@@ -11644,10 +12358,11 @@ function drawDraftFiles() {
     list.scrollTop = top;
     updateFileRange();
   }
-  syncSend();
 }
 function updateFileRange() {
-  const list = $('draft-files').querySelector('.draft-rows');
+  for (const id of ['draft-files', 'thread-draft-files']) updateTrayRange($(id).querySelector('.draft-rows'));
+}
+function updateTrayRange(list) {
   if (!list) return;
   list.toggleAttribute('data-short', currentLayout() === 'phone' && (window.visualViewport?.height ?? innerHeight) < 420);
   const count = list.previousElementSibling;
@@ -11663,42 +12378,63 @@ function updateFileRange() {
 }
 const draftViewport = new ResizeObserver(updateFileRange);
 window.visualViewport?.addEventListener('resize', updateFileRange);
-function filesBlocked(files) {
+function filesBlocked(files, id = channel?.channel_id) {
   const limit = attachmentPolicy.get(channel?.channel_id)?.bytes;
-  return !!clipJob || files.some(file => !limit || file.size > limit);
+  return (clipJob && clipJob.id === id) || files.some(file => !limit || file.size > limit);
 }
-function addFiles(selectedFiles) {
-  if (!channelSupportsChat(channel) || $('attach').disabled) return;
+function addFiles(selectedFiles, thread = false) {
+  if (sessionLocked || !channelSupportsChat(channel) || $(thread ? 'thread-attach' : 'attach').disabled) return;
+  if (thread && (threadView.root == null || threadView.channel !== channel.channel_id)) return;
+  const key = thread ? threadKey() : channel.channel_id;
   const policy = attachmentPolicy.get(channel.channel_id);
-  const files = [...(fileDrafts.get(channel.channel_id) || []), ...selectedFiles];
+  if (!policy) { status('Attachments aren’t available here.'); return; }
+  const files = [...(fileDrafts.get(key) || []), ...selectedFiles];
   const oversized = files.find((f) => f.size > policy.bytes && !canCompress(f, policy.bytes));
   if (oversized) { status(oversized.name + ' exceeds the ' + fileSize(policy.bytes) + ' per-file limit.'); return; }
-  if (files.some((f) => !f.size)) { status('Empty files cannot be attached.'); return; }
+  if (files.some((f) => !f.size)) { status('Empty files can’t be attached.'); return; }
   if (files.length > policy.count) { status('Choose up to ' + policy.count + ' attachments per message.'); return; }
-  fileDrafts.set(channel.channel_id, files);
+  fileDrafts.set(key, files);
   drawDraftFiles();
+  // Fine pointers send a reply with Enter. Keep the picker from reopening.
+  if (thread && !coarsePointer.matches) $('thread-message').focus({ preventScroll: true });
 }
-$('attach').onclick = () => $('attach-files').click();
-$('attach-files').onchange = (e) => {
-  addFiles(e.target.files);
-  e.target.value = '';
-};
-$('message').onpaste = (e) => {
-  if (e.clipboardData?.files.length) {
-    e.preventDefault();
-    addFiles(e.clipboardData.files);
-  }
-};
-const conversation = document.querySelector('.conversation');
-conversation.ondragover = (e) => {
-  if (e.dataTransfer.types.includes('Files')) e.preventDefault();
-};
-conversation.ondrop = (e) => {
-  if (e.dataTransfer.files.length) {
-    e.preventDefault();
-    addFiles(e.dataTransfer.files);
-  }
-};
+function bindAttachments(thread) {
+  const id = thread ? 'thread-attach' : 'attach';
+  const picker = $(id + '-files');
+  const target = () => thread ? threadKey() : channel?.channel_id;
+  let pending;
+  $(id).onclick = () => {
+    if (!store || sessionLocked || !attachmentPolicy.has(channel?.channel_id)) {
+      status('Attachments aren’t available here.');
+      return;
+    }
+    pending = { store, key: target() };
+    picker.click();
+  };
+  picker.oncancel = () => { pending = null; };
+  picker.onchange = () => {
+    if (!pending || (pending.store === store && pending.key === target())) addFiles(picker.files, thread);
+    pending = null;
+    picker.value = '';
+  };
+  $(thread ? 'thread-message' : 'message').onpaste = e => {
+    if (e.clipboardData?.files.length) {
+      e.preventDefault();
+      addFiles(e.clipboardData.files, thread);
+    }
+  };
+  const drop = thread ? $('thread-pane') : document.querySelector('.conversation');
+  drop.ondragover = e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); };
+  drop.ondrop = e => {
+    if (e.dataTransfer.files.length) {
+      e.preventDefault();
+      e.stopPropagation();
+      addFiles(e.dataTransfer.files, thread);
+    }
+  };
+}
+bindAttachments(false);
+bindAttachments(true);
 // Send lights up only when there is something to send.
 function syncSend() {
   const input = $('message');
@@ -11707,7 +12443,6 @@ function syncSend() {
   const send = $('send');
   send.disabled = input.disabled || !!sendOp || slashRunning || !hasContent || filesBlocked(files);
   send.classList.toggle('is-ready', !send.disabled);
-  $('slash-btn').disabled = input.disabled;
 }
 
 // ------------------------------------------------------------ slash commands
@@ -11718,7 +12453,7 @@ function syncSend() {
 // aria-controls, aria-activedescendant): a textarea cannot take the combobox
 // role, so it carries no aria-expanded either.
 const slash = { items: [], at: -1 };
-// Per channel: the draft the Commands chip set aside, and a revision bumped by
+// Per channel: the draft the command palette set aside, and a revision bumped by
 // every change to that channel's composer text (not by switching channels),
 // so a command that finishes later clears only the invocation it ran from.
 const slashSaved = new Map();
@@ -11737,18 +12472,27 @@ function slashOpen(c = mainComp) { return !c.slashPop().hidden; }
 // the voice commands work from any channel, on the current call; without
 // one they are listed greyed, saying why). runSlash still checks the real
 // outcome when one is sent anyway.
+function shareTarget() {
+  const call = media?.call;
+  const id = call?.channel ?? (channel?.kind === 'voice' ? channel.channel_id : lastVoiceRoom);
+  const target = settings?.channels?.find(c => c.kind === 'voice' && c.channel_id === id && c.accessible);
+  if (!target || sessionLocked) return { reason: 'Open a voice room first' };
+  if (call && !call.connected) return { reason: 'Wait for the call to connect' };
+  if (mgmt?.state.loaded && !mgmt.canIn(id, 'stream')) return { reason: 'You can’t go live in this room' };
+  const control = call ? callAction('share-voice-screen') : share?.rooms.get(id)?.control;
+  if (!share || !control || control.hidden) return { reason: 'This browser can’t share a screen' };
+  if (share.blocked?.(id, { quiet: true })) return { reason: 'Share in your call’s channel or leave the call first' };
+  if (control.disabled && share.active?.channel !== id)
+    return { reason: share.active ? 'Stop your other stream first' : 'Screen sharing is unavailable' };
+  return { id, name: target.name, control };
+}
 function slashBlocked(c) {
   if (c.needs) return c.needs;
   const call = media?.call;
   switch (c.action) {
-    case 'golive': {
-      if (!call?.connected) return 'Join a voice room first';
-      const dock = callAction('share-voice-screen');
-      if (!share || !dock || dock.hidden) return 'This browser can’t share a screen';
-      return null;
-    }
+    case 'golive': return shareTarget().reason || null;
     case 'leave': return call ? null : 'You are not in a call';
-    case 'mute': return !call?.connected ? 'Join a voice room first' : call.listening ? null : media.deafened ? 'Undeafen first' : null;
+    case 'mute': return !call?.connected ? 'Join a voice room first' : !call.listening && media.serverMuted?.() ? 'Muted by a moderator' : null;
     case 'deafen': return call?.connected ? null : 'Join a voice room first';
     case 'sound': return call?.connected ? null : 'Join a voice room to play sounds';
     case 'stats': return connectionDetails.unavailable() || null;
@@ -11763,7 +12507,20 @@ function closeSlash(c = mainComp) {
   c.input().removeAttribute('aria-activedescendant');
   c.slash.items = [];
 }
-// The Commands chip sets the draft aside; it comes back when the list closes
+function leaveComposer(comp) {
+  setTimeout(() => {
+    const input = comp.input();
+    if (document.activeElement === input) return;
+    closeMention(comp);
+    if (!slashOpen(comp) || comp.slashPop().contains(document.activeElement)) return;
+    closeSlash(comp);
+    if (/^\/[a-z]*$/i.test(input.value)) {
+      if (comp === threadComp) restoreThreadDraft();
+      else restoreSlashDraft();
+    }
+  }, 0);
+}
+// Commands sets the draft aside. It comes back when the list closes
 // without a command, or after the command ran.
 function restoreSlashDraft(channelId = channel?.channel_id) {
   slashSubmitted.delete(channelId);
@@ -11808,6 +12565,7 @@ function drawSlash(comp = mainComp) {
     row.onpointerdown = (e) => e.preventDefault();
     row.onclick = () => {
       if (c.needs) { status('/' + c.name + ': ' + c.needs + '.'); return; }
+      input.focus({ preventScroll: true });
       slash.at = i;
       completeSlash(true, comp);
     };
@@ -11815,9 +12573,14 @@ function drawSlash(comp = mainComp) {
   });
   // Where /spoiler is listed, the two ways to write one by hand.
   const spoilerRow = rows[items.findIndex((c) => c.name === 'spoiler')];
-  const foot = spoilerRow ? slashSpoilerHelp() : null;
+  const foot = spoilerRow ? slashSpoilerHelp(comp) : null;
   if (spoilerRow) spoilerRow.setAttribute('aria-description', SPOILER_HELP);
-  pop.replaceChildren(head, ...rows, ...(foot ? [foot] : []));
+  // Keep the information button outside the list of selectable options.
+  const list = element('div');
+  list.setAttribute('role', 'listbox');
+  list.setAttribute('aria-label', 'Commands');
+  list.append(...rows);
+  pop.replaceChildren(head, list, ...(foot ? [foot] : []));
   pop.hidden = false;
   if (slash.at >= 0) {
     input.setAttribute('aria-activedescendant', rows[slash.at].id);
@@ -11825,12 +12588,36 @@ function drawSlash(comp = mainComp) {
   } else input.removeAttribute('aria-activedescendant');
 }
 const SPOILER_HELP = 'Or write ||text|| inline, or for several lines a line with only ||, the lines, then a line with only ||.';
-function slashSpoilerHelp() {
+function slashSpoilerHelp(comp) {
   const foot = element('div', '', 'slash-foot');
-  foot.setAttribute('aria-hidden', 'true');
+  const help = element('div');
+  help.hidden = true;
+  help.id = comp.optPrefix + 'spoiler-help';
+  const about = element('button', '', 'icon-button');
+  about.type = 'button';
+  about.title = 'About spoilers';
+  about.setAttribute('aria-label', about.title);
+  about.setAttribute('aria-controls', help.id);
+  about.setAttribute('aria-expanded', 'false');
+  about.append(icon('details', 16));
+  about.onmousedown = e => e.preventDefault();
+  about.onclick = () => {
+    help.hidden = !help.hidden;
+    about.setAttribute('aria-expanded', String(!help.hidden));
+    if (!help.hidden) foot.scrollIntoView({ block: 'nearest' });
+  };
+  about.onblur = () => leaveComposer(comp);
+  about.onkeydown = e => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!help.hidden) about.click();
+    comp.input().focus({ preventScroll: true });
+  };
   const code = (t) => element('code', t, 'md-code');
   const block = element('pre', '||\nhidden lines\n||', 'slash-block');
-  foot.append(element('b', 'Spoilers'), element('span', ' /spoiler <text>, or '), code('||text||'), element('span', ', or a line with only '), code('||'), element('span', ' above and below:'), block);
+  foot.append(element('b', 'Spoilers'), about, help);
+  help.append(element('span', '/spoiler <text>, or '), code('||text||'), element('span', ', or a line with only '), code('||'), element('span', ' above and below:'), block);
   return foot;
 }
 // The text the selected command completes to, or null when there is none.
@@ -11851,11 +12638,11 @@ function completeSlash(run, comp = mainComp) {
   if (run && !c.args) comp.submit();
   return true;
 }
-$('slash-btn').onclick = () => {
+function openCommands() {
   const input = $('message');
   if (input.disabled) return;
   if (!input.value.startsWith('/')) {
-    if (input.value.trim() && channel) slashSaved.set(channel.channel_id, input.value);
+    if (channel) slashSaved.set(channel.channel_id, input.value);
     input.value = '/';
     bumpDraft();
   }
@@ -11882,9 +12669,9 @@ function closeMention(c = mainComp) {
   input.setAttribute('aria-controls', c.slashPop().id);
   c.mention.items = [];
 }
-function mentionPeople() {
+function mentionPeople(allMembers = false) {
   const me = settings?.me?.member_id;
-  const dm = channel?.isDm ? channel.peer_id : null;
+  const dm = !allMembers && channel?.isDm ? channel.peer_id : null;
   const out = [];
   for (const [id, name] of members) {
     if (id === me || (dm != null && id !== dm) || !name) continue;
@@ -11945,6 +12732,8 @@ $('message').addEventListener('keyup', (e) => {
   if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) drawMention();
 });
 $('message').addEventListener('click', () => drawMention());
+growText($('message'));
+growText($('thread-message'));
 // Select-all, PageUp and the like move the caret without a key the list knows.
 document.addEventListener('selectionchange', () => {
   if (document.activeElement === $('message') && !$('mention-pop').hidden) drawMention();
@@ -11965,17 +12754,15 @@ function callAction(action) {
 async function runSlash(command, args, from = null) {
   switch (command.action) {
     case 'golive': {
-      const dock = callAction('share-voice-screen');
-      const room = media?.call?.channel;
-      if (!dock || dock.hidden || room == null || !share) { status('Join a voice room first, then use /stream to go live.'); return false; }
+      const { id: room, name, reason } = shareTarget();
+      if (reason) { status(reason + '.'); return false; }
       // A share already starting here (picker open, capture starting): its
       // outcome is this command's.
       if (share.active?.channel === room) {
-        if (await share.begin(room)) { status('You are live in this room.'); return true; }
+        if (await share.begin(room)) { status('You are live in ' + name + '.'); return true; }
         status(share.error?.text || 'Going live was cancelled.');
         return false;
       }
-      if (dock.disabled) { status(share.active ? 'Stop your other stream first.' : 'This browser can’t share a screen.'); return false; }
       // Done only when the stream is publishing, not when sharing is set up.
       if (!(await share.begin(room))) { status(share.error?.text || 'Going live was cancelled.'); return false; }
       return true;
@@ -11998,22 +12785,18 @@ async function runSlash(command, args, from = null) {
       if (!room) { status(args ? 'No voice room called ' + args + '.' : 'This server has no voice rooms.'); return false; }
       // A join already in progress here (mic prompt, setup): wait for it.
       if (media?.call?.channel === room.channel_id) {
-        const was = media.call.connected;
-        if (await media.joinExplicit(room.channel_id)) { status((was ? 'You are already in ' : 'Joined ') + room.name + '.'); return true; }
-        status('Did not join ' + room.name + '.');
-        return false;
+        return media.joinExplicit(room.channel_id);
       }
       selectChannel(room);
       setDrawer();
       // Done only once the call is connected; cancelled setup or a failed
       // connection keeps the command.
-      if (!(await media.joinExplicit(room.channel_id))) { status('Did not join ' + room.name + '.'); return false; }
-      return true;
+      return media.joinExplicit(room.channel_id);
     }
     case 'leave':
       if (!media?.call) { status('You are not in a call.'); return false; }
       media.endCall();
-      if (media.call) { status('Could not leave the call.'); return false; }
+      if (media.call) { status('Couldn’t leave the call.'); return false; }
       return true;
     case 'mute':
     case 'deafen': {
@@ -12025,7 +12808,7 @@ async function runSlash(command, args, from = null) {
         status(media.isPtt(call) ? 'Mic ready. Hold to talk.' : 'Mic on.', { kept:true });
         return true;
       }
-      const state = () => mute ? !!(media.call?.muted) : !!media.deafened;
+      const state = () => mute ? !!(media.call?.muted || media.deafened) : !!media.deafened;
       const before = state();
       if (mute) media.toggleSelfMute(); else media.toggleDeafen();
       syncWorkspaceChrome();
@@ -12040,9 +12823,8 @@ async function runSlash(command, args, from = null) {
     case 'sound': {
       const board = callAction('open-soundboard');
       if (!board || board.disabled) { status('Join a voice room to play sounds.'); return false; }
-      // Opened from the composer, it pops up there (W10).
-      // The / button is hidden in narrow layouts and room chats: anchor on the field then.
-      await openSoundboardPopover(from || ($('slash-btn').checkVisibility?.() ? $('slash-btn') : $('message')));
+      // Opened from the composer, it pops up there.
+      await openSoundboardPopover(from || $('message'));
       return true;
     }
     case 'stats': {
@@ -12154,9 +12936,7 @@ async function submitCompose(done) {
     if (current !== store || sessionLocked) return release();
     done.queued = true;
     if (replyingTo === reply) setReply(null);
-    const remaining = fileDrafts.get(selected.channel_id)?.filter((f) => !files.includes(f));
-    if (remaining?.length) fileDrafts.set(selected.channel_id, remaining);
-    else fileDrafts.delete(selected.channel_id);
+    removeQueuedFiles(selected.channel_id, files);
     if (selected.channel_id === channel?.channel_id) {
       drawDraftFiles();
       // Sending reads the channel and brings the reader to the present.
@@ -12197,12 +12977,7 @@ $('message').oninput = () => {
   if (!value.startsWith('/')) slashSaved.delete(channel?.channel_id);
   syncSend();
 };
-$('message').addEventListener('blur', () => setTimeout(() => {
-  if (document.activeElement !== $('message')) closeMention();
-  if (document.activeElement === $('message') || !slashOpen()) return;
-  closeSlash();
-  if (/^\/[a-z]*$/i.test($('message').value)) restoreSlashDraft();
-}, 0));
+$('message').addEventListener('blur', () => leaveComposer(mainComp));
 $('message').onkeydown = (e) => {
   if (composing(e)) return;
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (!e.repeat) acceptReturn($('message')); return; }
@@ -12252,7 +13027,7 @@ $('message').onkeydown = (e) => {
       return;
     }
   }
-  // ArrowUp in an empty composer edits your last message (W11).
+  // ArrowUp in an empty composer edits your last message.
   if (e.key === 'ArrowUp' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !$('message').value && editLastOwn()) {
     e.preventDefault();
     return;
@@ -12263,6 +13038,7 @@ $('message').onkeydown = (e) => {
     setReply(null);
   }
 };
+$('account-refresh').onclick = () => store?.offlineView ? tryOnline(true) : refresh();
 window.addEventListener('noise:refresh', () => refresh());
 
 // ------------------------------------------------- palette and shortcuts
@@ -12327,14 +13103,25 @@ function paletteActions() {
   if (!store || !settings) return [];
   const out = [];
   const add = (a) => out.push({ type: 'action', ...a });
+  if (threadView.root != null && !$('thread-message').disabled) {
+    add({ id: 'thread-commands', label: 'Commands in thread', icon: 'codei', slash: '/', keywords: 'slash reply', run: openThreadCommands });
+  }
+  if (channelSupportsChat(channel) && !$('message').disabled && !threadCovers()) {
+    add({ id: 'commands', label: threadView.root == null ? 'Commands' : 'Commands in chat',
+      icon: 'codei', slash: '/', keywords: 'slash message', run: () => {
+        if (channel?.kind === 'voice' && !voiceChatOpen) setVoiceChatOpen(true, false);
+        openCommands();
+      } });
+  }
   const call = media?.call;
+  const target = shareTarget();
+  if (!target.reason && !share.active)
+    add({ id: 'golive', ...actionLabel('Go live in ', target.name), icon: 'share', keys: 'golive', keywords: 'stream share screen', suggest: true, run: () => runSlash({ action: 'golive' }, '') });
   if (call?.connected) {
     const dock = callAction('share-voice-screen');
-    if (dock && !dock.hidden && !dock.disabled && share && !share.active)
-      add({ id: 'golive', ...actionLabel('Go live in ', call.name), icon: 'share', keys: 'golive', keywords: 'stream share screen', suggest: true, run: () => runSlash({ action: 'golive' }, '') });
     if (share?.active?.live) add({id:'sharing',label:'Sharing options',icon:'radio',keywords:'stream source quality audio stop',run:()=>share.activate(call.channel,media.call.dockShare.checkVisibility() ? media.call.dockShare : dock)});
     if (media.selectedRoom !== call.channel)
-      add({ id: 'open-call', ...actionLabel('Open the ', call.name, ' call'), icon: 'focus', meta: 'Voice panel', keywords: 'return voice stage', suggest: true, opens: call.channel, run: () => media.openRoom?.(call.channel) });
+      add({ id: 'open-call', ...actionLabel('Open the ', call.name, ' call'), icon: 'vol', meta: 'Voice panel', keywords: 'return voice stage', suggest: true, opens: call.channel, run: () => media.openRoom?.(call.channel) });
   }
   const muted = $('me-mute').getAttribute('aria-pressed') === 'true';
   const deaf = $('me-deafen').getAttribute('aria-pressed') === 'true';
@@ -12358,7 +13145,7 @@ function paletteActions() {
   add({ id: 'channel-prev', label: 'Go to the previous channel', icon: 'up', keys: 'channel-prev', run: () => stepChannel(-1) });
   add({ id: 'channel-next', label: 'Go to the next channel', icon: 'down', keys: 'channel-next', run: () => stepChannel(1) });
   if (channel && readStates.has(channel.channel_id) && !sessionLocked)
-    add({ id: 'notify', ...actionLabel('Notification settings for ', (channel.isDm ? channel.name : '#' + channel.name)), icon: 'bell', meta: 'Header bell', keywords: 'mute notifications', run: () => openNotifyMenu(channel, $('head-notifications').checkVisibility() ? $('head-notifications') : $('head-more')) });
+    add({ id: 'notify', ...actionLabel('Notification settings for ', (channel.isDm ? channel.name : '#' + channel.name)), icon: 'bell', meta: 'Channel menu', keywords: 'mute notifications', run: () => openNotifyMenu(channel, [$('head-notifications'), $('head-more'), $('channel-name')].find(el => el.checkVisibility())) });
   if (channel?.kind !== 'voice' || isNarrowRoster()) add({ id: 'members', label: membersShown() ? 'Hide members' : 'Show members', icon: 'users', meta: 'Header', keywords: 'people roster', run: () => $('people-toggle').click() });
   if (!$('invite-friend').hidden) add({ id: 'invite', label: 'Invite people', icon: 'adduser', meta: 'Server menu', keywords: 'invite link', run: () => $('invite-friend').click() });
   add({ id: 'settings', label: 'Open settings', icon: 'gear', keys: 'settings', keywords: 'preferences', run: () => $('open-settings').click() });
@@ -12380,19 +13167,20 @@ function placeActions(item) {
   if (item.type === 'voice') {
     if (item.room?.here) add({ id: 'open', ...actionLabel('Open the ', item.name, ' call'), icon: 'focus', run: () => paletteActivate(item) });
     else {
+      add({ id: 'join', ...actionLabel(media?.call ? 'Switch to ' : 'Join ', item.name), icon: 'vol', enter: (media?.call ? 'switch to ' : 'join ') + item.name, run: () => paletteActivate(item) });
+      add({ id: 'listen', ...actionLabel('Join ', item.name, ' listening only'), icon: 'head', run: () => { selectChannel(c); setDrawer(); media?.joinExplicit(c.channel_id, 'listen'); } });
       add({ id: 'view', ...actionLabel('Show ', item.name, ' without joining'), icon: 'eye', run: () => { selectChannel(c); setDrawer(); } });
-      if (!media?.call) add({ id: 'join', ...actionLabel('Join ', item.name, '…'), icon: 'vol', enter: 'choose how to join ' + item.name, run: () => paletteActivate(item) });
     }
     for (const w of watchable().filter((x) => x.roomId === c.channel_id))
       add({ id: 'watch:' + w.memberId, ...actionLabel('Watch ', w.name + '’s', ' stream'), icon: 'eye', slash: '/watch', run: () => watchStream(w.roomId, w.memberId, w.ident) });
   } else add({ id: 'open', ...actionLabel('Open ', name), icon: item.type === 'dm' ? 'at' : 'hash', run: () => paletteActivate(item) });
   if (readStates.has(c.channel_id) && !sessionLocked) {
     const row = sidebarRow(c.channel_id);
-    add({ id: 'notify', ...actionLabel('Notification settings for ', name), icon: 'bell', run: () => openNotifyMenu(c, row?.checkVisibility() ? row : $('head-notifications').checkVisibility() ? $('head-notifications') : $('head-more')) });
+    add({ id: 'notify', ...actionLabel('Notification settings for ', name), icon: 'bell', run: () => openNotifyMenu(c, row?.checkVisibility() ? row : [$('head-notifications'), $('head-more'), $('channel-name')].find(el => el.checkVisibility())) });
   }
   return out;
 }
-// Place selection previews another room and keeps the current call connected.
+// W238: selecting a voice room joins at once (or switches, keeping call state).
 function paletteActivate(item) {
   if (item.type === 'person') { openDirectMessage(item.id); return; }
   const c = item.channel;
@@ -12400,7 +13188,7 @@ function paletteActivate(item) {
   if (item.type === 'voice') {
     if (media?.call?.channel === c.channel_id) { media.openRoom?.(c.channel_id); return; }
     selectChannel(c);
-    if (!media?.call) media.showJoin(c.channel_id, true);
+    media.joinExplicit(c.channel_id);
     return;
   }
   revealInboxRow(c);
@@ -12458,7 +13246,12 @@ palette = new Palette({
   }],
   actions: paletteActions,
   itemActions: placeActions,
-  context: () => ({ call: media?.call ? { id: media.call.channel, name: media.call.name } : null, channelId: channel?.channel_id ?? null, joinChoice: id => media?.joinChoice(id) || 'mic' }),
+  context: () => ({
+    call: media?.call ? { id: media.call.channel, name: media.call.name } : null,
+    channelId: channel?.channel_id ?? null,
+    joinChoice: id => media?.joinChoice(id) || 'mic',
+    savedJoinChoice: id => media?.savedDeviceJoinChoice(id) ?? null,
+  }),
   activate: paletteActivate,
   profile: () => store?.p || null,
 });
@@ -12507,9 +13300,11 @@ window.addEventListener('keydown', (e) => {
   e.preventDefault();
   if (e.repeat || !desktopDedupe.take(id, 'page')) return;
   // The call is on another server open in Noise for Windows: it goes there.
-  if (!media?.call && document.body.dataset.voiceElsewhere === 'true' && window.__noiseDesktop?.voiceKey) window.__noiseDesktop.voiceKey({ action: 'toggle-' + id });
-  else $('me-' + id).click();
+  if (media?.call || !sendVoiceKey({ action: 'toggle-' + id })) $('me-' + id).click();
 }, { capture: true });
+// In the Mac app these keys are the page's own, so a call on another open
+// server gets them from here (Windows: the listener above).
+const macVoiceKey = (action) => isMacApp() && !media?.call && sendVoiceKey({ action });
 installShortcuts({
   palette: () => { window.dispatchEvent(new CustomEvent('noise:palette', { cancelable: true, detail: { source: 'keyboard' } })); },
   shortcuts: () => !window.dispatchEvent(new CustomEvent('noise:shortcuts', { cancelable: true })),
@@ -12523,11 +13318,13 @@ installShortcuts({
     if (overlayOpen() || drawerOpen() || !chatVisible()) return false;
     clearNew();
   },
-  mute: () => { if (media?.call?.listening) media.toggleSelfMute(); else $('me-mute').click(); },
-  deafen: () => { $('me-deafen').click(); },
+  mute: () => {
+    if (media?.call?.listening) media.toggleSelfMute();
+    else if (!macVoiceKey('toggle-mute')) $('me-mute').click();
+  },
+  deafen: () => { if (!macVoiceKey('toggle-deafen')) $('me-deafen').click(); },
   golive: () => {
     if (share?.active?.live) { share.stop(); return; }
-    if (!media?.call?.connected) { status('Join a voice room first, then go live.'); return; }
     runSlash({ action: 'golive' }, '');
   },
   'return-call': () => media?.call ? media.openRoom(media.call.channel) : false,
@@ -12560,7 +13357,7 @@ installShortcuts({
   ready: () => !!store && !$('panes').hidden,
   // The Windows app's mute and deafen keys: the listener above acted on
   // them already (or Settings is recording one).
-  skip: (_id, e) => !!desktopKeyFor(e),
+  skip: (_id, e) => !!desktopKeyFor(e) || macOwnsKey(e, media?.call?.connected && media.isPtt(media.call)),
 });
 paintHints();
 window.addEventListener('noise:keybinds', () => { paintHints(); syncNavFold(); media?.drawStage?.(); });
@@ -12577,30 +13374,42 @@ if (window.__noiseDesktop && !isMacApp()) {
     control.onclick = openLauncher;
   }
   // Joining voice here left voice on another open server.
-  window.addEventListener('noise-desktop-voice-moved', (e) => {
-    const from = typeof e.detail?.from === 'string' ? e.detail.from.slice(0, 60) : '';
-    status(from ? 'Left voice on ' + from + '.' : 'Left voice on your other server.');
-  });
+  window.addEventListener('noise-desktop-voice-moved', (e) => leftVoice(e.detail?.from));
 }
-const SIGNING_OUT = 'Signed out on this device. Confirming with the host…';
+function leftVoice(server) {
+  const from = typeof server === 'string' ? server.slice(0, 60) : '';
+  status(from ? 'Left voice on ' + from + '.' : 'Left voice on your other server.');
+}
+const SIGNING_OUT = 'Signed out on this device. Confirming with the server…';
 $('logout').onclick = async () => {
   const current = store;
   if (!current) return;
   $('logout').disabled = true;
   try {
     const pending = await current.pauseSignOut();
+    if (pending.some((o) => o.kind === 'delete')) {
+      await current.flushDeletesForSignOut().catch(() => {});
+    }
+    const remaining = await current.outbox();
+    const unsent = remaining.filter((o) => o.kind !== 'delete');
+    const pendingDeletes = remaining.filter((o) => o.kind === 'delete');
+    const leadParts = [];
+    if (unsent.length) leadParts.push(unsent.length === 1 ? '1 unsent message on this device will be deleted.' : unsent.length + ' unsent messages on this device will be deleted.');
+    if (pendingDeletes.length) leadParts.push(pendingDeletes.length === 1 ? '1 pending message deletion hasn’t reached the server yet and will be cancelled.' : pendingDeletes.length + ' pending message deletions haven’t reached the server yet and will be cancelled.');
     if (
-      pending.length &&
+      leadParts.length &&
       !(await askConfirm({
-        title: 'Sign out',
-        lead: 'Sign out and remove ' + pending.length + ' queued message(s) from this device?',
+        title: 'Sign out?',
+        lead: leadParts.join(' '),
         action: 'Sign out',
         danger: true,
       }))
     ) {
       await current.pauseSignOut(false);
+      current.scheduleDeletes();
       return;
     }
+    clearDeleteUndoUI();
     const token = current.token;
     // The page leaves when the local purge commits (the store's
     // 'signedout'); the host's answer is reported when it comes.
@@ -12610,7 +13419,7 @@ $('logout').onclick = async () => {
       loginScreen(SIGNING_OUT);
     }
     if ($('login-status').textContent === SIGNING_OUT)
-      $('login-status').textContent = result.remoteRevoked ? '' : 'Signed out on this device. The host could not confirm sign-out.';
+      $('login-status').textContent = result.remoteRevoked ? '' : 'Signed out on this device. The server couldn’t confirm sign-out.';
   } catch (e) {
     handleError(e, current);
   } finally {
@@ -12712,6 +13521,11 @@ function preserveForUpdate(call) {
     return true;
   } catch { return false; }
 }
+// Closing or leaving the page ends a call. The browser asks first (A28); the
+// apps have their own notice, and an update brings the call back.
+if (!window.__noiseDesktop && !isMacApp()) window.addEventListener('beforeunload', (e) => {
+  if (!preservingCall && (media?.call || share?.active)) e.preventDefault();
+});
 async function resumeAfterUpdate(intent) {
   if (!intent || !store || !voiceStatusKnown || !navigator.onLine || sessionLocked || media?.call ||
       !remoteVoice || intent.member !== media.memberId || intent.pin !== store.pin ||
@@ -12724,7 +13538,7 @@ async function resumeAfterUpdate(intent) {
   const transfer = { ...remoteVoice, mode: mode === 'listen' ? mode : muted ? 'muted' : 'mic', reload: true };
   if (intent.deafened) media.deafened = true;
   const ok = await media.confirmJoin(intent.channel, mode, transfer);
-  if (!ok && current === store && !media?.call) status('Could not rejoin automatically. Check voice and try again.');
+  if (!ok && current === store && !media?.call) status('Couldn’t rejoin automatically. Check voice and try again.');
 }
 
 setUpdateGuard(updateIdle, async () => {
@@ -12754,6 +13568,8 @@ function readInviteFromLocation() {
   const own = parseClientLink(location.hash);
   if (own) {
     history.replaceState(null, '', location.pathname);
+    // A worker tap is a channel link, never a request to join voice.
+    setPendingRoom(null);
     pendingLink = own;
     if (store && settings?.channels) followLink();
     return undefined;
@@ -12765,15 +13581,15 @@ function readInviteFromLocation() {
   try {
     const { pin, room } = inviteParts(link);
     if (store && pin === store.pin && room != null) {
-      pendingRoom = room;
+      setPendingRoom(room);
       requestRefresh();
       return pin;
     }
-    if (!store) pendingRoom = room;
+    if (!store) setPendingRoom(room);
     if (store)
       status(
         pin === store.pin
-          ? 'You are already connected to this host.'
+          ? 'You are already connected to this server.'
           : 'The invite fingerprint differs from the connected host.',
       );
     return pin;
@@ -12801,6 +13617,19 @@ if (isMacApp()) {
     finally { $('mac-switch').disabled = $('mac-retry').disabled = $('submit-login').disabled = false; }
   };
 }
+// The saved login can be retried without asking for the password or
+// retaining a token in the button. Re-read storage and the original expiry.
+$('saved-retry').onclick = async () => {
+  if (store || entryBlocked || $('submit-login').disabled) return;
+  $('saved-retry').hidden = true;
+  $('submit-login').disabled = true;
+  $('login-status').textContent = 'Signing in…';
+  try { await restoreSavedSession(); }
+  finally {
+    $('submit-login').disabled = false;
+    if (!store && $('login-status').textContent === 'Signing in…') $('login-status').textContent = '';
+  }
+};
 if (entryBlocked) $('submit-login').disabled = true;
 else await restoreSavedSession();
 
@@ -12824,7 +13653,7 @@ async function restoreSavedSession(retry = false) {
     if (isMacApp()) {
       $('submit-login').disabled = true;
       try {
-        raw = await window.__noiseDesktop.loadSession();
+        raw = await window.__noiseDesktop.loadSession(retry);
         keychainUnavailable = false;
         $('username').readOnly = false;
         if (retry) $('login-status').textContent = raw ? '' : 'No saved sign-in. Use your password.';
@@ -12894,6 +13723,24 @@ async function restoreSavedSession(retry = false) {
     $('login-status').textContent = EXPIRED_SESSION_MESSAGE;
   }
   if (saved?.token && saved?.pin && (invitePin === undefined || invitePin === saved.pin)) {
+    // W241: somebody already signed in goes straight in. An invite to a voice
+    // room shows Join first: a link never turns on a microphone. A changed key
+    // or an unreachable server goes on as any other start, without the room.
+    if (pendingRoom != null && invitePage.open && invitePage.pin === saved.pin) {
+      const state = await invitePage.settled();
+      if (sessionAttempt !== restoringAt || store) return;
+      setPendingRoom(null);
+      if (state !== 'mismatch' && state !== 'unreachable') {
+        invitePage.member(saved.pin, (chosen) => {
+          setPendingRoom(chosen, true);
+          return enterSaved(saved);
+        });
+        return;
+      }
+    }
+    await enterSaved(saved);
+  }
+  async function enterSaved(saved) {
     $('submit-login').disabled = true;
     const attempt = ++sessionAttempt;
     try {
@@ -12906,7 +13753,10 @@ async function restoreSavedSession(retry = false) {
       if (attempt === sessionAttempt && reloadIntent) void resumeAfterUpdate(reloadIntent);
     } catch (e) {
       if (attempt === sessionAttempt) {
-        if (['unauthenticated', 'member_removed', 'session revoked'].includes(e.message)) {
+        if (e.message === 'server_identity_changed') {
+          await retireChangedPin(saved);
+          if (attempt !== sessionAttempt) return;
+        } else if (['unauthenticated', 'member_removed', 'session revoked'].includes(e.message)) {
           dropSession(saved.token, { keepIdentity: e.message === 'unauthenticated' });
         }
         const startupMsg = e.message === 'member_removed'
@@ -12917,9 +13767,20 @@ async function restoreSavedSession(retry = false) {
               : isMacApp() ? 'Your saved sign-in on this Mac ended. Sign in again.'
               : window.__noiseDesktop ? 'Your saved sign-in on this PC ended. Sign in again.'
                 : 'Your saved sign-in on this browser ended. Sign in again.')
-            : errorMessage(e);
+            : signInError(e);
         loginScreen(startupMsg);
-        if (invitePage.link) invitePage.resume();
+        $('saved-retry').hidden = e.name !== 'TimeoutError' || joining;
+        if (invitePage.link) {
+          // The sign-in still counts: Join on the card tries it again.
+          invitePage.member(saved.pin, (chosen) => {
+            setPendingRoom(chosen, true);
+            return enterSaved(saved);
+          });
+          if (['server_identity_changed', 'unauthenticated', 'member_removed', 'session revoked'].includes(e.message)) invitePage.visitor();
+          if (e.message === 'server_identity_changed') invitePage.keyChanged();
+          else invitePage.resume();
+          invitePage.say(startupMsg);
+        }
       }
     } finally {
       $('submit-login').disabled = false;

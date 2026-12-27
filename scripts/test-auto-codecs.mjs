@@ -310,7 +310,8 @@ test('AV1-capable GPU and a compatible room prefer AV1, then HEVC, then AVC', as
   sender(t, ['av1','h264','h265']);
   const order = await videoCodecOrder('auto',hd,room(modern,modern));
   assert.deepEqual(order.slice(0,3),['av1','h265','h264']);
-  assert.equal(await chooseVideoCodec('auto',hd,room()),'av1');
+  assert.equal(await chooseVideoCodec('auto',hd,room()),'h264');
+  assert.equal(await chooseVideoCodec('av1',hd,room()),'av1');
   for (const snapshot of [null, {}, {...room(),decoder_truncated:true}, {...room(modern),decoder_truncated:true}]) {
     assert.equal(await chooseVideoCodec('auto',hd,snapshot),'h264');
     assert.equal((await videoCodecOrder('auto',hd,snapshot,['av1','h265','h264']))[0],'h264');
@@ -388,6 +389,10 @@ test('native NVENC preference is independent of browser encoders and respects HD
   preview = room();
   assert.equal(await pick(),'h264');
   share.caps.codecs.unshift('av1');
+  assert.equal(await pick(),'h264');
+  assert.equal(await pick({hdr:true}),'av1');
+  assert.equal(await pick({codec:'av1'}),'av1');
+  preview = room(modern);
   assert.equal(await pick(),'av1');
   preview = room({...modern,av1:'unsupported'});
   assert.equal(await pick(),'h265');
@@ -399,8 +404,8 @@ test('W57: browser picker, options, presence and offer waits all recheck the act
   for (const at of ['picker','options','presence','offer','host']) {
     let blocked = false, picked = 0, sent = 0, stopped = 0;
     const wait = async point => { await Promise.resolve(); if (at === point) blocked = true; };
-    const video = {kind:'video',label:'Example window',getSettings:()=>({height:720}),applyConstraints:async()=>{},stop(){ stopped++; }};
-    const audio = {kind:'audio',addEventListener(){},stop(){ stopped++; }};
+    const video = {kind:'video',label:'Example window',getSettings:()=>({height:720,...(at === 'options' ? {displaySurface:'monitor'} : {})}),applyConstraints:async()=>{},stop(){ stopped++; }};
+    const audio = {kind:'audio',readyState:'live',addEventListener(){},stop(){ stopped++; }};
     const stream = {getVideoTracks:()=>[video],getAudioTracks:()=>[audio],getTracks:()=>[video,audio]};
     replace(t, globalThis, 'navigator', { mediaDevices: {
       getSupportedConstraints:()=>({}),
@@ -426,7 +431,8 @@ test('W57: browser picker, options, presence and offer waits all recheck the act
     const pending = share.start(7), settled = share.active.settled.promise;
     await pending;
     assert.equal(await settled,false,at);
-    assert.deepEqual([share.active,picked,stopped,sent],[null,at === 'picker' ? 0 : 1,2,at === 'host' ? 1 : 0],at);
+    // W239: only a wider-sound monitor capture opens the options sheet.
+    assert.deepEqual([share.active,picked,stopped,sent],[null,at === 'options' ? 1 : 0,2,at === 'host' ? 1 : 0],at);
     assert.match(share.error.text,/Share in your call’s channel/,at);
   }
 });
@@ -526,7 +532,7 @@ test('a failed Auto '+label+' start offers native H.264 with saved '+saved, asyn
   assert.equal(share.active,null);
   assert.equal(requests.length,1);
   assert.equal(share.nativeSuggestion(7).codec,'h264');
-  assert.ok(share.nativeSuggestion(7).notice.startsWith(label+' could not start'));
+  assert.ok(share.nativeSuggestion(7).notice.startsWith(label+' couldn’t start'));
   assert.notEqual(share.nativeSuggestion(8)?.reason,'native_retry');
   share.preferences.codec=codec;
   assert.equal(share.nativeSuggestion(7),null);

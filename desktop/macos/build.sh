@@ -19,6 +19,8 @@ swift build -c release --arch arm64
 bin="$(swift build -c release --arch arm64 --show-bin-path)"
 (
   cd "$root"
+  # Stripped proc macros can fail to load with this deployment target.
+  CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none \
   cargo build --locked --release --features opus-audio --bin noise-mac-publish --target aarch64-apple-darwin
 )
 mkdir -p dist
@@ -32,6 +34,9 @@ install -m 755 "$helper/aarch64-apple-darwin/release/noise-mac-publish" "$app/Co
 install -m 644 Info.plist "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 install -m 644 "$root/LICENSE" "$app/Contents/Resources/LICENSE"
+install -m 644 "$root/assets/wordmark.svg" "$app/Contents/Resources/"
+install -m 644 "$root/assets/fonts/figtree/Figtree-Variable.woff2" "$app/Contents/Resources/"
+install -m 644 "$root/assets/fonts/figtree/OFL.txt" "$app/Contents/Resources/Figtree-OFL.txt"
 if [[ -n "$profile" ]]; then
   # Include the locked publisher's dependency notices before signing.
   python3 "$root/scripts/release-notices.py" --target aarch64-apple-darwin \
@@ -51,7 +56,8 @@ iconutil -c icns "$icons" -o "$app/Contents/Resources/Noise.icns"
 args=(--force --sign "$identity" --options runtime)
 if [[ "$identity" != - ]]; then args+=(--timestamp); fi
 for file in "$app/Contents/Helpers/noise-mac-publish" "$app/Contents/MacOS/Noise"; do
-  lipo -verify_arch arm64 "$file"
+  # Older Xcode treats everything after -verify_arch as an architecture.
+  lipo "$file" -verify_arch arm64
   if otool -L "$file" | tail -n +2 | grep -Ev '^[[:space:]]+(/System/|/usr/lib/|@rpath/libswift)' ; then
     echo "Unexpected external library in $file" >&2
     exit 1

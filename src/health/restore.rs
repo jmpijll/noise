@@ -445,7 +445,23 @@ fn stage(state: &Path, work_dir: &Path, staging: &Path, archive: &Path) -> Resul
     {
         check_live_writable(&source).context("recovering the staged backup database")?;
     }
+    // Check the recovered staging copy before recording a swap. Open it
+    // writable so SQLite can remove its own WAL sidecars on close. The
+    // first-owner proof is a runtime file and never comes from the archive.
+    let db = rusqlite::Connection::open_with_flags(
+        sqlite_path(&source.join("noise.sqlite3"))?,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let claimed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM members)", [], |r| r.get(0))?;
+    ensure!(claimed, "This backup has no members. Start with an empty folder instead");
     Ok((skipped, archive_sha256))
+}
+
+/// The staging copy repeats the state folder's name below itself, which can
+/// pass Windows' 260-character limit. SQLite, unlike `std::fs`, then needs the
+/// verbatim (`\\?\`) form that canonicalizing gives.
+fn sqlite_path(path: &Path) -> Result<PathBuf> {
+    fs::canonicalize(path).with_context(|| format!("cannot find {}", path.display()))
 }
 
 fn skipped_note(skipped: usize) -> String {
@@ -865,7 +881,7 @@ fn check_live_writable(state: &Path) -> Result<()> {
         db_path.display()
     );
     let db = rusqlite::Connection::open_with_flags(
-        &db_path,
+        sqlite_path(&db_path)?,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("cannot open {} for writing", db_path.display()))?;
@@ -2038,8 +2054,8 @@ fn remove_empty(dir: &Path, steps: &Steps) -> Result<()> {
     fs::remove_dir(dir).with_context(|| format!("removing the emptied folder {}", dir.display()))
 }
 
-/// Finish the swap the journal describes, from wherever it stopped. Moves
-/// only; every step is skipped when already done. Cleans stale probe files,
+/// Finish the swap the journal describes, from wherever it stopped. Every
+/// step is idempotent, including revoking restored push addresses. Cleans stale probe files,
 /// verifies that the restored live state is writable and builds a complete
 /// manifest before writing `.restore-applied`, updating `.restore-owed` when
 /// finishing a different archive's journal, and removing `.restore-journal`.
@@ -2094,6 +2110,23 @@ fn finish(
             state.display()
         )
     })?;
+    // Both an uninterrupted swap and journal recovery pass here with the
+    // host locked. Neither an address nor consent may survive a restore.
+    // Commit before hashing the live files or publishing the applied marker.
+    {
+        let mut db = rusqlite::Connection::open_with_flags(
+            state.join("noise.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let tx = db.transaction()?;
+        if tx.table_exists(None, "push_subscriptions")? {
+            tx.execute("DELETE FROM push_subscriptions", [])?;
+        }
+        if tx.table_exists(None, "push_consents")? {
+            tx.execute("DELETE FROM push_consents", [])?;
+        }
+        tx.commit()?;
+    }
     let manifest = compute_manifest(state)?
         .filter(|m| is_complete_manifest(m, &journal.incoming))
         .ok_or_else(|| {

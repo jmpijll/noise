@@ -52,6 +52,7 @@ article { margin-block:var(--panel-pad) }
 .setup .buttons:empty { display:none }
 .setup .row:has(.buttons:empty) { grid-template-columns:minmax(0,1fr) }
 @container (width < 552px) {
+  #settings-editor .variant-A :is([data-row=mic],[data-row=out]) .ctl { grid-template-columns:minmax(0,1fr) }
   #settings-editor .setup .row { grid-template-columns:minmax(0,1fr); gap:var(--action-gap) }
   #settings-editor .setup .buttons { justify-content:start }
 }
@@ -59,6 +60,18 @@ article { margin-block:var(--panel-pad) }
   .setup select, .setup label { min-height:var(--tap); display:flex; align-items:center }
 }
 .join-demo .join-prompt { box-shadow:none }
+.join-demo .join-options { display:flex; flex-direction:column }
+.join-demo .join-options [role=radio] { display:flex; align-items:center; gap:var(--sp-5); width:100%; min-height:var(--sp-12); padding:var(--sp-3-5) var(--sp-5); text-align:left; background:transparent; color:var(--fg2); border:0; border-radius:var(--control-radius); font:400 var(--fs-7) var(--ui) }
+.join-demo .join-options [role=radio][aria-checked=true] { background:var(--bg4); color:var(--fg) }
+.join-demo .join-options .ot { display:flex; flex-direction:column; line-height:1.3; min-width:0 }
+.join-demo .join-options .ot small { color:var(--fg3); font-size:var(--fs-4); font-weight:400 }
+.join-demo .join-actions .remember { flex:1 1 0; min-width:0; display:flex; align-items:center; gap:var(--action-gap); color:var(--fg2); font-size:var(--fs-6); margin:0 }
+.join-demo .join-actions .remember input { flex:none; width:var(--sp-8); height:var(--sp-8); margin:0; accent-color:var(--amber) }
+.join-demo .join-output { display:flex; align-items:center; gap:var(--action-gap); margin:0 0 var(--action-gap); font-size:var(--fs-5); color:var(--fg2) }
+.join-demo .join-output b { margin-left:auto; color:var(--fg); text-align:right }
+body[data-layout="phone"] .join-demo .join-options [role=radio],
+body[data-layout="phone"] .join-demo .join-actions .remember { min-height:var(--tap) }
+body[data-layout="phone"] .join-demo .join-actions .remember { flex-basis:100% }
 .join-demo .route { display:flex; flex-wrap:wrap; align-items:center; gap:var(--action-gap); margin-block:var(--sp-4); color:var(--fg2) }
 .join-demo .route label { flex:1 1 144px; min-width:0 }
 .join-demo select { width:100%; min-width:0; color:var(--fg); background:var(--bg3); border:1px solid var(--line2); border-radius:var(--control-radius); padding:var(--sp-3); min-height:var(--ctl-h-md) }

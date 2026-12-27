@@ -651,7 +651,7 @@ impl<M: SessionMixer, R: RecoveryStore> DuckingEngine<M, R> {
         self.retry_pending_restores();
         if self.duck_percent == percent {
             if percent == 0 && !self.pending_restores.is_empty() {
-                return Err("Could not restore all audio sessions.".to_owned());
+                return Err("Couldn’t restore all audio sessions.".to_owned());
             }
             return Ok(());
         }
@@ -979,7 +979,7 @@ impl<M: SessionMixer, R: RecoveryStore> DuckingEngine<M, R> {
         let sessions = self
             .mixer
             .sessions(&ep)
-            .map_err(|_| "Could not enumerate audio sessions.".to_owned())?;
+            .map_err(|_| "Couldn’t enumerate audio sessions.".to_owned())?;
 
         let mut seen_ids = HashSet::new();
         for session in sessions {
@@ -1040,7 +1040,7 @@ impl<M: SessionMixer, R: RecoveryStore> DuckingEngine<M, R> {
             let observed = self
                 .mixer
                 .get_volume(&ep, &session_id)
-                .map_err(|_| "Could not read tracked session volume.".to_owned())?;
+                .map_err(|_| "Couldn’t read tracked session volume.".to_owned())?;
             if !observed.is_finite() {
                 return Err("Tracked session returned non-finite volume.".to_owned());
             }
@@ -1136,7 +1136,7 @@ impl<M: SessionMixer, R: RecoveryStore> DuckingEngine<M, R> {
                 // any `pending_restores[consume_pending_idx]` intact!) and
                 // report failure (Fix E & Fix F).
                 self.sync_recovery_best_effort();
-                Err("Could not update audio session volume.".to_owned())
+                Err("Couldn’t update audio session volume.".to_owned())
             }
         }
     }
@@ -1207,7 +1207,7 @@ impl<M: SessionMixer, R: RecoveryStore> DuckingEngine<M, R> {
         self.maybe_release_endpoint(&ep);
         self.sync_recovery_best_effort();
         if any_failed {
-            Err("Could not restore all audio sessions.".to_owned())
+            Err("Couldn’t restore all audio sessions.".to_owned())
         } else {
             Ok(())
         }
@@ -1709,7 +1709,7 @@ impl<S: Send + 'static> DuckingWorkerHandle<S> {
         let reply = ReplyGuard::new(on_done);
         let Some(tx) = &self.tx else {
             reply.complete(Err(
-                "This version of Noise for Windows cannot lower other apps.".to_owned(),
+                "This version of Noise can’t lower the volume of other apps.".to_owned(),
             ));
             return;
         };

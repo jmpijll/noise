@@ -501,7 +501,8 @@ export async function compareReports(config, pub, view, samples, click) {
     if (index===1 || index===3) {
       for (const b of [pub,view]) {
         await click(b,'#open-settings');
-        await click(b,'button[data-page=stream]');
+        await click(b,'button[data-page=media]');
+        if (await b.evaluate("document.querySelector('#prefs-more').hidden")) await click(b,'#more-voice');
         await click(b,'#stream-reports');
         if (await b.evaluate("document.querySelector('#stream-reports').checked") !== enabled)
           throw Error('Diagnostics setting did not change');

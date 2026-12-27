@@ -193,7 +193,7 @@ export function excerptTerms(excerpt) {
 // separators below U+100000 (SQLite 3.50's tables, sqlite3Fts5UnicodeCategory)
 // as hex pairs: the gap from the previous range's end, then the length.
 // Both tables here (this and FTS5_FOLDS) are generated from the bundled
-// SQLite 3.50.2 (libsqlite3-sys 0.35.0, sqlite3.c) by porting its lookups
+// SQLite 3.54.1 (libsqlite3-sys 0.39.1, sqlite3.c) by porting its lookups
 // over its own arrays (scripts/fts5-tables.py), and checked against
 // SQLite's own unicode61 (node:sqlite) for every code point, tokens and
 // folded terms; scripts/browser/search.mjs checks a sample.
@@ -401,10 +401,14 @@ export function markLine(excerpt, inCode) {
       if (s) lines.at(-1).push([s, on]);
     });
   });
-  // Each line: null for a fence line, else whether it is inside a fence.
+  // Current hosts send plain visible text. Do not reinterpret a literal
+  // fence in it. Only legacy excerpts without the host's verdict need
+  // fence detection (including a leading >>> quote).
   let fenced = false;
   const kinds = lines.map((l) => {
-    if (!fenceLine(l.map(([s]) => s).join(''), fenced)) return fenced;
+    if (typeof inCode === 'boolean') return false;
+    const text = l.map(([s]) => s).join('');
+    if (!fenceLine(fenced ? text : text.replace(/^ {0,3}>>> /, ''), fenced)) return fenced;
     fenced = !fenced;
     return null;
   });
@@ -467,7 +471,7 @@ const lineCount = (code) => String(code).replace(/\n+$/, '').split('\n').length;
 const fileName = (f) => String(f?.filename ?? f?.name ?? 'attachment');
 const linkHost = (u) => { try { return new URL(u).host || u; } catch { return u; } };
 // The code blocks (also inside quotes); a spoiler is never looked into.
-const codeBlocks = (blocks) => blocks.flatMap((b) => (b.type === 'code' ? [b] : b.type === 'quote' ? codeBlocks(b.children) : []));
+const codeBlocks = (blocks) => blocks.flatMap((b) => (b.type === 'code' ? [b] : b.type === 'quote' || b.type === 'details' ? codeBlocks(b.children) : []));
 
 // The card's metadata from the host's summary of the message (WP5 host
 // contract: `summary` on each result), the same words summarize() gives;
@@ -1405,7 +1409,7 @@ export class MessageSearch {
       this.refilled = null;
       this.paging = false;
       this.state = this.ctx.locked() || err?.message === 'unauthenticated' ? 'locked' : !navigator.onLine ? 'offline' : 'error';
-      this.error = err?.message === 'server_busy' ? 'The host is busy.' : 'The host did not answer the search.';
+      this.error = err?.message === 'server_busy' ? 'The server is busy.' : 'The server didn’t answer the search.';
       this.draw();
       return;
     }
@@ -1520,8 +1524,8 @@ export class MessageSearch {
     const notes = {
       idle: 'Type words to find, or add a filter.',
       loading: n ? '' : 'Searching…',
-      locked: 'Search needs the host, and this session is locked. Sign in again to search; channels you can read stay readable meanwhile.',
-      offline: 'You’re offline. Search runs on the host, so it works again once you’re back online.',
+      locked: 'Search needs the server, and this session is locked. Sign in again to search; channels you can read stay readable meanwhile.',
+      offline: 'You’re offline. Search runs on the server, so it works again once you’re back online.',
       error: (this.error || '') + ' Try again.',
       done: !n ? (this.cursor != null ? 'Nothing in the newest messages searched so far.' : 'No messages match.') : '',
     };
@@ -1760,7 +1764,7 @@ export class MessageSearch {
     const phone = ['narrow', 'phone'].includes(document.body.dataset.layout);
     const of = (this.active + 1) + ' of ' + n + (this.cursor != null ? '+' : '');
     const text = this.missing
-      ? 'Result ' + (this.active + 1) + ' could not be loaded here; its channel is shown.'
+      ? 'Result ' + (this.active + 1) + ' couldn’t be loaded here; its channel is shown.'
       : phone ? of : 'Showing result ' + of + ' in context';
     if (this.barText.textContent !== text) this.barText.textContent = text;
     const esc = ' back to your place' + (back ? ' in ' + (back.kind === 'dm' ? '@' : '#') + back.name : '');

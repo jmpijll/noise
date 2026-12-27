@@ -321,6 +321,9 @@ pub(crate) fn join_with_hook_and_username<T>(
     let mut value = member_json(&tx, member)?;
     value["retried"] = json!(false);
     let hooked = on_first_join(&tx, member, invited_by, now_ms)?;
+    if owner {
+        crate::product::setup::seal(&tx)?;
+    }
     tx.commit()?;
     Ok((value, Some(hooked)))
 }

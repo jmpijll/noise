@@ -7,6 +7,7 @@ const CHUNK = 64 * 1024;
 const FILE_FETCHES = 3;
 const FILE_IDLE_MS = 45_000;
 const stores = ['profiles', 'channels', 'messages', 'outbox', 'settings'];
+const PHONE = 'phone-push';
 const clockOrigin = Date.now() - performance.now();
 const now = () => Math.max(Date.now(), clockOrigin + performance.now());
 
@@ -122,6 +123,7 @@ async function transport(gate, token, area, command, pin, { cancel = null, keepa
     area === 'events' ||
     (area === 'streaming' && command.op === 'report_quality') ||
     (area === 'history' && ['sync', 'upload_chunk', 'download_chunk', 'download_file'].includes(command.op));
+  const signal = AbortSignal.any([AbortSignal.timeout(15_000), ...(cancel ? [cancel] : [])]);
   const response = await fetch('/api/v1/request', {
     method: 'POST',
     redirect: 'error',
@@ -130,7 +132,7 @@ async function transport(gate, token, area, command, pin, { cancel = null, keepa
     credentials: 'omit',
     keepalive,
     headers: { 'Content-Type': 'application/json', ...(pin ? { 'X-Noise-Server-Pin': pin } : {}) },
-    signal: AbortSignal.any([AbortSignal.timeout(15_000), ...(cancel ? [cancel] : [])]),
+    signal,
     body: JSON.stringify({ session: token, request: { area, command } }),
   });
   // A rate limit (HTTP 429, rc.4 voice invites) carries the host's JSON
@@ -138,10 +140,20 @@ async function transport(gate, token, area, command, pin, { cancel = null, keepa
   // `retryAfterMs`, not a bare status.
   // Pinned account entry must be able to withdraw the invite's key match
   // if the server has changed since preview.
-  const checkPin = !gate && pin && area === 'account' && response.status === 409;
+  const reconnect = gate?.offlineView && command?.op === 'whoami';
+  const checkPin = (!gate || reconnect) && pin && area === 'account' && response.status === 409;
   if (!response.ok && response.status !== 429 && !checkPin) throw new Error('HTTP ' + response.status);
-  const data = await response.json().catch(() => null);
+  // A deadline can expire after the headers arrive. Reading an aborted
+  // body then rejects with AbortError even though the deadline timed out.
+  const data = await response.json().catch(error => {
+    if (signal.aborted) throw signal.reason;
+    if (error?.name === 'TimeoutError') throw error;
+    return null;
+  });
   if (checkPin && data?.error !== 'server_identity_changed') throw new Error('HTTP 409');
+  // Match goOnline's identity check when the server refuses the old pin
+  // before returning a membership. The page must leave its offline view.
+  if (checkPin && reconnect) throw new Error('identity changed');
   if (data?.ok === false && typeof data.error === 'string') {
     const error = new HostError(data.error);
     error.detail = data.detail;
@@ -270,24 +282,73 @@ const ROW_CACHE_CHANNELS = 4, ROW_CACHE_ROWS = 40_000, ROW_CACHE_MIN = 1000;
 // Pages a background (idle) channel sync fetches per idle slot.
 const IDLE_PAGES = 8;
 
+export const DELETE_UNDO_MS = 5000;
+
 async function purgeChannel(t, p, c) {
   t.channels.delete([p, c]);
   t.messages.delete(channelRange(p, c));
   for (const item of await localRows(t.outbox, p)) {
     if (item.c !== c) continue;
+    if (item.kind === 'delete') {
+      t.outbox.delete([p, item.id]);
+      continue;
+    }
     item.state = 'failed_access';
     t.outbox.put(item);
   }
 }
 
-// Marks `tokenHash` refused on profile `x`: revoked, and the profile
-// locked until a fresh sign-in.
-function revokeSession(x, tokenHash) {
+// A session lock gates the profile until a fresh sign-in. A refused pin
+// retires only that credential, even if another login shares the profile.
+function revokeSession(x, tokenHash, { lock = true } = {}) {
   x.revoked ||= [];
   if (!x.revoked.includes(tokenHash)) {
     x.revoked.push(tokenHash);
-    x.locked = true;
+    if (lock) x.locked = true;
   }
+}
+
+// Installation-wide browser state is separate from the login. Try both
+// operations even if the other one fails, including on an offline sign-out.
+export async function clearPhoneSubscription(registration, { lock = false } = {}) {
+  const reg = registration ?? await globalThis.navigator?.serviceWorker?.getRegistration?.('/client/');
+  if (!reg || reg.scope !== new URL('/client/', location.origin).href) return;
+  const unsubscribe = async () => {
+    const sub = await reg.pushManager?.getSubscription();
+    if (sub) await sub.unsubscribe();
+  };
+  // Another tab can hold the subscription lock during a permission prompt.
+  // Closing alerts for the retired login must start immediately.
+  const results = await Promise.allSettled([
+    (async () => {
+      for (const note of await reg.getNotifications?.() ?? []) note.close();
+    })(),
+    lock && navigator.locks ? navigator.locks.request('noise-phone-push', unsubscribe) : unsubscribe(),
+  ]);
+  if (results.some(r => r.status === 'rejected')) throw Error('push_cleanup');
+}
+
+// The profile and owner change atomically, on both fresh and cached sign-in.
+// An old window cannot reinstall its receipt after a slow server request.
+async function phoneOwner(t, { p, generation }, session) {
+  if (!globalThis.navigator?.serviceWorker) return false;
+  const owner = await result(t.settings.get(PHONE));
+  if (owner?.session === session && owner.p === p && owner.generation === generation) return false;
+  t.settings.put({ p, session, generation, revision: crypto.randomUUID() }, PHONE);
+  return !!owner;
+}
+
+async function retirePhone() {
+  if (!globalThis.navigator?.serviceWorker?.getRegistration) return;
+  // The local revocation already committed. Never let a browser waiting for
+  // its network or a suspended tab hold up sign-out or account switching.
+  let timer;
+  try {
+    await Promise.race([
+      clearPhoneSubscription(null, { lock: true }),
+      new Promise(resolve => { timer = setTimeout(resolve, 1500); }),
+    ]);
+  } catch {} finally { clearTimeout(timer); }
 }
 
 // A removed member's profile `x`: every stored channel purged, the outbox
@@ -300,6 +361,10 @@ async function purgeMember(t, x, tokenHash) {
     purged.push(ch.c);
   }
   for (const item of await localRows(t.outbox, x.p)) {
+    if (item.kind === 'delete') {
+      t.outbox.delete([x.p, item.id]);
+      continue;
+    }
     item.state = 'failed_access';
     t.outbox.put(item);
   }
@@ -477,16 +542,19 @@ export class NoiseOffline extends EventTarget {
     try {
       await client.sweep();
       // Rows another tab stored while this page was hidden are scanned too.
-      client.onResume = () =>
+      client.onResume = () => {
         client
           .sweep({ force: true })
           .catch((error) => client.dispatchEvent(new CustomEvent('syncerror', { detail: error })));
+        client.scheduleDeletes();
+      };
       document.addEventListener('visibilitychange', client.onResume);
       window.addEventListener('pageshow', client.onResume);
       // A client restored locked starts this on its sign-in (signIn()).
       client.autoSync = autoSync;
       // Reopened offline, it starts once the host answers (goOnline()).
       if (autoSync && !client.view && !client.offlineView) client.startRefresh();
+      client.scheduleDeletes();
       return client;
     } catch (err) {
       client.close();
@@ -510,7 +578,11 @@ export class NoiseOffline extends EventTarget {
         const hit = [];
         for (const x of await result(t.profiles.getAll())) {
           if (!x.sessions?.includes(tokenHash) || (pin && !x.p.startsWith(pin.toLowerCase() + ':'))) continue;
-          if (why === 'member_removed') {
+          if (why === 'server_identity_changed') {
+            revokeSession(x, tokenHash, { lock: false });
+            x.sessions = x.sessions.filter(h => h !== tokenHash);
+            t.profiles.put(x);
+          } else if (why === 'member_removed') {
             await purgeMember(t, x, tokenHash);
             hit.push(x.p);
           } else if (!locked && x.view?.who && x.view?.list) {
@@ -552,11 +624,15 @@ export class NoiseOffline extends EventTarget {
     const tokenHash = await hexDigest(new Blob([token]));
     const db = await database();
     try {
-      const x = await transaction(db, ['profiles'], 'readonly', async (t) => {
+      let retire = false;
+      const x = await transaction(db, ['profiles', 'settings'], 'readwrite', async (t) => {
         for (const x of await result(t.profiles.getAll())) {
           if (!x.sessions?.includes(tokenHash) || x.locked || x.revoked?.includes(tokenHash)) continue;
           if (pin && !x.p.startsWith(pin.toLowerCase() + ':')) continue;
-          if (x.view?.who && x.view?.list) return x;
+          if (x.view?.who && x.view?.list) {
+            retire = await phoneOwner(t, x, tokenHash);
+            return x;
+          }
         }
         return null;
       });
@@ -564,6 +640,7 @@ export class NoiseOffline extends EventTarget {
         db.close();
         return null;
       }
+      if (retire) await retirePhone();
       const client = new NoiseOffline(db, x.p, token);
       Object.assign(client, { generation: x.generation, tokenHash, offlineView: x.view });
       return client;
@@ -598,13 +675,15 @@ export class NoiseOffline extends EventTarget {
     // is read anew.
     this.rowCache.clear();
     if (this.autoSync) this.startRefresh();
+    this.scheduleDeletes();
     return structuredClone(who);
   }
 
   // Background sync: when back online, every 30 s, and now.
   startRefresh() {
     if (this.refresh || this.closed) return;
-    this.refresh = () => {
+    this.refresh = (event) => {
+      if (event?.type === 'online') this.deleteRetryAt = 0;
       if (!navigator.onLine || this.refreshing || this.closed) return;
       this.refreshing = this.sync()
         .catch((error) => {
@@ -697,6 +776,7 @@ export class NoiseOffline extends EventTarget {
         this.applyLock({ ...this.session(), hash: this.tokenHash }, { from: 'tab' });
       }
       this.dispatchEvent(new Event('change'));
+      this.scheduleDeletes();
       // Another tab may have signed this profile out (or recovered it, which
       // also ends this tab's session): say so at once.
       this.read((t) => this.profile(t)).catch((err) => {
@@ -717,9 +797,16 @@ export class NoiseOffline extends EventTarget {
         this.dispatchEvent(new CustomEvent('invalidate', { detail: { channel: e.data.invalidate, reason: e.data.reason, remote: true } }));
       else if (e.data?.discarded != null)
         this.dispatchEvent(new CustomEvent('discarded', { detail: { id: e.data.discarded, remote: true } }));
+      else if (e.data?.deleteFailed != null)
+        this.dispatchEvent(new CustomEvent('deletefailed', { detail: { ...e.data.deleteFailed, remote: true } }));
+      else if (e.data?.deleteSent != null)
+        this.dispatchEvent(new CustomEvent('deletesent', { detail: { ...e.data.deleteSent, remote: true } }));
+      else if (e.data?.deleteUndone != null)
+        this.dispatchEvent(new CustomEvent('deleteundone', { detail: { id: e.data.deleteUndone, remote: true } }));
       else this.remoteSynced(e.data?.channel, e.data?.seqs, e.data).catch(() => {});
     };
     this.timer = null;
+    this.deleteTimer = null;
   }
 
   serial(fn) {
@@ -1074,6 +1161,7 @@ export class NoiseOffline extends EventTarget {
   async activate(token = this.token, who = null) {
     const p = this.p;
     const tokenHash = await hexDigest(new Blob([token]));
+    let retire = false;
     const generation = await this.write(async (t) => {
       const x = (await result(t.profiles.get(p))) || { p, generation: crypto.randomUUID() };
       if (x.revoked?.includes(tokenHash)) throw new Error('session revoked');
@@ -1084,6 +1172,7 @@ export class NoiseOffline extends EventTarget {
         x.locked = false;
         x.sessions = [];
         for (const item of await localRows(t.outbox, p)) {
+          if (item.kind === 'delete') continue;
           if (item.state === 'pending') {
             item.state = 'review';
             t.outbox.put(item);
@@ -1094,12 +1183,53 @@ export class NoiseOffline extends EventTarget {
       // refusal at startup finds its profile (refusedAtStart).
       x.sessions = [...(x.sessions || []).filter((h) => h !== tokenHash), tokenHash].slice(-16);
       if (who) x.view = { ...x.view, who };
+      retire = await phoneOwner(t, x, tokenHash);
       t.profiles.put(x);
       return x.generation;
     });
     this.generation = generation;
     this.tokenHash = tokenHash;
     this.token = token;
+    if (retire) await retirePhone();
+  }
+
+  clearPhoneSubscription(registration) {
+    return clearPhoneSubscription(registration);
+  }
+
+  // The worker checks these same profile fields at display and tap. Only an
+  // active owner can alter the binding. A new login never adopts an old one.
+  phonePushRecord(update, revision) {
+    return transaction(this.db, ['settings', 'profiles'], update === undefined ? 'readonly' : 'readwrite', async t => {
+      const profile = await this.profile(t);
+      const owner = await result(t.settings.get(PHONE)) ?? {
+        p: this.p, generation: this.generation, session: this.tokenHash, revision: null,
+      };
+      if (profile.locked || !profile.sessions?.includes(this.tokenHash) || profile.revoked?.includes(this.tokenHash)
+        || owner.session !== this.tokenHash || owner.p !== this.p || owner.generation !== this.generation) {
+        throw Error('push_session_ended');
+      }
+      if (update !== undefined) {
+        if (revision !== undefined && owner.revision !== revision) throw Error('push_changed');
+        // A sound claim shares the worker's transaction, not the subscription revision.
+        if (update?.cue) {
+          const cues = update.cue(owner.cues ?? []);
+          if (cues) t.settings.put({ ...owner, cues }, PHONE);
+          return;
+        }
+        owner.revision = crypto.randomUUID();
+        if (update) {
+          owner.binding = update.binding;
+          owner.fingerprint = update.fingerprint;
+        } else {
+          delete owner.binding;
+          delete owner.fingerprint;
+          delete owner.cues;
+        }
+        t.settings.put(owner, PHONE);
+      }
+      return { revision: owner.revision, binding: owner.binding, fingerprint: owner.fingerprint };
+    });
   }
 
   // Reuse after a recovery prompt. Different accounts open their own instance.
@@ -1154,6 +1284,7 @@ export class NoiseOffline extends EventTarget {
     this.remembered?.clear();
     if (restored && this.autoSync) this.startRefresh();
     this.changed();
+    this.scheduleDeletes();
   }
 
   leaveWorkspace(clientId) {
@@ -2371,9 +2502,197 @@ export class NoiseOffline extends EventTarget {
     });
   }
 
-  async deliver(confirmedId) {
+  // design: undo (W242). Queue a deletion in the shared offline outbox so
+  // Undo can cancel it within DELETE_UNDO_MS, while a closed app, crash,
+  // reload, lost connection or second tab still sends it exactly once.
+  async queueDelete(c, messageId, { seq = null, thread_root_seq = null, delayMs = DELETE_UNDO_MS } = {}) {
+    const gate = this.gateError();
+    if (gate) throw gate;
+    if (!Number.isSafeInteger(c) || messageId == null) throw new Error('invalid delete');
+    const id = 'del:' + c + ':' + messageId;
+    const created = now();
+    const send_at = created + Math.max(0, Number(delayMs) || 0);
+    const item = {
+      p: this.p,
+      id,
+      kind: 'delete',
+      // A page from before Undo, still open in another tab, reads this row as a
+      // message. These keep it out of that page's sending.
+      body: '',
+      files: [],
+      c,
+      message_id: messageId,
+      ...(seq != null ? { seq } : {}),
+      ...(thread_root_seq != null ? { thread_root_seq } : {}),
+      created,
+      send_at,
+      state: 'review',
+    };
+    await this.lockedInsert(async (t) => {
+      const x = await this.profile(t);
+      if (x.paused || x.locked) throw new Error('outbox is paused');
+      const existing = await result(t.outbox.get([this.p, id]));
+      if (existing) {
+        return t.outbox.put({ ...existing, send_at: Math.min(existing.send_at ?? send_at, send_at) });
+      }
+      return t.outbox.put(item);
+    });
+    this.changed();
+    if (send_at <= now()) this.flushDueDeletes().catch(() => {});
+    else this.scheduleDeletes();
+    return { id, send_at };
+  }
+
+  // Cancel a waiting deletion before deliver() sends it. Runs under the
+  // cross-tab serial lock so Undo never races with delivery in another tab.
+  async undoDelete(id) {
+    return this.serial(async () => {
+      if (this.closed || this.lockedNow) return { undone: false, reason: 'locked' };
+      let undone = false;
+      let removed = null;
+      await this.write(async (t) => {
+        const x = await this.profile(t);
+        if (x.locked || this.lockedNow) return;
+        const item = await result(t.outbox.get([this.p, id]));
+        // Once a request went out the host may have deleted it already.
+        if (!item || item.kind !== 'delete' || item.tried) return;
+        t.outbox.delete([this.p, id]);
+        undone = true;
+        removed = item;
+      });
+      if (undone && !this.closed) {
+        this.rows.postMessage({ p: this.p, deleteUndone: id });
+        this.dispatchEvent(new CustomEvent('deleteundone', { detail: { id } }));
+        this.changed();
+        this.scheduleDeletes();
+      }
+      return { undone, item: removed, reason: undone ? null : 'sent' };
+    });
+  }
+
+  scheduleDeletes() {
+    clearTimeout(this.deleteTimer);
+    this.deleteTimer = null;
+    if (this.closed || this.lockedNow || this.removedNow) return;
+    this.outbox()
+      .then((items) => {
+        if (this.closed || this.lockedNow || this.removedNow) return;
+        const deletes = items.filter((o) => o.kind === 'delete');
+        if (!deletes.length) return;
+        const earliest = Math.min(...deletes.map((o) => o.send_at ?? 0));
+        const wait = Math.max(0, earliest - now(), (this.deleteRetryAt ?? 0) - now());
+        clearTimeout(this.deleteTimer);
+        this.deleteTimer = setTimeout(() => {
+          this.deleteTimer = null;
+          this.flushDueDeletes().catch(() => {});
+        }, wait);
+      })
+      .catch(() => {});
+  }
+
+  async flushDueDeletes() {
+    if (this.closed || this.lockedNow || this.removedNow) return;
+    if (!navigator.onLine || this.offlineView || this.view) {
+      // Offline when the 5s window ends: tell the page to close Undo, and
+      // keep the deletion queued until the connection returns. Only this
+      // page: other tabs run their own timer, and would answer this one.
+      this.dispatchEvent(new Event('change'));
+      return;
+    }
+    const syncedChannels = new Set();
+    // Until this attempt succeeds the next one waits: 2 s, doubling to 1 min.
+    const tries = (this.deleteTries = (this.deleteTries ?? 0) + 1);
+    this.deleteRetryAt = now() + Math.min(60_000, 1000 * 2 ** Math.min(tries, 6));
+    await this.serial(async () => {
+      try {
+        const x = await this.verify();
+        if (x.paused) return;
+        await this.deliver(undefined, { syncedChannels, retryDeletes: true });
+        this.deleteTries = this.deleteRetryAt = 0;
+        for (const c of syncedChannels) {
+          try {
+            await this.permission(c);
+            await this.syncChannel(c);
+          } catch (err) {
+            if (!(err instanceof HostError && ['forbidden', 'not_found'].includes(err.message)))
+              throw err;
+          }
+        }
+      } finally {
+        this.changed();
+        this.scheduleDeletes();
+      }
+    });
+  }
+
+  async flushDeletesForSignOut() {
+    if (this.closed || this.lockedNow || this.removedNow || !navigator.onLine || this.offlineView || this.view) {
+      return (await this.outbox()).filter((o) => o.kind === 'delete');
+    }
+    try {
+      await this.serial(async () => {
+        await this.verify();
+        await this.deliver(undefined, { forceDeletes: true });
+      });
+    } catch {}
+    return (await this.outbox()).filter((o) => o.kind === 'delete');
+  }
+
+  async deliver(confirmedId, { forceDeletes = false, retryDeletes = forceDeletes, syncedChannels = null } = {}) {
     const items = (await this.outbox()).sort((a, b) => a.created - b.created);
     for (const item of items) {
+      if (item.kind === 'delete') {
+        if (confirmedId && confirmedId !== item.id) continue;
+        if (!forceDeletes && confirmedId !== item.id && (item.send_at ?? 0) > now()) continue;
+        // A sync leaves a refused try to its own timer.
+        if (!retryDeletes && (this.deleteRetryAt ?? 0) > now()) continue;
+        const x = await this.read((t) => this.profile(t));
+        if (x.locked || (!forceDeletes && x.paused)) return;
+        try {
+          const gate = this.gateError();
+          if (gate) throw gate;
+          if (!item.tried) await this.write((t) => t.outbox.put({ ...item, tried: true }));
+          await this.host('history', { op: 'delete_message', channel_id: item.c, message_id: item.message_id });
+          await this.write((t) => t.outbox.delete([this.p, item.id]));
+          syncedChannels?.add(item.c);
+          if (!this.closed) {
+            const detail = { id: item.id, channel: item.c, message_id: item.message_id };
+            this.rows.postMessage({ p: this.p, deleteSent: detail });
+            this.dispatchEvent(new CustomEvent('deletesent', { detail }));
+          }
+        } catch (err) {
+          if (!(err instanceof HostError)) throw err;
+          if (err.message === 'not_found') {
+            await this.write((t) => t.outbox.delete([this.p, item.id]));
+            syncedChannels?.add(item.c);
+            if (!this.closed) {
+              const detail = { id: item.id, channel: item.c, message_id: item.message_id };
+              this.rows.postMessage({ p: this.p, deleteSent: detail });
+              this.dispatchEvent(new CustomEvent('deletesent', { detail }));
+            }
+            continue;
+          }
+          if (
+            [
+              'server_busy',
+              'rate_limited',
+              'unauthenticated',
+              'member_removed',
+              'internal_error',
+            ].includes(err.message)
+          )
+            throw err;
+          // Permanent refusal (e.g. forbidden): drop the pending deletion so
+          // the message returns in place and tell the page why.
+          await this.write((t) => t.outbox.delete([this.p, item.id]));
+          if (!this.closed) {
+            const detail = { id: item.id, channel: item.c, message_id: item.message_id, reason: err.message };
+            this.rows.postMessage({ p: this.p, deleteFailed: detail });
+            this.dispatchEvent(new CustomEvent('deletefailed', { detail }));
+          }
+        }
+        continue;
+      }
       if (item.state === 'failed_access' || (confirmedId && confirmedId !== item.id)) continue;
       const x = await this.read((t) => this.profile(t));
       if (x.paused || x.locked) return;
@@ -2438,6 +2757,7 @@ export class NoiseOffline extends EventTarget {
             ...(item.reply_to_seq != null ? { reply_to_seq: item.reply_to_seq } : {}),
             ...(item.thread_root_seq != null ? { thread_root_seq: item.thread_root_seq } : {}),
           });
+          this.dispatchEvent(new Event('messagesent'));
         } else if (!['delivered', 'deleted'].includes(receipt.status)) {
           throw new Error('invalid delivery receipt');
         }
@@ -2554,6 +2874,7 @@ export class NoiseOffline extends EventTarget {
   // client closes. The result, later, tells whether remote revocation
   // succeeded; nothing waits for it.
   async confirmSignOut() {
+    let retire = false;
     const token = await this.serial(async () => {
       const x = await this.read((t) => this.profile(t));
       if (!x.paused) throw new Error('pause outgoing sends before confirming sign-out');
@@ -2564,6 +2885,11 @@ export class NoiseOffline extends EventTarget {
             t[name].delete(key);
         }
         const revoked = [...new Set([...(profile.revoked || []), this.tokenHash])];
+        const owner = await result(t.settings.get(PHONE));
+        if (!owner || owner.p === this.p) {
+          t.settings.delete(PHONE);
+          retire = true;
+        }
         t.profiles.put({ p: this.p, generation: crypto.randomUUID(), revoked });
       });
       const token = this.token;
@@ -2573,6 +2899,7 @@ export class NoiseOffline extends EventTarget {
       this.close();
       return token;
     });
+    if (retire) await retirePhone();
     try {
       await transport(this, token, 'account', { op: 'sign_out' }, this.pin);
       return { remoteRevoked: true };
@@ -2595,6 +2922,7 @@ export class NoiseOffline extends EventTarget {
     }
     if (this.refresh) window.removeEventListener('online', this.refresh);
     clearTimeout(this.timer);
+    clearTimeout(this.deleteTimer);
     this.idleRun?.cancel?.();
     this.idleQueue = [];
     this.events.close();

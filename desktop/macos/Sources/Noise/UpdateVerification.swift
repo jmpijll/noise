@@ -772,10 +772,10 @@ internal enum UpdateBundleAuditor {
                 "bundle identifier '\(info.bundleIdentifier)' did not match '\(expectedBundleIdentifier)'"
             )
         }
-        guard let candidateVersion = UpdateVersion.parseCanonicalStable(info.shortVersionString),
+        guard let candidateVersion = UpdateVersion.target(info.shortVersionString),
               candidateVersion == expectedVersion else {
             throw MacUpdateError.bundleAuditFailed(
-                "bundle version '\(info.shortVersionString)' did not match expected '\(expectedVersion.canonicalCore)'"
+                "bundle version '\(info.shortVersionString)' did not match expected '\(expectedVersion.description)'"
             )
         }
         if let minOS = info.minimumSystemVersion,

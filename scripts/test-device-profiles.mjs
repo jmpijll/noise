@@ -102,7 +102,7 @@ test('Undo returns to paused state, including if previous speakers disappeared',
   await actions.get('setup').Undo();
   assert.ok(m.outputPaused && audio.paused);
   assert.equal(m.outputId,'desk');
-  assert.deepEqual(Object.keys(actions.get('output')),['title','detail','Choose output']);
+  assert.deepEqual(Object.keys(actions.get('output')),['title','detail','Choose speaker']);
 });
 
 test('an opted-in working headset wins over a second headset. Old switch offers expire', async t => {
@@ -151,7 +151,7 @@ test('ending a call with a temporary output cannot unpause a stream on the defau
   assert.equal(m.outputId,'');
   assert.ok(m.outputPaused && audio.muted && audio.paused);
   assert.ok(actions.get('output')['Use system default']);
-  assert.ok(actions.get('output')['Choose output']);
+  assert.ok(actions.get('output')['Choose speaker']);
 });
 
 test('a failed preferences write rolls back live processing as well as local settings', async t => {

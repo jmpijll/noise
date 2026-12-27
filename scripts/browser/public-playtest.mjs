@@ -282,12 +282,12 @@ export async function runPublic({ openGuest, exerciseMedia, waitFor, click, unti
       try {
         if (await b.evaluate("document.querySelector('#panes')?.hidden === false")) {
           await click(b, '#open-settings');
-          await click(b, '[data-page=connection]');
+          await click(b, '[data-page=profile]');
           await click(b, '#logout');
           await waitFor(
             b,
             'sign-out',
-            "document.querySelector('#entry')?.hidden===false && localStorage.getItem('noise.web.guest.v1')===null && !document.querySelector('#login-status')?.textContent?.includes('could not confirm')",
+            "document.querySelector('#entry')?.hidden===false && localStorage.getItem('noise.web.guest.v1')===null && !document.querySelector('#login-status')?.textContent?.includes('couldn’t confirm')",
           );
         }
       } catch {

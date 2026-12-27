@@ -2,7 +2,7 @@ import AppKit
 
 /// The Noise mark from assets/icon.svg, with the W163 call badge.
 enum MenuIcon {
-    static func image(_ badge: MenuBadge) -> NSImage {
+    static func image(_ badge: MenuBadge, unread: Bool = false) -> NSImage {
         let image = NSImage(size: NSSize(width: 20, height: 18), flipped: true) { _ in
             NSGraphicsContext.saveGraphicsState()
             let place = NSAffineTransform()
@@ -13,6 +13,15 @@ enum MenuIcon {
             NSColor.labelColor.setFill()
             mark.fill()
             NSGraphicsContext.restoreGraphicsState()
+            if unread {
+                let dot = NSRect(x: 0.5, y: 0.5, width: 5, height: 5)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current?.compositingOperation = .clear
+                NSBezierPath(ovalIn: dot.insetBy(dx: -1, dy: -1)).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                NSColor.labelColor.setFill()
+                NSBezierPath(ovalIn: dot).fill()
+            }
             draw(badge, in: NSRect(x: 11, y: 9, width: 8, height: 8))
             return true
         }

@@ -36,3 +36,39 @@ extension ShareRequest {
         }.value
     }
 }
+
+extension ShareRequest {
+    func viewerWarning(_ target: CaptureSettings, starting: Bool) async -> String? {
+        let codec: CaptureVideoCodec = starting && considerHEVC(target) ? .h265 : target.codec
+        guard let snapshot = try? await post("streaming", [
+            "op": "preview", "codec": codec.rawValue, "requested_kbps": target.bitrateKbps,
+            "width": target.maxWidth, "height": target.maxHeight, "fps": target.framesPerSecond
+        ], timeout: 2) else { return nil }
+        // Auto falls back before publication. Later changes keep the live codec.
+        let selected = starting && !Self.canUseHEVC(snapshot) ? .h264 : codec
+        return Self.warning(snapshot, codec: selected, rate: target.bitrateKbps)
+    }
+
+    static func warning(_ snapshot: [String: Any], codec: CaptureVideoCodec, rate: Int) -> String? {
+        let all = snapshot["decoder_states"] as? [String: [String]]
+        let reports = snapshot["decoders"] as? [[String: Any]] ?? []
+        let states = all?[codec.rawValue] ?? reports.map {
+            snapshot["codec"] as? String == codec.rawValue ? $0["state"] as? String ?? "unknown" : "unknown"
+        }
+        var warnings: [String] = []
+        if states.contains("unsupported") {
+            warnings.append("Some viewers can’t play \(codec.displayName).")
+        } else if states.contains("software") {
+            warnings.append("Some viewers need software decoding for \(codec.displayName).")
+        } else if states.contains("unknown") || snapshot["decoder_truncated"] as? Bool == true {
+            warnings.append("Some viewers haven’t reported codec support.")
+        }
+        if snapshot["consequence"] is [String: Any] {
+            warnings.append("Another viewer could lower the quality of other streams.")
+        } else if let grant = snapshot["grant_kbps"] as? Int, grant < rate,
+                  let viewers = snapshot["assumed_viewers"] as? [Any], !viewers.isEmpty {
+            warnings.append("The server may limit this stream to \(grant) kbps.")
+        }
+        return warnings.isEmpty ? nil : warnings.joined(separator: " ")
+    }
+}

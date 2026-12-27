@@ -161,7 +161,7 @@
   padding: var(--sp-10);
 }
 .set-title {
-  margin: 0 0 var(--sp-2);
+  margin: 0 0 var(--panel-pad);
   font-size: var(--fs-12);
   font-weight: 600;
   display: flex;
@@ -203,6 +203,20 @@
   font-weight: 600;
   font-size: var(--fs-7);
 }
+#settings-editor .settings-fold > summary {
+  cursor: pointer;
+  min-height: var(--tap);
+  list-style: none;
+}
+#settings-editor .settings-fold > summary::-webkit-details-marker { display: none; }
+#settings-editor .settings-fold:not([open]) > summary { border-bottom: 0; }
+#settings-editor .settings-fold > summary > svg:first-child { margin-left: auto; }
+#settings-editor .settings-fold[open] > summary > svg { transform: rotate(180deg); }
+#settings-editor .fold-pad { padding: var(--panel-pad); }
+#diag-advanced { margin-top: var(--action-gap); }
+#settings-editor .fold-pad:not(.settings-actions) { display: grid; gap: var(--action-gap); }
+#settings-editor .settings-fold:not(.card) > summary { padding-inline: 0; }
+#settings-editor .settings-fold:not(.card)[open] { display: grid; gap: var(--action-gap); }
 .card-h small { margin-left: auto; color: var(--fg3); font: 500 var(--fs-3) var(--mono); }
 #settings-editor .card-t { margin: 0; font-size: var(--fs-7); font-weight: 600; color: var(--fg); padding: 0; border: 0; }
 #settings-editor .card.pad > .card-t:not(:first-child) { margin-top: var(--sp-5); padding-top: var(--sp-7); border-top: 1px solid var(--line); }
@@ -226,13 +240,32 @@
 #settings-editor [data-settings] .setting-info:hover { background: var(--bg4); }
 #settings-editor [data-settings] .setting-info[aria-expanded=true] { color: var(--amber); background: var(--amber-soft); }
 #settings-editor [data-settings] .setting-info:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+#settings-editor label.row { gap: var(--action-gap); color: var(--fg); cursor: pointer; }
+#settings-editor label.row:has(:disabled) { cursor: not-allowed; }
+#settings-editor #desktop-advanced .row { padding-block: var(--sp-6); }
+#settings-editor #desktop-advanced > summary { border-bottom: 0; }
+#settings-editor #windows-options > .row:first-child { border-top: 1px solid var(--line); }
+#settings-editor #desktop-overlay-row select { width: min(100%, 16em); }
+body[data-layout="phone"] #settings-editor #desktop-overlay-row { grid-template-columns: minmax(0, 1fr); gap: var(--action-gap); }
+body[data-layout="phone"] #settings-editor #desktop-overlay-row select { width: 100%; }
+#settings-editor #desktop-reset-row { grid-template-columns: minmax(0, 1fr); }
+#settings-editor #desktop-reset-help { margin-top: var(--sp-3); }
+#settings-editor #channel-notifications {
+  width: 100%; min-height: var(--tap); text-align: left; color: var(--fg);
+  grid-template-columns: minmax(0, 1fr) auto; gap: var(--action-gap);
+  padding: var(--sp-7) var(--panel-pad); border: 0; border-top: 1px solid var(--line);
+  background: transparent; border-radius: 0 0 var(--r-2xl) var(--r-2xl);
+}
+#settings-editor #channel-notifications > svg { color: var(--fg3); }
+#settings-editor #channel-notifications:hover { background: var(--bg3); }
+#settings-editor #channel-notifications:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+#settings-editor #notif-phone-retry { grid-column: 1 / -1; }
 #settings-editor .setup-line, .setup-actions { display: flex; gap: var(--action-gap); align-items: center; flex-wrap: wrap; }
 #settings-editor .setup-line { grid-column: 1 / -1; justify-content: space-between; }
 .setup-line > div:first-child { flex: 1 1 12em; min-width: 0; }
 #prefs-setups, #output-field { overflow-wrap: anywhere; }
 #prefs-setups .row { grid-template-columns: minmax(0, 1fr) auto; gap: var(--action-gap); }
 #saved-setups .row:first-child { border-top: 1px solid var(--line); }
-#settings-editor #link-output { color: var(--amber-ink); background: var(--amber); }
 .row .ctl { display: flex; align-items: center; gap: var(--action-gap); min-width: 0; }
 #settings-editor .row #cue-style { flex: 1; min-width: 0; width: auto; }
 #settings-mic-test-btn { display: flex; }
@@ -358,37 +391,55 @@
 #settings-editor .density-choice label,
 #settings-editor .density-choice label:has(:checked) { padding: 0; background: none; }
 
-#settings-editor input.sw {
+/* Keep the 36 × 20 face independent of the hit area in settings,
+   role permissions and management dialogs. Both ends are true semicircles. */
+input.sw {
+  --switch-width: 36px;
+  --switch-height: var(--sp-9);
+  --switch-offset: calc((var(--switch-width) - var(--switch-height)) / 2);
   appearance: none;
   -webkit-appearance: none;
-  position: relative;
+  display: inline-grid;
+  place-items: center;
   flex: none;
-  width: 36px;
-  height: 20px;
+  width: var(--switch-width);
+  height: var(--switch-height);
   min-height: 0;
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: var(--r-xl);
-  background: var(--bg5);
+  background: transparent;
   cursor: pointer;
-  transition: background-color var(--motion-fast, 120ms) var(--ease-out, ease-out);
 }
-#settings-editor input.sw::after {
+input.sw::before, input.sw::after {
   content: "";
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--fg3);
-  transition: left var(--motion-fast, 120ms) var(--ease-out, ease-out), background-color var(--motion-fast, 120ms) var(--ease-out, ease-out);
+  grid-area: 1 / 1;
+  border-radius: var(--r-pill);
+  pointer-events: none;
 }
-#settings-editor input.sw:checked { background: var(--amber); }
-#settings-editor input.sw:checked::after { left: 18px; background: var(--amber-ink); }
-#settings-editor input.sw:disabled { opacity: 0.45; cursor: not-allowed; }
-#settings-editor input.sw:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+input.sw::before {
+  width: var(--switch-width);
+  height: var(--switch-height);
+  background: var(--bg5);
+  transition: background-color var(--motion-fast) var(--ease-out);
+}
+input.sw::after {
+  width: var(--sp-8);
+  height: var(--sp-8);
+  background: var(--fg3);
+  transform: translateX(calc(-1 * var(--switch-offset)));
+  transition: transform var(--motion-fast) var(--ease-out), background-color var(--motion-fast) var(--ease-out);
+}
+input.sw:checked::before { background: var(--amber); }
+input.sw:checked::after { transform: translateX(var(--switch-offset)); background: var(--amber-ink); }
+input.sw:disabled { opacity: 0.45; cursor: not-allowed; }
+/* Focus follows the face. Forced colours use the system highlight below. */
+input.sw:focus-visible { outline-color: transparent; }
+input.sw:focus-visible::before { outline: 2px solid var(--focus); outline-offset: 2px; }
+body[data-layout="phone"] input.sw { width: var(--tap); height: var(--tap); }
+@media (pointer: coarse) {
+  input.sw { width: var(--tap); height: var(--tap); }
+}
 
 #settings-editor .cue-list { padding: 0 var(--panel-pad) var(--sp-4); color: var(--fg2); }
 #settings-editor .cue-list summary { cursor: pointer; font-size: var(--fs-6); font-weight: 600; padding-block: var(--sp-5); }
@@ -533,9 +584,52 @@
   overflow-wrap: anywhere;
 }
 #settings-editor .kb-feedback:empty { display: none; }
+#settings-editor [data-settings="keybinds"] { container-type: inline-size; }
+@container (width < 310px) {
+  #settings-editor .keybinds-page { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+  #settings-editor .kb-list { grid-template-columns: minmax(0, 1fr); }
+  #settings-editor .kb-feedback { position: static; }
+  #settings-editor .kbrow { flex-direction: column; align-items: start; gap: var(--sp-2); }
+  #settings-editor .kbrow .k { margin-left: 0; max-width: 100%; }
+  #settings-editor [data-settings] .kbrow .kb-key { min-width: var(--tap); flex-wrap: wrap; }
+  #settings-editor .kb-warn-actions { flex-direction: column; padding-left: 0; min-width: 0; }
+  #settings-editor [data-settings] .kb-warn-actions .btn { height: auto; white-space: normal; }
+}
 #settings-editor .kb-list button { scroll-margin-block-start: calc(var(--tap) * 2); }
-#settings-editor #install-phone { background: var(--amber); color: var(--amber-ink); min-height: var(--tap); }
+@media (max-height: 420px) {
+  #settings-editor .kb-feedback { position: static; }
+  #settings-editor .kb-list button { scroll-margin-block-start: var(--sp-2); }
+}
+#settings-editor #install-phone { min-height: var(--tap); }
 #settings-editor [data-settings] .review-update { height: auto; min-height: var(--tap); white-space: normal; }
+#app-updates:has(#app-checks:not([hidden]) > #windows-controls[hidden] + #mac-controls[hidden]) { display: none; }
+.desktop-updates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--action-gap);
+  min-width: 0;
+}
+.desktop-updates > :first-child {
+  flex: 1 1 12em;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--fs-7);
+  font-weight: 600;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+#settings-editor #app-update-more { padding: 0; width: var(--ctl-h); height: var(--ctl-h); }
+#settings-editor #app-update-more[aria-expanded=true] { background: var(--bg4); }
+#app-update-more:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+#settings-editor #app-updates .btn { height: auto; min-height: var(--ctl-h); white-space: normal; }
+#desktop-update-status a { color: var(--amber); }
+#windows-progress { flex-basis: 100%; margin: 0; }
+#windows-progress:empty { display: none; }
+@media (pointer: coarse), (max-width: 699px) {
+  #settings-editor #app-updates :is(.btn, #app-update-more), #app-update-menu button { min-height: var(--tap); min-width: var(--tap); }
+}
+
 body[data-layout="phone"] #desktop-hint { display: none; }
 .member-list { list-style: none; margin: 0; padding: 0; }
 .member-list li { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; gap: var(--sp-6); align-items: center; padding: var(--sp-5) var(--panel-pad); border-top: 1px solid var(--line); }
@@ -551,12 +645,12 @@ body[data-layout="phone"] #desktop-hint { display: none; }
 .diag-list dd[data-state="no"] { color: var(--fg3); }
 .diag-list dt:first-of-type, .diag-list dt:first-of-type + dd { border-top: 0; }
 #settings-editor .card > details { margin: 0; }
-#settings-editor .card details:not(.cue-list) > summary { display: none; }
+#settings-editor .card:not(.settings-fold) details:not(.cue-list, .settings-fold) > summary { display: none; }
 
 /* ------------------------------------------------------------ wide: the mockup grid */
 @media (min-width: 651px) {
   #settings-editor[open] { grid-template-columns: 188px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-  .settings-head { position: absolute; top: calc(var(--safe-top) + var(--sp-10-5)); right: calc(var(--safe-right) + var(--sp-10)); z-index: 3; width: auto; padding: 0; background: transparent; border: 0; }
+  #settings-editor .settings-head { position: absolute; top: calc(var(--safe-top) + var(--sp-10-5)); right: calc(var(--safe-right) + var(--sp-10)); z-index: 3; width: auto; padding: 0; background: transparent; border: 0; }
   #settings-heading { position: fixed; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .settings-pages { grid-column: 1; grid-row: 1; padding: var(--sp-10) var(--sp-3) var(--sp-8) var(--sp-3); }
   #settings-editor [data-settings] { grid-column: 2; grid-row: 1; padding: var(--sp-10) var(--sp-8); }
@@ -592,13 +686,42 @@ body[data-layout="phone"] #desktop-hint { display: none; }
    (as tall as the page's header, --caption-h from shell.js): Settings' Esc
    goes wholly below them, never less than its usual offset. */
 @media (min-width: 651px) {
-  body[data-chrome="custom"] .settings-head { top: max(var(--sp-10-5), calc(var(--caption-h, 48px) + var(--sp-4))); }
+  body[data-chrome="custom"] #settings-editor .settings-head { top: max(var(--sp-10-5), calc(var(--caption-h, 48px) + var(--sp-4))); }
 }
+
+#settings-back { display: none; }
+@media (max-width: 650px) {
+  body[data-layout=phone] #settings-editor:not(.page-list) #settings-back {
+    display: grid; place-items: center; width: var(--tap); height: var(--tap);
+  }
+}
+/* In landscape the open page has a sidebar. The initial page list still needs a header. */
+@media (min-width: 651px) {
+  #settings-editor.page-list .settings-head {
+    position: static; grid-column: 1 / -1; padding: var(--sp-2) var(--panel-pad);
+    background: var(--bg0); border-bottom: 1px solid var(--line);
+  }
+  #settings-editor.page-list #settings-heading { position: static; width: auto; height: auto; clip-path: none; }
+  #settings-editor.page-list #settings-close { flex-direction: row; }
+}
+body[data-layout=phone] #settings-editor.page-list[open] {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+#settings-editor.page-list [data-settings] { display: none; }
+#settings-editor #server-identity { margin-top: var(--panel-pad); }
+#settings-editor.page-list .settings-pages {
+  grid-row: 2; grid-column: 1 / -1; overflow: auto; padding: var(--panel-pad);
+}
+#settings-editor.page-list :is(.set-nav-in, .set-groups, .set-groups [role=group]) { display: block; width: 100%; }
+#settings-editor.page-list .set-search { width: 100%; margin-bottom: var(--action-gap); }
+#settings-editor.page-list .set-groups h6 { position: static; clip-path: none; width: 100%; height: auto; margin-block: var(--sp-5); }
+#settings-editor.page-list :is(button[data-page], .set-results button) { width: 100%; min-height: var(--tap); }
+#settings-editor.page-list .set-results { position: static; max-height: none; box-shadow: none; border: 0; padding: 0; }
 
 /* ------------------------------------------------------------ phone: ESC bar, page strip, page */
 @media (max-width: 650px) {
   .set-search .kbd { display: none; }
-  .settings-head { padding: var(--sp-2) var(--sp-6); background: var(--bg0); border-bottom: 1px solid var(--line); }
+  #settings-editor .settings-head { padding: var(--sp-2) var(--sp-6); background: var(--bg0); border-bottom: 1px solid var(--line); }
   #settings-close { flex-direction: row; gap: var(--sp-3); }
   .esc-label { font-size: var(--fs-3); }
   .settings-pages { border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; overflow-y: visible; scrollbar-width: none; padding: var(--sp-2) var(--sp-6); justify-content: flex-start; }
@@ -616,7 +739,6 @@ body[data-layout="phone"] #desktop-hint { display: none; }
   #settings-editor [data-settings] { padding: var(--sp-6); }
   .set-title { font-size: var(--fs-11); }
   .row { grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); padding: var(--sp-6) var(--sp-7); }
-  .row > .sw { justify-self: start; }
   #settings-editor .sel { min-width: 0; width: 100%; }
   .row .ctl { flex-wrap: wrap; }
   .row .ctl .sel { flex: 1 1 100%; }
@@ -631,7 +753,7 @@ body[data-layout="phone"] #desktop-hint { display: none; }
   .meter { height: 36px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  #settings-editor input.sw, #settings-editor input.sw::after { transition: none; }
+  input.sw::before, input.sw::after { transition: none; }
 }
 
 /* The input and playback selectors keep the same columns across cards. */
@@ -645,6 +767,8 @@ body[data-layout="phone"] #desktop-hint { display: none; }
 .profile-settings { --selector-width: 256px; --test-width: 80px; }
 .profile-settings:not(:lang(en)) { --selector-width: 220px; --test-width: 116px; }
 #settings-editor .profile-settings .ctl .btn { height: auto; min-height: var(--ctl-h); padding-block:var(--sp-1-5); white-space: normal; overflow-wrap: anywhere; }
+/* Without a keyboard there is no key to set, so no help about it. */
+body[data-keyboard-tools="hidden"] #settings-editor #sd-mode { display: none; }
 body[data-layout=phone] #settings-editor [data-settings] .setting-info { min-height: var(--tap); min-width: var(--tap); }
 @media (pointer:coarse) {
   #settings-editor [data-settings] .setting-info { min-width: var(--tap); min-height: var(--tap); }
@@ -656,23 +780,19 @@ body[data-layout=phone] #settings-editor [data-settings] .setting-info { min-hei
 }
 #more-voice[aria-expanded=true] svg { transform:rotate(180deg); }
 #prefs-more .row:first-child { border-top:1px solid var(--line); }
-@container (width >= 552px) {
-  #settings-editor [data-row=joinmode] { align-items:start; }
-  #settings-editor [data-row=joinmode] > div:first-child { padding-top:var(--sp-4); }
+/* W240. A common control column for the six everyday choices. */
+#settings-editor .profile-settings :is(#prefs-microphone, #prefs-playback) .row {
+  grid-template-columns: minmax(0, 1fr) calc(var(--selector-width) + var(--test-width) + var(--action-gap));
+  gap: var(--action-gap);
+  padding-block: var(--sp-6);
 }
-#settings-editor #join-mode { width:344px; }
-#settings-editor #join-mode label {
-  display:grid; grid-template-columns:auto 1fr; column-gap:var(--action-gap); row-gap:0; align-items:start;
-  padding:var(--sp-4); border-radius:var(--control-radius); min-height:var(--tap); margin:0;
-  color:var(--fg); cursor:pointer; font-size:var(--fs-7);
-}
-#settings-editor #join-mode label:has(:checked) { background:var(--bg4); }
-#settings-editor #join-mode input { margin:var(--sp-1) 0 0; width:16px; height:16px; min-height:0; min-width:0; accent-color:var(--amber); }
-#join-mode small { grid-column:2; }
+#settings-editor .profile-settings #prefs-playback .range-field,
+#settings-editor .profile-settings #prefs-microphone .seg2 { width: 100%; }
+#settings-editor .profile-settings #prefs-microphone .seg2 label { flex: 1; text-align: center; }
 @container (width < 552px) {
-  #settings-editor :is([data-row=mic],[data-row=out],[data-row=joinmode]) { grid-template-columns:minmax(0,1fr); gap:var(--action-gap); }
-  #settings-editor :is([data-row=mic],[data-row=out]) .ctl { grid-template-columns:minmax(0,1fr); }
-  #settings-editor #join-mode { width:100%; }
+  #settings-editor .profile-settings :is(#prefs-microphone, #prefs-playback) .row { grid-template-columns:minmax(0,1fr); gap:var(--action-gap); }
+  #settings-editor .profile-settings :is([data-row=mic],[data-row=out]) .ctl { grid-template-columns:minmax(0,1fr) var(--test-width); }
+  .profile-settings #choose-output { grid-column:1 / -1; }
   #settings-editor #settings-mic-test-btn, #settings-editor #play-test-sound { width:var(--test-width,116px); max-width:100%; }
 }
 @media (pointer:coarse) {
@@ -684,7 +804,6 @@ body[data-layout=phone] #settings-editor [data-settings] .setting-info { min-hei
 }
 @media (forced-colors:active) {
   #settings-editor .range-field input[type=range], #settings-editor .range-field input[type=range]::-webkit-slider-thumb { appearance:auto; }
-  #settings-editor #join-mode label:has(:checked) { outline:1px solid Highlight; }
 }
 #server-name-group:has(.sst.err) {
   width: min(346px, 100%); background: var(--bg2); border: 1px solid var(--line);
@@ -708,10 +827,6 @@ body[data-layout=phone] #settings-editor [data-settings] .setting-info { min-hei
   #settings-editor .sel { height: calc(var(--tap) + 2px); }
   #settings-editor .set-search { height: calc(var(--tap) + 2px); }
   #settings-editor #more-voice, #settings-editor [data-settings] .link-btn { min-height: var(--tap); }
-  #settings-editor input.sw { width: var(--tap); min-height: var(--tap); border-radius: var(--r-pill); background-clip: content-box; border: solid transparent; border-width: var(--sp-5) 0; }
-  #settings-editor input.sw:checked { background-clip: content-box; }
-  #settings-editor input.sw::after { top: 1px; width: 22px; height: 22px; }
-  #settings-editor input.sw:checked::after { left: 20px; }
   #settings-editor .row .range-field input { min-height: var(--tap); }
 }
 
@@ -725,14 +840,15 @@ body[data-layout="phone"] .set-toast {
   overflow: auto;
 }
 @media (forced-colors: active) {
-  #settings-editor input.sw {
-    appearance: auto;
-    background: none;
-    border: 0;
-    forced-color-adjust: auto;
-  }
-  #settings-editor input.sw::after { display: none; }
-  #settings-editor input.sw:focus-visible { outline-color: Highlight; }
+  input.sw { forced-color-adjust: none; }
+  input.sw::before { background: Canvas; border: 1px solid ButtonText; box-sizing: border-box; }
+  input.sw::after { background: ButtonText; }
+  input.sw:checked::before { background: Highlight; border-color: Highlight; }
+  input.sw:checked::after { background: HighlightText; }
+  input.sw:disabled { opacity: 1; }
+  input.sw:disabled::before { background: Canvas; border-color: GrayText; }
+  input.sw:disabled::after { background: GrayText; }
+  input.sw:focus-visible::before { outline-color: Highlight; }
   .settings-pages .update-dot { background: Highlight; forced-color-adjust: none; }
 }
 body[data-layout="phone"] #settings-editor [data-settings] :is(.btn, .mic-test-toggle, .cue-list button, .cue-list summary),
@@ -749,6 +865,14 @@ body[data-layout="phone"] #settings-editor .row .ctl { flex-wrap: wrap; }
 .role-chip .avatar { width: 18px; height: 18px; font-size: var(--fs-0); }
 .role-chip.is-none { padding-left: var(--sp-4); color: var(--fg3); border-style: dashed; }
 
+/* A short switch stays beside its label even when full-width controls stack. */
+body[data-layout="phone"] #settings-editor .row:has(> input.sw) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding-block: var(--sp-3);
+  gap: var(--action-gap);
+}
+body[data-layout="phone"] #settings-editor #channel-notifications { padding: var(--sp-6) var(--sp-7); }
+body[data-layout="phone"] #settings-editor #notif-phone-retry { width: 100%; }
 body[data-layout="phone"] #settings-editor .row .range-field { width:100%; }
 body[data-layout="phone"] #settings-editor .row:has(.range-field) { grid-template-columns:minmax(0,1fr); gap:var(--action-gap); }
 body[data-layout="phone"] #settings-editor :is(.range-field input[type=range], #prefs-meter) { min-height:var(--tap); }

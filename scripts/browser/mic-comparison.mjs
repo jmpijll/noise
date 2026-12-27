@@ -103,7 +103,7 @@ try {
     [saved,saves,slide.min,slide.max,slide.step,slide.value];
   `), [1,[],'0','200','5','75']);
   assert.deepEqual(await js("click('apply-test-gain'); [saved, saves, slide.value]"), [1,[],'75']);
-  assert.match(await js('host.innerText'), /Could not save this level/);
+  assert.match(await js('host.innerText'), /Couldn’t save this level/);
   assert.deepEqual(await js("canSave=true; click('apply-test-gain');preview(65); start(); [saved,saves,track.readyState]"), [.75,[75],'ended']);
   await js('gain.gain.value = 0.0001; start()');
   await wait("!!find('record-mic-test') && !host.querySelector('.mic-take').hidden");
@@ -132,7 +132,7 @@ try {
   await wait('!play.hidden');
   assert.match(await js('host.innerText'), /Very quiet recording/);
   assert.match(await js('host.innerText'), /Both versions include echo cancellation/);
-  assert.match(await js('host.innerText'), /did not confirm the requested automatic gain/);
+  assert.match(await js('host.innerText'), /didn’t confirm the requested automatic gain/);
   assert.equal(await js("during.value"), '90');
   assert.ok(await js("details().scrollWidth <= details().clientWidth + 1"));
   assert.ok(await js(`
@@ -144,7 +144,7 @@ try {
   assert.equal(await js('starts.length'), 0);
   assert.deepEqual(requests.slice(count), []);
   await js("route = 'gone'; play.click()");
-  await wait("host.innerText.includes('Could not play on that output')");
+  await wait("host.innerText.includes('Couldn’t play on that speaker')");
   assert.deepEqual(await js("route=''; [routes, starts]"), [['gone'],[]]);
   await js("click('test-without-strong');play.click()");
   await wait("starts.length===2 && host.querySelector('progress').value > 0.1");

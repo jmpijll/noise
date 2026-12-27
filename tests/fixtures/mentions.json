@@ -101,6 +101,16 @@
     { "body": "@Jamieि", "expect": ["Jamie"] },
     { "body": "𐐀https://x.y/@Jamie", "expect": [] },
     { "body": "ahttps://x.y/@Jamie", "expect": ["Jamie"] },
-    { "body": "𝟏https://x.y/@Jamie", "expect": [] }
+    { "body": "𝟏https://x.y/@Jamie", "expect": [] },
+    { "body": "[@Jamie](https://example.org/x)", "expect": [] },
+    { "body": "[@Jamie](javascript:alert(1))", "expect": ["Jamie"] },
+    { "body": "[Patch notes](https://example.org/@Jamie)", "expect": [] },
+    { "body": "[Patch notes](https://example.org/x)@Jamie", "expect": ["Jamie"] },
+    { "body": "[bank.example](https://evil.example/@Jamie)", "expect": [] },
+    { "body": "[@Jamie bank.example](https://evil.example/x)", "expect": ["Jamie"] },
+    { "body": "[**@Jamie**](https://example.org/x)", "expect": [] },
+    { "body": "[||@Jamie||](https://example.org/x)", "expect": ["Jamie"] },
+    { "body": "||[@Jamie](https://example.org/x)||", "expect": [] },
+    { "body": "[Patch notes](https://аpple.com/@Jamie)", "expect": [] }
   ]
 }

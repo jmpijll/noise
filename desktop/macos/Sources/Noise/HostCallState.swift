@@ -9,12 +9,19 @@ struct HostDevice: Decodable, Equatable {
 /// What the page says about its call.
 struct HostCallState: Decodable, Equatable {
     var connected = false
+    /// A pending join or reconnect blocks installation without taking voice ownership.
+    var busy = false
+    var isBusy: Bool { connected || busy }
     var room = ""
     var status = ""
     var muted = false
     var deafened = false
     var listening = false
     var speaking = false
+    var pttId: UUID?
+    var talkTarget: UUID? {
+        connected && !muted && !listening && !deafened && canToggle ? pttId : nil
+    }
     /// A working microphone is sending now.
     var live = false
     var canToggle = true
@@ -29,7 +36,7 @@ struct HostCallState: Decodable, Equatable {
     init() {}
 
     private enum Key: String, CodingKey {
-        case connected, room, status, muted, deafened, listening, speaking, live, canToggle, activating, inputs, outputs, input, output
+        case connected, busy, pttId, room, status, muted, deafened, listening, speaking, live, canToggle, activating, inputs, outputs, input, output
     }
 
     init(from decoder: Decoder) throws {
@@ -41,10 +48,12 @@ struct HostCallState: Decodable, Equatable {
             }
         }
         connected = try values.decode(Bool.self, forKey: .connected)
-        // Disconnected clears everything else.
+        busy = values.contains(.busy) ? try values.decode(Bool.self, forKey: .busy) : false
+        // Disconnected clears the live call fields, even during a join.
         guard connected else { return }
         room = HostText.line(try values.decodeIfPresent(String.self, forKey: .room), 60)
         status = HostText.line(try values.decodeIfPresent(String.self, forKey: .status), 60)
+        pttId = try values.decodeIfPresent(UUID.self, forKey: .pttId)
         muted = try flag(.muted)
         deafened = try flag(.deafened)
         listening = try flag(.listening)

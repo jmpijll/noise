@@ -125,14 +125,7 @@ html[data-phone-app] #compose-form {
   font-size: var(--fs-6);
   border-radius: var(--control-radius);
 }
-#update-banner button.primary {
-  flex-grow: 2;
-  background: var(--amber);
-  color: var(--amber-ink);
-  border-color: transparent;
-}
-#update-banner button.primary:focus-visible { outline-offset: 2px; }
-#update-banner button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+#update-banner button.btn-accent { flex-grow: 2; }
 #update-banner [hidden],
 .app-banner[hidden] {
   display: none;
@@ -168,6 +161,7 @@ body[data-layout="phone"] #soundboard-popover .sb-clip-btn {
 }
 
 /* Phone-only parts are absent elsewhere. */
+body[data-layout="phone"] .is-voice-chat .empty-greeting { display:none; }
 #compose-tools { display: contents; }
 .call-pill,
 .hchip,
@@ -212,23 +206,22 @@ body[data-layout="phone"] .comp .tb {
   flex-wrap: wrap;
 }
 @container compose-tools (width < 190px) {
-  .comp:not([data-unfold]) :is(#attach, #emoji-btn, #gif-btn) { display: none; }
+  .comp:not([data-unfold]) :is(#emoji-btn, #gif-btn) { display: none; }
   .comp:not([data-unfold]) .compose-more { display: grid; }
 }
-/* With the keyboard open the chips fold into +, so the text field keeps its
-   width; + unfolds them until the keyboard closes. */
-body[data-layout="phone"]:is([data-keyboard="open"], [data-short-zoom]) .comp:not([data-unfold]) :is(#attach, #emoji-btn, #gif-btn) {
+/* Keep Attach one tap away. Only emoji and GIFs fold under More. */
+body[data-layout="phone"]:is([data-keyboard="open"], [data-short-zoom]) .comp:not([data-unfold]) :is(#emoji-btn, #gif-btn) {
   display: none;
 }
 body[data-layout="phone"]:is([data-keyboard="open"], [data-short-zoom]) .comp:not([data-unfold]) .compose-more {
   display: grid;
-  grid-area: 3 / 1;
+  grid-area: 3 / -3;
 }
 /* Wait for the keyboard to take space before moving the field. Moving it
    on pointerdown can land the tap on the toolbar and drop focus. */
 body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not([data-unfold]) {
   display: grid;
-  grid-template-columns: var(--tap) minmax(0, 1fr) var(--tap);
+  grid-template-columns: var(--tap) minmax(0, 1fr) repeat(2, var(--tap));
   align-items: end;
   padding: var(--sp-2);
 }
@@ -245,8 +238,9 @@ body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not
   padding: var(--sp-5-5) var(--sp-3);
 }
 body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not([data-unfold]) .send {
-  grid-area: 3 / 3;
+  grid-area: 3 / -2;
 }
+body[data-layout="phone"] .comp #attach { grid-area: 3 / 1; }
 /* A wide Home Screen launch has room for all four tap targets beside
    the field. Keep the field in the same place when the keyboard opens. */
 @media (min-width: 390px) and (orientation: portrait) {
@@ -276,7 +270,7 @@ body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not
    shares the inline controls and leaves the feed and keyboard in place. */
 body[data-layout="phone"] #compose-form[data-tool-row] {
   display: grid;
-  grid-template-columns: var(--tap) minmax(0, 1fr) var(--tap);
+  grid-template-columns: var(--tap) minmax(0, 1fr) repeat(2, var(--tap));
   padding: var(--sp-2);
   align-items: end;
 }
@@ -288,6 +282,7 @@ body[data-layout="phone"] #compose-form[data-tool-row] #message {
   line-height: var(--sp-9-5);
   padding: var(--sp-5-5) var(--sp-2);
 }
+body[data-layout="phone"]:is([data-keyboard-inset], [data-short-zoom]) .comp:not([data-unfold]) #message::placeholder,
 body[data-layout="phone"] #compose-form[data-tool-row] #message::placeholder { white-space: nowrap; text-overflow: ellipsis; }
 body[data-layout="phone"] #compose-form[data-tool-row] #send { grid-area: 3 / -2; }
 body[data-layout="phone"] #compose-form[data-tool-row="inline"] {
@@ -297,7 +292,7 @@ body[data-layout="phone"] #compose-form[data-tool-row="inline"] #attach { displa
 body[data-layout="phone"] #compose-form[data-tool-row="inline"] #emoji-btn { display: grid; grid-area: 3 / 3; }
 body[data-layout="phone"] #compose-form[data-tool-row="inline"] #gif-btn { display: grid; grid-area: 3 / 4; margin: 0; padding: 0; }
 body[data-layout="phone"] #compose-form[data-tool-row="inline"] .compose-more { display: none; }
-body[data-layout="phone"] #compose-form[data-tool-row="grouped"] .compose-more { display: grid; grid-area: 3 / 1; }
+body[data-layout="phone"] #compose-form[data-tool-row="grouped"] .compose-more { display: grid; grid-area: 3 / -3; }
 body[data-layout="phone"] #compose-form[data-tool-row="grouped"] #compose-tools { display: none; }
 body[data-layout="phone"] #compose-form[data-tool-row="grouped"][data-tools-open] #compose-tools {
   position: absolute;
@@ -564,9 +559,9 @@ body[data-layout="phone"] #people-toggle {
   display: none;
 }
 /* A voice room's header on a phone (mockup mhdr): back, the room and its
-   count, Invite. WP7's Layout and Pop out are not drawn there (the phone
+   count, Invite. Layout stays hidden (the phone
    lays the stage out itself: Focus while a stream is watched). */
-body[data-layout="phone"] :is(#voice-layout, #voice-pop):not([hidden]) {
+body[data-layout="phone"] #voice-layout:not([hidden]) {
   display: none;
 }
 
@@ -802,7 +797,9 @@ body[data-layout="phone"][data-stream-pager] .stream-pager:not([hidden]) {
   outline: 1px solid currentColor;
   outline-offset: var(--sp-0-5);
 }
-.stream-picture .stream-actions .stream-mic { display: none; }
+.stream-picture .stream-actions .stream-mic,
+.stream-picture .stream-actions .phone-speaker { display: none; }
+body[data-layout="phone"] .media-tile.has-audio .stream-actions .phone-speaker { display:inline-flex; }
 body[data-layout="phone"][data-call="on"][data-stream-fill="true"] .stream-picture .stream-actions .stream-mic:not([hidden]) {
   display: inline-flex;
 }
@@ -836,6 +833,14 @@ body[data-layout="phone"] .stream-picture .ov.br > .stream-stop {
   position: absolute;
   left: var(--sp-2);
   bottom: var(--sp-2);
+}
+/* Leave room for six targets including Next and Mic. */
+@container pic (max-width: 420px) {
+  body[data-layout="phone"] .stream-picture .ov.br { gap:var(--sp-1); }
+  body[data-layout="phone"] .stream-picture .ov.br > .stream-stop {
+    width:var(--tap); padding:0; bottom:0; left:0; justify-content:center;
+  }
+  body[data-layout="phone"] .stream-stop .stop-label { display:none; }
 }
 /* The picture's top on a phone: a long name gives way to the quality chip
    (cut with an ellipsis), as WP7 does on a narrow desktop picture; 140 px
@@ -986,7 +991,7 @@ body[data-stream-fill="true"] #room-media .media-tile[data-fill="true"] .stream-
   bottom: calc(var(--sp-4) + env(safe-area-inset-bottom, 0px));
 }
 
-/* W17: on a phone the new-messages pill takes its own line under the feed
+/* On a phone the new-messages pill takes its own line under the feed
    instead of floating over the text. */
 body[data-layout="phone"] .jump-present {
   position: relative;
@@ -1035,7 +1040,6 @@ body[data-layout="phone"] .call-state.is-listening button .i { display:none; }
 .call-state [aria-busy=true] { opacity:.7; }
 .call-state [aria-busy=true]::after { content:'…'; }
 body[data-layout="phone"] .stream-toast[data-kind=mic] {
-  position:fixed; left:calc(var(--app-left, 0px) + var(--sp-5)); width:calc(var(--app-w, 100vw) - 2 * var(--sp-5));
   gap:var(--action-gap); padding:var(--sp-2) var(--sp-4);
 }
 body[data-layout="phone"] .stream-toast[data-kind=mic] button { min-width:var(--tap); min-height:var(--tap); }
@@ -1048,7 +1052,7 @@ body[data-mic-recovery] .recovery-people:not([hidden]) {
 .recovery-person .avatar,.recovery-list .avatar { width:32px; height:32px; }
 .recovery-person.is-speaking { outline:2px solid var(--green); outline-offset:-3px; }
 .recovery-person.is-speaking::after { content:'▂▅▃'; position:absolute; bottom:0; right:0; background:var(--bg2); color:var(--green); font-size:var(--fs-1); }
-.recovery-list { max-height:80dvh; width:min(340px,90vw); overflow:auto; background:var(--bg2); color:var(--fg); border:1px solid var(--line2); border-radius:var(--r-xl); }
+.recovery-list { max-height:80dvh; width:min(340px,90vw); overflow:auto; }
 .recovery-list p { display:flex; align-items:center; gap:var(--action-gap); }
 .recovery-list .btn,.recovery-count { min-height:var(--tap); min-width:var(--tap); }
 .recovery-count { padding:0; white-space:nowrap; color:var(--fg2); background:none; border:none; font-size:var(--fs-5); }
@@ -1063,3 +1067,30 @@ body[data-recovery-split] #stage-split .call-dock { grid-area:2/1/3/-1; }
 body[data-recovery-typing] #stage-split.is-voice-chat > .chat-panel { width:100%; border-left:0; }
 body[data-recovery-typing] #stage-split > #room-media { display:none !important; }
 body[data-recovery-split]:not([data-recovery-typing]) #stage-split.is-voice-chat > #room-media { display:contents !important; }
+
+body[data-layout="phone"] .file-pick .btn { min-height: var(--tap); }
+body[data-layout="phone"] .dialog-head .icon-button { width: var(--tap); height: var(--tap); }
+/* design: touch. A desktop window on a touch screen. Menus, dialogs and
+   settings grow their rows to 44 px, as on a phone. In the feed, the rail and
+   the palette the face stays and only the tap area grows. */
+@media (pointer: coarse) {
+  :is(.menu-popover button, .starter-palettes button, .member-more, .host-link, .key-sheet .sheet-edit),
+  #settings-editor [data-settings] :is(.btn, .mic-test-toggle, .kbrow .kb-key, .kbrow .kb-default, .kbrow .kb-link),
+  #settings-editor .member-tools button { height: auto; min-height: var(--tap); min-width: var(--tap); }
+  :is(.context-head .icon-button, .dialog-head .icon-button, .key-sheet .sheet-close) { width: var(--tap); height: var(--tap); }
+  .inline-media-wrap .gif-fav-btn { opacity: 1; min-width: var(--tap); min-height: var(--tap); }
+  body:not([data-layout="phone"]) :is(.pal-close, .codew .cpy, .rx .reaction-chip, .palette:not(.is-short) .pal-f > button) { position: relative; }
+  body:not([data-layout="phone"]) .post > .avatar.is-clickable { overflow: visible; position: relative; }
+  body:not([data-layout="phone"]) .post > .avatar.is-clickable > img { border-radius: inherit; }
+  body:not([data-layout="phone"]) :is(.server-mark:not(.home), .pal-close, .codew .cpy, .post > .avatar.is-clickable, .rx .reaction-chip)::after {
+    content: "";
+    position: absolute;
+    inset: min(0px, calc((100% - var(--tap)) / 2));
+  }
+  /* These have a neighbour closer than 44 px. They grow until they meet it. */
+  body:not([data-layout="phone"]) .palette:not(.is-short) .pal-f > button::after { content: ""; position: absolute; }
+  body:not([data-layout="phone"]) .palette:not(.is-short) .pal-f > button::after { inset: calc(-1 * var(--sp-5)) 0; }
+  /* W195. Reactions and quotes make room for their whole tap area. */
+  .post-reactions.rx { gap: calc(var(--tap) - var(--ctl-h-sm)) var(--sp-4); margin: var(--sp-6) 0 calc((var(--tap) - var(--ctl-h-sm)) / 2); }
+  :is(#feed, .thread-list) .post.has-rp > .rp { min-height: var(--tap); }
+}

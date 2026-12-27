@@ -19,6 +19,196 @@ use std::hash::Hash;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+// The desktop shell and standalone capture helper can be built separately.
+#[cfg(all(windows, any(feature = "windows-desktop", feature = "windows-capture")))]
+#[path = "desktop/pause_ack.rs"]
+pub mod pause_ack;
+
+/// One gate per native share. A watch read guard covers only a synchronous
+/// submit (one transport poll or datagram), never an await or an encode.
+/// Closing takes the write side, invalidates the epoch and wakes blocked sends.
+#[derive(Clone, Debug)]
+pub struct PauseGate(tokio::sync::watch::Sender<GateState>);
+
+/// A readback belongs to one source and one uninterrupted live interval.
+/// Video and audio use only the epoch and continue through a source switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StillStamp {
+    pub epoch: u64,
+    pub source: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatePhase {
+    Live,
+    Paused,
+    // A window can minimise while an older Resume is still in the pipe.
+    Minimized,
+    // The stdin reader accepted Resume. Stay closed until the helper loop
+    // has processed the preceding Hold and checks the sequence again.
+    Resuming,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GateState {
+    sequence: u64,
+    epoch: u64,
+    source: u64,
+    phase: GatePhase,
+}
+
+impl GateState {
+    fn still_stamp(&self) -> StillStamp {
+        StillStamp { epoch: self.epoch, source: self.source }
+    }
+
+    fn transition(&mut self, phase: GatePhase) {
+        if (self.phase == GatePhase::Live) != (phase == GatePhase::Live) {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        self.phase = phase;
+    }
+
+    fn allows(&self, epoch: u64) -> bool {
+        self.phase == GatePhase::Live && self.epoch == epoch
+    }
+}
+
+impl Default for PauseGate {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl PauseGate {
+    pub fn new(paused: bool) -> Self {
+        let phase = if paused { GatePhase::Paused } else { GatePhase::Live };
+        Self(tokio::sync::watch::channel(GateState { sequence: 0, epoch: 0, source: 0, phase }).0)
+    }
+
+    /// The reader closes immediately. Stale input cannot change the gate,
+    /// even if the async command loop is still draining a previous update.
+    pub fn request(&self, seq: u64, paused: bool) -> bool {
+        self.request_with_receipt(seq, paused, || {})
+    }
+
+    fn request_with_receipt(&self, seq: u64, paused: bool, record: impl FnOnce()) -> bool {
+        self.0.send_if_modified(|state| {
+            if seq <= state.sequence {
+                return false;
+            }
+            state.sequence = seq;
+            if state.phase != GatePhase::Minimized {
+                if paused {
+                    state.transition(GatePhase::Paused);
+                } else if state.phase != GatePhase::Live {
+                    state.transition(GatePhase::Resuming);
+                }
+            }
+            // The writer excludes every submission. Record closure before
+            // releasing the gate or waking transport tasks.
+            record();
+            true
+        })
+    }
+
+    pub fn resume(&self, seq: u64) -> bool {
+        self.0.send_if_modified(|state| {
+            if state.sequence != seq || state.phase != GatePhase::Resuming {
+                return false;
+            }
+            state.transition(GatePhase::Live);
+            true
+        })
+    }
+
+    /// The capture worker owns this blocker. A restore permits a new
+    /// numbered Resume, never the one that raced with minimisation.
+    pub fn set_minimized(&self, minimized: bool) {
+        self.0.send_if_modified(|state| {
+            if (state.phase == GatePhase::Minimized) == minimized {
+                return false;
+            }
+            state.transition(if minimized { GatePhase::Minimized } else { GatePhase::Paused });
+            true
+        });
+    }
+
+    /// Lost input supersedes any queued Resume.
+    pub fn close(&self) {
+        self.0.send_if_modified(|state| {
+            if state.phase == GatePhase::Paused {
+                return false;
+            }
+            state.transition(GatePhase::Paused);
+            true
+        });
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.0.borrow().phase != GatePhase::Live
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.0.borrow().epoch
+    }
+
+    pub fn allows(&self, epoch: u64) -> bool {
+        self.0.borrow().allows(epoch)
+    }
+
+    pub fn submit<T>(&self, epoch: u64, send: impl FnOnce() -> T) -> Option<T> {
+        let state = self.0.borrow();
+        state.allows(epoch).then(send)
+    }
+
+    pub fn still_stamp(&self) -> StillStamp {
+        self.0.borrow().still_stamp()
+    }
+
+    /// The capture worker holds the write side at the exact source commit.
+    /// This also wakes a sleeping publisher and cancels any in-flight JPEG.
+    pub fn advance_still_source(&self) {
+        self.0.send_modify(|state| state.source += 1);
+    }
+
+    pub async fn still_changed(&self, stamp: StillStamp) {
+        let _ = self.0.subscribe().wait_for(|state| state.still_stamp() != stamp).await;
+    }
+
+    pub async fn send_still<T>(&self, stamp: StillStamp, send: impl Future<Output = T>) -> Option<T> {
+        self.send_guarded(|state| state.allows(stamp.epoch) && state.source == stamp.source, send).await
+    }
+
+    /// A frame send may wait for stream credit, a partial write or the ACK.
+    /// Drop it on closure, even if the publishing loop itself cannot run.
+    pub async fn send_while_live<T>(&self, epoch: u64, send: impl Future<Output = T>) -> Option<T> {
+        self.send_guarded(|state| state.allows(epoch), send).await
+    }
+
+    async fn send_guarded<T>(
+        &self,
+        allows: impl Fn(&GateState) -> bool,
+        send: impl Future<Output = T>,
+    ) -> Option<T> {
+        use std::{future::poll_fn, task::Poll};
+        let mut changes = self.0.subscribe();
+        tokio::pin!(send);
+        tokio::select! {
+            biased;
+            _ = changes.wait_for(|state| !allows(state)) => None,
+            result = poll_fn(|cx| {
+                let state = self.0.borrow();
+                if allows(&state) {
+                    send.as_mut().poll(cx).map(Some)
+                } else {
+                    Poll::Ready(None)
+                }
+            }) => result,
+        }
+    }
+}
+
 /// Catalogue bound per listing.
 pub const MAX_SOURCES: usize = 64;
 /// Source titles, in Unicode scalar values.
@@ -36,7 +226,7 @@ pub const FALLBACK_TITLE: &str = "Screen";
 pub const APP_AUDIO_UNAVAILABLE: &str = "App audio unavailable for this source";
 /// Audio notice when whole-system loopback cannot exclude Noise's own playback.
 pub const SYSTEM_AUDIO_UNAVAILABLE: &str =
-    "System audio can't exclude Noise on this Windows version; left off";
+    "Windows can’t exclude Noise from system audio. System audio is off.";
 
 /// Which kind of document sent a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2178,7 +2368,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
             }
             effects
         } else {
-            self.end("error", Some("Native capture could not start"), false)
+            self.end("error", Some("Couldn’t start screen capture. Try again."), false)
         }
     }
 
@@ -2222,7 +2412,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         }
         share.writing = false;
         if let WriteOutcome::Refused(code) = outcome {
-            let message = format!("The server refused the stream ({code})");
+            let message = format!("The server refused the share ({code}).");
             return self.end("error", Some(&message), true);
         }
         // Commit: resolve the start, then deliver ready once a picture
@@ -2562,7 +2752,7 @@ impl<K: Clone + Eq + Hash> Bridge<K> {
         if let WriteOutcome::Refused(code) = outcome {
             // The switch is done but the host no longer accepts this
             // publication as ours: end it rather than show a wrong title.
-            let message = format!("The server refused the stream ({code})");
+            let message = format!("The server refused the share ({code}).");
             let mut effects = Vec::new();
             if share.doc.epoch == epoch
                 && let Some(reply) = update.reply
@@ -2739,7 +2929,7 @@ impl UpdateFailure {
 
     pub fn message(self) -> &'static str {
         match self {
-            Self::Unsupported => "The Windows app cannot apply this change while live. Stop and go live again to use it.",
+            Self::Unsupported => "Can’t apply this change while live. Stop sharing and go live again.",
             Self::Source => "Capture unavailable",
             Self::Audio => "Audio unavailable for this source",
             Self::Cancelled => "Cancelled",
@@ -3618,7 +3808,7 @@ mod tests {
         // offers the system picker from a fresh gesture).
         let plan = b.start(doc, &start_payload("t", None), 4).unwrap();
         let effects = shown(b.helper_exit(plan.token, false));
-        assert_eq!(effects, vec![Effect::Reply { id: 4, ok: false, value: json!("Native capture could not start") }]);
+        assert_eq!(effects, vec![Effect::Reply { id: 4, ok: false, value: json!("Couldn’t start screen capture. Try again.") }]);
         let plan = b.start(doc, &start_payload("u", None), 5).unwrap();
         let effects = shown(b.launch_failed(plan.token, "Native capture helper is missing"));
         assert_eq!(effects, vec![Effect::Reply { id: 5, ok: false, value: json!("Native capture helper is missing") }]);

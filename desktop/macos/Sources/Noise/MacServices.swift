@@ -32,7 +32,8 @@ final class MacServices {
     var active: Bool { transaction != nil }
     var paused: Bool { transaction?.paused ?? false }
     var canResume: Bool { !locked && transaction?.canResume == true }
-    var screen: Bool { transaction?.screen ?? false }
+    var redactsNotifications: Bool { transaction?.redactsNotifications ?? false }
+    var blocksGameOverlay: Bool { transaction?.blocksGameOverlay ?? false }
     var title: String { transaction?.title ?? "" }
     var audio: String { transaction?.audio ?? "off" }
     var muted: Bool { transaction?.muted ?? false }
@@ -76,12 +77,8 @@ final class MacServices {
         case "shareStop":
             if let start = payload["startId"] as? String, transaction?.request.startID == start { stop() }
         case "shareChange":
-            guard !locked, let share = transaction, share.request.startID == payload["startId"] as? String,
-                  share.revision == payload["sourceRevision"] as? Int,
-                  let action = payload["change"] as? String,
-                  action != "mute" || (payload["muted"] as? Bool) == share.muted
-            else { throw MacRequestError.inactive }
-            try share.change(action)
+            guard !locked, let share = transaction else { throw MacRequestError.inactive }
+            try share.change(share.request.change(payload, revision: share.revision, muted: share.muted))
         default: throw MacRequestError.request
         }
         return true

@@ -11,6 +11,8 @@ use serde_json::Value;
 use super::Product;
 use crate::{accounts, identity, rtc, transport};
 
+mod address;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Signal {
@@ -23,7 +25,7 @@ pub(super) struct Signal {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn bind(
-    web_enabled: bool,
+    web: Option<&crate::web::WebConfig>,
     native_listener: SocketAddr,
     directory: &Path,
     video_budget_kbps: Option<u32>,
@@ -33,44 +35,38 @@ pub(super) async fn bind(
     observer: Option<rtc::Observer>,
     listen_override: Option<SocketAddr>,
     uncapped_request: bool,
-) -> Result<Option<Arc<rtc::Gateway>>> {
+) -> Result<(Option<Arc<rtc::Gateway>>, Option<address::Lookup>)> {
     let listen = match listen_override {
         Some(addr) => Some(addr.to_string().into()),
         None => std::env::var_os("NOISE_RTC_ADDR"),
     };
-    let advertised = std::env::var_os("NOISE_RTC_PUBLIC_ADDR");
+    let advertised = std::env::var_os("NOISE_RTC_PUBLIC_ADDR").filter(|s| !s.is_empty());
     let Some(listen) = listen else {
         ensure!(
             advertised.is_none(),
             "NOISE_RTC_PUBLIC_ADDR requires NOISE_RTC_ADDR"
         );
-        return Ok(None);
+        return Ok((None, None));
     };
-    ensure!(
-        web_enabled,
-        "NOISE_RTC_ADDR requires an enabled web listener for signaling"
-    );
+    let web = web.context("NOISE_RTC_ADDR requires an enabled web listener for signaling")?;
     let listen: SocketAddr = listen
         .to_str()
         .context("invalid NOISE_RTC_ADDR")?
         .parse()
         .context("invalid NOISE_RTC_ADDR")?;
-    let public = match advertised {
-        Some(value) => value
-            .to_str()
-            .context("invalid NOISE_RTC_PUBLIC_ADDR")?
-            .parse()
-            .context("invalid NOISE_RTC_PUBLIC_ADDR")?,
-        None => listen,
-    };
-    ensure!(
-        listen.port() != 0
-            && !public.ip().is_unspecified()
-            && !public.ip().is_multicast()
-            && public.port() != 0
-            && public.is_ipv4() == listen.is_ipv4(),
-        "configure a concrete NOISE_RTC_PUBLIC_ADDR and nonzero ports of the same address family"
-    );
+    let (mut public, lookup) = address::configure(
+        listen,
+        crate::web::public_https_origin(&web.allowed_origins),
+        advertised.as_deref(),
+        std::env::var_os("NOISE_RTC_PORT").as_deref(),
+    )?;
+    if let Some(source) = &lookup {
+        public = source.resolve(public).await.unwrap_or(public);
+        if public.ip().is_unspecified() {
+            source.warn();
+        }
+    }
+    let checked = std::time::Instant::now();
     let mut addr = native_listener;
     if addr.ip().is_unspecified() {
         addr.set_ip(match addr.ip() {
@@ -98,7 +94,10 @@ pub(super) async fn bind(
     config.observer = observer;
     config.uncapped_request = uncapped_request;
     let gateway = rtc::Gateway::bind(config, upstream).await?;
-    Ok(Some(Arc::new(gateway)))
+    if lookup.is_some() {
+        gateway.dns_answer(public, checked);
+    }
+    Ok((Some(Arc::new(gateway)), lookup))
 }
 
 /// `NOISE_RTC_MAX_CONNECTIONS`: a whole number from 1 to

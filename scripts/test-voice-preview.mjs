@@ -576,7 +576,7 @@ test(real ? "conformance: the real host's own room previews (NOISE_VOICE_PREVIEW
         for (;;) { const v = await fn(); if (v) return v; if (Date.now() > end) throw Error('timed out: ' + what); await sleep(250); }
       };
       const base = await viewers();
-      const b = await launchBrowser({ label: 'conf', disableGpu: true });
+      const b = await launchBrowser({ label: 'conf', disableGpu: true, profileRoot: h.profiles });
       try {
         const js = async (expr) => (await b.evaluate(expr));
         await b.navigate(h.signInUrl());
@@ -584,8 +584,7 @@ test(real ? "conformance: the real host's own room previews (NOISE_VOICE_PREVIEW
         await waitFor('room button', () => js(`!!${btn} && !${btn}.disabled`));
         await js(`${btn}.click()`);
         await waitFor('join prompt', () => js(`!!document.querySelector('.join-prompt')`));
-        await js(`document.querySelector('.join-options > :nth-child(1)').click()`);
-        await js(`document.querySelector('.join-actions button:last-child').click()`);
+        await js(`(document.querySelector('.join-prompt [data-action=confirm-voice]') || (document.querySelector('.join-options > :nth-child(1)')?.click(), document.querySelector('.join-actions button:last-child')))?.click()`);
         await waitFor('voice connected', () => js(`!!document.querySelector('#voice-dock')?.textContent.includes('Voice connected')`));
         await js(`document.querySelector('.voice-participant[data-member-id="${mara}"] .tile-watch').click()`);
         await waitFor('the picture', () => js(`document.querySelector('.media-tile video')?.videoWidth > 0`));

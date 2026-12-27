@@ -4,6 +4,7 @@ use crate::{
     client::{self, Login},
     invite,
     rtc::media,
+    share_bridge::PauseGate,
 };
 use anyhow::{Result, ensure};
 use bytes::Bytes;
@@ -36,6 +37,21 @@ impl Drop for Publisher {
         self.connection.close(0u8.into(), b"audio ended");
     }
 }
+/// Encode outside the gate. The last check and the synchronous handoff to
+/// Quinn share a read guard, so neither a pause nor a fast pause/resume can
+/// let the old packet through. Microphone publishers have no share gate.
+fn submit_audio_packet(
+    gate: Option<(&PauseGate, u64)>,
+    encode: impl FnOnce() -> Result<Bytes>,
+    send: impl FnOnce(Bytes) -> Result<()>,
+) -> Result<()> {
+    let packet = encode()?;
+    match gate {
+        Some((gate, epoch)) => gate.submit(epoch, || send(packet)).unwrap_or(Ok(())),
+        None => send(packet),
+    }
+}
+
 async fn join(
     login: &Login,
     channel: i64,
@@ -56,6 +72,16 @@ async fn join(
     .await?;
     Ok((pair.0, pair.1, joined))
 }
+// Stereo game packets are full-band and 10 ms long. The loss comparison
+// below measures a clean-signal penalty with the proposed 3% FEC setting.
+fn game_encoder() -> Result<Encoder> {
+    let mut encoder = Encoder::new(RATE, Channels::Stereo, Application::Audio)?;
+    encoder.set_bitrate(Bitrate::Bits(160_000))?;
+    encoder.set_bandwidth(opus::Bandwidth::Fullband)?;
+    encoder.set_vbr(true)?;
+    Ok(encoder)
+}
+
 impl Publisher {
     pub async fn open(login: &Login, channel: i64, track: u8, source: Source) -> Result<Self> {
         let video = match source {
@@ -86,35 +112,24 @@ impl Publisher {
         track: u8,
         video: Option<Publication>,
     ) -> Result<Self> {
-        let (channels, format, app, bitrate, tag) = match video {
+        let (channels, encoder, tag) = match video {
             Some(parent) => {
                 ensure!(track != parent.track, "game audio needs a separate track");
                 (
                     2,
-                    Channels::Stereo,
-                    Application::Audio,
-                    160_000,
+                    game_encoder()?,
                     json!({"kind":"game","video_track":parent.track}),
                 )
             }
-            None => (
-                1,
-                Channels::Mono,
-                Application::Voip,
-                64_000,
-                json!({"kind":"microphone"}),
-            ),
+            None => {
+                let mut encoder = Encoder::new(RATE, Channels::Mono, Application::Voip)?;
+                encoder.set_bitrate(Bitrate::Bits(64_000))?;
+                encoder.set_signal(opus::Signal::Voice)?;
+                encoder.set_inband_fec(true)?;
+                encoder.set_packet_loss_perc(5)?;
+                (1, encoder, json!({"kind":"microphone"}))
+            }
         };
-        let mut encoder = Encoder::new(RATE, format, app)?;
-        encoder.set_bitrate(Bitrate::Bits(bitrate))?;
-        if matches!(app, Application::Voip) {
-            encoder.set_signal(opus::Signal::Voice)?;
-            encoder.set_inband_fec(true)?;
-            encoder.set_packet_loss_perc(5)?;
-        } else {
-            encoder.set_bandwidth(opus::Bandwidth::Fullband)?;
-            encoder.set_vbr(true)?;
-        }
         let role = audio_role(track, tag, video);
         let (_endpoint, connection, joined) = join(login, channel, role).await?;
         if let Some(parent) = video
@@ -132,6 +147,42 @@ impl Publisher {
         })
     }
     pub fn send(&mut self, first_sample: u64, pcm: &[i16]) -> Result<()> {
+        self.send_gated(first_sample, pcm, None)
+    }
+
+    pub(crate) fn send_gated(
+        &mut self,
+        first_sample: u64,
+        pcm: &[i16],
+        gate: Option<(&PauseGate, u64)>,
+    ) -> Result<()> {
+        let packet = self.encode_packet(first_sample, pcm)?;
+        submit_audio_packet(
+            gate,
+            || Ok(packet),
+            |packet| {
+                self.connection.send_datagram(packet)?;
+                Ok(())
+            },
+        )
+    }
+
+    /// Recheck a revocable source after encoding, just before handing off to QUIC.
+    pub fn send_if(
+        &mut self,
+        first_sample: u64,
+        pcm: &[i16],
+        current: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let packet = self.encode_packet(first_sample, pcm)?;
+        if !current() {
+            return Ok(false);
+        }
+        self.connection.send_datagram(packet)?;
+        Ok(true)
+    }
+
+    fn encode_packet(&mut self, first_sample: u64, pcm: &[i16]) -> Result<Bytes> {
         ensure!(
             pcm.len() == self.channels * FRAMES
                 || (cfg!(feature = "replay-timing")
@@ -143,12 +194,7 @@ impl Publisher {
         );
         let mut packet = [0u8; media::MAX_AUDIO_PAYLOAD];
         let n = self.encoder.encode(pcm, &mut packet)?;
-        self.connection.send_datagram(media::encode_audio(
-            self.track,
-            first_sample as u32,
-            &packet[..n],
-        )?)?;
-        Ok(())
+        media::encode_audio(self.track, first_sample as u32, &packet[..n])
     }
     pub fn disconnected(&self) -> bool {
         self.connection.close_reason().is_some()
@@ -914,6 +960,92 @@ fn audio_role(track: u8, audio_source: serde_json::Value, video: Option<Publicat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Synthetic stereo engine sweep, broadband hiss and short impacts. Use the
+    // same input and identical isolated drops in each run, with no audio device.
+    #[test]
+    fn game_audio_loss_comparison() -> Result<()> {
+        const COUNT: usize = 1000;
+        const STRIDE: usize = FRAMES * 2;
+        let mut seed = 43_u32;
+        let mut input = Vec::with_capacity(COUNT * STRIDE);
+        for i in 0..COUNT * FRAMES {
+            let t = i as f64 / f64::from(RATE);
+            let motor = (std::f64::consts::TAU * (140.0 + 29.0 * t) * t).sin();
+            for pan in [1.0, 0.6] {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = f64::from(seed as i32) / f64::from(i32::MAX);
+                let impact = 13500.0 * (-0.002 * (i % 13637) as f64).exp();
+                input.push((10000.0 * motor * pan + noise * (1200.0 + impact)) as i16);
+            }
+        }
+        let mut clean = [0.0; 2];
+        for fec in [false, true] {
+            let mut encoder = game_encoder()?;
+            assert!(!encoder.get_inband_fec()?);
+            assert_eq!(encoder.get_packet_loss_perc()?, 0);
+            if fec {
+                encoder.set_inband_fec(true)?;
+                encoder.set_packet_loss_perc(3)?;
+            }
+            let delay = encoder.get_lookahead()? as usize;
+            let packets = input.chunks_exact(STRIDE)
+                .map(|pcm| encoder.encode_vec(pcm, 1275))
+                .collect::<opus::Result<Vec<_>>>()?;
+            let kbps = packets.iter().map(Vec::len).sum::<usize>() as f64 * 8.0 / 10000.0;
+            for loss in [0, 2, 5] {
+                let mut decoder = Decoder::new(RATE, Channels::Stereo)?;
+                let mut out = vec![0; input.len()];
+                let mut drops = 0;
+                for (i, dst) in out.chunks_exact_mut(STRIDE).enumerate() {
+                    let miss = (i * 37 + 50) % 100 < loss;
+                    drops += usize::from(miss);
+                    // As in Lane::render, keep the already buffered next packet
+                    // for normal playback after trying its recovery data.
+                    assert_eq!(decoder.decode(&packets[i + usize::from(miss)], dst, miss)?, FRAMES);
+                }
+                assert_eq!(drops, COUNT * loss / 100);
+                let (mut signal, mut error) = (0.0, 0.0);
+                for (&a, &b) in input.iter().zip(&out[2 * delay..]) {
+                    signal += f64::from(a).powi(2);
+                    error += (f64::from(a) - f64::from(b)).powi(2);
+                }
+                let snr = 10.0 * f64::log10(signal / error);
+                eprintln!("fec={fec} loss={loss}% kbps={kbps:.2} lookahead={delay} samples snr={snr:.3} dB");
+                if loss == 0 {
+                    clean[usize::from(fec)] = snr;
+                }
+            }
+        }
+        // Allow small differences across Opus implementations. The selected
+        // default must not give up clean quality to the recovery candidate.
+        assert!(clean[0] + 0.5 >= clean[1], "remeasure game FEC before changing the default");
+        Ok(())
+    }
+
+    #[test]
+    fn pause_during_encoding_cancels_the_datagram_even_after_fast_resume() -> Result<()> {
+        for resume in [false, true] {
+            let gate = PauseGate::default();
+            let epoch = gate.epoch();
+            let mut submitted = 0;
+            submit_audio_packet(Some((&gate, epoch)), || {
+                gate.close();
+                if resume {
+                    assert!(gate.request(2, false));
+                    assert!(gate.resume(2));
+                }
+                Ok(Bytes::from_static(b"encoded"))
+            }, |_| { submitted += 1; Ok(()) })?;
+            assert_eq!(submitted, 0);
+            submit_audio_packet(Some((&gate, gate.epoch())), || Ok(Bytes::new()), |_| {
+                submitted += 1;
+                Ok(())
+            })?;
+            assert_eq!(submitted, i32::from(resume));
+        }
+        Ok(())
+    }
 
     /// WP14 round 2 (blocker 9). The generation that pins game audio to a
     /// root is a field of the role, beside `audio_source`, which carries

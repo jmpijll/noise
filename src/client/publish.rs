@@ -213,8 +213,21 @@ impl VideoPublisher {
         payload: &[u8],
         deadline: tokio::time::Instant,
     ) -> Result<bool> {
-        let packet =
-            media::encode_video_codec(self.codec, self.track, sequence, timestamp, keyframe, payload)?;
+        let packet = self.prepare_frame(sequence, timestamp, keyframe, payload)?;
         crate::frame::send_video_confirmed(&self.connection, packet, deadline).await
+    }
+
+    /// Build the envelope separately so a cancellable sender can recheck
+    /// ownership after copying a large frame, immediately before submission.
+    pub fn prepare_frame(
+        &self,
+        sequence: u8,
+        timestamp: u32,
+        keyframe: bool,
+        payload: &[u8],
+    ) -> Result<bytes::Bytes> {
+        media::encode_video_codec(
+            self.codec, self.track, sequence, timestamp, keyframe, payload,
+        )
     }
 }

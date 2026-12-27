@@ -8,10 +8,10 @@ const decisions = [
   'W130B','W131B','W132B','W133B','W134B','W135C','W136B','W137B','W138B',
   'W139B','W140A','W141B','W142C','W143C','W144B'
 ];
-const spec = await readFile(new URL('../../docs/design-system/README.md', import.meta.url), 'utf8');
+const spec = await readFile(new URL('../../docs/design-system/decisions.md', import.meta.url), 'utf8');
 for (const choice of decisions) {
   const id = choice.slice(0,-1);
-  const entries = spec.split('\n').filter(line => line.startsWith('**'+id+' · '));
+  const entries = spec.split('\n').filter(line => line.includes('</a>**'+id+' · '));
   assert.equal(entries.length,1,id+' should have one decision');
   assert.ok(entries[0].includes('Option '+choice.at(-1)+' · Selected'),id+' selection');
   assert.ok(entries[0].includes('(quickfire/foundations.html#'+id+')'),id+' comparison link');

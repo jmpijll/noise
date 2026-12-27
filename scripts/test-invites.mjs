@@ -7,6 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  serverDestination,
   classifyPreview,
   normalizePreview,
   inviteView,
@@ -19,6 +20,20 @@ import {
   hasPendingJoin,
   makeInvite,
 } from '../src/browser/invites.mjs';
+
+test('server and join forms preserve a pinned room and reject invalid destinations', () => {
+  const here = new URL('https://noise.example/client/');
+  const fragment = '#' + 'a'.repeat(64) + '.' + 'b'.repeat(43) + '~42';
+  for (const base of ['noise.example', here.origin + '/client', here.href, 'noise://noise.example:47990/join?transport=tcp']) {
+    assert.equal(serverDestination(base + fragment, here, true).href, here.href + fragment);
+  }
+  assert.equal(serverDestination('https://elsewhere.example/' + fragment, here).origin, 'https://elsewhere.example');
+  for (const base of ['http://noise.example', 'https://user@noise.example', here.href + '?query', 'noise://elsewhere.example/join', 'file:///client/']) {
+    assert.throws(() => serverDestination(base + fragment, here, true));
+  }
+  assert.throws(() => serverDestination(here.href, here, true));
+  assert.throws(() => serverDestination(here.href + fragment + '9999999999999999', here));
+});
 
 test('invite limits are checked before contacting the server', async () => {
   const tomorrow = new Date(Date.now() + 86400000);
@@ -67,7 +82,7 @@ test('host fields are typed and bounded before they are shown', () => {
   const p = normalizePreview(full);
   assert.equal(p.serverName, 'After Hours');
   assert.deepEqual(p.inviter, { name: 'Mara', portrait: 1, avatar: null });
-  assert.deepEqual(p.counts, { online: 5, members: 9, liveStreams: 1 });
+  assert.equal(p.counts, undefined, 'the card shows no presence, so none is kept');
   assert.equal(p.version, '1.4.4');
   const bad = normalizePreview({
     status: 'valid', expires_at: 1.5, remaining_uses: -1, max_uses: 0,
@@ -76,30 +91,29 @@ test('host fields are typed and bounded before they are shown', () => {
   });
   assert.deepEqual(bad, {
     expiresAt: null, remainingUses: null, maxUses: null, serverName: null, inviter: null,
-    counts: null, version: null, grantsOwner: false,
+    version: null, grantsOwner: false,
   });
   const avatar = 'A'.repeat(5464);
   assert.equal(normalizePreview({ inviter: { display_name: 'Mara', avatar_rgba: avatar } }).inviter.avatar, avatar);
   assert.equal(normalizePreview({ inviter: { display_name: 'Mara', avatar_rgba: avatar + 'A' } }).inviter.avatar, null);
 });
 
-test('the valid card with the extended preview reads as the mockup', () => {
+test('the valid card with the extended preview: who, where, Join', () => {
   const v = view(ok(full));
   assert.equal(v.mark, 'AH');
   assert.equal(v.title, 'After Hours');
+  assert.equal(v.address, host);
   assert.equal(v.by, 'Mara invited you to join');
-  assert.deepEqual(v.stats, [{ tone: 'online', text: '5 online' }, { tone: 'members', text: '9 members' }, { tone: 'live', text: '1 stream live' }]);
-  assert.equal(v.help, 'Shown to people in After Hours. Change it any time.');
   assert.equal(v.signIn, 'Sign in to After Hours');
-  assert.equal(v.button, 'Join as a guest');
-  assert.equal(v.saved, 'Your guest identity is saved in this browser. Set a password later to use it on other devices.');
+  assert.equal(v.button, 'Join');
   assert.equal(v.form, true);
   assert.equal(v.notice, null);
+  // No presence, no guest explanation, no name help.
+  for (const gone of ['stats', 'help', 'saved']) assert.equal(v[gone], undefined, gone);
   assert.deepEqual(v.trust, {
     mark: 'ok', text: 'Server key matches this invite',
-    host: 'afterhours.example · Noise 1.4.4 · key 209c…7752', terms: 'invite expires in 6 days · 4 uses left',
+    meta: 'Noise 1.4.4 · key 209c…7752', terms: 'invite expires in 6 days · 4 uses left', fold: true,
   });
-  assert.deepEqual(view(ok({ ...full, counts: { online: 1, members: 1, live_streams: 0 } })).stats.map((s) => s.text), ['1 online', '1 member']);
   assert.equal(view(ok({ ...full, grants_owner: true })).button, 'Join as the owner');
   assert.equal(view(ok({ ...full, remaining_uses: null, max_uses: null })).trust.terms, 'invite expires in 6 days · no use limit');
   assert.equal(view(ok({ ...full, expires_at: sec(now) + 5400, remaining_uses: 1 })).trust.terms, 'invite expires in 2 hours · 1 use left');
@@ -112,10 +126,27 @@ test('an older host: only status, expiry and uses', () => {
   assert.equal(v.title, host);
   assert.equal(v.by, 'You’re invited to join');
   assert.equal(v.inviter, null);
-  assert.deepEqual(v.stats, []);
-  assert.equal(v.help, 'Shown to people in this server. Change it any time.');
   assert.equal(v.signIn, 'Sign in to this server');
-  assert.deepEqual(v.trust, { mark: 'ok', text: 'Server key matches this invite', host: 'afterhours.example · key 209c…7752', terms: 'invite expires in 6 days · 4 uses left' });
+  assert.deepEqual(v.trust, { mark: 'ok', text: 'Server key matches this invite', meta: 'key 209c…7752', terms: 'invite expires in 6 days · 4 uses left', fold: true });
+});
+
+test('a visitor who is signed in here: Join, unless the link is dead', () => {
+  const mine = (result) => view(result, { member: true });
+  assert.equal(mine(ok(full)).button, 'Join');
+  assert.equal(mine(ok({ ...full, grants_owner: true })).button, 'Join', 'their membership is what it is');
+  assert.equal(view(ok(full), { member: true }).form, true);
+  // A guest coming back often used the one use themselves.
+  const spent = mine(ok({ status: 'exhausted', max_uses: 1, remaining_uses: 0 }));
+  assert.equal(spent.state, 'valid');
+  assert.equal(spent.notice, null);
+  assert.equal(spent.by, '');
+  assert.equal(spent.button, 'Join');
+  // Expired, revoked, unknown and a changed key stay in full view and block.
+  for (const status of ['expired', 'revoked', 'unknown']) {
+    assert.equal(mine(ok({ status })).form, false, status);
+    assert.ok(mine(ok({ status })).notice, status);
+  }
+  assert.equal(mine({ state: 'mismatch' }).form, false);
 });
 
 test('the six states and their next steps', () => {
@@ -138,18 +169,18 @@ test('the six states and their next steps', () => {
   for (const state of ['expired', 'exhausted', 'revoked', 'unknown', 'unreachable', 'mismatch']) {
     const v = state === 'unreachable' || state === 'mismatch' ? view({ state }) : view(ok({ ...full, status: state }));
     assert.equal(v.form, false, state + ' replaces the join section');
-    assert.deepEqual(v.stats, [], state + ' shows no presence');
     assert.equal(v.trust.terms, '', state + ' shows no terms');
   }
 });
 
-test('trust label: what was verified and how', () => {
-  assert.deepEqual(view({ state: 'loading' }).trust, { mark: 'pending', text: 'Checking the server key…', host: 'afterhours.example · key 209c…7752', terms: '' });
-  assert.deepEqual(view({ state: 'mismatch' }).trust, { mark: 'bad', text: 'Server key doesn’t match this invite', host: 'afterhours.example · expected key 209c…7752', terms: '' });
-  assert.deepEqual(view({ state: 'unreachable', reason: 'network' }).trust, { mark: null, text: '', host: 'afterhours.example · key 209c…7752', terms: '' });
+test('details: what was verified, and only a changed key in the open', () => {
+  assert.deepEqual(view({ state: 'loading' }).trust, { mark: null, text: '', meta: '', terms: '', fold: true });
+  assert.deepEqual(view({ state: 'mismatch' }).trust, { mark: 'bad', text: 'Server key doesn’t match this invite', meta: 'expected key 209c…7752', terms: '', fold: false });
+  assert.deepEqual(view({ state: 'unreachable', reason: 'network' }).trust, { mark: null, text: '', meta: 'key 209c…7752', terms: '', fold: true });
   // A malformed link: the host was never asked, nothing is claimed.
   const malformed = inviteView({ state: 'unknown' }, { host, pin: null, now });
-  assert.deepEqual(malformed.trust, { mark: null, text: '', host: 'afterhours.example', terms: '' });
+  assert.deepEqual(malformed.trust, { mark: null, text: '', meta: '', terms: '', fold: true });
+  assert.equal(malformed.address, host);
   assert.equal(malformed.notice.title, 'Invite not recognised');
   // A mismatched or unreachable server names nothing it sent.
   assert.equal(view({ state: 'mismatch', preview: normalizePreview(full) }).title, host);

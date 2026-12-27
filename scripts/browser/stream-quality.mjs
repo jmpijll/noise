@@ -102,7 +102,7 @@ async function click(b, selector) {
 const samples = async () => (await host.api('jamie','health',{op:'overview'})).video.client_samples;
 async function open(key) {
   const b = await launchBrowser({browser,label:'quality-'+key, disableGpu:process.env.NOISE_TEST_BROWSER_SOFTWARE!=='0',
-    disableVideoEncodeAcceleration:softwareSender && key==='jamie',headless:true});
+    disableVideoEncodeAcceleration:softwareSender && key==='jamie',headless:true,profileRoot:host.profiles});
   clients.push(b);
   const proxy=key==='mara'?link:up;
   if (proxy) {
@@ -138,14 +138,17 @@ async function open(key) {
 async function join(b,key) {
   await b.navigate(host.signInUrl(key));
   await click(b,'#channels button[data-id="'+host.channels.lounge+'"]');
-  await click(b,'.join-actions button:last-child');
+  await until('join card or voice connection',()=>b.evaluate("!!document.querySelector('.join-prompt [data-action=confirm-voice]') || !!document.querySelector('.media-call')?.textContent.includes('Voice connected')"));
+  if (await b.evaluate("!!document.querySelector('.join-prompt [data-action=confirm-voice]')"))
+    await click(b,'.join-prompt [data-action=confirm-voice]');
   await until('voice connection',()=>b.evaluate("document.querySelector('.media-call')?.textContent.includes('Voice connected')"));
   return b;
 }
 async function chooseRate(pub,mbps) {
   await until('Custom rate controls',()=>pub.evaluate(`(() => {
     const root=document.querySelector(${JSON.stringify(sheet)});
-    const custom=[...root?.querySelectorAll('.share-presets button')||[]].find(b=>b.querySelector('b')?.textContent==='Custom');
+    root?.querySelector('.share-presets [aria-expanded=false]')?.click();
+    const custom=root?.querySelector('[data-preset=Custom]');
     if(!custom) return false;
     custom.click();
     const [,resolution,fps,bitrate]=root.querySelectorAll('.share-custom select');
@@ -221,7 +224,7 @@ async function liveRates(pub,view,ready) {
         console.log('Tier gap before opening ms',await view.evaluate('switchGap(false)'));
       }
       await click(pub,liveButton);
-      await click(pub,menu+' button.share-row:nth-of-type(2)');
+      await click(pub,menu+' [data-control=chart]');
       await chooseRate(pub,selected);
       if(motion.holdSheet) await sleep(6000);
       console.log('Tier gap before submit ms',await view.evaluate('switchGap(false)'));
@@ -296,39 +299,48 @@ async function exercise() {
     }
   }
   await click(pub, liveButton);
-  if(motion?.customMbps) await chooseRate(pub,motion.customMbps);
-  if (motion?.fixed) {
-    await until('Custom share options',()=>pub.evaluate(`(() => {
-      const root=document.querySelector(${JSON.stringify(sheet)});
-      const custom=[...root?.querySelectorAll('.share-presets button')||[]].find(b=>b.querySelector('b')?.textContent==='Custom');
-      if(!custom) return false;
-      if(custom.getAttribute('aria-pressed')!=='true') custom.click();
-      const box=[...root.querySelectorAll('.share-opts label')].find(l=>l.textContent.trim()==='Prioritize frame rate')?.querySelector('input');
-      if(!box?.checkVisibility() || box.disabled) throw Error('Priority checkbox unavailable');
-      if(box.checked) box.click();
-      return !box.checked;
-    })()`));
+  if (bridge) {
+    // W239: picking a source in the Windows picker goes live immediately.
+    await click(pub,'.capture-source[data-id="1"]');
+    await until('simulated native publication',async()=>(await samples()).some(s=>s.path==='nvenc'));
+  } else {
+    // W239: video-only browser capture goes live straight after the picker.
+    await until('video publication',()=>pub.evaluate('!!document.querySelector(".sender-tile")'));
+    if (motion) {
+      await click(pub, liveButton);
+      await click(pub, menu+' [data-control=chart]');
+      if(motion?.customMbps) await chooseRate(pub,motion.customMbps);
+      if (motion?.fixed) {
+        await until('Custom share options',()=>pub.evaluate(`(() => {
+          const root=document.querySelector(${JSON.stringify(sheet)});
+          root?.querySelector('.share-presets [aria-expanded=false]')?.click();
+          const custom=root?.querySelector('[data-preset=Custom]');
+          if(!custom) return false;
+          if(custom.getAttribute('aria-pressed')!=='true') custom.click();
+          const box=[...root.querySelectorAll('.share-advanced label')].find(l=>l.textContent.trim()==='Prioritize frame rate')?.querySelector('input');
+          if(!box?.checkVisibility() || box.disabled) throw Error('Priority checkbox unavailable');
+          if(box.checked) box.click();
+          return !box.checked;
+        })()`));
+      }
+      if (motion?.senderFps === 30 && !motion.customMbps && !motion.savedAuto) {
+        // 18 Mbps is a per-share choice, not a saved bitrate preference.
+        await until('custom bitrate',()=>pub.evaluate(`(() => {
+          const option = [...document.querySelectorAll(${JSON.stringify(sheet+' select option')})]
+            .find(o=>o.textContent==='18 Mbps');
+          if (!option) return false;
+          option.selected=true;
+          option.parentElement.dispatchEvent(new Event('change',{bubbles:true}));
+          return true;
+        })()`));
+      }
+      const preset=await until('active preset',()=>pub.evaluate(query(sheet+' .share-quality [data-preset][aria-pressed=true] b')+'?.textContent'));
+      assert.equal(preset,motion.customMbps || motion.senderFps===30 || motion.fixed ? 'Custom':'High');
+      console.log('Applied preset',preset);
+      await click(pub, sheet+' .submit');
+      await until('applied quality',()=>pub.evaluate('!'+query(sheet)));
+    }
   }
-  if (bridge) await click(pub,'.capture-source[data-id="1"]');
-  if (motion?.senderFps === 30 && !motion.customMbps && !motion.savedAuto) {
-    // 18 Mbps is a per-share choice, not a saved bitrate preference.
-    await until('custom bitrate',()=>pub.evaluate(`(() => {
-      const option = [...document.querySelectorAll(${JSON.stringify(sheet+' select option')})]
-        .find(o=>o.textContent==='18 Mbps');
-      if (!option) return false;
-      option.selected=true;
-      option.parentElement.dispatchEvent(new Event('change',{bubbles:true}));
-      return true;
-    })()`));
-  }
-  if (motion) {
-    const preset=await until('active preset',()=>pub.evaluate(query(sheet+' .share-presets [aria-pressed=true] b')+'?.textContent'));
-    assert.equal(preset,motion.customMbps || motion.senderFps===30 || motion.fixed ? 'Custom':'High');
-    console.log('Applied preset',preset);
-  }
-  await click(pub, sheet+' .submit');
-  if (bridge) await until('simulated native publication',async()=>(await samples()).some(s=>s.path==='nvenc'));
-  else await until('video publication',()=>pub.evaluate('!!document.querySelector(".sender-tile")'));
   await click(view,'.tile-watch:not(:disabled)');
   await until('viewer playback',()=>view.evaluate('document.querySelector(".media-tile video")?.videoWidth>0'));
   if (mixed) {
@@ -367,7 +379,6 @@ async function exercise() {
       await until('manual browser retry',()=>pub.evaluate(query(liveButton+'.needs-picker')+'?.title==="Use the system picker"'));
       assert.equal(await pub.evaluate('typeof window.noisePaintCount'),'undefined');
       await click(pub,liveButton);
-      await click(pub,sheet+' .submit');
       const retry=await until('browser publication after helper failure',async()=>
         (await samples()).find(s=>s.path==='browser' && s.metrics.fps>0));
       assert.equal(retry.browser_reason,'native_retry');
@@ -427,9 +438,6 @@ async function exercise() {
       const before=await testMotion(motion,pub,view,samples);
       console.log('Motion checks',JSON.stringify(before));
       if(!Object.values(before).every(Boolean)) process.exitCode=1;
-      await click(pub,liveButton);
-      await click(pub,menu+' .share-row');
-      await until('source sheet',()=>pub.evaluate('!!'+query(sheet+' .submit')));
       if(holdRestored) {
         console.log('Experimental resolution preference after 4K restoration');
         await pub.evaluate(`(() => {
@@ -463,7 +471,8 @@ async function exercise() {
         })()`);
       }
       await startGap(view);
-      await click(pub,sheet+' .submit');
+      await click(pub,liveButton);
+      await click(pub,menu+' [data-control=win]');
       await until('old track stopped',()=>pub.evaluate('fixtureSources().join() === "ended,live"'));
       await sleep(2000);
       const gap=await view.evaluate('switchGap()');
@@ -602,7 +611,10 @@ async function exercise() {
   await click(pub,'button[data-page=health]');
   const reports = '[data-part="stream-clients"]';
   await until('owner report rows',()=>pub.evaluate('!!'+query(reports)));
-  await click(pub,'summary[data-key=diagnostics]');
+  if (!await pub.evaluate('!!document.querySelector("#health-advanced")?.open'))
+    await click(pub,'#health-advanced > summary');
+  if (!await pub.evaluate('!!document.querySelector("#health-streams")?.open'))
+    await click(pub,'summary[data-key=diagnostics]');
   const summary=await pub.evaluate(query(reports)+'.innerText');
   const expectedCodec=codec==='auto'?actualCodec:codec;
   assert.match(summary,new RegExp((bridge?"NVENC sender .*":"Browser sender .*")+expectedCodec.toUpperCase()));
@@ -629,7 +641,8 @@ async function exercise() {
   console.log('PASS owner UI shows sender, viewer, codec and frame rate');
   for (const b of clients) {
     if (b!==pub) await click(b,'#open-settings');
-    await click(b,'button[data-page=stream]');
+    await click(b,'button[data-page=media]');
+    if (await b.evaluate("document.querySelector('#prefs-more').hidden")) await click(b,'#more-voice');
     await click(b,'#stream-reports');
     await until('preference saved',()=>b.evaluate("JSON.parse(localStorage.getItem('noise.web.media.v1')).streamReports === false"));
   }
@@ -671,13 +684,14 @@ async function exercise() {
     console.log('PASS cross-tab opt out survives a legacy preferences save');
   }
   if (lifecycle) await checkStorageLoss({view,click,until});
-  await click(pub,'button[data-page=developer]');
+  await click(pub,'button[data-page=desktop]');
+  await click(pub,'#desktop-advanced summary');
   await click(pub,'#share-details-on');
   await click(pub,'#settings-close');
   await click(pub,liveButton);
   if (!bridge) {
-    await click(pub,menu+' .share-diagnostics summary');
-    assert.match(await pub.evaluate(query(menu+' .share-diagnostics div')+'.innerText'),/Browser capture/);
+    await click(pub,menu+' .share-diagnostics:not(.share-health) summary');
+    assert.match(await pub.evaluate(query(menu+' .share-diagnostics:not(.share-health) div')+'.innerText'),/Browser capture/);
   }
   await click(pub,menu+' .danger');
   for(const b of clients) assert.deepEqual(b.pageErrors,[]);

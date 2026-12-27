@@ -354,6 +354,7 @@ pub(super) async fn dispatch(
     approved_origin: Option<String>,
 ) -> Result<Value> {
     match request {
+        Request::Push(command) => push::request(product, session, command, auth.is_some()).await,
         Request::Account(accounts::Command::OnlineMembers {
             client_id,
             voice_channel,
@@ -641,6 +642,13 @@ pub(super) async fn dispatch(
                     }
                     let _order = prod.commit_publish.lock().unwrap();
                     tx.commit()?;
+                    if let Some(push) = &prod.push {
+                        for event in &events {
+                            if let ServerEvent::VoiceInvite { invite_id, .. } = event {
+                                push.invite(*invite_id);
+                            }
+                        }
+                    }
                     prod.events.emit_batch(events);
                     Ok(json!({ "channel_id": channel_id, "invites": out }))
                 })
@@ -1509,16 +1517,22 @@ pub(super) async fn dispatch(
                 Err((command, session)) => {
                     let pin = product.server_pin_bytes;
                     let mut publish = product.commit_publisher();
+                    let push = product.push.clone();
                     product
                         .with_write_db(move |db| {
-                            history::execute_with_commit_and_pin(
+                            let sending = matches!(command, history::Command::SendMessage { .. });
+                            let value = history::execute_with_commit_and_pin(
                                 db,
                                 session.as_deref(),
                                 command,
                                 Some(&pin),
                                 hook.as_deref(),
                                 &mut publish,
-                            )
+                            )?;
+                            if sending && let Some(push) = push {
+                                push.message(&value);
+                            }
+                            Ok(value)
                         })
                         .await?
                 }

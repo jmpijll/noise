@@ -36,7 +36,7 @@ final class NotificationController: NSObject, UNUserNotificationCenterDelegate {
 
     func enable() async -> Bool {
         defaults.set(true, forKey: Self.offeredKey)
-        let granted = (try? await center?.requestAuthorization(options: [.alert, .sound])) ?? false
+        let granted = (try? await center?.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
         defaults.set(granted, forKey: Self.enabledKey)
         return granted
     }

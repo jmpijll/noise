@@ -29,61 +29,49 @@ public enum MacUpdateError: LocalizedError, Equatable, Sendable {
         switch self {
         case .alreadyInProgress:
             return "An update is already in progress."
-        case .invalidVersion(let value):
-            return "Invalid update version: \(value)."
-        case .notNewer(let requested, let current):
-            return "Version \(requested) is not newer than the installed version \(current)."
+        case .invalidVersion:
+            return "Can’t use this update version."
+        case .notNewer(_, let current):
+            return "Noise \(current) is already up to date."
         case .invalidBundleVersion:
-            return "Could not determine the installed Noise version."
-        case .updatesDisabledForUnsignedOrAdHocBuild(let reason):
-            return "In-app updates are disabled for this build (\(reason))."
-        case .unsupportedInstallLocation(let reason):
-            return "Noise cannot update from this location (\(reason))."
+            return "Couldn’t read the installed Noise version."
+        case .updatesDisabledForUnsignedOrAdHocBuild:
+            return "This build can’t update in the app."
+        case .unsupportedInstallLocation:
+            return "Can’t update Noise here. Move it to Applications and try again."
         case .busy:
-            return "Finish your call or screen share before updating Noise."
+            return "Finish your call or share before updating."
         case .cancelled:
             return "Update cancelled."
-        case .networkFailure(let detail):
-            return "Could not contact GitHub Releases (\(detail))."
-        case .invalidReleaseMetadata(let detail):
-            return "The GitHub release metadata could not be verified (\(detail))."
-        case .disallowedRedirect(let host):
-            return "Blocked redirect to untrusted download host (\(host))."
-        case .downloadFailed(let detail):
-            return "Could not download the update (\(detail))."
-        case .sizeMismatch(let expected, let actual):
-            return "Downloaded update size (\(actual) bytes) did not match expected size (\(expected) bytes)."
-        case .digestMismatch:
-            return "Downloaded update SHA-256 digest did not match the official GitHub release."
-        case .unsafeArchive(let detail):
-            return "Rejected unsafe update archive (\(detail))."
-        case .extractionFailed(let detail):
-            return "Could not extract the update archive (\(detail))."
-        case .bundleAuditFailed(let detail):
-            return "The downloaded app bundle failed safety validation (\(detail))."
-        case .codeSigningFailed(let detail):
-            return "The downloaded update failed Apple Developer ID code signing verification (\(detail))."
-        case .notarizationFailed(let detail):
-            return "The downloaded update failed Apple Gatekeeper notarization verification (\(detail))."
-        case .swapFailed(let detail, let rolledBack):
-            if rolledBack {
-                return "Could not install the update (\(detail)). Your previous version of Noise was restored."
-            }
-            return "Could not install the update (\(detail))."
-        case .rollbackFailed(let swapDetail, let rollbackDetail, let backupPath):
-            return "Update failed (\(swapDetail)) and automatic rollback failed (\(rollbackDetail)). A backup remains at \(backupPath)."
-        case .relaunchFailed(let detail, let rolledBack):
-            if rolledBack {
-                return "Updated Noise failed to launch (\(detail)). Your previous version was restored."
-            }
-            return "Updated Noise failed to launch (\(detail))."
+        case .networkFailure:
+            return "Couldn’t reach GitHub. Try again."
+        case .invalidReleaseMetadata:
+            return "Couldn’t verify the release on GitHub."
+        case .disallowedRedirect:
+            return "Blocked a download from an untrusted site."
+        case .downloadFailed:
+            return "Couldn’t download the update. Try again."
+        case .sizeMismatch, .digestMismatch:
+            return "The download doesn’t match the official release."
+        case .unsafeArchive, .bundleAuditFailed:
+            return "Can’t install this update safely."
+        case .extractionFailed:
+            return "Couldn’t unpack the update."
+        case .codeSigningFailed:
+            return "Couldn’t verify the update’s Developer ID signature."
+        case .notarizationFailed:
+            return "Couldn’t verify the update with Gatekeeper."
+        case .swapFailed(_, let restored):
+            return "Couldn’t install the update." + (restored ? " Your previous version was restored." : "")
+        case .rollbackFailed(_, _, let backup):
+            return "Couldn’t install the update or restore Noise. Your backup is at \(backup)."
+        case .relaunchFailed(_, let restored):
+            return "Couldn’t reopen Noise." + (restored ? " Your previous version was restored." : "")
         }
     }
 }
 
-/// Semantic version supporting full SemVer ordering (including prerelease tags
-/// on the currently installed bundle) and strict canonical stable validation
-/// for installable updates.
+/// SemVer ordering for installed bundles. Download targets use a narrower grammar.
 internal struct UpdateVersion: Comparable, Equatable, Hashable, Sendable, CustomStringConvertible {
     internal enum PrereleasePart: Comparable, Equatable, Hashable, Sendable {
         case number(UInt64)
@@ -163,10 +151,20 @@ internal struct UpdateVersion: Comparable, Equatable, Hashable, Sendable, Custom
         return UpdateVersion(major: nums[0], minor: nums[1], patch: nums[2], prerelease: [])
     }
 
-    /// Parses a GitHub release tag `vMAJOR.MINOR.PATCH` strictly as a stable version.
     internal static func parseStableReleaseTag(_ tag: String) -> UpdateVersion? {
         guard tag.hasPrefix("v") else { return nil }
         return parseCanonicalStable(String(tag.dropFirst()))
+    }
+
+    /// Match Windows install::allowed, including the u16 component bounds.
+    static func target(_ raw: String) -> UpdateVersion? {
+        guard raw.utf8.count <= 32, let version = parseBundleVersion(raw), version.description == raw,
+              [version.major, version.minor, version.patch].allSatisfy({ $0 <= UInt16.max }) else { return nil }
+        if !version.isStable {
+            guard version.prerelease.count == 2, version.prerelease[0] == .text("rc"),
+                  case let .number(n) = version.prerelease[1], (1...999).contains(n) else { return nil }
+        }
+        return version
     }
 
     /// Parses the running bundle's `CFBundleShortVersionString` (may include a
@@ -314,14 +312,18 @@ internal enum UpdatePolicy {
         string: "https://api.github.com/repos/\(repositoryOwner)/\(repositoryName)/releases/latest"
     )!
 
+    static let releaseListAPIURL = URL(
+        string: "https://api.github.com/repos/\(repositoryOwner)/\(repositoryName)/releases?per_page=10"
+    )!
+
     internal static func tagReleaseAPIURL(for version: UpdateVersion) -> URL {
         URL(
-            string: "https://api.github.com/repos/\(repositoryOwner)/\(repositoryName)/releases/tags/v\(version.canonicalCore)"
+            string: "https://api.github.com/repos/\(repositoryOwner)/\(repositoryName)/releases/tags/v\(version.description)"
         )!
     }
 
     internal static func expectedDownloadURLString(for version: UpdateVersion) -> String {
-        "https://github.com/\(repositoryOwner)/\(repositoryName)/releases/download/v\(version.canonicalCore)/\(assetFileName)"
+        "https://github.com/\(repositoryOwner)/\(repositoryName)/releases/download/v\(version.description)/\(assetFileName)"
     }
 
     internal static func userAgent(currentVersion: String) -> String {
@@ -337,22 +339,17 @@ internal enum UpdatePolicy {
     /// When `requiredVersion` is provided, the release's tag must match `v<requiredVersion>` exactly.
     internal static func validateRelease(
         _ release: GitHubReleaseResponse,
-        requiredVersion: UpdateVersion? = nil
+        requiredVersion: UpdateVersion? = nil,
+        allowPrerelease: Bool = false
     ) throws -> VerifiedReleaseAsset {
         guard !release.draft else {
             throw MacUpdateError.invalidReleaseMetadata("release is a draft")
         }
-        guard !release.prerelease else {
-            throw MacUpdateError.invalidReleaseMetadata("release is a prerelease")
-        }
-        guard let parsedVersion = UpdateVersion.parseStableReleaseTag(release.tagName) else {
-            throw MacUpdateError.invalidReleaseMetadata("tag '\(release.tagName)' is not a stable semantic version")
-        }
-        if let requiredVersion {
-            guard parsedVersion == requiredVersion,
-                  release.tagName == "v\(requiredVersion.canonicalCore)" else {
-                throw MacUpdateError.invalidReleaseMetadata("release tag '\(release.tagName)' did not match requested v\(requiredVersion.canonicalCore)")
-            }
+        guard release.tagName.hasPrefix("v"),
+              let parsedVersion = UpdateVersion.target(String(release.tagName.dropFirst())),
+              release.prerelease == !parsedVersion.isStable, allowPrerelease || parsedVersion.isStable,
+              requiredVersion == nil || requiredVersion == parsedVersion else {
+            throw MacUpdateError.invalidReleaseMetadata("unexpected release channel or version")
         }
 
         guard let asset = release.assets.first(where: { $0.name == assetFileName }) else {
@@ -569,5 +566,20 @@ internal enum UpdatePolicy {
                 throw MacUpdateError.notarizationFailed("Gatekeeper origin did not match expected Developer ID team")
             }
         }
+    }
+}
+
+/// Shared by every server in the host. A hint can only trigger an ordinary
+/// GitHub check. It never supplies release metadata or a download URL.
+struct UpdateHints {
+    private var next: TimeInterval = 0
+
+    mutating func take(_ fields: [String: Any], current: String?, now: TimeInterval) throws -> Bool {
+        guard fields.count == 1, let raw = fields["version"] as? String,
+              let version = UpdateVersion.target(raw) else { throw MacBridgeError("Invalid update hint") }
+        guard let current, let running = UpdateVersion.parseBundleVersion(current),
+              version > running, version.isStable || !running.isStable, now >= next else { return false }
+        next = now + 300
+        return true
     }
 }

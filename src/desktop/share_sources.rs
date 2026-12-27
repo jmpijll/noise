@@ -359,6 +359,23 @@ pub fn revalidate(key: &SourceKey) -> Option<Source> {
     }
 }
 
+/// A minimised window can still be the original source. Check its owner
+/// and visibility without building a fresh catalogue or classifying the game.
+pub(super) fn resume_source(key: &SourceKey) -> super::lifecycle::ResumeSource {
+    use super::lifecycle::ResumeSource;
+    match key {
+        SourceKey::Window { hwnd, pid } => {
+            match inspect_window(HWND(*hwnd as *mut _), true).filter(|w| w.pid == *pid) {
+                Some(w) if w.minimized => ResumeSource::Minimized,
+                Some(_) => ResumeSource::Ready,
+                None => ResumeSource::Gone,
+            }
+        }
+        SourceKey::Display { .. } if revalidate(key).is_some() => ResumeSource::Ready,
+        SourceKey::Display { .. } => ResumeSource::Gone,
+    }
+}
+
 fn wide(text: &[u16]) -> String {
     let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
     String::from_utf16_lossy(&text[..end])
@@ -524,7 +541,7 @@ pub(super) fn is_validated_game_window(hwnd: HWND, pid: u32, exe_name: &str) -> 
 }
 
 /// A shareable top-level window: visible, not cloaked, no owner, not a tool
-/// window, titled, not Noise itself. When `allow_minimized` is true (audio-only
+/// window, titled, not Noise itself. When `allow_minimized` is true (audio or Resume
 /// selection), minimized windows are accepted using their normal placement size.
 fn inspect_window(hwnd: HWND, allow_minimized: bool) -> Option<VisibleWindow> {
     // SAFETY: plain queries on a window handle; all tolerate a stale handle.

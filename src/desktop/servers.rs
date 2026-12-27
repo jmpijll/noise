@@ -33,6 +33,20 @@ pub const MAX_OPEN: usize = 5;
 /// The launcher's page (server pages count from 1).
 pub const LAUNCHER: u64 = 0;
 
+/// Detailed call state reported by a server page (`reportVoiceState`).
+/// Older pages omit `listening`, `server_muted` and `room`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VoiceState {
+    pub connected: bool,
+    pub muted: bool,
+    pub deafened: bool,
+    pub mic_on: bool,
+    pub listening: bool,
+    pub server_muted: bool,
+    pub room: String,
+    pub(super) devices: Option<super::tray_devices::Devices>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Server {
     pub id: u64,
@@ -42,10 +56,23 @@ pub struct Server {
     pub dms: u32,
     pub mentions: u32,
     unread: bool,
-    mic_on: bool,
     browser_share: bool,
-    /// The page's call while connected: (muted, deafened).
-    pub call: Option<(bool, bool)>,
+    /// True when the page's browser share is sharing a whole display (C08).
+    browser_share_display: bool,
+    /// Unclassified browser pick or a live display track, including a replacement.
+    browser_capture_held: bool,
+    /// True when the page handles `noise-desktop-lifecycle` pause/resume for
+    /// its browser share (W193); older pages are stopped on lock/sleep instead.
+    browser_share_can_pause: bool,
+    /// True when a `canPause` page has confirmed its browser share is paused (N1b B2).
+    browser_share_paused: bool,
+    /// A pending join or reconnect blocks Setup without owning the tray or keys.
+    voice_busy: bool,
+    /// The page's call while connected.
+    pub call: Option<VoiceState>,
+    // A document can leave and join again before a pending Leave check.
+    call_epoch: u64,
+    call_id: Option<Value>,
     /// Asked to leave its call (voice moved on): until it has, its reports
     /// do not take voice back.
     leaving: bool,
@@ -104,7 +131,9 @@ impl Servers {
         let id = self.next_id;
         self.open.push(Server {
             id, url: without_fragment(url).to_owned(), origin, dms: 0, mentions: 0, unread: false,
-            call: None, mic_on: false, browser_share: false, leaving: false,
+            voice_busy: false, call: None, call_epoch: 0, call_id: None,
+            browser_share: false, browser_share_display: false, browser_capture_held: false,
+            browser_share_can_pause: false, browser_share_paused: false, leaving: false,
         });
         self.shown = id;
         steps.push(Step::Create { id, url: url.to_owned() });
@@ -150,59 +179,53 @@ impl Servers {
         self.report_call(id, None);
         self.report_unread(id, 0, 0, false);
         self.report_browser_share(id, false);
+        self.browser_capture_privacy(id, false);
     }
 
     /// Page `id` reports its call. `may_take`: the page may take voice from
     /// the server that has it (see the module notes); otherwise a call it
     /// reports is not followed and it is asked to leave it.
-    pub fn report_voice(
+    pub fn report_voice_state(
         &mut self,
         id: u64,
-        call: Option<(bool, bool)>,
-        mic_on: bool,
+        state: Option<VoiceState>,
+        call_id: Option<&Value>,
+        busy: bool,
         may_take: bool,
     ) -> Vec<Step> {
-        let steps = self.report_call_from(id, call, may_take);
-        if let Some(server) = self.open.iter_mut().find(|s| s.id == id) {
-            server.mic_on = mic_on && call == Some((false, false));
+        let state = state.map(|mut s| {
+            s.connected = true;
+            s.mic_on = s.mic_on && !s.muted && !s.deafened && !s.listening && !s.server_muted;
+            s
+        });
+        let Some(server) = self.open.iter_mut().find(|s| s.id == id) else {
+            return Vec::new();
+        };
+        server.voice_busy = busy;
+        let connected = state.is_some();
+        // Older pages omit callId. Their first disconnected report retires
+        // this call even if they immediately rejoin the very same room.
+        let call_id = call_id.filter(|v| {
+            v.is_u64() || v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128)
+        });
+        if !connected {
+            server.call_id = None;
+        } else {
+            if server.call.is_none() || call_id.is_some_and(|v| server.call_id.as_ref().is_some_and(|old| v != old)) {
+                server.call_epoch = server.call_epoch.wrapping_add(1);
+            }
+            if let Some(id) = call_id {
+                server.call_id = Some(id.clone());
+            }
         }
-        steps
-    }
-
-    pub fn mic_on(&self) -> bool {
-        self.voice.and_then(|id| self.get(id)).is_some_and(|s| s.mic_on)
-    }
-
-    pub fn has_unread(&self) -> bool {
-        self.open.iter().any(|s| s.unread || s.dms > 0 || s.mentions > 0)
-    }
-
-    pub fn report_browser_share(&mut self, id: u64, active: bool) {
-        if let Some(server) = self.open.iter_mut().find(|s| s.id == id) {
-            server.browser_share = active;
-        }
-    }
-
-    pub fn browser_share(&self) -> Option<u64> {
-        self.open.iter().rev().find(|s| s.browser_share).map(|s| s.id)
-    }
-
-    /// Page `id` reports its call: `Some((muted, deafened))` while connected.
-    /// A page the person is looking at; see [`Servers::report_voice`].
-    pub fn report_call(&mut self, id: u64, call: Option<(bool, bool)>) -> Vec<Step> {
-        self.report_call_from(id, call, true)
-    }
-
-    fn report_call_from(&mut self, id: u64, call: Option<(bool, bool)>, may_take: bool) -> Vec<Step> {
-        let Some(server) = self.open.iter_mut().find(|s| s.id == id) else { return Vec::new() };
-        server.call = call;
-        if call.is_none() {
+        server.call = state;
+        if !connected {
             server.leaving = false;
         } else if server.leaving {
             return Vec::new();
         }
         let mut steps = Vec::new();
-        if call.is_some() && self.voice != Some(id) {
+        if connected && self.voice != Some(id) {
             if !may_take {
                 // Not followed: the voice keys, tray and sharing stay with
                 // the call in progress, and this page leaves its call (or
@@ -217,11 +240,121 @@ impl Servers {
             }
             self.voice = Some(id);
             self.rejoin = None;
-        } else if call.is_none() && self.voice == Some(id) {
+        } else if !connected && self.voice == Some(id) {
             self.voice = None;
             self.rejoin = Some(id);
         }
         steps
+    }
+
+    /// Page `id` reports its call (legacy tuple shape kept for tests).
+    #[cfg(test)]
+    pub fn report_voice(
+        &mut self,
+        id: u64,
+        call: Option<(bool, bool)>,
+        mic_on: bool,
+        may_take: bool,
+    ) -> Vec<Step> {
+        let state = call.map(|(muted, deafened)| VoiceState {
+            connected: true,
+            muted,
+            deafened,
+            mic_on,
+            listening: false,
+            server_muted: false,
+            room: String::new(),
+            devices: None,
+        });
+        self.report_voice_state(id, state, None, false, may_take)
+    }
+
+    pub fn mic_on(&self) -> bool {
+        self.voice
+            .and_then(|id| self.get(id))
+            .and_then(|s| s.call.as_ref())
+            .is_some_and(|c| c.mic_on)
+    }
+
+    pub fn has_unread(&self) -> bool {
+        self.open.iter().any(|s| s.unread || s.dms > 0 || s.mentions > 0)
+    }
+
+    /// As in the web app, ordinary channel activity gets a dot only.
+    pub fn badge_count(&self) -> u64 {
+        self.open.iter().map(|s| u64::from(s.dms) + u64::from(s.mentions)).sum()
+    }
+
+    pub fn report_browser_share(&mut self, id: u64, active: bool) {
+        self.report_browser_share_state(id, active, false, false, false);
+    }
+
+    pub fn report_browser_share_state(
+        &mut self,
+        id: u64,
+        active: bool,
+        screen: bool,
+        can_pause: bool,
+        paused: bool,
+    ) {
+        if let Some(server) = self.open.iter_mut().find(|s| s.id == id) {
+            server.browser_share = active;
+            server.browser_share_display = active && screen;
+            server.browser_share_can_pause = active && can_pause;
+            server.browser_share_paused = active && can_pause && paused;
+        }
+    }
+
+    /// Leaving, paused or in the middle of choosing a display still counts.
+    pub fn blocks_update(&self) -> bool {
+        self.sharing.is_some() || self.open.iter().any(|s| {
+            s.voice_busy || s.call.is_some() || s.browser_share || s.browser_capture_held
+        })
+    }
+
+    pub fn browser_share(&self) -> Option<u64> {
+        self.open.iter().rev().find(|s| s.browser_share).map(|s| s.id)
+    }
+
+    pub fn browser_capture_privacy(&mut self, id: u64, held: bool) {
+        if let Some(server) = self.open.iter_mut().find(|s| s.id == id) {
+            server.browser_capture_held = held;
+        }
+    }
+
+    /// Keep a reported display covered until the page confirms its replacement.
+    pub fn is_browser_sharing_display(&self) -> bool {
+        self.open.iter().any(|s| s.browser_capture_held || s.browser_share_display)
+    }
+
+    pub fn browser_share_sending(&self, id: u64) -> bool {
+        self.get(id).is_some_and(|s| s.browser_share && !s.browser_share_paused)
+    }
+
+    /// Open server pages currently transmitting an unpaused browser share:
+    /// returns `(page_id, can_pause)` for N1b B2 lock/sleep enforcement.
+    pub fn active_browser_share_pages(&self) -> Vec<(u64, bool)> {
+        self.open
+            .iter()
+            .filter(|s| s.browser_share && !(s.browser_share_can_pause && s.browser_share_paused))
+            .map(|s| (s.id, s.browser_share_can_pause))
+            .collect()
+    }
+
+    /// Page `id` reports its call: `Some((muted, deafened))` while connected.
+    /// A page the person is looking at; see [`Servers::report_voice_state`].
+    pub fn report_call(&mut self, id: u64, call: Option<(bool, bool)>) -> Vec<Step> {
+        let state = call.map(|(muted, deafened)| VoiceState {
+            connected: true,
+            muted,
+            deafened,
+            mic_on: !muted && !deafened,
+            listening: false,
+            server_muted: false,
+            room: String::new(),
+            devices: None,
+        });
+        self.report_voice_state(id, state, None, false, true)
     }
 
     /// The page that may take voice back from the background: the call it
@@ -257,7 +390,12 @@ impl Servers {
         self.voice
     }
 
+    pub fn call_epoch(&self, id: u64) -> Option<u64> {
+        self.get(id).filter(|s| s.call.is_some()).map(|s| s.call_epoch)
+    }
+
     /// Whether page `id` still reports a call.
+    #[cfg(test)]
     pub fn in_call(&self, id: u64) -> bool {
         self.get(id).is_some_and(|s| s.call.is_some())
     }
@@ -280,12 +418,18 @@ impl Servers {
         self.voice.unwrap_or(self.shown)
     }
 
-    /// The voice server's (connected, muted, deafened), for the tray.
+    /// Full voice state of the server currently in voice (or disconnected).
+    pub fn voice_detail(&self) -> VoiceState {
+        self.voice
+            .and_then(|v| self.get(v))
+            .and_then(|s| s.call.clone())
+            .unwrap_or_default()
+    }
+
+    /// The voice server's (connected, muted, deafened), for callers/tests.
     pub fn voice_state(&self) -> (bool, bool, bool) {
-        match self.voice.and_then(|v| self.get(v)).and_then(|s| s.call) {
-            Some((muted, deafened)) => (true, muted, deafened),
-            None => (false, false, false),
-        }
+        let v = self.voice_detail();
+        (v.connected, v.muted, v.deafened)
     }
 
     /// The open servers for the pages (`getState().openServers` and the
@@ -319,6 +463,23 @@ pub fn without_fragment(url: &str) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_paused_share_or_hidden_call_still_blocks_an_update() {
+        let mut s = Servers::default();
+        s.open(A);
+        s.report_voice(1, Some((true, false)), false, true);
+        s.show(LAUNCHER);
+        assert!(s.blocks_update());
+        s.report_browser_share_state(1, true, true, true, true);
+        s.report_voice(1, None, false, false);
+        assert!(s.blocks_update());
+        s.report_browser_share_state(1, false, false, false, false);
+        s.browser_capture_privacy(1, true);
+        assert!(s.blocks_update());
+        s.browser_capture_privacy(1, false);
+        assert!(!s.blocks_update());
+    }
+
     const A: &str = "https://a.example/client/";
     const B: &str = "https://b.example/client/";
 
@@ -344,6 +505,93 @@ mod tests {
         s.close("https://a.example");
         assert_eq!(s.share_target(), s.shown());
         assert!(!s.set_sharing(Some(1)), "late event cannot resurrect a closed page");
+    }
+
+    #[test]
+    fn browser_pick_hides_private_notifications_without_inventing_a_live_share() {
+        let mut s = Servers::default();
+        s.open(A);
+        s.open(B);
+        s.browser_capture_privacy(1, true);
+        assert!(s.is_browser_sharing_display());
+        assert_eq!(s.browser_share(), None);
+        s.report_browser_share_state(1, true, false, true, false);
+        assert!(s.is_browser_sharing_display(), "old window report during switch");
+        s.report_browser_share_state(1, true, true, true, false);
+        s.browser_capture_privacy(1, false);
+        assert!(s.is_browser_sharing_display(), "display to window still pending");
+        s.report_browser_share_state(1, true, false, true, false);
+        assert!(!s.is_browser_sharing_display());
+        s.browser_capture_privacy(2, true);
+        s.navigated(2);
+        assert!(!s.is_browser_sharing_display());
+    }
+
+    #[test]
+    fn pending_voice_blocks_setup_without_taking_a_call() {
+        let mut s = Servers::default();
+        s.open(A);
+        s.open(B);
+        s.show(LAUNCHER);
+        assert!(s.report_voice_state(1, None, None, true, false).is_empty());
+        assert!(s.blocks_update());
+        assert_eq!(s.voice(), None);
+        assert_eq!(s.call_epoch(1), None);
+        assert!(!s.in_call(1) && !s.mic_on() && !s.voice_detail().connected);
+        s.report_voice_state(1, None, None, false, false);
+        assert!(!s.blocks_update(), "cancelled join");
+
+        s.report_call(1, Some((false, false)));
+        s.report_voice_state(2, None, None, true, true);
+        assert_eq!(s.voice(), Some(1), "pending B cannot take A's tray");
+        s.report_voice_state(1, None, None, true, false);
+        assert_eq!(s.voice(), None, "reconnecting");
+        s.navigated(2);
+        assert!(s.blocks_update(), "A remains busy behind the launcher");
+        s.navigated(1);
+        assert!(!s.blocks_update());
+        s.report_voice_state(2, None, None, true, true);
+        s.close("https://b.example");
+        assert!(!s.blocks_update(), "closed pages cannot hold the gate");
+    }
+
+    #[test]
+    fn leave_check_is_scoped_to_one_call_even_in_the_same_document() {
+        let mut s = Servers::default();
+        s.open(A);
+        s.report_call(1, Some((false, false)));
+        let first = s.call_epoch(1).unwrap();
+        s.report_call(1, Some((true, false)));
+        assert_eq!(s.call_epoch(1), Some(first), "mute does not cancel Leave");
+        s.report_call(1, None);
+        assert_eq!(s.call_epoch(1), None);
+        s.report_call(1, Some((false, false)));
+        assert_ne!(s.call_epoch(1), Some(first));
+        let state = Some(VoiceState::default());
+        s.report_voice_state(1, state.clone(), Some(&json!("a")), false, true);
+        let second = s.call_epoch(1).unwrap();
+        s.report_voice_state(1, state, Some(&json!("b")), false, true);
+        assert_ne!(s.call_epoch(1), Some(second));
+    }
+
+    #[test]
+    fn taskbar_counts_mentions_and_dms_even_on_hidden_servers_and_clears_with_them() {
+        let mut s = Servers::default();
+        s.open(A);
+        s.open(B);
+        s.report_unread(1, 0, 0, true);
+        assert!(s.has_unread());
+        assert_eq!(s.badge_count(), 0);
+        s.report_unread(1, 2, 1, false);
+        s.report_unread(2, 0, 3, true);
+        assert_eq!(s.badge_count(), 6);
+        s.navigated(2);
+        assert_eq!(s.badge_count(), 3);
+        s.report_unread(1, u32::MAX, u32::MAX, false);
+        assert_eq!(s.badge_count(), 2 * u64::from(u32::MAX));
+        s.close("https://a.example");
+        assert_eq!(s.badge_count(), 0);
+        assert!(!s.has_unread());
     }
 
     #[test]

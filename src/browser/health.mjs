@@ -1,5 +1,5 @@
 // Server health for owners (UX work package 12): Settings › Server ›
-// Overview & health. A self-contained view: mountHealth(root, options) draws
+// Overview. A self-contained view: mountHealth(root, options) draws
 // into any element and asks the host for `health.overview`; nothing here
 // knows about the settings dialog, so another shell can host it.
 //
@@ -11,6 +11,7 @@
 // initReachability() is the member side: in Noise for Windows only, a
 // `reachability` event (sent to that member alone) opens a prompt, and the
 // test runs only after the member accepts it.
+import { dateTime, settingInfo } from './dom.mjs';
 import { icon } from './icons.mjs';
 import { safeHref } from './chat.mjs';
 
@@ -275,7 +276,7 @@ export function clientQualityRows(samples, now) {
     add(m.game_buffer_ms, 'game audio buffer ', ' ms');
     add(m.game_lost, 'game audio packets lost since last report ', '');
     add(m.game_concealed_ms, 'game audio concealed since last report ', ' ms');
-    return [`${path} #${s.leg} · track ${s.track} · ${s.codec.toUpperCase()} · last report ${new Date(s.at_ms).toLocaleTimeString()}`, text.join(' · ')];
+    return [`${path} #${s.leg} · track ${s.track} · ${s.codec.toUpperCase()} · last report ${clock(s.at_ms)}`, text.join(' · ')];
   });
 }
 
@@ -386,11 +387,11 @@ function chart(video, now) {
   xLabels.append(h('span', { class: 'hl-now', style: 'left:100%', text: 'now' }));
 
   const rows = points.filter((p) => p.kbps != null).reverse();
-  const table = h('details', { class: 'hl-table', 'data-open-key': 'chart-table' },
+  const table = h('details', { class: 'hl-table', id: 'health-history', 'data-open-key': 'chart-table' },
     h('summary', { 'data-key': 'chart-table', text: 'Show as table' }),
     rows.length
       ? h('div', { class: 'hl-table-scroll', 'data-keep-scroll': 'history' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', { scope: 'col', text: '15 minutes from' }), h('th', { scope: 'col', text: 'Video payload out' }))),
+        h('thead', {}, h('tr', {}, h('th', { scope: 'col', text: '15 minutes from' }), h('th', { scope: 'col', text: 'Upload' }))),
         h('tbody', {}, ...rows.map((p) => h('tr', {}, h('td', { text: new Date(p.start_ms).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) }), h('td', { text: rateText(p.kbps) }))))))
       : h('p', { class: 'hl-note', text: 'No samples in the last 24 hours.' }));
 
@@ -431,7 +432,7 @@ function diagnostics(video, now, admission, live) {
   for (const sample of legs) {
     const peak = peaks.get(sample.leg + '/' + sample.track);
     transportRows.push([
-      'Viewer leg ' + sample.leg + ' · track ' + sample.track + ' · last sample ' + new Date(sample.at_ms).toLocaleTimeString(),
+      'Viewer leg ' + sample.leg + ' · track ' + sample.track + ' · last sample ' + clock(sample.at_ms),
       [sample.viewer_kbps != null ? rateText(sample.viewer_kbps) + ' estimate' : 'No estimate',
         sample.queue_ms + ' ms queue', peak != null && peak > sample.queue_ms && peak + ' ms recent peak',
         sample.discarded + ' shed', sample.write_failures + ' write failures',
@@ -445,14 +446,14 @@ function diagnostics(video, now, admission, live) {
     h('h5', { text: title }), h('dl', {}, ...values.map(([label, value]) =>
       h('div', {}, h('dt', { text: label }), h('dd', { text: value })))));
   return h('section', { class: 'hl-card hl-diagnostics' },
-    h('details', { 'data-open-key': 'diagnostics' },
+    h('details', { id: 'health-streams', 'data-open-key': 'diagnostics' },
       h('summary', { 'data-key': 'diagnostics', text: 'Stream diagnostics' }),
       h('div', { class: 'hl-readings' },
-        !available ? h('p', { text: 'Stream diagnostics are unavailable on this host.' }) : [
+        !available ? h('p', { text: 'Stream diagnostics are unavailable on this server.' }) : [
           h('p', { text: 'Active streams · ' + (live ?? '—') }),
           !recent && h('p', { text: 'No recent streams in the last 5 minutes.' }),
           clientRows.length ? readings('stream-clients', 'Client reports · last 5 minutes', clientRows)
-            : recent && h('p', { text: Array.isArray(video.client_samples) ? 'No client reports yet.' : 'Client reports are unavailable on this host.' }),
+            : recent && h('p', { text: Array.isArray(video.client_samples) ? 'No client reports yet.' : 'Client reports are unavailable on this server.' }),
           h('p', { class: 'hl-note', text: 'Reporting is optional. Members can turn it off.' }),
         ],
         transportRows.length > 0 && readings('stream-metrics', 'Stream transport', transportRows))));
@@ -601,21 +602,40 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
     sigs.delete('state');
     const now = d.now_ms;
     const minute = Math.floor(now / 60000);
-    part(view, 'head', JSON.stringify([d.summary, d.image_ref, d.version, d.deployment, minute, serverName(), ui.error]), () => header(d, now));
+    const issues = problems(d);
+    part(view, 'head', JSON.stringify([d.summary, issues.length, serverName(), ui.error, ui.error && ui.fetchedAt]), () => header(d, issues.length));
+    // The title, readings, update action and fixes survive closing Details.
+    // Keep the original IDs for search, and the details node across refreshes.
     part(view, 'kpis', JSON.stringify([d.presence, d.video.current_kbps, d.video.budget_kbps, d.video.budget_source, d.container]), () => kpis(d));
+    part(view, 'update', JSON.stringify([d.update, d.version, ui.updating, ui.updateError]), () => updateCard(d));
+    part(view, 'alerts', JSON.stringify(issues), () => h('div', { class: 'hl-card', role: 'status', hidden: !issues.length },
+      ...issues.map(([state, name, fix]) => h('div', { class: 'hl-chk' }, stateIcon(state),
+        h('span', { class: 'hl-chk-t' }, h('b', { text: name }), ' · ', fix)))));
     if (d.checkpoint?.worse?.length) {
       part(view, 'worse', JSON.stringify([d.checkpoint.worse, d.checkpoint.checks, d.checks]), () => worseBanner(d));
-      const worseEl = view.querySelector(':scope > [data-slot="worse"]');
-      const updateEl = view.querySelector(':scope > [data-slot="update"]');
-      if (worseEl && updateEl && worseEl.nextElementSibling !== updateEl) updateEl.before(worseEl);
+      const worse = view.querySelector(':scope > [data-slot="worse"]');
+      const alerts = view.querySelector(':scope > [data-slot="alerts"]');
+      if (worse.nextElementSibling !== alerts) alerts.before(worse);
     } else {
       view.querySelector(':scope > [data-slot="worse"]')?.remove();
       sigs.delete('worse');
     }
-    part(view, 'update', JSON.stringify([d.update, d.steps, d.recovery, d.checkpoint, d.version, d.checks, ui.updating, ui.saving, ui.updateError]), () => updateCard(d));
-    part(view, 'checks', JSON.stringify([d.checks, d.reachability, minute, ui.ask, ui.askStatus, ui.members]), () => checksCard(d, now));
-    let cols = view.querySelector(':scope > [data-slot="cols"]');
-    if (!cols) view.append(cols = h('div', { class: 'hl-cols', 'data-slot': 'cols' }));
+    let details = view.querySelector('#health-advanced');
+    if (!details) {
+      details = h('details', { id: 'health-advanced', class: 'settings-fold card' },
+        h('summary', { class: 'card-h' }, 'Details', icon('down', 16)));
+      view.append(details);
+    }
+    part(details, 'meta', JSON.stringify([d.image_ref, d.version, d.deployment, minute]), () =>
+      h('p', { class: 'hl-meta', id: 'health-version' }, [d.image_ref || `Noise ${d.version} · image unknown`, deploymentLabel(d.deployment), uptime(now - d.started_at_ms)].join(' · ')));
+    part(details, 'metrics-note', 'definitions', () =>
+      h('p', { class: 'hl-note' }, h('span', {},
+        h('span', { id: 'health-upload-meaning', text: 'Upload counts video data sent to each viewer. It excludes voice and packet overhead.' }), ' ',
+        h('span', { id: 'health-server-meaning', text: 'Server shows CPU and memory use for the Noise container.' }))));
+    part(details, 'steps', JSON.stringify([d.update, d.steps, d.recovery, d.checkpoint, d.version, d.image_ref, ui.saving]), () => updateSteps(d));
+    part(details, 'checks', JSON.stringify([d.checks, d.reachability, minute, ui.ask, ui.askStatus, ui.members]), () => checksCard(d, now));
+    let cols = details.querySelector(':scope > [data-slot="cols"]');
+    if (!cols) details.append(cols = h('div', { class: 'hl-cols', 'data-slot': 'cols' }));
     part(cols, 'chart', JSON.stringify([d.video.history, d.video.peak, d.video.budget_kbps, minute]), () => chart(d.video, now));
     part(cols, 'diagnostics', JSON.stringify([d.presence.live_streams, d.video.metrics, d.video.watch_samples, d.video.client_samples, d.database_admission, minute]),
       () => diagnostics(d.video, now, d.database_admission, d.presence.live_streams));
@@ -623,7 +643,7 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
     if (needsFocus) {
       needsFocus = false;
       const title = view.querySelector('#hl-title');
-      if (title && (!document.activeElement || !view.contains(document.activeElement))) title.focus({ preventScroll: true });
+      if (title && !document.activeElement?.closest('#server-identity, #settings-search') && !view.contains(document.activeElement)) title.focus({ preventScroll: true });
     }
     onDraw?.();
   }
@@ -633,7 +653,7 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
       forbidden: ['shield', 'Only the server owner sees server health', 'Ask the owner if something about this server looks wrong.'],
       locked: ['shield', 'Sign in again to see server health', 'This device’s session for the server was refused or locked. Nothing here is shown until you sign in again.'],
       offline: ['radio', 'You’re offline', 'Server health needs a connection to the server. It loads again when you’re back online.'],
-      unreachable: ['server', 'Can’t reach the server', 'The server did not answer. If it is restarting after an update, give it a minute; if it does not come back, use the recovery steps you copied.'],
+      unreachable: ['server', 'Can’t reach the server', 'The server didn’t answer. If it is restarting after an update, give it a minute; if it doesn’t come back, use the recovery steps you copied.'],
       null: ['pulse', 'Loading server health…', ''],
     };
     const [ic, title, body] = texts[kind] ?? texts.null;
@@ -642,22 +662,20 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
         ['offline', 'unreachable'].includes(kind) && h('button', { type: 'button', class: 'hl-btn', 'data-key': 'retry', text: 'Try again', onclick: () => refresh() })));
   }
 
-  function header(d, now) {
+  function header(d, issueCount) {
     const sum = d.summary;
-    const good = sum.state === 'ok' || sum.state === 'warn';
+    const good = !issueCount && (sum.state === 'ok' || sum.state === 'warn');
     const name = serverName() || 'This server';
     const stale = ui.error ? h('p', { class: 'hl-stale', role: 'status' }, icon('alert', 14),
       ui.error === 'offline' ? `You’re offline · showing what the server said at ${clock(ui.fetchedAt)}` : `Can’t reach the server · showing what it said at ${clock(ui.fetchedAt)}`) : null;
     return h('header', { class: 'hl-head' },
       h('h3', { class: 'hl-title', id: 'hl-title', tabindex: '-1' }, h('span', { class: 'hl-name', text: name }),
-        h('span', { class: 'hl-pill', 'data-tone': good ? 'ok' : 'warn' }, h('span', { class: 'hl-dot', 'aria-hidden': 'true' }), 'Running · ' + sum.text),
-        h('span', { class: 'hl-scope' }, icon('server', 12), 'Server')),
-      h('p', { class: 'hl-meta' }, [d.image_ref || `Noise ${d.version} · image unknown`, deploymentLabel(d.deployment), uptime(now - d.started_at_ms)].join(' · ')),
+        h('span', { class: 'hl-pill', 'data-tone': good ? 'ok' : 'warn' }, h('span', { class: 'hl-dot', 'aria-hidden': 'true' }), 'Running · ' + (issueCount && sum.state === 'ok' ? 'needs attention' : sum.text))),
       stale);
   }
 
-  function kpi(label, value, unit, sub) {
-    return h('div', { class: 'hl-kpi', role: 'group', 'aria-label': label },
+  function kpi(label, value, unit, sub, description) {
+    return h('div', { class: 'hl-kpi', role: 'group', 'aria-label': label, 'aria-describedby': description },
       h('small', { text: label }), h('b', {}, value, unit && h('span', { text: ' ' + unit })), h('span', { class: 'hl-kpi-sub' }, sub));
   }
   function kpis(d) {
@@ -680,13 +698,13 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
     }
     const cpu = c.cpu_percent;
     const container = c.source
-      ? kpi('Container', cpu == null ? '—' : nf(cpu, cpu < 10 ? 1 : 0), cpu == null ? '' : '% CPU',
-        c.memory_bytes == null ? 'RAM unknown' : bytes(c.memory_bytes) + ' RAM' + (c.memory_limit_bytes ? ' of ' + bytes(c.memory_limit_bytes) : ''))
-      : kpi('Container', 'Unknown', '', 'no cgroup on this host');
-    return h('div', { class: 'hl-kpis' },
+      ? kpi('Server', cpu == null ? '—' : nf(cpu, cpu < 10 ? 1 : 0), cpu == null ? '' : '% CPU',
+        c.memory_bytes == null ? 'RAM unknown' : bytes(c.memory_bytes) + ' RAM' + (c.memory_limit_bytes ? ' of ' + bytes(c.memory_limit_bytes) : ''), 'health-server-meaning')
+      : kpi('Server', 'Unknown', '', 'no cgroup on this host', 'health-server-meaning');
+    return h('div', { class: 'hl-kpis', id: 'health-metrics' },
       kpi('Online now', String(p.online), '/ ' + p.members, p.in_voice + ' in voice'),
       kpi('Live streams', String(p.live_streams), '', p.viewers + (p.viewers === 1 ? ' viewer' : ' viewers')),
-      kpi('Video payload out', num, unit, v.current_kbps == null ? 'measuring…' : budget),
+      kpi('Upload', num, unit, v.current_kbps == null ? 'measuring…' : budget, 'health-upload-meaning'),
       container);
   }
 
@@ -798,6 +816,55 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
 
   function updateCard(d) {
     const u = d.update;
+    const newer = u?.newer === true;
+    let pill;
+    let title;
+    let small;
+    let action;
+    if (ui.updating) {
+      [pill, title, small] = ['Updates', `You run Noise ${d.version}`, 'Checking the release feed…'];
+      action = h('button', { type: 'button', class: 'hl-btn', 'data-key': 'update', disabled: true, text: 'Checking…' });
+    } else if (!u) {
+      [pill, title, small] = ['Updates', `You run Noise ${d.version}`, 'Noise looks for updates only when you ask. The check contacts GitHub.'];
+      action = h('button', { type: 'button', class: 'hl-btn', 'data-key': 'update', 'data-action': 'check-update', text: 'Check for updates', onclick: checkUpdate });
+    } else if (u.error) {
+      [pill, title, small] = ['Updates', `You run Noise ${d.version}`, `Couldn’t check: ${u.error}.`];
+      action = h('button', { type: 'button', class: 'hl-btn', 'data-key': 'update', 'data-action': 'check-update', text: 'Try again', onclick: checkUpdate });
+    } else if (newer) {
+      [pill, title, small] = ['Update', `Noise ${u.latest} is available · you run ${d.version}`, 'Calls drop during the restart. Read the release notes first: they say whether the older version can read the newer data.'];
+      const notesUrl = safeHref(u.url);
+      action = notesUrl && h('a', { class: 'hl-btn', href: notesUrl, target: '_blank', rel: 'noopener noreferrer', 'data-key': 'notes', text: 'Release notes',
+        onclick: (e) => { if (bridge?.openExternal) { e.preventDefault(); bridge.openExternal(notesUrl); } } });
+    } else {
+      [pill, title, small] = ['Updates', `Noise ${d.version} is the latest release`, `Checked ${clock(u.checked_at_ms)}.`];
+      action = h('button', { type: 'button', class: 'hl-btn', 'data-key': 'update', 'data-action': 'check-update', text: 'Check again', onclick: checkUpdate });
+    }
+    const heading = h('h4', { id: 'hl-update-title', text: title });
+    const caption = h('div', { class: 'setting-name' }, heading);
+    const detail = h('small', { role: ui.updating ? 'status' : null, text: small });
+    if (!u && !ui.updating) {
+      detail.id = 'health-update-info';
+      const { button, expand } = settingInfo(heading, detail);
+      button.dataset.key = 'update-info';
+      button.setAttribute('aria-label', 'About server updates');
+      expand(ui.open.get('update-info') === true);
+      button.onclick = () => {
+        ui.open.set('update-info', detail.hidden);
+        expand(detail.hidden);
+      };
+      caption.append(button);
+    }
+    return h('section', { class: 'hl-card hl-update', 'aria-labelledby': 'hl-update-title' },
+      h('div', { class: 'hl-upd' },
+        h('span', { class: 'hl-pill', 'data-tone': newer ? 'warn' : 'plain', text: pill }),
+        h('div', { class: 'hl-upd-t' }, caption, detail,
+          ui.updateError && h('small', { class: 'hl-err', role: 'alert', text: ui.updateError })),
+        action));
+  }
+
+  function updateSteps(d) {
+    const u = d.update;
+    const newer = u?.newer === true;
     const steps = d.steps;
     const rec = d.recovery || {
       kind: 'restore',
@@ -813,29 +880,6 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
       copy_text: steps.recovery,
       copy_steps: steps.recovery_steps || [],
     };
-    const newer = u?.newer === true;
-    let pill;
-    let title;
-    let small;
-    let action;
-    if (ui.updating) {
-      [pill, title, small] = ['Updates', `You run Noise ${d.version}`, 'Checking the release feed…'];
-      action = h('button', { type: 'button', class: 'hl-btn', 'data-key': 'update', disabled: true, text: 'Checking…' });
-    } else if (!u) {
-      [pill, title, small] = ['Updates', `You run Noise ${d.version}`, 'Noise looks for updates only when you ask. The check contacts GitHub.'];
-      action = h('button', { type: 'button', class: 'hl-btn', 'data-key': 'update', 'data-action': 'check-update', text: 'Check for updates', onclick: checkUpdate });
-    } else if (u.error) {
-      [pill, title, small] = ['Updates', `You run Noise ${d.version}`, `Could not check: ${u.error}.`];
-      action = h('button', { type: 'button', class: 'hl-btn', 'data-key': 'update', 'data-action': 'check-update', text: 'Try again', onclick: checkUpdate });
-    } else if (newer) {
-      [pill, title, small] = ['Update', `Noise ${u.latest} is available · you run ${d.version}`, 'Calls drop during the restart. Read the release notes first: they say whether the older version can read the newer data.'];
-      const notesUrl = safeHref(u.url);
-      action = notesUrl && h('a', { class: 'hl-btn', href: notesUrl, target: '_blank', rel: 'noopener noreferrer', 'data-key': 'notes', text: 'Release notes',
-        onclick: (e) => { if (bridge?.openExternal) { e.preventDefault(); bridge.openExternal(notesUrl); } } });
-    } else {
-      [pill, title, small] = ['Updates', `Noise ${d.version} is the latest release`, `Checked ${clock(u.checked_at_ms)}.`];
-      action = h('button', { type: 'button', class: 'hl-btn', 'data-key': 'update', 'data-action': 'check-update', text: 'Check again', onclick: checkUpdate });
-    }
     const cp = d.checkpoint;
     const savedHere = cp && cp.version === d.version && !cp.refreshable;
     const checkpointLine = savedHere
@@ -878,23 +922,13 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
       ' Generic Docker steps: fill in the parts in <angle brackets>. Set ', h('code', { text: 'NOISE_DEPLOYMENT' }), ' (for example ',
       h('code', { text: 'compose:server:../host.env' }), ') for exact commands.') : null;
     const placeholder = steps.state_placeholder ? h('p', { class: 'hl-note', 'data-key': 'state-placeholder' }, icon('alert', 13),
-      h('span', {}, ' This server’s data folder is not a path inside a container: in the commands, replace ',
+      h('span', {}, ' This server’s data folder isn’t a path inside a container: in the commands, replace ',
         h('code', { text: '<the state directory in the container>' }), ' with the one the container uses, such as ', h('code', { text: '/data/identity' }), '.')) : null;
-    // The open steps scroll inside the card, so the reachability card
-    // below stays in view (focusable, so the keyboard scrolls it too).
-    // On phones, steps start collapsed so the update summary and primary
-    // actions stay in the first viewport above the 844 px fold.
-    const narrow = view.clientWidth ? view.clientWidth <= 520 : globalThis.matchMedia?.('(max-width: 650px)').matches;
-    const body = h('details', { class: 'hl-steps-wrap', 'data-open-key': 'steps', open: (newer && !narrow) || undefined },
+    // The status and recovery banner carry urgency. Expand the commands on request.
+    const body = h('details', { class: 'hl-steps-wrap', id: 'health-steps', 'data-open-key': 'steps' },
       h('summary', { 'data-key': 'steps-summary', text: 'Update and recovery steps' }),
       h('div', { class: 'hl-steps-body', 'data-key': 'steps-body', 'data-keep-scroll': 'steps', role: 'region', 'aria-label': 'Update and recovery steps', tabindex: '0' }, generic, placeholder, list));
-    return h('section', { class: 'hl-card hl-update', 'aria-labelledby': 'hl-update-title' },
-      h('div', { class: 'hl-upd' },
-        h('span', { class: 'hl-pill', 'data-tone': newer ? 'warn' : 'plain', text: pill }),
-        h('div', { class: 'hl-upd-t' }, h('h4', { id: 'hl-update-title', text: title }), h('small', { role: ui.updating ? 'status' : null, text: small }),
-          ui.updateError && h('small', { class: 'hl-err', role: 'alert', text: ui.updateError })),
-        action),
-      body);
+    return h('section', { class: 'hl-card' }, body);
   }
 
   // Ask a member's Windows app to test from outside (they accept a prompt).
@@ -907,7 +941,7 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
         ui.members = members.filter((m) => m.member_id !== me.member_id).map((m) => [m.member_id, m.display_name]);
       } catch (e) {
         if (denied(e)) return;
-        ui.askStatus = 'Could not load members: ' + e.message;
+        ui.askStatus = 'Couldn’t load members: ' + e.message;
       }
     }
     if (shut()) return;
@@ -924,10 +958,41 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
       ui.ask = false;
     } catch (err) {
       if (denied(err)) return;
-      ui.askStatus = err.message === 'conflict' ? 'That member already has a request waiting.' : 'Could not ask: ' + err.message;
+      ui.askStatus = err.message === 'conflict' ? 'That member already has a request waiting.' : 'Couldn’t ask: ' + err.message;
     }
     draw();
     refresh();
+  }
+
+  // Detailed readings include optional features and old tests. Only list
+  // current failures and actionable configuration notices in the overview.
+  function problems(d) {
+    const rows = [];
+    for (const c of d.checks) {
+      if (c.state !== 'failed' && (c.state !== 'warn' || c.id === 'gifs')) continue;
+      const endpoint = c.endpoint && c.endpoint !== '—' ? ' (' + c.endpoint + ')' : '';
+      let fix;
+      if (c.id === 'https' || c.id.startsWith('https:')) {
+        if (c.state === 'warn') fix = c.detail.includes('web client off')
+          ? 'Set NOISE_WEB_HTTPS_ADDR or NOISE_WEB_HTTP_ADDR.'
+          : 'Add an HTTPS address to NOISE_WEB_ORIGINS.';
+        else fix = /certificat|TLS/i.test(c.detail) ? 'Check the HTTPS certificate.' : 'Check the web listener and proxy.';
+      } else if (c.id === 'webrtc') {
+        fix = c.state === 'failed' ? 'Check UDP forwarding to the server.'
+          : c.detail.includes('NOISE_RTC_ADDR') ? 'Set NOISE_RTC_ADDR to enable calls.'
+          : c.detail.includes('private address') ? 'Use a public IP for NOISE_RTC_PUBLIC_ADDR.'
+          : 'Check DNS or set NOISE_RTC_PUBLIC_ADDR.';
+      } else if (c.id === 'native') fix = 'Check the app port and firewall.';
+      else if (c.id === 'forwarding') fix = 'If you use a proxy, check NOISE_WEB_TRUSTED_PROXIES.';
+      else fix = c.detail || 'Check Reachability in Details.';
+      rows.push([c.state, c.label + endpoint, fix]);
+    }
+    if (d.volume?.writable === false) rows.push(['failed', 'Data volume is read-only', 'Check write permissions on /data.']);
+    if (lowSpace(d.volume)) rows.push(['warn', 'Low disk space', 'Free space on the data volume.']);
+    if (d.storage?.warning) rows.push(['warn', 'History storage is nearly full', 'Review the storage limit.']);
+    if (d.video.budget_kbps && d.video.current_kbps > d.video.budget_kbps)
+      rows.push(['warn', 'Video is over budget', 'Lower stream quality or increase the video budget.']);
+    return rows;
   }
 
   function checksCard(d, now) {
@@ -943,10 +1008,10 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
         stateIcon(c.state),
         h('span', { class: 'hl-chk-t' }, c.label, h('small', { text: c.detail })),
         h('span', { class: 'hl-mono', title: c.endpoint, text: c.endpoint }),
-        h('span', { class: 'hl-mono', title: tested ? `tested by ${c.tested_by} at ${new Date(c.tested_at_ms).toLocaleString()}` : null, text: when }));
+        h('span', { class: 'hl-mono', title: tested ? `tested by ${c.tested_by} at ${dateTime(c.tested_at_ms)}` : null, text: when }));
     });
     const insideNote = last?.vantage === 'inside'
-      ? h('p', { class: 'hl-note hl-pad' }, icon('alert', 13), ' The last test ran inside your network, so it does not show whether people outside can connect.') : null;
+      ? h('p', { class: 'hl-note hl-pad' }, icon('alert', 13), ' The last test ran inside your network, so it doesn’t show whether people outside can connect.') : null;
     const open = (r.open || []).filter((q) => q.state !== 'reported' || now - (q.answered_at_ms ?? q.requested_at_ms) < 10 * 60000);
     const states = { pending: 'waiting for an answer in Noise for Windows', accepted: 'testing…', declined: 'declined', expired: 'no answer', reported: 'results in' };
     const requests = open.length ? h('ul', { class: 'hl-requests', 'aria-label': 'Test requests' },
@@ -964,13 +1029,16 @@ export function mountHealth(root, { store, me, signal, serverName = () => null, 
       h('div', { role: 'list', 'aria-label': 'Checks' }, ...rows));
   }
 
+  function lowSpace(v) {
+    return v?.free_bytes != null && v.total_bytes && v.free_bytes / v.total_bytes < 0.1;
+  }
   function backupCard(d, now) {
-    const v = d.volume;
-    const low = v.free_bytes != null && v.total_bytes && v.free_bytes / v.total_bytes < 0.1;
-    const volState = !v.writable ? 'failed' : low || d.storage.warning ? 'warn' : 'ok';
-    const detail = [bytes(v.data_bytes), v.writable ? 'writable' : 'not writable'];
+    const v = d.volume || {};
+    const low = lowSpace(v);
+    const volState = v.writable === false ? 'failed' : low || d.storage?.warning ? 'warn' : v.writable ? 'ok' : 'unknown';
+    const detail = [bytes(v.data_bytes), v.writable == null ? 'writability unknown' : v.writable ? 'writable' : 'not writable'];
     if (v.free_bytes != null) detail.push(`${bytes(v.free_bytes)} free of ${bytes(v.total_bytes)}`);
-    if (d.storage.warning) detail.push('history storage nearly full');
+    if (d.storage?.warning) detail.push('history storage nearly full');
     const how = h('div', { class: 'hl-how-body', id: 'hl-backup-how', hidden: !ui.backupHow },
       h('p', { text: 'Noise can’t see backups made outside its container, so it can’t tell when the last one ran. Back up the /data volume while the server is stopped, from ' + d.steps.run_from + ':' }),
       cmd(d.steps.stop, 'bk-stop'), cmd(d.steps.backup, 'bk-backup'),
@@ -1037,7 +1105,7 @@ export function initReachability({ store, signal, bridge = globalThis.__noiseDes
     const dialog = h('dialog', { class: 'reach-prompt', 'aria-labelledby': 'reach-title', 'data-request': String(r.request_id) },
       h('h2', { id: 'reach-title', text: `${r.requested_by} asked for a reachability test` }),
       h('p', { text: 'Noise for Windows will try to reach this server the way people outside its network do: the Windows app port, browser voice and video, and its HTTPS address. It contacts nothing else.' }),
-      h('p', { text: `${r.requested_by} sees the results with your name and the time. Your IP address is not stored. The request expires at ${clock(r.expires_at_ms)}.` }),
+      h('p', { text: `${r.requested_by} sees the results with your name and the time. Your IP address isn’t stored. The request expires at ${clock(r.expires_at_ms)}.` }),
       status, h('div', { class: 'reach-actions' }, later, run));
     document.body.append(dialog);
     const close = () => { dialog.close(); dialog.remove(); };
@@ -1087,7 +1155,7 @@ export function initReachability({ store, signal, bridge = globalThis.__noiseDes
           const ok = rows.filter((x) => x.ok).length;
           status.textContent = `Sent to ${r.requested_by}: ${ok} of ${rows.length} reachable.`;
         } catch (e) {
-          status.textContent = 'The test could not finish: ' + (e?.message || 'unknown error') + '.';
+          status.textContent = 'The test couldn’t finish: ' + (e?.message || 'unknown error') + '.';
         }
         later.textContent = 'Close';
         later.disabled = false;

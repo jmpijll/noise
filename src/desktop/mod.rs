@@ -7,21 +7,25 @@
 
 pub mod caption;
 mod caption_window;
+pub mod context_menu;
 pub mod ducking;
 pub mod host_state;
 mod frames;
 mod fullscreen;
 mod gateway;
 pub mod config;
+mod dialog;
 pub mod game_follow;
 pub mod hotkeys;
 pub mod icon;
 pub mod identity_backup;
 pub mod identity_signer;
+pub mod lifecycle;
 pub mod log;
 mod native_share;
 mod native_watch;
 mod notify;
+mod offline_shell;
 mod overlay;
 mod placement;
 mod session_store;
@@ -29,8 +33,13 @@ pub mod reachability;
 mod servers;
 mod share_sources;
 mod streaming;
+mod taskbar;
+pub mod text;
+pub mod tray;
+mod tray_devices;
 pub mod updater;
 mod watchdog;
+pub mod zoom;
 #[cfg(test)]
 mod webview_graphics;
 
@@ -61,7 +70,7 @@ use wry::{
 };
 
 use crate::desktop::{
-    config::{DesktopConfig, DesktopPrefs, normalize_server_url, set_launch_on_startup, webview_data_dir},
+    config::{DesktopConfig, DesktopPrefs, normalize_server_url, webview_data_dir},
     hotkeys::HotkeyEvent,
     icon::{TrayStatus, Voice, render_noise_icon_rgba},
 };
@@ -91,6 +100,8 @@ const BRIDGE_JS: &str = r#"(function () {
   if (window.__noiseDesktop) return;
   let nextId = 1;
   const docToken = Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+  let browserShare = { active: false };
+  const browserShareSending = () => !!browserShare.active && !(browserShare.canPause && browserShare.paused);
   const pending = new Map();
   function invoke(cmd, payload) {
     return new Promise((resolve, reject) => {
@@ -122,6 +133,9 @@ const BRIDGE_JS: &str = r#"(function () {
   window.__noiseDesktop = {
     platform: 'windows',
     gatewayRetry: true,
+    // W199 / N1b I9: starts false and is flipped to true by WebView2 only
+    // after `ContextMenuRequested` is actually registered on this WebView.
+    systemTextMenu: false,
     invoke,
     getState: () => invoke('getState'),
     nativeWatchCodecs: () => invoke('nativeWatchCodecs'),
@@ -130,6 +144,7 @@ const BRIDGE_JS: &str = r#"(function () {
     stopNativeWatch: (opts) => invoke('stopNativeWatch', opts),
     startNativeShare: (opts) => invoke('startNativeShare', opts),
     stopNativeShare: (opts) => invoke('stopNativeShare', opts),
+    resumeNativeShare: (opts) => gesture('resumeNativeShare', opts || {}, 'Resume sharing from a click'),
     openSharePicker: (opts) => gesture('openSharePicker', opts || {}),
     listShareSources: (pickerId) => invoke('listShareSources', { pickerId }),
     selectShareSource: (pickerId, id) => gesture('selectShareSource', { pickerId, id }),
@@ -141,8 +156,16 @@ const BRIDGE_JS: &str = r#"(function () {
     // selections when the named share (`keepShareId`) stays live.
     retireShares: (opts) => invoke('retireNativeShares', opts),
     setPrefs: (prefs) => invoke('setPrefs', prefs),
+    setStartAtLogin: enabled => gesture('setPrefs', { launchOnStartup: enabled }, 'Change Start at login from a click')
+      .then(prefs => prefs.launchOnStartup),
     // The page's sign-in for this server, kept across restarts (DPAPI).
-    saveSession: (session) => invoke('saveSession', { session: JSON.stringify(session || {}) }),
+    saveSession: (session) => invoke('saveSession', {
+      session: JSON.stringify(session || {}),
+      build: window.document?.querySelector('meta[name="noise-build"]')?.content,
+    }),
+    cacheOfflineClient: (build) => {
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'cacheOfflineClient', payload: { build } })); } catch {}
+    },
     loadSession: () => invoke('loadSession').then((s) => (s ? JSON.parse(s) : null)),
     clearSession: () => invoke('clearSession'),
     // Removes only the kept session, and only if its token is `token` (an
@@ -180,9 +203,24 @@ const BRIDGE_JS: &str = r#"(function () {
     reportVoiceState: (state) => {
       try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'reportVoiceState', payload: state || {} })); } catch {}
     },
-    reportBrowserShare: (active) => {
+    reportBrowserShare: (info) => {
       if (window !== window.top) return;
-      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'reportBrowserShare', payload: { active: !!active } })); } catch {}
+      const payload = info && typeof info === 'object'
+        ? { active: !!info.active, screen: info.screen === true, canPause: info.canPause === true, paused: info.paused === true }
+        : { active: !!info };
+      browserShare = payload;
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'reportBrowserShare', payload })); } catch {}
+    },
+    // WebView2 can evaluate this even while the latest IPC is still in flight.
+    __browserShareSending: browserShareSending,
+    // The original lock handler may have run while this script was queued.
+    __retryBrowserShare() {
+      if (window !== window.top) return;
+      if (!browserShareSending()) {
+        window.__noiseDesktop.reportBrowserShare(browserShare);
+        return;
+      }
+      window.dispatchEvent(new CustomEvent('noise-desktop-action', { detail: { action: 'stop-browser-share' } }));
     },
     // The app's push to talk ({ ptt: pressed }), mute or deafen key
     // ({ action: 'toggle-mute' | 'toggle-deafen' }) pressed in this page
@@ -213,6 +251,49 @@ const BRIDGE_JS: &str = r#"(function () {
       else entry.reject(new Error(typeof value === 'string' ? value : 'Desktop command failed'));
     },
   };
+  // A page can replace a live WebRTC track well before its next share
+  // report. Observe the actual picker in the top-level WebView, including
+  // older pages. A pick is a privacy hold only, never a new live share.
+  const devices = navigator.mediaDevices;
+  if (window === window.top && typeof devices?.getDisplayMedia === 'function') {
+    const pick = devices.getDisplayMedia;
+    let holds = 0;
+    function privacy(held) {
+      try { window.ipc.postMessage(JSON.stringify({ id: 0, cmd: 'browserCapturePrivacy', payload: { held } })); } catch {}
+    }
+    devices.getDisplayMedia = async function (...args) {
+      if (++holds === 1) privacy(true);
+      let held = true;
+      const release = () => {
+        if (!held) return;
+        held = false;
+        if (--holds === 0) privacy(false);
+      };
+      try {
+        // Preserve the original user activation. There is no await before pick.
+        const stream = await pick.apply(this, args);
+        const [track] = stream.getVideoTracks();
+        const kind = track?.getSettings?.().displaySurface;
+        if (!track || track.readyState === 'ended' || kind === 'window' || kind === 'browser') {
+          release();
+        } else {
+          // A monitor or unknown kind stays protected through replaceTrack
+          // and rollback. Programmatic stop does not fire the ended event.
+          track.addEventListener('ended', release, { once: true });
+          const stop = track.stop;
+          track.stop = function (...args) {
+            const result = stop.apply(this, args);
+            if (this === track) release();
+            return result;
+          };
+        }
+        return stream;
+      } catch (error) {
+        release();
+        throw error;
+      }
+    };
+  }
   // Local encrypted Noise ID backup/restore is strictly launcher-only.
   if (location.origin === 'http://noise.localhost' || location.origin === 'https://noise.localhost') {
     window.__noiseDesktop.backupNoiseId = (passphrase) => gesture('backupNoiseId', { passphrase }, 'Back up from a click');
@@ -238,6 +319,7 @@ const BRIDGE_JS: &str = r#"(function () {
 
 #[derive(Debug)]
 enum UserEvent {
+    TaskbarChanged,
     WatchReleased(u64),
     WatchUpdate { doc_gen: u64, token: u64, value: Value },
     /// A message from page `page` (`servers.rs`: an open server, or the
@@ -274,10 +356,32 @@ enum UserEvent {
         windows: Vec<game_follow::WindowInfo>,
         game_alive: bool,
     },
+    /// W170: catalogue-selected shared window was minimised or restored.
+    ShareMinimized { token: u64, minimized: bool },
+    /// OS power transition (`WM_POWERBROADCAST`: sleep/wake, Item 3 / A03).
+    PowerEvent(lifecycle::PowerEvent),
+    /// OS session lock/unlock (`WM_WTSSESSION_CHANGE`, Item 4 / B1 / W193).
+    SessionChange { locked: bool },
+    /// N1b I2: retry a failed `WTSRegisterSessionNotification` at 1s/5s/30s.
+    RetryWtsRegistration(usize),
+    CheckBrowserShares,
+    BrowserShareChecked { check: lifecycle::BrowserShareCheck, sending: bool },
+    /// N1b I8: 3 s reload fallback if a server stayed in voice after tray Leave call.
+    TrayLeaveCallCheck { page: u64, doc_gen: u64, call_epoch: u64 },
     Hotkey(HotkeyEvent),
     TrayShow,
+    WindowsUpdateAvailable { version: String, busy_at_check: bool },
+    SetupVerified {
+        /// Only a native reminder has no page to reply to.
+        request: Option<SetupRequest>,
+        verified: Option<Box<updater::install::Verified>>,
+        _guard: UpdateCheckGuard,
+    },
     TrayToggleMute,
+    TrayDevice(MenuId),
     TrayToggleDeafen,
+    TrayLeaveCall,
+    TrayResumeSharing,
     TrayStopSharing,
     TraySwitchServer,
     TrayExit,
@@ -294,6 +398,18 @@ enum UserEvent {
     FullScreenElement { page: u64, full: bool },
     /// Alt+Space in the page (first press, Noise in front).
     SystemMenu,
+    /// Ctrl+1..9 in the page (first press, Noise in front): switch to saved
+    /// server slot `0..=8` (C20).
+    SwitchServerSlot(usize),
+    /// Ctrl+`/`+`/`-`/`0` page zoom action (W198).
+    Zoom(zoom::ZoomAction),
+    /// WebView2 `ZoomFactorChanged` (e.g. from Ctrl+mouse wheel, W198).
+    ZoomFactorObserved { page: u64, factor: f64 },
+    /// A link in the visible foreground page targeting another saved server
+    /// (Item 10 / D05).
+    OpenSavedServerLink { page: u64, url: String },
+    /// A URL passed by a second launch of Noise (Item 10 / C19).
+    ExternalLaunchUrl(String),
     /// Fit the fullscreen window to its monitor again (after a move, resize
     /// or DPI change; queued so it runs after tao's own handling).
     RefitFullscreen,
@@ -315,7 +431,8 @@ enum UserEvent {
     /// A server page's main document finished loading (WebView2
     /// NavigationCompleted): its HTTP status (0 without one), IsSuccess and
     /// WebErrorStatus (`gateway::classify`).
-    MainDocumentLoaded { page: u64, status: u16, success: bool, web_error: i32 },
+    MainDocumentLoaded { page: u64, status: Option<u16>, success: bool, web_error: i32 },
+    SavedClient { page: u64, epoch: u64, plan: gateway::Plan, saved: Option<offline_shell::Saved> },
     /// The check that Noise started in `page`'s document `generation`
     /// (`gateway::APP_PROBE`).
     AppProbed { page: u64, generation: u64, started: Option<bool> },
@@ -326,7 +443,7 @@ enum UserEvent {
     WatchdogAnswered { page: u64, seq: u64 },
     /// Voice moved away from `page` (its document `doc_gen`) a while ago:
     /// it should have left its call by now.
-    LeaveVoiceCheck { page: u64, doc_gen: u64 },
+    LeaveVoiceCheck { page: u64, doc_gen: u64, call_epoch: u64 },
     /// The audio ducking worker acknowledged (or rejected) an in-flight
     /// `setPrefs({ duckPercent })` apply.
     PrefsDuckApplied {
@@ -347,8 +464,24 @@ struct IpcMessage {
     payload: Value,
 }
 
+fn uninstall_requested(args: &[String], cleanup: impl FnOnce()) -> bool {
+    if !args.iter().any(|arg| arg == notify::UNREGISTER_ARG) {
+        return false;
+    }
+    cleanup();
+    true
+}
+
 pub fn run() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let after_update = args.as_slice() == [updater::install::AFTER_UPDATE];
+    if after_update {
+        // Never start a desktop session with the installer's elevated token.
+        if updater::install::elevated() {
+            return;
+        }
+        args.clear();
+    }
     // A restart after a stalled WebView (F-04): the old instance may still be
     // shutting down and holding the single-instance lock.
     let relaunched = match args.iter().position(|a| a == "--relaunch-after") {
@@ -391,16 +524,26 @@ pub fn run() {
         return;
     }
 
-    if args.iter().any(|a| a == notify::UNREGISTER_ARG) {
+    if uninstall_requested(&args, || {
+        let _ = config::remove_startup_if_owned();
         let _ = notify::unregister_if_owned();
+    }) {
         return;
     }
+
+    // Parse any CLI server/invite URL before the single-instance lock so a
+    // second launch can hand it to the running window (C19).
+    let cli_url = args
+        .iter()
+        .filter(|a| *a != notify::TOAST_ACTIVATED_ARG && !a.eq_ignore_ascii_case("-Embedding"))
+        .find_map(|a| normalize_server_url(a))
+        .map(|(url, _)| url);
 
     // Opened before the lock and held by the running instance, so a show
     // request left by a later launch outlives that launch.
     let show_pending = ShowPending::open();
     let mut lock = acquire_single_instance();
-    if relaunched {
+    if relaunched || after_update {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while lock.is_none() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(250));
@@ -410,22 +553,29 @@ pub fn run() {
     let _instance_guard = match lock {
         Some(g) => g,
         None => {
-            focus_existing_window(show_pending.as_ref());
+            if !after_update {
+                focus_existing_window(show_pending.as_ref(), cli_url.as_deref());
+            }
             return;
         }
     };
 
     notify::init_process_identity();
+    cleanup_stale_pending_launch_files(&config::app_data_dir());
     updater::install::cleanup(&config::app_data_dir().join("updates"));
-    let mut config = DesktopConfig::load();
-    args.retain(|a| a != notify::TOAST_ACTIVATED_ARG && !a.eq_ignore_ascii_case("-Embedding"));
-    let cli_target = args.into_iter().find_map(|a| normalize_server_url(&a));
-    if let Some((url, name)) = cli_target {
-        config.upsert_server(url, Some(name));
-        if let Err(e) = config.save() {
-            log::line("config", &format!("could not save the server opened from the command line: {e}"));
-        }
-    }
+    let config = DesktopConfig::load();
+    let mut initial_prefill: Option<String> = None;
+    let initial_open: Option<String> = match cli_url.as_deref() {
+        Some(url) => match external_launch_plan(&config, url) {
+            ExternalLaunchPlan::OpenSaved { url } => Some(url),
+            ExternalLaunchPlan::PrefillLauncher { url } => {
+                initial_prefill = Some(url);
+                None
+            }
+            ExternalLaunchPlan::ShowOnly => config.last_server.clone(),
+        },
+        None => config.last_server.clone(),
+    };
 
     let shared_cfg = Arc::new(Mutex::new(config.clone()));
     let pending_capture = Mutex::new(None::<PendingCapture>);
@@ -465,7 +615,10 @@ pub fn run() {
 
     let rgba64 = render_noise_icon_rgba(64);
     let win_icon = WindowIcon::from_rgba(rgba64, 64, 64).ok();
+    let minimize_restart = after_update && updater::install::keep_game_in_front();
     let window = WindowBuilder::new()
+        .with_visible(!minimize_restart)
+        .with_focused(!minimize_restart)
         .with_title("Noise")
         .with_inner_size(LogicalSize::new(1240.0, 800.0))
         .with_min_inner_size(LogicalSize::new(820.0, 560.0))
@@ -473,7 +626,12 @@ pub fn run() {
         .build(&event_loop)
         .expect("failed to create Noise desktop window");
     // Where it was last time, if that is still on a monitor (F-15).
-    if let Some(saved) = config.window
+    if minimize_restart {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+        // SAFETY: this is our own newly created, still hidden window. Normal
+        // placement restoration would first make it visible and activate it.
+        unsafe { let _ = ShowWindow(native_hwnd(window.hwnd()), SW_SHOWMINNOACTIVE); }
+    } else if let Some(saved) = config.window
         && placement::restore(native_hwnd(window.hwnd()), &saved)
     {
         window.set_maximized(true);
@@ -483,7 +641,10 @@ pub fn run() {
     // a fullscreen window; key capture only accepts input while this window is
     // in the foreground.
     hotkeys::set_capture_window(window.hwnd());
-    install_window_hook(window.hwnd(), proxy.clone());
+    let mut wts_registered = install_window_hook(window.hwnd(), proxy.clone());
+    if !wts_registered {
+        schedule_wts_retry(0, proxy.clone());
+    }
     // A launch that gave up waiting for this window left a show request.
     if show_pending.as_ref().is_some_and(ShowPending::take) {
         let _ = proxy.send_event(UserEvent::TrayShow);
@@ -495,21 +656,28 @@ pub fn run() {
     // buttons and a top resize strip above the WebView.
     window.set_undecorated_shadow(true);
 
-    // System tray menu & icon
+    // System tray menu & icon (Items 11, 26, N06, N15, N16, W164–W166, W172)
     let tray_menu = Menu::new();
-    let item_show = MenuItem::new("Show Noise", true, None);
+    let item_status = MenuItem::new("Not in a call", false, None);
     let item_mute = MenuItem::new("", true, None);
     let item_deafen = MenuItem::new("", true, None);
+    let item_leave = MenuItem::new("Leave call", false, None);
+    let item_resume = MenuItem::new("Resume sharing", false, None);
     let item_stop_share = MenuItem::new("Not sharing", false, None);
-    let item_switch = MenuItem::new("Switch Server…", true, None);
-    let item_exit = MenuItem::new("Exit Noise", true, None);
+    let item_switch = MenuItem::new("Switch server…", true, None);
+    let item_show = MenuItem::new("Open Noise", true, None);
+    let item_exit = MenuItem::new("Quit Noise", true, None);
     let _ = tray_menu.append_items(&[
-        &item_show,
+        &item_status,
         &PredefinedMenuItem::separator(),
         &item_mute,
         &item_deafen,
+        &item_leave,
+        &PredefinedMenuItem::separator(),
         &item_stop_share,
+        &PredefinedMenuItem::separator(),
         &item_switch,
+        &item_show,
         &PredefinedMenuItem::separator(),
         &item_exit,
     ]);
@@ -517,13 +685,25 @@ pub fn run() {
     let id_show: MenuId = item_show.id().clone();
     let id_mute: MenuId = item_mute.id().clone();
     let id_deafen: MenuId = item_deafen.id().clone();
+    let id_leave: MenuId = item_leave.id().clone();
+    let id_resume: MenuId = item_resume.id().clone();
     let id_stop_share: MenuId = item_stop_share.id().clone();
     let id_switch: MenuId = item_switch.id().clone();
     let id_exit: MenuId = item_exit.id().clone();
     TRAY_ITEMS.with(|t| {
-        *t.borrow_mut() = Some((item_mute.clone(), item_deafen.clone(), item_stop_share.clone()))
+        *t.borrow_mut() = Some(TrayHandles {
+            menu: tray_menu.clone(),
+            status: item_status.clone(),
+            mute: item_mute.clone(),
+            deafen: item_deafen.clone(),
+            leave: item_leave.clone(),
+            devices: None,
+            resume: item_resume.clone(),
+            resume_inserted: false,
+            stop_share: item_stop_share.clone(),
+        });
     });
-    refresh_tray(&config.prefs, None);
+    refresh_tray(&config.prefs, Some(servers::VoiceState::default()), Some(None));
 
     let rgba32 = render_noise_icon_rgba(32);
     let tray_icon = TrayIconImage::from_rgba(rgba32, 32, 32)
@@ -545,12 +725,18 @@ pub fn run() {
                 let _ = proxy_menu.send_event(UserEvent::TrayToggleMute);
             } else if ev.id == id_deafen {
                 let _ = proxy_menu.send_event(UserEvent::TrayToggleDeafen);
+            } else if ev.id == id_leave {
+                let _ = proxy_menu.send_event(UserEvent::TrayLeaveCall);
+            } else if ev.id == id_resume {
+                let _ = proxy_menu.send_event(UserEvent::TrayResumeSharing);
             } else if ev.id == id_stop_share {
                 let _ = proxy_menu.send_event(UserEvent::TrayStopSharing);
             } else if ev.id == id_switch {
                 let _ = proxy_menu.send_event(UserEvent::TraySwitchServer);
             } else if ev.id == id_exit {
                 let _ = proxy_menu.send_event(UserEvent::TrayExit);
+            } else {
+                let _ = proxy_menu.send_event(UserEvent::TrayDevice(ev.id));
             }
         })));
     }
@@ -595,20 +781,28 @@ pub fn run() {
         streaming.ancestor(),
         browser_args(adapter),
     );
-    let first = match config.last_server.as_deref() {
+    pages.launcher_prefill = initial_prefill;
+    let first = match initial_open.as_deref() {
         Some(url) => pages.servers.open(url),
         None => pages.servers.show(servers::LAUNCHER),
     };
     pages.apply(first, &window, &mut chrome, &mut streaming, &proxy);
     pages.retarget(&mut streaming, &proxy);
+    update_window_title(&window, &pages, &shared_cfg);
     let mut ducking = ducking::win::DuckingController::start(config.prefs.duck_percent, pages.excluded_roots());
     let mut prefs_queue = PrefsQueue::default();
     // `getState` calls waiting for the encoder probe.
     let mut caps_waiting: Vec<CapsWait> = Vec::new();
     let mut recovery = Recovery { restarts };
+    let mut update_reminder = updater::install::Reminder::default();
+    let mut lifecycle_tracker = lifecycle::LifecycleTracker::default();
+    let mut browser_share_guard = lifecycle::BrowserShareGuard::default();
+    let mut badge = taskbar::Badge::default();
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = pages.overlay.pump().map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+        browser_share_guard.queue_due(std::time::Instant::now(), || {
+            proxy.send_event(UserEvent::CheckBrowserShares).is_ok()
+        });
         // Pages to open, show or close, or a page's voice or unread counts
         // changed: settled after the event.
         let mut steps: Option<Vec<servers::Step>> = None;
@@ -625,9 +819,15 @@ pub fn run() {
                     window.set_visible(false);
                     hide_if_still_visible(&window);
                     drive(&window, &mut chrome, host_state::Event::Hidden);
-                    if !shared_cfg.lock().unwrap().tray_notice_shown {
-                        let status = tray_status(&pages.servers, streaming.active_share_title());
-                        let notice = tray_notice(status);
+                    let voice_detail = pages.servers.voice_detail();
+                    let share_info = active_tray_share(&pages.servers, &streaming);
+                    let in_call = voice_detail.connected;
+                    let show_notice = {
+                        let cfg = shared_cfg.lock().unwrap();
+                        should_show_tray_notice(in_call, cfg.tray_notice_shown, cfg.call_tray_notice_shown)
+                    };
+                    if show_notice {
+                        let notice = tray::close_notice(&voice_detail, share_info);
                         // Clicking this notice restores Noise without changing conversations,
                         // and never clobbers pending DM/invite notification targets.
                         let delivery = notify::show(
@@ -642,6 +842,9 @@ pub fn run() {
                         if delivery.delivered() {
                             let mut cfg = shared_cfg.lock().unwrap();
                             cfg.tray_notice_shown = true;
+                            if in_call {
+                                cfg.call_tray_notice_shown = true;
+                            }
                             if let Err(e) = cfg.save() {
                                 log::line("config", &format!("could not save the tray notice setting: {e}"));
                             }
@@ -656,11 +859,20 @@ pub fn run() {
             // are placed again, a fullscreen window refits to its (possibly
             // new) monitor after tao is done.
             Event::WindowEvent {
-                event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. },
+                event: WindowEvent::Resized(_),
                 ..
             } => {
                 pages.fit(&window);
                 geometry_changed(&window, &mut chrome, &proxy);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::ScaleFactorChanged { .. },
+                ..
+            } => {
+                pages.fit(&window);
+                geometry_changed(&window, &mut chrome, &proxy);
+                let zoom_percent = shared_cfg.lock().unwrap().zoom_percent;
+                notify_pages_zoom(&pages, zoom_percent, window.scale_factor());
             }
             Event::WindowEvent {
                 event: WindowEvent::Moved(_),
@@ -686,10 +898,12 @@ pub fn run() {
                 // pending calls, key captures and native shares are retired,
                 // and its call is gone.
                 UserEvent::NavigationStarted(page) => {
+                    browser_share_guard.clear_page(page);
                     let Some(view) = pages.views.get_mut(&page) else { return };
                     view.watchdog.navigation_started(std::time::Instant::now());
                     view.load.navigation_started();
                     view.custom = false;
+                    view.zoom_aware = false;
                     let old_doc = view.doc_gen;
                     // A reload of this page still waiting is not needed
                     // after its navigation; other pages' reloads stay.
@@ -712,9 +926,16 @@ pub fn run() {
                         view.watchdog.navigation_finished();
                         dispatch_window_event(&view.webview, "noise-desktop-chrome", &json!({}));
                     }
+                    if page == servers::LAUNCHER
+                        && let Some(url) = pages.launcher_prefill.take()
+                        && let Some(view) = pages.views.get(&page)
+                    {
+                        dispatch_window_event(&view.webview, "noise-desktop-prefill", &json!({ "url": url }));
+                    }
                     ducking.set_excluded_roots(pages.excluded_roots());
                 }
                 UserEvent::WebViewProcessFailed { page, kind } => {
+                    browser_share_guard.clear_page(page);
                     apply_webview_process_failed(kind, || {
                         if let Some(doc) = pages.views.get(&page).map(|v| v.doc_gen) {
                             cancel_capture(&pending_capture, &pages, Some(doc));
@@ -768,12 +989,30 @@ pub fn run() {
                 // bounded retries, apart from the watchdog's.
                 UserEvent::MainDocumentLoaded { page, status, success, web_error } => {
                     let Some(view) = pages.views.get_mut(&page) else { return };
-                    let plan = view.load.completed(gateway::classify(status, success, web_error));
+                    let plan = view.load.finished(status, success, web_error);
                     steps = Some(pages.load_plan(page, plan, &proxy));
                 }
                 UserEvent::AppProbed { page, generation, started } => {
                     let Some(view) = pages.views.get_mut(&page) else { return };
                     let plan = view.load.probed(generation, started, std::time::Instant::now());
+                    steps = Some(pages.load_plan(page, plan, &proxy));
+                }
+                UserEvent::SavedClient { page, epoch, plan, saved } => {
+                    let Some(view) = pages.views.get(&page) else { return };
+                    if really_exit || view.nav_epoch.load(Ordering::SeqCst) != epoch || view.load.retrying() {
+                        return;
+                    }
+                    if let Some(saved) = saved
+                        && shared_cfg.lock().unwrap().is_saved_server_origin(&view.url)
+                        && view.offline.arm(saved)
+                    {
+                        if view.retry_document() {
+                            return;
+                        }
+                        view.offline.cancel();
+                    }
+                    // No complete matching build. Keep the original Retry
+                    // and launcher behaviour for this server alone.
                     steps = Some(pages.load_plan(page, plan, &proxy));
                 }
                 UserEvent::GatewayRetry { page, generation } => {
@@ -829,6 +1068,7 @@ pub fn run() {
                 } => {
                     let outcomes = {
                         let mut cfg = shared_cfg.lock().unwrap();
+                        let save = config::save_prefs(cfg.prefs.launch_on_startup);
                         prefs_queue.finish_duck_apply(
                             id,
                             req_doc_gen,
@@ -836,7 +1076,7 @@ pub fn run() {
                             &mut cfg,
                             &hotkeys::keyboard_hook(),
                             ducking.is_available(),
-                            DesktopConfig::save,
+                            save,
                             |req_id, next_doc_gen, pct| {
                                 let proxy_ack = proxy.clone();
                                 ducking.set_duck_percent_async(pct, move |res| {
@@ -871,11 +1111,89 @@ pub fn run() {
                         let _ = fullscreen::reassert(native_hwnd(window.hwnd()));
                     }
                 }
+                UserEvent::TaskbarChanged => {
+                    badge = taskbar::Badge::default();
+                    badge.update(native_hwnd(window.hwnd()), pages.servers.badge_count());
+                }
                 UserEvent::DisplayChanged => {
                     pages.fit(&window);
                     geometry_changed(&window, &mut chrome, &proxy);
                 }
                 UserEvent::SystemMenu => open_system_menu(&window),
+                UserEvent::SwitchServerSlot(slot) => {
+                    if pending_capture.lock().unwrap().is_none()
+                        && let Some(url) = shared_cfg.lock().unwrap().servers.get(slot).map(|s| s.url.clone())
+                    {
+                        pages.return_to = None;
+                        steps = Some(pages.servers.open(&url));
+                    }
+                }
+                UserEvent::Zoom(action) => {
+                    if pending_capture.lock().unwrap().is_none() {
+                        let current = shared_cfg.lock().unwrap().zoom_percent;
+                        let next = zoom::step(current, action);
+                        apply_zoom_percent(next, &window, &pages, &shared_cfg, None);
+                    }
+                }
+                UserEvent::ZoomFactorObserved { page, factor } => {
+                    let clamped = zoom::from_factor(factor);
+                    let clamped_factor = zoom::to_factor(clamped);
+                    let needs_clamp = !factor.is_finite() || (factor - clamped_factor).abs() > 0.005;
+                    let saved = shared_cfg.lock().unwrap().zoom_percent;
+                    if clamped != saved {
+                        apply_zoom_percent(
+                            clamped,
+                            &window,
+                            &pages,
+                            &shared_cfg,
+                            (!needs_clamp).then_some(page),
+                        );
+                    } else if needs_clamp
+                        && let Some(view) = pages.views.get(&page)
+                    {
+                        let _ = view.webview.zoom(clamped_factor);
+                    }
+                }
+                UserEvent::OpenSavedServerLink { page, url } => {
+                    if pages.servers.shown() == page && is_foreground_window(&window) {
+                        let verified = {
+                            let cfg = shared_cfg.lock().unwrap();
+                            saved_server_client_url(&cfg, &url)
+                        };
+                        if let Some(target_url) = verified {
+                            pages.return_to = None;
+                            steps = Some(pages.servers.open(&target_url));
+                        }
+                    }
+                }
+                UserEvent::ExternalLaunchUrl(raw) => {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    drive(&window, &mut chrome, host_state::Event::Shown);
+                    reassert_fullscreen(&window, &chrome);
+                    bring_to_front(&window);
+                    let plan = {
+                        let cfg = shared_cfg.lock().unwrap();
+                        external_launch_plan(&cfg, &raw)
+                    };
+                    match plan {
+                        ExternalLaunchPlan::OpenSaved { url } => {
+                            pages.return_to = None;
+                            steps = Some(pages.servers.open(&url));
+                        }
+                        ExternalLaunchPlan::PrefillLauncher { url } => {
+                            pages.return_to = None;
+                            cancel_capture(&pending_capture, &pages, None);
+                            if let Some(view) = pages.views.get(&servers::LAUNCHER) {
+                                dispatch_window_event(&view.webview, "noise-desktop-prefill", &json!({ "url": url }));
+                            } else {
+                                pages.launcher_prefill = Some(url);
+                            }
+                            steps = Some(pages.servers.show(servers::LAUNCHER));
+                        }
+                        ExternalLaunchPlan::ShowOnly => {}
+                    }
+                }
                 // Shown first, then the state machine (a deferred fullscreen
                 // enter or exit must not run on a hidden or minimised window).
                 UserEvent::TrayShow => {
@@ -891,27 +1209,72 @@ pub fn run() {
                     drive(&window, &mut chrome, host_state::Event::Shown);
                     reassert_fullscreen(&window, &chrome);
                     bring_to_front(&window);
-                    // The server that sent this specific notification is shown,
-                    // on the conversation it named (F-10).
-                    if let Some(notify::Target { origin, channel }) = target
-                        && let Some(page) = pages.servers.by_origin(&origin)
-                    {
-                        let show = pages.servers.show(page);
-                        settle(&mut pages, show, &window, &mut chrome, &mut streaming, &ducking, tray_icon.as_ref(), &shared_cfg, &proxy);
-                        if let Some(view) = pages.views.get(&page) {
-                            dispatch_window_event_for_origin(
-                                &view.webview,
-                                &origin,
-                                "noise-desktop-notification",
-                                &json!({ "channelId": channel }),
-                            );
+                    // Item 21 (C32): route open servers directly, open closed
+                    // saved servers on the notified channel, and only raise the
+                    // window for unknown or removed servers.
+                    let plan = {
+                        let cfg = shared_cfg.lock().unwrap();
+                        notification_click_plan(&pages.servers, &cfg, target)
+                    };
+                    match plan {
+                        NotificationClickPlan::ShowOpen { page, origin, channel } => {
+                            let show = pages.servers.show(page);
+                            settle(&mut pages, show, &window, &mut chrome, &mut streaming, &ducking, tray_icon.as_ref(), &shared_cfg, &proxy);
+                            if let Some(view) = pages.views.get(&page) {
+                                dispatch_window_event_for_origin(
+                                    &view.webview,
+                                    &origin,
+                                    "noise-desktop-notification",
+                                    &json!({ "channelId": channel }),
+                                );
+                            }
+                        }
+                        NotificationClickPlan::OpenSaved { url } => {
+                            pages.return_to = None;
+                            let open = pages.servers.open(&url);
+                            settle(&mut pages, open, &window, &mut chrome, &mut streaming, &ducking, tray_icon.as_ref(), &shared_cfg, &proxy);
+                        }
+                        NotificationClickPlan::ReviewUpdate { version } => {
+                            let busy = pages.servers.blocks_update() || streaming.blocks_update();
+                            let result = try_begin_update_check()
+                                .ok_or("An update check is already running.")
+                                .and_then(|guard| review_update_reminder(
+                                    &version, busy, updater::install::elevated(),
+                                    |v| confirm_windows_update(native_hwnd(window.hwnd()), v),
+                                    || verify_setup(&proxy, guard, version.clone(), None),
+                                ));
+                            if let Err(message) = result {
+                                update_notice(tray_icon.as_ref().map(|t| t.window_handle() as isize), message);
+                            }
+                        }
+                        NotificationClickPlan::RaiseOnly => {}
+                    }
+                }
+                UserEvent::TrayDevice(id) => {
+                    if let Some((page, detail)) = tray_devices::action(&pages, &id) {
+                        if detail["action"] == "open-audio-settings" {
+                            window.set_visible(true);
+                            window.set_minimized(false);
+                            drive(&window, &mut chrome, host_state::Event::Shown);
+                            reassert_fullscreen(&window, &chrome);
+                            bring_to_front(&window);
+                            let show = pages.servers.show(page);
+                            settle(&mut pages, show, &window, &mut chrome, &mut streaming, &ducking, tray_icon.as_ref(), &shared_cfg, &proxy);
+                        }
+                        if let Some(view) = pages.views.get(&page)
+                            && let Some(server) = pages.servers.get(page)
+                        {
+                            dispatch_window_event_for_origin(&view.webview, &server.origin, "noise-desktop-tray", &detail);
                         }
                     }
                 }
                 // The tray and the global keys act on the server in voice
                 // (or else the shown one).
                 UserEvent::TrayToggleMute => {
-                    if let Some(view) = pages.target_view() {
+                    let v = pages.servers.voice_detail();
+                    if !(v.connected && (v.server_muted || v.deafened))
+                        && let Some(view) = pages.target_view()
+                    {
                         dispatch_window_event(&view.webview, "noise-desktop-action", &json!({ "action": "toggle-mute" }));
                     }
                 }
@@ -919,6 +1282,58 @@ pub fn run() {
                     if let Some(view) = pages.target_view() {
                         dispatch_window_event(&view.webview, "noise-desktop-action", &json!({ "action": "toggle-deafen" }));
                     }
+                }
+                UserEvent::TrayLeaveCall => {
+                    if let Some(id) = pages.servers.voice()
+                        && let Some(view) = pages.views.get(&id)
+                        && let Some(call_epoch) = pages.servers.call_epoch(id)
+                    {
+                        // N1b I8: use the existing `leave-voice` action that both
+                        // old and new pages handle, with a 3 s reload fallback.
+                        dispatch_window_event(
+                            &view.webview,
+                            "noise-desktop-action",
+                            &json!({ "action": "leave-voice" }),
+                        );
+                        let (proxy_leave, doc_gen) = (proxy.clone(), view.doc_gen);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            let _ = proxy_leave.send_event(UserEvent::TrayLeaveCallCheck {
+                                page: id,
+                                doc_gen,
+                                call_epoch,
+                            });
+                        });
+                    }
+                }
+                UserEvent::TrayLeaveCallCheck { page, doc_gen, call_epoch } => {
+                    if let Some(view) = pages.views.get(&page)
+                        && view.doc_gen == doc_gen
+                        && pages.servers.call_epoch(page) == Some(call_epoch)
+                    {
+                        log::line("servers", "a server stayed in its call after tray Leave call; reloading it");
+                        let _ = view.webview.reload();
+                    }
+                }
+                UserEvent::TrayResumeSharing => {
+                    // N1b I2: query real Windows session lock state before resuming.
+                    reconcile_session_state(
+                        &mut lifecycle_tracker,
+                        &mut browser_share_guard,
+                        &pending_capture,
+                        &pages,
+                        &mut streaming,
+                        &shared_cfg,
+                        tray_icon.as_ref(),
+                        &proxy,
+                    );
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        let _ = streaming.resume_active_tray(&ctx);
+                    }
+                    let prefs = shared_cfg.lock().unwrap().prefs.clone();
+                    let share_info = active_tray_share(&pages.servers, &streaming);
+                    refresh_tray(&prefs, Some(pages.servers.voice_detail()), Some(share_info));
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, share_info);
                 }
                 UserEvent::TrayStopSharing => {
                     if streaming.active_share_title().is_none() {
@@ -928,7 +1343,10 @@ pub fn run() {
                     } else if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.stop_active(&ctx);
                     }
-                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
+                    let prefs = shared_cfg.lock().unwrap().prefs.clone();
+                    let share_info = active_tray_share(&pages.servers, &streaming);
+                    refresh_tray(&prefs, Some(pages.servers.voice_detail()), Some(share_info));
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, share_info);
                 }
                 // The launcher, as Add server: every open server stays.
                 UserEvent::TraySwitchServer => {
@@ -1001,6 +1419,40 @@ pub fn run() {
                         }
                     }
                 },
+                UserEvent::WindowsUpdateAvailable { version, busy_at_check } => {
+                    update_reminder.offer(version, busy_at_check || pages.servers.blocks_update() || streaming.blocks_update());
+                }
+                UserEvent::SetupVerified { request, verified, _guard } => {
+                    let reply = if let Some(request) = request {
+                        let Some(view) = pages.views.get(&request.page).filter(|v| v.doc_gen == request.doc_gen) else {
+                            return;
+                        };
+                        Some((request, view))
+                    } else {
+                        None
+                    };
+                    let foreground = is_foreground_window(&window)
+                        && reply.as_ref().is_none_or(|(r, _)| pages.servers.shown() == r.page);
+                    let busy = pages.servers.blocks_update() || streaming.blocks_update();
+                    let ok = foreground && verified.is_some_and(|setup| setup.launch(busy).is_ok());
+                    let failure = if busy {
+                        "Finish your call or share before updating."
+                    } else if !foreground {
+                        "Return to this Noise window and try the update again."
+                    } else {
+                        "Couldn’t verify or start Setup. Try again."
+                    };
+                    if let Some((request, view)) = reply {
+                        let value = if ok { json!(true) } else { json!(failure) };
+                        resolve_ipc_doc(&view.webview, request.id, Some(&request.doc_token), ok, &value);
+                    } else if !ok {
+                        update_notice(tray_icon.as_ref().map(|t| t.window_handle() as isize), failure);
+                    }
+                    if ok {
+                        let _ = proxy.send_event(UserEvent::TrayExit);
+                    }
+                }
+
                 // Replies go to the document that asked, if it is still there.
                 UserEvent::IpcReply {
                     id,
@@ -1028,25 +1480,37 @@ pub fn run() {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.helper_line(&ctx, token, line);
                     }
-                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
+                    let prefs = shared_cfg.lock().unwrap().prefs.clone();
+                    let share_info = active_tray_share(&pages.servers, &streaming);
+                    refresh_tray(&prefs, Some(pages.servers.voice_detail()), Some(share_info));
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, share_info);
                 }
                 UserEvent::ShareHelperExit(token) => {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.helper_exit(&ctx, token);
                     }
-                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
+                    let prefs = shared_cfg.lock().unwrap().prefs.clone();
+                    let share_info = active_tray_share(&pages.servers, &streaming);
+                    refresh_tray(&prefs, Some(pages.servers.voice_detail()), Some(share_info));
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, share_info);
                 }
                 UserEvent::ShareHelperWriteFailed(token) => {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.helper_write_failed(&ctx, token);
                     }
-                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
+                    let prefs = shared_cfg.lock().unwrap().prefs.clone();
+                    let share_info = active_tray_share(&pages.servers, &streaming);
+                    refresh_tray(&prefs, Some(pages.servers.voice_detail()), Some(share_info));
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, share_info);
                 }
                 UserEvent::ShareWrite { token, update, outcome } => {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.write_done(&ctx, token, update, outcome);
                     }
-                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, streaming.active_share_title());
+                    let prefs = shared_cfg.lock().unwrap().prefs.clone();
+                    let share_info = active_tray_share(&pages.servers, &streaming);
+                    refresh_tray(&prefs, Some(pages.servers.voice_detail()), Some(share_info));
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, share_info);
                 }
                 UserEvent::ShareSources { doc, sources } => {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
@@ -1066,6 +1530,81 @@ pub fn run() {
                 UserEvent::ShareFollowScanned { token, windows, game_alive } => {
                     if let Some(ctx) = pages.share_ctx(&proxy) {
                         streaming.follow_scanned(&ctx, token, windows, game_alive);
+                    }
+                }
+                UserEvent::ShareMinimized { token, minimized } => {
+                    if let Some(ctx) = pages.share_ctx(&proxy) {
+                        streaming.on_minimized(&ctx, token, minimized);
+                    }
+                    let prefs = shared_cfg.lock().unwrap().prefs.clone();
+                    let share_info = active_tray_share(&pages.servers, &streaming);
+                    refresh_tray(&prefs, Some(pages.servers.voice_detail()), Some(share_info));
+                    refresh_tray_status(tray_icon.as_ref(), &pages.servers, share_info);
+                }
+                UserEvent::CheckBrowserShares => pump_browser_share_guard(&mut browser_share_guard, &pages, &proxy),
+                UserEvent::BrowserShareChecked { check, sending } => {
+                    browser_share_guard.renderer_answer(check, sending, std::time::Instant::now());
+                }
+                UserEvent::PowerEvent(power) => {
+                    for ev in lifecycle_tracker.on_power(power) {
+                        handle_lifecycle_event(
+                            ev,
+                            lifecycle_tracker.is_blocked(),
+                            &mut browser_share_guard,
+                            &pending_capture,
+                            &pages,
+                            &mut streaming,
+                            &shared_cfg,
+                            tray_icon.as_ref(),
+                            &proxy,
+                        );
+                        if ev == lifecycle::LifecycleEvent::Wake {
+                            // N1b I2: reconcile real Windows session lock state on wake.
+                            reconcile_session_state(
+                                &mut lifecycle_tracker,
+                                &mut browser_share_guard,
+                                &pending_capture,
+                                &pages,
+                                &mut streaming,
+                                &shared_cfg,
+                                tray_icon.as_ref(),
+                                &proxy,
+                            );
+                        }
+                    }
+                }
+                UserEvent::SessionChange { locked } => {
+                    if let Some(ev) = lifecycle_tracker.on_session(locked) {
+                        handle_lifecycle_event(
+                            ev,
+                            lifecycle_tracker.is_blocked(),
+                            &mut browser_share_guard,
+                            &pending_capture,
+                            &pages,
+                            &mut streaming,
+                            &shared_cfg,
+                            tray_icon.as_ref(),
+                            &proxy,
+                        );
+                    }
+                }
+                UserEvent::RetryWtsRegistration(attempt) => {
+                    if !wts_registered
+                        && !retry_wts_registration(
+                            || try_register_wts(window.hwnd(), &mut wts_registered),
+                            || reconcile_session_state(
+                                &mut lifecycle_tracker,
+                                &mut browser_share_guard,
+                                &pending_capture,
+                                &pages,
+                                &mut streaming,
+                                &shared_cfg,
+                                tray_icon.as_ref(),
+                                &proxy,
+                            ),
+                        )
+                    {
+                        schedule_wts_retry(attempt + 1, proxy.clone());
                     }
                 }
                 UserEvent::FrameCreated { key } => {
@@ -1091,6 +1630,8 @@ pub fn run() {
                         let class = streaming::Streaming::classify(&wait.origin_url, &view.url);
                         let streaming_state = streaming.state(class).ok().flatten();
                         let mut state = state_json(&cfg, &view.url, streaming_state, ducking.is_available(), pages.servers.status());
+                        state["systemTextMenu"] = json!(view.system_text_menu);
+                        state["captionReserve"] = json!(zoom::caption_reserve_css(cfg.zoom_percent, window.scale_factor()));
                         state["loadProblems"] = pages.load_problems(&cfg);
                         resolve_ipc_doc(&view.webview, wait.id, wait.doc_token.as_deref(), true, &state);
                     }
@@ -1098,10 +1639,10 @@ pub fn run() {
                 // A page that kept its call after voice moved (an older
                 // server's client without `leave-voice`): reloading it ends
                 // the call; the page comes back online.
-                UserEvent::LeaveVoiceCheck { page, doc_gen } => {
+                UserEvent::LeaveVoiceCheck { page, doc_gen, call_epoch } => {
                     if let Some(view) = pages.views.get(&page)
                         && view.doc_gen == doc_gen
-                        && pages.servers.in_call(page)
+                        && pages.servers.call_epoch(page) == Some(call_epoch)
                         && pages.servers.voice() != Some(page)
                     {
                         log::line("servers", "a server kept its call after voice moved; reloading it");
@@ -1137,7 +1678,9 @@ pub fn run() {
                     if msg.cmd == "reportGameOverlay" {
                         if pages.servers.voice() == Some(page) {
                             pages.overlay.report(&msg.payload);
-                            *control_flow = pages.overlay.pump().map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+                            *control_flow = pages.overlay.pump().into_iter()
+                                .chain(browser_share_guard.next_deadline()).min()
+                                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
                         }
                         return;
                     }
@@ -1155,6 +1698,9 @@ pub fn run() {
                         &ducking,
                         &mut prefs_queue,
                         &mut caps_waiting,
+                        &mut lifecycle_tracker,
+                        &mut browser_share_guard,
+                        &mut wts_registered,
                         &proxy,
                     ));
                 }
@@ -1179,6 +1725,24 @@ pub fn run() {
         }
         if let Some(steps) = steps {
             settle(&mut pages, steps, &window, &mut chrome, &mut streaming, &ducking, tray_icon.as_ref(), &shared_cfg, &proxy);
+            badge.update(native_hwnd(window.hwnd()), pages.servers.badge_count());
+        }
+        if *control_flow != ControlFlow::Exit {
+            if let Some(version) = update_reminder.take_if_idle(
+                pages.servers.blocks_update() || streaming.blocks_update(),
+            ) {
+                notify::show(tray_icon.as_ref().map(|t| t.window_handle() as isize), &notify::Request {
+                    title: "Windows update ready",
+                    body: &format!("Review the update to Noise {version}."),
+                    silent: true,
+                    target: Some(notify::Target::ReviewUpdate { version }),
+                });
+            }
+            let next_wake = match (pages.overlay.pump(), browser_share_guard.next_deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            *control_flow = next_wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         }
         if *control_flow == ControlFlow::Exit {
             identity_backup::clear_pending_restores(None);
@@ -1223,21 +1787,26 @@ struct View {
     reloads: watchdog::PageReloads,
     /// Its main document's loads and their retries (RC9 audit 5).
     load: gateway::PageLoad,
+    offline: offline_shell::Page,
     /// The current document asked for custom chrome (`captionStyle`).
     custom: bool,
+    /// The current document opts in to dynamic `--caption-reserve` on zoom (W198).
+    zoom_aware: bool,
+    /// True only when WebView2 `ContextMenuRequested` really registered (N1b I9).
+    system_text_menu: bool,
     /// The current document holds an element fullscreen.
     fullscreen: bool,
 }
 
 impl View {
-    fn retry_document(&self) {
+    fn retry_document(&self) -> bool {
         let target = self.load.retry_url(&self.url);
         // Navigating to the same fragment can be a same-document navigation
         // in WebView2, leaving the failed gateway response on the screen.
         if self.webview.url().is_ok_and(|current| current == target) {
-            let _ = self.webview.reload();
+            self.webview.reload().is_ok()
         } else {
-            let _ = self.webview.load_url(target);
+            self.webview.load_url(target).is_ok()
         }
     }
 }
@@ -1268,6 +1837,9 @@ struct Pages {
     /// shown again once Noise starts in it, unless the person went
     /// elsewhere meanwhile.
     return_to: Option<u64>,
+    /// Unsaved server/invite URL handed off from a CLI launch to prefill in
+    /// the launcher once it finishes loading (never auto-connected).
+    launcher_prefill: Option<String>,
 }
 
 impl Pages {
@@ -1294,6 +1866,7 @@ impl Pages {
             voice_seen: None,
             status_seen: Value::Null,
             return_to: None,
+            launcher_prefill: None,
         }
     }
 
@@ -1357,14 +1930,19 @@ impl Pages {
         use wry::WebViewExtWindows;
         let (proxy_ipc, proxy_load, proxy_nav) = (proxy.clone(), proxy.clone(), proxy.clone());
         let nav_cfg = Arc::clone(&self.cfg);
+        let new_win_cfg = Arc::clone(&self.cfg);
+        let proxy_new_win = proxy.clone();
         let nav_epoch = Arc::new(AtomicU64::new(0));
         let nav_epoch_load = Arc::clone(&nav_epoch);
         let nav_epoch_nav = Arc::clone(&nav_epoch);
         let nav_epoch_hooks = Arc::clone(&nav_epoch);
         let page_url = url.to_owned();
+        let mut offline = offline_shell::Page::new(url);
+        let offline_nav = offline.clone();
         let parent_hwnd = window.hwnd();
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_bounds(page_bounds(window))
+            .with_focused(!window.is_minimized())
             .with_visible(false)
             .with_background_color((20, 21, 24, 255))
             .with_additional_browser_args(&self.browser_args)
@@ -1381,40 +1959,59 @@ impl Pages {
             .with_navigation_handler(move |target| {
                 let allowed = page_may_navigate(&nav_cfg.lock().unwrap(), &page_url, &target);
                 if allowed {
+                    offline_nav.navigation(&target);
                     nav_epoch_nav.fetch_add(1, Ordering::SeqCst);
                     let _ = proxy_nav.send_event(UserEvent::NavigationStarted(id));
                 }
                 allowed
             })
             .with_permission_handler(desktop_permission)
-            // The page draws every context menu itself (rc.4): WebView2's own
-            // (Back, Reload, Save as, Inspect) never shows, even where the page
-            // has none.
-            .with_default_context_menus(false)
-            // A link opened in a new window goes to the default browser, from
-            // the shown page of a Noise window in front only: a server in the
-            // background cannot open pages on this PC.
+            // W199: let WebView2 fire `ContextMenuRequested` so editable fields
+            // keep Windows' filtered text & spell-check menu, while our handler
+            // suppresses WebView2's page menu everywhere else.
+            .with_default_context_menus(true)
+            // A link opened in a new window goes to the app when it targets a
+            // saved server's client URL (D05), or else the default browser —
+            // from the shown page of a Noise window in front only: a server in
+            // the background cannot open pages on this PC.
             .with_new_window_req_handler(move |url, _features| {
-                if foreground().page_in_front(id, hwnd_in_front(parent_hwnd))
-                    && let Some(clean) = validate_external_url(&url)
-                {
-                    open_external_url(&clean);
+                if foreground().page_in_front(id, hwnd_in_front(parent_hwnd)) {
+                    let in_app = saved_server_client_url(&new_win_cfg.lock().unwrap(), &url);
+                    if let Some(saved_url) = in_app {
+                        let _ = proxy_new_win.send_event(UserEvent::OpenSavedServerLink {
+                            page: id,
+                            url: saved_url,
+                        });
+                    } else if let Some(clean) = validate_external_url(&url) {
+                        open_external_url(&clean);
+                    }
                 }
                 NewWindowResponse::Deny
             })
-            // The page's layout assumes 100 %: no Ctrl+wheel / Ctrl+plus zoom.
-            .with_hotkeys_zoom(false)
+            // W198: allow Ctrl+wheel zoom (clamped to 80-200 % and remembered);
+            // keyboard Ctrl+`/`+`/`-`/`0` is stepped in AcceleratorKeyPressed.
+            .with_hotkeys_zoom(true)
             .with_ipc_handler(move |req: http::Request<String>| {
                 let origin_url = req.uri().to_string();
                 let body = req.into_body();
                 let _ = proxy_ipc.send_event(UserEvent::Ipc { page: id, origin_url, body });
             });
         if id == servers::LAUNCHER {
-            builder = builder.with_custom_protocol("noise".into(), |_id, _req| {
+            // The launcher shares the app's base controls and type, even offline.
+            builder = builder.with_custom_protocol("noise".into(), |_id, req| {
+                let (mime, bytes): (&str, &[u8]) = match req.uri().path() {
+                    "/tokens.css" => ("text/css", include_bytes!("../browser/tokens.css")),
+                    "/client.css" => ("text/css", include_bytes!("../browser/client.css")),
+                    "/Figtree-Variable.woff2" => ("font/woff2", include_bytes!("../../assets/fonts/figtree/Figtree-Variable.woff2")),
+                    "/JetBrainsMono-Regular.woff2" => ("font/woff2", include_bytes!("../../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.woff2")),
+                    "/JetBrainsMono-Medium.woff2" => ("font/woff2", include_bytes!("../../assets/fonts/jetbrains-mono/JetBrainsMono-Medium.woff2")),
+                    "/JetBrainsMono-SemiBold.woff2" => ("font/woff2", include_bytes!("../../assets/fonts/jetbrains-mono/JetBrainsMono-SemiBold.woff2")),
+                    _ => ("text/html; charset=utf-8", LAUNCHER_HTML.as_bytes()),
+                };
                 http::Response::builder()
                     .status(200)
-                    .header(http::header::CONTENT_TYPE, "text/html; charset=utf-8")
-                    .body(Cow::Borrowed(LAUNCHER_HTML.as_bytes()))
+                    .header(http::header::CONTENT_TYPE, mime)
+                    .body(Cow::Borrowed(bytes))
                     .unwrap()
             });
         }
@@ -1422,11 +2019,16 @@ impl Pages {
             builder = builder.with_environment(env.clone());
         }
         let webview = builder.build_as_child(window)?;
-        let _ = webview.zoom(1.0);
-        // Alt+Space, element fullscreen and process failures come from the
-        // WebView2 controller.
-        install_webview_hooks(&webview, window.hwnd(), proxy.clone(), id, nav_epoch_hooks);
+        let zoom_percent = self.cfg.lock().unwrap().zoom_percent;
+        let _ = webview.zoom(zoom::to_factor(zoom_percent));
+        // Alt+Space, Ctrl+1..9, zoom, context menu filtering, element
+        // fullscreen and process failures come from the WebView2 controller.
+        let system_text_menu =
+            install_webview_hooks(&webview, window.hwnd(), proxy.clone(), id, nav_epoch_hooks);
         let serving = frames::install(&webview, id, proxy.clone(), self.ancestor.clone(), &self.frames);
+        if !offline.install(&webview) {
+            offline = offline_shell::Page::default();
+        }
         // Observe the first navigation, including immediate local failures.
         webview.load_url(url)?;
         if self.serving.is_none() {
@@ -1448,7 +2050,10 @@ impl Pages {
                 watchdog: watchdog::Watchdog::default(),
                 reloads: watchdog::PageReloads::default(),
                 load: gateway::PageLoad::opening(url),
+                offline,
                 custom: false,
+                zoom_aware: false,
+                system_text_menu,
                 fullscreen: false,
             },
         );
@@ -1488,6 +2093,17 @@ impl Pages {
                         view.url = servers::without_fragment(&url).to_owned();
                         if view.load.failure().is_some() {
                             view.retry_document();
+                        } else if url.contains('#')
+                            && view.webview.url().ok().as_deref() == Some(url.as_str())
+                        {
+                            // Same-URL fragment link (e.g. jumping back to a
+                            // previously linked channel/message): fire hashchange.
+                            if let Some(origin) = config::url_origin(&url) {
+                                let origin_json = serde_json::to_string(&origin).unwrap_or_else(|_| "\"\"".into());
+                                let _ = view.webview.evaluate_script(&format!(
+                                    "location.origin === {origin_json} && window.dispatchEvent(new HashChangeEvent('hashchange'));"
+                                ));
+                            }
                         } else {
                             let _ = view.webview.load_url(&url);
                         }
@@ -1506,8 +2122,12 @@ impl Pages {
                     let Some(view) = self.views.get(&id) else { continue };
                     // Shown before the others hide: no empty frame between.
                     let _ = view.webview.set_visible(true);
-                    let _ = view.webview.focus();
-                    let (custom, fullscreen) = (view.custom, view.fullscreen);
+                    if !window.is_minimized() {
+                        let _ = view.webview.focus();
+                    }
+                    let (custom, zoom_aware, fullscreen) = (view.custom, view.zoom_aware, view.fullscreen);
+                    let zoom_percent = self.cfg.lock().unwrap().zoom_percent;
+                    caption_window::set_zoom(zoom::to_factor(zoom_percent), zoom_aware);
                     // It sends its header and colours again.
                     dispatch_window_event(&view.webview, "noise-desktop-chrome", &json!({}));
                     for (other, view) in &self.views {
@@ -1534,12 +2154,14 @@ impl Pages {
                     self.remove_view(id);
                 }
                 Step::LeaveVoice(id) => {
-                    if let Some(view) = self.views.get(&id) {
+                    if let Some(view) = self.views.get(&id)
+                        && let Some(call_epoch) = self.servers.call_epoch(id)
+                    {
                         dispatch_window_event(&view.webview, "noise-desktop-action", &json!({ "action": "leave-voice" }));
                         let (proxy, doc_gen) = (proxy.clone(), view.doc_gen);
                         std::thread::spawn(move || {
                             std::thread::sleep(LEAVE_GRACE);
-                            let _ = proxy.send_event(UserEvent::LeaveVoiceCheck { page: id, doc_gen });
+                            let _ = proxy.send_event(UserEvent::LeaveVoiceCheck { page: id, doc_gen, call_epoch });
                         });
                     }
                 }
@@ -1569,7 +2191,7 @@ impl Pages {
     /// launcher (Retry, or another server), which gives way back once it
     /// starts. Other pages, and their calls, are left alone.
     fn load_plan(&mut self, page: u64, plan: gateway::Plan, proxy: &EventLoopProxy<UserEvent>) -> Vec<servers::Step> {
-        let Some(view) = self.views.get(&page) else { return Vec::new() };
+        let Some(view) = self.views.get_mut(&page) else { return Vec::new() };
         let origin = config::url_origin(&view.url).unwrap_or_default();
         match plan {
             gateway::Plan::Nothing => Vec::new(),
@@ -1590,6 +2212,20 @@ impl Pages {
                 Vec::new()
             }
             gateway::Plan::Failed { retry } => {
+                if view.load.take_offline() && view.offline.eligible()
+                    && view.url == format!("{origin}/client/")
+                    && self.cfg.lock().unwrap().is_saved_server_origin(&view.url)
+                {
+                    let epoch = view.nav_epoch.load(Ordering::SeqCst);
+                    let server = origin.clone();
+                    let proxy = proxy.clone();
+                    if std::thread::Builder::new().name("offline-start".into()).spawn(move || {
+                        let saved = offline_shell::restore(&server);
+                        let _ = proxy.send_event(UserEvent::SavedClient { page, epoch, plan, saved });
+                    }).is_ok() {
+                        return Vec::new();
+                    }
+                }
                 let why = view.load.failure().map(gateway::Failure::message).unwrap_or_default();
                 match retry {
                     Some((wait, generation)) => {
@@ -1752,6 +2388,7 @@ fn settle(
 ) {
     pages.apply(steps, window, chrome, streaming, proxy);
     pages.retarget(streaming, proxy);
+    tray_devices::refresh(pages);
     let voice = pages.servers.voice();
     if voice != pages.voice_seen {
         pages.overlay.clear();
@@ -1766,8 +2403,393 @@ fn settle(
         pages.status_seen = status;
     }
     let prefs = shared_cfg.lock().unwrap().prefs.clone();
-    refresh_tray(&prefs, Some(pages.servers.voice_state()));
-    refresh_tray_status(tray, &pages.servers, streaming.active_share_title());
+    update_window_title(window, pages, shared_cfg);
+    let share_info = active_tray_share(&pages.servers, streaming);
+    refresh_tray(&prefs, Some(pages.servers.voice_detail()), Some(share_info));
+    refresh_tray_status(tray, &pages.servers, share_info);
+}
+
+fn active_tray_share<'a>(
+    servers: &servers::Servers,
+    streaming: &'a streaming::Streaming,
+) -> Option<tray::TrayShare<'a>> {
+    if let Some(title) = streaming.active_share_title() {
+        let (paused, can_resume) = streaming.active_pause_info();
+        Some(tray::TrayShare {
+            title,
+            paused,
+            can_resume,
+        })
+    } else if servers.browser_share().is_some() {
+        Some(tray::TrayShare {
+            title: "",
+            paused: false,
+            can_resume: false,
+        })
+    } else {
+        None
+    }
+}
+
+const WTS_RETRY_DELAYS: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(30),
+];
+
+fn schedule_wts_retry(attempt: usize, proxy: EventLoopProxy<UserEvent>) {
+    let Some(&delay) = WTS_RETRY_DELAYS.get(attempt) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let _ = proxy.send_event(UserEvent::RetryWtsRegistration(attempt));
+    });
+}
+
+/// Session changes missed before registration are not replayed by WTS.
+fn retry_wts_registration(register: impl FnOnce() -> bool, reconcile: impl FnOnce()) -> bool {
+    if !register() {
+        return false;
+    }
+    reconcile();
+    true
+}
+
+fn try_register_wts(hwnd: isize, registered: &mut bool) -> bool {
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+    };
+    if *registered {
+        return true;
+    }
+    // SAFETY: registering session notifications on our own top-level HWND on its UI thread.
+    let ok = unsafe { WTSRegisterSessionNotification(native_hwnd(hwnd), NOTIFY_FOR_THIS_SESSION).is_ok() };
+    if ok {
+        *registered = true;
+    }
+    ok
+}
+
+/// N1b I2: query Windows directly for whether the current session is locked.
+fn query_windows_session_locked() -> Option<bool> {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW,
+        WTSQuerySessionInformationW, WTSSessionInfoEx,
+    };
+    use windows::core::PWSTR;
+    let mut buf = PWSTR::null();
+    let mut bytes = 0u32;
+    // SAFETY: Win32 allocates `buf` on success; freed unconditionally with WTSFreeMemory.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut bytes,
+        )
+        .is_ok()
+    };
+    if !ok || buf.is_null() {
+        return None;
+    }
+    let result = if (bytes as usize) >= size_of::<WTSINFOEXW>() {
+        // SAFETY: `bytes >= size_of::<WTSINFOEXW>()` and `buf` was allocated by WTS.
+        let info = unsafe { *(buf.0 as *const WTSINFOEXW) };
+        let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
+        lifecycle::parse_wts_session_flags(info.Level, flags)
+    } else {
+        None
+    };
+    // SAFETY: paired with successful WTSQuerySessionInformationW.
+    unsafe { WTSFreeMemory(buf.0 as *mut core::ffi::c_void) };
+    result
+}
+
+/// N1b I2: ask Windows for the real session lock state, reconcile cached state
+/// in both directions, and dispatch any missing `Lock` or `Unlock` event.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_session_state(
+    lifecycle_tracker: &mut lifecycle::LifecycleTracker,
+    browser_share_guard: &mut lifecycle::BrowserShareGuard,
+    pending_capture: &Mutex<Option<PendingCapture>>,
+    pages: &Pages,
+    streaming: &mut streaming::Streaming,
+    shared_cfg: &Arc<Mutex<DesktopConfig>>,
+    tray: Option<&tray_icon::TrayIcon>,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    let Some(real_locked) = query_windows_session_locked() else {
+        return;
+    };
+    if let Some(ev) = lifecycle_tracker.reconcile_session(real_locked) {
+        log::line(
+            "lifecycle",
+            &format!("reconciled session state with Windows: {}", ev.as_str()),
+        );
+        handle_lifecycle_event(
+            ev,
+            lifecycle_tracker.is_blocked(),
+            browser_share_guard,
+            pending_capture,
+            pages,
+            streaming,
+            shared_cfg,
+            tray,
+            proxy,
+        );
+    }
+}
+
+const BROWSER_SHARE_PROBE: &str = "window.__noiseDesktop.__browserShareSending()";
+
+fn browser_share_callback(
+    check: lifecycle::BrowserShareCheck,
+    post: impl Fn(UserEvent) + Send + 'static,
+) -> impl Fn(String) + Send + 'static {
+    move |result| {
+        // WebView2 returns JSON. An exception, null or any other malformed
+        // reply still leaves the one-second fallback armed.
+        if let Ok(sending) = serde_json::from_str::<bool>(&result) {
+            post(UserEvent::BrowserShareChecked { check, sending });
+        }
+    }
+}
+
+/// Retry at +5 s and ask the renderer directly after another 3 s. Both a
+/// positive reply and the no-answer fallback recheck the document and IPC.
+fn pump_browser_share_guard(
+    guard: &mut lifecycle::BrowserShareGuard,
+    pages: &Pages,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    guard.enforce(
+        std::time::Instant::now(),
+        |page, doc_gen| {
+            pages.views.get(&page).is_some_and(|view| view.doc_gen == doc_gen)
+                && pages.servers.browser_share_sending(page)
+        },
+        |action| match action {
+            lifecycle::BrowserShareEnforcement::AskAgain { page, .. } => pages.views[&page]
+                .webview.evaluate_script("window.__noiseDesktop.__retryBrowserShare()").is_ok(),
+            lifecycle::BrowserShareEnforcement::Check(check) => {
+                let proxy = proxy.clone();
+                let callback = browser_share_callback(check, move |event| {
+                    let _ = proxy.send_event(event);
+                });
+                pages.views[&check.page].webview.evaluate_script_with_callback(
+                    BROWSER_SHARE_PROBE, callback,
+                ).is_ok()
+            }
+            lifecycle::BrowserShareEnforcement::Reload { page, .. } => {
+                let accepted = pages.views[&page].webview.reload().is_ok();
+                log::line("lifecycle", if accepted {
+                    "browser share did not confirm stop or pause after lock/sleep, reloading page"
+                } else {
+                    "browser share reload refused, will retry"
+                });
+                accepted
+            }
+        },
+    );
+}
+
+/// Broadcast `noise-desktop-lifecycle` (`{ type }`) to every open server page,
+/// pause active native shares on lock/sleep (W193), enforce browser-share stop
+/// or pause confirmation (N1b B2), and update `canResume` on unlock/wake
+/// without auto-resuming.
+#[allow(clippy::too_many_arguments)]
+fn handle_lifecycle_event(
+    ev: lifecycle::LifecycleEvent,
+    still_blocked: bool,
+    browser_share_guard: &mut lifecycle::BrowserShareGuard,
+    pending_capture: &Mutex<Option<PendingCapture>>,
+    pages: &Pages,
+    streaming: &mut streaming::Streaming,
+    shared_cfg: &Arc<Mutex<DesktopConfig>>,
+    tray: Option<&tray_icon::TrayIcon>,
+    proxy: &EventLoopProxy<UserEvent>,
+) {
+    if matches!(ev, lifecycle::LifecycleEvent::Sleep | lifecycle::LifecycleEvent::Lock) {
+        let reason = if ev == lifecycle::LifecycleEvent::Sleep {
+            lifecycle::PauseReason::Sleep
+        } else {
+            lifecycle::PauseReason::Lock
+        };
+        streaming.on_lock_or_sleep(pages.share_ctx(proxy).as_ref(), proxy, reason);
+    }
+    let detail = json!({ "type": ev.as_str() });
+    for (&page_id, view) in &pages.views {
+        if page_id == servers::LAUNCHER {
+            continue;
+        }
+        dispatch_window_event(&view.webview, "noise-desktop-lifecycle", &detail);
+    }
+    match ev {
+        lifecycle::LifecycleEvent::Sleep | lifecycle::LifecycleEvent::Lock => {
+            cancel_capture(pending_capture, pages, None);
+            // N1b B2: every page with an active browser share must confirm it
+            // stopped (or paused if `canPause: true`); otherwise ask once more
+            // at +5 s and reload after +3 s.
+            let now = std::time::Instant::now();
+            for (page_id, can_pause) in pages.servers.active_browser_share_pages() {
+                if let Some(view) = pages.views.get(&page_id) {
+                    if !can_pause {
+                        dispatch_window_event(
+                            &view.webview,
+                            "noise-desktop-action",
+                            &json!({ "action": "stop-browser-share" }),
+                        );
+                    }
+                    browser_share_guard.arm(page_id, view.doc_gen, now);
+                }
+            }
+        }
+        lifecycle::LifecycleEvent::Wake | lifecycle::LifecycleEvent::Unlock => {
+            hotkeys::resync_ptt();
+            streaming.on_unlock_or_wake(pages.share_ctx(proxy).as_ref(), still_blocked);
+        }
+    }
+    let prefs = shared_cfg.lock().unwrap().prefs.clone();
+    let share_info = active_tray_share(&pages.servers, streaming);
+    refresh_tray(&prefs, Some(pages.servers.voice_detail()), Some(share_info));
+    refresh_tray_status(tray, &pages.servers, share_info);
+}
+
+fn update_window_title(window: &Window, pages: &Pages, shared_cfg: &Arc<Mutex<DesktopConfig>>) {
+    let shown = pages.servers.shown();
+    let name = if shown == servers::LAUNCHER {
+        None
+    } else {
+        pages.servers.get(shown).map(|s| {
+            let cfg = shared_cfg.lock().unwrap();
+            server_name(&cfg, &s.origin)
+        })
+    };
+    window.set_title(&text::window_title(name.as_deref()));
+}
+
+/// Apply a clamped zoom percentage (W198) across all open WebViews, persist it
+/// to `DesktopConfig`, relayout custom caption buttons, and notify open pages.
+fn apply_zoom_percent(
+    percent: u16,
+    window: &Window,
+    pages: &Pages,
+    shared_cfg: &Arc<Mutex<DesktopConfig>>,
+    already_set_on: Option<u64>,
+) {
+    let clamped = zoom::clamp_percent(percent);
+    let factor = zoom::to_factor(clamped);
+    let changed = {
+        let mut cfg = shared_cfg.lock().unwrap();
+        if cfg.zoom_percent == clamped {
+            false
+        } else {
+            cfg.zoom_percent = clamped;
+            if let Err(e) = cfg.save() {
+                log::line("config", &format!("could not save zoom level: {e}"));
+            }
+            true
+        }
+    };
+    for (&page_id, view) in &pages.views {
+        if already_set_on != Some(page_id) {
+            let _ = view.webview.zoom(factor);
+        }
+    }
+    let zoom_aware = pages
+        .views
+        .get(&pages.servers.shown())
+        .is_some_and(|v| v.zoom_aware);
+    caption_window::set_zoom(factor, zoom_aware);
+    if changed {
+        notify_pages_zoom(pages, clamped, window.scale_factor());
+    }
+}
+
+fn notify_pages_zoom(pages: &Pages, zoom_percent: u16, dpi_scale: f64) {
+    let detail = json!({
+        "zoom": zoom::to_factor(zoom_percent),
+        "captionReserve": zoom::caption_reserve_css(zoom_percent, dpi_scale),
+    });
+    for view in pages.views.values() {
+        dispatch_window_event(&view.webview, "noise-desktop-zoom", &detail);
+    }
+}
+
+/// A20 / W106: show the close-to-tray explanation on the first close ever AND
+/// again on the first close during an active call (if the earlier one happened
+/// while idle).
+fn should_show_tray_notice(in_call: bool, tray_notice_shown: bool, call_tray_notice_shown: bool) -> bool {
+    if in_call {
+        !call_tray_notice_shown
+    } else {
+        !tray_notice_shown
+    }
+}
+
+/// Ctrl+1..9 switches to saved server slot `0..=8` (C20, matching Mac Cmd+1..9).
+fn shortcut_server_slot(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool, repeat: bool) -> Option<usize> {
+    if ctrl && !alt && !shift && !win && !repeat && (0x31..=0x39).contains(&vk) {
+        Some((vk - 0x31) as usize)
+    } else {
+        None
+    }
+}
+
+/// How to route a notification click (Item 21 / C32).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NotificationClickPlan {
+    ShowOpen {
+        page: u64,
+        origin: String,
+        channel: Option<u64>,
+    },
+    OpenSaved {
+        url: String,
+    },
+    ReviewUpdate {
+        version: String,
+    },
+    RaiseOnly,
+}
+
+fn notification_click_plan(
+    servers: &servers::Servers,
+    cfg: &DesktopConfig,
+    target: Option<notify::Target>,
+) -> NotificationClickPlan {
+    let (origin, channel) = match target {
+        Some(notify::Target::ReviewUpdate { version }) => {
+            return NotificationClickPlan::ReviewUpdate { version };
+        }
+        Some(notify::Target::Channel { origin, channel }) => (origin, channel),
+        None => return NotificationClickPlan::RaiseOnly,
+    };
+    if let Some(page) = servers.by_origin(&origin) {
+        return NotificationClickPlan::ShowOpen { page, origin, channel };
+    }
+    let Some(saved) = cfg
+        .servers
+        .iter()
+        .find(|s| config::url_origin(&s.url).as_deref() == Some(origin.as_str()))
+    else {
+        return NotificationClickPlan::RaiseOnly;
+    };
+    let base = servers::without_fragment(&saved.url);
+    let url = match channel {
+        Some(ch) => format!("{base}#c={ch}"),
+        None => base.to_owned(),
+    };
+    NotificationClickPlan::OpenSaved { url }
+}
+
+/// Item 25 (C08 / W176): suppress DM and voice invite banners from any open
+/// server while any native or browser share shows a whole display. Mentions
+/// in channels (`other` or omitted by an older page) still show.
+fn should_suppress_notification(kind: Option<&str>, sharing_display: bool) -> bool {
+    sharing_display && matches!(kind, Some("dm" | "invite"))
 }
 
 /// Answer page `page`'s command; returns the page changes it asks for.
@@ -1786,6 +2808,9 @@ fn handle_ipc(
     ducking: &ducking::win::DuckingController,
     prefs_queue: &mut PrefsQueue,
     caps_waiting: &mut Vec<CapsWait>,
+    lifecycle_tracker: &mut lifecycle::LifecycleTracker,
+    browser_share_guard: &mut lifecycle::BrowserShareGuard,
+    wts_registered: &mut bool,
     proxy: &EventLoopProxy<UserEvent>,
 ) -> Vec<servers::Step> {
     let Some(view) = pages.views.get(&page) else { return Vec::new() };
@@ -1827,6 +2852,22 @@ fn handle_ipc(
             }
             return Vec::new();
         }
+        if msg.cmd == "startNativeShare" {
+            // N1b I2: retry failed WTS registration and reconcile real Windows
+            // session lock state before starting a share.
+            try_register_wts(window.hwnd(), wts_registered);
+            reconcile_session_state(
+                lifecycle_tracker,
+                browser_share_guard,
+                pending_capture,
+                pages,
+                streaming,
+                shared_cfg,
+                tray_icon.as_ref(),
+                proxy,
+            );
+        }
+        let Some(view) = pages.views.get(&page) else { return Vec::new() };
         let ctx = streaming::Context { webview: &view.webview, active_url: &page_url, proxy };
         streaming.ipc(&ctx, msg, class, origin_url);
         return Vec::new();
@@ -1852,6 +2893,8 @@ fn handle_ipc(
             Ok(streaming_state) => {
                 let cfg = shared_cfg.lock().unwrap().clone();
                 let mut state = state_json(&cfg, &page_url, streaming_state, ducking.is_available(), pages.servers.status());
+                state["systemTextMenu"] = json!(view.system_text_menu);
+                state["captionReserve"] = json!(zoom::caption_reserve_css(cfg.zoom_percent, window.scale_factor()));
                 state["loadProblems"] = pages.load_problems(&cfg);
                 reply(pages, true, &state);
             }
@@ -1864,8 +2907,13 @@ fn handle_ipc(
             }),
         },
         "setPrefs" => {
+            if msg.payload.get("launchOnStartup").is_some() && !is_foreground_window(window) {
+                reply(pages, false, &json!("Return to Noise to change Start at login."));
+                return Vec::new();
+            }
             let outcomes = {
                 let mut cfg = shared_cfg.lock().unwrap();
+                let save = config::save_prefs(cfg.prefs.launch_on_startup);
                 prefs_queue.enqueue_and_pump(
                     msg.id,
                     doc_gen,
@@ -1874,7 +2922,7 @@ fn handle_ipc(
                     &mut cfg,
                     &hotkeys::keyboard_hook(),
                     ducking.is_available(),
-                    DesktopConfig::save,
+                    save,
                     |req_id, req_doc_gen, pct| {
                         let proxy_ack = proxy.clone();
                         ducking.set_duck_percent_async(pct, move |res| {
@@ -1953,7 +3001,7 @@ fn handle_ipc(
             }
         }
         // F-11: a server's own page only; per origin.
-        "saveSession" | "loadSession" | "clearSession" | "discardExpiredSession" => {
+        "saveSession" | "cacheOfflineClient" | "loadSession" | "clearSession" | "discardExpiredSession" => {
             let origin = config::url_origin(origin_url)
                 .filter(|o| Some(o) == config::url_origin(&page_url).as_ref() && !config::is_launcher_origin(origin_url));
             let Some(origin) = origin else {
@@ -1962,7 +3010,15 @@ fn handle_ipc(
             };
             // Replies go only to the document that asked, and only while
             // its WebView still shows this origin.
+            let prepare = || {
+                if let Some(build) = msg.payload.get("build").and_then(Value::as_str)
+                    && shared_cfg.lock().unwrap().is_saved_server_origin(&origin)
+                {
+                    offline_shell::prepare(&origin, build);
+                }
+            };
             match msg.cmd.as_str() {
+                "cacheOfflineClient" => prepare(),
                 "saveSession" => {
                     let session = msg.payload.get("session").and_then(Value::as_str).unwrap_or("");
                     // The session (and its pin) is the page's content, not
@@ -1974,8 +3030,13 @@ fn handle_ipc(
                         .is_ok_and(|v| v["token"].is_string() && v["pin"].is_string())
                         && session_store::save(&origin, session);
                     if ok && session_store::pin_changed(before.as_ref(), session) {
+                        offline_shell::forget(&origin);
+                        view.offline.cancel();
                         identity_signer::session_pin_changed(&origin);
                         log::line("identity", "a server page saved a session with a different server pin; its Noise ID link needs a native relink");
+                    }
+                    if ok {
+                        prepare();
                     }
                     resolve_ipc_for_origin(&view.webview, &origin, msg.id, doc, ok, &json!(ok));
                 }
@@ -1992,6 +3053,10 @@ fn handle_ipc(
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let removed = session_store::discard_expired(&origin, token);
+                    if removed {
+                        offline_shell::forget(&origin);
+                        view.offline.cancel();
+                    }
                     resolve_ipc_for_origin(
                         &view.webview,
                         &origin,
@@ -2003,6 +3068,8 @@ fn handle_ipc(
                 }
                 _ => {
                     session_store::clear(&origin);
+                    offline_shell::forget(&origin);
+                    view.offline.cancel();
                     identity_signer::clear_origin_binding(&origin);
                     resolve_ipc_for_origin(&view.webview, &origin, msg.id, doc, true, &json!(true));
                     if let Some(view) = pages.views.get_mut(&page) {
@@ -2066,7 +3133,7 @@ fn handle_ipc(
                 *cfg = before;
                 drop(cfg);
                 log::line("config", &format!("could not save the server list: {e}"));
-                reply(pages, false, &json!(format!("Noise for Windows could not save the server list, so the server was kept: {e}")));
+                reply(pages, false, &json!(format!("Couldn’t save the server list ({e}). Your server is still saved.")));
                 return Vec::new();
             }
             drop(cfg);
@@ -2076,6 +3143,10 @@ fn handle_ipc(
             // keeps showing why).
             if let Some(origin) = config::url_origin(url) {
                 session_store::clear(&origin);
+                offline_shell::forget(&origin);
+                if let Some(target) = pages.servers.by_origin(&origin).and_then(|id| pages.views.get(&id)) {
+                    target.offline.cancel();
+                }
                 identity_signer::clear_origin_binding(&origin);
                 if pages.servers.by_origin(&origin).is_some_and(|id| id != page) {
                     return pages.servers.close(&origin);
@@ -2134,20 +3205,24 @@ fn handle_ipc(
                 reply(pages, false, &json!("Open Noise to update to a newer Windows version."));
                 return Vec::new();
             }
-            if pages.servers.voice().is_some() || streaming.active_share_title().is_some() || pages.servers.browser_share().is_some() {
+            if pages.servers.blocks_update() || streaming.blocks_update() {
                 reply(pages, false, &json!("Finish your call or share before updating."));
                 return Vec::new();
             }
             let Some(guard) = try_begin_update_check() else {
-                reply(pages, false, &json!("An update check is already running"));
+                reply(pages, false, &json!("An update check is already running."));
                 return Vec::new();
             };
+            if updater::install::elevated() {
+                reply(pages, false, &json!("Restart Noise without administrator rights to update."));
+                return Vec::new();
+            }
             if msg.cmd == "installUpdate" {
-                if updater::install::launch(version, doc_gen, doc.unwrap_or_default()).is_err() {
-                    reply(pages, false, &json!("Setup could not be verified or started. Please try again."));
-                } else {
-                    reply(pages, true, &json!(true));
-                    let _ = proxy.send_event(UserEvent::TrayExit);
+                // Hashing Setup can take long enough for a hidden page to start
+                // joining a call. Keep processing reports until the final gate.
+                let request = SetupRequest { page, id: msg.id, doc_gen, doc_token: doc.unwrap_or_default().into() };
+                if !verify_setup(proxy, guard, version.to_owned(), Some(request)) {
+                    reply(pages, false, &json!("Couldn’t start the update. Try again."));
                 }
                 return Vec::new();
             }
@@ -2167,17 +3242,17 @@ fn handle_ipc(
             let proxy_bg = proxy.clone();
             let spawned = std::thread::Builder::new().name("noise-update-download".into()).spawn(move || {
                 let ok = updater::install::prepare(version, server_origin.as_deref(), doc_gen, doc_token.clone().unwrap_or_default()).is_ok();
-                let value = if ok { json!(true) } else { json!("Could not download and verify the official release. Check Settings for other downloads.") };
+                let value = if ok { json!(true) } else { json!("Couldn’t download or verify the update. Check Settings for other downloads.") };
                 drop(guard);
                 let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
             });
             if spawned.is_err() {
-                reply(pages, false, &json!("Unable to start the update."));
+                reply(pages, false, &json!("Couldn’t start the update. Try again."));
             }
         }
         "checkUpdates" => {
             let Some(guard) = try_begin_update_check() else {
-                reply(pages, false, &json!("An update check is already running"));
+                reply(pages, false, &json!("An update check is already running."));
                 return Vec::new();
             };
             let id = msg.id;
@@ -2186,13 +3261,22 @@ fn handle_ipc(
             // The server this page is for (or, from the launcher, the one
             // opened last) may offer an installer GitHub does not list (a
             // release candidate): only a saved server's origin is asked.
+            let busy_at_check = pages.servers.blocks_update() || streaming.blocks_update();
             let host_origin = update_host(&shared_cfg.lock().unwrap(), &page_url);
             let spawned = std::thread::Builder::new()
                 .name("noise-update-check".into())
                 .spawn(move || {
                     let _guard = guard;
                     let (ok, value) = match updater::check_updates_blocking(host_origin) {
-                        Ok(status) => (true, status.for_page()),
+                        Ok(status) => {
+                            let offer = status.for_page();
+                            if offer["canInstall"] == true {
+                                let _ = proxy_bg.send_event(UserEvent::WindowsUpdateAvailable {
+                                    version: status.latest, busy_at_check,
+                                });
+                            }
+                            (true, offer)
+                        }
                         Err(err) => (false, json!(err.to_string())),
                     };
                     let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
@@ -2223,12 +3307,22 @@ fn handle_ipc(
             }
         }
         "openExternal" => {
-            let valid = msg
-                .payload
-                .get("url")
-                .and_then(Value::as_str)
-                .and_then(validate_external_url);
-            match valid {
+            let raw = msg.payload.get("url").and_then(Value::as_str).unwrap_or("");
+            // Item 10 (D05): a link to another saved server's client opens in
+            // the app on the linked channel or message; other URLs (including
+            // /download/ or unsaved servers) still go to the external browser.
+            let in_app = {
+                let cfg = shared_cfg.lock().unwrap();
+                saved_server_client_url(&cfg, raw)
+            };
+            if let Some(saved_url) = in_app {
+                if msg.id > 0 {
+                    reply(pages, true, &json!(true));
+                }
+                pages.return_to = None;
+                return pages.servers.open(&saved_url);
+            }
+            match validate_external_url(raw) {
                 Some(clean) => {
                     open_external_url(&clean);
                     if msg.id > 0 {
@@ -2254,13 +3348,23 @@ fn handle_ipc(
                 return Vec::new();
             }
             let enabled = msg.payload.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let zoom_aware = msg.payload.get("zoomAware").and_then(Value::as_bool).unwrap_or(false);
+            let zoom_percent = shared_cfg.lock().unwrap().zoom_percent;
+            let zoom_factor = zoom::to_factor(zoom_percent);
+            let caption_reserve = zoom::caption_reserve_css(zoom_percent, window.scale_factor());
             if let Some(view) = pages.views.get_mut(&page) {
                 view.custom = enabled;
+                view.zoom_aware = zoom_aware;
             }
             if pages.servers.shown() != page {
-                reply(pages, true, &json!({ "custom": enabled }));
+                reply(
+                    pages,
+                    true,
+                    &json!({ "custom": enabled, "zoom": zoom_factor, "captionReserve": caption_reserve }),
+                );
                 return Vec::new();
             }
+            caption_window::set_zoom(zoom_factor, zoom_aware);
             if enabled {
                 let height = msg.payload.get("height").and_then(Value::as_f64).unwrap_or(f64::NAN);
                 let colors = caption::Colors::from_json(msg.payload.get("colors").unwrap_or(&Value::Null));
@@ -2269,18 +3373,26 @@ fn handle_ipc(
             }
             // Applied now, or when fullscreen ends (host_state).
             drive(window, chrome, host_state::Event::CustomChrome(enabled));
-            if let Some(view) = pages.views.get(&page) {
-                let _ = view.webview.zoom(1.0);
-            }
             let custom = enabled && chrome.host.custom_accepted();
-            reply(pages, custom || !enabled, &json!({ "custom": custom }));
+            reply(
+                pages,
+                custom || !enabled,
+                &json!({ "custom": custom, "zoom": zoom_factor, "captionReserve": caption_reserve }),
+            );
         }
         // Any open server's page notifies, shown or not; a click shows it.
         "notify" => {
             let text = |key: &str, max: usize| {
-                msg.payload.get(key).and_then(Value::as_str).unwrap_or("").chars().take(max).collect::<String>()
+                let raw = msg.payload.get(key).and_then(Value::as_str).unwrap_or("");
+                text::sanitize_line(raw, max)
             };
             let (title, body) = (text("title", 120), text("body", 400));
+            let kind = msg.payload.get("kind").and_then(Value::as_str);
+            let sharing_display =
+                streaming.is_sharing_display() || pages.servers.is_browser_sharing_display();
+            if should_suppress_notification(kind, sharing_display) {
+                return Vec::new();
+            }
             if !body.is_empty()
                 && !config::is_launcher_origin(origin_url)
                 && let Some(origin) = config::url_origin(origin_url)
@@ -2295,7 +3407,7 @@ fn handle_ipc(
                         title: &title,
                         body: &body,
                         silent,
-                        target: Some(notify::Target { origin, channel }),
+                        target: Some(notify::Target::Channel { origin, channel }),
                     },
                 );
                 if delivery == notify::Delivery::Failed {
@@ -2307,18 +3419,91 @@ fn handle_ipc(
         "reportVoiceState" => {
             let flag = |key: &str| msg.payload.get(key).and_then(Value::as_bool).unwrap_or(false);
             let (connected, muted, deafened) = (flag("connected"), flag("muted"), flag("deafened"));
+            // Items 11 & 26: accept optional listening, serverMuted and room;
+            // missing fields are treated as an older page.
+            let listening = flag("listening");
+            let server_muted = flag("serverMuted");
+            let room = msg
+                .payload
+                .get("room")
+                .and_then(Value::as_str)
+                .map(|r| text::sanitize_line(r, 64))
+                .unwrap_or_default();
             // Older servers only report mute and deafen.
-            let mic_on = msg.payload.get("micOn").and_then(Value::as_bool).unwrap_or(!muted && !deafened);
+            let mic_on = msg
+                .payload
+                .get("micOn")
+                .and_then(Value::as_bool)
+                .unwrap_or(!muted && !deafened && !listening && !server_muted);
+            let state = connected.then_some(servers::VoiceState {
+                connected: true,
+                muted,
+                deafened,
+                mic_on,
+                listening,
+                server_muted,
+                room,
+                devices: tray_devices::Devices::parse(&msg.payload),
+            });
             let may_take = pages.servers.shown() == page || foreground().may_take_voice(page, std::time::Instant::now());
-            let steps = pages.servers.report_voice(page, connected.then_some((muted, deafened)), mic_on, may_take);
+            let steps = pages.servers.report_voice_state(
+                page, state, msg.payload.get("callId"), flag("busy"), may_take,
+            );
             if deafened && pages.servers.voice() == Some(page) {
                 ducking.set_remote_speech(false);
             }
             return steps;
         }
+        "browserCapturePrivacy" => {
+            pages.servers.browser_capture_privacy(page, msg.payload["held"] == true);
+        }
         // A WebView2 fallback uses getDisplayMedia, not the native helper.
         "reportBrowserShare" => {
-            pages.servers.report_browser_share(page, msg.payload["active"] == true);
+            let active = msg.payload["active"] == true;
+            let screen = msg.payload["screen"] == true;
+            let can_pause = msg.payload["canPause"] == true;
+            let paused = msg.payload["paused"] == true;
+            pages
+                .servers
+                .report_browser_share_state(page, active, screen, can_pause, paused);
+            browser_share_guard.confirm(page, active, can_pause, paused);
+            if active && !(can_pause && paused) {
+                // N1b I2: retry WTS registration and query real session state
+                // when a browser share reports active.
+                try_register_wts(window.hwnd(), wts_registered);
+                reconcile_session_state(
+                    lifecycle_tracker,
+                    browser_share_guard,
+                    pending_capture,
+                    pages,
+                    streaming,
+                    shared_cfg,
+                    tray_icon.as_ref(),
+                    proxy,
+                );
+                // N1b B2: a share reported active while locked or asleep is
+                // stopped/paused at once under the same confirmation rule.
+                if lifecycle_tracker.is_blocked()
+                    && let Some(view) = pages.views.get(&page)
+                {
+                    if can_pause {
+                        if let Some(reason) = lifecycle_tracker.current_pause_reason() {
+                            dispatch_window_event(
+                                &view.webview,
+                                "noise-desktop-lifecycle",
+                                &json!({ "type": reason.as_str() }),
+                            );
+                        }
+                    } else {
+                        dispatch_window_event(
+                            &view.webview,
+                            "noise-desktop-action",
+                            &json!({ "action": "stop-browser-share" }),
+                        );
+                    }
+                    browser_share_guard.arm(page, view.doc_gen, std::time::Instant::now());
+                }
+            }
         }
         // The page's unread counts, for the other pages' server rail.
         "reportUnread" => {
@@ -2470,7 +3655,7 @@ fn handle_ipc(
                             let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
                         });
                     if spawned.is_err() {
-                        reply(pages, false, &json!("Unable to start Noise ID backup."));
+                        reply(pages, false, &json!("Couldn’t start the Noise ID backup. Try again."));
                     }
                 }
                 "chooseNoiseIdBackup" => {
@@ -2484,7 +3669,7 @@ fn handle_ipc(
                             let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
                         });
                     if spawned.is_err() {
-                        reply(pages, false, &json!("Unable to open the backup file chooser."));
+                        reply(pages, false, &json!("Couldn’t open the file picker. Try again."));
                     }
                 }
                 _ => {
@@ -2515,9 +3700,45 @@ fn handle_ipc(
                             let _ = proxy_bg.send_event(UserEvent::IpcReply { id, doc_gen, doc_token, ok, value });
                         });
                     if spawned.is_err() {
-                        reply(pages, false, &json!("Unable to start Noise ID restore."));
+                        reply(pages, false, &json!("Couldn’t start restoring your Noise ID. Try again."));
                     }
                 }
+            }
+        }
+        // Explicit Resume for a paused native share (W170 / W172 / W193 / N1b B3 / I2).
+        "resumeNativeShare" => {
+            if pages.share_page != Some(page) {
+                reply(pages, false, &json!("Inactive server"));
+                return Vec::new();
+            }
+            let Some(share_id) = msg
+                .payload
+                .get("shareId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                reply(pages, false, &json!("Missing share ID."));
+                return Vec::new();
+            };
+            // N1b I2: check Windows' real session lock state before Resume.
+            reconcile_session_state(
+                lifecycle_tracker,
+                browser_share_guard,
+                pending_capture,
+                pages,
+                streaming,
+                shared_cfg,
+                tray_icon.as_ref(),
+                proxy,
+            );
+            let Some(view) = pages.views.get(&page) else {
+                reply(pages, false, &json!("Inactive server"));
+                return Vec::new();
+            };
+            let ctx = streaming::Context { webview: &view.webview, active_url: &page_url, proxy };
+            match streaming.resume_active_ipc(&ctx, share_id) {
+                Ok(()) => reply(pages, true, &json!(true)),
+                Err(why) => reply(pages, false, &json!(why)),
             }
         }
         // A server's own page, shown and in front, from a click: forget the
@@ -2587,6 +3808,11 @@ fn state_json(
         "activeUrl": page_url,
         "nativeShareAvailable": native_share::helper().is_some(),
         "duckingAvailable": ducking_available,
+        "systemTextMenu": false,
+        "zoom": zoom::to_factor(cfg.zoom_percent),
+        "captionReserve": zoom::caption_reserve_css(cfg.zoom_percent, 1.0),
+        "nativeUpdateConfirmation": true,
+        "startAtLogin": cfg.prefs.launch_on_startup,
         "prefs": cfg.prefs,
         // RC9 audit 6: settings that could not be read or saved.
         "settingsProblem": config::problem(),
@@ -2663,7 +3889,7 @@ fn page_access(cmd: &str) -> PageAccess {
         // and says "Focus Noise", the person's own server being shown.
         "setPrefs" | "openLauncher" | "openServer" | "checkUpdates" | "reachabilityProbe"
         | "capturePttKey" | "captureHotkey" => PageAccess::Shown,
-        "openExternal" | "resetSitePermissions" => PageAccess::ShownInFront,
+        "openExternal" | "resetSitePermissions" | "resumeNativeShare" => PageAccess::ShownInFront,
         "pttKeyState" => PageAccess::ShownOrVoice,
         _ => PageAccess::Any,
     }
@@ -2801,7 +4027,7 @@ fn hwnd_in_front(hwnd: isize) -> bool {
 
 /// Return the microphone and clipboard-read answers saved for `origin` in
 /// the shared WebView2 profile to "ask".
-const RESET_FAILED: &str = "Noise for Windows could not reset this server's permissions.";
+const RESET_FAILED: &str = "Couldn’t reset this server’s permissions. Try again.";
 
 /// Several asynchronous steps that end in one answer: whether all succeeded,
 /// given once, when the last one has finished.
@@ -2977,9 +4203,8 @@ fn deliver_prefs_outcomes(pages: &mut Pages, outcomes: Vec<PrefsOutcome>) {
                 prefs,
             } => {
                 pages.overlay.configure(prefs.game_overlay);
-                set_launch_on_startup(prefs.launch_on_startup);
                 hotkeys::update_settings(&prefs);
-                refresh_tray(&prefs, None);
+                refresh_tray(&prefs, None, None);
                 for view in pages.views.values() {
                     dispatch_window_event(&view.webview, "noise-desktop-prefs", &json!(prefs));
                 }
@@ -3139,7 +4364,7 @@ impl PrefsQueue {
                                 id: in_flight.id,
                                 doc_gen: in_flight.doc_gen,
                                 doc_token: in_flight.doc_token,
-                                error: "Noise for Windows could not save this setting.".to_owned(),
+                                error: "Couldn’t save this setting. Try again.".to_owned(),
                             });
                         }
                     }
@@ -3224,7 +4449,7 @@ impl PrefsQueue {
                         id: req.id,
                         doc_gen: req.doc_gen,
                         doc_token: req.doc_token,
-                        error: "Noise for Windows could not save this setting.".to_owned(),
+                        error: "Couldn’t save this setting. Try again.".to_owned(),
                     });
                 }
             }
@@ -3247,7 +4472,7 @@ where
 {
     let mut next_cfg = cfg.clone();
     apply_partial_prefs(&mut next_cfg.prefs, patch, hook, ducking_available)?;
-    save(&next_cfg).map_err(|_| "Noise for Windows could not save this setting.".to_owned())?;
+    save(&next_cfg).map_err(|_| "Couldn’t save this setting. Try again.".to_owned())?;
     cfg.prefs = next_cfg.prefs.clone();
     Ok(next_cfg.prefs)
 }
@@ -3265,8 +4490,17 @@ struct PendingCapture {
     doc_token: Option<String>,
 }
 
+#[derive(Debug)]
+struct SetupRequest {
+    page: u64,
+    id: u64,
+    doc_gen: u64,
+    doc_token: String,
+}
+
 static UPDATE_CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug)]
 struct UpdateCheckGuard;
 
 impl Drop for UpdateCheckGuard {
@@ -3305,23 +4539,69 @@ fn allow_server_removal(
 }
 
 fn confirm_server_removal(hwnd: windows::Win32::Foundation::HWND, caller: &str, target: &str) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
-    use windows::core::{PCWSTR, w};
-    let text: Vec<u16> = format!(
-        "Remove {target} from Noise on this PC?\n\nThis closes that server and removes its saved sign-in and local Noise ID link.\n\nRequested by {caller}.\0"
-    ).encode_utf16().collect();
-    // SAFETY: the owner window and NUL-terminated prompt live through the modal call.
-    unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Remove server shortcut"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES }
+    dialog::confirm(
+        Some(hwnd),
+        &format!("Remove {target} from this PC?"),
+        &format!("This closes the server and removes its saved sign-in and local Noise ID link.\n\nRequested by {caller}."),
+        "Remove",
+    )
+}
+
+fn update_notice(tray: Option<isize>, body: &str) {
+    notify::show(tray, &notify::Request {
+        title: "Couldn’t update Noise",
+        body,
+        silent: true,
+        target: None,
+    });
+}
+
+fn review_update_reminder(
+    version: &str,
+    busy: bool,
+    elevated: bool,
+    confirm: impl FnOnce(&str) -> bool,
+    start: impl FnOnce() -> bool,
+) -> Result<(), &'static str> {
+    if !updater::install::allowed(version, VERSION) {
+        return Err("Check for a newer Windows version.");
+    }
+    if busy {
+        return Err("Finish your call or share before updating.");
+    }
+    if elevated {
+        return Err("Restart Noise without administrator rights to update.");
+    }
+    if confirm(version) && !start() {
+        return Err("Couldn’t start the update. Try again.");
+    }
+    Ok(())
+}
+
+fn verify_setup(
+    proxy: &EventLoopProxy<UserEvent>,
+    guard: UpdateCheckGuard,
+    version: String,
+    request: Option<SetupRequest>,
+) -> bool {
+    let proxy = proxy.clone();
+    std::thread::Builder::new().name("noise-update-verify".into()).spawn(move || {
+        let result = match &request {
+            Some(page) => updater::install::verify(&version, page.doc_gen, &page.doc_token),
+            None => updater::install::prepare_reminder(&version),
+        };
+        let verified = result.ok().map(Box::new);
+        let _ = proxy.send_event(UserEvent::SetupVerified { request, verified, _guard: guard });
+    }).is_ok()
 }
 
 fn confirm_windows_update(hwnd: windows::Win32::Foundation::HWND, version: &str) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
-    use windows::core::{PCWSTR, w};
-    let text: Vec<u16> = format!(
-        "Download and install Noise {version}?\n\nNoise uses your server’s copy when available, otherwise GitHub. Both must match the official GitHub release.\n\nNoise will close after the download. Reopen it from Start when Setup finishes.\0"
-    ).encode_utf16().collect();
-    // SAFETY: the owner window and NUL-terminated prompt live through the modal call.
-    unsafe { MessageBoxW(Some(hwnd), PCWSTR(text.as_ptr()), w!("Update Noise for Windows"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES }
+    dialog::confirm(
+        Some(hwnd),
+        &format!("Update Noise to {version}?"),
+        "Noise will verify the download, close and reopen after the update.",
+        "Update and restart",
+    )
 }
 
 fn try_begin_update_check() -> Option<UpdateCheckGuard> {
@@ -3361,6 +4641,109 @@ fn validate_external_url(raw: &str) -> Option<String> {
         return None;
     }
     Some(normalized.to_owned())
+}
+
+/// True when `fragment` (without leading `#`) is a recognised Noise client
+/// route or invite fragment.
+fn is_client_fragment(fragment: &str) -> bool {
+    if fragment == "dms" {
+        return true;
+    }
+    if let Some(ch) = fragment.strip_prefix("c=") {
+        return !ch.is_empty() && ch.len() <= 15 && ch.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(msg) = fragment.strip_prefix("m=") {
+        let mut parts = msg.split('.');
+        let ok_num = |s: &str| !s.is_empty() && s.len() <= 15 && s.bytes().all(|b| b.is_ascii_digit());
+        return matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(c), Some(m), None, None) if ok_num(c) && ok_num(m)
+        ) || matches!(
+            msg.split('.').collect::<Vec<_>>().as_slice(),
+            [c, m, r] if ok_num(c) && ok_num(m) && ok_num(r)
+        );
+    }
+    if let Some(rest) = fragment.strip_prefix("dm-home=") {
+        let parts: Vec<&str> = rest.split('.').collect();
+        return matches!(
+            parts.as_slice(),
+            [pin, ch, agreement]
+                if pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !ch.is_empty() && ch.len() <= 15 && ch.bytes().all(|b| b.is_ascii_digit())
+                    && agreement.len() == 64 && agreement.bytes().all(|b| b.is_ascii_hexdigit())
+        );
+    }
+    // Invite fragment: <64-hex-pin>.<token>[~<room>]
+    if let Some((pin, rest)) = fragment.split_once('.') {
+        let token = rest.split_once('~').map_or(rest, |(t, _)| t);
+        return pin.len() == 64
+            && pin.bytes().all(|b| b.is_ascii_hexdigit())
+            && (43..=128).contains(&token.len())
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    }
+    false
+}
+
+/// If `raw` is a Noise client URL (path `/`, `/client`, or `/client/`, empty
+/// query, optional valid client fragment) belonging to an ALREADY SAVED server,
+/// return its normalized URL so it opens inside the app (Item 10 / D05).
+/// Unsaved servers and non-client paths (like `/download/...`) return `None`.
+fn saved_server_client_url(cfg: &DesktopConfig, raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 2048 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port() == Some(0)
+        || parsed.query().is_some()
+    {
+        return None;
+    }
+    let is_loopback = match parsed.host()? {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    if parsed.scheme() == "http" && !is_loopback {
+        return None;
+    }
+    if !matches!(parsed.path(), "" | "/" | "/client" | "/client/") {
+        return None;
+    }
+    if !cfg.is_saved_server_origin(parsed.as_str()) {
+        return None;
+    }
+    if let Some(frag) = parsed.fragment() {
+        if frag.is_empty() {
+            parsed.set_fragment(None);
+        } else if !is_client_fragment(frag) {
+            return None;
+        }
+    }
+    parsed.set_path("/client/");
+    Some(parsed.to_string())
+}
+
+/// How to handle a URL passed from a CLI launch or second instance (C19).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExternalLaunchPlan {
+    OpenSaved { url: String },
+    PrefillLauncher { url: String },
+    ShowOnly,
+}
+
+fn external_launch_plan(cfg: &DesktopConfig, raw: &str) -> ExternalLaunchPlan {
+    if let Some(url) = saved_server_client_url(cfg, raw) {
+        return ExternalLaunchPlan::OpenSaved { url };
+    }
+    if let Some((url, _)) = normalize_server_url(raw) {
+        return ExternalLaunchPlan::PrefillLauncher { url };
+    }
+    ExternalLaunchPlan::ShowOnly
 }
 
 fn is_foreground_window(window: &Window) -> bool {
@@ -3446,7 +4829,7 @@ fn apply_partial_prefs(
             }
             "duckPercent" => {
                 if !ducking_available {
-                    return Err("This version of Noise for Windows cannot lower other apps.".to_owned());
+                    return Err("This version of Noise can’t lower the volume of other apps.".to_owned());
                 }
                 let ok = value
                     .as_u64()
@@ -3759,35 +5142,32 @@ fn save_placement(window: &Window, shared_cfg: &Arc<Mutex<DesktopConfig>>) {
     }
 }
 
-thread_local! {
-    /// The tray's mute, deafen, and share items, and the last voice/share
-    /// state reported.
-    static TRAY_ITEMS: std::cell::RefCell<Option<(MenuItem, MenuItem, MenuItem)>> = const { std::cell::RefCell::new(None) };
-    static TRAY_VOICE: std::cell::Cell<(bool, bool, bool)> = const { std::cell::Cell::new((false, false, false)) };
-    static TRAY_SHARE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static TRAY_STATUS: std::cell::Cell<TrayStatus> = std::cell::Cell::new(TrayStatus::default());
+struct TrayHandles {
+    menu: Menu,
+    status: MenuItem,
+    mute: MenuItem,
+    deafen: MenuItem,
+    leave: MenuItem,
+    devices: Option<tray_devices::DeviceMenu>,
+    resume: MenuItem,
+    resume_inserted: bool,
+    stop_share: MenuItem,
 }
 
-/// Tray labels for the current keys and voice state (rc.3 F-12).
-fn tray_labels(prefs: &config::DesktopPrefs, (connected, muted, deafened): (bool, bool, bool)) -> (String, String) {
-    let key = |label: &str| {
-        if prefs.global_hotkeys && !label.is_empty() {
-            format!(" ({label})")
-        } else {
-            String::new()
-        }
-    };
-    // Out of voice the page reports no mute state: the items stay toggles.
-    let (mute, deafen) = match (connected, muted, deafened) {
-        (false, ..) => ("Mute or unmute microphone", "Deafen or undeafen"),
-        // Deafened is muted too, and unmuting waits for the undeafen.
-        (true, _, true) => ("Muted while deafened", "Undeafen"),
-        (true, m, d) => (
-            if m { "Unmute microphone" } else { "Mute microphone" },
-            if d { "Undeafen" } else { "Deafen" },
-        ),
-    };
-    (format!("{mute}{}", key(&prefs.mute_label)), format!("{deafen}{}", key(&prefs.deafen_label)))
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedShare {
+    title: String,
+    paused: bool,
+    can_resume: bool,
+}
+
+thread_local! {
+    /// Live tray menu handles and the last voice/share state reported.
+    static TRAY_ITEMS: std::cell::RefCell<Option<TrayHandles>> = const { std::cell::RefCell::new(None) };
+    static TRAY_VOICE: std::cell::RefCell<servers::VoiceState> = std::cell::RefCell::new(servers::VoiceState::default());
+    static TRAY_SHARE: std::cell::RefCell<Option<CachedShare>> = const { std::cell::RefCell::new(None) };
+    static TRAY_STATUS: std::cell::Cell<TrayStatus> = std::cell::Cell::new(TrayStatus::default());
+    static TRAY_TOOLTIP: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 #[cfg(test)]
@@ -3813,14 +5193,15 @@ mod tray_tests {
         servers.open("https://b.example/client/");
         servers.report_voice(1, Some((false, false)), true, true);
         servers.report_unread(2, 0, 0, true);
-        let live = tray_status(&servers, Some("Display"));
+        let share = Some(tray::TrayShare { title: "Display", paused: false, can_resume: false });
+        let live = tray_status(&servers, share);
         assert_eq!(live, TrayStatus { voice: Voice::Live, sharing: true, unread: true });
-        assert!(tray_notice(live).contains("mic is on"));
-        assert!(tray_tooltip_text(live, Some("Display")).contains("Unread · Sharing Display"));
+        assert!(tray::close_notice(&servers.voice_detail(), share).contains("mic is on"));
+        assert!(tray::tray_tooltip(live, &servers.voice_detail(), share).contains("Unread · Sharing Display"));
         servers.report_voice(1, Some((false, false)), false, true); // released push-to-talk
         let quiet = tray_status(&servers, None);
         assert_eq!(quiet.voice, Voice::Muted);
-        assert!(tray_notice(quiet).contains("mic is off"));
+        assert!(tray::close_notice(&servers.voice_detail(), None).contains("isn’t sending"));
         servers.report_voice(2, Some((true, true)), true, true);
         servers.report_voice(1, Some((false, false)), true, true); // late report
         assert_eq!(tray_status(&servers, None).voice, Voice::Deafened);
@@ -3837,121 +5218,305 @@ mod tray_tests {
     }
 
     #[test]
+    fn saved_server_links_and_external_launch_handoff_respect_confirmation_rules() {
+        let mut cfg = DesktopConfig::default();
+        cfg.upsert_server("https://saved.example/client/".into(), Some("Saved".into()));
+
+        // Channel and message deep links on a saved server open in the app (D05).
+        assert_eq!(
+            saved_server_client_url(&cfg, "https://saved.example/client/#c=12").as_deref(),
+            Some("https://saved.example/client/#c=12")
+        );
+        assert_eq!(
+            saved_server_client_url(&cfg, "https://saved.example/client/#m=12.99").as_deref(),
+            Some("https://saved.example/client/#m=12.99")
+        );
+        assert_eq!(
+            saved_server_client_url(&cfg, "https://saved.example/client/#m=12.99.50").as_deref(),
+            Some("https://saved.example/client/#m=12.99.50")
+        );
+        assert_eq!(
+            saved_server_client_url(&cfg, "https://saved.example/#dms").as_deref(),
+            Some("https://saved.example/client/#dms")
+        );
+        // Non-client paths (downloads, API) and invalid fragments stay external.
+        assert_eq!(saved_server_client_url(&cfg, "https://saved.example/download/Noise-Setup.exe"), None);
+        assert_eq!(saved_server_client_url(&cfg, "https://saved.example/client/?foo=1"), None);
+        assert_eq!(saved_server_client_url(&cfg, "https://saved.example/client/#unknown"), None);
+        // Unsaved servers never auto-open via links or second-launch handoff.
+        assert_eq!(saved_server_client_url(&cfg, "https://evil.example/client/#c=1"), None);
+        assert_eq!(
+            external_launch_plan(&cfg, "https://saved.example/client/#m=3.7"),
+            ExternalLaunchPlan::OpenSaved {
+                url: "https://saved.example/client/#m=3.7".into(),
+            }
+        );
+        assert_eq!(
+            external_launch_plan(&cfg, "https://new.example/client/#c=1"),
+            ExternalLaunchPlan::PrefillLauncher {
+                url: "https://new.example/client/#c=1".into(),
+            }
+        );
+        assert_eq!(
+            external_launch_plan(&cfg, "javascript:alert(1)"),
+            ExternalLaunchPlan::ShowOnly
+        );
+    }
+
+    #[test]
+    fn update_notification_routes_to_one_native_review_and_cancel_starts_nothing() {
+        let version = "99.0.0";
+        let target = notify::Target::ReviewUpdate { version: version.into() };
+        assert_eq!(
+            notification_click_plan(&servers::Servers::default(), &DesktopConfig::default(), Some(target)),
+            NotificationClickPlan::ReviewUpdate { version: version.into() }
+        );
+        let mut reviewed = false;
+        review_update_reminder(version, false, false, |v| {
+            assert_eq!(v, version);
+            reviewed = true;
+            false
+        }, || panic!("cancelled update started")).unwrap();
+        assert!(reviewed);
+        for (v, busy, admin) in [(version, true, false), (version, false, true), (VERSION, false, false)] {
+            assert!(review_update_reminder(
+                v, busy, admin, |_| panic!("unexpected approval"), || panic!("blocked update started")
+            ).is_err());
+        }
+        let mut started = false;
+        review_update_reminder(version, false, false, |_| true, || {
+            started = true;
+            true
+        }).unwrap();
+        assert!(started);
+    }
+
+    #[test]
+    fn notification_click_routes_open_closed_saved_and_unknown_servers() {
+        let mut servers = servers::Servers::default();
+        servers.open("https://open.example/client/");
+        let mut cfg = DesktopConfig::default();
+        cfg.upsert_server("https://open.example/client/".into(), Some("Open".into()));
+        cfg.upsert_server("https://closed.example/client/".into(), Some("Closed".into()));
+
+        assert_eq!(
+            notification_click_plan(
+                &servers,
+                &cfg,
+                Some(notify::Target::Channel {
+                    origin: "https://open.example".into(),
+                    channel: Some(7),
+                }),
+            ),
+            NotificationClickPlan::ShowOpen {
+                page: 1,
+                origin: "https://open.example".into(),
+                channel: Some(7),
+            }
+        );
+        assert_eq!(
+            notification_click_plan(
+                &servers,
+                &cfg,
+                Some(notify::Target::Channel {
+                    origin: "https://closed.example".into(),
+                    channel: Some(42),
+                }),
+            ),
+            NotificationClickPlan::OpenSaved {
+                url: "https://closed.example/client/#c=42".into(),
+            }
+        );
+        assert_eq!(
+            notification_click_plan(
+                &servers,
+                &cfg,
+                Some(notify::Target::Channel {
+                    origin: "https://closed.example".into(),
+                    channel: None,
+                }),
+            ),
+            NotificationClickPlan::OpenSaved {
+                url: "https://closed.example/client/".into(),
+            }
+        );
+        assert_eq!(
+            notification_click_plan(
+                &servers,
+                &cfg,
+                Some(notify::Target::Channel {
+                    origin: "https://removed.example".into(),
+                    channel: Some(9),
+                }),
+            ),
+            NotificationClickPlan::RaiseOnly
+        );
+        assert_eq!(
+            notification_click_plan(&servers, &cfg, None),
+            NotificationClickPlan::RaiseOnly
+        );
+    }
+
+    #[test]
+    fn display_share_suppresses_dm_and_invite_notifications_only() {
+        assert!(should_suppress_notification(Some("dm"), true));
+        assert!(should_suppress_notification(Some("invite"), true));
+        assert!(!should_suppress_notification(Some("other"), true));
+        assert!(!should_suppress_notification(None, true));
+        assert!(!should_suppress_notification(Some("dm"), false));
+        assert!(!should_suppress_notification(Some("invite"), false));
+    }
+
+    #[test]
+    fn first_close_notice_also_shows_on_first_close_during_a_call() {
+        assert!(should_show_tray_notice(false, false, false));
+        assert!(!should_show_tray_notice(false, true, false));
+        // Closing while idle does not suppress the first close during a call (A20).
+        assert!(should_show_tray_notice(true, true, false));
+        assert!(!should_show_tray_notice(true, true, true));
+        // Closing during a call first satisfies both flags.
+        assert!(should_show_tray_notice(true, false, false));
+    }
+
+    #[test]
+    fn ctrl_1_to_9_maps_to_saved_server_slots() {
+        assert_eq!(shortcut_server_slot(0x31, true, false, false, false, false), Some(0));
+        assert_eq!(shortcut_server_slot(0x39, true, false, false, false, false), Some(8));
+        assert_eq!(shortcut_server_slot(0x30, true, false, false, false, false), None);
+        assert_eq!(shortcut_server_slot(0x31, false, false, false, false, false), None);
+        assert_eq!(shortcut_server_slot(0x31, true, true, false, false, false), None);
+        assert_eq!(shortcut_server_slot(0x31, true, false, true, false, false), None);
+        assert_eq!(shortcut_server_slot(0x31, true, false, false, true, false), None);
+        assert_eq!(shortcut_server_slot(0x31, true, false, false, false, true), None);
+    }
+
+    #[test]
     fn the_tray_names_the_current_keys_and_state() {
         let mut prefs = config::DesktopPrefs { mute_label: "F8".into(), ..Default::default() };
-        assert_eq!(tray_labels(&prefs, (true, true, false)).0, "Unmute microphone (F8)");
-        assert_eq!(tray_labels(&prefs, (true, false, false)).1, "Deafen (Ctrl Shift D)");
-        assert_eq!(tray_labels(&prefs, (true, true, true)).1, "Undeafen (Ctrl Shift D)");
-        assert_eq!(tray_labels(&prefs, (true, true, true)).0, "Muted while deafened (F8)");
-        assert_eq!(tray_labels(&prefs, (false, false, false)).0, "Mute or unmute microphone (F8)");
+        let v = |connected, muted, deafened| servers::VoiceState {
+            connected,
+            muted,
+            deafened,
+            mic_on: connected && !muted && !deafened,
+            ..Default::default()
+        };
+        assert_eq!(tray::tray_model(&prefs, &v(true, true, false), None).mute_text, "Unmute mic (F8)");
+        assert_eq!(tray::tray_model(&prefs, &v(true, false, false), None).deafen_text, "Deafen (Ctrl Shift D)");
+        assert_eq!(tray::tray_model(&prefs, &v(true, true, true), None).deafen_text, "Undeafen (Ctrl Shift D)");
+        assert_eq!(tray::tray_model(&prefs, &v(true, true, true), None).mute_text, "Muted while deafened (F8)");
+        assert_eq!(tray::tray_model(&prefs, &v(false, false, false), None).mute_text, "Mute or unmute mic (F8)");
         prefs.global_hotkeys = false;
-        assert_eq!(tray_labels(&prefs, (true, false, false)).0, "Mute microphone");
+        assert_eq!(tray::tray_model(&prefs, &v(true, false, false), None).mute_text, "Mute mic");
     }
 }
 
-/// Relabel the tray's mute and deafen items; `voice` is a new state report.
-fn refresh_tray(prefs: &config::DesktopPrefs, voice: Option<(bool, bool, bool)>) {
+/// Relabel the tray's voice and sharing items; `voice` and `share` update the
+/// cached snapshots when supplied (`None` keeps the previous snapshot).
+fn refresh_tray(
+    prefs: &config::DesktopPrefs,
+    voice: Option<servers::VoiceState>,
+    share: Option<Option<tray::TrayShare<'_>>>,
+) {
     if let Some(v) = voice {
-        TRAY_VOICE.with(|c| c.set(v));
+        TRAY_VOICE.with(|c| *c.borrow_mut() = v);
     }
-    let state = TRAY_VOICE.with(std::cell::Cell::get);
-    let (mute, deafen) = tray_labels(prefs, state);
+    if let Some(s) = share {
+        TRAY_SHARE.with(|c| {
+            *c.borrow_mut() = s.map(|s| CachedShare {
+                title: s.title.to_owned(),
+                paused: s.paused,
+                can_resume: s.can_resume,
+            });
+        });
+    }
+    let state = TRAY_VOICE.with(|c| c.borrow().clone());
+    let cached_share = TRAY_SHARE.with(|c| c.borrow().clone());
+    let share_ref = cached_share.as_ref().map(|c| tray::TrayShare {
+        title: &c.title,
+        paused: c.paused,
+        can_resume: c.can_resume,
+    });
+    let model = tray::tray_model(prefs, &state, share_ref);
     TRAY_ITEMS.with(|t| {
-        if let Some((m, d, _)) = t.borrow().as_ref() {
-            m.set_text(mute);
-            // The mute item does nothing while deafened (the page answers
-            // "Undeafen first"), so it is shown disabled.
-            m.set_enabled(!(state.0 && state.2));
-            d.set_text(deafen);
+        if let Some(handles) = t.borrow_mut().as_mut() {
+            handles.status.set_text(model.status_text);
+            handles.mute.set_text(model.mute_text);
+            handles.mute.set_enabled(model.mute_enabled);
+            handles.deafen.set_text(model.deafen_text);
+            handles.deafen.set_enabled(model.deafen_enabled);
+            handles.leave.set_enabled(model.leave_enabled);
+            // W172: insert "Resume <title>" directly above Stop sharing only
+            // while paused and resumable; remove it otherwise.
+            match model.resume_text {
+                Some(label) => {
+                    handles.resume.set_text(label);
+                    handles.resume.set_enabled(true);
+                    if !handles.resume_inserted {
+                        let index = 6 + usize::from(handles.devices.is_some());
+                        handles.resume_inserted = handles.menu.insert(&handles.resume, index).is_ok();
+                    }
+                }
+                None => {
+                    if handles.resume_inserted {
+                        let _ = handles.menu.remove(&handles.resume);
+                        handles.resume_inserted = false;
+                    }
+                }
+            }
+            handles.stop_share.set_text(model.share_text);
+            handles.stop_share.set_enabled(model.share_enabled);
         }
     });
 }
 
-fn tray_status(servers: &servers::Servers, title: Option<&str>) -> TrayStatus {
+fn tray_status(servers: &servers::Servers, share: Option<tray::TrayShare<'_>>) -> TrayStatus {
     let voice = match servers.voice_state() {
         (false, ..) => Voice::Idle,
         (_, _, true) => Voice::Deafened,
         _ if servers.mic_on() => Voice::Live,
         _ => Voice::Muted,
     };
-    TrayStatus { voice, sharing: title.is_some() || servers.browser_share().is_some(), unread: servers.has_unread() }
-}
-
-fn tray_notice(status: TrayStatus) -> String {
-    let call = match status.voice {
-        Voice::Idle => "You’re not in a call.",
-        Voice::Live => "You’re still in a call. Your mic is on.",
-        Voice::Muted => "You’re still in a call. Your mic is off.",
-        Voice::Deafened => "You’re still in a call. You’re deafened and your mic is off.",
-    };
-    let sharing = if status.sharing { " You’re still sharing." } else { "" };
-    format!("{call}{sharing} Open Noise from the system tray or choose Exit Noise to quit.")
-}
-
-fn tray_tooltip_text(status: TrayStatus, title: Option<&str>) -> String {
-    let mut tip = match status.voice {
-        Voice::Idle => "Noise",
-        Voice::Live => "Noise — In voice (Mic on)",
-        Voice::Muted => "Noise — In voice (Mic off)",
-        Voice::Deafened => "Noise — In voice (Deafened)",
-    }.to_owned();
-    if status.unread {
-        tip.push_str(" · Unread");
+    TrayStatus {
+        voice,
+        sharing: share.is_some() || servers.browser_share().is_some(),
+        unread: servers.has_unread(),
     }
-    if let Some(title) = title {
-        tip.push_str(" · Sharing");
-        if !title.is_empty() {
-            tip.push(' ');
-            tip.extend(title.chars().filter(|c| !c.is_control()).take(38));
-        }
-    }
-    tip
 }
 
-fn refresh_tray_status(tray: Option<&tray_icon::TrayIcon>, servers: &servers::Servers, title: Option<&str>) {
+fn refresh_tray_status(
+    tray: Option<&tray_icon::TrayIcon>,
+    servers: &servers::Servers,
+    share: Option<tray::TrayShare<'_>>,
+) {
+    let cached = share.map(|s| CachedShare {
+        title: s.title.to_owned(),
+        paused: s.paused,
+        can_resume: s.can_resume,
+    });
+    TRAY_SHARE.with(|s| *s.borrow_mut() = cached);
     let Some(tray) = tray else { return };
-    let status = tray_status(servers, title);
-    let title = title.or(status.sharing.then_some(""));
+    let status = tray_status(servers, share);
     let changed = TRAY_STATUS.with(|s| s.get() != status);
-    if changed && let Ok(image) = TrayIconImage::from_rgba(status.rgba(), 32, 32)
+    if changed
+        && let Ok(image) = TrayIconImage::from_rgba(status.rgba(), 32, 32)
         && tray.set_icon(Some(image)).is_ok()
     {
         TRAY_STATUS.with(|s| s.set(status));
     }
-    let title_changed = TRAY_SHARE.with(|s| {
-        let mut slot = s.borrow_mut();
-        if slot.as_deref() == title {
+    let voice = servers.voice_detail();
+    let tip = tray::tray_tooltip(status, &voice, share);
+    let tip_changed = TRAY_TOOLTIP.with(|t| {
+        let mut slot = t.borrow_mut();
+        if *slot == tip {
             false
         } else {
-            *slot = title.map(str::to_owned);
+            *slot = tip.clone();
             true
         }
     });
-    if changed || title_changed {
-        let _ = tray.set_tooltip(Some(tray_tooltip_text(status, title)));
+    if changed || tip_changed {
+        let _ = tray.set_tooltip(Some(tip));
     }
-    if !title_changed {
-        return;
-    }
-    TRAY_ITEMS.with(|t| {
-        if let Some((_, _, stop_share)) = t.borrow().as_ref() {
-            match title {
-                Some(name) if !name.is_empty() => {
-                    let short: String = name.chars().take(48).collect();
-                    stop_share.set_text(format!("Stop sharing · {short}"));
-                    stop_share.set_enabled(true);
-                }
-                Some(_) => {
-                    stop_share.set_text("Stop sharing");
-                    stop_share.set_enabled(true);
-                }
-                None => {
-                    stop_share.set_text("Not sharing");
-                    stop_share.set_enabled(false);
-                }
-            }
-        }
-    });
 }
 
 /// Recovery from a stalled or failed WebView (F-04), bounded: each page's
@@ -4043,7 +5608,7 @@ impl Recovery {
 
 fn webview2_startup_error_message(detail: &str) -> String {
     format!(
-        "Noise could not start Microsoft Edge WebView2.\n\n\
+        "Couldn’t start Microsoft Edge WebView2.\n\n\
          Run Noise-Setup.exe to install or repair the Microsoft Edge WebView2 Runtime, then try again.\n\n\
          Details: {detail}"
     )
@@ -4054,17 +5619,11 @@ fn should_show_startup_dialog() -> bool {
 }
 
 fn show_startup_error(message: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    use windows::core::{PCWSTR, w};
-    let wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: NUL-terminated UTF-16 message with static title, owned by no window.
-    unsafe {
-        MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("Noise"), MB_OK | MB_ICONERROR);
-    }
+    dialog::dismiss(message);
 }
 
 /// "Noise had a problem": asked once at a time, on its own thread so the
-/// event loop keeps running; Retry restarts Noise (`RestartRequested`).
+/// event loop keeps running. Restart posts `RestartRequested`.
 fn show_problem(proxy: &EventLoopProxy<UserEvent>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static SHOWN: AtomicBool = AtomicBool::new(false);
@@ -4073,19 +5632,11 @@ fn show_problem(proxy: &EventLoopProxy<UserEvent>) {
     }
     let proxy = proxy.clone();
     std::thread::spawn(move || {
-        use windows::Win32::UI::WindowsAndMessaging::{IDRETRY, MB_ICONWARNING, MB_RETRYCANCEL, MessageBoxW};
-        use windows::core::w;
-        // SAFETY: a modal message box with static strings, owned by no window.
-        let choice = unsafe {
-            MessageBoxW(
-                None,
-                w!("Noise had a problem and stopped responding.\n\nChoose Retry to restart Noise."),
-                w!("Noise"),
-                MB_RETRYCANCEL | MB_ICONWARNING,
-            )
-        };
+        let restart = dialog::confirm(
+            None, "Restart Noise?", "Noise stopped responding.", "Restart",
+        );
         SHOWN.store(false, Ordering::SeqCst);
-        if choice == IDRETRY {
+        if restart {
             let _ = proxy.send_event(UserEvent::RestartRequested);
         }
     });
@@ -4214,17 +5765,25 @@ fn install_webview_hooks(
     proxy: EventLoopProxy<UserEvent>,
     page: u64,
     nav_epoch: Arc<AtomicU64>,
-) {
+) -> bool {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-        COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_CHECK_BOX,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_RADIO,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU, COREWEBVIEW2_KEY_EVENT_KIND,
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+        COREWEBVIEW2_PHYSICAL_KEY_STATUS, ICoreWebView2_11, ICoreWebView2Settings5,
     };
     use webview2_com::{
         AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler,
-        NavigationCompletedEventHandler, PermissionRequestedEventHandler,
-        ProcessFailedEventHandler,
+        ContextMenuRequestedEventHandler, NavigationCompletedEventHandler,
+        PermissionRequestedEventHandler, ProcessFailedEventHandler, ZoomFactorChangedEventHandler,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows::core::{Interface, PWSTR};
     use wry::WebViewExtWindows;
     const VK_SPACE: u32 = 0x20;
 
@@ -4248,6 +5807,96 @@ fn install_webview_hooks(
                 args.SetHandled(true)?;
                 if !status.WasKeyDown.as_bool() {
                     let _ = proxy_keys.send_event(UserEvent::SystemMenu);
+                }
+            } else if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                && GetForegroundWindow() == parent
+            {
+                let ctrl = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
+                let alt = status.IsMenuKeyDown.as_bool() || GetKeyState(i32::from(VK_MENU.0)) < 0;
+                let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+                let win = GetKeyState(i32::from(VK_LWIN.0)) < 0 || GetKeyState(i32::from(VK_RWIN.0)) < 0;
+                let repeat = status.WasKeyDown.as_bool();
+                if let Some(slot) = shortcut_server_slot(key, ctrl, alt, shift, win, repeat) {
+                    args.SetHandled(true)?;
+                    let _ = proxy_keys.send_event(UserEvent::SwitchServerSlot(slot));
+                } else if let Some(action) = zoom::shortcut_action(key, ctrl, alt, shift, win, repeat) {
+                    args.SetHandled(true)?;
+                    let _ = proxy_keys.send_event(UserEvent::Zoom(action));
+                }
+            }
+        }
+        Ok(())
+    }));
+    // W198: observe Ctrl+wheel zoom changes so we clamp them into 80-200 %,
+    // sync across open servers, persist, and realign custom caption buttons.
+    let proxy_zoom = proxy.clone();
+    let zoom_changed = ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
+        if let Some(controller) = controller {
+            let mut factor = 1.0f64;
+            // SAFETY: COM query on the sender controller on the UI thread.
+            if unsafe { controller.ZoomFactor(&mut factor) }.is_ok() {
+                let _ = proxy_zoom.send_event(UserEvent::ZoomFactorObserved { page, factor });
+            }
+        }
+        Ok(())
+    }));
+    // W199: keep Windows' native text & spell-check menu in editable fields
+    // (stripping browser-only items), allow Copy on selected text in the
+    // launcher, and suppress WebView2's page menu everywhere else.
+    let is_launcher = page == servers::LAUNCHER;
+    let context_menu = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        // SAFETY: COM calls on WebView2 context-menu event args on the UI thread.
+        unsafe {
+            let Ok(target) = args.ContextMenuTarget() else {
+                let _ = args.SetHandled(true);
+                return Ok(());
+            };
+            let mut editable = windows::core::BOOL::default();
+            let mut has_sel = windows::core::BOOL::default();
+            let _ = target.IsEditable(&mut editable);
+            let _ = target.HasSelection(&mut has_sel);
+            let Ok(items) = args.MenuItems() else {
+                let _ = args.SetHandled(true);
+                return Ok(());
+            };
+            let mut count = 0u32;
+            if items.Count(&mut count).is_err() {
+                let _ = args.SetHandled(true);
+                return Ok(());
+            }
+            let mut descs = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let Ok(item) = items.GetValueAtIndex(i) else { continue };
+                let mut raw_kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND::default();
+                let _ = item.Kind(&mut raw_kind);
+                let kind = match raw_kind {
+                    k if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND => context_menu::MenuItemKind::Command,
+                    k if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_CHECK_BOX => context_menu::MenuItemKind::CheckBox,
+                    k if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_RADIO => context_menu::MenuItemKind::Radio,
+                    k if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR => context_menu::MenuItemKind::Separator,
+                    k if k == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU => context_menu::MenuItemKind::Submenu,
+                    _ => context_menu::MenuItemKind::Command,
+                };
+                let mut raw_name = PWSTR::null();
+                let name = if item.Name(&mut raw_name).is_ok() {
+                    webview2_com::take_pwstr(raw_name)
+                } else {
+                    String::new()
+                };
+                descs.push(context_menu::MenuItemDesc { kind, name });
+            }
+            match context_menu::filter_menu(editable.as_bool(), is_launcher, has_sel.as_bool(), &descs) {
+                context_menu::MenuFilterPlan::Suppress => {
+                    let _ = args.SetHandled(true);
+                }
+                context_menu::MenuFilterPlan::KeepAll => {}
+                context_menu::MenuFilterPlan::RemoveDescending(indices) => {
+                    for idx in indices {
+                        if let Ok(i) = u32::try_from(idx) {
+                            let _ = items.RemoveValueAtIndex(i);
+                        }
+                    }
                 }
             }
         }
@@ -4334,18 +5983,21 @@ fn install_webview_hooks(
             let Some(args) = args else { return Ok(()) };
             let mut success = windows::core::BOOL::default();
             let mut web_error = COREWEBVIEW2_WEB_ERROR_STATUS::default();
-            let mut status = 0i32;
+            let mut status = None;
             // SAFETY: COM queries on the event's own arguments, on the UI thread.
             unsafe {
                 args.IsSuccess(&mut success)?;
                 args.WebErrorStatus(&mut web_error)?;
                 if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
-                    let _ = args2.HttpStatusCode(&mut status);
+                    let mut code = 0i32;
+                    if args2.HttpStatusCode(&mut code).is_ok() {
+                        status = u16::try_from(code).ok();
+                    }
                 }
             }
             let _ = proxy.send_event(UserEvent::MainDocumentLoaded {
                 page,
-                status: u16::try_from(status).unwrap_or(0),
+                status,
                 success: success.as_bool(),
                 web_error: web_error.0,
             });
@@ -4357,11 +6009,52 @@ fn install_webview_hooks(
     // SAFETY: registering handlers on wry's live controller and core webview
     // (they live as long as the webview; the tokens are not needed), and a
     // query of its browser process id.
+    let mut system_text_menu = false;
     unsafe {
         if webview.webview().BrowserProcessId(&mut browser_pid).is_ok() {
             BROWSER_PID.store(browser_pid, std::sync::atomic::Ordering::SeqCst);
         }
+        // Pinch zoom stays off (W198); keyboard + Ctrl+wheel stay on.
+        if let Ok(settings) = webview.webview().Settings()
+            && let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>()
+        {
+            let _ = settings5.SetIsPinchZoomEnabled(false);
+        }
         let _ = webview.controller().add_AcceleratorKeyPressed(&keys, &mut token);
+        let _ = webview.controller().add_ZoomFactorChanged(&zoom_changed, &mut token);
+        // N1b I9: advertise `systemTextMenu = true` ONLY when `ContextMenuRequested`
+        // AND its document-init flag script both actually succeed. In every
+        // failure case, disable WebView2's default context menu so the page
+        // keeps its own text menu and WebView2's page menu never leaks.
+        let mut cm_token = 0i64;
+        if let Ok(wv11) = webview.webview().cast::<ICoreWebView2_11>()
+            && wv11.add_ContextMenuRequested(&context_menu, &mut cm_token).is_ok()
+        {
+            let flag_script = windows::core::w!(
+                "if (window.__noiseDesktop) window.__noiseDesktop.systemTextMenu = true;"
+            );
+            if webview
+                .webview()
+                .AddScriptToExecuteOnDocumentCreated(flag_script, None)
+                .is_ok()
+            {
+                system_text_menu = true;
+            } else {
+                let _ = wv11.remove_ContextMenuRequested(cm_token);
+                log::line(
+                    "webview",
+                    "AddScriptToExecuteOnDocumentCreated failed for systemTextMenu; disabling default context menus",
+                );
+            }
+        } else {
+            log::line(
+                "webview",
+                "ContextMenuRequested unavailable or registration failed; disabling default context menus",
+            );
+        }
+        if !system_text_menu && let Ok(settings) = webview.webview().Settings() {
+            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+        }
         let _ = webview.webview().add_ContainsFullScreenElementChanged(&fullscreen, &mut token);
         let _ = webview.webview().add_ProcessFailed(&process_failed, &mut token);
         let _ = webview.webview().add_PermissionRequested(&permission, &mut token);
@@ -4369,6 +6062,7 @@ fn install_webview_hooks(
             let _ = webview.webview().add_NavigationCompleted(completed, &mut token);
         }
     }
+    system_text_menu
 }
 
 /// Open the system menu for Alt+Space, if Noise is still the shown,
@@ -4449,21 +6143,49 @@ thread_local! {
 }
 
 const WINDOW_HOOK_ID: usize = 0x4e53_484f;
+/// `WM_COPYDATA` tag identifying a URL handed off by a second Noise launch (C19).
+const COPYDATA_OPEN_URL: usize = 0x4E53_5552;
+/// Explicit `LRESULT` returned by the primary Noise window when `WM_COPYDATA`
+/// verified the sender process and accepted the URL (N1b I6).
+const COPYDATA_ACCEPTED: isize = 0x4E53_4F4B;
+
+fn copydata_accepted(sent: isize, result: usize) -> bool {
+    sent != 0 && result == COPYDATA_ACCEPTED as usize
+}
+
+/// N1b I5: remove any `pending-launch-url*.txt` left on disk by an earlier
+/// build so invites never persist in plaintext files.
+fn cleanup_stale_pending_launch_files(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with("pending-launch-url") && name.ends_with(".txt") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
 
 /// Subclass the top-level window (tao exposes neither registered messages
 /// nor WM_DISPLAYCHANGE): the show message from a second launch becomes
-/// `TrayShow`, so the window is shown through tao (its cached visibility
-/// stays right) and brought to the front if Windows allows it;
-/// WM_DISPLAYCHANGE becomes `DisplayChanged`. The window is marked with a
-/// property so a second launch can find it (and grant the foreground to
-/// its process only). Torn down on WM_NCDESTROY.
-fn install_window_hook(hwnd: isize, proxy: EventLoopProxy<UserEvent>) {
+/// `TrayShow`, WM_COPYDATA with `COPYDATA_OPEN_URL` becomes
+/// `ExternalLaunchUrl`, and WM_DISPLAYCHANGE becomes `DisplayChanged`. The
+/// window is marked with a property so a second launch can find it (and grant
+/// the foreground to its process only). Torn down on WM_NCDESTROY.
+fn install_window_hook(hwnd: isize, proxy: EventLoopProxy<UserEvent>) -> bool {
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, MSGFLT_ALLOW, RemovePropW, SetPropW, WM_DISPLAYCHANGE,
-        WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
-        WM_NCDESTROY,
+        ChangeWindowMessageFilterEx, MSGFLT_ALLOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+        PBT_APMSUSPEND, RemovePropW, SetPropW, WM_COPYDATA, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_NCDESTROY,
+        WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
 
     unsafe extern "system" fn hook(
@@ -4476,9 +6198,10 @@ fn install_window_hook(hwnd: isize, proxy: EventLoopProxy<UserEvent>) {
     ) -> LRESULT {
         if msg == WM_NCDESTROY {
             WINDOW_HOOK.with(|h| h.borrow_mut().take());
-            // SAFETY: our subclass and property on the window being
-            // destroyed, on its thread.
+            // SAFETY: our subclass, WTS notification and property on the
+            // window being destroyed, on its thread.
             unsafe {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 let marker = window_marker();
                 let _ = RemovePropW(hwnd, windows::core::PCWSTR(marker.as_ptr()));
                 let _ = RemoveWindowSubclass(hwnd, Some(hook), WINDOW_HOOK_ID);
@@ -4503,17 +6226,76 @@ fn install_window_hook(hwnd: isize, proxy: EventLoopProxy<UserEvent>) {
                 // SAFETY: the default handling first (tao's), then our fit.
                 let handled = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
                 placement::dpi_changed(hwnd);
+                WINDOW_HOOK.with(|h| {
+                    if let Some((_, proxy)) = h.borrow().as_ref() {
+                        let _ = proxy.send_event(UserEvent::TaskbarChanged);
+                    }
+                });
                 return handled;
             }
             _ => {}
+        }
+        if msg == WM_COPYDATA && lparam.0 != 0 {
+            use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+            // The supplied HWND must belong to a process at our path. This
+            // filters accidental senders, it cannot authenticate WM_COPYDATA.
+            let sender_hwnd = HWND(wparam.0 as *mut core::ffi::c_void);
+            let trusted_sender = !sender_hwnd.is_invalid()
+                && unsafe { IsWindow(Some(sender_hwnd)).as_bool() }
+                && window_pid(sender_hwnd).is_some_and(same_noise_process);
+            if !trusted_sender {
+                return LRESULT(0);
+            }
+            // SAFETY: lparam points to a valid COPYDATASTRUCT for the duration
+            // of WM_COPYDATA. Validate tag, size, UTF-8 and URL before accepting.
+            let url = unsafe {
+                let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+                if cds.dwData == COPYDATA_OPEN_URL
+                    && !cds.lpData.is_null()
+                    && (1..=2048).contains(&cds.cbData)
+                {
+                    let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                    std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(|raw| normalize_server_url(raw).map(|(clean, _)| clean))
+                } else {
+                    None
+                }
+            };
+            if let Some(url) = url {
+                let proxy = WINDOW_HOOK.with(|h| h.borrow().as_ref().map(|(_, p)| p.clone()));
+                if let Some(proxy) = proxy
+                    && proxy.send_event(UserEvent::ExternalLaunchUrl(url)).is_ok()
+                {
+                    return LRESULT(COPYDATA_ACCEPTED);
+                }
+            }
+            return LRESULT(0);
         }
         let event = WINDOW_HOOK.with(|h| {
             let h = h.borrow();
             let (show, proxy) = h.as_ref()?;
             let event = if msg == *show && *show != 0 {
                 UserEvent::TrayShow
+            } else if taskbar::button_created(msg) {
+                UserEvent::TaskbarChanged
             } else if msg == WM_DISPLAYCHANGE {
                 UserEvent::DisplayChanged
+            } else if msg == WM_POWERBROADCAST {
+                let power = match wparam.0 as u32 {
+                    PBT_APMSUSPEND => Some(lifecycle::PowerEvent::Suspend),
+                    PBT_APMRESUMEAUTOMATIC => Some(lifecycle::PowerEvent::ResumeAutomatic),
+                    PBT_APMRESUMESUSPEND => Some(lifecycle::PowerEvent::ResumeSuspend),
+                    _ => None,
+                };
+                UserEvent::PowerEvent(power?)
+            } else if msg == WM_WTSSESSION_CHANGE {
+                let locked = match wparam.0 as u32 {
+                    WTS_SESSION_LOCK => Some(true),
+                    WTS_SESSION_UNLOCK => Some(false),
+                    _ => None,
+                };
+                UserEvent::SessionChange { locked: locked? }
             } else {
                 return None;
             };
@@ -4539,6 +6321,7 @@ fn install_window_hook(hwnd: isize, proxy: EventLoopProxy<UserEvent>) {
     WINDOW_HOOK.with(|h| *h.borrow_mut() = Some((show, proxy)));
     // SAFETY: our own top-level window, on its thread; the subclass and
     // the property are removed on WM_NCDESTROY.
+    let mut wts_registered = false;
     unsafe {
         if show != 0 {
             let _ = ChangeWindowMessageFilterEx(hwnd, show, MSGFLT_ALLOW, None);
@@ -4546,8 +6329,14 @@ fn install_window_hook(hwnd: isize, proxy: EventLoopProxy<UserEvent>) {
         if SetWindowSubclass(hwnd, Some(hook), WINDOW_HOOK_ID, 0).as_bool() {
             let marker = window_marker();
             let _ = SetPropW(hwnd, windows::core::PCWSTR(marker.as_ptr()), Some(HANDLE(std::ptr::without_provenance_mut(1))));
+            if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok() {
+                wts_registered = true;
+            } else {
+                log::line("lifecycle", "WTSRegisterSessionNotification failed; will retry");
+            }
         }
     }
+    wts_registered
 }
 
 fn acquire_single_instance() -> Option<SingleInstanceGuard> {
@@ -4608,52 +6397,160 @@ impl Drop for ShowPending {
     }
 }
 
-/// Ask the running instance to show itself. It shows itself through tao
-/// (calling `ShowWindow` from here would leave its cached visibility stale,
-/// so a later close to the tray would not hide it). Its window is found by
-/// its marker property, polling up to 5 s while it starts; this launch was
-/// started by the user, so it lets that window's process take the
-/// foreground, and only when it runs this same executable file. Still no
-/// window after the full 5 s: the request is left in `pending` for the
-/// running instance to pick up once its window is ready, and a marked
-/// window that came up after the last look is told directly.
-fn focus_existing_window(pending: Option<&ShowPending>) {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW};
-    let show = show_message();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let marked = noise_windows();
-        if !marked.is_empty() {
-            post_show(show, &marked);
-            return;
+/// Hidden message-only window created briefly by a second Noise launch so
+/// `WM_COPYDATA` passes a real sender `HWND` whose process identity the
+/// primary instance can verify (N1b I6). Never visible and never takes focus.
+struct MessageOnlyHwnd(windows::Win32::Foundation::HWND);
+
+impl MessageOnlyHwnd {
+    fn create() -> Option<Self> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        use windows::core::{PCWSTR, w};
+        // SAFETY: creating a message-only static window owned by this thread.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .ok()
+            .map(Self)
         }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    // No marked window within the startup deadline: leave the request for
-    // the running instance first (it may still be starting) ...
-    match pending {
-        Some(pending) => pending.set(),
-        // SAFETY: a registered message posted to top-level windows; only
-        // Noise windows know it.
-        None if show != 0 => unsafe {
-            let _ = PostMessageW(Some(HWND_BROADCAST), show, WPARAM(0), LPARAM(0));
-        },
-        None => {}
-    }
-    // ... and tell it directly if it came up after the last look (a second
-    // show changes nothing).
-    let marked = noise_windows();
-    if !marked.is_empty() {
-        post_show(show, &marked);
     }
 }
 
-/// Post the show message to the marked windows, granting the foreground to
-/// a window's process only when it runs this same executable file.
+impl Drop for MessageOnlyHwnd {
+    fn drop(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        // SAFETY: destroying our own message-only window on its owning thread.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+/// Ask the running instance to show itself (and deliver `url` via `WM_COPYDATA`
+/// only, waiting up to 15 s for its window to accept). Never writes URLs or
+/// invites to disk (N1b I5 + I6): if delivery fails after 15 s, raises the
+/// first window and drops the address.
+fn focus_existing_window(pending: Option<&ShowPending>, url: Option<&str>) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let show = show_message();
+    let url = url.map(str::to_owned);
+    let (done, delivered) = std::sync::mpsc::channel();
+    // Bound enumeration and peer queries too. This is the outgoing second
+    // process, which exits as soon as the handoff or its budget ends.
+    std::thread::spawn(move || {
+        let sender = url.as_ref().and_then(|_| MessageOnlyHwnd::create());
+        while Instant::now() < deadline {
+            let marked = noise_windows();
+            if !marked.is_empty() {
+                let accepted = match &url {
+                    Some(url) => sender.as_ref().is_some_and(|sender| {
+                        send_url_copydata(&marked, sender.0, url, deadline)
+                    }),
+                    None => {
+                        post_show(show, &marked);
+                        true
+                    }
+                };
+                if accepted {
+                    let _ = done.send(());
+                    return;
+                }
+            }
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+        }
+    });
+    if delivered.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok() {
+        return;
+    }
+    // A racing primary either consumes the event at startup or receives Show.
+    // The fallback never carries a URL or waits for another process.
+    if let Some(pending) = pending {
+        pending.set();
+    }
+    if show != 0 {
+        // SAFETY: registered, data-free message to top-level windows.
+        unsafe { let _ = PostMessageW(Some(HWND_BROADCAST), show, WPARAM(0), LPARAM(0)); }
+    }
+}
+
+fn handoff_timeout_ms(deadline: std::time::Instant, now: std::time::Instant) -> Option<u32> {
+    let ms = deadline.saturating_duration_since(now).as_millis().min(2000) as u32;
+    (ms > 0).then_some(ms)
+}
+
+/// Deliver `url` to a verified primary Noise window via `WM_COPYDATA`.
+/// Returns `true` ONLY when a window running the same Noise executable
+/// explicitly answers `COPYDATA_ACCEPTED` (N1b I6).
+fn send_url_copydata(
+    windows: &[windows::Win32::Foundation::HWND],
+    sender_hwnd: windows::Win32::Foundation::HWND,
+    url: &str,
+    deadline: std::time::Instant,
+) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA,
+    };
+    let bytes = url.as_bytes();
+    if bytes.is_empty() || bytes.len() > 2048 {
+        return false;
+    }
+    for &hwnd in windows {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        // SAFETY: check the peer's executable path before transferring the URL.
+        unsafe {
+            let Some(pid) = window_pid(hwnd).filter(|&p| same_noise_process(p)) else {
+                continue;
+            };
+            let _ = AllowSetForegroundWindow(pid);
+            let cds = COPYDATASTRUCT {
+                dwData: COPYDATA_OPEN_URL,
+                cbData: bytes.len() as u32,
+                lpData: bytes.as_ptr() as *mut core::ffi::c_void,
+            };
+            let mut result = 0usize;
+            let Some(timeout) = handoff_timeout_ms(deadline, std::time::Instant::now()) else {
+                break;
+            };
+            let sent = SendMessageTimeoutW(
+                hwnd,
+                WM_COPYDATA,
+                WPARAM(sender_hwnd.0 as usize),
+                LPARAM(&cds as *const COPYDATASTRUCT as isize),
+                SMTO_ABORTIFHUNG,
+                timeout,
+                Some(&mut result),
+            );
+            if copydata_accepted(sent.0, result) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Post the show message to marked Noise windows, granting the foreground only
+/// to processes running this same executable.
 fn post_show(show: u32, windows: &[windows::Win32::Foundation::HWND]) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW};
@@ -4661,12 +6558,9 @@ fn post_show(show: u32, windows: &[windows::Win32::Foundation::HWND]) {
         return;
     }
     for &hwnd in windows {
-        // SAFETY: a grant to one process and a registered message only
-        // Noise windows know.
+        // SAFETY: a grant to one process and a message only Noise windows know.
         unsafe {
-            if let Some(pid) = window_pid(hwnd)
-                && same_image(pid)
-            {
+            if let Some(pid) = window_pid(hwnd).filter(|&p| same_noise_process(p)) {
                 let _ = AllowSetForegroundWindow(pid);
             }
             let _ = PostMessageW(Some(hwnd), show, WPARAM(0), LPARAM(0));
@@ -4711,10 +6605,9 @@ fn window_pid(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
 
-/// Whether process `pid` runs the same executable file as this one: the
-/// same volume serial number and 128-bit file ID (not a path comparison).
-/// Unknown counts as not the same.
-fn same_image(pid: u32) -> bool {
+/// Filter by process image path only. Reopening the file would identify
+/// whatever an updater last put there, and introduces disk IO in the hook.
+fn same_noise_process(pid: u32) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -4722,61 +6615,107 @@ fn same_image(pid: u32) -> bool {
     // SAFETY: the pseudo-handle needs no closing; the other handle is
     // closed before returning.
     unsafe {
-        let Some(own) = image_identity(GetCurrentProcess()) else { return false };
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
-        let other = image_identity(process);
+        let Some(own) = process_image_path(GetCurrentProcess()) else {
+            return false;
+        };
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let other = process_image_path(process);
         let _ = CloseHandle(process);
-        other == Some(own)
+        other.is_some_and(|other| same_win32_path(&own, &other))
     }
 }
 
-/// The volume serial number and file ID of a process's executable file.
+fn same_win32_path(a: &[u16], b: &[u16]) -> bool {
+    !a.is_empty()
+        && a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| x == y || (x < 128 && y < 128 && (x as u8).eq_ignore_ascii_case(&(y as u8))))
+}
+
+/// The full Win32 executable path of a process.
 ///
 /// # Safety
 /// `process` must be a valid handle with query access.
-unsafe fn image_identity(process: windows::Win32::Foundation::HANDLE) -> Option<(u64, [u8; 16])> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo,
-        GetFileInformationByHandleEx, OPEN_EXISTING,
-    };
+unsafe fn process_image_path(process: windows::Win32::Foundation::HANDLE) -> Option<Vec<u16>> {
     use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
     // Long paths included; the UTF-16 path is used as it is.
     let mut path = vec![0u16; 32_768];
     let mut len = (path.len() - 1) as u32;
-    // SAFETY: the buffer and its length are valid; the file handle is
-    // closed before returning; FILE_ID_INFO is plain data of the given size.
+    // SAFETY: the UTF-16 buffer has room for the requested length.
     unsafe {
         QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, windows::core::PWSTR(path.as_mut_ptr()), &mut len)
             .ok()?;
-        path[len as usize] = 0;
-        let file = CreateFileW(
-            windows::core::PCWSTR(path.as_ptr()),
-            FILE_READ_ATTRIBUTES.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        )
-        .ok()?;
-        let mut info = FILE_ID_INFO::default();
-        let read = GetFileInformationByHandleEx(
-            file,
-            FileIdInfo,
-            &mut info as *mut FILE_ID_INFO as *mut core::ffi::c_void,
-            size_of::<FILE_ID_INFO>() as u32,
-        );
-        let _ = CloseHandle(file);
-        read.ok()?;
-        Some((info.VolumeSerialNumber, info.FileId.Identifier))
+        path.truncate(len as usize);
+        Some(path)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_share_probe_callback_cancels_reload_or_times_out_if_the_page_hangs() {
+        use lifecycle::{BrowserShareEnforcement as Action, BrowserShareGuard};
+        use std::{sync::mpsc, time::{Duration, Instant}};
+
+        // Skip the initial 5 + 3 seconds. From the renderer query onwards
+        // use the actual callback, event delivery and deadline clock.
+        for reply in [Some("false"), Some("true"), None] {
+            let mut guard = BrowserShareGuard::default();
+            let query = Instant::now();
+            let retry = query - lifecycle::BROWSER_SHARE_CHECK_AFTER;
+            guard.arm(7, 42, retry - lifecycle::BROWSER_SHARE_RETRY_AFTER);
+            guard.enforce(retry, |_, _| true, |action| {
+                assert!(matches!(action, Action::AskAgain { page: 7, .. }));
+                true
+            });
+            let (post, events) = mpsc::channel();
+            let mut callback = None;
+            let tx = post.clone();
+            guard.enforce(query, |_, _| true, |action| {
+                let Action::Check(check) = action else { panic!("premature reload") };
+                let tx = tx.clone();
+                callback = Some(browser_share_callback(check, move |event| tx.send(event).unwrap()));
+                true
+            });
+            let callback = callback.expect("renderer query");
+            let due = guard.next_deadline().unwrap();
+            assert_eq!(due - query, Duration::from_secs(1));
+            if let Some(result) = reply {
+                callback(result.into());
+                let UserEvent::BrowserShareChecked { check, sending } = events.try_recv().unwrap() else {
+                    panic!("expected renderer result")
+                };
+                guard.renderer_answer(check, sending, Instant::now());
+            } else {
+                // Leave the callback outstanding. No IPC and no renderer answer.
+                assert!(matches!(
+                    events.recv_timeout(due.saturating_duration_since(Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                drop(callback);
+            }
+
+            // Even when the latest ordinary IPC is still in transit, an
+            // independent compliant answer must have cancelled the reload.
+            let now = Instant::now();
+            guard.queue_due(now, || post.send(UserEvent::CheckBrowserShares).is_ok());
+            let mut reloads = 0;
+            if let Ok(UserEvent::CheckBrowserShares) = events.try_recv() {
+                guard.enforce(now, |_, _| true, |action| {
+                    assert!(matches!(action, Action::Reload { page: 7, doc_gen: 42 }));
+                    reloads += 1;
+                    true
+                });
+            }
+            assert_eq!(reloads, usize::from(reply != Some("false")));
+            assert_eq!(guard.next_deadline(), None);
+        }
+    }
 
     #[test]
     fn removing_another_server_requires_local_approval() {
@@ -4832,6 +6771,7 @@ mod tests {
             "reportUnread",
             "notify",
             "saveSession",
+            "cacheOfflineClient",
             "loadSession",
             "discardExpiredSession",
             "getState",
@@ -5093,7 +7033,7 @@ mod tests {
         hotkeys::cancel_capture_ptt();
         let cap = |id: u64| PendingCapture { id, doc_gen: 1, doc_token: Some("doc-1".into()) };
         let pending = Mutex::new(Some(cap(41)));
-        let reason = "Windows did not install Noise's keyboard hook, so global keys cannot work";
+        let reason = "Couldn’t enable global keys. Restart Noise and try again.";
 
         for request in [
             CaptureRequest::Ptt,
@@ -5234,7 +7174,7 @@ mod tests {
     fn a_rebind_without_the_keyboard_hook_is_refused() {
         let mut prefs = DesktopPrefs::default();
         let before = serde_json::to_value(&prefs).unwrap();
-        let failed = || Err("Windows did not install Noise's keyboard hook, so global keys cannot work".to_owned());
+        let failed = || Err("Couldn’t enable global keys. Restart Noise and try again.".to_owned());
         let refused = apply_partial_prefs(&mut prefs, &json!({"muteVk": 0x75, "muteMods": 4}), failed(), true);
         assert_eq!(refused, failed());
         assert_eq!(serde_json::to_value(&prefs).unwrap(), before);
@@ -5260,7 +7200,7 @@ mod tests {
 
         let before = serde_json::to_value(&prefs).unwrap();
         let refused = apply_partial_prefs_ok(&mut prefs, &json!({"deafenVk": 0x75, "deafenMods": alt, "minimizeToTray": false}));
-        assert_eq!(refused, Err("Alt F6 is already the global mute key".to_owned()));
+        assert_eq!(refused, Err("Alt F6 is already the global mute key.".to_owned()));
         assert_eq!(serde_json::to_value(&prefs).unwrap(), before, "a refused patch changes nothing");
         assert!(apply_partial_prefs_ok(&mut prefs, &json!({"deafenMods": 0})).is_err());
 
@@ -5293,11 +7233,24 @@ mod tests {
     }
 
     #[test]
+    fn normal_launch_never_removes_start_at_login() {
+        assert!(!uninstall_requested(&[], || panic!("ordinary launch")));
+        assert!(!uninstall_requested(&["--after-update".into()], || panic!("upgrade")));
+        let mut cleaned = false;
+        assert!(uninstall_requested(&[notify::UNREGISTER_ARG.into()], || cleaned = true));
+        assert!(cleaned);
+    }
+
+    #[test]
     fn get_state_and_set_prefs_follow_ducking_contract_v2() {
         let mut cfg = DesktopConfig::default();
         // Default on first install is Off (0), and getState reports duckingAvailable + prefs.duckPercent.
         let open = servers::Servers::default().status();
         let initial = state_json(&cfg, "https://noise.example.com/client/", None, true, open.clone());
+        assert_eq!(initial["startAtLogin"], json!(false));
+        cfg.prefs.launch_on_startup = true;
+        assert_eq!(state_json(&cfg, "https://noise.example.com/client/", None, true, open.clone())["startAtLogin"], json!(true));
+        cfg.prefs.launch_on_startup = false;
         assert_eq!(initial["duckingAvailable"], json!(true));
         assert_eq!(initial["openServers"], json!([]));
         assert_eq!(initial["prefs"]["duckPercent"], json!(0));
@@ -5935,5 +7888,58 @@ mod tests {
         assert!(!reverify_modal_state(true, true, false, 5, 5, Some("https://chat.example"), "https://chat.example"));
         assert!(!reverify_modal_state(true, true, true, 6, 5, Some("https://chat.example"), "https://chat.example"));
         assert!(!reverify_modal_state(true, true, true, 5, 5, Some("https://other.example"), "https://chat.example"));
+    }
+
+    #[test]
+    fn late_wts_registration_reconciles_a_lock_missed_during_startup() {
+        let mut tracker = lifecycle::LifecycleTracker::default();
+        for success in [false, false, true] {
+            assert_eq!(retry_wts_registration(|| success, || {
+                assert_eq!(
+                    tracker.reconcile_session(true),
+                    Some(lifecycle::LifecycleEvent::Lock)
+                );
+            }), success);
+            assert_eq!(tracker.is_blocked(), success);
+        }
+    }
+
+    #[test]
+    fn second_launch_each_send_spends_only_the_remaining_budget() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let limit = now + Duration::from_secs(15);
+        assert_eq!(handoff_timeout_ms(limit, now), Some(2000));
+        assert_eq!(handoff_timeout_ms(limit, now + Duration::from_millis(14997)), Some(3));
+        assert_eq!(handoff_timeout_ms(limit, limit - Duration::from_micros(990)), None);
+        assert_eq!(handoff_timeout_ms(limit, limit), None);
+        assert_eq!(handoff_timeout_ms(limit, limit + Duration::from_secs(1)), None);
+        let path: Vec<_> = "C:/Noise.exe".encode_utf16().collect();
+        assert!(same_win32_path(&path, &"c:/noise.exe".encode_utf16().collect::<Vec<_>>()));
+        assert!(!same_win32_path(&path, &"D:/Noise.exe".encode_utf16().collect::<Vec<_>>()));
+    }
+
+    /// N1b I5 + I6: second launch uses copy-data only with an explicit
+    /// accepted answer, verifies the process path, and cleans up
+    /// stale plaintext `pending-launch-url*.txt` files left by earlier builds.
+    #[test]
+    fn second_launch_copydata_acceptance_identity_and_stale_file_cleanup() {
+        assert!(copydata_accepted(1, COPYDATA_ACCEPTED as usize));
+        assert!(!copydata_accepted(0, COPYDATA_ACCEPTED as usize));
+        assert!(!copydata_accepted(1, 0));
+        assert!(!copydata_accepted(1, 1));
+        assert!(same_noise_process(std::process::id()));
+        assert!(!same_noise_process(0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("pending-launch-url.txt");
+        let f2 = dir.path().join("pending-launch-url-test.txt");
+        let keep = dir.path().join("desktop.json");
+        std::fs::write(&f1, "https://a.example/#invite").unwrap();
+        std::fs::write(&f2, "https://b.example/#invite").unwrap();
+        std::fs::write(&keep, "{}").unwrap();
+        cleanup_stale_pending_launch_files(dir.path());
+        assert!(!f1.exists() && !f2.exists());
+        assert!(keep.exists());
     }
 }

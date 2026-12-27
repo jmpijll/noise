@@ -70,3 +70,90 @@ struct HotkeyBinding: Codable, Equatable {
         "F17": 64, "F18": 79, "F19": 80, "F20": 90,
     ]
 }
+
+enum VoiceShortcut: String, CaseIterable {
+    case mute, deafen, ptt
+
+    init(payload: [String: Any]) throws {
+        if payload["action"] == nil { self = .mute; return }
+        guard let raw = payload["action"] as? String, let action = Self(rawValue: raw) else {
+            throw MacBridgeError("Unknown shortcut")
+        }
+        self = action
+    }
+
+    var storeKey: String { "noise.\(rawValue)Hotkey.v1" }
+    var initial: HotkeyBinding { self == .mute ? .init(key: "KeyM", modifiers: ["shift", "command"]) : .off }
+
+    func check(_ next: HotkeyBinding, against bindings: [Self: HotkeyBinding]) throws {
+        guard !next.isOff else { return }
+        for (action, other) in bindings where action != self && next.key == other.key && next.modifiers == other.modifiers {
+            throw MacBridgeError("Another Noise shortcut uses these keys")
+        }
+    }
+}
+
+/// Ignore repeated presses, including repeats after a lost-release timeout.
+struct KeyLatch {
+    private var held = Set<VoiceShortcut>()
+    mutating func edge(_ action: VoiceShortcut, down: Bool) -> Bool {
+        down ? held.insert(action).inserted : held.remove(action) != nil
+    }
+}
+
+struct TalkHold {
+    static let limit: TimeInterval = 30
+    let id: UUID
+    let document: Int?
+    let deadline: TimeInterval
+    /// The visit that owns the key-up listener, nil for a native shortcut.
+    private let sourceVisit: UUID?
+
+    init?(call: HostCallState, voice: ServerOrigin, document: Int?,
+          source: (origin: ServerOrigin, visit: UUID)? = nil, now: TimeInterval) {
+        guard source?.origin != voice, let id = call.talkTarget else { return nil }
+        self.id = id
+        self.document = document
+        deadline = now + Self.limit
+        sourceVisit = source?.visit
+    }
+
+    func owned(by visit: UUID?) -> Bool { sourceVisit == visit }
+
+    func valid(_ current: UUID?, document: Int?, now: TimeInterval) -> Bool {
+        current == id && document == self.document && now < deadline
+    }
+}
+
+/// One instance per document. A release has its own ticket since successive
+/// presses in the same call share a pttId. Only the first release arms a timer.
+enum TalkDelivery: Equatable {
+    case idle, pressed(UUID), waiting(UUID), stopping(UUID)
+
+    mutating func press(_ call: UUID) -> Bool {
+        guard self == .idle else { return false }
+        self = .pressed(call)
+        return true
+    }
+
+    mutating func release(_ call: UUID) -> UUID? {
+        guard self == .pressed(call) else { return nil }
+        let ticket = UUID()
+        self = .waiting(ticket)
+        return ticket
+    }
+
+    mutating func acknowledge(_ ticket: UUID) {
+        if self == .waiting(ticket) { self = .idle }
+    }
+
+    mutating func beginStop(_ ticket: UUID) -> Bool {
+        guard self == .waiting(ticket) else { return false }
+        self = .stopping(ticket)
+        return true
+    }
+
+    mutating func stopped(_ ticket: UUID) {
+        if self == .stopping(ticket) { self = .idle }
+    }
+}

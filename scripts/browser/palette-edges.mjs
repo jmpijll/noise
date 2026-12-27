@@ -138,6 +138,11 @@
 //      control, never a neighbour (palette 1×, 2×, short, scoped; sheet;
 //      Keybinds); 1 px inside the query's left edge is the query.
 //  59. A burst of resizes at 195 × 238 places the card at one top.
+//  60. Key hints off (the default): none drawn; the phone's Actions button
+//      is for screen readers and shows when focused.
+//
+// Every other check runs with "Show keyboard shortcuts" on: the footer and
+// rows as the mockup draws them.
 //
 //   cargo build --locked --bin noise-server
 //   node scripts/browser/palette-edges.mjs [--binary path] [--only 1,4]
@@ -185,7 +190,7 @@ async function pressAs(b, { key, code, vk, ctrl = false, shift = false, alt = fa
 async function joinLounge() {
   if (await b.evaluate("document.querySelector('.media-call')?.textContent.includes('Voice connected') || false")) return;
   await click(b, `#voice-room-${h.channels.lounge} [data-action=join-voice]`);
-  await click(b, '.join-actions button:last-child');
+  await b.evaluate("document.querySelector('.join-prompt [data-action=confirm-voice]')?.click()");
   await waitFor(b, 'in voice', "document.querySelector('.media-call')?.textContent.includes('Voice connected')", 30000);
 }
 // Opens Voice controls the way a person does (focus its button, Enter) and
@@ -217,11 +222,14 @@ const b = await launchBrowser({ label: 'palette-edges', disableGpu: true });
 await b.send('Page.addScriptToEvaluateOnNewDocument', { source: 'document.hasFocus = () => false;' });
 
 // A fresh page: this device's keybinds as given (localStorage), signed in.
-async function fresh({ keybinds = null } = {}) {
+// The checks see the footer and the rows as the mockup draws them, with their
+// key hints: "Show keyboard shortcuts" on (Settings; off by default).
+async function fresh({ keybinds = null, hints = true } = {}) {
   await size(b, 1440, 900);
   await b.send('Emulation.setTouchEmulationEnabled', { enabled: false });
   await b.navigate(h.signInUrl('jamie'));
   await waitFor(b, 'signed in', "!document.querySelector('#panes').hidden && document.querySelector('#feed').textContent.includes('joining after Mara')", 30000);
+  await b.evaluate(`localStorage.setItem('noise.mockup.appearance.v1', ${JSON.stringify(JSON.stringify({ shortcutHints: hints }))})`);
   await b.evaluate(`(() => { ${keybinds ? `localStorage.setItem('noise.keybinds.v1', ${JSON.stringify(JSON.stringify(keybinds))})` : "localStorage.removeItem('noise.keybinds.v1')"}; })()`);
   await b.navigate(h.signInUrl('jamie'));
   await waitFor(b, 'signed in again', "!document.querySelector('#panes').hidden && document.querySelector('#feed').textContent.includes('joining after Mara')", 30000);
@@ -267,7 +275,7 @@ const check = (n, label, fn) => checks.push({ n: String(n), label, fn });
 check(1, 'push to talk follows the in-app key rule (not under Settings, not Space on a button)', async () => {
   await fresh({ keybinds: { ptt: 'G' } });
   await click(b, `#voice-room-${h.channels.lounge} [data-action=join-voice]`);
-  await click(b, '.join-actions button:last-child');
+  await b.evaluate("document.querySelector('.join-prompt [data-action=confirm-voice]')?.click()");
   await waitFor(b, 'in voice', "document.querySelector('.media-call')?.textContent.includes('Voice connected')", 30000);
   await b.evaluate("(() => { const s = [...document.querySelectorAll('select')].find((x) => [...x.options].some((o) => o.value === 'ptt')); s.value = 'ptt'; s.dispatchEvent(new Event('change')); })()");
   const pressed = () => b.evaluate(q('[data-action=hold-to-talk]') + "?.getAttribute('aria-pressed')");
@@ -338,7 +346,7 @@ check('m1', 'minor: the suggested "Open call" row shows where it lives', async (
   if (!(await b.evaluate("document.querySelector('.media-call')?.textContent.includes('Voice connected') || false"))) {
     await fresh();
     await click(b, `#voice-room-${h.channels.lounge} [data-action=join-voice]`);
-  await click(b, '.join-actions button:last-child');
+  await b.evaluate("document.querySelector('.join-prompt [data-action=confirm-voice]')?.click()");
     await waitFor(b, 'in voice', "document.querySelector('.media-call')?.textContent.includes('Voice connected')", 30000);
   }
   await click(b, `#channels button[data-id="${h.channels.general}"]`);
@@ -770,7 +778,12 @@ async function phone() {
 // ------------------------------------------------------------------ 17
 check(17, 'phone: the shortcut sheet is a rounded card', async () => {
   await phone();
-  await b.evaluate("window.dispatchEvent(new CustomEvent('noise:shortcuts', { cancelable: true }))");
+  // A phone offers no keyboard tools until a real key has been pressed (W99).
+  const openSheet = "window.dispatchEvent(new CustomEvent('noise:shortcuts', { cancelable: true }))";
+  await b.evaluate(openSheet);
+  assert.equal(await b.evaluate(q('#shortcut-sheet') + '.open'), false, 'no sheet before a physical key');
+  await press(b, 'Escape');
+  await b.evaluate(openSheet);
   await waitFor(b, 'sheet open', q('#shortcut-sheet') + '.open');
   const sheet = await b.evaluate(`(() => { const d = ${q('#shortcut-sheet')}, r = d.getBoundingClientRect(); return { w: r.width, h: r.height, left: r.left, radius: parseFloat(getComputedStyle(d).borderTopLeftRadius) }; })()`);
   await press(b, 'Escape');
@@ -796,6 +809,32 @@ check('17b', 'phone: the palette is a card (the screen’s width, not its height
   await press(b, 'Escape');
   assert.equal(full.ok, true, 'the palette is the mockup’s card: the screen’s width, its results’ height ' + JSON.stringify(full));
   assert.deepEqual([tab1, tab2, tab3], ['close', 'palette-input', 'close'], 'Tab cycles the query and Close');
+});
+
+// ------------------------------------------------------------------ 60
+check(60, 'key hints off (the default): the palette draws none; on a phone its Actions button stays for screen readers and shows when focused', async () => {
+  await fresh({ hints: false });
+  const hinted = () => b.evaluate(`[...document.querySelectorAll('#palette :is(.kbd, kbd, .pal-kbd, .pal-keys, .pal-move, .pal-only)')].filter((x) => x.checkVisibility()).length`);
+  const actions = () => b.evaluate(`(() => { const x = document.querySelector('#palette [data-action=row-actions]'); if (!x) return null; const r = x.getBoundingClientRect(), hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return { name: x.getAttribute('aria-label'), w: Math.round(r.width), h: Math.round(r.height), hit: !!hit && x.contains(hit) }; })()`);
+  await openPalette();
+  await type(b, 'general');
+  const wide = { hints: await hinted(), actions: await actions() };
+  await press(b, 'Escape');
+  await size(b, 390, 844, true);
+  await b.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  await waitFor(b, 'phone layout', "document.body.dataset.layout === 'phone'");
+  await b.evaluate('document.activeElement?.blur()');
+  await press(b, 'k', { ctrl: true });
+  await waitFor(b, 'palette on the phone', q('#palette') + '.open');
+  await type(b, 'general');
+  const phone = { hints: await hinted(), actions: await actions() };
+  await b.evaluate(q('#palette [data-action=row-actions]') + '.focus()');
+  const focused = await actions();
+  await press(b, 'Escape');
+  assert.deepEqual([wide.hints, phone.hints], [0, 0], 'no key hint is drawn');
+  assert.ok(wide.actions?.hit && wide.actions.w > 1, 'wide: the Actions button is drawn: ' + JSON.stringify(wide));
+  assert.ok(phone.actions && phone.actions.w <= 1 && /^Actions for /.test(phone.actions.name), 'phone: kept for screen readers only: ' + JSON.stringify(phone));
+  assert.ok(focused?.hit && focused.w > 1 && focused.h > 1, 'phone: shown when focused: ' + JSON.stringify(focused));
 });
 
 // ------------------------------------------------------------------ round 4
@@ -1033,13 +1072,15 @@ check(26, 'every aria id reference in the palette, the sheet and Keybinds resolv
   assert.deepEqual(names, ['Keyboard shortcuts'], 'the sheet’s one list is named by its title');
 });
 
-check(27, 'Tab while holding push to talk on the Hold to talk button keeps talking until the key comes up', async () => {
+check(27, 'Shift Tab while holding push to talk on the Hold to talk button keeps talking until the key comes up', async () => {
   await pttG();
   await b.evaluate(q('[data-action=hold-to-talk]') + '.focus()');
   await keyDown(b, 'g');
   await waitFor(b, 'G talks', q('[data-action=hold-to-talk]') + ".getAttribute('aria-pressed') === 'true'", 3000);
-  await press(b, 'Tab');
-  const moved = await b.evaluate("document.activeElement?.dataset.action !== 'hold-to-talk'");
+  // Backwards: Hold to talk can be the page's last tab stop, and Tab out of
+  // the page blurs it, which releases push to talk by design.
+  await press(b, 'Tab', { shift: true });
+  const moved = await b.evaluate("document.activeElement !== document.body && document.activeElement?.dataset.action !== 'hold-to-talk'");
   const held = await talking();
   await keyUp(b, 'g');
   await waitFor(b, 'released by G', q('[data-action=hold-to-talk]') + ".getAttribute('aria-pressed') === 'false'", 3000);
@@ -1378,7 +1419,7 @@ check('36b', 'with an on-screen keyboard (the visual viewport 400 px of 844) the
   assert.ok(m.scrolls, 'the results scroll inside: ' + JSON.stringify(m));
 });
 
-check(37, 'the shortcut sheet is the mockup’s card: its rows, about 346 × 308, an All keybinds line, no scroll at 820 × 560', async () => {
+check(37, 'the shortcut sheet is the mockup’s card: its rows and Formatting keys, about 346 wide, an All keybinds line, no scroll at 820 × 560', async () => {
   const out = {};
   for (const [w, hgt] of [[1440, 900], [820, 560]]) {
     await fresh();
@@ -1389,15 +1430,18 @@ check(37, 'the shortcut sheet is the mockup’s card: its rows, about 346 × 308
     await waitFor(b, 'sheet', q('#shortcut-sheet') + '.open');
     out[w] = await b.evaluate(`(() => { const d = ${q('#shortcut-sheet')}, r = d.getBoundingClientRect();
       return { w: Math.round(r.width), h: Math.round(r.height), scroll: d.scrollHeight > d.clientHeight + 1,
-        rows: [...d.querySelectorAll('.keys dd .keys-label')].map((x) => x.textContent), link: d.querySelector('.sheet-edit')?.textContent }; })()`);
+        rows: [...d.querySelectorAll('.keys dd .keys-label')].map((x) => x.textContent), link: d.querySelector('.sheet-edit')?.textContent,
+        formatting: [d.querySelector('.format-title')?.textContent, d.querySelectorAll('.keys > .keys-label').length] }; })()`);
     await press(b, 'Escape');
   }
   const s = out[1440];
-  assert.deepEqual(s.rows, ['Jump to anything', 'Previous / next channel', 'Next unread channel', 'Close the open panel or popup', 'Mark channel read', 'Stream stats / stop watching', 'Mute', 'Deafen', 'Push to talk', 'Pop out / Theater / Fullscreen'], 'the mockup’s rows, plus the stream keys P, T and F (WP7)');
+  assert.deepEqual(s.rows, ['Jump to anything', 'Previous / next channel', 'Next unread channel', 'Close the open panel or popup', 'Mark channel read', 'Stream stats / stop watching', 'Mute', 'Deafen', 'Push-to-talk', 'Pop out / Theater / Fullscreen'], 'the mockup’s rows, plus the stream keys P, T and F (WP7)');
   // WP7 adds one row (Pop out / Theater / Fullscreen, Sol's WP7 review). At
   // the mockup's line height (13 px × 1.45) it wraps to two lines, as the
   // mockup's own Stream stats and Push to talk rows do: 2 × 19 + 6 px gap.
-  assert.ok(Math.abs(s.w - 346) <= 12 && s.h <= 340 + 44, 'about 346 × 332: ' + JSON.stringify(s));
+  // The composer's Formatting keys follow the list (one short group).
+  assert.deepEqual(s.formatting, ['Formatting', 4], 'the Formatting group: ' + JSON.stringify(s));
+  assert.ok(Math.abs(s.w - 346) <= 12 && s.h <= 340 + 44 + 140, 'about 346 × 510: ' + JSON.stringify(s));
   assert.equal(s.link, 'All keybinds');
   assert.equal(out[820].scroll, false, 'no scrolling at 820 × 560: ' + JSON.stringify(out[820]));
 });
@@ -1710,13 +1754,15 @@ check(44, 'phone, as drawn: a card the width of the screen, four hints on one ro
   const bv = await launchBrowser({ label: 'palette-edges-voice', disableGpu: true });
   try {
     await bv.send('Page.addScriptToEvaluateOnNewDocument', { source: 'document.hasFocus = () => false;' });
+    // The drawn footer: key hints on (a phone shows them after a real key).
+    await bv.send('Page.addScriptToEvaluateOnNewDocument', { source: `try { localStorage.setItem('noise.mockup.appearance.v1', '{"shortcutHints":true}'); } catch {}` });
     await size(bv, 390, 844, true);
     await bv.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await bv.navigate(hv.signInUrl('jamie'));
     await waitFor(bv, 'signed in', "!document.querySelector('#panes').hidden && !!document.querySelector('#channels button[data-id]')", 30000);
     await waitFor(bv, 'phone layout', "document.body.dataset.layout === 'phone'");
     await click(bv, `#voice-room-${hv.channels.lounge} [data-action=join-voice]`);
-  await click(bv, '.join-actions button:last-child');
+  await bv.evaluate("document.querySelector('.join-prompt [data-action=confirm-voice]')?.click()");
     await waitFor(bv, 'in voice', "document.querySelector('.media-call')?.textContent.includes('Voice connected')", 30000);
     await bv.evaluate('document.activeElement?.blur()');
     await press(bv, 'k', { ctrl: true });

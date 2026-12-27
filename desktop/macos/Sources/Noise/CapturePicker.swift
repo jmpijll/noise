@@ -197,7 +197,7 @@ enum CaptureSourceResolver {
         return (Int((bounds.width * scale).rounded()), Int((bounds.height * scale).rounded()))
     }
 
-    private static func window(
+    static func window(
         _ id: UInt32, processID: Int32, title: String?, filter: SCContentFilter,
         noiseBundleIDs: [String]
     ) -> Result<CapturePick, CaptureFailure> {

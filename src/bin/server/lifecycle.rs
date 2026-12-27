@@ -14,6 +14,41 @@ use tokio::time::{Instant, sleep, timeout};
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(100);
 
+// Publish a fresh file with private permissions before giving the handle to
+// the child. chmod alone would leave earlier readers able to see new links.
+// On Windows a fresh file inherits the user's state-directory permissions.
+fn private_log(dir: &Path) -> Result<File> {
+    let path = dir.join("host.log");
+    let mut fresh = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fresh
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        ensure!(fresh.as_file().metadata()?.permissions().mode() & 0o777 == 0o600);
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "host.log must be a regular file");
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut previous = options.open(&path)?;
+            ensure!(previous.metadata()?.is_file());
+            std::io::copy(&mut previous, fresh.as_file_mut())?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    fresh.as_file().sync_all()?;
+    Ok(fresh.persist(path)?)
+}
+
 #[cfg(windows)]
 fn detach_stdio() -> Result<()> {
     use std::os::windows::io::AsRawHandle;
@@ -77,10 +112,10 @@ pub(super) async fn status(dir: &Path) -> Result<Value> {
 }
 
 pub(super) async fn start(dir: &Path, address: SocketAddr) -> Result<Value> {
+    product::setup::prepare(dir)?;
     let dir = dir
         .canonicalize()
         .context("open the initialized host directory")?;
-    product::check_no_pending_restore(&dir)?;
     identity::fingerprint(&dir.join("client"))?;
     let _lock = operation_lock(&dir).await?;
     let deadline = Instant::now() + WAIT;
@@ -99,17 +134,25 @@ pub(super) async fn start(dir: &Path, address: SocketAddr) -> Result<Value> {
             }
         } else if child.is_none() {
             let mut process = Command::new(std::env::current_exe()?);
-            let log = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("host.log"))?;
             process
                 .arg("host")
                 .arg(&dir)
                 .arg(address.to_string())
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log);
+                .stdin(Stdio::null());
+            match private_log(&dir) {
+                Ok(log) => {
+                    process.stdout(log.try_clone()?).stderr(log);
+                }
+                Err(_) => {
+                    // In particular, never fall back to appending to an
+                    // unverified log or inheriting a launcher's stdout.
+                    process.stdout(Stdio::null()).stderr(Stdio::null());
+                    eprintln!(
+                        "Noise could not create a private host.log. For an unclaimed server, run noise-server bootstrap \"{}\" after startup to get the owner invite.",
+                        dir.display()
+                    );
+                }
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;

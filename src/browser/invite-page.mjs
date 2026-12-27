@@ -1,10 +1,11 @@
 // The invite page (UX work package 11, mockup `invite`). Opening an invite
 // link asks the host about it first (invites.mjs previewInvite, no use spent,
-// no session), then shows who invited you, to what and who is there, and
-// either the join section or one of six states: expired, used up, revoked,
-// unknown code, unreachable, or a server key that does not match the link.
-// The join itself (redeem, connect, first arrival) belongs to app.mjs and is
-// passed in as `join`.
+// no session), then shows who invited you and to which server, and either a
+// name and Join or one of six states: expired, used up, revoked, unknown code,
+// unreachable, or a server key that does not match the link (W241). Somebody
+// already signed in here sees Join without a name. The join itself (redeem,
+// connect, first arrival) belongs to app.mjs and is passed in as `join`; a
+// signed-in visitor's `enter` comes through member().
 import { inviteParts, previewInvite, inviteView, hasPendingJoin } from './invites.mjs';
 import { encodeAvatar, paint, showImage } from './settings.mjs';
 import { icon } from './icons.mjs';
@@ -36,7 +37,14 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
   let replacementPin = null;
   let generation = 0;       // a newer open() or retry drops older answers
   let busy = false;
-  let avatar = null;        // { kind: 'portrait', index } | { kind: 'upload', rgba }
+  let avatar = null;        // { kind: 'portrait', index } | { kind: 'upload', picture }
+  // The picture used when none is chosen. It is shown and saved on joining, so
+  // what the card shows is what people see.
+  let fallback = 0;
+  let infoOpen = false;
+  let signedIn = null;      // { pin, enter(room) }: a saved sign-in for this server
+  let checking = Promise.resolve();
+  const member = () => signedIn && signedIn.pin === parts?.pin ? signedIn.enter : null;
   // The chosen picture. An upload's preview URL is let go when it is replaced,
   // cleared or the page is reset.
   function setAvatar(next) {
@@ -48,6 +56,45 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
 
   for (const button of $('inv-pick').querySelectorAll('[data-portrait]'))
     button.querySelector('img').style.objectPosition = portraitPosition(Number(button.dataset.portrait));
+
+  function face() {
+    const box = $('inv-face-picture');
+    if (avatar?.kind === 'upload') {
+      const { picture } = avatar;
+      if (picture.url) showImage(box, picture.url, picture.rgba, picture.animated);
+      else paint(box, picture.rgba);
+      return;
+    }
+    const img = document.createElement('img');
+    img.alt = '';
+    img.src = '/client/portraits.svg';
+    img.className = 'default-portrait';
+    img.style.objectPosition = portraitPosition(avatar?.index ?? fallback);
+    box.replaceChildren(img);
+  }
+  function unfold(open) {
+    $('inv-pick').hidden = !open;
+    $('inv-face').setAttribute('aria-expanded', String(open));
+  }
+  $('inv-face').addEventListener('click', () => {
+    if (!busy) unfold($('inv-pick').hidden);
+  });
+  $('inv-pick').addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    unfold(false);
+    $('inv-face').focus();
+  });
+  // Back to the default picture and a folded row.
+  function resetAvatar() {
+    setAvatar(null);
+    uploadVersion++;
+    fallback = crypto.getRandomValues(new Uint8Array(1))[0] % 4;
+    $('inv-upload').replaceChildren(icon('upload', 0, 's'));
+    face();
+    pressed();
+    unfold(false);
+  }
 
   function pressed() {
     for (const button of $('inv-pick').querySelectorAll('.pk')) {
@@ -66,6 +113,7 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
     setAvatar(avatar?.kind === 'portrait' && avatar.index === index ? null : { kind: 'portrait', index });
     uploadVersion++;
     $('inv-upload').replaceChildren(icon('upload', 0, 's'));
+    face();
     pressed();
   });
   $('inv-upload').addEventListener('click', () => {
@@ -73,6 +121,7 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
     if (avatar?.kind === 'upload') {
       setAvatar(null);
       $('inv-upload').replaceChildren(icon('upload', 0, 's'));
+      face();
       pressed();
       return;
     }
@@ -89,6 +138,7 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
       setAvatar({ kind: 'upload', picture });
       if (picture.url) showImage($('inv-upload'), picture.url, picture.rgba, picture.animated);
       else paint($('inv-upload'), picture.rgba);
+      face();
       pressed();
     } catch (e) {
       if (version === uploadVersion) say(e.message);
@@ -100,10 +150,10 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
   }
   function syncGo() {
     const name = cleanName($('inv-name').value);
-    const valid = nameOk(name);
+    const valid = !!member() || nameOk(name);
     $('inv-go').setAttribute('aria-disabled', String(!valid || busy));
     $('inv-go').classList.toggle('dis', !valid);
-    $('inv-hint').hidden = !!name;
+    $('inv-hint').textContent = member() || name ? '' : 'Enter a name to join';
   }
   const invalidName = 'Use up to ' + NAME_MAX + ' characters, without line breaks.';
   $('inv-name').addEventListener('input', () => {
@@ -140,23 +190,16 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
       av.append(img);
     }
     $('inv-title').textContent = view.title;
-    const stats = $('inv-stats');
-    stats.replaceChildren(...view.stats.map((s) => {
-      const li = document.createElement('li');
-      li.dataset.tone = s.tone;
-      const dot = document.createElement('i');
-      dot.setAttribute('aria-hidden', 'true');
-      li.append(dot, s.text);
-      return li;
-    }));
-    stats.hidden = !view.stats.length;
+    // Without a server name the title already is the address.
+    const named = view.title !== view.address;
+    $('inv-head').classList.toggle('is-address', !named);
+    $('inv-address').textContent = named ? view.address : '';
     $('inv-form').hidden = !view.form;
-    $('inv-name-help').textContent = view.help;
+    $('inv-who').hidden = !!member();
+    if (member()) unfold(false);
     $('inv-go').textContent = view.button;
-    $('inv-saved').textContent = view.saved;
-    $('inv-signin').textContent = view.signIn;
+    for (const id of ['inv-signin', 'inv-account']) $(id).setAttribute('aria-label', view.signIn);
     $('inv-recover').hidden = !view.notice || view.trust.mark !== 'ok';
-    $('inv-account').textContent = view.signIn;
     const box = $('inv-state');
     box.hidden = !view.notice;
     if (view.notice) {
@@ -168,24 +211,45 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
     const vf = $('inv-vf');
     vf.hidden = !view.trust.mark;
     vf.dataset.mark = view.trust.mark || '';
-    const glyph = { ok: 'check', bad: 'shield', pending: 'refresh' }[view.trust.mark];
+    const glyph = { ok: 'check', bad: 'shield' }[view.trust.mark];
     vf.replaceChildren(...(glyph ? [icon(glyph, 0, 's')] : []), view.trust.text);
-    $('inv-host').textContent = view.trust.host;
-    $('inv-host').hidden = !view.trust.host;
+    $('inv-meta').textContent = view.trust.meta;
+    $('inv-meta').hidden = !view.trust.meta;
     $('inv-terms').textContent = view.trust.terms;
     $('inv-terms').hidden = !view.trust.terms;
+    fold(view.trust);
     syncGo();
   }
 
-  const host = () => location.host;
+  // The key, version, expiry and uses wait behind the information button. A
+  // changed key is never folded.
+  function fold(trust) {
+    const any = !!(trust.mark || trust.meta || trust.terms);
+    const button = $('inv-info');
+    button.hidden = !any || !trust.fold;
+    const open = any && (!trust.fold || infoOpen);
+    // Unasked for, the key follows the warning it explains.
+    $(trust.fold ? 'inv-head' : 'inv-state').after($('inv-trust'));
+    $('inv-trust').hidden = !open;
+    button.setAttribute('aria-expanded', String(open));
+    if (open) button.setAttribute('aria-describedby', 'inv-trust');
+    else button.removeAttribute('aria-describedby');
+  }
+  $('inv-info').addEventListener('click', () => {
+    infoOpen = $('inv-trust').hidden;
+    fold(view().trust);
+  });
+
+  const view = () => inviteView(result, { host: location.host, pin: parts?.pin ?? null, member: !!member() });
   function draw() {
-    render(inviteView(result, { host: host(), pin: parts?.pin ?? null }));
+    render(view());
   }
 
   function focusState() {
-    const target = result.state === 'valid' ? 'inv-name'
-      : result.state === 'loading' ? 'inv-title'
-      : result.state === 'unreachable' ? 'inv-retry' : 'inv-state-title';
+    const shown = view().state;
+    const target = shown === 'valid' ? member() ? 'inv-go' : 'inv-name'
+      : shown === 'loading' ? 'inv-title'
+      : shown === 'unreachable' ? 'inv-retry' : 'inv-state-title';
     $(target).focus({ preventScroll: true });
   }
 
@@ -206,6 +270,18 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
     focusState();
     const checking = parts;
     let answer = await previewInvite(checking);
+    // A proxy can put many guests in one preview bucket. This is still
+    // the same read-only check, never a retry of the membership request. After
+    // about 45 s the card says so and offers Try again.
+    for (let delay = 2100, tries = 0; mine === generation && answer.reason === 'rate_limited' && tries < 5; tries++, delay = Math.min(delay * 2, 15000)) {
+      if (delay === 2100) {
+        $('inv-by-text').textContent = 'Waiting to check your invite…';
+        $('inv-live').textContent = 'Waiting to check your invite. We’ll try again automatically.';
+      }
+      await new Promise(resolve => setTimeout(resolve, delay + Math.random() * 600));
+      if (mine !== generation) return;
+      answer = await previewInvite(checking);
+    }
     if (['expired', 'exhausted', 'revoked'].includes(answer.state) && await hasPendingJoin(checking).catch(() => false))
       answer = { state: 'valid', resumed: true };
     if (mine !== generation) return;
@@ -216,24 +292,52 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
     }
     result = answer;
     draw();
-    const view = inviteView(result, { host: host(), pin: parts.pin });
-    $('inv-live').textContent = view.notice ? view.notice.title + '. ' + view.notice.body : 'Invite checked. ' + view.trust.text + '.';
+    announce();
     focusState();
   }
+  function announce() {
+    const shown = view();
+    $('inv-live').textContent = shown.notice ? shown.notice.title + '. ' + shown.notice.body : 'Invite checked. ' + shown.trust.text + '.';
+  }
+  const recheck = () => (checking = check());
 
-  $('inv-retry').addEventListener('click', () => check());
+  $('inv-retry').addEventListener('click', recheck);
   $('inv-replace').addEventListener('click', replace);
   for (const id of ['inv-signin', 'inv-account']) $(id).addEventListener('click', (event) => {
     event.preventDefault();
-    if (identity()) signIn();
+    if (!identity()) return;
+    // A dead link lets nobody in; a saved sign-in still does, without the
+    // invite's room.
+    if (!view().form && member()) return enterAsMember(null);
+    signIn(busy || view().state !== 'valid' ? null : parts.room);
   });
+  async function enterAsMember(room) {
+    const enter = member();
+    if (busy || !enter) return;
+    busy = true;
+    const mine = generation;
+    const label = $('inv-go').textContent;
+    $('inv-go').textContent = 'Joining…';
+    say('');
+    syncGo();
+    try {
+      await enter(room);
+    } finally {
+      if (mine === generation) {
+        busy = false;
+        if ($('inv-go').textContent === 'Joining…') $('inv-go').textContent = label;
+        syncGo();
+      }
+    }
+  }
   function identity() {
     if (!parts || !['valid', 'expired', 'exhausted', 'revoked', 'unknown'].includes(result?.state)) return null;
     return { pin: parts.pin, name: result.preview?.serverName };
   }
   $('inv-form').addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (busy || result?.state !== 'valid') return;
+    if (busy || !result || view().state !== 'valid') return;
+    if (member()) return enterAsMember(parts.room);
     const name = cleanName($('inv-name').value);
     if (!name) {
       $('inv-name').focus();
@@ -253,17 +357,17 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
     say('');
     syncGo();
     try {
-      const choice = avatar;
+      const choice = avatar ?? { kind: 'portrait', index: fallback };
       await join({
         link, name, isCurrent: () => mine === generation,
         // An upload: the full-size image and its 32 × 32 RGBA (saveProfile).
-        avatar: async () => choice?.kind === 'upload' ? choice.picture : choice?.kind === 'portrait' ? portraitRgba(choice.index) : null,
+        avatar: async () => choice.kind === 'upload' ? choice.picture : portraitRgba(choice.index),
       });
     } catch (e) {
       if (mine !== generation) return;
       if (e.message === 'invite_unavailable') {
         // Used up, expired or revoked meanwhile: the preview says which.
-        await check();
+        await recheck();
       } else if (e.message === 'server_identity_changed') {
         result = { state: 'mismatch' };
         draw();
@@ -283,6 +387,20 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
     get link() { return link; },
     get identity() { return identity(); },
     get open() { return !$('invite').hidden; },
+    get pin() { return parts?.pin ?? null; },
+    // The state the card ends on, once the host has answered.
+    settled() { return checking.then(() => result?.state); },
+    // This visitor is signed in here already: Join, without a name.
+    member(pin, enter) {
+      signedIn = { pin, enter };
+      if (!result || result.state === 'loading') return;
+      draw();
+      announce();
+      focusState();
+    },
+    // The saved sign-in no longer works.
+    visitor() { signedIn = null; },
+    say,
     keyChanged() {
       result = { state: 'mismatch' };
       this.resume();
@@ -299,24 +417,22 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
         link = value;
         result = null;
         if (!replacementPin || parts?.pin !== replacementPin) {
-          setAvatar(null);
-          uploadVersion++;
-          $('inv-upload').replaceChildren(icon('upload', 0, 's'));
+          resetAvatar();
           $('inv-name').value = '';
         }
         replacementPin = null;
+        infoOpen = false;
         say('');
-        pressed();
       }
       $('invite').hidden = false;
       shown();
-      return check();
+      return recheck();
     },
     // Back to the page without asking the host again (from the sign-in form).
     resume() {
       $('invite').hidden = false;
       shown();
-      if (!result || result.state === 'loading') return check();
+      if (!result || result.state === 'loading') return recheck();
       draw();
       focusState();
     },
@@ -329,8 +445,8 @@ export function createInvitePage({ join, signIn, replace, shown = () => {} }) {
     forget() {
       this.hide();
       replacementPin = null;
-      uploadVersion++;
-      setAvatar(null);
+      signedIn = null;
+      resetAvatar();
       link = parts = result = null;
     },
   };

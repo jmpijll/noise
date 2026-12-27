@@ -1,0 +1,36 @@
+{
+  "label": "PUBLIC PLAYTEST   /   2.4.0 RC1",
+  "headline": "Fewer clicks. The same Noise everywhere.",
+  "cards": [
+    [
+      "VOICE & SHARING",
+      "One click to join",
+      "After the first time on a device, click a room and you’re in. Go live in two clicks and change the stream while it runs."
+    ],
+    [
+      "SETTINGS",
+      "18 pages became 11",
+      "The common choices come first. Everything else is under Advanced. The channel menu went from 13 choices to 6."
+    ],
+    [
+      "PHONE",
+      "Notifications",
+      "Direct messages, mentions and voice invites reach your phone."
+    ],
+    [
+      "CHAT",
+      "Undo a delete",
+      "Get five seconds to undo. Lists, tables and links now show as intended."
+    ],
+    [
+      "MAC & WINDOWS",
+      "Your servers first",
+      "Both apps open on the same start screen. The Mac app adds an overlay, global shortcuts and Noise ID. Windows adds calls in the tray."
+    ],
+    [
+      "HOSTING",
+      "One setting to start",
+      "Enter your web address. The server sets itself up and prints a private owner link."
+    ]
+  ]
+}

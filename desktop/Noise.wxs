@@ -72,14 +72,22 @@
     <!-- Noise.exe registers itself for notifications per user, under one
          shared AppUserModelID, on every start (src/desktop/notify.rs). On
          uninstall, remove that registration only when it still names this
-         installation's Noise.exe, so a portable copy keeps its own. Skipped
-         on upgrade: the new version registers the same path. A failure
+         installation's Noise.exe. The same per-user cleanup removes Start
+         at login only when its Run value still names this copy. A portable
+         copy keeps its own settings. Both survive upgrades. A failure
          never blocks the uninstall. -->
     <CustomAction Id="UnregisterNotifications" FileRef="Client" ExeCommand="--unregister-notifications"
                   Execute="deferred" Impersonate="yes" Return="ignore" />
+    <!-- Start the installed file in the user's context after MSI commits.
+         Interactive Setup already has its own Launch button. -->
+    <Property Id="NOISE_REOPEN" Secure="yes" />
+    <CustomAction Id="ReopenNoise" FileRef="Client" ExeCommand="--after-update"
+                  Execute="immediate" Return="asyncNoWait" />
     <InstallExecuteSequence>
       <Custom Action="UnregisterNotifications" Before="RemoveFiles"
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="ReopenNoise" After="InstallFinalize"
+              Condition="NOISE_REOPEN = 1 AND NOT Installed AND NOT REMOVE" />
     </InstallExecuteSequence>
     <Feature Id="ClientFeature" Title="Noise desktop client">
       <ComponentRef Id="ClientFiles" />

@@ -71,10 +71,13 @@ fn set_marker(dir: &Path, label: &str) {
     db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
 }
 
-/// A complete Noise state in `dir`, tagged with `label`.
+/// A complete, claimed Noise state in `dir`, tagged with `label`.
 fn make_state(dir: &Path, label: &str) {
     identity::initialize(dir).unwrap();
-    drop(product::open_store(dir, true).unwrap());
+    product::open_store(dir, true).unwrap().execute(
+        "INSERT INTO members(id, display_name, rank, joined_at) VALUES (1, 'Owner', 'owner', 100)",
+        [],
+    ).unwrap();
     set_marker(dir, label);
 }
 
@@ -421,6 +424,33 @@ fn refused(result: anyhow::Result<serde_json::Value>, needle: &str) {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn unclaimed_archive_is_refused_before_any_swap_even_with_an_ownership_proof() {
+    let f = Fixture::new();
+    let before = state_tree(&f.state);
+    for proof in [true, false] {
+        let archive = f.backup_with("unclaimed.tgz", |dir| {
+            let db = rusqlite::Connection::open(dir.join("noise.sqlite3")).unwrap();
+            db.execute("DELETE FROM members", []).unwrap();
+            if proof {
+                fs::write(dir.join(".noise-unclaimed"), b"archived proof").unwrap();
+            }
+        });
+        for result in [f.check(&archive), f.run(Action::Archive(archive), S1)] {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("no members. Start with an empty folder instead."), "{message}");
+            assert_eq!(message.lines().count(), 1);
+            f.assert_untouched();
+            assert_eq!(state_tree(&f.state), before);
+        }
+    }
+    let archive = f.backup_with("claimed.tgz", |dir| {
+        fs::write(dir.join(".noise-unclaimed"), b"stale proof").unwrap();
+    });
+    f.run(Action::Archive(archive), S1).unwrap();
+    assert!(!f.state.join(".noise-unclaimed").exists());
+}
+
+#[test]
 fn restore_replays_committed_wal_before_recording_the_swap() {
     // Capture a quiescent writer with a committed change only in the WAL.
     // The files in this archive match a host stopped before checkpointing.
@@ -446,6 +476,46 @@ fn restore_replays_committed_wal_before_recording_the_swap() {
     let again = f.run(Action::Archive(archive), S2).unwrap();
     assert_eq!(again["already_applied"], true);
     assert_eq!(f.set_asides().len(), 1);
+}
+
+#[test]
+fn restore_cannot_revive_a_revoked_phone_even_after_interruption() {
+    for interrupted in [false, true] {
+        let f = Fixture::new();
+        let key = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &ring::rand::SystemRandom::new(),
+        ).unwrap();
+        fs::write(f.state.join("vapid.der"), key.as_ref()).unwrap();
+        let open = || rusqlite::Connection::open(f.state.join("noise.sqlite3")).unwrap();
+        open().execute_batch(
+            "INSERT INTO sessions VALUES(zeroblob(32),1,0);
+             INSERT INTO session_expiries VALUES(zeroblob(32),unixepoch()+3600);
+             INSERT INTO push_subscriptions(token_hash,binding,endpoint,p256dh,auth,vapid)
+             VALUES(zeroblob(32),'device','https://web.push.apple.com/Qtest',zeroblob(65),zeroblob(16),'key');"
+        ).unwrap();
+        let counts = |db: &rusqlite::Connection| db.query_row(
+            "SELECT (SELECT count(*) FROM push_subscriptions), (SELECT count(*) FROM push_consents)",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ).unwrap();
+        assert_eq!(counts(&open()), (1, 1));
+        let archive = f.write("phone.tgz", tar_gz(&entries_of(&f.state, "identity")));
+        open().execute_batch("PRAGMA foreign_keys=ON; DELETE FROM sessions").unwrap();
+        assert_eq!(counts(&open()), (0, 0));
+        if interrupted {
+            let result = restore::run(&f.state, &Action::Archive(archive.clone()), &Options {
+                stamp: Some(S1.into()), crash_at: Some(2), ..Default::default()
+            });
+            assert!(result.is_err() && f.state.join(product::RESTORE_JOURNAL).exists());
+        }
+        let applied = f.run(Action::Archive(archive.clone()), S1).unwrap();
+        assert_eq!(applied["recovered"] == true, interrupted);
+        assert_eq!(fs::read(f.state.join("vapid.der")).unwrap(), key.as_ref());
+        assert!(open().query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=zeroblob(32))", [], |r| r.get::<_, bool>(0)).unwrap());
+        assert_eq!(counts(&open()), (0, 0));
+        assert_eq!(f.run(Action::Archive(archive), S2).unwrap()["already_applied"], true);
+        assert_eq!(counts(&product::open_store(&f.state, false).unwrap()), (0, 0));
+    }
 }
 
 #[test]
@@ -1447,7 +1517,9 @@ fn every_interpolated_value_is_quoted_once() {
     assert_eq!(
         steps.backup,
         format!(
-            "docker run --rm --volumes-from \"$(docker compose --env-file {env} ps -aq 'server')\" -v \"$PWD:/backup\" busybox tar czf '/backup/noise-data-1.4.4.tgz' -C '/srv/noise data' {} {} {} {} {} {} {} {} {}",
+            "docker run --rm --volumes-from \"$(docker compose --env-file {env} ps -aq 'server')\" -v \"$PWD:/backup\" busybox tar czf '/backup/noise-data-1.4.4.tgz' -C '/srv/noise data' {} {} {} {} {} {} {} {} {} {} {}",
+            exclude(".noise-new"),
+            exclude(".noise-unclaimed"),
             exclude("host.lock"),
             exclude("admin.port"),
             exclude("launcher.lock"),
@@ -3889,7 +3961,6 @@ fn rc6_level_backup_restores_cleanly_and_v1_4_4_backup_is_refused() {
                  PRIMARY KEY(role_id, channel_id)
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS channel_grants_channel ON channel_grants(channel_id);
-             INSERT INTO members(id, display_name, rank, joined_at) VALUES (1, 'Owner', 'owner', 100);
              INSERT INTO channels(id, name, kind, private, position) VALUES (3, 'from-rc6', 'text', 0, 2);",
         )
         .unwrap();

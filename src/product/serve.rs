@@ -201,8 +201,8 @@ pub(super) async fn serve_until_with_hooks(
     // relay and the browser gateway without a reference count per frame.
     let egress: &'static crate::health::EgressMeter = Box::leak(Box::default());
     let stream_metrics: &'static crate::health::StreamMetrics = Box::leak(Box::default());
-    let gateway = browser_media::bind(
-        web.is_some(),
+    let (gateway, rtc_lookup) = browser_media::bind(
+        web.as_ref(),
         browser_addr,
         directory,
         budget,
@@ -249,8 +249,23 @@ pub(super) async fn serve_until_with_hooks(
     let mut bandwidth = Bandwidth::new(budget);
     bandwidth.gateway = gateway.as_ref().map(Arc::downgrade).unwrap_or_default();
     let server_pin_bytes = crate::identity::fingerprint(&directory.join("client"))?;
+    // Rotation runs under host.lock after the listeners have bound and before
+    // either transport can redeem an old invite. No link enters Product state.
+    let (db, owner_invite) = if let Some(origin) = crate::web::public_https_origin(&origins) {
+        let dir = directory.to_owned();
+        let (db, claim) = tokio::task::spawn_blocking(move || {
+            let mut db = db;
+            let claim = accounts::bootstrap_if_empty(&mut db, |tx| setup::may_issue(&dir, tx, false))?;
+            Ok::<_, anyhow::Error>((db, claim))
+        }).await??;
+        (db, claim.map(|claim| (origin.to_owned(), claim)))
+    } else {
+        (db, None)
+    };
     let http_tasks = Arc::new(crate::web::HttpTasks::default());
+    let (push, push_queue) = push::start(directory, &origins, &presence_hooks);
     let product = Arc::new(Product {
+        push,
         ignored_forwarding: http_tasks.ignored_forwarding.clone(),
         listeners,
         requests: Arc::new(RequestGate::new(commit_gate.clone())),
@@ -302,8 +317,7 @@ pub(super) async fn serve_until_with_hooks(
         health: health_api::HealthState::new(
             budget,
             origins,
-            gateway.as_ref().map(|g| g.public_addr()),
-            gateway.as_ref().and_then(|g| g.upstream_port()),
+            gateway.as_ref(),
             probes,
             egress,
             stream_metrics,
@@ -339,6 +353,35 @@ pub(super) async fn serve_until_with_hooks(
         hook("admin_port", directory);
     }
     write_admin_port(directory, local.local_addr()?.port())?;
+    if let Some((origin, claim)) = owner_invite {
+        let writer = product.write_connection.clone();
+        let printed = tokio::task::spawn_blocking(move || {
+            let mut slot = writer.lock().unwrap();
+            let db = slot.as_mut().context("missing host store")?;
+            let token = claim["invite"].as_str().context("missing owner invite")?;
+            let link = crate::invite::owner_link(&origin, &server_pin_bytes, token);
+            accounts::publish_if_current(db, &claim, || {
+                if claim["invite_id"] == 1 {
+                    println!("This is a new server. If you expected an existing one, stop and check the data folder.");
+                }
+                crate::invite::print_owner_link(&link);
+            })
+        }).await??;
+        if !printed {
+            eprintln!("A newer owner link was made. Use the latest bootstrap output.");
+        }
+    }
+    if let (Some(lookup), Some(gateway)) = (rtc_lookup, gateway.as_ref()) {
+        let gateway = gateway.clone();
+        let requests = product.requests.clone();
+        product.spawn_background(async move {
+            tokio::select! {
+                biased;
+                () = requests.wait_stopping() => {}
+                () = lookup.refresh(&gateway) => {}
+            }
+        });
+    }
     let mut web_task = match web {
         Some(server) => {
             let web_product = product.clone();
@@ -434,6 +477,9 @@ pub(super) async fn serve_until_with_hooks(
     // cancels, and joins every background task and its `spawn_blocking` DB
     // closures before `serve_until_with_hooks` returns or releases `host.lock`.
     //
+    if let Some(queue) = push_queue {
+        product.spawn_background(push::run(product.clone(), queue));
+    }
     // 1. Presence expiry announcer (read-only WAL reconciliation every 1 s).
     {
         let exp_product = product.clone();

@@ -152,8 +152,8 @@ try {
   const channel = h.channels.voice;
 
   // Launch headless Chromium/Edge peers (disableGpu keeps owner's PC GPU untouched).
-  pubBrowser = await launchBrowser({ label: 'p8r-pub', disableGpu: true });
-  viewBrowser = await launchBrowser({ label: 'p8r-view', disableGpu: true });
+  pubBrowser = await launchBrowser({ label: 'p8r-pub', disableGpu: true, profileRoot: h.profiles });
+  viewBrowser = await launchBrowser({ label: 'p8r-view', disableGpu: true, profileRoot: h.profiles });
   await pubBrowser.navigate(h.origin + '/client/');
   await viewBrowser.navigate(h.origin + '/client/');
 

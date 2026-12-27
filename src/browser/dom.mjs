@@ -1,9 +1,28 @@
 // DOM helpers shared by the client modules.
+import { icon } from './icons.mjs';
 //
 // One-node builders in two argument orders, each in two flavours that differ
 // only in which text they skip: the plain ones set any text but null and
 // undefined, the `…If` ones only a truthy text (so 0 and '' leave the node
 // empty). Modules import them under their old local names.
+
+// The button sits beside its label, never inside it. The caller owns the
+// layout and can retain the open state when rebuilding a settings row.
+export function settingInfo(title, help) {
+  const button = el('button', 'setting-info');
+  button.type = 'button';
+  button.setAttribute('aria-label', 'About ' + title.textContent.trim());
+  button.setAttribute('aria-controls', help.id);
+  button.append(icon('details', 16));
+  const expand = value => {
+    help.hidden = !value;
+    button.setAttribute('aria-expanded', String(value));
+    if (value) button.setAttribute('aria-describedby', help.id);
+    else button.removeAttribute('aria-describedby');
+  };
+  expand(false);
+  return { button, expand };
+}
 
 /** el('li', 'row', 'Text'): class, then text; text unless null. */
 export function el(tag, className, text) {
@@ -37,6 +56,9 @@ export function textElIf(tag, text = '', className = '') {
   return node;
 }
 
+/** A date and time in the reader's locale, without seconds. */
+export const dateTime = (ms) => new Date(ms).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+
 /** A key cap: <span class="kbd">Ctrl</span>. */
 export const kbd = (text) => el('span', 'kbd', text);
 
@@ -46,6 +68,35 @@ export function hintTitle(control, title, key) {
   control.dataset.hintTitle = title;
   control.dataset.hintKey = key;
   control.title = document.body.dataset.shortcutHints === 'on' ? title + ' (' + key + ')' : title;
+}
+
+/** Grow a text box with its text where `field-sizing: content` is missing
+ *  (Firefox, older Safari). Its CSS min-height and max-height still hold. */
+export function growText(field) {
+  if (!field || CSS.supports('field-sizing', 'content')) return;
+  const text = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+  let width = 0;
+  const fit = () => {
+    const box = field.parentElement;
+    if (!box || !field.offsetWidth) return;
+    // Hold the box, so measuring can't move the list beside it.
+    const held = box.style.minHeight;
+    box.style.minHeight = box.offsetHeight + 'px';
+    field.style.height = '0';
+    field.style.height = field.scrollHeight + field.offsetHeight - field.clientHeight + 'px';
+    box.style.minHeight = held;
+  };
+  Object.defineProperty(field, 'value', {
+    configurable: true,
+    get() { return text.get.call(this); },
+    set(value) { text.set.call(this, value); fit(); },
+  });
+  field.addEventListener('input', fit);
+  new ResizeObserver(() => {
+    if (field.offsetWidth === width) return;
+    width = field.offsetWidth;
+    fit();
+  }).observe(field);
 }
 
 // ------------------------------------------------------------ popovers

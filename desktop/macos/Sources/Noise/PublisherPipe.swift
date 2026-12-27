@@ -57,6 +57,7 @@ final class PublisherPipe: @unchecked Sendable {
 
     func video(_ packet: CaptureVideoPacket) {
         current?.change {
+            guard $0.capture == packet.generation else { return }
             $0.video(data: packet.data, isKeyframe: packet.isKeyframe,
                      width: packet.width, height: packet.height,
                      timestampMicroseconds: packet.timestampMicroseconds,
@@ -65,13 +66,15 @@ final class PublisherPipe: @unchecked Sendable {
     }
 
     func audio(_ packet: CaptureAudioPacket) {
-        current?.change { $0.audio(data: packet.data) }
+        current?.change { if $0.capture == packet.generation { $0.audio(data: packet.data) } }
     }
 
     /// Closes the gate and drops queued media before returning.
     func pause() { current?.change { $0.pause() } }
 
-    func resume() { current?.change { $0.resume() } }
+    func switchSource() { current?.change { $0.switchSource() } }
+
+    func resume(capture: UInt64) { current?.change { $0.resume(capture: capture) } }
 
     func setAudio(_ enabled: Bool) { current?.change { $0.setAudio(enabled) } }
 
@@ -105,6 +108,8 @@ private final class PublisherSession: @unchecked Sendable {
     private let process = Process()
     private let input = Pipe()
     private let output = Pipe()
+    // One byte per revoked source. This pipe bypasses blocked media writes.
+    private let revocations = Pipe()
     /// The only place that writes to or closes stdin.
     private let writer = DispatchQueue(label: "noise.publisher.write", qos: .userInteractive)
     private let reader = DispatchQueue(label: "noise.publisher.read", qos: .userInitiated)
@@ -138,7 +143,13 @@ private final class PublisherSession: @unchecked Sendable {
         process.environment = environment
         process.standardInput = input
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        // The helper uses descriptor 2 only as a read end. Never inherit a
+        // writer in the child, so parent death also revokes outstanding work.
+        let signal = revocations.fileHandleForWriting.fileDescriptor
+        guard fcntl(signal, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(signal, F_SETNOSIGPIPE, 1) == 0,
+              fcntl(signal, F_SETFL, O_NONBLOCK) == 0 else { throw POSIXError(.EIO) }
+        process.standardError = revocations.fileHandleForReading
         process.qualityOfService = .userInteractive
 
         let writeEnd = input.fileHandleForWriting.fileDescriptor
@@ -159,6 +170,7 @@ private final class PublisherSession: @unchecked Sendable {
             throw error
         }
         // Without these, a dead helper would never show as EPIPE or EOF.
+        try? revocations.fileHandleForReading.close()
         try? input.fileHandleForReading.close()
         try? output.fileHandleForWriting.close()
 
@@ -170,7 +182,19 @@ private final class PublisherSession: @unchecked Sendable {
     func change(_ body: (inout PublisherQueue) -> Void) {
         lock.lock()
         defer { lock.unlock() }
+        let before = queue.source
         body(&queue)
+        if queue.source != before {
+            var pulse: UInt8 = 1
+            let writer = revocations.fileHandleForWriting
+            var count: Int
+            repeat { count = Darwin.write(writer.fileDescriptor, &pulse, 1) } while count < 0 && errno == EINTR
+            if count != 1 {
+                // A full or broken side channel must never leave the old source live.
+                try? writer.close()
+                queue.stop()
+            }
+        }
         serviceRequests()
         if !pumping {
             pumping = true
@@ -189,6 +213,7 @@ private final class PublisherSession: @unchecked Sendable {
         let descriptor = input.fileHandleForWriting.fileDescriptor
         while true {
             lock.lock()
+            let source = queue.source
             let step = queue.next(now: DispatchTime.now().uptimeNanoseconds)
             serviceRequests()
             if step == nil { pumping = false }
@@ -198,6 +223,9 @@ private final class PublisherSession: @unchecked Sendable {
             case nil:
                 return
             case .write(let head, let body)?:
+                // Controls stay ordered. Once a media header starts we must
+                // finish its body for framing, even if the helper discards it.
+                if body != nil, !lock.withLock({ queue.canWrite(source) }) { continue }
                 if Self.write(head, to: descriptor),
                    body.map({ Self.write($0, to: descriptor) }) ?? true { continue }
                 closeInput()
@@ -217,6 +245,7 @@ private final class PublisherSession: @unchecked Sendable {
             queue.close()
             pumping = true
         }
+        try? revocations.fileHandleForWriting.close()
         try? input.fileHandleForWriting.close()
     }
 
@@ -256,6 +285,12 @@ private final class PublisherSession: @unchecked Sendable {
         guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
               let name = event["event"] as? String
         else { return }
+        if name == "sourceKeyframe" {
+            if let source = event["sourceGeneration"] as? UInt64 {
+                lock.withLock { queue.confirmedKeyframe(source: source) }
+            }
+            return
+        }
         emit(event)
         switch name {
         case "ready":

@@ -52,6 +52,14 @@ export async function testStreamReplacement() {
     choose();choose();check(!panel(),'second tap');
     choose();document.body.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));
     check(!panel(),'outside dismissal');
+    // W200: any Watch at the limit asks, wherever its button is.
+    check(await media.startWatching(2,ari,null,anchor)===false && panel() && media.watching.size===2,'third stream did not ask');
+    await click('Cancel');
+    check(!media.watchAction({channel:2,members,tracks:[ari]},ari).querySelector('button').disabled,'Watch disabled at the limit');
+    const hidden=document.createElement('button');
+    anchor.focus();await media.startWatching(2,ari,null,hidden);
+    check(panel() && anchor.getAttribute('aria-expanded')==='true','no shown anchor');
+    await click('Cancel');
     members.set(4,'LongName'.repeat(6));
     choose();
     check(panel().scrollWidth===panel().clientWidth && panel().getBoundingClientRect().right<=innerWidth,'long name overflow');
@@ -103,8 +111,19 @@ export async function testStreamReplacement() {
     check(starts.length===beforeRetry+1 && !watch(2) && feedback().includes('reconnect'),'retry must stop after one failure');
     failRetry=false;await media.watch(3,mara);
     rooms.get(2).tracks.push(low);decode=()=> 'heavy';
-    choose();await click('Replace Mara');await click('Watch at 720p');
+    choose();await click('Replace Mara');
+    check(!panel(),'an available rendition should start without another question');
     check(watch(4)?.publication.track===8 && starts.at(-1)===8,'wrong rendition');
+    const light=watch(4);
+    light.chip.click();
+    const upgrade = light.statsBox.querySelector('button');
+    check(upgrade?.textContent==='Watch in 4K','quality chip lost the 4K option');
+    upgrade.focus(); media.paintViewStats(light);
+    check(document.activeElement===upgrade,'statistics refresh stole upgrade focus');
+    upgrade.click(); await tick();
+    check(starts.at(-1)===4 && watch(3)===other,'upgrade changed the wrong picture');
+    pending.at(-1).peer.fail(Error('connect')); await tick();
+    check(watch(4)?.publication.track===8 && watch(4).connected,'failed upgrade did not recover the smooth version');
     return {peak,other:watch(3)===other,originalStarts:starts.filter(id=>id===3).length};
   } finally {
     media.life.abort(); media.replacementChooser?.close(false);

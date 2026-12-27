@@ -10,13 +10,42 @@ final class HostServerBar: NSTitlebarAccessoryViewController {
         var locked: Bool
         var inCall: Bool
         var sharing: Bool
+        var activity = HostUnread.zero
+
+        // The current page already has a separate DM badge.
+        var unreadCount: Int { shown ? activity.mentions : activity.total }
+        var hasUnread: Bool { !shown && activity.hasActivity }
 
         var symbol: String? { locked ? "lock.fill" : sharing ? "rectangle.on.rectangle" : inCall ? "speaker.wave.2.fill" : nil }
+        var buttonTitle: String {
+            if unreadCount > 0 {
+                return "\(initials) · \(unreadCount > 99 ? "99+" : String(unreadCount))"
+            }
+            if hasUnread {
+                return "\(initials) •"
+            }
+            return initials
+        }
         var label: String {
-            [name, locked ? "sign-in required" : "", inCall ? "in voice" : "", sharing ? "sharing screen" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
+            let clean = HostText.line(name, 80)
+            let display = clean.isEmpty ? origin.host : clean
+            let unreadLabel: String
+            if unreadCount > 0 {
+                let kind = shown ? (unreadCount == 1 ? "mention" : "mentions") : "unread"
+                unreadLabel = "\(unreadCount) \(kind)"
+            } else if hasUnread {
+                unreadLabel = "unread"
+            } else {
+                unreadLabel = ""
+            }
+            return [display, unreadLabel, locked ? "sign-in required" : "", inCall ? "in voice" : "", sharing ? "sharing screen" : ""]
+                .filter { !$0.isEmpty }
+                .joined(separator: ", ")
         }
         var initials: String {
-            let parts = name.split(separator: ".")
+            let clean = HostText.line(name, 80)
+            let display = clean.isEmpty ? origin.host : clean
+            let parts = display.split(separator: ".")
             let word = parts.count > 2 && ["noise", "app", "www"].contains(parts[0]) ? parts[1] : parts.first ?? "?"
             return word.prefix(2).uppercased()
         }
@@ -60,7 +89,7 @@ final class HostServerBar: NSTitlebarAccessoryViewController {
             button.setButtonType(.pushOnPushOff)
             button.imagePosition = .imageLeading
             let menu = NSMenu()
-            let row = NSMenuItem(title: "Remove Server…", action: #selector(removed(_:)), keyEquivalent: "")
+            let row = NSMenuItem(title: "Remove server…", action: #selector(removed(_:)), keyEquivalent: "")
             row.target = self
             row.tag = index
             menu.addItem(row)
@@ -76,7 +105,7 @@ final class HostServerBar: NSTitlebarAccessoryViewController {
     }
 
     private func draw(_ button: NSButton, _ item: Item) {
-        button.title = item.initials
+        button.title = item.buttonTitle
         button.image = item.symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
         button.state = item.shown ? .on : .off
         button.toolTip = item.label
@@ -97,4 +126,11 @@ final class HostServerBar: NSTitlebarAccessoryViewController {
     }
 
     @objc private func added() { add() }
+}
+
+enum DockBadge {
+    static func label(count: Int) -> String? {
+        guard count > 0 else { return nil }
+        return count > 99 ? "99+" : String(count)
+    }
 }

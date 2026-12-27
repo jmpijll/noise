@@ -74,7 +74,7 @@ test('PTT confirms the transmit edges only, including a held key', () => {
 test('one loss and recovery tone per outage and no join storm on return', () => {
   const events = [];
   const call = { joinedOnce:true, connected:true, net:'', channel:4, cueRoster:{} };
-  const media = {call,memberId:1,drawIssue(){},announce(){},cue:k=>events.push(k)};
+  const media = {call,memberId:1,drawIssue(){},announce(){},reportDesktopVoice(){},cue:k=>events.push(k)};
   for (const net of ['retry','connecting','retry','','unstable',''])
     RoomMedia.prototype.setNet.call(media,call,net);
   RoomMedia.prototype.observeSounds.call(media,4,{voice_members:[1,2,3]});

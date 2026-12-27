@@ -206,6 +206,6 @@ test('voice invites silence OS notification audio when the custom invite cue pla
   assert.equal(RoomMedia.prototype.cue.call({ preferences: { cueChoices: { invite: false } } }, 'invite'), false);
   const app = source('app.mjs');
   assert.match(app, /const played = interactionCue\('invite'\);/);
-  assert.match(app, /systemNotification\(invite\.who \+ ' invites you to ' \+ invite\.room, invite\.channel_id, 'noise:invite:' \+ invite\.invite_id, \{ silent: played \}\);/);
-  assert.match(app, /desktop\.notify\(\{ title: serverProfile\.name \|\| 'Noise', body, channelId, silent \}\);/);
+  assert.match(app, /systemNotification\(invite\.who \+ ' invites you to ' \+ invite\.room, invite\.channel_id, 'noise:invite:' \+ invite\.invite_id, \{ silent: played, kind: 'invite' \}\);/);
+  assert.match(app, /desktop\.notify\(\{ title: serverProfile\.name \|\| 'Noise', body, channelId, silent, kind \}\);/);
 });

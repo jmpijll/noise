@@ -20,6 +20,8 @@ use noise_relay::client::{
 };
 use tokio::sync::oneshot;
 
+use crate::SourceFence;
+
 pub const SAMPLE_RATE: u32 = RATE;
 pub const FRAMES_PER_PACKET: usize = FRAMES;
 pub const CHANNELS: usize = 2;
@@ -168,7 +170,7 @@ impl AudioState {
 }
 
 enum AudioCmd {
-    Pcm(Vec<u8>),
+    Pcm(u64, Vec<u8>, SourceFence),
     Hold,
     Resume,
 }
@@ -242,12 +244,12 @@ impl AudioTask {
         self.bound.is_none()
     }
 
-    pub fn push_pcm(&self, pcm: Vec<u8>) {
+    pub fn push_pcm(&self, source: u64, pcm: Vec<u8>, fence: SourceFence) {
         if self.bound.is_some() || self.held.load(Ordering::Acquire) {
             return;
         }
         if let Some(tx) = &self.tx {
-            match tx.try_send(AudioCmd::Pcm(pcm)) {
+            match tx.try_send(AudioCmd::Pcm(source, pcm, fence)) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(_)) => {
                     self.counters.dropped.fetch_add(1, Ordering::Relaxed);
@@ -353,24 +355,34 @@ async fn run_audio_task(
     let mut worker = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut framer = PcmFramer::default();
         let mut clock = AudioClock::default();
+        let mut previous = None;
         while !worker_stop.load(Ordering::Acquire) && publisher.game_active()? {
             if rebase.swap(false, Ordering::AcqRel) {
                 framer.clear();
                 clock.rebase();
             }
             match rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(AudioCmd::Pcm(bytes)) => {
-                    if held.load(Ordering::Acquire) || worker_stop.load(Ordering::Acquire) {
-                        framer.clear();
-                        clock.rebase();
-                        continue;
-                    }
+                Ok(AudioCmd::Pcm(source, bytes, fence)) => {
                     let should_abort =
                         || held.load(Ordering::Acquire) || worker_stop.load(Ordering::Acquire);
+                    if should_abort() || !fence.allows(source) {
+                        continue;
+                    }
+                    // A saturated command queue can miss Hold or Resume.
+                    if previous.replace(source) != Some(source) {
+                        framer.clear();
+                        clock.rebase();
+                    }
                     let send_result = framer.push_f32_le(&bytes, &should_abort, |frame| {
+                        if !fence.allows(source) {
+                            return Ok(());
+                        }
                         let ts = clock.next_timestamp(Instant::now());
-                        publisher.send(ts, frame)?;
-                        counters.packets_sent.fetch_add(1, Ordering::Relaxed);
+                        if publisher
+                            .send_if(ts, frame, || !should_abort() && fence.allows(source))?
+                        {
+                            counters.packets_sent.fetch_add(1, Ordering::Relaxed);
+                        }
                         Ok(())
                     });
                     if let Err(err) = send_result {

@@ -10,7 +10,7 @@ export const INACTIVE_SHARE_MESSAGE = 'Another server controls screen sharing. S
 // range input during a drag or the quality button when its reading arrives.
 export function bindPlaybackControls(media, view, controls) {
   const { picture, actions, stop, pop, volBtn, volGlass } = controls;
-  const { figure, chip, speaker, volSlider, statsBtn, statsBox, theaterBtn } = view;
+  const { figure, chip, speaker, volSlider, statsBox, theaterBtn } = view;
   const fit = () => media.schedulePlaybackFit();
   const coarse = matchMedia('(pointer: coarse)');
   const more = btn('', () => {
@@ -19,15 +19,15 @@ export function bindPlaybackControls(media, view, controls) {
       key:'pop', symbol:'pip', label:document.pictureInPictureElement === view.video ? 'Back from pop-out' : 'Pop out',
       disabled:pop.disabled ? 'Pop out is unavailable in this browser' : '', run:() => pop.click()
     });
-    entries.push({ key:'theater', symbol:'panel', label:media.theater ? 'Exit theater' : 'Theater', run:() => theaterBtn.click() });
+    entries.push({ key:'theater', symbol:'theater', label:media.theater ? 'Exit theater' : 'Theater', run:() => theaterBtn.click() });
     media.onStreamMore?.(more, entries);
   }, 'glass ibtn stream-more');
   more.setAttribute('aria-haspopup','menu');
   more.setAttribute('aria-label','More playback controls');
   more.append(icon('more',0,'xs'));
-  statsBtn.after(more);
+  stop.after(more);
   statsBox.id = 'stream-stats-' + view.legId;
-  for (const control of [chip,statsBtn]) control.setAttribute('aria-controls',statsBox.id);
+  chip.setAttribute('aria-controls',statsBox.id);
   volGlass.id = 'stream-level-' + view.legId;
   volBtn.setAttribute('aria-controls',volGlass.id);
   volBtn.append(icon('sliders',0,'xs duo-volume-icon'));
@@ -175,7 +175,7 @@ export function fitPlaybackControls(media) {
       if (volumeBox.contains(document.activeElement) || document.activeElement === volBtn) (showSwitch ? sound : figure).focus({preventScroll:true});
     }
     const pop = !figure.classList.contains('native-playback');
-    const count = 4 + Number(pop) + Number(canAdjust && floating);
+    const count = 3 + Number(pop) + Number(canAdjust && floating) + Number(view.phoneSpeaker?.checkVisibility());
     const width = rect.width - 12 - (showSwitch ? 52 : 0);
     const folded = !duo && !secondary && width < count * 44;
     picture.toggleAttribute('data-folded',folded);
@@ -232,7 +232,7 @@ function btn(text, fn, cls) {
   return b;
 }
 export function sendMetrics(active, dimensions = false) {
-  if (active.mac && active.paused) return 'Sharing paused';
+  if (active.paused) return 'Sharing paused';
   const m = active.metrics || {};
   return [m.codec?.toUpperCase(), m.height && (dimensions && m.width ? m.width + '×' + m.height : tier(m.height)),
     Number.isFinite(m.fps) && m.fps + ' fps', Number.isFinite(m.mbps) && m.mbps.toFixed(1) + ' Mbps up',
@@ -250,7 +250,7 @@ export function senderConstraintText(active) {
   // With a bound viewer a zero budget can also produce a zero grant.
   // Prefer the allocator's reason over a possibly older encoder sample.
   if (grant?.limiting_reason === 'no_viewers' || (!grant && m.host_grant_kbps === 0)) return 'Waiting for viewers';
-  if (active.limit === 'cpu') return "Sender's CPU is limiting the frame rate";
+  if (active.limit === 'cpu') return 'The sender’s CPU is limiting the frame rate';
   if (Number.isInteger(m.viewer_ceiling_kbps) && Number.isInteger(m.host_grant_kbps) && m.viewer_ceiling_kbps < m.host_grant_kbps && m.effective_kbps === m.viewer_ceiling_kbps) {
     return 'Viewer bandwidth is limiting quality';
   }
@@ -289,7 +289,145 @@ export function jpegUrl(base64) {
   try { return URL.createObjectURL(new Blob([Uint8Array.from(atob(base64), c => c.charCodeAt(0))], {type:'image/jpeg'})); }
   catch { return ''; }
 }
-export function toast(kind, title, detail, action, invoke, { persistent = false, dismissible = false } = {}) {
+// design: notice. Reserve the actual control rectangles, including a growing
+// draft, typing bar, phone keyboard, visible call bar and thread. Observe only while used.
+function placeToasts(stack) {
+  const baseSelector = '#compose-form, #thread-form, #typing-bar, #edit-recovery, #desktop-hint, #dm-route, #jump-present, #statusline, #call-pill, .dockbar, .viewer-bar, .call-state, [data-action=leave-voice], .slash-pop';
+  const liveExtra = ', .voice-participant, .voice-invite-tile, .stream-actions, .stream-volume, .sender-top, .sender-constraint';
+  let targets = [];
+  let changes = null;
+  let fitting = false;
+  const syncSlot = (liveBox, dockInStage) => {
+    const existing = document.querySelector('.share-live-slot');
+    if (!dockInStage || !liveBox) {
+      if (liveBox && liveBox.parentElement?.classList.contains('share-live-slot')) stack.append(liveBox);
+      if (existing && !existing.childElementCount) existing.remove();
+      return;
+    }
+    const stage = document.querySelector('.voice-stage:not([hidden])');
+    const anchor = stage?.querySelector('.call-dock, .viewer-bar');
+    if (!stage || !anchor) return;
+    let slot = existing;
+    if (!slot || slot.parentElement !== stage) {
+      existing?.remove();
+      slot = el('div', '', 'share-live-slot');
+      anchor.before(slot);
+    }
+    if (liveBox.parentElement !== slot) slot.append(liveBox);
+  };
+  const fit = () => {
+    if (fitting) return;
+    fitting = true;
+    try {
+      const liveBox = stack.querySelector('[data-kind="share-live"]') || document.querySelector('.share-live-slot > [data-kind="share-live"]');
+      if (liveBox && liveBox.parentElement?.classList.contains('share-live-slot')) {
+        syncSlot(liveBox, false);
+      }
+      const hasLive = !!stack.querySelector('[data-kind="share-live"]');
+      const phone = document.body.dataset.layout === 'phone';
+      const selector = baseSelector + (phone ? ', .call-dock' : '') + (hasLive ? liveExtra : '');
+      const compose = document.querySelector('#compose-form');
+      const composeRect = compose && compose.checkVisibility?.() !== false ? compose.getBoundingClientRect() : null;
+      const stageVisible = !!document.querySelector('.voice-stage:not([hidden])');
+      if (!hasLive && !stageVisible && composeRect && composeRect.width > 0) {
+        stack.style.right = Math.max(16, Math.round(innerWidth - composeRect.right)) + 'px';
+        stack.style.maxWidth = Math.max(220, Math.min(320, Math.round(composeRect.width))) + 'px';
+      } else {
+        stack.style.removeProperty('right');
+        stack.style.removeProperty('max-width');
+      }
+      const rect = stack.getBoundingClientRect();
+      const header = document.querySelector('#channel-head')?.getBoundingClientRect();
+      const viewport = window.visualViewport;
+      const top = Math.max(header?.bottom || 0, viewport?.offsetTop || 0);
+      const bottom = (viewport?.offsetTop || 0) + (viewport?.height || innerHeight);
+      const occupied = [...document.querySelectorAll(selector)]
+        .filter(el => el.checkVisibility?.() !== false)
+        .map(el => el.getBoundingClientRect())
+        .filter(r => r.width > 0 && r.height > 0 && r.right > rect.left && r.left < rect.right && r.bottom > top && r.top < bottom)
+        .sort((a,b) => a.top - b.top);
+      const gaps = [];
+      let cursor = top;
+      for (const r of [...occupied, {top:bottom, bottom}]) {
+        if (r.top > cursor) gaps.push([cursor, r.top]);
+        cursor = Math.max(cursor, r.bottom);
+      }
+      let start = top, end = top;
+      if (hasLive) {
+        const needed = Math.ceil(stack.offsetHeight || 56) + 16;
+        const fittingGaps = gaps.filter(([a, b]) => b - a >= needed);
+        if (fittingGaps.length) {
+          [start, end] = fittingGaps.at(-1);
+        } else {
+          for (const [a, b] of gaps) if (b - a > end - start) { start = a; end = b; }
+          const stage = document.querySelector('.voice-stage:not([hidden])');
+          if (end - start < needed && stage && stage.querySelector('.call-dock, .viewer-bar') && liveBox) {
+            syncSlot(liveBox, true);
+            if (!stack.childElementCount) {
+              stack.style.bottom = '';
+              stack.style.maxHeight = '';
+              return;
+            }
+          }
+        }
+      } else {
+        for (const [a, b] of gaps) if (b - a > end - start) { start = a; end = b; }
+      }
+      stack.style.bottom = 'calc(' + Math.max(0, innerHeight - end) + 'px + var(--action-gap))';
+      stack.style.maxHeight = 'max(0px, calc(' + (end - start) + 'px - 2 * var(--action-gap)))';
+    } finally {
+      changes?.takeRecords();
+      fitting = false;
+    }
+  };
+  const resize = new ResizeObserver(fit);
+  const refresh = () => {
+    const dockedLive = document.querySelector('.share-live-slot > [data-kind="share-live"]');
+    if (!stack.childElementCount && !dockedLive) {
+      document.querySelector('.share-live-slot')?.remove();
+      resize.disconnect();
+      changes.disconnect();
+      window.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('resize', fit);
+      window.visualViewport?.removeEventListener('scroll', fit);
+      stack.remove();
+      return;
+    }
+    const selector = baseSelector + ', .call-dock, #chat-panel' + liveExtra;
+    const next = [...document.querySelectorAll(selector)];
+    for (const el of targets) if (!next.includes(el)) resize.unobserve(el);
+    for (const el of next) if (!targets.includes(el)) resize.observe(el);
+    targets = next;
+    fit();
+  };
+  changes = new MutationObserver(records => {
+    const watch = baseSelector + ', .call-dock' + liveExtra + ', .share-live-slot';
+    if (records.some(r => r.target === stack || r.target.classList?.contains('share-live-slot') || [...r.addedNodes, ...r.removedNodes]
+      .some(el => el.matches?.(watch) || el.querySelector?.(watch)))) refresh();
+  });
+  changes.observe(document.body, { childList:true, subtree:true });
+  resize.observe(document.body);
+  resize.observe(stack);
+  window.addEventListener('resize', fit);
+  window.visualViewport?.addEventListener('resize', fit);
+  window.visualViewport?.addEventListener('scroll', fit);
+  refresh();
+}
+
+// Every entry point uses the same measured stack, including the first
+// invite or a headset notice returning from the modal settings dialog.
+export function appendToast(box, first = false) {
+  let stack = document.querySelector('body > .stream-toast-stack');
+  if (!stack) {
+    stack = el('div', '', 'stream-toast-stack');
+    document.body.append(stack);
+    stack.append(box);
+    placeToasts(stack);
+  } else if (first) stack.prepend(box);
+  else if (box.parentElement !== stack) stack.append(box);
+}
+
+export function toast(kind, title, detail, action, invoke, { persistent = false, dismissible = false, iconName = null } = {}) {
   document.querySelector('.stream-toast[data-kind="' + kind + '"]')?.remove();
   const box = el('aside', '', 'stream-toast');
   box.setAttribute('aria-label', title);
@@ -301,39 +439,129 @@ export function toast(kind, title, detail, action, invoke, { persistent = false,
   };
   box.dataset.kind = kind;
   const copy = el('div');
-  copy.append(el('b', title), el('small', detail));
+  copy.append(el('b', title));
+  if (detail) copy.append(el('small', detail));
   const b = btn(action, () => {
     if (!box.isConnected) return;
     if (!persistent) box.remove();
     invoke(b);
   });
-  box.append(icon(kind === 'mic' ? 'micoff' : kind === 'game-audio' ? 'volx' : 'alert'), copy, b);
+  box.append(icon(iconName || (kind === 'mic' ? 'micoff' : kind === 'game-audio' ? 'volx' : kind === 'delete' ? 'trash' : 'alert')), copy, b);
   if (dismissible) {
     const dismiss = btn('', dismissToast, 'dismiss');
     dismiss.setAttribute('aria-label', 'Dismiss');
     dismiss.append(icon('x', 16));
     box.append(dismiss);
   }
-  let stack = document.querySelector('body > .stream-toast-stack');
-  if (!stack) {
-    stack = el('div', '', 'stream-toast-stack');
-    document.body.append(stack);
-  }
-  if (kind === 'grant') stack.prepend(box);
-  else stack.append(box);
+  appendToast(box, kind === 'grant');
+  // It stays while it holds the focus or the pointer.
+  const leave = () => { if (!box.matches(':hover, :focus-within')) box.remove(); };
   if (!persistent) setTimeout(() => {
-    if (!box.contains(document.activeElement)) box.remove();
-    else box.addEventListener('focusout', e => {
-      if (!box.contains(e.relatedTarget)) box.remove();
-    });
+    leave();
+    for (const type of ['pointerleave', 'focusout']) box.addEventListener(type, () => setTimeout(leave));
   }, 12000);
   return box;
 }
 
-function browserAudio(active) {
-  const track = active?.stream?.getAudioTracks().find(t => t.readyState !== 'ended');
-  const tab = active?.stream?.getVideoTracks?.()[0]?.getSettings?.().displaySurface === 'browser';
-  return { track, label:tab ? 'Tab audio' : 'Source audio', tab };
+function browserAudio(active, stream = active?.stream) {
+  const track = stream?.getAudioTracks().find(t => t.readyState !== 'ended');
+  const surface = stream?.getVideoTracks?.()[0]?.getSettings?.().displaySurface;
+  const tab = surface === 'browser';
+  const monitor = surface === 'monitor';
+  return { track, label:tab ? 'Tab audio' : monitor ? 'Screen audio' : 'Source audio', tab, monitor };
+}
+
+export function summaryAudioLabel(active) {
+  if (!active) return 'video only';
+  if (active.mutedAudio) return 'sound muted';
+  if (active.mac) {
+    if (active.options?.audioMode === 'system') return 'all Mac audio';
+    if (active.options?.audioMode === 'app' && !active.audioWarning) return 'with sound';
+    return 'video only';
+  }
+  if (active.nativePending) {
+    if (active.appAudioPaused) return 'app audio paused';
+    if (active.audioSource === 'custom' && active.options?.audioMode === 'app')
+      return active.audioTitle ? active.audioTitle + ' audio' : 'another app audio';
+    if (active.options?.audioMode === 'system') return 'all PC audio';
+    if (active.options?.audioMode === 'app') return 'with sound';
+    return 'video only';
+  }
+  const sound = browserAudio(active);
+  if (sound.track && sound.track.enabled && active.options?.audioMode !== 'off')
+    return sound.tab ? 'tab audio' : sound.monitor ? 'screen audio' : 'with sound';
+  return 'video only';
+}
+
+// W239 / design: share, notice. Brief live summary beside the call controls
+// naming the room, source and sound with Change and Stop.
+export function liveSummary(share, active) {
+  if (typeof document === 'undefined') return null;
+  for (const old of document.querySelectorAll('.stream-toast[data-kind="share-live"]')) old.remove();
+  const oldSlot = document.querySelector('.share-live-slot');
+  if (oldSlot && !oldSlot.childElementCount) oldSlot.remove();
+  if (!active || !active.live || active.paused) return null;
+  const roomName = share.room?.(active.channel)?.name || 'this room';
+  const title = active.title || 'Screen';
+  const box = el('aside', '', 'stream-toast');
+  box.dataset.kind = 'share-live';
+  box.setAttribute('aria-label', 'Live in ' + roomName);
+  const badge = el('span', 'LIVE', 'live-badge');
+  badge.setAttribute('aria-hidden', 'true');
+  const copy = el('div');
+  copy.append(el('b', 'Live in ' + roomName), el('small', title + ' · ' + summaryAudioLabel(active)));
+  const anchor = () => [...document.querySelectorAll('[data-action=share-voice-screen]')].find(e => e.checkVisibility()) ||
+    share.rooms?.get(active.channel)?.control ||
+    (active.from?.isConnected && active.from.checkVisibility() ? active.from : null) ||
+    share.bannerParent?.() || document.body;
+  let mainTimer = 0, leaveTimer = 0, expired = false;
+  const close = () => {
+    clearTimeout(mainTimer);
+    clearTimeout(leaveTimer);
+    const parent = box.parentElement;
+    box.remove();
+    if (parent?.classList.contains('share-live-slot') && !parent.childElementCount) parent.remove();
+  };
+  const change = btn('Change', () => {
+    if (!box.isConnected || share.active !== active || !active.live) return;
+    close();
+    sharingMenu(share, anchor());
+  }, 'share-summary-change');
+  change.setAttribute('aria-label', 'Change sharing settings');
+  const stop = btn('Stop', () => {
+    if (!box.isConnected || share.active !== active) return;
+    const focused = box.contains(document.activeElement);
+    const target = anchor();
+    close();
+    share.stop();
+    if (focused && target?.isConnected && target.checkVisibility()) target.focus({preventScroll:true});
+  }, 'share-summary-stop');
+  stop.setAttribute('aria-label', 'Stop sharing');
+  const actions = el('div', '', 'share-summary-actions');
+  actions.append(change, stop);
+  box.append(badge, copy, actions);
+  box.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const target = anchor();
+    close();
+    if (target?.isConnected && target.checkVisibility()) target.focus({preventScroll:true});
+  });
+  appendToast(box);
+  const tryClose = () => {
+    if (!expired || !box.isConnected) return;
+    if (!box.matches(':hover, :focus-within')) close();
+  };
+  const ms = Number.isFinite(share.summaryMs) ? share.summaryMs : 6000;
+  mainTimer = setTimeout(() => { expired = true; tryClose(); }, ms);
+  for (const type of ['pointerleave', 'focusout']) {
+    box.addEventListener(type, () => {
+      clearTimeout(leaveTimer);
+      leaveTimer = setTimeout(tryClose, 120);
+    });
+  }
+  return box;
 }
 
 function captureLabel(active) {
@@ -346,7 +574,7 @@ export function senderHealth(active) {
   const m = active.metrics || {};
   const reason = senderConstraintText(active);
   const waiting = reason === 'Waiting for viewers';
-  const full = active.mac && active.paused ? 'Sharing paused' : waiting ? reason : sendMetrics(active) || 'Measuring upload…';
+  const full = active.paused ? 'Sharing paused' : waiting ? reason : sendMetrics(active) || 'Measuring upload…';
   const idle = waiting || !Number.isFinite(m.mbps);
   const target = m.effective_kbps ?? active.committedKbps ?? active.options?.bitrate * 1000;
   const grant = active.allocation ? grantText(active.allocation)
@@ -383,26 +611,30 @@ export function sharingMenu(share, from, grantFocus = false) {
   const row = (symbol, text, value, fn) => {
     const item = fn ? btn('', fn) : el('div');
     item.className = 'share-row';
+    item.dataset.control = symbol;
     item.append(icon(symbol,16), el('span',text), el('small',value));
     menu.append(item);
     return item;
   };
   const heading = el('h3', 'Sharing ' + (active.title || 'screen') + (Number.isInteger(active.viewers) ? ' · ' + active.viewers + ' watching' : ''));
-  heading.append(el('span',captureLabel(active),'share-path'));
-  if (active.captureNotice) heading.append(el('span',active.captureNotice,'share-path'));
+  const info = el('details', '', 'share-diagnostics share-health');
   const health = el('div', senderHealth(active).details, 'sender-health');
   health.dataset.grant = '';
   health.tabIndex = -1;
-  menu.append(heading,health);
-  if (active.mac) share.mac.menuControls(active, menu, row, close, heading);
-  else captureControls(share, active, menu, row, close, from);
-  menu.append(el('hr'));
+  info.append(el('summary', 'Capture and connection'), el('span', captureLabel(active), 'share-path'), health);
+  info.open = !!grantFocus;
+  if (active.captureNotice) heading.append(el('span',active.captureNotice,'share-path'));
+  menu.append(heading);
   const stop = row('x','Stop sharing','', () => {
     if (active.mac && (share.active !== active || !menu.matches(':popover-open'))) return;
     close();
     share.stop();
   });
   stop.classList.add('danger');
+  menu.append(el('hr'));
+  if (active.mac) share.mac.menuControls(active, menu, row, close, heading, info);
+  else captureControls(share, active, menu, row, close, from);
+  menu.append(info);
   const key = keyLabel('golive');
   if (key) stop.querySelector('small').append(el('kbd',key));
   if (document.body.dataset.shareDetails === 'on' && active.diagnostics) {
@@ -423,20 +655,31 @@ export function sharingMenu(share, from, grantFocus = false) {
   place();
   const resizes = new AbortController();
   followViewport(() => place(true), resizes.signal);
-  if (active.mac) {
-    const observer = new ResizeObserver(() => place(true));
+  {
+    // Disclosure growth also fires on first paint. Only a viewport change
+    // should dismiss a menu because its dock has collapsed.
+    const observer = new ResizeObserver(() => place());
     observer.observe(menu);
     resizes.signal.addEventListener('abort', () => observer.disconnect());
   }
-  (grantFocus ? health : menu.querySelector('button:not(:disabled):not([hidden])')).focus();
+  // Opening Sharing must never put an accidental Enter on Stop.
+  (grantFocus ? health : menu.querySelector('button:not(.danger):not(:disabled):not([hidden])') || info.querySelector('summary')).focus();
   menu.addEventListener('toggle', e => { if (e.newState === 'closed') { resizes.abort(); removeSurface(menu); } });
 }
 
 function captureControls(share, active, menu, row, close, from) {
   const edit = mode => { close(); share.configure(active.channel, from, mode); };
   const supported = active.nativePending ? !!share.caps : !!active.peer?.pc;
-  const change = row('win','Change source…','', () => edit('source'));
-  change.disabled = !supported || !!active.switching || !!share.networkOffline;
+  if (active.canResume) {
+    row('play','Resume ' + active.title,'', () => { close(); share.resume(active); }).disabled = !!share.networkOffline;
+  }
+  // A paused browser capture stays held until Resume.
+  const held = active.paused && !active.nativePending;
+  const change = row('win','Change source…','', () => {
+    if (!active.nativePending) { close(); share.changeSource(active, from); }
+    else edit('source');
+  });
+  change.disabled = !supported || held || !!active.switching || !!share.networkOffline;
   const options = active.options;
   const quality = row('chart','Quality', tier(options?.resolution || share.preferences.resolution) + (options?.fps || share.preferences.fps), () => edit('quality'));
   if (active.fpsWarning || (active.want4k60 && !active.promoted4k60)) {
@@ -446,7 +689,7 @@ function captureControls(share, active, menu, row, close, from) {
         : 'At 30 fps until the picture and connection are stable'))));
   }
   quality.querySelector('small').append(icon('right',14));
-  quality.disabled = !supported || !!active.switching || !!share.networkOffline;
+  quality.disabled = !supported || held || !!active.switching || !!share.networkOffline;
   if (share.networkOffline) change.title = quality.title = 'Reconnect before changing your stream';
   const sound = browserAudio(active);
   const browserSound = !active.nativePending && !!sound.track;
@@ -455,10 +698,13 @@ function captureControls(share, active, menu, row, close, from) {
       : active.audioSource === 'custom' && options?.audioMode === 'app' ? (active.audioTitle ? active.audioTitle + ' only' : 'Another app only')
       : {app:'Shared app only',system:'All PC audio except Noise'}[options?.audioMode] || 'Off')
     : browserSound && sound.track.enabled && options?.audioMode !== 'off' ? sound.label : 'Off';
-  const audio = row('vol','Audio',audioLabel, () => edit('audio'));
-  audio.disabled = !supported || !!active.switching || (!active.nativePending && !browserSound);
+  const audio = row('vol','Audio',audioLabel, () => {
+    if (active.nativePending || browserSound) edit('audio');
+    else { close(); share.changeSource(active, from, true); }
+  });
+  audio.disabled = !supported || held || !!active.switching || (!active.nativePending && !browserSound && !!share.networkOffline);
   if (!active.nativePending && !browserSound) {
-    audio.title = 'Choose Change source to select picture and sound together.';
+    audio.title = 'Choose a source again to share its sound.';
     audio.querySelector('small').append(el('span',' · Change source to choose sound'));
   } else if (active.appAudioPaused) {
     audio.querySelector('small').append(el('span',' · Can resume when Noise follows a game'));
@@ -473,7 +719,7 @@ function captureControls(share, active, menu, row, close, from) {
       close();
       share.setStreamAudio(active, mode);
     });
-    item.disabled = !supported || !!active.switching;
+    item.disabled = !supported || held || !!active.switching;
     return item;
   };
   if (mutedAudio === 'system') {
@@ -490,13 +736,14 @@ function captureControls(share, active, menu, row, close, from) {
       ? ['app','system'].includes(options?.audioMode) : browserSound && sound.track.enabled))) {
     soundAction('Mute stream audio', 'off');
   }
+  if (held) change.title = quality.title = audio.title = 'Resume before changing your stream';
   if (!supported) change.title = quality.title = audio.title = 'This capture helper requires stopping and starting a new share';
   const preview = row('eye',active.preview === false ? 'Show preview' : 'Hide preview','', () => {
     active.preview = active.preview === false;
     close(); share.draw();
   });
   preview.disabled = !(active.stream || active.previewFrame || active.previewUrl);
-  preview.title = preview.disabled ? 'This capture helper does not provide a local preview'
+  preview.title = preview.disabled ? 'This capture helper doesn’t provide a local preview'
     : 'Only on this device. Pauses when Noise loses focus.';
 }
 
@@ -511,11 +758,12 @@ function frameTheme() {
   return params.toString();
 }
 
-export function picker(share, channel, from, mode, confirm) {
+export function picker(share, channel, from, mode, confirm, review = null) {
   removeSurface(share.sheet);
   const active = share.active;
   const room = share.room(channel);
   const native = !!share.caps && (!active || active.nativePending);
+  const soundStream = review?.pendingStream || active?.stream;
   const diagnostics = document.body.dataset.shareDetails === 'on';
   // A live Windows share can take its sound from another app: the
   // catalogue (purpose audio) opens under the Audio choice, used only
@@ -530,6 +778,7 @@ export function picker(share, channel, from, mode, confirm) {
   const fixedRate = live && !native && !room?.streaming;
   const presetTable = native ? presets : webPresets();
   const opts = {...{preset:'Auto', resolution:1440, fps:60, bitrate:native ? 15 : 18, codec:'auto', audioMode:'app', cursor:false, maintainFps:true, hdr:false}, ...active?.options};
+  if (review?.pendingStream) opts.audioMode = browserAudio(active, soundStream).track ? 'source' : 'off';
   const suggestion = native && !live ? share.nativeSuggestion?.(channel) : null;
   if (native && !live) opts.codec = suggestion?.codec || share.preferences?.codec || 'auto';
   if (native && !live) {
@@ -570,7 +819,6 @@ export function picker(share, channel, from, mode, confirm) {
   const q = s => sheet.querySelector(s);
   q('.dismiss').append(icon('x',16));
   const roomName = room?.name || 'this room';
-  const remote = room?.tracks.find(t => t.kind === 'video' && t.rendition_of == null && t.member_id !== share.memberId());
   const notices = el('div', '', 'share-notices');
   q('h3').textContent = ({start:'Go live in ' + roomName,source:'Change source',quality:'Stream quality',audio:'Stream audio'})[mode];
   if (mode === 'source') {
@@ -588,15 +836,30 @@ export function picker(share, channel, from, mode, confirm) {
         accepted = true;
         sheet.close();
         confirm({browserCapture:true, reason:suggestion.reason,
-          notice:suggestion.reason === 'native_retry' ? 'Native ' + suggestion.failed + ' could not start.' :
+          notice:suggestion.reason === 'native_retry' ? 'Native ' + suggestion.failed + ' couldn’t start.' :
             'Your preferred codec is unavailable on this NVIDIA encoder.'});
       },'grant-warning'));
     }
   }
-  if (remote) notices.append(el('small', (room.members.get(remote.member_id) || 'Another member') + ' is also live.'));
   if (notices.childElementCount) q('.share-body').prepend(notices);
-  q('footer small').append(icon('shield',16), 'People who can open ' + roomName + ' can watch without joining.');
-  if (room?.streaming && ['source','start'].includes(mode)) q('footer small').append(' The room sees the source name.');
+  function infoButton(name, target) {
+    const control = btn('', () => {
+      target.hidden = !target.hidden;
+      control.setAttribute('aria-expanded', String(!target.hidden));
+    }, 'icon-button share-info');
+    control.append(icon('details', 16));
+    control.setAttribute('aria-label', name);
+    control.setAttribute('aria-controls', target.id);
+    control.setAttribute('aria-expanded', String(!target.hidden));
+    return control;
+  }
+  const audience = el('span', 'People can watch without joining.' +
+    (room?.streaming && ['source','start'].includes(mode) ? ' The room sees the source name.' : ''));
+  audience.id = 'share-audience';
+  audience.hidden = true;
+  const visibility = el('span', 'Visible to everyone in ' + roomName);
+  visibility.append(audience);
+  q('footer small').append(icon('shield',16), visibility, infoButton('Who can watch', audience));
   q('.submit').append(icon('radio',16), mode === 'start' ? 'Go live' : 'Apply', el('kbd','Enter'));
   let source = audioPick ? null : active?.source, list = [], kind = 'all', urls = [], revision = 0, closed = false, accepted = false, frameFailed = false, timer;
   const bridge = window.__noiseDesktop;
@@ -635,8 +898,11 @@ export function picker(share, channel, from, mode, confirm) {
   sheet.onclose = () => { removeEventListener('noise-desktop-picker', onPicker); pickerSession?.then(id=>bridge.closeSharePicker(id)).catch(()=>{}); closed = true; clearTimeout(timer); clearUrls(); if (!accepted) confirm(null); removeSurface(sheet);
     if (!document.querySelector('dialog[open]') && from?.isConnected && from.checkVisibility()) from.focus({preventScroll:true}); };
   q('.dismiss').onclick = q('.cancel').onclick = () => sheet.close();
+  // W239: one choice in the picker goes live unless sound reaches wider (All PC audio)
+  // or the sheet is confirming quality, audio or a wider-sound browser share.
+  const needConfirm = () => !sourcesShown || audioPick || opts.audioMode === 'system';
   async function submit(system = false) {
-    if (!system && q('.submit').disabled) return;
+    if (!system && needConfirm() && q('.submit').disabled) return;
     if (audioPick) return submitAudio();
     let sourceHandle;
     if (framed && !system) {
@@ -660,6 +926,7 @@ export function picker(share, channel, from, mode, confirm) {
     // Off with "App audio unavailable for this source" when it cannot prove
     // the chosen window's process.
     accepted = true; sheet.close();
+    if (opts.audioMode === 'app') share.reviewedAppAudio = true;
     confirm({...opts, source:system ? null : source, sourceHandle, systemPicker:system});
   }
   // Another app: the chosen app's handle once, for this change only; its
@@ -685,12 +952,13 @@ export function picker(share, channel, from, mode, confirm) {
     }
     if (closed || !sheet.open) return;
     accepted = true; sheet.close();
+    if (audioChoice === 'app') share.reviewedAppAudio = true;
     confirm({...opts, audioMode: audioChoice === 'custom' ? 'app' : opts.audioMode, audioSourceHandle, audioSource});
   }
   q('.submit').onclick = () => submit();
   sheet.onkeydown = e => {
-    // Framed, only the frame's own Go live confirms a source.
-    if (e.key === 'Enter' && !e.isComposing && !(framed && !audioPick) && !e.target.closest('button,select') && !q('.submit').disabled) {
+    // Framed, only the frame's own confirmation counts.
+    if (e.key === 'Enter' && !e.isComposing && !(framed && !audioPick) && !e.target.closest('button,select') && needConfirm() && !q('.submit').disabled) {
       e.preventDefault(); submit();
     }
   };
@@ -707,6 +975,16 @@ export function picker(share, channel, from, mode, confirm) {
     return select;
   }
   const presetsBox = q('.share-presets');
+  const advanced = el('div', '', 'share-advanced');
+  advanced.id = 'share-advanced';
+  advanced.hidden = opts.preset !== 'Custom' && !opts.hdr;
+  const moreQuality = btn('', () => {
+    advanced.hidden = !advanced.hidden;
+    update();
+  });
+  moreQuality.append(el('b', 'More'));
+  moreQuality.setAttribute('aria-controls', advanced.id);
+  q('.share-custom').before(advanced);
   for (const [name,[resolution,fps,bitrate]] of Object.entries(presetTable)) {
     const b = btn('', () => {
       if (name === 'Custom') opts.preset = name;
@@ -715,7 +993,7 @@ export function picker(share, channel, from, mode, confirm) {
       update();
     });
     if (fixedRate && name !== 'Custom' && bitrate !== active.options.bitrate) {
-      b.disabled = true; b.title = 'Start a new share to change the host bitrate target';
+      b.disabled = true; b.title = 'Start a new share to change the server bitrate target';
     }
     b.dataset.preset = name;
     const label = {'720p30':'Data saver', '1080p60':'Balanced', Auto:'High'}[name];
@@ -725,7 +1003,11 @@ export function picker(share, channel, from, mode, confirm) {
       b.append(el('small', target));
       b.setAttribute('aria-label', label + ' ' + target);
     }
-    presetsBox.append(b);
+    if (name === 'Custom') {
+      presetsBox.append(moreQuality);
+      b.classList.add('btn');
+      advanced.append(b);
+    } else presetsBox.append(b);
   }
   const custom = q('.share-custom');
   const codecs = native ? share.caps.codecs : active?.live ? [active.codec] : [...new Set((globalThis.RTCRtpSender?.getCapabilities('video')?.codecs || []).map(c=>c.mimeType.split('/')[1].toLowerCase()).filter(c=>['h264','h265','vp8','vp9','av1'].includes(c)))];
@@ -734,11 +1016,11 @@ export function picker(share, channel, from, mode, confirm) {
   codec.disabled = live;
   if (live) codec.title = 'Start a new share to change codec';
   field(custom,'Resolution','resolution',[720,1080,1440,2160].map(v=>[v,tier(v)]));
-  field(custom,'Frame rate','fps',[30,60,120].map(v=>[v,v+' fps']));
+  const frameRate = field(custom,'Frame rate','fps',[30,60,120].map(v=>[v,v+' fps']));
   const rateChoices = native ? [5,8,10,12,15,20,30,50] : [2,5,8,10,12,15,18,20,30];
   const rateField = field(custom,'Bitrate','bitrate',[...new Set([...rateChoices,opts.bitrate])].sort((a,b)=>a-b).map(v=>[v,v+' Mbps']));
   rateField.disabled = fixedRate;
-  if (fixedRate) rateField.title = 'This host accepts bitrate at the start of a share';
+  if (fixedRate) rateField.title = 'This server accepts bitrate at the start of a share';
   const optsBox = q('.share-opts');
   const audioBox = el('div','','share-audio');
   optsBox.append(audioBox);
@@ -747,27 +1029,28 @@ export function picker(share, channel, from, mode, confirm) {
     : [['off','Off'],['source','Source audio']]);
   const explanation = el('div','','share-audio-detail');
   const scope = el('span');
-  const mic = el('small','Your mic stays separate in voice chat.');
   explanation.id = 'share-audio-detail';
   explanation.setAttribute('role','status');
-  explanation.append(scope, mic);
-  audioBox.append(explanation);
+  explanation.append(scope);
+  const audioInfo = infoButton('About stream audio', explanation);
+  audioBox.append(audioInfo, explanation);
   audio.setAttribute('aria-describedby',explanation.id);
   audio.onchange = () => { audioChoice = audio.value; update(); };
-  const currentSound = browserAudio(active).track;
-  if (currentSound && mode !== 'source') {
+  const currentSound = browserAudio(active, soundStream).track;
+  if (currentSound && (mode !== 'source' || review?.pendingStream)) {
     currentSound.addEventListener('ended',updateAudio,{once:true});
     sheet.addEventListener('close',()=>currentSound.removeEventListener('ended',updateAudio),{once:true});
   }
+  const screenAudioWarning = 'Viewers hear all sound from the shared screen, including other apps and notifications.';
   function updateAudio() {
     // The quality sheet has no audio selector. Keep the current binding
     // even if the source came from game follow rather than this picker.
     if (mode === 'quality') return;
-    const sound = browserAudio(active);
+    const sound = browserAudio(active, soundStream);
     // Choosing another app's sound keeps the shared picture's own source.
     const shared = audioPick ? active?.source : source, sharedFramed = framed && !audioPick;
     const screen = !sharedFramed && shared?.kind === 'screen';
-    const changing = mode === 'source';
+    const changing = mode === 'source' && !review?.pendingStream;
     const unavailable = !native && !changing && !sound.track;
     const followedApp = !changing && !shared && active?.appAudioAvailable === true;
     audio.options[1].disabled = native ? !sharedFramed && !followedApp && (!shared || screen) : unavailable;
@@ -777,9 +1060,11 @@ export function picker(share, channel, from, mode, confirm) {
     else opts.audioMode = audioChoice !== 'system' && audio.options[1].disabled ? 'off' : audioChoice;
     audio.value = audioChoice === 'custom' ? 'custom' : opts.audioMode;
     audio.disabled = unavailable;
+    const widerBrowser = !native && sound.monitor && opts.audioMode === 'source';
     const detail = unavailable ? 'No audio was included. Choose a tab with audio in the browser picker.'
       : audioChoice === 'custom' ? 'Viewers hear only the app you choose. The picture stays the same.'
       : opts.audioMode === 'system' ? pcAudioWarning
+      : widerBrowser ? screenAudioWarning
       : opts.audioMode === 'app' && mode === 'audio' && active?.appAudioPaused
         ? 'App audio stopped. It can resume when Noise follows a game. Choose Off to keep it muted.'
       : opts.audioMode === 'app' ? (framed
@@ -791,8 +1076,26 @@ export function picker(share, channel, from, mode, confirm) {
       : screen ? 'Video only. Choose All PC audio to include sound.'
       : 'Video only. Viewers hear no sound from the share.';
     if (scope.textContent !== detail) scope.textContent = detail;
-    audioBox.classList.toggle('all-audio', opts.audioMode === 'system');
+    const ordinary = !framed && opts.audioMode === 'app' && audioChoice !== 'custom' && !active?.appAudioPaused;
+    audioInfo.hidden = !ordinary;
+    if (audioInfo.scope !== detail) {
+      audioInfo.scope = detail;
+      explanation.hidden = ordinary && !audioPick && !!share.reviewedAppAudio;
+      audioInfo.setAttribute('aria-expanded', String(!explanation.hidden));
+    }
+    audioBox.classList.toggle('all-audio', opts.audioMode === 'system' || widerBrowser);
     if (audioPick) showCatalogue();
+    else if (sourcesShown) {
+      if (framed) {
+        q('.submit').hidden = true;
+        const frame = q('.source-frame');
+        const next = frameBase && frameBase + '&confirm=' + (opts.audioMode === 'system' ? 1 : 0);
+        if (next && frame.getAttribute('src') !== next) frame.src = next;
+      } else {
+        q('.submit').hidden = !needConfirm();
+        q('.submit').disabled = sourcesShown && catalogue() && !source;
+      }
+    }
   }
   // W91 for the audio sheet: the list keeps its place (so nothing moves)
   // and is unavailable until Another app; Cancel and Apply stay in the
@@ -828,6 +1131,7 @@ export function picker(share, channel, from, mode, confirm) {
   if (!native && !navigator.mediaDevices?.getSupportedConstraints?.().cursor) { cursor.disabled = true; cursor.title = 'Cursor capture is controlled by this browser'; }
   const motion = check('Prioritize frame rate','maintainFps');
   const hdr = check('HDR','hdr');
+  advanced.append(hdr.parentElement, motion.parentElement, cursor.parentElement, q('.share-custom'));
   const tabs = q('.source-tabs'), strip = q('.source-list');
   const tabButtons = Object.keys(kinds).map(k => {
     const b = btn('', () => { kind = k; renderSources(true); });
@@ -835,9 +1139,11 @@ export function picker(share, channel, from, mode, confirm) {
   });
   const fallback = btn('Use the Windows picker', () => submit(true),'system-picker');
   const pickerLink = el('span','Not listed? ','picker-link'); pickerLink.append(fallback);
-  if (!audioPick) tabs.append(pickerLink);
+  if (!audioPick) q('.source-wrap').after(pickerLink);
+  pickerLink.hidden = !sourcesShown || framed;
   const more = btn('›', () => strip.scrollBy({left:strip.clientWidth,behavior:'smooth'}),'sources-next');
   more.setAttribute('aria-label','More sources'); q('.source-wrap').append(more);
+  let navSelect = false;
   strip.onkeydown = e => {
     const names = ['ArrowLeft','ArrowRight','Home','End'];
     if (!names.includes(e.key)) return;
@@ -845,7 +1151,9 @@ export function picker(share, channel, from, mode, confirm) {
     if (i < 0) return;
     e.preventDefault();
     const next = e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length-1 : Math.max(0,Math.min(buttons.length-1,i+(e.key === 'ArrowLeft' ? -1 : 1)));
-    buttons[next].focus(); buttons[next].click();
+    buttons[next].focus();
+    navSelect = true;
+    try { buttons[next].click(); } finally { navSelect = false; }
   };
   function renderSources(resetScroll = false) {
     const oldFocus = strip.contains(document.activeElement) && document.activeElement.dataset.id;
@@ -867,6 +1175,7 @@ export function picker(share, channel, from, mode, confirm) {
         source = s;
         for (const other of strip.children) other.setAttribute('aria-pressed',String(other===b));
         update();
+        if (!navSelect && !audioPick && opts.audioMode !== 'system') submit();
       },'capture-source');
       b.dataset.id = s.id; b.setAttribute('aria-pressed',String(s === source));
       const image = el('img'); image.alt = '';
@@ -899,15 +1208,23 @@ export function picker(share, channel, from, mode, confirm) {
     if (!closed && sheet.open) timer = setTimeout(refresh,3000);
   }
   function update() {
-    [...presetsBox.children].forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.preset===opts.preset)));
+    q('.share-quality').querySelectorAll('[data-preset]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.preset===opts.preset)));
+    moreQuality.setAttribute('aria-expanded', String(!advanced.hidden));
+    moreQuality.querySelector('b').textContent = opts.preset === 'Custom' ? 'Custom' : 'More';
     custom.hidden = opts.preset !== 'Custom';
+    // A browser shares 4K at up to 60 fps.
+    if (!native) {
+      const most = opts.resolution >= 2160 ? 60 : 120;
+      if (opts.fps > most) opts.fps = most;
+      for (const option of frameRate.options) option.hidden = option.disabled = Number(option.value) > most;
+    }
     [...custom.querySelectorAll('select')].forEach((s,i)=>s.value = String(opts[['codec','resolution','fps','bitrate'][i]]));
     hdr.disabled = live || !native || !share.caps?.hdr || !['av1','auto'].includes(opts.codec);
     if (hdr.disabled && !live) opts.hdr = hdr.checked = false;
-    motion.parentElement.hidden = mode === 'audio' || (!diagnostics && custom.hidden);
-    optsBox.hidden = mode === 'quality' && motion.parentElement.hidden;
-    hdr.parentElement.hidden = mode === 'quality' || mode === 'audio' || (hdr.disabled && !hdr.checked && !diagnostics);
-    cursor.parentElement.hidden = mode === 'quality' || mode === 'audio' || (cursor.disabled && !diagnostics);
+    motion.parentElement.hidden = mode !== 'quality' || (!diagnostics && custom.hidden);
+    optsBox.hidden = mode === 'quality';
+    hdr.parentElement.hidden = mode !== 'quality' || (hdr.disabled && !hdr.checked);
+    cursor.parentElement.hidden = mode !== 'quality' || (cursor.disabled && !diagnostics);
     hdr.title = live ? 'Start a new share to change HDR' : hdr.disabled ? 'HDR requires native 10-bit PQ AV1 capture' : '10-bit PQ AV1';
     updateAudio();
     const estimate = q('.share-estimate');
@@ -935,7 +1252,7 @@ export function picker(share, channel, from, mode, confirm) {
         return;
       }
       if (!p) return;
-      // Long lists name two and count the rest (rc.3, W22): "Mara, Jules and 14 others".
+      // Long lists name two and count the rest (rc.3): "Mara, Jules and 14 others".
       const names = ids => {
         const all = ids.map(id=>room.members.get(id)||'Member');
         if (all.length <= 3) return all.length > 1 ? all.slice(0,-1).join(', ')+' and '+all.at(-1) : all.join('');
@@ -992,7 +1309,8 @@ export function picker(share, channel, from, mode, confirm) {
   for (const s of ['.source-tabs','.source-wrap','.source-status']) q(s).hidden = !sourcesShown || framed;
   // The Audio choice above the list, where it stays.
   if (audioPick) { if (notices.isConnected) notices.after(optsBox); else q('.share-body').prepend(optsBox); }
-  q('.share-quality').hidden = mode === 'audio';
+  // W239: Quality lives in Change (mode === 'quality') and Settings, never in the picker.
+  q('.share-quality').hidden = mode !== 'quality';
   audioBox.hidden = mode === 'quality';
   sheet.surfaceSource = from; document.body.append(sheet); sheet.showModal();
   q('.submit').disabled = sourcesShown && !framed && catalogue();
@@ -1000,14 +1318,15 @@ export function picker(share, channel, from, mode, confirm) {
   if (framed) {
     const frame = q('.source-frame');
     frame.hidden = false;
-    // The frame carries the sheet's Go live / Apply; the audio sheet's
-    // Apply stays in the footer.
+    // The frame carries the sheet's confirmation; the audio sheet's
+    // Apply stays in the footer until Another app is armed.
     q('.submit').hidden = !audioPick;
     frameFallback('Loading sources');
     pickerSession.then(() => {
       if (closed) return;
-      const url = share.caps.pickerFrame + '#' + frameTheme() + '&action=' + (mode === 'start' ? 'golive' : 'apply') + (audioPick ? '&purpose=audio' : '');
-      if (audioPick) { frameBase = url; showCatalogue(); } else frame.src = url;
+      frameBase = share.caps.pickerFrame + '#' + frameTheme() + '&action=' + (mode === 'start' ? 'golive' : 'apply') + (audioPick ? '&purpose=audio' : '');
+      if (audioPick) showCatalogue();
+      else frame.src = frameBase + '&confirm=' + (opts.audioMode === 'system' ? 1 : 0);
     }, () => {
       if (closed) return;
       frameFailed = true;

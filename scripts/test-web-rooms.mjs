@@ -293,30 +293,37 @@ async function refuseHevcOnce(page) {
 }
 async function startShare(b, audio, fallback = false) {
   await roomClick(b, '[data-action=share-screen]');
-  await waitFor(b, 'share confirmation', query('.stream-sheet[open] .submit'));
-  if (fallback) await waitFor(b, 'HEVC auto preview', "document.querySelector('.codec-estimate')?.textContent === 'Auto · H265'");
-  await click(b, '.stream-sheet .submit');
-  await waitFor(
-    b,
-    'share connected with expected audio',
-    // The share's detail is the share control's tooltip (rc.4: no longer
-    // a line under the row). With --binary the page is the host's own
-    // embedded client, which on a host built before rc.4 still has the line.
+  // W239: browser shares go live straight after the picker unless a wider-sound
+  // confirmation sheet opens (or an older embedded client still shows the sheet).
+  const liveExpr =
     '((r, t) => (r.querySelector("[data-action=share-screen]")?.title ?? "").includes(t) || r.textContent.includes(t))(' +
-      roomRoot +
-      ',' +
-      JSON.stringify(audio ? 'Sharing picture and source audio' : 'Sharing picture only') +
-      ')',
-  );
+    roomRoot +
+    ',' +
+    JSON.stringify(audio ? 'Sharing picture and source audio' : 'Sharing picture only') +
+    ')';
+  await waitFor(b, 'share confirmation or live share', query('.stream-sheet[open] .submit') + ' || (' + liveExpr + ')');
+  if (await b.evaluate('!!' + query('.stream-sheet[open] .submit'))) {
+    if (fallback) await waitFor(b, 'HEVC auto preview', "document.querySelector('.codec-estimate')?.textContent === 'Auto · H265'");
+    await click(b, '.stream-sheet .submit');
+  }
+  await waitFor(b, 'share connected with expected audio', liveExpr);
 }
 async function joinVoice(b) {
   if (await b.evaluate("document.querySelector('[data-action=join-from-watch]')?.checkVisibility()"))
     await click(b, '[data-action=join-from-watch]');
   else await roomClick(b, '[data-action=join-voice]');
-  await waitFor(b, 'join prompt', "document.querySelector('.join-prompt')?.checkVisibility()");
-  await click(b, '.join-options > :first-child');
-  await click(b, '.join-actions button:last-child');
-  await waitFor(b, 'voice connected', query('.media-call') + ".textContent.includes('Voice connected')");
+  // W238: first join on a device opens the compact card; later joins connect at once.
+  const connected = query('.media-call') + "?.textContent.includes('Voice connected')";
+  await waitFor(b, 'join prompt or voice connected', "document.querySelector('.join-prompt')?.checkVisibility() || (" + connected + ')');
+  if (await b.evaluate("document.querySelector('.join-prompt')?.checkVisibility()")) {
+    if (await b.evaluate("!!document.querySelector('.join-prompt [data-action=confirm-voice]')"))
+      await click(b, '.join-prompt [data-action=confirm-voice]');
+    else {
+      await click(b, '.join-options > :first-child');
+      await click(b, '.join-actions button:last-child');
+    }
+  }
+  await waitFor(b, 'voice connected', connected);
 }
 async function workspaceScreenshot(browser, name) {
   const directory = process.env.NOISE_WORKSPACE_SCREENSHOTS;
@@ -403,11 +410,13 @@ async function exerciseMedia(a, b, c) {
   await waitFor(c, 'stream view restores the same players',
     "document.querySelector('#stage-view-stream').getAttribute('aria-pressed')==='true' && originalPlayers.every(v=>v.checkVisibility() && !v.paused)");
   await click(c,textChannel);
+  // O11: the voice panel's status button returns to the call (older clients used [data-action=return-to-voice]).
+  const returnToVoice = '[data-action=return-to-voice], #voice-dock .vc-status';
   await waitFor(c,'text draft and active call after leaving the room view',
-    "document.getElementById('message').value==='Keep this draft' && document.getElementById('compose-form').checkVisibility() && !document.querySelector('.voice-stage').checkVisibility() && document.querySelector('[data-action=return-to-voice]').checkVisibility()");
+    `document.getElementById('message').value==='Keep this draft' && document.getElementById('compose-form').checkVisibility() && !document.querySelector('.voice-stage').checkVisibility() && !!document.querySelector(${JSON.stringify(returnToVoice)})?.checkVisibility()`);
   await workspaceScreenshot(c,'text-channel');
   const returning = performance.now();
-  await click(c,'[data-action=return-to-voice]');
+  await click(c,returnToVoice);
   assert.ok(await c.evaluate("originalPlayers.every(v => v.isConnected && !v.paused && v.checkVisibility()) && testMedia.micRequests===1"));
   // A frozen media element can be connected, visible and unpaused. Require
   // fresh frames on both original players after returning from chat.
@@ -443,15 +452,31 @@ async function exerciseMedia(a, b, c) {
   await click(c, '[data-action=dock-leave]');
   await waitFor(c, 'microphone released', "testMedia.tracks.every(t=>t.readyState==='ended')");
   assert.equal(await c.evaluate("document.querySelectorAll('.media-tile video').length"), 2);
+  // Check devices on a real first-time join card (Blue has not joined voice yet).
+  await b.evaluate("testMedia.denyMic = true");
+  await roomClick(b, '[data-action=join-voice]');
+  await waitFor(b, 'first-time join card for device check', "document.querySelector('.join-prompt')?.checkVisibility()");
+  await click(b, '[data-action=check-devices]');
+  await click(b, '.join-prompt [data-action=test-mic]');
+  await waitFor(b,'mic test reports denied input', "document.querySelector('.join-prompt .mic-test-status')?.dataset.state==='error' && document.querySelector('.join-prompt [role=meter]').hidden");
+  await click(b, '.join-prompt [data-action=test-done]');
+  await click(b, '.join-prompt [data-action=close-join], .join-actions button:first-child');
+  await b.evaluate("testMedia.denyMic = false");
+  // W238: Viewer already chose mic on this device, so Join voice tries the mic
+  // in one click and falls back to Listen only with recovery when blocked.
   await c.evaluate("testMedia.denyMic = true");
   await click(c, '[data-action=join-from-watch]');
-  await click(c, '[data-action=check-devices]');
-  await click(c, '.join-prompt [data-action=test-mic]');
-  await waitFor(c,'mic test reports denied input', "document.querySelector('.join-prompt .mic-test-status')?.dataset.state==='error' && document.querySelector('.join-prompt [role=meter]').hidden");
-  await click(c, '.join-prompt [data-action=test-done]');
-  await click(c, '.join-options > :first-child');
-  await click(c, '.join-actions button:last-child');
-  await waitFor(c,'microphone refusal joins listening with recovery', "document.querySelector('.call-state')?.dataset.issue === 'denied' && document.querySelector('#voice-dock').textContent.includes('Listening')");
+  const deniedListening = "document.querySelector('.call-state')?.dataset.issue === 'denied' && document.querySelector('#voice-dock').textContent.includes('Listening')";
+  await waitFor(c, 'join prompt or denied listening', "document.querySelector('.join-prompt')?.checkVisibility() || (" + deniedListening + ')');
+  if (await c.evaluate("document.querySelector('.join-prompt')?.checkVisibility()")) {
+    if (await c.evaluate("!!document.querySelector('.join-prompt [data-action=confirm-voice]')"))
+      await click(c, '.join-prompt [data-action=confirm-voice]');
+    else {
+      await click(c, '.join-options > :first-child');
+      await click(c, '.join-actions button:last-child');
+    }
+  }
+  await waitFor(c,'microphone refusal joins listening with recovery', deniedListening);
   const listenerName = await c.evaluate(query('#user-name') + '.textContent');
   const listenerInRoom = `[...document.querySelectorAll('.voice-participant > strong')].some(n => [...n.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent === ${JSON.stringify(listenerName)}))`;
   // Rosters follow the host's presence events: no refresh asked for.
@@ -481,6 +506,7 @@ async function exerciseMedia(a, b, c) {
   });
   await c.send('Emulation.setDeviceMetricsOverride',{width:1200,height:800,deviceScaleFactor:1,mobile:false});
   await roomClick(b, '[data-action=share-screen]');
+  await click(b, '.sharing-menu:popover-open .danger');
   assert.ok(await b.evaluate("testMedia.tracks.every(t=>t.readyState==='ended')"));
   await nudged(c, 'remaining share after sibling stops', async () => {
     return await c.evaluate("document.querySelectorAll('.media-tile video').length===1");
@@ -598,10 +624,22 @@ async function exerciseModeratorMove(a, c) {
   // 4. Immediate move preserving Listen-only without opening microphone.
   await click(c, '[data-action=dock-leave]');
   await waitFor(c, 'Viewer left voice', "!document.querySelector('#voice-dock')?.textContent.includes('Voice connected')");
-  await roomClick(c, '[data-action=join-voice]');
-  await waitFor(c, 'listen join prompt', "document.querySelector('.join-prompt')?.checkVisibility()");
-  await click(c, '.join-options [data-option="2"]');
-  await click(c, '.join-actions button:last-child');
+  // W238: after joining with mic, Join listening only lives in the room menu.
+  await c.evaluate(`(() => {
+    const row = ${roomRoot}.querySelector('.voice-channel');
+    const r = row.getBoundingClientRect();
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
+  })()`);
+  await waitFor(c, 'room menu for listen-only', "document.querySelector('#notify-menu')?.matches(':popover-open')");
+  if (await c.evaluate("[...document.querySelectorAll('#notify-menu button')].some(b => b.textContent.trim() === 'Join listening only')")) {
+    await click(c, { expr: "[...document.querySelectorAll('#notify-menu button')].find(b => b.textContent.trim() === 'Join listening only')", label: 'Join listening only' });
+  } else {
+    await c.evaluate("document.querySelector('#notify-menu')?.hidePopover?.()");
+    await roomClick(c, '[data-action=join-voice]');
+    await waitFor(c, 'listen join prompt', "document.querySelector('.join-prompt')?.checkVisibility()");
+    await click(c, '.join-options [data-option="2"]');
+    await click(c, '.join-actions button:last-child');
+  }
   await waitFor(c, 'Viewer listening', "document.querySelector('#voice-dock')?.textContent.includes('Listening only')");
   const micBefore = await c.evaluate('testMedia.micRequests');
   await clearHeartbeats();
@@ -640,7 +678,7 @@ async function runLocal() {
   if (settingsOnly) return;
   const c = await openGuest('Viewer', await invite(a));
   await click(b, '#open-settings');
-  await click(b,'[data-page=connection]');
+  await click(b,'[data-page=profile]');
   await click(b, '#create-account');
   await b.evaluate(`document.querySelector('#account-username').value='blueplayer';
     document.querySelector('#account-password').value='generated-throwaway-password';
@@ -711,7 +749,7 @@ async function runLocal() {
     'one queued message after closing and reopening the conversation');
   await exerciseMedia(a, b, c);
   await click(a, '#open-settings');
-  await click(a, '[data-page=connection]');
+  await click(a, '[data-page=profile]');
   await click(a, '#logout');
   await waitFor(
     a,

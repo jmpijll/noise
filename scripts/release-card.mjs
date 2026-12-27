@@ -52,6 +52,14 @@ if (tag === 'v2.3.0') {
   art[4] = '<rect x="5" y="8" width="54" height="38" rx="6"/><path d="M22 55H42M32 46V55M26 18L41 27L26 36Z"/>';
   art[5] = '<rect x="11" y="27" width="42" height="31" rx="6"/><path d="M20 27V17a12 12 0 0 1 24 0v10M32 39v7"/>';
 }
+if (tag === 'v2.4.0-rc.1') {
+  art[0] = '<path d="M20 8L52 32L36 36L45 54L36 58L28 40L16 50Z"/>';
+  art[1] = '<path d="M6 17H35 M45 17H58 M6 32H19 M29 32H58 M6 47H35 M45 47H58"/><circle cx="40" cy="17" r="5"/><circle cx="24" cy="32" r="5"/><circle cx="40" cy="47" r="5"/>';
+  art[2] = '<rect x="17" y="5" width="30" height="54" rx="7"/><path d="M28 51h8M26 28a6 6 0 0 1 12 0v6l3 4H23l3-4z"/>';
+  art[3] = '<path d="M9 10H54Q60 10 60 17V39Q60 46 54 46H31L16 56V46H12Q6 46 6 39V17Q6 10 9 10M22 28l7 7 14-14"/>';
+  art[4] = '<rect x="4" y="12" width="40" height="28" rx="5"/><path d="M15 51H33M24 40V51"/><rect x="38" y="28" width="22" height="28" rx="5"/>';
+  art[5] = '<rect x="8" y="8" width="48" height="20" rx="5"/><rect x="8" y="36" width="48" height="20" rx="5"/><path d="M18 18h1M18 46h1M30 18h16M30 46h16"/>';
+}
 if (tag === 'v2.2.1') {
   art[0] = '<rect x="5" y="8" width="54" height="38" rx="6"/><path d="M22 55H42M32 46V55M26 18L41 27L26 36Z"/>';
   art[1] = '<circle cx="32" cy="33" r="24"/><path d="M32 17V33L43 39"/>';
@@ -82,7 +90,7 @@ footer strong{color:#f1eee8}
 <main>${cards.map(([category,title,body],i)=>`<section style="--color:${colors[i]}">
 <div class="top">${esc(category)}<svg viewBox="0 0 66 64" stroke="currentColor" fill="none" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round">${art[i]}</svg></div>
 <h2>${esc(title)}</h2><p>${esc(body)}</p></section>`).join('')}</main>
-<footer><strong>github.com/jmpijll/noise</strong>${tag === 'v2.3.0' ? 'Mac &nbsp; / &nbsp; ' : ''}Windows &nbsp; / &nbsp; Web &nbsp; / &nbsp; Self-hosted &nbsp; · &nbsp; ${esc(tag)}</footer>`;
+<footer><strong>github.com/jmpijll/noise</strong>${['v2.3.0', 'v2.4.0-rc.1'].includes(tag) ? 'Mac &nbsp; / &nbsp; ' : ''}Windows &nbsp; / &nbsp; Web &nbsp; / &nbsp; Self-hosted &nbsp; · &nbsp; ${esc(tag)}</footer>`;
 const page = await launchBrowser({ label:'release-card', headless:true, disableGpu:true });
 try {
   await page.send('Emulation.setDeviceMetricsOverride',{width:1800,height,deviceScaleFactor:1,mobile:false});

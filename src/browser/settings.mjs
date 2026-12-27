@@ -1,16 +1,20 @@
 import { renderInviteManagement } from './invite-management.mjs';
-import { isMacApp, isMacBrowser, macDownloadURL, setMacNotifications } from './mac-settings.mjs';
+import { canShareScreen, isMacApp, isMacBrowser, isMobileDevice, isWindowsApp, isWindowsBrowser, macDownloadURL, setMacNotifications } from './mac-settings.mjs';
 import { icon } from './icons.mjs';
+import { settingInfo } from './dom.mjs';
+import { bluetoothHint } from './device-profiles.mjs';
 import { createPrivateMicTester, playOutputTest, syncRangeFill, NoiseFloor } from './room-media.mjs';
-import { searchSettings } from './settings-search.mjs';
-import { DESKTOP_GLOBAL, label as shortcutLabel } from './shortcuts.mjs';
-import { cueGroups, cueStyleHelp, cueStyleOf, playChime, uploadSoundboardClip, formatDuration, unconfirmedWrite } from './extras.mjs';
+import { searchSettings, settingsIndex, diagnosticId } from './settings-search.mjs';
+import { PERM_INFO } from './management.mjs';
+import { phonePush, supportsPhonePush } from './push.mjs';
+import { label as shortcutLabel, hasVoiceHotkeys, watchMacKeys } from './shortcuts.mjs';
+import { clipUploadBlock, cueGroups, cueStyleHelp, cueStyleOf, playChime, uploadSoundboardClip, formatDuration, unconfirmedWrite } from './extras.mjs';
 import { mountKeybinds } from './keybinds.mjs';
 import { mountHealth, initReachability } from './health.mjs';
 import { safeHref } from './chat.mjs';
 import { hasStreamingBridge } from './streaming.mjs';
 const $ = (id) => document.getElementById(id);
-const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, interactionSounds: true, fps: 60, bitrate: 0, audio: true, streamReports: true, resolution: 2160, codec: 'auto', nativeGpu: true, nativePlayback: true };
+const defaults = { voiceVolume: 100, gameVolume: 100, soundboardVolume: 100, chimes: true, interactionSounds: true, fps: 60, bitrate: 0, audio: true, streamReports: true, resolution: 2160, codec: 'auto', nativeGpu: true, hdr: false, nativePlayback: true };
 const prefsKey = 'noise.web.media.v1';
 // An older tab can rewrite the whole media preferences object on any
 // volume change. Keep an explicit reporting choice independent of that blob.
@@ -20,39 +24,40 @@ const reportsKey = 'noise.web.stream-reports.v1';
 // part of it (the roster or a room kept its last state).
 function afterRefresh(message, outcome) {
   if (outcome === 'ok' || outcome === undefined) return message;
-  if (outcome === 'partial') return message + ' Part of the page could not refresh while the host is busy; it catches up shortly.';
-  return message + ' Could not refresh the page. It will update shortly.';
+  if (outcome === 'partial') return message + ' Part of the page couldn’t refresh while the server is busy; it catches up shortly.';
+  return message + ' Couldn’t refresh the page. It will update shortly.';
 }
-// Pages by what opens them (rc.4: the permission model; the owner has
-// every permission). Everyone sees the rest.
+// W240. Routes persist across versions. A route can point to a permission-
+// gated group inside a page, so resolving its page alone never grants access.
 const PAGE_PERMS = {
-  health: null, overview: ['manage_server'], server: ['manage_channels'], access: ['manage_roles'],
+  health: ['manage_server'], server: ['manage_channels'],
   members: ['manage_roles', 'kick_members', 'ban_members', 'move_members', 'mute_members', 'manage_invites'],
-  // Invites lists everyone's links: manage_invites. Making one (create_invites,
-  // on @everyone by default) is the server menu's Invite people.
-  invites: ['manage_invites'], bans: ['ban_members'],
 };
-// Pages that were merged into others keep working as entry points.
-const PAGE_ALIASES = { sections: 'server', soundboard: 'emojis' };
-const PAGE_TITLES = {
-  profile: ['Profile', 'Your account'], connection: ['Account & devices', 'Your account'],
-  media: ['Voice & audio', 'This device'], stream: ['Streaming', 'This device'], keybinds: ['Keybinds', 'This device'],
-  accessibility: ['Accessibility', 'This device'], developer: ['Developer', 'This device'],
-  install: ['Install Noise', 'This device'],
-  notif: ['Notifications', 'This device'], appearance: ['Appearance', 'This device'], desktop: [isMacApp() || isMacBrowser() ? 'Mac app' : 'Windows app', 'This device'],
-  diag: ['Diagnostics', 'This device'], health: ['Overview & health', 'Server'], overview: ['Name & icon', 'Server'],
-  server: ['Channels', 'Server'], access: ['Roles & permissions', 'Server'], members: ['Members', 'Server'],
-  invites: ['Invites', 'Server'], bans: ['Bans', 'Server'], emojis: ['Emoji & sounds', 'Server'],
-};
+const PEOPLE_PERMS = { access: 'manage_roles', invites: 'manage_invites', bans: 'ban_members' };
+const ROUTES = new Map([
+  ['connection', ['profile', 'account-refresh']], ['stream', ['media', 'share-resolution']],
+  ['developer', ['desktop', 'statusline-on']], ['diag', ['desktop', 'diag-copy']],
+  ['install', ['desktop', 'install-title']], ['overview', ['health', 'server-name-input']],
+  ['access', ['members', 'people-access']], ['invites', ['members', 'people-invites']],
+  ['bans', ['members', 'people-bans']], ['sections', ['server', 'section-name']],
+  ['soundboard', ['emojis', 'soundboard-card']],
+  ['account', ['profile']], ['people', ['members']], ['channels', ['server']],
+  ['notifications', ['notif']], ['app', ['desktop']], ['voice', ['media']],
+]);
+const pageFor = route => ROUTES.get(route)?.[0] ?? route;
 const NOTIFY_KEY = 'noise.notify.desktop.v1';
+const PHONE_OFFERED = 'noise.notify.phone.offered.v1';
 // The Windows app's global mute and deafen keys, remembered so the next launch
 // leaves them to the app's hook before getState answers (app.mjs desktopKeys).
 export const DESKTOP_KEYS_STORE = 'noise.desktop.globalKeys.v1';
+// A browser sends at most 30 Mbps, and 4K at up to 60 fps (screen-share.mjs):
+// Settings offers it no more than that.
+const nativeShares = () => isMacApp() || isWindowsApp();
 
 // The Windows installer: this server's own copy when it serves one
 // (`/download/manifest.json`, NOISE_DOWNLOADS_DIR), else the matching GitHub
 // release. Looked up once per page.
-export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.3.0/Noise-Setup.exe';
+export const WINDOWS_SETUP_RELEASE = 'https://github.com/jmpijll/noise/releases/download/v2.4.0-rc.1/Noise-Setup.exe';
 let windowsSetup = null;
 export function windowsDownload() {
   windowsSetup ??= fetch('/download/manifest.json', { cache: 'no-cache' })
@@ -66,9 +71,9 @@ export function windowsDownload() {
   return windowsSetup;
 }
 const QUALITY_HELP = {
-  saver: 'Data saver: Opus 24 kbps. Game and stream audio are set under Streaming.',
-  high: 'High: Opus 64 kbps. Game and stream audio are set under Streaming.',
-  studio: 'Studio: Opus 128 kbps. Game and stream audio are set under Streaming.',
+  saver: 'Data saver: Opus 24 kbps.',
+  high: 'High: Opus 64 kbps.',
+  studio: 'Studio: Opus 128 kbps.',
 };
 // Server forms: which field holds the text a failed save keeps (a refusal
 // reads "you can't change this"; see saveState).
@@ -99,11 +104,12 @@ function loadPrefs() {
   // Honour an existing choice to silence Noise when adding new cues.
   result.interactionSounds = typeof prefs?.interactionSounds === 'boolean' ? prefs.interactionSounds : result.chimes;
   if ([30, 60, 120].includes(prefs?.fps)) result.fps = prefs.fps;
-  if ([0, 5, 10, 25, 50, 100].includes(prefs?.bitrate)) result.bitrate = prefs.bitrate;
+  if ((nativeShares() ? [0, 5, 10, 25, 50, 100] : [0, 5, 10, 25]).includes(prefs?.bitrate)) result.bitrate = prefs.bitrate;
   if ([720, 1080, 1440, 2160].includes(prefs?.resolution)) result.resolution = prefs.resolution;
   if (['auto', 'av1', 'h265', 'h264', 'vp9', 'vp8'].includes(prefs?.codec)) result.codec = prefs.codec;
   if (typeof prefs?.nativePlayback === 'boolean') result.nativePlayback = prefs.nativePlayback;
   if (typeof prefs?.nativeGpu === 'boolean') result.nativeGpu = prefs.nativeGpu;
+  if (typeof prefs?.hdr === 'boolean') result.hdr = prefs.hdr;
   try {
     const choice = localStorage.getItem(reportsKey);
     result.streamReports = choice == null ? prefs?.streamReports !== false : choice === 'on';
@@ -134,7 +140,7 @@ async function pictureBitmap(file) {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type))
     throw Error('Choose a PNG, JPEG or WebP image.');
   if (file.size > 8 * 1024 * 1024) throw Error('Choose an image smaller than 8 MB.');
-  return createImageBitmap(file).catch(() => { throw Error('This image could not be read.'); });
+  return createImageBitmap(file).catch(() => { throw Error('This image couldn’t be read.'); });
 }
 // The centred square of a picture, scaled to size × size.
 function squareCanvas(bitmap, size) {
@@ -166,9 +172,8 @@ export async function encodePicture(file) {
 // Skip palettes, extensions and compressed data by length (any may contain
 // marker bytes). The host also fully decodes every frame before committing.
 const AVATAR_IMAGE_MAX_BYTES = 256 * 1024;
-const GIF_HINT = 'Square GIFs must be 64–512 px and 256 KiB or less. Up to 100 frames (16 at 512 px).';
 function checkAvatarGif(bytes, stripMetadata = false) {
-  const invalid = () => { throw Error('This GIF could not be read.'); };
+  const invalid = () => { throw Error('This GIF couldn’t be read.'); };
   if (bytes.length > AVATAR_IMAGE_MAX_BYTES) throw Error('Choose a GIF of 256 KiB or less.');
   if (!['GIF87a', 'GIF89a'].includes(String.fromCharCode(...bytes.subarray(0, 6)))) invalid();
   const word = i => bytes[i] | (bytes[i + 1] << 8);
@@ -230,7 +235,7 @@ export async function encodeAvatar(file) {
     if (file.size > AVATAR_IMAGE_MAX_BYTES) throw Error('Choose a GIF of 256 KiB or less.');
     const gif = checkAvatarGif(new Uint8Array(await file.arrayBuffer()), true);
     // createImageBitmap captures the first frame for the legacy poster.
-    const bitmap = await createImageBitmap(gif).catch(() => { throw Error('This GIF could not be read.'); });
+    const bitmap = await createImageBitmap(gif).catch(() => { throw Error('This GIF couldn’t be read.'); });
     try {
       const image = { content_type: gif.type, data_b64: await blobBase64(gif) };
       return { rgba: rgba32(bitmap), image, url: URL.createObjectURL(gif), animated: true };
@@ -279,7 +284,7 @@ export async function saveProfile(send, fields, picture) {
 const SERVER_ICON_MAX = 64 * 1024;
 async function encodeServerIcon(file) {
   if (!/^image\//.test(file.type || 'image/')) throw Error('Choose a PNG, JPEG or WebP image.');
-  const bitmap = await createImageBitmap(file).catch(() => { throw Error('This image could not be read.'); });
+  const bitmap = await createImageBitmap(file).catch(() => { throw Error('This image couldn’t be read.'); });
   try {
     for (const size of [128, 96, 64]) {
       const canvas = document.createElement('canvas');
@@ -381,7 +386,8 @@ export class Settings {
     this.opener = null;
     const on = (id, event, fn) => $(id).addEventListener(event, fn, { signal: this.life.signal });
     this.refreshScope();
-    on('open-settings', 'click', () => this.open('profile', $('open-settings')));
+    on('open-settings', 'click', () => this.open(null, $('open-settings')));
+    on('settings-back', 'click', () => this.showPageList());
     on('settings-close', 'click', () => { this.keybinds?.cancelCapture(); $('settings-editor').close(); });
     on('settings-editor', 'close', () => {
       if ($('settings-editor').open) return;
@@ -637,10 +643,20 @@ export class Settings {
     media.initDeviceProfiles?.();
     this.bindProfiles(on, media);
     this.bindSettingHelp();
+    this.bindFolds();
     this.bindChrome(on);
+    // design: field. A file is chosen with the shared button; its name shows beside it.
+    for (const button of document.querySelectorAll('#settings-editor [data-pick]')) {
+      const input = $(button.dataset.pick);
+      const show = () => { $(button.getAttribute('aria-describedby')).textContent = input.files[0]?.name || ''; };
+      button.addEventListener('click', () => input.click(), { signal: this.life.signal });
+      input.addEventListener('change', show, { signal: this.life.signal });
+      input.form.addEventListener('reset', () => setTimeout(show), { signal: this.life.signal });
+    }
     save('emoji-upload-form', async () => {
       const name = $('emoji-upload-name').value.trim();
       const file = $('emoji-upload-file').files[0];
+      if (!file) throw Error('Choose an image first.');
       if (file.size > 128 * 1024) throw Error('Emoji file must be 128 KB or smaller.');
       const bytes = new Uint8Array(await file.arrayBuffer());
       let data = '';
@@ -655,7 +671,9 @@ export class Settings {
     save('soundboard-upload-form', async () => {
       const name = $('sb-upload-name').value.trim();
       const emoji = $('sb-upload-emoji').value.trim() || '🔊';
-      await uploadSoundboardClip(this.store, $('sb-upload-file').files[0], name, emoji, msg => this.note(msg));
+      const file = $('sb-upload-file').files[0];
+      if (!file) throw Error('Choose an audio file first.');
+      await uploadSoundboardClip(this.store, file, name, emoji, msg => this.note(msg));
       return async () => {
         $('soundboard-upload-form').reset();
         await this.onExtrasChanged?.();
@@ -671,8 +689,9 @@ export class Settings {
       await api('change_password', { current_password: current, new_password: next });
       return () => {
         $('change-password-form').reset();
+        this.readPhone?.();
       };
-    }, 'Password changed. Other devices were signed out; your recovery code did not change.', { sync: false });
+    }, 'Password changed. Other devices were signed out; your recovery code didn’t change.', { sync: false });
   }
 
   async saveField(form, write, message, { draft, retry, sync = true, receipt = form } = {}) {
@@ -708,11 +727,11 @@ export class Settings {
         }
         await refresh?.();
       } catch (error) {
-        text = success + ' Could not refresh: ' + error.message.replaceAll('_', ' ') + '.';
+        text = success + ' Couldn’t refresh: ' + error.message.replaceAll('_', ' ') + '.';
       }
       if (!this.life.signal.aborted) {
         this.note(text);
-        // "Profile saved." needs no "Saved." in front of it (W19).
+        // "Profile saved." needs no "Saved." in front of it.
         this.saveState(receipt, 'saved', /\bsaved\b/i.test(text) ? text : 'Saved. ' + text);
       }
     } finally {
@@ -833,9 +852,17 @@ export class Settings {
 
   // A page may have two buttons (Name & icon: the Server group for those who
   // may open it, and Overview & health for the owner).
-  links(page) { return [...document.querySelectorAll('#settings-editor button[data-page="' + page + '"]')]; }
-  link(page) { const all = this.links(page); return all.find((l) => !l.hidden) ?? all[0] ?? null; }
-  pageVisible(page) { return this.links(page).some((l) => !l.hidden); }
+  link(page) {
+    return [...document.querySelectorAll('.settings-pages [data-page]')].find(link => link.dataset.page === pageFor(page));
+  }
+  pageVisible(page) {
+    const link = this.link(page);
+    if (!link || link.hidden) return false;
+    if (Object.hasOwn(PEOPLE_PERMS, page)) return !$('people-' + page).hidden;
+    if (page === 'install') return !$('install-card').hidden;
+    if (page === 'developer') return !document.querySelector('[data-row=statusline]').hidden || canShareScreen();
+    return true;
+  }
 
   // ------------------------------------------------------------ toast
   // A device setting saves the moment it changes; the toast says so
@@ -939,13 +966,13 @@ export class Settings {
       actions.append(button('Retry', retry || (() => form.requestSubmit())));
     } else if (f.kind === 'permission') {
       actions.append(
-        button('Copy text', async () => { const ok = await this.copy(kept()); this.toast(ok ? 'Text copied' : 'Could not copy. Select the text and copy it yourself.', ok ? '' : 'err'); }),
+        button('Copy text', async () => { const ok = await this.copy(kept()); this.toast(ok ? 'Text copied' : 'Couldn’t copy. Select the text and copy it yourself.', ok ? '' : 'err'); }),
         button('Ask an owner', async () => {
           const owners = (this.members || []).filter((m) => m.rank === 'owner' && m.member_id !== this.me.member_id).map((m) => m.display_name);
           const label = field?.closest('label')?.firstChild?.textContent?.trim() || 'this setting';
           const request = 'Could you set ' + label.toLowerCase() + ' to “' + kept() + '” on ' + (this.server?.name || location.host) + '?';
           const ok = await this.copy(request);
-          this.toast(ok ? 'Request copied. Send it to ' + (owners.length ? owners.join(' or ') : 'an owner') + '.' : 'Could not copy the request.', ok ? '' : 'err');
+          this.toast(ok ? 'Request copied. Send it to ' + (owners.length ? owners.join(' or ') : 'an owner') + '.' : 'Couldn’t copy the request.', ok ? '' : 'err');
         }, true),
       );
     }
@@ -955,7 +982,7 @@ export class Settings {
     try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
   }
 
-  // ------------------------------------------------------------ voice & audio (device settings)
+  // ------------------------------------------------------------ voice & video (device settings)
   // Radios inside a `.seg2` are the segmented control: arrow keys, focus and
   // the accessible name come from the browser.
   bindSeg(id, get, set) {
@@ -968,6 +995,39 @@ export class Settings {
     return sync;
   }
 
+  // Count settings that the current platform and account can actually use.
+  // Never count the collapsed state of the group or its page as a restriction.
+  bindFolds() {
+    const { signal } = this.life;
+    for (const fold of $('settings-editor').querySelectorAll('.settings-fold, [data-disclosure]')) {
+      const count = fold.querySelector('.fold-count') || (fold.id === 'prefs-more' && $('advanced-count'));
+      if (!count) continue;
+      const update = () => {
+        let n = 0;
+        for (const row of fold.querySelectorAll('[data-row], [data-setting]')) {
+          const hidden = row.closest('[hidden]');
+          if (!hidden || hidden === fold || !fold.contains(hidden)) n++;
+        }
+        if (fold.id === 'desktop-advanced' && fold.hidden !== !n) fold.hidden = !n;
+        const label = n + (n === 1 ? ' setting' : ' settings');
+        if (count.textContent !== label) count.textContent = label;
+      };
+      const observer = new MutationObserver(update);
+      observer.observe(fold, {subtree:true, attributes:true, attributeFilter:['hidden'], childList:true});
+      signal.addEventListener('abort', () => observer.disconnect(), { once:true });
+      update();
+    }
+  }
+
+  reveal(el) {
+    for (let parent = el; parent; parent = parent.parentElement) {
+      if (parent.matches('details')) parent.open = true;
+      if (parent.hidden && parent.hasAttribute('data-disclosure')) {
+        $('settings-editor').querySelector('[aria-controls="' + parent.id + '"]')?.click();
+      }
+    }
+  }
+
   // Only explicitly marked routine advice collapses. Status, permissions,
   // warnings and recovery links remain visible when the page loads.
   bindSettingHelp() {
@@ -976,31 +1036,9 @@ export class Settings {
       const title = help.dataset.settingHelp ? document.querySelector(help.dataset.settingHelp) : help.previousElementSibling;
       const name = document.createElement('span');
       name.className = 'setting-name';
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'setting-info';
-      button.setAttribute('aria-label', 'About ' + title.textContent.trim());
-      button.setAttribute('aria-controls', help.id);
-      button.append(icon('details', 16));
+      const { button, expand } = settingInfo(title, help);
       title.before(name);
       name.append(title, button);
-      const expand = (value) => {
-        help.hidden = !value;
-        button.setAttribute('aria-expanded', String(value));
-        if (value) button.setAttribute('aria-describedby', help.id);
-        else button.removeAttribute('aria-describedby');
-      };
-      expand(false);
-      if (help.id === 'sd-mode') {
-        this.showPushToTalk = active => {
-          if (active || button.hidden) expand(active);
-          $('mode-ptt-key').classList.toggle('kbd', !active);
-          $('mode-ptt-key').parentElement.classList.toggle('ptt-hint', !active);
-          button.hidden = active;
-        };
-        this.showPushToTalk(this.prefs.transmit === 'ptt');
-        signal.addEventListener('abort', () => { this.showPushToTalk = null; }, {once:true});
-      }
       button.addEventListener('click', () => expand(help.hidden), { signal });
       signal.addEventListener('abort', () => name.replaceWith(title), { once: true });
     }
@@ -1015,7 +1053,7 @@ export class Settings {
     const separate = $('separate-output'), link = $('link-output');
     const error = (e) => {
       const storage = ['QuotaExceededError', 'SecurityError'].includes(e?.name);
-      if (!signal.aborted) this.toast(storage ? 'Could not save this setup. Check local storage and try again.' : e?.message || 'Could not save this setup. Try again.', 'err');
+      if (!signal.aborted) this.toast(storage ? 'Couldn’t save this setup. Check local storage and try again.' : e?.message || 'Couldn’t save this setup. Try again.', 'err');
     };
     const offerUndo = (text, undo, opener) => {
       this.toast(text, '', async () => {
@@ -1114,7 +1152,7 @@ export class Settings {
         } else {
           const enabled = choice === 'restore' && enable;
           await profiles.enable(id, label, enabled);
-          if (!signal.aborted) this.toast('Restore on reconnect for ' + label + (enabled ? ' on' : ' off'));
+          if (!signal.aborted) this.note('Restore on reconnect for ' + label + (enabled ? ' on' : ' off'));
         }
       } catch (e) { error(e); }
       finally {
@@ -1159,9 +1197,9 @@ export class Settings {
     this.testLast = 0;
     const reflectVoice = () => {
       for (const f of syncs) f();
-      this.showPushToTalk?.(prefs.transmit === 'ptt');
+      $('sd-mode').hidden = prefs.transmit !== 'ptt';
       $('prefs-gain').value = prefs.micGain;
-      $('prefs-gain-label').textContent = 'Microphone gain · ' + prefs.micGain + '%';
+      $('prefs-gain-label').textContent = 'Microphone volume · ' + prefs.micGain + '%';
       $('prefs-gain-value').textContent = prefs.micGain + '%';
       syncRangeFill($('prefs-gain'));
       $('prefs-echo').checked = prefs.echo;
@@ -1185,7 +1223,7 @@ export class Settings {
         await this.saveDesktopPrefs({ duckPercent: Number(v) });
         this.toast('Lower other apps: ' + label);
       } catch (e) {
-        if (!signal.aborted) this.toast(e.message || 'Could not change this in Noise for Windows.', 'err');
+        if (!signal.aborted) this.toast(e.message || 'Couldn’t change this in Noise for Windows.', 'err');
       } finally {
         this.duckPending = false;
         this.syncDuck();
@@ -1211,20 +1249,19 @@ export class Settings {
       // A successful profile update already supplied a named Undo.
       const saved = this.lastProfileSave;
       try { await change(); if (!signal.aborted && saved === this.lastProfileSave) done?.(); }
-      catch (e) { if (!signal.aborted) { reflectVoice(); this.toast(e.message || 'Could not change the microphone setting.', 'err'); } }
+      catch (e) { if (!signal.aborted) { reflectVoice(); this.toast(e.message || 'Couldn’t change the microphone setting.', 'err'); } }
       finally { if (!signal.aborted) for (const id of disable) $(id).disabled = false; }
     };
     const mic = ['prefs-input', 'prefs-echo', 'prefs-agc'];
-    on('prefs-input', 'change', () => withMic(mic, () => media.setInput($('prefs-input').value), () => this.toast('Microphone: ' + ($('prefs-input').selectedOptions[0]?.textContent || 'System default'))));
-    on('prefs-echo', 'change', () => withMic(mic, () => media.setEcho($('prefs-echo').checked), () => this.toast('Echo cancellation: ' + onOff($('prefs-echo').checked))));
-    on('prefs-agc', 'change', () => withMic(mic, () => media.setAgc($('prefs-agc').checked), () => this.toast('Automatic gain control: ' + onOff($('prefs-agc').checked))));
+    on('prefs-input', 'change', () => withMic(mic, () => media.setInput($('prefs-input').value), () => {
+      this.paintBluetooth();
+      this.toast('Microphone: ' + ($('prefs-input').selectedOptions[0]?.textContent || 'System default'));
+    }));
+    on('prefs-echo', 'change', () => withMic(mic, () => media.setEcho($('prefs-echo').checked), () => this.note('Echo cancellation: ' + onOff($('prefs-echo').checked))));
+    on('prefs-agc', 'change', () => withMic(mic, () => media.setAgc($('prefs-agc').checked), () => this.note('Automatic gain control: ' + onOff($('prefs-agc').checked))));
     let gainSaved = true;
     on('prefs-gain', 'input', () => { gainSaved = media.setGain(Number($('prefs-gain').value)); });
     on('prefs-gain', 'change', () => this.toast('Microphone volume: ' + $('prefs-gain').value + '%' + (gainSaved ? '' : ' · This session only')));
-    seg('join-mode', () => prefs.joinMode, (value, label) => {
-      media.rememberVoice('joinMode', value);
-      this.toast('When joining voice: ' + label);
-    });
     const savePreview = () => {
       const field = $('allow-previews');
       const room = media.rooms.get(media.selectedRoom ?? media.call?.channel);
@@ -1243,14 +1280,6 @@ export class Settings {
     const advanced = $('prefs-more');
     advanced.hidden = true;
     $('more-voice').setAttribute('aria-expanded', 'false');
-    const countAdvanced = () => {
-      const n = advanced.querySelectorAll(':scope > .row:not([hidden])').length;
-      $('advanced-count').textContent = n + (n === 1 ? ' setting' : ' settings');
-    };
-    const observer = new MutationObserver(countAdvanced);
-    observer.observe(advanced, {subtree:true, attributes:true, attributeFilter:['hidden'], childList:true});
-    signal.addEventListener('abort', () => observer.disconnect(), {once:true});
-    countAdvanced();
     on('more-voice', 'click', () => {
       const panel = $('prefs-more');
       panel.hidden = !panel.hidden;
@@ -1306,15 +1335,15 @@ export class Settings {
           && !media.profiles.list().some(p => p.id === id || p.label === label)) {
           try { media.profiles.enable(id, label, false); }
           catch {
-            this.toast('Using ' + label + '. Could not save its setup. Check local storage and try again.', 'err');
+            this.toast('Using ' + label + '. Couldn’t save its setup. Check local storage and try again.', 'err');
             return;
           }
         }
-        this.toast('Output: ' + (field.selectedOptions[0]?.textContent || 'System default'));
+        this.toast('Speaker: ' + (field.selectedOptions[0]?.textContent || 'System default'));
       } catch (e) {
         if (!signal.aborted) {
           field.value = media.outputId;
-          if (!prompt || e.name !== 'NotAllowedError' && e.name !== 'AbortError') this.outputError(e, 'Could not change the audio output.');
+          if (!prompt || e.name !== 'NotAllowedError' && e.name !== 'AbortError') this.outputError(e, 'Couldn’t change the speaker.');
         }
       } finally {
         if (!signal.aborted) {
@@ -1426,7 +1455,9 @@ export class Settings {
 
   // Ducking belongs to Noise for Windows (desktop contract in IMPLEMENTATION.md).
   syncDuck() {
-    const bridge = window.__noiseDesktop;
+    const bridge = isWindowsApp() ? window.__noiseDesktop : null;
+    // Never possible on another system: no row. In a Windows browser it says what the app adds.
+    document.querySelector('[data-row="duck"]').hidden = !bridge && !isWindowsBrowser();
     const supported = !!bridge?.setPrefs && typeof bridge.setRemoteSpeech === 'function'
       && this.desktop?.duckingAvailable === true && [0, 20, 50].includes(this.desktop.duckPercent);
     this.media.duckingAvailable = supported;
@@ -1434,15 +1465,16 @@ export class Settings {
     group.setAttribute('aria-disabled', String(!supported));
     for (const r of group.querySelectorAll('input')) r.disabled = !supported || !!this.duckPending;
     this.prefs.duck = supported ? this.desktop.duckPercent : 0;
+    $('sd-duck').hidden = supported;
     $('sd-duck').textContent = bridge && !supported
-      ? 'Windows app only. This version of Noise for Windows cannot lower other apps yet.'
+      ? 'Windows app only. This version of Noise for Windows can’t lower other apps yet.'
       : 'Windows app only. Ducks game and music audio by the chosen amount.';
     for (const r of group.querySelectorAll('input')) r.checked = r.value === String(this.prefs.duck);
   }
 
   async describeOutput() {
+    this.paintBluetooth();
     const id = this.media.outputId;
-    const label = $('audio-output').selectedOptions[0]?.textContent || 'System default';
     let format = '';
     try {
       const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
@@ -1450,19 +1482,24 @@ export class Settings {
         const ctx = new Ctx();
         try {
           if (id) await ctx.setSinkId(id);
-          format = ' · ' + Math.round(ctx.sampleRate / 1000) + ' kHz ' + (ctx.destination.maxChannelCount >= 2 ? 'stereo' : 'mono');
+          format = Math.round(ctx.sampleRate / 1000) + ' kHz ' + (ctx.destination.maxChannelCount >= 2 ? 'stereo' : 'mono');
         } finally { await ctx.close(); }
       }
     } catch {}
     if (!this.life.signal.aborted && this.media.outputId === id)
-      $('sd-out').textContent = this.media.outputPaused ? 'Playback paused. Choose another output.' : label + format;
+      this.speakerNote(this.media.outputPaused ? 'Playback paused. Choose another speaker.' : format, !this.media.outputPaused);
+  }
+
+  speakerNote(text, technical = false) {
+    $('sd-out').classList.toggle('sr-only', technical);
+    $('sd-out').textContent = text;
   }
 
   outputError(error, fallback) {
     const missing = error.name === 'NotFoundError';
-    const reason = missing ? 'That output device is unavailable. Reconnect it or choose another output.' : error.message || fallback;
-    if (missing) $('sd-out').textContent = reason;
-    this.toast(reason, 'err');
+    const reason = missing ? 'That speaker is unavailable. Reconnect it or choose another speaker.' : error.message || fallback;
+    if (missing && this.activePage === 'media') this.speakerNote(reason);
+    else this.toast(reason, 'err');
   }
 
   // Two short notes through the chosen output device.
@@ -1477,7 +1514,7 @@ export class Settings {
     } catch (e) {
       if (!this.life.signal.aborted) {
         if (e.name === 'NotFoundError') this.outputError(e);
-        else this.toast(e.name === 'NotAllowedError' ? 'The browser blocked the test sound.' : 'Could not play the test sound.', 'err');
+        else this.toast(e.name === 'NotAllowedError' ? 'The browser blocked the test sound.' : 'Couldn’t play the test sound.', 'err');
       }
     } finally {
       button.disabled = false;
@@ -1527,6 +1564,7 @@ export class Settings {
         const preview = document.createElement('button');
         label.textContent = text;
         checkbox.type = 'checkbox';
+        checkbox.dataset.setting = '';
         checkbox.id = label.htmlFor = 'cue-' + kind;
         checkbox.setAttribute('aria-describedby', 'scope-notif');
         checkbox.setAttribute('role','switch');
@@ -1569,13 +1607,13 @@ export class Settings {
     const volumeReadouts = {
       'cue-volume': ['cue-volume-label', 'Sound volume'],
       'voice-volume': ['voice-volume-label', 'Voice volume'],
-      'game-volume': ['game-volume-label', 'Default stream volume'],
+      'game-volume': ['game-volume-label', 'Stream volume'],
       'soundboard-volume': ['soundboard-volume-label', 'Soundboard volume'],
     };
     const toasts = {
       'cue-volume': 'Sound volume', 'cue-style': 'Sound style', 'prefs-sounds': 'Notification sounds',
-      'voice-volume': 'Voice volume', 'game-volume': 'Default stream volume', 'soundboard-volume': 'Soundboard volume', 'prefs-chimes': 'Voice sounds', 'interaction-sounds': 'Interaction sounds',
-      'share-fps': 'Frame rate', 'share-bitrate': 'Maximum bitrate', 'share-resolution': 'Resolution', 'share-codec': 'Video codec', 'share-audio': 'Include source audio', 'stream-reports': 'Stream diagnostics', 'share-native-gpu': 'Native GPU capture', 'watch-native-gpu': 'Native GPU playback for new streams',
+      'voice-volume': 'Voice volume', 'game-volume': 'Stream volume', 'soundboard-volume': 'Soundboard volume', 'prefs-chimes': 'Voice sounds', 'interaction-sounds': 'Interaction sounds',
+      'share-fps': 'Frame rate', 'share-bitrate': 'Maximum bitrate', 'share-resolution': 'Resolution', 'share-codec': 'Video codec', 'share-audio': 'Include source audio', 'stream-reports': 'Stream diagnostics', 'share-native-gpu': 'Native GPU capture', 'share-hdr': 'HDR for new shares', 'watch-native-gpu': 'Native GPU playback for new streams',
     };
     const describe = (el) => el.type === 'checkbox' ? (el.checked ? 'On' : 'Off') : el.tagName === 'SELECT' ? el.selectedOptions[0]?.textContent : el.value + '%';
     const updateVolumeReadout = (id, value) => {
@@ -1587,11 +1625,12 @@ export class Settings {
       if (out) out.textContent = value + '%';
       syncRangeFill($(id));
     };
-    for (const [id, key] of Object.entries({ 'prefs-sounds':'sounds', 'cue-volume':'cueVolume', 'cue-style':'cueStyle', 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'interaction-sounds': 'interactionSounds', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio', 'stream-reports': 'streamReports', 'share-native-gpu': 'nativeGpu', 'watch-native-gpu': 'nativePlayback' })) {
+    for (const [id, key] of Object.entries({ 'prefs-sounds':'sounds', 'cue-volume':'cueVolume', 'cue-style':'cueStyle', 'voice-volume': 'voiceVolume', 'game-volume': 'gameVolume', 'soundboard-volume': 'soundboardVolume', 'prefs-chimes': 'chimes', 'interaction-sounds': 'interactionSounds', 'share-fps': 'fps', 'share-bitrate': 'bitrate', 'share-resolution': 'resolution', 'share-codec': 'codec', 'share-audio': 'audio', 'stream-reports': 'streamReports', 'share-native-gpu': 'nativeGpu', 'share-hdr': 'hdr', 'watch-native-gpu': 'nativePlayback' })) {
       const el = $(id);
       if (!el) continue;
       if (el.getAttribute('role') === 'radiogroup') {
-        this.bindSeg(id, () => this.prefs[key], (value, label) => {
+        this.bindSeg(id, () => key === 'codec' && isMacApp() && !['h264', 'h265'].includes(this.prefs.codec)
+          ? 'auto' : this.prefs[key], (value, label) => {
           this.prefs[key] = key === 'codec' ? value : Number(value);
           try { localStorage.setItem(prefsKey, JSON.stringify(this.prefs)); } catch {}
           media.setVolumes(this.prefs);
@@ -1610,7 +1649,7 @@ export class Settings {
           try { localStorage.setItem(reportsKey, el.checked ? 'on' : 'off'); }
           catch {
             reflectReports(false);
-            this.toast('Diagnostics are off for this tab. The browser could not save the setting.', 'err');
+            this.toast('Diagnostics are off for this tab. The browser couldn’t save the setting.', 'err');
             return false;
           }
         }
@@ -1620,7 +1659,10 @@ export class Settings {
       };
       if (key !== 'streamReports') on(id, 'input', applyPref);
       on(id, 'change', () => {
-        if (applyPref() !== false && toasts[id]) this.toast(toasts[id] + ': ' + describe(el));
+        if (applyPref() === false || !toasts[id]) return;
+        const text = toasts[id] + ': ' + describe(el);
+        if (el.type === 'checkbox') this.note(text);
+        else this.toast(text);
       });
     }
     // Appearance (themes.js owns the storage and the page; the toast confirms it).
@@ -1633,7 +1675,7 @@ export class Settings {
     });
     for (const radio of document.querySelectorAll('input[name="noise-density"]'))
       radio.addEventListener('change', () => this.toast('Message density: ' + (radio.closest('label')?.textContent || radio.value).trim()), { signal });
-    on('statusline-on', 'change', () => this.toast('Statusline: ' + ($('statusline-on').checked ? 'On' : 'Off')));
+    on('statusline-on', 'change', () => this.note('Connection stats: ' + ($('statusline-on').checked ? 'On' : 'Off')));
     // Notifications: the hook in app.mjs keeps the opt-in; this page is its screen.
     on('notif-desktop', 'change', async () => {
       const box = $('notif-desktop'), state = $('notif-desktop-state');
@@ -1644,8 +1686,7 @@ export class Settings {
         box.disabled = true;
         try {
           await setMacNotifications(wanted);
-          document.querySelector('.stream-toast[data-kind="mac-notify"]')?.remove();
-          if (!signal.aborted) this.toast(wanted ? 'Mac notifications on' : 'Mac notifications off');
+          if (!signal.aborted) this.note(wanted ? 'Mac notifications on' : 'Mac notifications off');
         } catch (error) {
           if (signal.aborted) return;
           box.checked = !wanted;
@@ -1657,7 +1698,7 @@ export class Settings {
       if (typeof Notification !== 'function') {
         box.checked = false;
         state.className = 'sst err';
-        state.append(icon('x', 14), document.createTextNode('This browser cannot show system notifications.'));
+        state.append(icon('x', 14), document.createTextNode('This browser can’t show system notifications.'));
         return;
       }
       // Ask for the permission here, from the click, then tell app.mjs's hook the choice.
@@ -1674,7 +1715,7 @@ export class Settings {
         }
       }
       window.dispatchEvent(new CustomEvent('noise:desktop-notifications', { detail: { on: wanted } }));
-      this.toast('Desktop notifications: ' + (wanted ? 'On' : 'Off'));
+      this.note('Desktop notifications: ' + (wanted ? 'On' : 'Off'));
     });
     $('notif-desktop-state').setAttribute('role', 'status');
     // Diagnostics: the facts as plain text, for a bug report. Nothing is sent anywhere.
@@ -1684,12 +1725,130 @@ export class Settings {
       const ok = await this.copy(body);
       if (signal.aborted) return;
       state.className = 'sst ' + (ok ? 'ok' : 'err');
-      state.replaceChildren(icon(ok ? 'check' : 'x', 14), document.createTextNode(ok ? 'Copied' : 'Could not copy. Select the facts and copy them yourself.'));
-      if (ok) this.toast('Diagnostics copied');
+      state.replaceChildren(icon(ok ? 'check' : 'x', 14), document.createTextNode(ok ? 'Copied' : 'Couldn’t copy. Select the facts and copy them yourself.'));
+      if (!ok) this.reveal($('diag-list'));
     });
   }
 
+  // W227, W237. Start only after the server verified the login. A desktop or
+  // ordinary tab still needs its own activity lease, even with no push UI.
+  startAlerts() {
+    const current = this.store, { signal } = this.life;
+    if (this.alerts || signal.aborted || current.view || current.offlineView || current.lockedNow || !current.pin || !navigator.onLine) return;
+    const alerts = this.alerts = phonePush(current);
+    if (!supportsPhonePush()) {
+      alerts.renew().catch(() => {});
+      return;
+    }
+    const box = $('notif-phone'), row = box.closest('.row');
+    const status = $('notif-phone-state'), retry = $('notif-phone-retry');
+    const denied = /Android/i.test(navigator.userAgent)
+      ? 'Allow notifications in your browser’s site settings.'
+      : 'Allow Noise in Settings › Notifications.';
+    let snapshot, pending, offer, problem = '', unsupported = false, retryAction = 'renew';
+    const render = () => {
+      if (signal.aborted) return;
+      row.hidden = unsupported || !(snapshot?.supported || (!snapshot && problem));
+      const blocked = Notification.permission === 'denied';
+      box.checked = !!snapshot?.enabled && !blocked;
+      box.hidden = !snapshot?.supported;
+      box.disabled = !!pending || blocked || !navigator.onLine;
+      retry.hidden = !problem || blocked || !navigator.onLine;
+      retry.disabled = !!pending;
+      status.textContent = blocked ? denied : problem;
+      if (offer?.box.isConnected && !offer.later.disabled) {
+        if (blocked || row.hidden || snapshot?.enabled) offer.close();
+        else offer.accept.disabled = box.disabled;
+      }
+      if ($('settings-search').value) this.search();
+    };
+    const update = method => {
+      if (signal.aborted || pending) return pending;
+      // The system gesture belongs to this stack. Never wait for state,
+      // storage or the worker before calling on() from either Enable action.
+      const request = method === 'on' ? alerts.on() : alerts[method]();
+      pending = request.catch(error => {
+        // Another window won the change. Read its committed state once.
+        if (error.message === 'push_changed' && !signal.aborted) return alerts.state();
+        throw error;
+      }).then(next => {
+        snapshot = next;
+        problem = '';
+      }, error => {
+        retryAction = method === 'state' ? 'renew' : method;
+        if (error.message === 'push_unsupported' || error.name === 'NotSupportedError') {
+          unsupported = true;
+          problem = 'This browser can’t receive phone notifications.';
+        } else if (error.message === 'conflict:push_limit') {
+          problem = 'Turn off notifications on another phone first.';
+        } else {
+          problem = 'Couldn’t check phone notifications.';
+        }
+      }).finally(() => {
+        pending = null;
+        render();
+      });
+      render();
+      return pending;
+    };
+    const remember = () => {
+      this.phoneOffered = true;
+      try { localStorage.setItem(PHONE_OFFERED, '1'); } catch {}
+    };
+    const answered = () => {
+      try { return this.phoneOffered || !!localStorage.getItem(PHONE_OFFERED); } catch { return this.phoneOffered; }
+    };
+    this.offerPhone = async (ask, allowed, notify) => {
+      if (answered()) return;
+      if (pending) await pending;
+      if (signal.aborted || answered() || !allowed() || !navigator.onLine || document.hidden || !snapshot?.supported || snapshot.enabled ||
+          unsupported || problem || Notification.permission === 'denied') return;
+      remember();
+      offer = ask('phone-notify', 'Show phone notifications?',
+        'Names can appear on your lock screen for direct messages, mentions and voice invites.', async button => {
+          offer.later.disabled = button.disabled = true;
+          await update('on');
+          if (signal.aborted || !offer.box.isConnected) return;
+          offer.close();
+          const note = Notification.permission === 'denied' ? denied : problem;
+          if (note) notify(note);
+        });
+    };
+    this.readPhone = () => update('state');
+    box.addEventListener('change', async () => {
+      if (signal.aborted || row.hidden || pending || box.disabled) return render();
+      remember();
+      offer?.close();
+      const enabled = box.checked;
+      await update(enabled ? 'on' : 'off');
+      if (signal.aborted) return;
+      if (unsupported) this.toast(problem, 'err');
+      else if (!problem && snapshot?.enabled === enabled)
+        this.note(enabled ? 'Phone notifications on' : 'Phone notifications off');
+    }, { signal });
+    retry.addEventListener('click', () => update(retryAction), { signal });
+    const check = () => {
+      const visible = offer?.box.isConnected || (this.activePage === 'notif' && $('settings-editor').open);
+      if (visible && !document.hidden && navigator.onLine) this.readPhone();
+      else render();
+    };
+    window.addEventListener('offline', render, { signal });
+    window.addEventListener('online', check, { signal });
+    window.addEventListener('focus', check, { signal });
+    document.addEventListener('visibilitychange', check, { signal });
+    signal.addEventListener('abort', () => {
+      row.hidden = true;
+      box.checked = false;
+      status.textContent = '';
+    }, { once:true });
+    update('renew');
+  }
+
   notifFields() {
+    if (isMobileDevice() && !isWindowsApp() && !isMacApp()) {
+      this.readPhone?.();
+      return;
+    }
     if (isMacApp()) {
       const box = $('notif-desktop'), state = $('notif-desktop-state');
       $('sd-dn').textContent = 'Background alerts for mentions, direct messages and voice invites. DMs show the sender and server only. Sharing a whole screen hides DM and voice invite alerts.';
@@ -1710,12 +1869,28 @@ export class Settings {
     const state = $('notif-desktop-state');
     state.className = 'sst';
     state.replaceChildren();
-    if (!supported) { state.className = 'sst err'; state.append(icon('x', 14), document.createTextNode('This browser cannot show system notifications.')); }
+    if (!supported) { state.className = 'sst err'; state.append(icon('x', 14), document.createTextNode('This browser can’t show system notifications.')); }
     else if (Notification.permission === 'denied') { state.className = 'sst'; state.textContent = 'Blocked in your browser’s site settings.'; }
   }
 
   // ------------------------------------------------------------ diagnostics
+  diagnosticTerms() {
+    const terms = [
+      ['App', 'client type native'], ['Browser', 'version agent'], ['Server', 'address host'],
+      ['Connection', 'network state type online'], ['Secure context', 'https'],
+      ['Microphone permission', 'mic access'], ['Microphones', 'inputs devices'], ['Speakers', 'outputs devices'],
+      ['Choose a speaker', 'output device sink selection'], ['Screen sharing', 'share display capture'],
+      ['Noise suppression', 'capabilities'], ['Echo cancellation', 'capabilities'], ['Video codecs', 'decoder encoder'],
+      ['Processors', 'cpu cores'], ['Memory', 'ram'], ['IndexedDB API', 'offline storage database'],
+    ];
+    if (window.__noiseDesktop || isMacApp()) terms.push(['Offline app shell', 'storage']);
+    else if (navigator.serviceWorker?.controller) terms.push(['Service worker', 'offline shell storage']);
+    if (Array.from(this.media.watching?.values() || []).some(view => view.browserFallback)) terms.push(['Playback', 'decoder fallback']);
+    return terms;
+  }
+
   async diagFields() {
+    $('diag-copy').disabled = true;
     const rows = [];
     const yes = (v) => (v ? 'Yes' : 'No');
     const bridge = window.__noiseDesktop;
@@ -1727,29 +1902,38 @@ export class Settings {
     let perm = 'Unknown';
     try { perm = (await navigator.permissions.query({ name: 'microphone' })).state; } catch {}
     rows.push(['Microphone permission', perm]);
-    let devices = [];
+    let devices;
     try { devices = await navigator.mediaDevices.enumerateDevices(); } catch {}
-    rows.push(['Microphones', String(devices.filter((d) => d.kind === 'audioinput').length)]);
-    rows.push(['Outputs', String(devices.filter((d) => d.kind === 'audiooutput').length)]);
-    rows.push(['Choose an output device', yes(!!HTMLMediaElement.prototype.setSinkId)]);
-    rows.push(['Screen sharing', yes(!!navigator.mediaDevices?.getDisplayMedia)]);
-    const supportedConstraints = navigator.mediaDevices?.getSupportedConstraints?.() || {};
-    rows.push(['Noise suppression and echo cancellation', yes(supportedConstraints.noiseSuppression && supportedConstraints.echoCancellation)]);
-    let codecs = [];
+    const count = kind => {
+      const shown = devices?.filter(d => d.kind === kind);
+      if (!shown || (perm !== 'granted' && (!shown.length || shown.some(d => !d.deviceId || !d.label)))) return 'Unknown';
+      return String(shown.length);
+    };
+    rows.push(['Microphones', count('audioinput')]);
+    rows.push(['Speakers', count('audiooutput')]);
+    rows.push(['Choose a speaker', yes(this.outputsSupported)]);
+    rows.push(['Screen sharing', yes(canShareScreen())]);
+    const constraints = navigator.mediaDevices?.getSupportedConstraints?.();
+    rows.push(['Noise suppression', constraints ? yes(constraints.noiseSuppression) : 'Unknown']);
+    rows.push(['Echo cancellation', constraints ? yes(constraints.echoCancellation) : 'Unknown']);
+    let codecs;
     try { codecs = [...new Set((RTCRtpReceiver.getCapabilities('video')?.codecs || []).map((c) => c.mimeType.replace('video/', '')).filter((c) => !/rtx|red|ulpfec|flexfec/i.test(c)))]; } catch {}
-    rows.push(['Video codecs', codecs.join(', ') || 'None found']);
-    rows.push(['Processors', String(navigator.hardwareConcurrency || '?')]);
+    if (Array.from(this.media.watching?.values() || []).some(view => view.browserFallback)) rows.push(['Playback', 'Browser decoder after native playback failed']);
+    rows.push(['Video codecs', codecs ? codecs.join(', ') || 'None found' : 'Unknown']);
+    rows.push(['Processors', String(navigator.hardwareConcurrency || 'Not reported')]);
     rows.push(['Memory', navigator.deviceMemory ? '≥ ' + navigator.deviceMemory + ' GB' : 'Not reported']);
-    rows.push(['Offline storage', yes('indexedDB' in window)]);
+    rows.push(['IndexedDB API', yes('indexedDB' in window)]);
+    if (bridge || isMacApp()) rows.push(['Offline app shell', 'Unavailable in the desktop app']);
+    else if (navigator.serviceWorker?.controller) rows.push(['Service worker', navigator.serviceWorker.controller.state]);
     if (this.life.signal.aborted) return;
+    $('diag-copy').disabled = false;
     this.diagRows = rows;
     $('diag-list').replaceChildren(...rows.flatMap(([k, v]) => {
-      const dt = document.createElement('dt'); dt.textContent = k;
+      const dt = document.createElement('dt'); dt.textContent = k; dt.id = diagnosticId(k);
       const dd = document.createElement('dd'); dd.textContent = v;
       if (v === 'No') dd.dataset.state = 'no';
       return [dt, dd];
     }));
-    $('diag-count').textContent = rows.length + ' facts';
   }
 
   // ------------------------------------------------------------ members
@@ -1844,14 +2028,22 @@ export class Settings {
     const results = $('settings-results');
     const query = input.value.trim();
     if (!query) { this.clearSearch(false); return; }
-    const hits = searchSettings(query, { visible: (page, target) => {
+    const entries = settingsIndex({ cueGroups, permissions: PERM_INFO, diagnostics: this.diagnosticTerms(), owner: this.me.rank === 'owner' });
+    const hits = searchSettings(query, { entries, visible: (page, target) => {
       if (!this.pageVisible(page)) return false;
-      if (page === 'keybinds') return !(this.desktop?.globalHotkeys && DESKTOP_GLOBAL[target.replace(/^binding-/, '')]); // Mounted when opened.
+      if (/^mac-(mute|deafen|ptt)-scope$/.test(target)) return hasVoiceHotkeys();
+      if (target === 'kb-ptt-global') return isWindowsApp() && !!window.__noiseDesktop?.capturePttKey;
+      if (page === 'keybinds' && target.startsWith('binding-')) return true; // Mounted when opened.
+      // Roles, facts and health are mounted by page(). A disabled control
+      // still has a useful location and often explains how to enable it.
+      if (page === 'health') return this.me.rank === 'owner';
+      if (page === 'access' || page === 'diag') return true;
       const el = $(target);
-      if (!el || el.matches(':disabled, [aria-disabled=true]')) return false;
+      if (!el) return false;
+      if (target === 'mac-get-link') return isMacBrowser(); // Its page looks for the download.
       if (target === 'notif-desktop' && !isMacApp() && typeof Notification !== 'function') return false;
       for (let node = el; node && !node.hasAttribute('data-settings'); node = node.parentElement) {
-        if (node.hidden && node.id !== 'prefs-more') return false;
+        if (node.hidden && !node.hasAttribute('data-disclosure')) return false;
       }
       return true;
     } });
@@ -1866,7 +2058,9 @@ export class Settings {
       const name = document.createElement('b');
       name.textContent = h.label;
       const where = document.createElement('small');
-      const [title, scope] = PAGE_TITLES[h.page] || [h.page, ''];
+      const link = this.link(h.page);
+      const title = link.querySelector('.jl').textContent;
+      const scope = link.closest('[data-group="server"]') ? 'Server' : pageFor(h.page) === 'profile' ? 'Your account' : 'This device';
       where.textContent = title + ' · ' + scope;
       b.append(name, where);
       li.append(b);
@@ -1894,23 +2088,61 @@ export class Settings {
   }
 
   goTo(page, target) {
+    if (target === 'stream-advanced') target = 'more-voice';
+    if (target === 'developer-advanced') target = 'desktop-advanced';
+    if (['desktop-check-updates','mac-check-updates'].includes(target) && $('app-checks').hidden) target = 'app-update-review';
+    if (target === 'app-update-review' && !$('app-checks').hidden) target = isMacApp() ? 'mac-check-updates' : 'desktop-check-updates';
+    if (target === 'mac-mute-settings' && hasVoiceHotkeys()) { page = 'keybinds'; target = 'binding-mute'; }
+    if (target === 'desktop-ptt-key') target = 'kb-ptt-global';
+    if (['desktop-hotkeys', 'desktop-ptt', 'kb-ptt-global'].includes(target)) page = 'keybinds';
+    if (target === 'motion-on') target = 'reduce-motion';
+    if (target === 'install-title' && !$('install-phone').hidden) target = 'install-phone';
     this.clearSearch();
+    if (!this.pageVisible(page)) return;
+    page = pageFor(page);
     this.page(page);
-    requestAnimationFrame(() => {
-      let el = $(target);
-      if (!el) return;
-      if (el.closest('#prefs-more')?.hidden) $('more-voice').click();
-      if (el.closest('details')) el.closest('details').open = true;
-      if (el.getAttribute('role') === 'radiogroup') el = el.querySelector('input:checked:not(:disabled)') || el.querySelector('input:not(:disabled)');
-      else if (!el.matches('input, select, textarea, button, [tabindex]')) el = el.querySelector('input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]') || el;
-      if (!el || el.matches(':disabled') || !el.checkVisibility()) el = document.querySelector('[data-settings="' + page + '"] .set-title') || this.link(page);
-      if (!el.matches('input, select, textarea, button, [tabindex]')) el.tabIndex = -1;
-      const row = el.closest('.row, .card, label') || el;
+    const panel = document.querySelector('[data-settings="' + page + '"]');
+    const pending = this.pendingSearch = new AbortController();
+    const { signal } = pending;
+    const stop = () => pending.abort();
+    const focus = () => {
+      if (signal.aborted || this.life.signal.aborted || panel.hidden || !$('settings-editor').open) return stop();
+      const field = $(target);
+      if (!field || !panel.contains(field) || field.closest('[hidden]:not([data-disclosure])')) return;
+      // Copy becomes available when the asynchronous device list is ready.
+      if (target === 'diag-copy' && field.disabled) return;
+      this.reveal(field);
+      if (target === 'more-voice' && $('prefs-more').hidden) field.click();
+      if (!field.checkVisibility()) return;
+      stop();
+      let el = field;
+      if (field.matches('details')) el = field.querySelector('summary');
+      else if (field.matches('[role=radiogroup]')) el = field.querySelector('input:checked:not(:disabled)') || field.querySelector('input:not(:disabled)') || field;
+      else if (!field.matches('input, select, textarea, button, a[href], [tabindex], dt, h4')) {
+        el = [...field.querySelectorAll('input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]')].find(e => e.checkVisibility()) || field;
+      }
+      const row = el.closest('.row, .mgmt-switch, .kbrow, .cue-list > div > div, label') || el;
+      if (el.matches(':disabled, [aria-disabled=true]')) {
+        el = row !== el ? row : el.parentElement;
+        const reason = field.title || row.title || field.getAttribute('aria-description');
+        if (reason) this.note(reason);
+      }
+      if (!el.matches('input, select, textarea, button, summary, a[href], [tabindex]')) el.tabIndex = -1;
       row.scrollIntoView({ block: 'center' });
-      el.focus?.({ preventScroll: true });
+      el.focus({ preventScroll: true });
       row.dataset.found = 'true';
       setTimeout(() => { delete row.dataset.found; }, 1600);
-    });
+    };
+    // A user who changes page, types again or moves on owns focus even
+    // when an earlier host request finishes late.
+    const observer = new MutationObserver(focus);
+    observer.observe(panel, {childList:true, subtree:true, attributes:true, attributeFilter:['hidden','disabled']});
+    const timer = setTimeout(stop, 8000);
+    signal.addEventListener('abort', () => { observer.disconnect(); clearTimeout(timer); }, {once:true});
+    // Capture before the search field handles Enter. Its own keydown must
+    // not bubble into a newly installed cancellation listener.
+    for (const type of ['pointerdown', 'keydown', 'close']) $('settings-editor').addEventListener(type, stop, {capture:true, signal});
+    requestAnimationFrame(focus);
   }
 
   // Owner-set server name and icon (Settings → Overview). The typed name and
@@ -2003,7 +2235,7 @@ export class Settings {
   setServerProfile(server, iconUrl) {
     this.server = { name: server?.name ?? null, icon_hash: server?.icon_hash ?? null, iconUrl: iconUrl || '' };
     $('settings-server-name').textContent = this.server.name || location.host;
-    if (this.activePage === 'overview') this.serverProfileFields();
+    if (this.activePage === 'health' && this.pageVisible('health')) this.serverProfileFields();
   }
 
   serverProfileFields() {
@@ -2040,12 +2272,16 @@ export class Settings {
     const owner = this.me.rank === 'owner';
     document.body.dataset.rank = this.me.rank || 'member';
     for (const [page, perms] of Object.entries(PAGE_PERMS)) {
-      const allowed = owner || (perms && perms.some((p) => this.can(p)));
-      for (const link of this.links(page)) link.hidden = !allowed;
+      this.link(page).hidden = !perms.some(p => this.can(p));
     }
-    // The owner opens Name & icon from Overview & health; the Server group's
-    // entry is for the others who may (manage_server).
-    for (const link of this.links('overview')) if (link.closest('.settings-pages')) link.hidden = link.hidden || owner;
+    for (const [group, permission] of Object.entries(PEOPLE_PERMS)) {
+      const section = $('people-' + group);
+      section.hidden = !this.can(permission);
+      if (section.hidden) section.open = false;
+    }
+    $('health-content').hidden = !owner;
+    $('set-t-overview').hidden = owner;
+    if (!owner && this.health) this.closeHealth();
     // The server menu's Server settings opens Name & icon: shown as it is.
     if ($('server-profile-settings')) $('server-profile-settings').hidden = !this.pageVisible('overview');
     // The Server group heads the pages this member may open; members see only Emoji & sounds under it.
@@ -2054,7 +2290,7 @@ export class Settings {
     if ($('change-password-card')) $('change-password-card').hidden = !(this.me?.username || this.me?.account);
     if (!owner) $('settings-health-dot').hidden = true;
     if (this.activePage && PAGE_PERMS[this.activePage] !== undefined && !this.pageVisible(this.activePage)) this.page('profile');
-    else if ($('settings-editor').open && this.activePage === 'access') this.management?.renderRoles($('roles-editor'), { fresh: false });
+    else if ($('settings-editor').open && this.activePage === 'members' && this.pageVisible('access')) this.management?.renderRoles($('roles-editor'), { fresh: false });
     if ($('settings-editor').open && this.activePage === 'emojis') { this.renderEmojiManager().catch(() => {}); this.renderSoundboardManager().catch(() => {}); }
   }
 
@@ -2100,9 +2336,9 @@ export class Settings {
     } else if (this.savedPosterHash && this.savedPosterHash === this.me.avatar_hash) {
       this.setPickerState('profile-image-state', 'This server saved only the first frame of your GIF.');
     } else if (this.me.avatar_hash) {
-      this.setPickerState('profile-image-state', 'Custom avatar. ' + GIF_HINT);
+      this.setPickerState('profile-image-state', 'Custom avatar.');
     } else {
-      this.setPickerState('profile-image-state', 'Using default avatar. ' + GIF_HINT);
+      this.setPickerState('profile-image-state', 'Using default avatar.');
     }
   }
 
@@ -2171,10 +2407,19 @@ export class Settings {
     if (!options.has(id)) options.set(id,'Saved microphone (unavailable)');
     $('prefs-input').replaceChildren(...Array.from(options, ([value,label]) => new Option(label,value)));
     $('prefs-input').value = id;
+    this.devices = devices;
+    this.paintBluetooth();
+  }
+  // W182: beside the choice that causes it.
+  paintBluetooth() {
+    const hint = bluetoothHint(this.devices || [], this.prefs.inputId, this.media.outputId, this.media.macCall?.systemOutput());
+    const note = $('sd-bluetooth');
+    if (note.textContent !== hint) note.textContent = hint;
+    note.hidden = !hint;
   }
   async listOutputs(chosen) {
     if (!this.outputsSupported) {
-      $('sd-out').textContent = 'Your system controls playback. Choose an output in system sound settings.';
+      this.speakerNote('Your system controls playback. Choose a speaker in system sound settings.');
       return;
     }
     const request = this.outputRequest = Symbol();
@@ -2189,9 +2434,9 @@ export class Settings {
       if (device.kind !== 'audiooutput' || !device.deviceId) continue;
       if (!['default', 'communications'].includes(device.deviceId) && device.label?.trim())
         this.outputNames.set(device.deviceId, device.label.trim());
-      options.set(device.deviceId, device.label || 'Output ' + options.size);
+      options.set(device.deviceId, device.label || 'Speaker ' + options.size);
     }
-    if (!options.has(this.media.outputId)) options.set(this.media.outputId, 'Previous output');
+    if (!options.has(this.media.outputId)) options.set(this.media.outputId, 'Previous speaker');
     const select = $('audio-output');
     select.replaceChildren(...Array.from(options, ([value, label]) => new Option(label, value)));
     select.value = this.media.outputId;
@@ -2200,7 +2445,7 @@ export class Settings {
   }
 
   open(page, fallbackOpener = null) {
-    page = PAGE_ALIASES[page] || page;
+    const list = !page && document.body.dataset.layout === 'phone';
     if (!this.pageVisible(page)) page = 'profile';
     this.createIcon = undefined;
     this.createIconName = '';
@@ -2210,11 +2455,21 @@ export class Settings {
       const active = document.activeElement;
       this.opener = (active && active !== document.body && active instanceof HTMLElement ? active : null) || fallbackOpener;
     }
-    this.options(); this.profileFields(); this.createChannelPreview(); this.page(page);
+    this.options(); this.profileFields(); this.createChannelPreview();
     if (!$('settings-editor').open) { this.refreshHealthDot(); $('settings-editor').showModal(); }
     this.media?.placeDeviceNotices?.();
-    this.keepSelectedTabInView();
-    if (page !== 'health') document.querySelector('.settings-pages [aria-pressed=true]')?.focus();
+    if (list) return this.showPageList('profile');
+    this.page(page);
+    if (!ROUTES.get(page)?.[1] && (page !== 'health' || this.me.rank !== 'owner')) this.link(page)?.focus();
+  }
+
+  showPageList(previous = this.activePage) {
+    this.pendingSearch?.abort();
+    this.clearSearch();
+    this.page('profile');
+    $('settings-editor').classList.add('page-list');
+    this.link('profile').setAttribute('aria-pressed', 'false');
+    this.link(previous)?.focus();
   }
 
   keepSelectedTabInView() {
@@ -2237,42 +2492,50 @@ export class Settings {
   }
 
   page(page) {
-    page = PAGE_ALIASES[page] || page;
+    this.pendingSearch?.abort();
     if (!this.pageVisible(page)) return;
+    const target = ROUTES.get(page)?.[1];
+    if (target) {
+      if (page === 'stream' && !canShareScreen()) return this.goTo('media', 'game-volume');
+      if (page === 'developer' && document.querySelector('[data-row=statusline]').hidden) return this.goTo('desktop', 'share-details-on');
+      return this.goTo(pageFor(page), target);
+    }
+    page = pageFor(page);
+    $('settings-editor').classList.remove('page-list');
     if (this.activePage === 'keybinds' && page !== 'keybinds') this.keybinds?.cancelCapture();
     if (this.activePage === 'media' && page !== 'media') { this.micTester?.stop(); this.stopMeter(); }
     if (page !== 'health') this.closeHealth();
     this.activePage = page;
     this.note('');
     for (const link of document.querySelectorAll('[data-page]')) {
-      const on = link.dataset.page === page || (page === 'overview' && link.dataset.page === 'health');
+      const on = link.dataset.page === page;
       link.setAttribute('aria-pressed', String(on));
     }
     for (const panel of document.querySelectorAll('[data-settings]')) {
       panel.hidden = panel.dataset.settings !== page;
       if (!panel.hidden) panel.scrollTop = 0;
     }
-    if (page === 'overview') this.serverProfileFields();
-    if (page === 'health' && !this.health) {
+    if (page === 'health') this.serverProfileFields();
+    if (page === 'health' && this.me.rank === 'owner' && !this.health) {
       this.health = mountHealth($('health-content'), {
         store: this.store, me: this.me, signal: this.life.signal, serverName: () => this.server?.name,
         onDraw: () => this.keepSelectedTabInView(),
       });
     }
     this.keepSelectedTabInView();
-    if (page === 'invites') renderInviteManagement($('invite-management'), this.store, this.life.signal,
-      (form, write, label, opts) => this.saveField(form, write, label, { ...opts, receipt: $('invite-revoke-status'), sync: false }));
+    if (page === 'members' && this.pageVisible('invites')) renderInviteManagement($('invite-management'), this.store, this.life.signal,
+      (form, write, label, opts) => this.saveField(form, write, label, { ...opts, receipt: $('invite-revoke-status'), sync: false }), this.members);
     if (page === 'emojis') { this.renderEmojiManager().catch(() => {}); this.renderSoundboardManager().catch(() => {}); }
-    if (page === 'connection') $('connection-host').textContent = location.host;
+    if (page === 'profile') $('connection-host').textContent = location.host;
     // In a browser, the Windows app page offers this server's installer
     // (looked up when the page first opens, not at start).
     if (page === 'desktop' && isMacBrowser()) macDownloadURL().then(href => {
-      if (this.life.signal.aborted) return;
-      $('mac-get').hidden = !href;
-      if (href) $('mac-get-link').href = href;
-      $('set-t-desktop').nextElementSibling.textContent = href ? 'Noise for Mac requires Apple Silicon.' : 'No Mac download is available from this server. You can keep using Noise in your browser.';
+      if (this.life.signal.aborted || !href) return;
+      $('mac-get').hidden = false;
+      $('mac-get-link').href = href;
+      $('desktop-note').textContent = 'Noise for Mac requires Apple Silicon.';
     });
-    else if (page === 'desktop' && !window.__noiseDesktop) windowsDownload().then((d) => {
+    else if (page === 'desktop' && isWindowsBrowser() && !window.__noiseDesktop) windowsDownload().then((d) => {
       const link = $('windows-get-link');
       link.href = d.href;
       if (d.local) link.setAttribute('download', '');
@@ -2280,13 +2543,13 @@ export class Settings {
       link.textContent = 'Download Noise for Windows' + (d.version ? ' ' + d.version : '');
       $('windows-get-sum').textContent = d.sha256 ? 'SHA-256 ' + d.sha256 : '';
     });
-    if (page === 'access') this.management?.renderRoles($('roles-editor'));
-    if (page === 'bans') this.management?.renderBans($('bans-editor'));
+    if (page === 'members' && this.pageVisible('access')) this.management?.renderRoles($('roles-editor'));
+    if (page === 'members' && this.pageVisible('bans')) this.management?.renderBans($('bans-editor'));
     if (page === 'media') { this.listInputs(); this.listOutputs(); this.reflectVoice?.(); this.syncDuck(); this.paintPttKey(); this.startMeter(); }
     if (page === 'notif') this.notifFields();
-    if (page === 'diag') this.diagFields();
+    if (page === 'desktop') this.diagFields();
     if (page === 'members') this.renderMembers();
-    if (page === 'desktop') this.loadDesktopState().catch((e) => this.toast('Could not read desktop settings' + (e?.message ? ': ' + e.message : '.'), 'err'));
+    if (page === 'desktop') this.loadDesktopState().catch((e) => this.toast('Couldn’t read desktop settings' + (e?.message ? ': ' + e.message : '.'), 'err'));
     if (page === 'keybinds') this.keybindsPage();
   }
 
@@ -2306,7 +2569,6 @@ export class Settings {
         } : null,
         cancelDesktopCapture: () => bridge?.cancelCaptureHotkey?.(),
         captureDesktopPtt: bridge?.capturePttKey ? (active) => this.captureDesktopPttKey(active) : null,
-        openDesktop: bridge ? () => this.page('desktop') : null,
         signal: this.life.signal,
       });
     } else this.keybinds.draw();
@@ -2321,18 +2583,95 @@ export class Settings {
     $('health-content').replaceChildren();
   }
 
+  // One confirmed switch for both native hosts. Reads and state events
+  // never register a login item. Only a change to this switch can write.
+  bindStartup() {
+    const { signal } = this.life;
+    const input = $('desktop-startup'), row = $('desktop-startup-row'), help = $('desktop-startup-help');
+    const mac = window.noiseMac, win = !mac && window.__noiseDesktop;
+    let confirmed, revision = 0, pending = false, modern = false;
+    const show = state => {
+      if (signal.aborted || !['off', 'enabled', 'requiresApproval', 'unavailable'].includes(state)) return;
+      revision++;
+      confirmed = state;
+      input.checked = state === 'enabled' || state === 'requiresApproval';
+      help.hidden = state !== 'requiresApproval';
+      input.setAttribute('aria-describedby', help.hidden ? 'scope-desktop' : help.id + ' scope-desktop');
+      row.hidden = state === 'unavailable';
+      if ($('settings-search').value) this.search();
+    };
+    row.hidden = true;
+    if (mac?.features?.includes('startAtLogin')) {
+      window.addEventListener('noise-mac', ({detail}) => {
+        if (detail?.type === 'startAtLogin') show(detail.state);
+      }, { signal });
+      this.readLogin = async () => {
+        const before = revision;
+        const state = await mac.request('startAtLogin', {});
+        if (!pending && before === revision) show(state);
+      };
+      this.readLogin().catch(() => {});
+    } else if (win) {
+      this.readWindowsLogin = prefs => {
+        if (pending) return;
+        modern = !!win.setStartAtLogin && typeof prefs.startAtLogin === 'boolean';
+        const value = modern ? prefs.startAtLogin : win.setPrefs && prefs.launchOnStartup;
+        if (typeof value === 'boolean') show(value ? 'enabled' : 'off');
+      };
+    } else return;
+    input.addEventListener('change', async () => {
+      if (pending || row.hidden || !confirmed) return;
+      const enabled = input.checked, before = ++revision;
+      pending = input.disabled = true;
+      try {
+        if (mac) {
+          const state = await mac.request('startAtLogin', { enabled });
+          if (before === revision) {
+            show(state);
+            if (before === revision) throw Error();
+          }
+        } else {
+          if (!modern) await this.saveDesktopPrefs({ launchOnStartup:enabled });
+          const value = modern ? await win.setStartAtLogin(enabled) : this.desktop.launchOnStartup;
+          if (typeof value !== 'boolean') throw Error();
+          if (signal.aborted) return;
+          this.desktopRevision = (this.desktopRevision || 0) + 1;
+          this.desktop[modern ? 'startAtLogin' : 'launchOnStartup'] = value;
+          show(value ? 'enabled' : 'off');
+        }
+      } catch {
+        if (!signal.aborted && before === revision) {
+          show(confirmed);
+          this.toast('Couldn’t change Start at login.', 'err');
+        }
+      } finally {
+        pending = false;
+        if (!signal.aborted) input.disabled = false;
+      }
+    }, { signal });
+  }
+
   // Noise for Windows (WebView2) exposes `window.__noiseDesktop`; browsers
   // show the explanation when the native controls are unavailable.
   initDesktop() {
     const bridge = window.__noiseDesktop;
     const signal = this.life.signal;
+    this.bindStartup();
+    watchMacKeys(signal);
     const syncPages = () => {
-      const phone = !bridge && document.body.dataset.layout === 'phone';
-      this.link('desktop').hidden = phone;
-      this.link('install').hidden = !phone;
+      const phone = !bridge && !isMacApp() && isMobileDevice();
+      $('install-card').hidden = !phone;
+      for (const id of ['share-resolution', 'share-fps', 'share-codec', 'share-bitrate', 'share-audio']) {
+        $(id).closest('.row').hidden = !canShareScreen();
+      }
+      // The bar it adds has no room on a phone.
+      const noBar = document.body.dataset.layout === 'phone';
+      document.querySelector('[data-row="statusline"]').hidden = noBar;
+      document.querySelector('[data-row="share-details"]').hidden = !canShareScreen();
       document.querySelector('[data-row="desktop-notify"]').hidden = phone;
-      if (['desktop', 'install', 'keybinds'].includes(this.activePage) && !this.pageVisible(this.activePage) && $('settings-editor').open) {
-        this.page(this.activePage === 'keybinds' ? 'accessibility' : phone ? 'install' : 'desktop');
+      if (document.body.dataset.layout !== 'phone' && $('settings-editor').classList.contains('page-list')) this.page('profile');
+      if (this.activePage === 'keybinds' && !this.pageVisible('keybinds') && $('settings-editor').open) {
+        this.page('accessibility');
         this.link(this.activePage).focus();
       }
       if ($('settings-search').value) this.search();
@@ -2340,23 +2679,67 @@ export class Settings {
     window.addEventListener('noise:layout', syncPages, { signal });
     window.addEventListener('noise:keybinds', syncPages, { signal });
     syncPages();
+    if (isMacApp()) {
+      // The Mac publisher accepts only Auto, H.264 and HEVC. An older
+      // preference from another renderer stays intact until edited.
+      for (const option of document.querySelectorAll('[name="share-codec"]')) {
+        option.closest('label').hidden = option.disabled = !['auto', 'h264', 'h265'].includes(option.value);
+      }
+      $('sd-sa').textContent = 'Start with app audio for windows and games. Screens start without audio. You can change this before sharing.';
+    }
+    if (!nativeShares()) {
+      for (const option of document.querySelectorAll('[name="share-bitrate"]')) option.closest('label').hidden = Number(option.value) > 30;
+      $('sd-fps').textContent = 'Higher is smoother for games. In a browser, 4K goes up to 60 fps.';
+    }
     if (isMacApp() || isMacBrowser()) {
-      this.link('desktop').querySelector('.jl').textContent = 'Mac app';
-      $('set-t-desktop').firstChild.textContent = 'Mac app ';
-      $('set-t-desktop').nextElementSibling.textContent = isMacApp()
-        ? 'Closing the window keeps your call connected. Quit Noise to disconnect.'
-        : 'Checking for the Apple Silicon download…';
+      $('desktop-note').hidden = isMacApp();
+      if (!isMacApp()) $('desktop-note').textContent = 'Checking for the Apple Silicon download…';
       $('windows-controls').hidden = $('windows-explanation').hidden = $('windows-get').hidden = true;
       $('mac-controls').hidden = !isMacApp();
+      const mac = window.noiseMac;
+      const row = $('desktop-overlay-row');
+      row.hidden = true;
+      if (mac?.features?.includes('gameOverlay')) {
+        // Use the same row, help and search target on both desktops (W202).
+        const overlay = $('desktop-overlay');
+        let saved, revision = 0;
+        const show = corner => {
+          if (signal.aborted || !Array.from(overlay.options).some(o => o.value === corner)) return;
+          revision++;
+          overlay.value = saved = corner;
+          row.hidden = false;
+          this.media.setGameOverlay(corner !== 'off');
+          if ($('settings-search').value) this.search();
+        };
+        window.addEventListener('noise-mac', ({ detail }) => {
+          if (detail?.type === 'gameOverlay') show(detail.corner);
+        }, { signal });
+        overlay.addEventListener('change', async () => {
+          const start = revision;
+          overlay.disabled = true;
+          try {
+            const corner = await mac.request('gameOverlay', { corner: overlay.value });
+            if (revision === start) show(corner);
+          } catch {
+            if (signal.aborted) return;
+            overlay.value = saved;
+            this.toast('Couldn’t save your overlay position.', 'err');
+          } finally {
+            if (!signal.aborted) overlay.disabled = false;
+          }
+        }, { signal });
+        overlay.disabled = false;
+        mac.request('gameOverlay', {}).then(corner => { if (!revision) show(corner); }).catch(() => {});
+      }
+      $('mac-mute-settings').hidden = !isMacApp() || hasVoiceHotkeys();
       $('mac-mute-settings').addEventListener('click', () => {
         this.page('keybinds');
         $('binding-mute')?.focus();
       }, { signal });
       return;
     }
-    $('windows-controls').hidden = !bridge;
-    $('windows-explanation').hidden = !!bridge;
-    $('windows-get').hidden = !!bridge;
+    $('windows-controls').hidden = $('windows-options').hidden = $('windows-keys').hidden = !bridge;
+    $('windows-explanation').hidden = $('windows-get').hidden = !!bridge || !isWindowsBrowser() || isMobileDevice();
     if (!bridge) return;
     for (const input of document.querySelectorAll('[data-desktop-pref]')) {
       input.addEventListener('change', async () => {
@@ -2365,11 +2748,12 @@ export class Settings {
         input.disabled = true;
         try {
           await this.saveDesktopPrefs({ [key]: value });
-          if (!signal.aborted) this.toast(input.closest('label').textContent.trim() + (value ? ' on' : ' off'));
+          if (!signal.aborted && input.closest('#windows-keys')) this.keybinds?.draw();
+          if (!signal.aborted) this.note(input.closest('label').textContent.trim() + (value ? ' on' : ' off'));
         } catch (e) {
           if (signal.aborted) return;
           input.checked = !value;
-          this.toast('Could not save this desktop setting' + (e?.message ? ': ' + e.message : '.'), 'err');
+          this.toast('Couldn’t save this desktop setting' + (e?.message ? ': ' + e.message : '.'), 'err');
         } finally {
           input.disabled = false;
         }
@@ -2381,10 +2765,10 @@ export class Settings {
         overlay.disabled = true;
         try {
           await this.saveDesktopPrefs({ gameOverlay: overlay.value });
-          if (!signal.aborted) this.toast('Overlay: ' + overlay.selectedOptions[0].textContent);
+          if (!signal.aborted) this.note('Overlay: ' + overlay.selectedOptions[0].textContent);
         } catch {
           overlay.value = this.desktop?.gameOverlay || 'off';
-          if (!signal.aborted) this.toast('Could not save your overlay position.', 'err');
+          if (!signal.aborted) this.toast('Couldn’t save your overlay position.', 'err');
         } finally {
           overlay.disabled = false;
         }
@@ -2393,7 +2777,24 @@ export class Settings {
         if (typeof detail?.gameOverlay === 'string') this.applyDesktopState({ gameOverlay: detail.gameOverlay });
       }, { signal });
     }
-    $('desktop-ptt-key').addEventListener('click', () => this.captureDesktopPttKey(), { signal });
+    if (typeof bridge.resetSitePermissions === 'function') {
+      $('desktop-reset-row').hidden = false;
+      const button = $('desktop-permissions');
+      button.addEventListener('click', async () => {
+        if (button.disabled) return;
+        button.disabled = true;
+        $('desktop-reset-status').textContent = 'Resetting permissions…';
+        try {
+          const reset = await bridge.resetSitePermissions();
+          if (reset === false) throw Error();
+          if (!signal.aborted) $('desktop-reset-status').textContent = 'Permissions reset.';
+        } catch {
+          if (!signal.aborted) $('desktop-reset-status').textContent = 'Couldn’t reset permissions. Try again.';
+        } finally {
+          if (!signal.aborted) button.disabled = false;
+        }
+      }, { signal });
+    }
     $('desktop-check-updates').addEventListener('click', () => this.checkDesktopUpdates(), { signal });
     // Load the saved push-to-talk setup right away so the live call honours it.
     this.loadDesktopState().catch(() => {});
@@ -2406,6 +2807,7 @@ export class Settings {
     // Keep the flattened values only: a nested copy would win over newer
     // values the next time this.desktop is applied again.
     delete this.desktop.prefs;
+    this.readWindowsLogin?.(this.desktop);
     if (typeof window.__noiseDesktop?.reportGameOverlay === 'function' && typeof this.desktop.gameOverlay === 'string') {
       $('desktop-overlay-row').hidden = false;
       $('desktop-overlay').value = this.desktop.gameOverlay;
@@ -2417,13 +2819,17 @@ export class Settings {
     } catch {}
     $('watch-native-gpu').parentElement.hidden = typeof window.__noiseDesktop?.nativeWatchCodecs !== 'function';
     $('share-native-gpu').parentElement.hidden = this.desktop.nativeShareAvailable !== true;
+    $('share-hdr').parentElement.hidden = this.desktop.nativeShareAvailable !== true || this.desktop.streaming?.hdr !== true;
     const nativeStatus = $('share-native-status');
     const encoders = this.desktop.streaming?.codecs;
-    nativeStatus.hidden = this.desktop.nativeShareAvailable !== true;
-    nativeStatus.textContent = !hasStreamingBridge(window.__noiseDesktop, this.desktop)
+    // Keep availability in the accessible description. Only a problem needs a visible line.
+    const capture = hasStreamingBridge(window.__noiseDesktop, this.desktop);
+    nativeStatus.hidden = this.desktop.nativeShareAvailable !== true || !!(capture && encoders?.length);
+    nativeStatus.title = encoders?.map(c => c.toUpperCase()).join(', ') || '';
+    nativeStatus.textContent = !capture
       ? 'This Windows client needs an update for native capture.'
       : encoders?.length
-      ? 'Available at startup · ' + encoders.map(c => c.toUpperCase()).join(', ')
+      ? 'Hardware capture available'
       : 'No usable NVIDIA encoder detected at startup. Noise will use browser capture.';
     for (const input of document.querySelectorAll('[data-desktop-pref]')) {
       const value = this.desktop[input.dataset.desktopPref];
@@ -2431,13 +2837,11 @@ export class Settings {
     }
     this.syncDuck();
     this.paintPttKey();
-    const label = this.desktop.pttLabel || (this.desktop.pttVk ? 'Key ' + this.desktop.pttVk : 'Not set');
-    const keyButton = $('desktop-ptt-key');
-    if (!keyButton.dataset.capturing) keyButton.textContent = label;
     this.media?.setDesktopPtt?.(!!this.desktop.pttEnabled, this.desktop.pttLabel || '', this.desktop.pttVk);
   }
 
   async loadDesktopState() {
+    if (this.readLogin) return this.readLogin();
     const bridge = window.__noiseDesktop;
     if (!bridge?.getState) return;
     const revision = this.desktopRevision;
@@ -2447,7 +2851,7 @@ export class Settings {
 
   async saveDesktopPrefs(changes, active = () => true) {
     const bridge = window.__noiseDesktop;
-    if (!bridge?.setPrefs) throw Error('This version of Noise for Windows cannot change settings.');
+    if (!bridge?.setPrefs) throw Error('This version of Noise for Windows can’t change settings.');
     const write = async () => {
       if (this.life.signal.aborted || !active()) return;
       const result = await bridge.setPrefs(changes);
@@ -2462,30 +2866,25 @@ export class Settings {
 
   async captureDesktopPttKey(active = () => true) {
     const bridge = window.__noiseDesktop;
-    const keyButton = $('desktop-ptt-key');
-    if (!bridge?.capturePttKey || keyButton.dataset.capturing) return;
-    keyButton.dataset.capturing = 'true';
-    keyButton.classList.add('is-capturing');
-    keyButton.textContent = 'Press a key or mouse button…';
+    if (!bridge?.capturePttKey || this.capturingPtt) return;
+    this.capturingPtt = true;
     try {
       const picked = await bridge.capturePttKey();
       if (this.life.signal.aborted || !active()) return;
       const pttVk = picked?.pttVk ?? picked?.vk;
       const pttLabel = picked?.pttLabel ?? picked?.label;
-      delete keyButton.dataset.capturing;
       if (pttVk == null || !pttLabel) {
         this.applyDesktopState(this.desktop || {});
         return;
       }
       await this.saveDesktopPrefs({ pttVk, pttLabel }, active);
       if (!active()) return;
-      this.toast('Push-to-Talk key set to ' + pttLabel + '.');
+      this.toast('Push-to-talk key set to ' + pttLabel + '.');
     } catch (e) {
       if (e?.message === 'Cancelled') return 'cancelled';
-      if (active() && !this.life.signal.aborted) this.toast('Could not set the Push-to-Talk key' + (e?.message ? ': ' + e.message : '.'), 'err');
+      if (active() && !this.life.signal.aborted) this.toast('Couldn’t set the push-to-talk key' + (e?.message ? ': ' + e.message : '.'), 'err');
     } finally {
-      delete keyButton.dataset.capturing;
-      keyButton.classList.remove('is-capturing');
+      this.capturingPtt = false;
       if (!this.life.signal.aborted) this.applyDesktopState(this.desktop || {});
     }
   }
@@ -2505,7 +2904,7 @@ export class Settings {
       const url = info.url ?? info.downloadUrl ?? info.download_url ?? '';
       const available = info.updateAvailable ?? info.update_available ?? info.available ?? (!!latest && !!current && latest !== current);
       if (info.error) {
-        status.replaceChildren(document.createTextNode('Could not check for updates: ' + info.error));
+        status.replaceChildren(document.createTextNode('Couldn’t check for updates: ' + info.error));
       } else if (available) {
         status.replaceChildren(document.createTextNode('Noise ' + (latest || 'update') + ' is available' + (current ? ' (you have ' + current + ')' : '') + '. '));
         // Only the native check knows which releases Setup can verify.
@@ -2517,19 +2916,11 @@ export class Settings {
           ? info.host?.url === href && location.origin === info.host.origin && location.pathname.startsWith('/download/')
             && (location.protocol === 'https:' || /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(location.hostname))
           : href === 'https://github.com/jmpijll/noise/releases' || href.startsWith('https://github.com/jmpijll/noise/releases/'));
-        if (latest && info.source === 'github' && info.canInstall === true && bridge.prepareUpdate && bridge.installUpdate && this.updateWindows) {
-          const progress = document.createElement('span');
-          const install = document.createElement('button');
-          install.type = 'button';
-          install.className = 'chrome-btn is-active';
-          install.textContent = 'Update Windows app';
-          install.onclick = async () => {
-            control.disabled = install.disabled = true;
-            try { await this.updateWindows(latest, progress, info); }
-            finally { control.disabled = install.disabled = false; }
-          };
-          status.append(install, document.createTextNode(' '), progress);
-        } else if (manual && bridge.openExternal) {
+        if (bridge.prepareUpdate && bridge.installUpdate && this.showWindowsUpdate?.(info)) {
+          status.textContent = current ? 'Noise ' + current : 'Not checked yet';
+          return;
+        }
+        if (manual && bridge.openExternal) {
           const link = document.createElement('a');
           link.href = href;
           link.textContent = fromHost ? 'Download from this server' : 'Open GitHub releases';
@@ -2541,7 +2932,7 @@ export class Settings {
               await bridge.openExternal(href);
               progress.textContent = ' Opened in your browser.';
             } catch (error) {
-              progress.textContent = ' ' + (error?.message || 'Could not open the download. Try again.');
+              progress.textContent = ' ' + (error?.message || 'Couldn’t open the download. Try again.');
             }
           });
           status.append(link, progress);
@@ -2551,7 +2942,7 @@ export class Settings {
       }
       if (!info.error && info.note) status.append(document.createTextNode(' ' + info.note));
     } catch (e) {
-      if (!this.life.signal.aborted) status.replaceChildren(document.createTextNode('Could not check for updates' + (e?.message ? ': ' + e.message : '.')));
+      if (!this.life.signal.aborted) status.replaceChildren(document.createTextNode('Couldn’t check for updates' + (e?.message ? ': ' + e.message : '.')));
     } finally {
       control.disabled = false;
     }
@@ -2570,7 +2961,7 @@ export class Settings {
   renderEmojiManager() {
     return this.renderExpressions({
       list: 'emoji-manager-list', form: 'emoji-upload-form', add: 'add emoji', op: 'list_emojis', key: 'emojis',
-      empty: 'No custom emojis yet.', what: 'emojis', cache: true,
+      empty: 'No custom emoji yet.', what: 'custom emoji', cache: true,
       label: (em) => ':' + em.name + ':', remove: (em) => ({ op: 'delete_emoji', emoji_id: em.emoji_id }),
       receipt: 'emoji-delete-status', redraw: () => this.renderEmojiManager(),
     });
@@ -2578,8 +2969,8 @@ export class Settings {
 
   renderSoundboardManager() {
     return this.renderExpressions({
-      list: 'soundboard-manager-list', form: 'soundboard-upload-form', add: 'upload clips', op: 'list_soundboard', key: 'clips',
-      empty: 'No soundboard clips yet. Upload one above!', what: 'soundboard', cache: false,
+      blocked: clipUploadBlock(), list: 'soundboard-manager-list', form: 'soundboard-upload-form', add: 'upload clips', op: 'list_soundboard', key: 'clips',
+      empty: 'No soundboard clips yet.', what: 'soundboard', cache: false,
       label: (clip) => `${clip.emoji || '🔊'} ${clip.name} · ${formatDuration(clip.duration_ms)}`,
       own: (clip) => clip.uploaded_by === this.me.member_id,
       remove: (clip) => ({ op: 'delete_soundboard_clip', clip_id: clip.clip_id }),
@@ -2595,7 +2986,8 @@ export class Settings {
     const list = $(k.list);
     if (!list) return;
     const isMod = this.can('manage_expressions');
-    this.uploadGate(k.form, this.can('create_expressions'), 'You need the Add emoji & sounds permission to ' + k.add + '.');
+    const may = this.can('create_expressions');
+    this.uploadGate(k.form, may && !k.blocked, may ? k.blocked : 'You need the Add emoji & sounds permission to ' + k.add + '.');
     const request = {};
     if (k.cache) this.emojiListRequest = request;
     const stale = () => this.life.signal.aborted || (k.cache && this.emojiListRequest !== request);
@@ -2646,7 +3038,7 @@ export class Settings {
         if (stale()) return;
         if (this.failure(e).kind === 'permission') this.emojiCards = null;
       }
-      list.textContent = 'Could not refresh ' + k.what + ': ' + e.message;
+      list.textContent = 'Couldn’t refresh ' + k.what + ': ' + e.message;
       throw e;
     }
   }
@@ -2660,6 +3052,7 @@ export class Settings {
     this.keybinds?.cancelCapture();
     this.keybinds?.stop();
     this.closeHealth();
+    this.pendingSearch?.abort();
     this.life.abort();
     this.pictures.clear();
     if ($('settings-editor').open) $('settings-editor').close();

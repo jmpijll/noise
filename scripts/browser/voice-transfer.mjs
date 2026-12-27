@@ -138,7 +138,7 @@ try {
     await waitFor(a, 'sound controls', "document.querySelector('#cue-memberJoin').offsetWidth");
     assert.equal(await a.evaluate("document.querySelector('#cue-press').checked"),false);
     await a.evaluate("const menu=document.querySelector('#entrance-sound');menu.selectedIndex=1;menu.dispatchEvent(new Event('change'));void 0");
-    assert.ok(await a.evaluate("[...document.querySelectorAll('.cue-list input, #prefs-sounds, #cue-volume, #entrance-sound')].every(e=>e.getAttribute('aria-describedby')?.includes('scope-notif'))"));
+    assert.ok(await a.evaluate("[...document.querySelectorAll('#voice-cues input, #interaction-cues input, #prefs-sounds, #cue-volume, #entrance-sound')].every(e=>e.getAttribute('aria-describedby')?.includes('scope-notif'))"));
     await click(a,'#cue-memberJoin');
     await click(a,'#voice-cues button');
     await waitFor(a, 'preview even when disabled', 'tones.includes(659.25)');
@@ -148,10 +148,8 @@ try {
       await a.evaluate("window.dispatchEvent(new Event('noise:refresh')); void 0");
     };
     for (const kind of ['mic','listen','muted','race','deafened']) {
+      await a.evaluate(`localStorage.setItem('noise.voice.join.v1', ${JSON.stringify(kind === 'listen' ? 'listen' : 'mic')})`);
       await click(a, joinButton);
-      await waitFor(a, 'join options', '!!' + q('.join-options'));
-      await click(a, '.join-options [data-option="'+(kind==='listen'?2:1)+'"]');
-      await click(a,'.join-actions button:last-child');
       const mode = kind === 'listen' ? 'Listening' : 'Voice connected';
       await owner(a,b,mode);
       if (kind === 'muted') await click(a,'[data-action=mute-mic]');
@@ -212,19 +210,29 @@ try {
   const mics = () => Promise.all(pages.map(p => p.evaluate('mics')));
   for (const listen of [false,true]) {
     const mode = listen ? 'Listening' : 'Voice connected';
-    await click(b, joinButton);
-    await waitFor(b, 'join options', '!!' + q('.join-options'));
-    const hints = "Array.from(document.querySelectorAll('.join-options kbd, .join-actions kbd')).filter(k=>k.offsetWidth).length";
-    assert.equal(await b.evaluate(hints), 0);
-    await b.evaluate("document.body.dataset.shortcutHints='on'");
-    // V05 moved Check devices out of the mutually exclusive join modes.
-    assert.deepEqual(await b.evaluate("Array.from(document.querySelectorAll('.join-options kbd, .join-actions kbd')).filter(k=>k.offsetWidth).map(k=>k.textContent)"), ['1','2','Esc','Enter']);
-    await b.evaluate("document.body.dataset.shortcutHints='off'");
-    assert.equal(await b.evaluate(hints), 0);
-    if (listen) await click(b, '.join-options [data-option="2"]');
-    await click(b, '.join-actions button:last-child');
+    if (!listen) {
+      await click(b, joinButton);
+      await waitFor(b, 'first-time join card', '!!' + q('.join-prompt.join-first'));
+      await click(b, '.join-prompt [data-action=confirm-voice]');
+    } else {
+      await b.evaluate("localStorage.setItem('noise.voice.join.v1', 'listen')");
+      await click(b, joinButton);
+    }
     await owner(b,a,mode);
-    if (listen) await a.evaluate("window.dispatchEvent(new Event('online')); void 0");
+    if (listen) {
+      await a.evaluate("window.dispatchEvent(new Event('online')); void 0");
+      // A Join while the call is still held elsewhere was never in the room.
+      // Clear what the earlier hand-over, a real leave, still shows.
+      await a.evaluate(`document.querySelectorAll('#channel-description, #room-media > :is(.media-notice,.voice-announcer)').forEach(x => { x.textContent = ''; });
+        window.said = []; new MutationObserver(() => said.push(...[...document.querySelectorAll('.media-notice,.voice-announcer')].map(x => x.textContent)))
+        .observe(document.body, { subtree:true, childList:true, characterData:true });
+        localStorage.setItem('noise.voice.join.v1', 'listen'); void 0`);
+      await click(a, joinButton);
+      await waitFor(a, 'refused join', `${q('#channel-description')}.textContent === 'Voice is on another device.'`);
+      await owner(b,a,mode);
+      assert.equal(await a.evaluate('said.some(x => x.startsWith("Left"))'), false, 'a refused join says Left Lounge');
+      console.log('PASS a join refused by another device does not say Left');
+    }
     if (!listen) {
       const count = await mics();
       await b.evaluate("micContext.suspend().then(() => { document.dispatchEvent(new Event('visibilitychange')); })");

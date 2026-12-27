@@ -6,6 +6,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     struct State: Equatable {
         var call = HostCallState.idle
         var share: HostShareState?
+        var servers: [MenuServerItem] = []
+        var unread: Bool { servers.contains { $0.hasUnread || $0.unreadCount > 0 } }
+        var count: Int { servers.reduce(0) { $0 + $1.unreadCount } }
         /// Changes with the server or its document: older menu items do nothing.
         var owner = ""
     }
@@ -15,6 +18,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let menu = NSMenu()
     private var state = State()
     private var badge: MenuBadge?
+    private var unread = false
     private var drawn: [MenuEntry] = []
     private var drawnOwner = ""
     private var isOpen = false
@@ -32,17 +36,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     func update(_ next: State) {
         state = next
-        if badge != next.call.badge {
+        if badge != next.call.badge || unread != next.unread {
             badge = next.call.badge
-            item.button?.image = MenuIcon.image(next.call.badge)
+            unread = next.unread
+            item.button?.image = MenuIcon.image(next.call.badge, unread: unread)
         }
         let words = next.call.connected ? "Noise, \(next.call.place), \(next.call.words)" : "Noise"
-        let label = words + (next.share.map { $0.paused ? ", sharing paused" : ", sharing" } ?? "")
+        let activity = next.count > 0 ? ", \(next.count) unread" : unread ? ", unread" : ""
+        let label = words + activity + (next.share.map { $0.paused ? ", sharing paused" : ", sharing" } ?? "")
         if item.button?.toolTip != label {
             item.button?.toolTip = label
             item.button?.setAccessibilityLabel(label)
         }
-        if isOpen { rebuild() }
+        if isOpen { updateFirstLine() }
         if notice.isShown {
             if next.call.connected { showNotice() } else { notice.close() }
         }
@@ -50,20 +56,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     func owns(_ menu: NSMenu) -> Bool { menu === self.menu }
 
-    func menuNeedsUpdate(_ menu: NSMenu) { if menu === self.menu { rebuild() } }
+    /// Called before each opening, so changes made while it was open show next time.
+    func menuNeedsUpdate(_ menu: NSMenu) { if menu === self.menu, !isOpen { rebuild() } }
     func menuWillOpen(_ menu: NSMenu) { if menu === self.menu { isOpen = true } }
     func menuDidClose(_ menu: NSMenu) { if menu === self.menu { isOpen = false } }
 
+    private var entries: [MenuEntry] { MenuModel.entries(call: state.call, share: state.share, servers: state.servers) }
+
+    /// Rebuilding an open menu would close its submenu and move the highlight.
+    private func updateFirstLine() {
+        guard state.owner == drawnOwner, let first = menu.items.first,
+              let title = MenuModel.openLabel(drawn: drawn, next: entries) else { return }
+        first.title = title
+        drawn[0] = .label(title)
+    }
+
     private func rebuild() {
-        let entries = MenuModel.entries(call: state.call, share: state.share)
+        let entries = entries
         guard entries != drawn || state.owner != drawnOwner || menu.items.isEmpty else { return }
-        // Speech only changes the first line. Keep the highlighted item.
-        if state.owner == drawnOwner, entries.dropFirst() == drawn.dropFirst(), case .label(let title)? = entries.first,
-           let first = menu.items.first {
-            first.title = title
-        } else {
-            fill(menu, entries)
-        }
+        fill(menu, entries)
         drawn = entries
         drawnOwner = state.owner
     }

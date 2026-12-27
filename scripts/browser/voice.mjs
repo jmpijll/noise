@@ -73,7 +73,8 @@ const FIXTURE_ONLY = {
 };
 const results = [];
 async function check(id, title, size, fn) {
-  if (only && !only.includes(id)) return;
+  // Page errors are checked in every part of a split run.
+  if (only && !only.includes(id) && !id.endsWith('no-page-errors')) return;
   const label = id + ' @' + size + ' ' + title;
   if (realHost && FIXTURE_ONLY[id]) {
     results.push({ id, size, ok: true, skipped: true });
@@ -95,8 +96,8 @@ const h = await startDevUi({ port: 0, seed: 'demo', voice: true, sessionFile: fa
   ...(realHost ? { preview: 'host' } : { fixture: 'voice' }) });
 const room = h.channels.lounge, squad = h.channels.squad, general = h.channels.general;
 const roomBtn = (id) => '#voice-room-' + id + ' .voice-channel';
-const confirm = '.join-actions button:last-child';
-const option = (n) => '.join-options > :nth-child(' + n + ')';
+const confirm = '.join-prompt [data-action=confirm-voice]';
+const option = (n) => n === 2 ? '.join-prompt [data-action=listen-only]' : '.join-prompt [data-action=confirm-voice]';
 const listening = "document.querySelector('#voice-dock')?.textContent.includes('Listening only')";
 const connected = "document.querySelector('#voice-dock')?.textContent.includes('Voice connected')";
 const stream = '.media-tile video';
@@ -182,6 +183,7 @@ async function fresh(b, scene = null) {
 // contents (no box of its own): then its parts are what is on screen.
 const stageShown = "(s => !!s && (s.checkVisibility() || [...s.querySelectorAll('*')].some(e => e.checkVisibility())))(document.querySelector('.voice-stage'))";
 async function openRoom(b, id = room) {
+  await b.evaluate("localStorage.removeItem('noise.voice.join.v1')");
   await click(b, roomBtn(id));
   await until(b, stageShown);
 }
@@ -189,19 +191,30 @@ async function joinWith(b, n) {
   await openRoom(b);
   await until(b, q('.join-prompt'));
   await click(b, option(n));
-  await click(b, confirm);
 }
 async function leave(b) {
   if (await b.evaluate("!!document.querySelector('.dock-leave')")) await b.evaluate(q('.dock-leave') + '.click()');
 }
+// Show connection stats (Settings) is off by default; the checks of the bar
+// itself switch it on, and off again for the checks after them.
+const statsBar = (b, on) => b.evaluate(`(() => { const s = document.querySelector('#statusline-on'); if (s.checked !== ${on}) s.click(); })()`);
 async function watchMara(b) {
   await openRoom(b);
   await click(b, '.voice-participant[data-member-id="' + h.members.mara.member_id + '"] .tile-watch');
   await until(b, q(stream) + '?.videoWidth > 0');
 }
-const theoLive = "[...document.querySelectorAll('[data-action=share-screen]')].some(c => c.getAttribute('aria-label') === 'Stop sharing')";
+// From a call in another room: a press on Lounge would move the call there
+// (W238), so show it from the room's menu without joining, then Watch.
+async function watchMaraFromElsewhere(b) {
+  await b.evaluate(q(roomBtn(room)) + ".dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 200 }))");
+  await click(b, '#notify-menu [data-key=show]');
+  await click(b, '.voice-participant[data-member-id="' + h.members.mara.member_id + '"] .tile-watch');
+  await until(b, q(stream) + '?.videoWidth > 0');
+  await until(b, "!!document.querySelector('.call-dock.cross-call .dock-call')");
+}
+const theoLive = "[...document.querySelectorAll('[data-action=share-screen]')].some(c => c.getAttribute('aria-label') === 'Sharing')";
 async function stopTheo() {
-  if (await theoBot.evaluate(theoLive)) await theoBot.evaluate("document.querySelector('#voice-room-" + room + " [data-action=share-screen]')?.click()");
+  if (await theoBot.evaluate(theoLive)) await theoBot.evaluate("document.querySelector('#voice-room-" + room + " [data-action=share-screen]')?.click();document.querySelector('.sharing-menu:popover-open .danger')?.click()");
 }
 async function startTheo() {
   if (await theoBot.evaluate(theoLive)) return;
@@ -215,10 +228,12 @@ const ref = { width: 520, bg: 'rgb(18, 18, 20)', radius: '12px' };
 async function desktop(b) {
   const [W] = b.size;
   // ----- Join prompt (blocker 1; E7, E9, E10, E11, B5, B7) -----
-  await check('V08-settings', 'Voice & audio separates joining from playback and exposes Advanced as one disclosure', W, async () => {
+  await check('W240-settings', 'Voice & video pairs devices and volumes, with one counted Advanced row', W, async () => {
     await fresh(b);
     await click(b, '#open-settings');
     await click(b, '[data-page=media]');
+    assert.ok(await b.evaluate("document.querySelector('#prefs-more').hidden && !document.querySelector('#prefs-meter').checkVisibility() && !document.querySelector('#join-mode')"));
+    await click(b, '#more-voice');
     await until(b, q('#prefs-meter') + '?.checkVisibility()');
     await b.evaluate("Promise.all(document.querySelector('#settings-editor').getAnimations({subtree:true}).filter(a=>a.effect.getTiming().iterations !== Infinity).map(a=>a.finished.catch(()=>{}))).then(()=>true)");
     const state = await b.evaluate(`(() => {
@@ -228,25 +243,20 @@ async function desktop(b) {
       return {
         cards: [...document.querySelectorAll('[data-settings=media] .card:not([hidden])')].map(e=>e.id),
         playback: [...document.querySelectorAll('#prefs-playback .row')].map(e=>e.dataset.row),
-        join: [...document.querySelectorAll('#join-mode input')].filter(e => e.checkVisibility()).map(e=>e.value),
         collapsed: $('#prefs-more').hidden, count: $('#advanced-count').textContent,
-        advanced: document.querySelectorAll('#prefs-more .row:not([hidden])').length,
+        advanced: document.querySelectorAll('#prefs-more [data-row]:not([hidden]), #prefs-more [data-setting]:not([hidden])').length,
         target: rect('#more-voice').height,
-        heading: rect('#sr-jm').top, firstRadio:rect('#join-mode label span').top,
-        stacked: rect('#sr-jm').right > rect('#join-mode').left,
         mic: rect('#prefs-microphone .sel').width, out:rect('#output-field .sel').width,
         tests: [rect('#settings-mic-test-btn button').width,rect('#play-test-sound').width],
         threshold: center('.ml-thr') - center('#prefs-meter .gate'), level: center('.ml-you') - center('#prefs-meter')
       };
     })()`);
-    assert.deepEqual(state.cards,['prefs-microphone','prefs-playback','prefs-joining','prefs-advanced']);
-    assert.deepEqual(state.playback,['out','voicevol','quality']);
-    assert.deepEqual(state.join,['mic','listen','setup']);
-    assert.ok(state.stacked ? state.heading < state.firstRadio : Math.abs(state.heading-state.firstRadio) <= .5, JSON.stringify(state));
-    assert.ok(state.collapsed && state.target >= 44 && state.count === state.advanced + ' settings', JSON.stringify(state));
+    assert.deepEqual(state.cards,['prefs-microphone','prefs-playback','prefs-advanced']);
+    assert.deepEqual(state.playback,['voicevol','gamevol']);
+    assert.deepEqual(await b.evaluate("[...document.querySelectorAll('#prefs-microphone [data-row]')].map(e=>e.dataset.row)"), ['mic','out','mode','ns']);
+    assert.ok(!state.collapsed && state.target >= 44 && state.count === state.advanced + ' settings', JSON.stringify(state));
     assert.ok(Math.abs(state.mic - state.out) <= .5 && Math.abs(state.tests[0]-state.tests[1]) <= .5, JSON.stringify(state));
     assert.ok(Math.abs(state.threshold) <= .5 && Math.abs(state.level) <= .5, JSON.stringify(state));
-    await click(b, '#more-voice');
     assert.ok(await b.evaluate(q('#prefs-gain') + '.checkVisibility()'));
     await b.send('Emulation.setTouchEmulationEnabled', {enabled:true, maxTouchPoints:5});
     try {
@@ -254,10 +264,14 @@ async function desktop(b) {
       const tracks = await b.evaluate(`[...document.querySelectorAll('[data-settings=media] .range-field')].map(e=>{
         const label=e.closest('.row').querySelector('b').getBoundingClientRect();
         const field=e.getBoundingClientRect(), track=e.querySelector('input').getBoundingClientRect();
-        return [field.width,track.height,field.left-label.right,field.right,e.querySelector('output').getBoundingClientRect().right];
+        const mic=document.querySelector('[data-row=mic] .ctl').getBoundingClientRect();
+        const aligned = field.left > label.right || (field.top >= label.bottom && Math.abs(field.left-label.left) <= .5);
+        const expected = e.closest('#prefs-playback') ? mic.width : 240;
+        return [field.width,track.height,aligned,field.right,e.querySelector('output').getBoundingClientRect().right,expected];
       })`);
-      assert.equal(tracks.length,3);
-      assert.ok(tracks.every(([width,height,gap,right,output])=>width===240 && height>=44 && gap>0 && Math.abs(right-output)<=.5),JSON.stringify(tracks));
+      assert.equal(tracks.length,4);
+      assert.ok(tracks.every(([width,height,aligned,right,output,expected])=>
+        Math.abs(width-expected)<=.5 && width>=240 && height>=44 && aligned && Math.abs(right-output)<=.5),JSON.stringify(tracks));
     } finally { await b.send('Emulation.setTouchEmulationEnabled', {enabled:false}); }
     await key(b, 'Escape');
   });
@@ -286,57 +300,41 @@ async function desktop(b) {
     })`);
     assert.deepEqual(state, {calls:['Undeafen first to turn on your mic.', 'capture', 'stop', 'Muted by a moderator. Mic stays off.', 'Muted by a moderator. Mic stays off.'], listening:true, muted:true});
   });
-  await check('V03-room-memory', 'a replacement or removal requires confirmation, and Undo preserves the pending override', W, async () => {
+  await check('W238-first-time-and-saved', 'first join per device asks once; later joins use the saved choice and legacy saved choices skip the card', W, async () => {
     await fresh(b);
     const result = await b.evaluate(`import('/client/room-media.mjs').then(({RoomMedia}) => {
       const rm = Object.create(RoomMedia.prototype);
-      const key = 'noise.test.voice.preference';
-      const history = [];
-      rm.choiceKey = () => key;
+      const roomKey = 'noise.test.voice.preference';
+      const calls = [];
+      rm.choiceKey = () => roomKey;
       rm.rooms = new Map([[1, {name:'Lounge'}]]);
       rm.stage = rm.joinArea = document.createElement('div');
-      rm.beginCall = (_,mode) => { history.push([mode,localStorage.getItem(key)]); return Promise.resolve(true); };
-      const get = selector => rm.joinArea.querySelector(selector);
-      const choose = () => get('[data-option="2"]').click();
-      const forget = () => get('[data-action=forget-voice]').click();
-      localStorage.setItem(key,'mic');
+      rm.viewerBar = { hidden: true };
+      rm.beginCall = (_, mode) => { calls.push(mode); return Promise.resolve(true); };
+      rm.showJoin = (ch) => { calls.push('card:' + ch); return { promise: Promise.resolve(false) }; };
+      const reset = () => {
+        rm.sessionJoinChoice = null;
+        localStorage.removeItem('noise.voice.join.v1');
+        localStorage.removeItem('noise.web.media.v1');
+        localStorage.removeItem(roomKey);
+      };
       try {
-        rm.showJoin(1);
-        choose();
-        const saved = get('[data-option="1"] .tag').textContent;
-        rm.prompt.confirm.click();
-        rm.showJoin(1);
-        choose();
-        get('.remember input').click();
-        forget();
-        const pending = get('.remember').textContent;
-        forget();
-        rm.prompt.confirm.click();
-        rm.showJoin(1);
-        forget();
-        rm.dismissJoin();
-        const cancelled = localStorage.getItem(key);
-        rm.showJoin(1);
-        forget();
-        rm.prompt.confirm.click();
-        return {saved, pending, cancelled, history};
-      } finally { localStorage.removeItem(key); }
+        reset();
+        rm.joinExplicit(1); // fresh device -> card
+        localStorage.setItem(roomKey, 'listen');
+        rm.joinExplicit(1); // legacy per-room choice -> listen, no card
+        reset();
+        localStorage.setItem('noise.web.media.v1', JSON.stringify({ joinMode: 'mic' }));
+        rm.joinExplicit(1); // stored default mic is not a choice -> card
+        reset();
+        rm.rememberJoinChoice('listen');
+        rm.joinExplicit(1); // saved device choice -> listen
+        rm.joinExplicit(1, 'mic'); // right-click Join with mic updates last choice
+        rm.joinExplicit(1); // later join uses last choice (mic)
+        return { calls, saved: localStorage.getItem('noise.voice.join.v1') };
+      } finally { reset(); }
     })`);
-    assert.deepEqual(result, {saved:'Saved for this room on this device', pending:'Forget when I join', cancelled:'listen',
-      history:[['listen','mic'], ['listen','listen'], ['listen',null]]});
-  });
-  await check('V04-explicit-join', 'room memory and general mode require consent before opening an unsaved mic', W, async () => {
-    await fresh(b);
-    const results = await b.evaluate(`import('/client/room-media.mjs').then(({RoomMedia}) => {
-      const rm = Object.create(RoomMedia.prototype);
-      rm.join = (channel, mode) => mode;
-      return ['mic','listen','setup'].flatMap(joinMode => [null,'mic','listen'].map(saved => {
-        rm.savedJoinChoice = () => saved;
-        rm.preferences = {joinMode};
-        return rm.joinExplicit(1);
-      }));
-    })`);
-    assert.deepEqual(results, ['setup','mic','listen','listen','setup','listen','setup','setup','listen']);
+    assert.deepEqual(result, { calls: ['card:1', 'listen', 'card:1', 'listen', 'mic', 'mic'], saved: 'mic' });
   });
   await check('V21-listener', 'the listener action waits for the mic, rejects repeats and respects a prior self-mute until success', W, async () => {
     await fresh(b);
@@ -378,17 +376,11 @@ async function desktop(b) {
     assert.equal(await b.evaluate('captures'), 2);
     await leave(b);
   });
-  await check('R1-enter-option', 'Enter on the focused Listen only option selects it; only confirm joins, with no capture', W, async () => {
+  await check('R1-enter-option', 'Enter on focused Listen only joins listen-only with no capture', W, async () => {
     await fresh(b);
     await openRoom(b);
-    await until(b, q('.join-prompt'));
-    await focus(b, confirm);
+    await until(b, q('.join-prompt.join-first'));
     await focus(b, option(2));
-    await key(b, 'Enter');
-    await sleep(300);
-    assert.equal(await b.evaluate('captures'), 0, 'no capture before confirming');
-    assert.ok(await b.evaluate(q('.join-prompt')), 'the prompt stays open');
-    assert.match((await active(b)).text, /^Listen only/, 'focus on the confirm button, now Listen only');
     await key(b, 'Enter');
     await until(b, listening);
     assert.equal(await b.evaluate('captures'), 0, 'listen only never opens the mic');
@@ -397,8 +389,7 @@ async function desktop(b) {
   await check('R1-enter-test', 'Check devices opens the tester directly without joining or starting capture', W, async () => {
     await fresh(b);
     await openRoom(b);
-    await until(b, q('.join-prompt'));
-    assert.equal(await b.evaluate("document.querySelectorAll('.join-options [role=radio]').length"), 2);
+    await until(b, q('.join-prompt.join-first'));
     await focus(b, '[data-action=check-devices]');
     await key(b, 'Enter');
     await sleep(300);
@@ -409,59 +400,30 @@ async function desktop(b) {
     const back = await active(b);
     assert.ok(back.action && back.action === await b.evaluate(q(confirm) + '.dataset.action'), 'focus back on the join button: ' + JSON.stringify(back));
   });
-  await check('E7-radiogroup', 'the options are a radio group: arrows move the choice, digits pick it', W, async () => {
-    await fresh(b);
-    await openRoom(b);
-    await until(b, q('.join-options[role=radiogroup] [role=radio][aria-checked=true]'), 3000);
-    await focus(b, '.join-options [role=radio][aria-checked=true]');
-    const first = await b.evaluate(q('.join-options [aria-checked=true]') + '.dataset.option');
-    await key(b, 'ArrowDown');
-    const next = await active(b);
-    assert.equal(next.role, 'radio');
-    assert.equal(Number(next.option), Number(first) % 2 + 1);
-    assert.equal(await b.evaluate(q('.join-options [aria-checked=true]') + '.dataset.option'), next.option);
-    await key(b, '1');
-    assert.equal(await b.evaluate(q('.join-options [aria-checked=true]') + '.dataset.option'), '1');
-  });
-  await check('E8-input-name', 'option 1 names the saved microphone that will open, and how it transmits', W, async () => {
-    // A first capture lets the browser share device names.
-    await fresh(b);
-    await joinWith(b, 1);
-    await until(b, connected);
-    await leave(b);
-    // Save a specific, non-default input, as Voice settings does.
-    const saved = await b.evaluate(`navigator.mediaDevices.enumerateDevices().then(d => { const i = d.filter(x => x.kind === 'audioinput' && x.deviceId !== 'default' && x.deviceId !== 'communications' && x.label).at(-1); const k = 'noise.web.media.v1'; const p = JSON.parse(localStorage.getItem(k) || '{}'); p.inputId = i.deviceId; localStorage.setItem(k, JSON.stringify(p)); return i.label; })`);
-    await fresh(b);
-    await openRoom(b);
-    await until(b, q('.join-prompt'));
-    await until(b, q(option(1)) + '.textContent.includes(' + JSON.stringify(saved) + ')', 3000).catch(() => {});
-    const text = await b.evaluate(q(option(1)) + '.textContent');
-    assert.ok(text.includes('Your mic opens: ' + saved + ' · voice activity'), JSON.stringify([saved, text]));
-    await b.evaluate("localStorage.removeItem('noise.web.media.v1')");
-  });
   // ----- Preview (blocker 2, 12; E4, E5, E13, B2, B3) -----
-  await check('E4-preview-geometry', 'preview tiles and prompt match the mockup (236 × 133, 520 px, colours)', W, async () => {
+  await check('E4-preview-geometry', 'preview tiles and first-time card match the design (236 × 133, 320 px, colours)', W, async () => {
     await fresh(b, 'join');
     await openRoom(b);
-    await until(b, q('.join-prompt'));
+    await until(b, q('.join-prompt.join-first'));
     const shape = await b.evaluate(`(() => {
       const p = document.querySelector('.join-prompt'), t = document.querySelector('.voice-participant'), s = getComputedStyle(p);
       return { width: p.getBoundingClientRect().width, tw: t.getBoundingClientRect().width, th: t.getBoundingClientRect().height, bg: s.backgroundColor, radius: s.borderRadius };
     })()`);
     assert.equal(shape.bg, ref.bg); assert.equal(shape.radius, ref.radius);
-    if (W === 1440) { assert.equal(Math.round(shape.width), Math.round(ref.width)); assert.equal(Math.round(shape.tw), 236); assert.equal(Math.round(shape.th), 133); }
+    if (W === 1440) { assert.equal(Math.round(shape.width), 320); assert.equal(Math.round(shape.tw), 236); assert.equal(Math.round(shape.th), 133); }
   });
-  await check('B1-entry-in-view', 'entering Lounge from the sidebar: heading, every tile, the live Watch and the prompt are in view at once; focus on Join without scrolling', W, async () => {
+  await check('B1-entry-in-view', 'entering Lounge from the sidebar on a fresh device: heading, every tile, Watch and the first-time card are in view at once; focus on Join with mic without scrolling', W, async () => {
     await fresh(b);
+    await b.evaluate("localStorage.removeItem('noise.voice.join.v1')");
     await tap(b, roomBtn(room));
-    await until(b, q('.join-prompt'));
+    await until(b, q('.join-prompt.join-first'));
     await until(b, "document.querySelectorAll('.voice-stage .voice-participant').length === 3 && !!document.querySelector('.voice-stage .tile-watch')", 15000);
     await sleep(400);
     const g = await b.evaluate(`(() => {
       const st = document.querySelector('.voice-stage'), box = st.getBoundingClientRect();
       const inside = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1 && r.left >= box.left - 1 && r.right <= box.right + 1; };
       return { scroll: st.scrollTop, heading: inside(document.querySelector('.preview-heading')), tiles: [...st.querySelectorAll('.voice-participant')].map(inside),
-        watch: inside(st.querySelector('.tile-watch')), confirm: inside(document.querySelector('.join-actions button:last-child')), focus: document.activeElement === document.querySelector('.join-actions button:last-child') };
+        watch: inside(st.querySelector('.tile-watch')), confirm: inside(document.querySelector('.join-prompt [data-action=confirm-voice]')), focus: document.activeElement === document.querySelector('.join-prompt [data-action=confirm-voice]') };
     })()`);
     assert.deepEqual(g, { scroll: 0, heading: true, tiles: [true, true, true], watch: true, confirm: true, focus: true }, JSON.stringify(g));
     // The live card's Watch is usable where it is drawn.
@@ -598,15 +560,26 @@ async function desktop(b) {
     await leave(b);
   });
   // ----- Controls (blocker 6; E31, E32, E36, B23, B25) -----
-  await check('R6-deafen-mirrors', 'deafen from the dock: every mute control says so, is pressed and waits', W, async () => {
+  await check('R6-deafen-mirrors', 'deafen from the dock: every mute control says so and is pressed; one press on any clears both (O4)', W, async () => {
     await fresh(b);
     await joinWith(b, 1);
     await until(b, connected);
     await click(b, '.dockbar .split:nth-child(2) > button:first-child, .dockbar .device-split:nth-of-type(2) > button:first-child');
     await sleep(200);
-    const s = await b.evaluate(`[...document.querySelectorAll('[data-action=mute-mic], .dockbar .split:first-child > button:first-child, .dockbar .device-split:first-of-type > button:first-child')].map(m => [m.getAttribute('aria-pressed'), m.disabled, m.getAttribute('aria-label')])`);
-    assert.ok(s.length >= 2 && s.every(([p, d]) => p === 'true' && d), JSON.stringify(s));
+    const mutes = `[...document.querySelectorAll('[data-action=mute-mic], .dockbar .split:first-child > button:first-child, .dockbar .device-split:first-of-type > button:first-child')].map(m => [m.getAttribute('aria-pressed'), m.disabled, m.getAttribute('aria-label')])`;
+    const s = await b.evaluate(mutes);
+    assert.ok(s.length >= 2 && s.every(([p, d, name]) => p === 'true' && !d && name === 'Undeafen and unmute'), JSON.stringify(s));
     assert.equal(await b.evaluate('lastInput.getAudioTracks()[0].enabled'), false);
+    // The press its name promises: the microphone is live again, and
+    // neither mute nor deafen stays pressed.
+    await click(b, '[data-action=mute-mic]');
+    await until(b, 'lastInput.getAudioTracks()[0].enabled');
+    const cleared = await b.evaluate(mutes);
+    assert.ok(cleared.every(([p, d]) => p === 'false' && !d), JSON.stringify(cleared));
+    assert.equal(await b.evaluate(q('.dockbar .split:nth-child(2) > button:first-child, .dockbar .device-split:nth-of-type(2) > button:first-child') + ".getAttribute('aria-pressed')"), 'false');
+    // And deafen from the dock again, then off from the dock.
+    await click(b, '.dockbar .split:nth-child(2) > button:first-child, .dockbar .device-split:nth-of-type(2) > button:first-child');
+    await until(b, '!lastInput.getAudioTracks()[0].enabled');
     await click(b, '.dockbar .split:nth-child(2) > button:first-child, .dockbar .device-split:nth-of-type(2) > button:first-child');
     await sleep(200);
     assert.equal(await b.evaluate(q('[data-action=mute-mic]') + '.disabled'), false);
@@ -618,7 +591,7 @@ async function desktop(b) {
   const popState = `(() => { const p = document.querySelector('.voice-popover:popover-open'); if (!p) return null; const r = p.getBoundingClientRect();
     return { view: p.dataset.view, heading: p.querySelector('h3').textContent,
       fields: [...p.querySelectorAll('label')].filter((l) => l.checkVisibility()).map((l) => ([...l.childNodes].find((n) => n.nodeType === 3 || n.tagName === 'SPAN')?.textContent || '').trim().replace(/ ·.*$/, '')),
-      settings: [...p.querySelectorAll(':scope > button')].some((x) => x.textContent === 'Voice & sharing settings' && x.checkVisibility()),
+      settings: [...p.querySelectorAll(':scope > button')].some((x) => x.textContent === 'Voice & video settings' && x.checkVisibility()),
       inside: r.left >= -0.5 && r.top >= -0.5 && r.right <= innerWidth + 0.5 && r.bottom <= innerHeight + 0.5,
       fits: [...p.querySelectorAll('select')].filter((s) => s.checkVisibility()).every((s) => s.getBoundingClientRect().right <= r.right - 1) }; })()`;
   await check('A1-device-menus', 'the microphone caret shows input only and the speaker caret output and the volumes; each inside the window, selects inside it, a second click closes it', W, async () => {
@@ -631,7 +604,9 @@ async function desktop(b) {
     await until(b, popState + "?.view === 'input'");
     await sleep(300);
     const input = await b.evaluate(popState);
-    assert.deepEqual(input.fields, ['Microphone', 'Transmit', 'Sensitivity', 'Microphone gain', 'Echo cancellation'], JSON.stringify(input));
+    assert.deepEqual(input.fields, ['Microphone', 'Input mode', 'Microphone volume'], JSON.stringify(input));
+    await click(b, '.voice-popover .vp-input summary');
+    assert.deepEqual((await b.evaluate(popState)).fields, [...input.fields, 'Sensitivity', 'Echo cancellation']);
     assert.ok(input.heading === 'Input' && input.settings && input.inside && input.fits, JSON.stringify(input));
     // Clicked again (a real click: the pointer's light dismiss, then the click), it stays closed.
     await tap(b, '.dockbar [data-action=input-device]');
@@ -641,9 +616,9 @@ async function desktop(b) {
     await until(b, popState + "?.view === 'output'");
     await sleep(300);
     const output = await b.evaluate(popState);
-    assert.deepEqual(output.fields, ['Audio output', 'Voice', 'Notifications', 'Soundboard'], JSON.stringify(output));
-    assert.equal(await b.evaluate("document.querySelector('.mix-stream .mix-empty').innerText"), 'No stream audio');
-    assert.ok(output.heading === 'Output' && output.settings && output.inside && output.fits, JSON.stringify(output));
+    assert.deepEqual(output.fields, ['Speaker', 'Voice volume', 'Notifications', 'Soundboard volume'], JSON.stringify(output));
+    assert.equal(await b.evaluate("document.querySelector('.mix-stream').innerText.includes('No stream audio')"), false);
+    assert.ok(output.heading === 'Speaker' && output.settings && output.inside && output.fits, JSON.stringify(output));
     // A volume here is the Settings preference: it moves Settings' slider and is stored.
     await b.evaluate(`(() => { const r = document.querySelector('.voice-popover [data-mirrors=voice-volume]'); r.value = '60'; r.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     assert.equal(await b.evaluate(`document.querySelector('#voice-volume').value + '/' + JSON.parse(localStorage.getItem('noise.web.media.v1')).voiceVolume`), '60/60');
@@ -683,7 +658,7 @@ async function desktop(b) {
     await click(b, deafen);
     await sleep(200);
     const s = await b.evaluate(mics);
-    assert.ok(s.length === 3 && s.every(([p, l, o]) => p === 'true' && l === 'Muted while deafened' && o === '1'), JSON.stringify(s));
+    assert.ok(s.length === 3 && s.every(([p, l, o]) => p === 'true' && l === 'Undeafen and unmute' && o === '1'), JSON.stringify(s));
     assert.equal(await b.evaluate('lastInput.getAudioTracks()[0].enabled'), false);
     await click(b, deafen);
     await sleep(200);
@@ -694,10 +669,12 @@ async function desktop(b) {
     await click(b, deafen);
     await sleep(200);
     assert.equal(await b.evaluate(q(mute) + ".getAttribute('aria-pressed') + '/' + lastInput.getAudioTracks()[0].enabled"), 'true/false', 'muted before: still muted');
+    await click(b, deafen);
     await click(b, mute);
+    assert.deepEqual(await b.evaluate(`[document.querySelector('#me-deafen').getAttribute('aria-pressed'),lastInput.getAudioTracks()[0].enabled]`), ['false', true]);
     await leave(b);
   });
-  await check('A1-fix-deafen-and-popover', 'review fixes: mute does nothing while deafened (in or out of a call), and the voice popover is placed inside the window from its first frame', W, async () => {
+  await check('A1-fix-deafen-and-popover', 'review fixes: mute does nothing while deafened outside a call, and the voice popover is placed inside the window from its first frame', W, async () => {
     await fresh(b);
     // Out of a call: deafen, then a mute shortcut changes nothing.
     await click(b, '#me-deafen');
@@ -713,15 +690,15 @@ async function desktop(b) {
     const frame = await b.evaluate(`(() => { document.querySelector('.dockbar [data-action=input-device]').click(); const p = document.querySelector('.voice-popover:popover-open'); if (!p) return null; const r = p.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, h: innerHeight }; })()`);
     assert.ok(frame && frame.top >= 0 && frame.bottom <= frame.h + 0.5, 'first frame inside the window: ' + JSON.stringify(frame));
     await key(b, 'Escape');
-    // The rail's mic indicator, when the list is folded, says deafened too.
+    // The folded rail keeps the profile and a usable mic on separate targets.
     await click(b, '.dockbar [data-action=dock-deafen]');
     await sleep(200);
-    const rail = await b.evaluate(`(() => { const m = document.getElementById('rail-me'); return m.hidden ? null : [m.disabled, m.getAttribute('aria-label')]; })()`);
-    if (rail) assert.ok(rail[0] && /deafened/.test(rail[1]), JSON.stringify(rail));
+    const rail = await b.evaluate(`(() => { const m = document.getElementById('rail-mic'); return m.closest('[hidden]') ? null : [m.disabled, m.getAttribute('aria-label'), document.getElementById('rail-me-avatar').getAttribute('aria-label')]; })()`);
+    if (rail) assert.deepEqual(rail, [false, 'Undeafen and unmute', 'Profile settings']);
     await click(b, '.dockbar [data-action=dock-deafen]');
     await leave(b);
   });
-  if (W !== 390) await check('A1-panel-and-header', 'the voice panel’s Call, Go live, Invite and Leave are icons with a name and a tooltip; the room header has no “in voice” count', W, async () => {
+  if (W !== 390) await check('A1-panel-and-header', 'the voice panel’s Go live and Leave are icons with a name and a tooltip; the room header has no “in voice” count', W, async () => {
     await fresh(b);
     await joinWith(b, 1);
     await until(b, connected);
@@ -729,8 +706,8 @@ async function desktop(b) {
     await click(b, '#channels button[data-id="' + general + '"]');
     await until(b, q('#voice-dock .vc-btns [data-action=leave-voice]') + '?.checkVisibility()');
     const btns = await b.evaluate(`[...document.querySelectorAll('#voice-dock .vc-btns button')].map((x) => ({ action: x.dataset.action, name: x.getAttribute('aria-label'), title: x.title, word: Math.round(x.querySelector('.vc-label')?.getBoundingClientRect().width ?? 0), icon: !!x.querySelector('svg')?.checkVisibility(), clipped: x.scrollWidth > x.clientWidth + 1 }))`);
-    // rc.4: Invite members to this call sits before Leave (owner here).
-    assert.deepEqual(btns.map((x) => x.action), ['return-to-voice', 'share-voice-screen', 'panel-invite', 'leave-voice']);
+    assert.ok(await b.evaluate(q('#voice-dock .vc-status') + '?.checkVisibility()'), 'status returns to the call');
+    assert.deepEqual(btns.map((x) => x.action), ['share-voice-screen', 'leave-voice']);
     assert.ok(btns.every((x) => x.name && x.title && x.word <= 1 && x.icon && !x.clipped), JSON.stringify(btns));
     await leave(b);
   });
@@ -822,7 +799,7 @@ async function desktop(b) {
     await click(b, '.dockbar [data-action=output-device]');
     await until(b, popState + "?.view === 'output'");
     const output = await b.evaluate(popState);
-    assert.deepEqual(output.fields, ['Voice', 'Notifications', 'Soundboard']);
+    assert.deepEqual(output.fields, ['Voice volume', 'Notifications', 'Soundboard volume']);
     assert.equal(await b.evaluate('document.activeElement.dataset.mirrors'), 'voice-volume');
     await key(b, 'Escape');
     await leave(b);
@@ -857,8 +834,8 @@ async function desktop(b) {
     await joinWith(b, 2);
     await until(b, listening);
     await until(b, q('.call-state') + '?.dataset.issue === "listen"', 15000);
-    const stage = await b.evaluate(`(() => { const s = document.querySelector('.call-state'); return s && { issue: s.dataset.issue, text: s.textContent, visible: s.checkVisibility() }; })()`);
-    assert.ok(stage?.visible && stage.issue === 'listen' && /Listening only/.test(stage.text) && /Turn on microphone/.test(stage.text), JSON.stringify(stage));
+    const stage = await b.evaluate(`(() => { const s = document.querySelector('.call-state'); return s && { issue: s.dataset.issue, text: s.textContent, mic: s.querySelector('button')?.getAttribute('aria-label'), visible: s.checkVisibility() }; })()`);
+    assert.ok(stage?.visible && stage.issue === 'listen' && /Listening only/.test(stage.text) && stage.mic === 'Turn on microphone', JSON.stringify(stage));
     const dock = await b.evaluate(q('.dockbar .split > button, .dockbar .device-split > button') + ".getAttribute('aria-pressed')");
     assert.notEqual(dock, 'true', 'the listening mic is neutral, not pressed');
     await click(b, '#channels button[data-id="' + general + '"]');
@@ -877,7 +854,7 @@ async function desktop(b) {
     await until(b, q('.call-state') + '?.dataset.issue === "failed"', 40000);
     const banner = await b.evaluate(q('.call-state') + '.textContent');
     assert.match(banner, /Couldn’t reconnect to Lounge/);
-    assert.match(banner, /The host rejected the voice media setup: the host is at its media connection limit/);
+    assert.match(banner, /The server rejected the voice media setup: the server is at its media connection limit/);
     assert.doesNotMatch(banner, /UDP|Text chat/, 'a refusal is not blamed on UDP, and presence is no proof of chat');
     await b.evaluate('window.refuseRtc = false');
     // B5: Retry from the keyboard; the row it sat in is replaced.
@@ -891,27 +868,30 @@ async function desktop(b) {
   });
   if (W === 1440) await check('B6-details-reconnecting', 'connection details follow the call: Reconnecting, then Voice disconnected, with the last values marked stale and the failure named', W, async () => {
     await fresh(b);
-    await joinWith(b, 1);
-    await until(b, connected);
-    // Measured values first (the statusline shows the round trip).
-    await until(b, "/\\d+ ms/.test(document.querySelector('#sl-call-text')?.textContent || '')", 15000);
-    await b.evaluate('window.refuseRtc = true');
-    assert.ok(await b.evaluate('dropReceivers()') > 0, 'receivers dropped');
-    await until(b, q('.call-state') + '?.dataset.issue === "retry"', 10000);
-    await tap(b, '#sl-call');
-    await until(b, "!!document.querySelector('.connection-pop:popover-open')");
-    const during = await b.evaluate(`(() => { const p = document.querySelector('.connection-pop'); return { state: p.querySelector('.conn-state').textContent, note: p.querySelector('.stale-note').checkVisibility() ? p.querySelector('.stale-note').textContent : '', values: [...p.querySelectorAll('.kv b')].map(x => [x.textContent, x.className]) }; })()`);
-    assert.match(during.state, /^Reconnecting… · attempt \d of 5$/, JSON.stringify(during));
-    assert.match(during.note, /Last measured \d+ s ago; these numbers are stale\./, JSON.stringify(during));
-    assert.ok(during.values.some(([v]) => /ms$/.test(v)) && during.values.every(([, c]) => c === 'stale'), 'last values kept, all stale: ' + JSON.stringify(during.values));
-    await until(b, q('.call-state') + '?.dataset.issue === "failed"', 40000);
-    await until(b, "document.querySelector('.connection-pop .conn-state')?.textContent === 'Voice disconnected'", 3000);
-    const after = await b.evaluate(q('.connection-pop .stale-note') + '.textContent');
-    assert.match(after, /The host rejected the voice media setup/);
-    assert.doesNotMatch(after + await b.evaluate(q('.call-state') + '.textContent'), /Text chat/);
-    await key(b, 'Escape');
-    await b.evaluate('window.refuseRtc = false');
-    await leave(b);
+    await statsBar(b, true);
+    try {
+      await joinWith(b, 1);
+      await until(b, connected);
+      // Measured values first (the statusline shows the round trip).
+      await until(b, "/\\d+ ms/.test(document.querySelector('#sl-call-text')?.textContent || '')", 15000);
+      await b.evaluate('window.refuseRtc = true');
+      assert.ok(await b.evaluate('dropReceivers()') > 0, 'receivers dropped');
+      await until(b, q('.call-state') + '?.dataset.issue === "retry"', 10000);
+      await tap(b, '#sl-call');
+      await until(b, "!!document.querySelector('.connection-pop:popover-open')");
+      const during = await b.evaluate(`(() => { const p = document.querySelector('.connection-pop'); return { state: p.querySelector('.conn-state').textContent, note: p.querySelector('.stale-note').checkVisibility() ? p.querySelector('.stale-note').textContent : '', values: [...p.querySelectorAll('.kv b')].map(x => [x.textContent, x.className]) }; })()`);
+      assert.match(during.state, /^Reconnecting… · attempt \d of 5$/, JSON.stringify(during));
+      assert.match(during.note, /Last measured \d+ s ago; these numbers are stale\./, JSON.stringify(during));
+      assert.ok(during.values.some(([v]) => /ms$/.test(v)) && during.values.every(([, c]) => c === 'stale'), 'last values kept, all stale: ' + JSON.stringify(during.values));
+      await until(b, q('.call-state') + '?.dataset.issue === "failed"', 40000);
+      await until(b, "document.querySelector('.connection-pop .conn-state')?.textContent === 'Voice disconnected'", 3000);
+      const after = await b.evaluate(q('.connection-pop .stale-note') + '.textContent');
+      assert.match(after, /The server rejected the voice media setup/);
+      assert.doesNotMatch(after + await b.evaluate(q('.call-state') + '.textContent'), /Text chat/);
+      await key(b, 'Escape');
+      await b.evaluate('window.refuseRtc = false');
+      await leave(b);
+    } finally { await statsBar(b, false); }
   });
   await check('B6-failure-words', 'the final failure names its cause: a rejected setup, no media path (UDP likely), or a lost connection', W, async () => {
     await fresh(b);
@@ -922,17 +902,19 @@ async function desktop(b) {
     assert.deepEqual(w.kinds, ['setup', 'setup', 'lost', 'path']);
     assert.match(w.setup, /rejected the voice media setup: this stream uses a codec/);
     assert.match(w.sdp, /couldn’t agree on a media session/);
-    assert.match(w.path, /no media path to the host in 30 s\. A network or firewall blocking UDP is the likely cause/);
-    assert.match(w.lost, /connection to the host was lost/);
+    assert.match(w.path, /no media path to the server in 30 s\. A network or firewall blocking UDP is the likely cause/);
+    assert.match(w.lost, /connection to the server was lost/);
     assert.ok(![w.setup, w.sdp, w.lost].some((t) => /UDP/.test(t)) && !Object.values(w).flat().some((t) => /Text chat/.test(t)), JSON.stringify(w));
   });
   if (W === 1440) await check('R3-unstable-interval', 'unstable follows recent loss: announced once, cleared when loss stops', W, async () => {
     await fresh(b);
     await joinWith(b, 1);
     await until(b, connected);
-    // Synthetic receiver stats: 4 % of each second's packets lost, then none.
+    // Synthetic receiver stats: 10 % loss, then none. The real packets are
+    // counted alongside and dilute it: 4 % read as 2.86 % with two audio streams
+    // over the 4 s health sample, under the client's 3 % threshold.
     await b.evaluate(`(() => {
-      window.lossRate = 0.04; let lost = 0, got = 0;
+      window.lossRate = 0.1; let lost = 0, got = 0;
       const real = RTCPeerConnection.prototype.getStats;
       RTCPeerConnection.prototype.getStats = async function () {
         const r = await real.call(this); const m = new Map(r);
@@ -1077,68 +1059,76 @@ async function desktop(b) {
   });
   if (W === 1440) await check('R9-second-stream', 'two streams: W on the second Watch watches that one; each chip reads its own receiver', W, async () => {
     await fresh(b);
-    await startTheo();
-    await openRoom(b);
-    await until(b, "document.querySelectorAll('.tile-watch:not(:disabled)').length >= 2", 30000);
-    // B10: the focused Watch decides, not the first live tile.
-    await focus(b, '.voice-participant[data-member-id="' + h.members.theo.member_id + '"] .tile-watch');
-    await key(b, 'w');
-    await until(b, q('.media-tile .stream-who b') + '?.textContent === "Theo"');
-    // The second Watch shows in Focus's strip too (rc.8 P8-S) and in Grid.
-    // Both by real clicks.
-    const maraWatch = '.voice-participant[data-member-id="' + h.members.mara.member_id + '"] .tile-watch';
-    assert.equal(await b.evaluate(q(maraWatch) + '?.checkVisibility() ?? false'), true, 'Focus offers the other Watch');
-    await tap(b, '#stage-view-grid');
-    await until(b, q(maraWatch) + '?.checkVisibility()');
-    await tap(b, maraWatch);
-    await until(b, "document.querySelectorAll('.media-tile video').length >= 2");
-    // Each chip names its own picture's size, not the first stream's.
-    await until(b, "(() => { const t = [...document.querySelectorAll('.media-tile:not(.stream-ended)')]; return t.length === 2 && t.every(f => { const v = f.querySelector('video'), c = f.querySelector('.spec-pill'); return v.videoWidth > 0 && (c.getAttribute('aria-label') || '').includes(v.videoWidth + '×' + v.videoHeight); }); })()", 15000);
-    const sizes = await b.evaluate("[...document.querySelectorAll('.media-tile video')].map(v => v.videoWidth + 'x' + v.videoHeight)");
-    assert.equal(sizes.length, 2);
-    // Each chip's bitrate is its own receiver's: Theo's capture goes black
-    // (a few kbit/s), so only Theo's chip drops while Mara's holds.
-    const rate = (n) => b.evaluate(`(() => { const f = [...document.querySelectorAll('.media-tile:not(.stream-ended)')].find(f => f.querySelector('.stream-who b').textContent === ${JSON.stringify(n)}); const m = f?.querySelector('.spec-pill .qfull').textContent.match(/([\\d.]+) Mbps/); return m ? Number(m[1]) : null; })()`);
-    await until(b, "[...document.querySelectorAll('.media-tile:not(.stream-ended) .spec-pill .qfull')].every(c => / Mbps/.test(c.textContent))", 8000);
-    const before = [await rate('Theo'), await rate('Mara')];
-    const theoTrack = "document.querySelector('.share-offer-preview')?.srcObject?.getVideoTracks()[0]";
-    assert.ok(await theoBot.evaluate('(() => { const t = ' + theoTrack + '; if (t) t.enabled = false; return !!t; })()'), 'Theo’s capture');
+    await statsBar(b, true);
     try {
-      const end = Date.now() + 15000;
-      let now = before;
-      while (Date.now() < end) {
-        now = [await rate('Theo'), await rate('Mara')];
-        if (now[0] != null && now[1] != null && now[0] < 0.5 * now[1] && now[1] > 0.5 * before[1]) break;
-        await sleep(500);
+      await startTheo();
+      await openRoom(b);
+      await until(b, "document.querySelectorAll('.tile-watch:not(:disabled)').length >= 2", 30000);
+      // B10: the focused Watch decides, not the first live tile.
+      await focus(b, '.voice-participant[data-member-id="' + h.members.theo.member_id + '"] .tile-watch');
+      await key(b, 'w');
+      await until(b, q('.media-tile .stream-who b') + '?.textContent === "Theo"');
+      // The second Watch shows in Focus's strip too (rc.8 P8-S) and in Grid.
+      // Both by real clicks.
+      const maraWatch = '.voice-participant[data-member-id="' + h.members.mara.member_id + '"] .tile-watch';
+      assert.equal(await b.evaluate(q(maraWatch) + '?.checkVisibility() ?? false'), true, 'Focus offers the other Watch');
+      await tap(b, '#stage-view-grid');
+      await until(b, q(maraWatch) + '?.checkVisibility()');
+      await tap(b, maraWatch);
+      await until(b, "document.querySelectorAll('.media-tile video').length >= 2");
+      // Each chip names its own picture's size, not the first stream's.
+      await until(b, "(() => { const t = [...document.querySelectorAll('.media-tile:not(.stream-ended)')]; return t.length === 2 && t.every(f => { const v = f.querySelector('video'), c = f.querySelector('.spec-pill'); return v.videoWidth > 0 && (c.getAttribute('aria-label') || '').includes(v.videoWidth + '×' + v.videoHeight); }); })()", 15000);
+      const sizes = await b.evaluate("[...document.querySelectorAll('.media-tile video')].map(v => v.videoWidth + 'x' + v.videoHeight)");
+      assert.equal(sizes.length, 2);
+      // Each chip's bitrate is its own receiver's: Theo's capture goes black
+      // (a few kbit/s), so only Theo's chip drops while Mara's holds.
+      const rate = (n) => b.evaluate(`(() => { const f = [...document.querySelectorAll('.media-tile:not(.stream-ended)')].find(f => f.querySelector('.stream-who b').textContent === ${JSON.stringify(n)}); const m = f?.querySelector('.spec-pill .qfull').textContent.match(/([\\d.]+) Mbps/); return m ? Number(m[1]) : null; })()`);
+      await until(b, "[...document.querySelectorAll('.media-tile:not(.stream-ended) .spec-pill .qfull')].every(c => / Mbps/.test(c.textContent))", 8000);
+      const before = [await rate('Theo'), await rate('Mara')];
+      const theoTrack = "document.querySelector('.share-offer-preview')?.srcObject?.getVideoTracks()[0]";
+      assert.ok(await theoBot.evaluate('(() => { const t = ' + theoTrack + '; if (t) t.enabled = false; return !!t; })()'), 'Theo’s capture');
+      try {
+        const end = Date.now() + 15000;
+        let now = before;
+        while (Date.now() < end) {
+          now = [await rate('Theo'), await rate('Mara')];
+          if (now[0] != null && now[1] != null && now[0] < 0.5 * now[1] && now[1] > 0.5 * before[1]) break;
+          await sleep(500);
+        }
+        assert.ok(now[0] < 0.5 * now[1] && now[1] > 0.5 * before[1], 'separate bitrates, before ' + JSON.stringify(before) + ', Theo black ' + JSON.stringify(now));
+      } finally {
+        await theoBot.evaluate('(() => { const t = ' + theoTrack + '; if (t) t.enabled = true; })()');
       }
-      assert.ok(now[0] < 0.5 * now[1] && now[1] > 0.5 * before[1], 'separate bitrates, before ' + JSON.stringify(before) + ', Theo black ' + JSON.stringify(now));
-    } finally {
-      await theoBot.evaluate('(() => { const t = ' + theoTrack + '; if (t) t.enabled = true; })()');
-    }
-    // The detailed statusline belongs to a stream of the room on screen.
-    await until(b, q('#sl-stream') + '.checkVisibility()', 6000);
-    const line = await b.evaluate(q('#sl-stream-text') + '.textContent');
-    const owner = line.split(' · ')[0];
-    assert.ok(['Theo', 'Mara'].includes(owner), line);
-    const size = await b.evaluate(`(() => { const f = [...document.querySelectorAll('.media-tile:not(.stream-ended)')].find(f => f.querySelector('.stream-who b').textContent === ${JSON.stringify(owner)}); const v = f.querySelector('video'); return v.videoWidth + '×' + v.videoHeight; })()`);
-    assert.ok(line.includes(size), 'statusline names its stream’s own size: ' + line + ' / ' + size);
-    await stopTheo();
-    await until(b, "document.querySelectorAll('.tile-watch:not(:disabled)').length === 1 || document.querySelectorAll('.media-tile:not(.stream-ended)').length === 1", 15000);
+      // The detailed statusline belongs to a stream of the room on screen.
+      await until(b, q('#sl-stream') + '.checkVisibility()', 6000);
+      // The line and the picture are read together: the received size can step
+      // down on a busy PC between two reads.
+      const named = `(() => { const line = ${q('#sl-stream-text')}.textContent, owner = line.split(' · ')[0]; const v = [...document.querySelectorAll('.media-tile:not(.stream-ended)')].find(f => f.querySelector('.stream-who b').textContent === owner)?.querySelector('video'); const size = v ? v.videoWidth + '×' + v.videoHeight : null; return { line, owner, size, ok: !!size && line.includes(size) }; })()`;
+      await until(b, named + '.ok', 8000).catch(() => {});
+      const { line, owner, size, ok } = await b.evaluate(named);
+      assert.ok(['Theo', 'Mara'].includes(owner), line);
+      assert.ok(ok, 'statusline names its stream’s own size: ' + line + ' / ' + size);
+      await stopTheo();
+      await until(b, "document.querySelectorAll('.tile-watch:not(:disabled)').length === 1 || document.querySelectorAll('.media-tile:not(.stream-ended)').length === 1", 15000);
+    } finally { await statsBar(b, false); }
   });
   await check('B9-statusline-room', 'the detailed statusline shows a stream only for a watch in the room on screen', W, async () => {
     await fresh(b);
-    await joinWith(b, 2);
-    await until(b, listening);
-    await watchMara(b);
-    await until(b, q('#sl-stream') + '.checkVisibility() && ' + q('#sl-stream-text') + '.textContent.startsWith("Mara")', 8000);
-    await click(b, roomBtn(squad));
-    await until(b, q('#channel-name') + '.textContent === "Squad up"');
-    await sleep(2600);
-    const seg = await b.evaluate(`({ visible: document.querySelector('#sl-stream').checkVisibility(), text: document.querySelector('#sl-stream-text').textContent })`);
-    assert.equal(seg.visible, false, 'no stream segment in an unwatched room: ' + JSON.stringify(seg));
-    await click(b, roomBtn(room));
-    await until(b, q('#sl-stream') + '.checkVisibility()', 6000);
-    await leave(b);
+    await statsBar(b, true);
+    try {
+      await joinWith(b, 2);
+      await until(b, listening);
+      await watchMara(b);
+      await until(b, q('#sl-stream') + '.checkVisibility() && ' + q('#sl-stream-text') + '.textContent.startsWith("Mara")', 8000);
+      await click(b, roomBtn(squad));
+      await until(b, q('#channel-name') + '.textContent === "Squad up"');
+      await sleep(2600);
+      const seg = await b.evaluate(`({ visible: document.querySelector('#sl-stream').checkVisibility(), text: document.querySelector('#sl-stream-text').textContent })`);
+      assert.equal(seg.visible, false, 'no stream segment in an unwatched room: ' + JSON.stringify(seg));
+      await click(b, roomBtn(room));
+      await until(b, q('#sl-stream') + '.checkVisibility()', 6000);
+      await leave(b);
+    } finally { await statsBar(b, false); }
   });
   await check('R9-stats-green', 'stream stats: frame rate is green when it matches the source; values sit inside the picture', W, async () => {
     await fresh(b);
@@ -1207,7 +1197,7 @@ async function desktop(b) {
     }
   });
   // ----- Filmstrip and viewer bars (blocker 10; E25–E29, E41, E42, B21) -----
-  if (W === 1440) await check('R10-filmstrip', 'Focus filmstrip: centred avatars, names at lower left, invite tile with icon above label, all visible', W, async () => {
+  if (W === 1440) await check('R10-filmstrip', 'Focus filmstrip: centred avatars, names at lower left, Invite in the header', W, async () => {
     await fresh(b);
     await joinWith(b, 2);
     await until(b, listening);
@@ -1227,7 +1217,8 @@ async function desktop(b) {
       assert.ok(Math.round(t.h) === 104, 'tile 104 high ' + t.h);
     }
     const invite = g.tiles.find((t) => t.invite);
-    assert.ok(invite && invite.icon && invite.right <= g.right + 1, 'invite tile ' + JSON.stringify(invite));
+    assert.equal(invite, undefined, 'the filmstrip stays for participants');
+    assert.ok(await b.evaluate(q('#voice-invite') + '?.checkVisibility()'), 'Invite remains in the header');
     await leave(b);
   });
   await check('R10-viewer-bars', 'viewer bar: live dot and bold name over an action row with icons; cross-call dock names the call with bars', W, async () => {
@@ -1237,9 +1228,9 @@ async function desktop(b) {
     assert.ok(v.dot && /Watching Mara/.test(v.bold) && v.icons.length === 2 && v.icons.every(Boolean) && v.rows === 2, JSON.stringify(v));
     await click(b, '[data-stream-action=stop]');
     await openRoom(b, squad);
-    await click(b, option(2)); await click(b, confirm);
+    await click(b, option(2));
     await until(b, listening);
-    await watchMara(b);
+    await watchMaraFromElsewhere(b);
     const d = await b.evaluate(`(() => { const l = document.querySelector('.call-dock.cross-call .dock-call'); return l && { text: l.textContent, bars: !!l.querySelector('.bars'), visible: l.checkVisibility() }; })()`);
     assert.ok(d?.visible && d.bars && /Squad up/.test(d.text), JSON.stringify(d));
     await leave(b);
@@ -1247,9 +1238,9 @@ async function desktop(b) {
   await check('B2-cross-call-hits', 'watching Lounge from a Squad up call: overlay groups never overlap and every picture control hit-tests to itself, volume opened too', W, async () => {
     await fresh(b);
     await openRoom(b, squad);
-    await click(b, option(2)); await click(b, confirm);
+    await click(b, option(2));
     await until(b, listening);
-    await watchMara(b);
+    await watchMaraFromElsewhere(b);
     await until(b, q('.media-tile.has-audio') + ' && /\\d/.test(' + q('.spec-pill') + '?.textContent || "")', 10000);
     await sleep(600);
     const groups = () => b.evaluate(`[...document.querySelectorAll('.media-tile:not(.stream-ended) .stream-picture > .ov')].filter(e => e.checkVisibility()).map(e => { const r = e.getBoundingClientRect(); return [e.className, r.left, r.top, r.right, r.bottom]; })`);
@@ -1338,12 +1329,12 @@ async function desktop(b) {
     await click(b, '#feed .ev-watch:not([hidden])');
     await until(b, q(stream) + '?.videoWidth > 0');
     await sleep(800);
-    await maraBot.evaluate("document.querySelector('[data-action=share-screen]').click()");
+    await maraBot.evaluate("document.querySelector('[data-action=share-screen]').click();document.querySelector('.sharing-menu:popover-open .danger')?.click()");
     await until(b, q('.stream-ended'));
     const e = await b.evaluate(`(() => { const x = document.querySelector('.stream-ended'); return { frame: !!x.querySelector('canvas.ended-frame'), inPicture: !!x.querySelector('.stream-picture .mid'), text: x.textContent, filter: getComputedStyle(x.querySelector('canvas') || x).filter }; })()`);
     assert.ok(e.frame && e.inPicture && /You watched for \d+ s/.test(e.text) && /Back to #general/.test(e.text), JSON.stringify(e));
     await until(b, q('#channel-name') + '.textContent === "general"', 8000);
-    await maraBot.evaluate("document.querySelector('[data-action=share-screen]').click()");
+    await maraBot.evaluate("document.querySelector('[data-action=share-screen]').click();document.querySelector('.sharing-menu:popover-open .danger')?.click()");
     await confirmBotShare(maraBot);
     await until(b, "!!document.querySelector('#feed .ev-watch:not([hidden])')", 30000);
   });
@@ -1382,13 +1373,15 @@ async function phone(b) {
     assert.equal(await b.evaluate('captures'), 1);
     await leave(b);
   });
-  await check('R5-phone-targets', 'phone: preview Watch, prompt rows, remember and header actions are 44 px or more', W, async () => {
+  await check('R5-phone-targets', 'phone: preview Watch, first-time card buttons, close and header actions are 44 px or more and unclipped above chat', W, async () => {
     await fresh(b);
     await openRoom(b);
-    await until(b, q('.join-prompt'));
-    const sizes = await b.evaluate(`(() => { const s = sel => [...document.querySelectorAll(sel)].filter(e => e.checkVisibility()).map(e => { const r = e.getBoundingClientRect(); return [sel, Math.round(r.width), Math.round(r.height)]; }); return [...s('.tile-watch'), ...s('.join-options [role=radio], .join-options button'), ...s('.join-actions .remember, .join-actions label'), ...s('.join-actions button'), ...s('#voice-chat-toggle'), ...s('#voice-invite'), ...s('.voice-participant .person-actions button')]; })()`);
+    await until(b, q('.join-prompt.join-first'));
+    const sizes = await b.evaluate(`(() => { const s = sel => [...document.querySelectorAll(sel)].filter(e => e.checkVisibility()).map(e => { const r = e.getBoundingClientRect(); return [sel, Math.round(r.width), Math.round(r.height)]; }); return [...s('.tile-watch'), ...s('.join-prompt button'), ...s('#voice-chat-toggle'), ...s('#voice-invite'), ...s('.voice-participant .person-actions button')]; })()`);
     const small = sizes.filter(([, w, hh]) => hh < 44 || w < 44);
     assert.deepEqual(small, []);
+    const box = await b.evaluate(`(() => { const r = document.querySelector('.join-prompt').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, h: innerHeight }; })()`);
+    assert.ok(box.top >= 0 && box.bottom <= box.h + 1, 'phone first-time card stays inside viewport: ' + JSON.stringify(box));
   });
   await check('B3-phone-tile-hits', 'phone preview: a tile’s person actions show on a tap (W5); then every person action and Watch, on the live tile too, has its own 44 px area that hit-tests to itself', W, async () => {
     await fresh(b);
@@ -1501,7 +1494,7 @@ async function phone(b) {
     await b.evaluate(`window.said = []; new MutationObserver(ms => { for (const m of ms) { const el = m.target.nodeType === 1 ? m.target : m.target.parentElement; const live = el?.closest('[role=status], [aria-live]'); if (live && /stopped streaming/.test(live.textContent)) said.push(live.className); } }).observe(document.body, { childList: true, characterData: true, subtree: true })`);
     await watchMara(b);
     await sleep(600);
-    await maraBot.evaluate("document.querySelector('#voice-room-" + room + " [data-action=share-screen]').click()");
+    await maraBot.evaluate("document.querySelector('#voice-room-" + room + " [data-action=share-screen]').click();document.querySelector('.sharing-menu:popover-open .danger')?.click()");
     await until(b, q('.stream-ended button'));
     const r = await rect(b, '.stream-ended button');
     assert.ok(r.h >= 44, 'Back is ' + r.h + ' px');
@@ -1509,9 +1502,9 @@ async function phone(b) {
     const live = await b.evaluate(`[...document.querySelectorAll('[role=status], [aria-live]')].filter(e => /stopped streaming/.test(e.textContent)).map(e => e.className)`);
     assert.equal(live.length, 1, 'one live region says it: ' + JSON.stringify(live));
     assert.equal(new Set(await b.evaluate('said')).size, 1, JSON.stringify(await b.evaluate('said')));
-    await maraBot.evaluate("document.querySelector('#voice-room-" + room + " [data-action=share-screen]').click()");
+    await maraBot.evaluate("document.querySelector('#voice-room-" + room + " [data-action=share-screen]').click();document.querySelector('.sharing-menu:popover-open .danger')?.click()");
     await confirmBotShare(maraBot);
-    await until(maraBot, "[...document.querySelectorAll('[data-action=share-screen]')].some(c => c.getAttribute('aria-label') === 'Stop sharing')", 30000);
+    await until(maraBot, "[...document.querySelectorAll('[data-action=share-screen]')].some(c => c.getAttribute('aria-label') === 'Sharing')", 30000);
   });
   await check('R5-phone-dock', 'phone: in a call the controls are mic, headphones, Go live, soundboard, settings and leave at 52 × 48', W, async () => {
     await fresh(b);
@@ -1532,11 +1525,26 @@ async function phone(b) {
     await key(b, 'Escape');
     await leave(b);
   });
-  await check('R5-phone-viewer-bar', 'phone: the viewer bar is one 48 px row of two buttons', W, async () => {
+  await check('R5-phone-viewer-bar', 'phone: the viewer bar is one 48 px row; Stop watching moves into it while the picture’s own is out of view (O11)', W, async () => {
     await fresh(b);
     await watchMara(b);
-    const v = await b.evaluate(`(() => { const btns = [...document.querySelectorAll('.viewer-bar button')].filter(e => e.checkVisibility()).map(e => e.getBoundingClientRect()); return { n: btns.length, tops: new Set(btns.map(r => Math.round(r.top))).size, h: btns.map(r => Math.round(r.height)) }; })()`);
-    assert.ok(v.n === 2 && v.tops === 1 && v.h.every((x) => x >= 48), JSON.stringify(v));
+    const bar = `(() => { const btns = [...document.querySelectorAll('.viewer-bar button')].filter(e => e.checkVisibility()); const r = btns.map(e => e.getBoundingClientRect()); return { actions: btns.map(e => e.dataset.action), tops: new Set(r.map(x => Math.round(x.top))).size, h: r.map(x => Math.round(x.height)) }; })()`;
+    const shows = (n) => `[...document.querySelectorAll('.viewer-bar button')].filter(e => e.checkVisibility()).length === ${n}`;
+    await until(b, shows(1), 5000);
+    const near = await b.evaluate(bar);
+    assert.ok(near.actions[0] === 'join-from-watch' && near.h.every((x) => x >= 48), JSON.stringify(near));
+    const own = await b.evaluate(`(() => { const s = document.querySelector('.stream-stop'), r = s.getBoundingClientRect(); return { shown: s.checkVisibility(), w: r.width, h: r.height, name: s.getAttribute('aria-label') }; })()`);
+    assert.ok(own.shown && own.w >= 44 && own.h >= 44 && /^Stop watching /.test(own.name), JSON.stringify(own));
+    // The picture's Stop out of view (as when the picture is clipped).
+    await b.evaluate(q('.stream-stop') + ".style.transform = 'translateY(-4000px)'");
+    await until(b, shows(2), 5000);
+    const far = await b.evaluate(bar);
+    assert.ok(far.actions.includes('stop-watching') && far.tops === 1 && far.h.every((x) => x >= 48), JSON.stringify(far));
+    // Back in view while the bar's Stop has the focus: focus follows it.
+    await focus(b, '.viewer-bar [data-action=stop-watching]');
+    await b.evaluate(q('.stream-stop') + ".style.transform = ''");
+    await until(b, shows(1), 5000);
+    assert.equal(await b.evaluate("document.activeElement.classList.contains('stream-stop')"), true, 'focus moves to the picture’s Stop');
   });
   await check('R5-phone-denied', 'phone: a blocked microphone joins listening, with help and retry as a separate 44 px row', W, async () => {
     await fresh(b);
@@ -1781,6 +1789,8 @@ async function feedbackChecks(b) {
     await leave(b);
   });
   await check('FB3-speaking-hold', 'the ring comes at once and is held about 360 ms after speech stops, on the tile and the room’s row; quick pauses never blink it', W, async () => {
+    // The import needs a loaded page: this check can be the first of a run.
+    await fresh(b);
     const unit = await b.evaluate(`(async () => {
       const { SpeakingHold, SPEAKING_HANGOVER_MS } = await import('/client/room-media.mjs');
       let woke = 0; const s = new SpeakingHold(() => woke++);
@@ -1856,7 +1866,7 @@ try {
           await b.navigate(stock.signInUrl());
           await until(b, q(roomBtn(stock.channels.voice)) + ' && !' + q(roomBtn(stock.channels.voice)) + '.disabled');
           await click(b, roomBtn(stock.channels.voice));
-          await click(b, option(2)); await click(b, confirm);
+          await click(b, option(2));
           await until(b, listening);
           await b.evaluate(q('.dock-leave') + '.click()');
           assert.equal(await b.evaluate('previewCalls'), 0);

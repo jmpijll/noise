@@ -1,22 +1,23 @@
 // The States board draws isolated cards. Use the screenshot scenarios to open
 // the real client states, then resize each one through all three app layouts.
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import { launchBrowser } from './cdp.mjs';
 import { startDevUi, installCleanup, watchFixtureShare } from '../dev-ui.mjs';
 import { STATES, inspectAppState } from '../ui-shots.mjs';
 
 const cases = [
   // shot, mockup note, actual surface, required text, matched mockup detail
-  ['state-empty', 'empty', '.quiet-room', ['Squad up is quiet', 'go live and #general will see it', 'Join voice', 'Invite'], ['.ill', '.quiet-icon', 'width', 'height', 'backgroundColor', 'borderRadius']],
+  ['state-empty', 'empty', '.quiet-room', ['Squad up is quiet', 'Join voice', 'Invite'], ['.ill', '.quiet-icon', 'width', 'height', 'backgroundColor', 'borderRadius']],
   ['state-outbox', 'outbox', '#feed', ['Offline · sends when you’re back', 'Not sent after you signed in again', 'Send text only', 'Discard'], ['.sst', '.post .sst', 'fontSize']],
   ['srvsave', 'ssave', '#server-name-group', ['Copy text', 'Ask an owner', 'Not saved'], ['.sst', '.sst.err', 'fontSize']],
-  ['voice-denied', 'denied', '.call-state', ['The browser blocked your microphone', 'Open microphone help', 'Try again'], ['.banner', '.banner', 'borderRadius', 'fontSize']],
-  ['voice-listen', 'listen', '#voice-dock .listening-only', ['Listening only', 'Turn on microphone', 'Leave']],
-  ['voice-unplug', 'device', '.call-state', ['disconnected', 'mic off', 'Choose…'], ['.banner', '.call-state', 'borderRadius', 'fontSize']],
+  ['voice-denied', 'denied', '.call-state', ['Noise can’t use your microphone', 'Show help', 'Try again'], ['.banner', '.banner', 'borderRadius', 'fontSize']],
+  ['voice-listen', 'listen', '#voice-dock .listening-only', ['Listening only', 'Turn on mic', 'Leave']],
+  ['voice-unplug', 'device', '.call-state', ['disconnected', 'mic off', 'Choose input'], ['.banner', '.call-state', 'borderRadius', 'fontSize']],
   ['voice-conn', 'conn', '.call-state', ['Reconnecting', 'attempt'], ['.st1', '.call-state', 'fontSize']],
   ['stream-switch-failed', 'switch', '.share-switch.failed', ['Couldn’t switch', 'Viewers still see', 'Try again'], ['.banner.err', '.share-switch.failed', 'fontSize', 'borderRadius', 'padding', 'backgroundColor']],
-  ['stream-decode', 'decode', '.decode-state', ['4K AV1', 'Watch at 1080p', 'Why?', 'Back to #general'], ['.mid', '.decode-state', 'fontSize']],
-  ['stream-toasts', 'toasts', '.stream-toast-stack', ['Microphone blocked', 'Help', 'Details'], ['.ts', '.stream-toast', 'padding', 'backgroundColor', 'borderRadius', 'fontSize']],
+  ['stream-decode-none', 'decode', '.decode-state', ['4K AV1', 'Watch anyway', 'Why?', 'Back to #general'], ['.mid', '.decode-state', 'fontSize']],
+  ['stream-toasts', 'toasts', '.stream-toast-stack', ['Details'], ['.ts', '.stream-toast', 'padding', 'backgroundColor', 'borderRadius', 'fontSize']],
   ['voice-ended', 'ended', '.stream-ended', ['stopped streaming', 'Back to'], ['.mid', '.mid', 'fontSize', 'padding', 'gap', 'backgroundColor']],
 ];
 const measure = (selector, props) => `(() => {
@@ -31,11 +32,13 @@ const mock = await launchBrowser({label:'states-reference', disableGpu:true});
 const h = {
   seed:'demo', channels:host.channels, signIn:{jamie:host.signInUrl('jamie')},
   watchFixtureShare:()=>watchFixtureShare(host),
-  stopDemoStream:()=>host.bots[0].evaluate("document.querySelector('[data-action=share-screen]').click()"),
+  stopDemoStream:()=>host.bots[0].evaluate("document.querySelector('[data-action=share-screen]').click();document.querySelector('.sharing-menu:popover-open .danger')?.click()"),
 };
 let passed = 0;
 try {
-  await mock.navigate(new URL('../../docs/ux-hillclimb/mockup.html?bare#states',import.meta.url).href);
+  // The mockup is not committed: NOISE_SETTINGS_MOCKUP names a local copy, as in settings.mjs.
+  await mock.navigate((process.env.NOISE_SETTINGS_MOCKUP ? pathToFileURL(process.env.NOISE_SETTINGS_MOCKUP).href
+    : new URL('../../docs/ux-hillclimb/mockup.html', import.meta.url).href) + '?bare#states');
   await mock.evaluate("show('states'); document.fonts.ready.then(()=>true)");
   for (const [name,note,selector,words,detail] of cases) {
     const state = STATES.find(s=>s.name===name);
@@ -59,7 +62,11 @@ try {
             assert.deepEqual(await app.eval(measure(target,detail.slice(2))),reference,name+' @'+width);
           }
           if (note === 'listen' && width === 1440) {
-            await app.openChannel('squad');
+            // The sidebar's controls show on another voice room. Since W238 a
+            // click there would move the call, so open it from the room's menu.
+            await app.eval(`(() => { const el = document.querySelector('#channels button[data-id="${h.channels.squad}"]'), r = el.getBoundingClientRect();
+              el.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true, clientX:r.left+60, clientY:r.top+12})); })()`);
+            await app.click('#notify-menu [data-key=show]');
             const opener = '[data-action=voice-controls]';
             await app.waitFor('desktop voice controls visible', `document.querySelector('${opener}')?.checkVisibility()`);
             for (const expanded of ['true','false']) {
@@ -75,12 +82,15 @@ try {
             await app.click('#call-pill-open');
             await app.waitFor('listening-only action on phone', "document.querySelector('.call-state [data-action=turn-on-mic]')?.checkVisibility()");
           }
+          if (note === 'toasts') {
+            assert.ok(await app.eval("document.querySelector('.call-state [data-action=mic-help]')?.checkVisibility() && !document.querySelector('.stream-toast[data-kind=mic]')"), 'Help stays inline');
+          }
           if (note === 'empty') {
             assert.ok(await app.eval("document.querySelector('.quiet-room .btn-accent').getBoundingClientRect().width > 0"));
             if (width === 1440) {
               await app.click('.quiet-room .btn-accent');
-              await app.click('.join-options > :nth-child(2)');
-              await app.click('.join-actions .btn-accent');
+              // W238: the first join on this device asks; join listening only.
+              await app.click('.join-prompt [data-action=listen-only]');
               await app.waitFor('Leave on the call dock', "document.querySelector('.dock-leave')?.checkVisibility()");
               await app.eval("document.querySelector('.dock-leave').focus()");
               for (const type of ['keyDown','keyUp']) await b.send('Input.dispatchKeyEvent', {type,key:'Enter',code:'Enter',windowsVirtualKeyCode:13,...(type==='keyDown' && {text:'\r'})});
@@ -123,7 +133,7 @@ try {
           })()`);
           assert.deepEqual(gone, ['Copy text','Discard']);
         }
-        if (state.streaming) await app.eval("document.querySelector('[data-action=share-screen][aria-pressed=true]')?.click()");
+        if (state.streaming) await app.eval("document.querySelector('[data-action=share-screen][aria-pressed=true]')?.click();document.querySelector('.sharing-menu:popover-open .danger')?.click()");
         assert.deepEqual(b.pageErrors,[]);
       });
     } catch (error) {

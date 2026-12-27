@@ -195,6 +195,8 @@ pub(super) fn open_store_db_with_busy(path: &Path, create: bool, busy_wait: Dura
     let db = database_with_mode(path, create, sync_mode, busy_wait)?;
     if create {
         db.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    } else {
+        require_core_tables(&db)?;
     }
     db.pragma_update(None, "journal_mode", "WAL")?;
     migrate(&db)?;
@@ -204,7 +206,22 @@ pub(super) fn open_store_db_with_busy(path: &Path, create: bool, busy_wait: Dura
 pub(super) fn open_store_with_busy(directory: &Path, create: bool, busy_wait: Duration) -> Result<Db> {
     // Keep calibration room credentials outside the product authorization path.
     crate::identity::server_config(directory)?;
-    open_store_db_with_busy(&directory.join("noise.sqlite3"), create, busy_wait)
+    let path = directory.join("noise.sqlite3");
+    // An embedded initializer may already have populated part of the schema.
+    // Without fresh setup permission an existing store must pass the same
+    // core-table checks as any other open, even when creation was requested.
+    let marker = directory.join(crate::identity::NEW_STORE);
+    let new = create && (marker.try_exists()? || !path.try_exists()?);
+    if new {
+        super::setup::verify_marker(directory, crate::identity::NEW_STORE)?;
+    }
+    let db = open_store_db_with_busy(&path, new, busy_wait)?;
+    if new {
+        // Embedded callers that explicitly create their own store own the
+        // bootstrap flow. Never leave permission to recreate a missing DB.
+        std::fs::remove_file(marker)?;
+    }
+    Ok(db)
 }
 
 pub fn open_store(directory: &Path, create: bool) -> Result<Db> {
@@ -352,6 +369,7 @@ pub(super) fn migrate(db: &Db) -> Result<()> {
     crate::health::schema(db)?;
     voice_preview::schema(db)?;
     crate::cross_dm::schema(db)?;
+    push::schema(db)?;
     if !access_triggers_current(db)? {
         install_access_triggers(db)?;
     }
@@ -367,6 +385,7 @@ pub(super) fn host_store_db_with_busy(path: &Path, busy_wait: Duration) -> Resul
     let sync_mode = db_synchronous_mode()?;
     let db = database_with_mode(path, false, sync_mode, busy_wait)
         .context("opening Noise store; run bootstrap once before hosting")?;
+    require_core_tables(&db)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     migrate(&db)?;
     db.execute("DELETE FROM workspace_presence", [])?;
@@ -395,6 +414,40 @@ pub(super) const CORE_TABLES: [&str; 5] = [
     "history_messages",
 ];
 
+// Check before any migrations. A damaged or unrelated SQLite file must
+// never acquire an empty members table and reopen ownership.
+fn require_core_tables(db: &Db) -> Result<()> {
+    for table in CORE_TABLES {
+        let found: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [table],
+                |r| r.get(0),
+            )
+            .context("the database is corrupt")?;
+        ensure!(
+            found,
+            "the database has no {table} table: not a Noise state database"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn opening_a_foreign_or_partial_store_never_creates_members() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("noise.sqlite3");
+    let db = Db::open(&path)?;
+    db.execute("CREATE TABLE unrelated (id INTEGER)", [])?;
+    drop(db);
+    assert!(host_store_db(&path).is_err());
+    assert!(open_store_db_with_busy(&path, false, DB_BUSY_WAIT).is_err());
+    let db = Db::open(&path)?;
+    assert!(db.prepare("SELECT id FROM unrelated").is_ok());
+    assert!(db.prepare("SELECT 1 FROM members").is_err());
+    Ok(())
+}
+
 /// Entry type in a Noise host state directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateEntryKind {
@@ -407,6 +460,7 @@ pub enum StateEntryKind {
 pub const STATE_ENTRIES: &[(&str, StateEntryKind)] = &[
     ("client", StateEntryKind::Dir),
     ("private.der", StateEntryKind::File),
+    ("vapid.der", StateEntryKind::File),
     ("noise.sqlite3", StateEntryKind::File),
     ("noise.sqlite3-wal", StateEntryKind::File),
     ("noise.sqlite3-shm", StateEntryKind::File),
@@ -424,6 +478,8 @@ pub const CLIENT_ENTRIES: &[(&str, StateEntryKind)] = &[
 /// backup: skipped when present as regular files in an archive, and refused
 /// if present as a directory or anything else.
 pub const RUNTIME_FILES: &[&str] = &[
+    crate::identity::NEW_STORE,
+    super::setup::UNCLAIMED,
     "host.lock",
     "admin.port",
     "launcher.lock",
@@ -563,19 +619,7 @@ pub fn preflight(directory: &Path, scratch_root: &Path) -> Result<()> {
     // store: it must already have the core tables before migration.
     {
         let raw = database(&copy, false).context("the database does not open")?;
-        for table in CORE_TABLES {
-            let found: bool = raw
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-                    [table],
-                    |r| r.get(0),
-                )
-                .context("the database is corrupt")?;
-            ensure!(
-                found,
-                "the database has no {table} table: not a Noise state database"
-            );
-        }
+        require_core_tables(&raw)?;
         let version = schema_version(&raw).context("the database is corrupt")?;
         ensure!(
             version >= DATA_SCHEMA_VERSION,

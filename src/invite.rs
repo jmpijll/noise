@@ -7,6 +7,16 @@ pub fn format_pin(pin: &Fingerprint) -> String {
     crate::hex_lower(pin)
 }
 
+/// Both credentials stay in the fragment, out of HTTP request paths.
+pub fn owner_link(origin: &str, pin: &Fingerprint, token: &str) -> String {
+    format!("{origin}/client/#{}.{token}", format_pin(pin))
+}
+
+/// This is the only startup output that contains the single-use token.
+pub fn print_owner_link(link: &str) {
+    println!("Open this private link to join as the owner. It expires in 24 hours.\n{link}");
+}
+
 pub fn parse_pin(pin: &str) -> Result<Fingerprint> {
     ensure!(
         pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),

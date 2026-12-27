@@ -39,16 +39,22 @@
   const cancel = el('button', 'Cancel', 'cancel');
   cancel.type = 'button';
   cancel.onclick = () => post({ op: 'cancel' });
+  let confirmStep = !audioOnly && params.get('confirm') === '1';
   let armed = !audioOnly || params.get('armed') === '1';
   actions.append(go);
   function arm() {
+    const hash = new URLSearchParams(location.hash.slice(1));
     if (!audioOnly) {
       armed = true;
+      confirmStep = hash.get('confirm') === '1';
+      go.hidden = !confirmStep;
       go.style.visibility = '';
       go.disabled = !bound || !selected;
       return;
     }
-    armed = new URLSearchParams(location.hash.slice(1)).get('armed') === '1';
+    confirmStep = true;
+    go.hidden = false;
+    armed = hash.get('armed') === '1';
     for (const b of [cancel, go]) b.style.visibility = armed ? '' : 'hidden';
     go.disabled = !armed || !bound || !selected;
   }
@@ -208,6 +214,13 @@
   }
   strip.onscroll = updatePager;
   new ResizeObserver(updatePager).observe(strip);
+  function selectCard(id, b) {
+    selected = id;
+    go.disabled = !bound || !armed;
+    for (const other of strip.children) other.setAttribute('aria-pressed', String(other === b));
+    b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    report();
+  }
   strip.onkeydown = (e) => {
     const names = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
     if (!names.includes(e.key)) return;
@@ -216,16 +229,22 @@
     e.preventDefault();
     const next = e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1 : Math.max(0, Math.min(buttons.length - 1, i + (e.key === 'ArrowLeft' ? -1 : 1)));
     buttons[next].focus();
-    buttons[next].click();
+    selectCard(buttons[next].dataset.id, buttons[next]);
   };
   document.addEventListener('keydown', (e) => {
     // Esc closes the host's sheet, as it does outside this frame.
     if (e.key === 'Escape') { e.preventDefault(); post({ op: 'cancel' }); return; }
-    // Enter selects a newly tabbed-to card first. Never confirm the old
-    // selection from a different card or a paging button.
-    if (e.key === 'Enter' && !e.isComposing && e.target.matches('.capture-source') && e.target.dataset.id === selected) {
-      e.preventDefault();
-      if (!e.repeat) confirm(e);
+    // W239: in one-choice video mode Enter on any focused card goes live at once;
+    // when wide sound asks for confirmation (confirm=1), Enter selects a newly
+    // tabbed-to card first and confirms on the selected card.
+    if (e.key === 'Enter' && !e.isComposing && e.target.matches('.capture-source')) {
+      if (!audioOnly && !confirmStep) {
+        e.preventDefault();
+        if (!e.repeat) { selectCard(e.target.dataset.id, e.target); confirm(e); }
+      } else if (e.target.dataset.id === selected) {
+        e.preventDefault();
+        if (!e.repeat) confirm(e);
+      }
     }
   });
 
@@ -247,12 +266,9 @@
     const b = el('button', '', 'capture-source');
     b.type = 'button';
     b.dataset.id = s.id;
-    b.onclick = () => {
-      selected = s.id;
-      go.disabled = !bound || !armed;
-      for (const other of strip.children) other.setAttribute('aria-pressed', String(other === b));
-      b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      report();
+    b.onclick = (e) => {
+      selectCard(s.id, b);
+      if (!audioOnly && !confirmStep && e.isTrusted) confirm(e);
     };
     b.ondblclick = confirm;
     const image = el('img');

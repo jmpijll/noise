@@ -707,14 +707,21 @@ async function verifyBrowserUiAndVoice(host, fixture, { label, browser, profiles
     // allocator may exclude 127.0.0.1 host candidates even when SDP signaling
     // succeeds; we record both SDP signaling and ICE/RTP results explicitly.
     const joinSel = `#voice-room-${fixture.channels.raidVoice} [data-action=join-voice]`;
-    const clickJoin = async (page, optionSel, confirmSel) => {
+    // Up to 2.3.0 the join sheet has options and a confirm button. Later
+    // versions ask once per device with one button per choice (W238).
+    const clickJoin = async (page, optionSel, confirmSel, action) => {
+      const card = `.join-prompt.join-first [data-action=${action}]`;
       await until('Raid Voice join control', () => page.evaluate(`!!document.querySelector(${JSON.stringify(joinSel)}) && !document.querySelector(${JSON.stringify(joinSel)}).disabled`));
       await page.evaluate(`document.querySelector(${JSON.stringify(joinSel)}).click(); void 0`);
-      await until('voice join sheet', () => page.evaluate(`!!document.querySelector(${JSON.stringify(optionSel)})`));
+      await until('voice join sheet', () => page.evaluate(`!!document.querySelector(${JSON.stringify(optionSel + ',' + card)})`));
+      if (await page.evaluate(`!!document.querySelector(${JSON.stringify(card)})`)) {
+        await page.evaluate(`document.querySelector(${JSON.stringify(card)}).click(); void 0`);
+        return;
+      }
       await page.evaluate(`document.querySelector(${JSON.stringify(optionSel)}).click(); document.querySelector(${JSON.stringify(confirmSel)}).click(); void 0`);
     };
 
-    await clickJoin(ownerPage, '.join-options > :first-child', '.join-actions button:last-child');
+    await clickJoin(ownerPage, '.join-options > :first-child', '.join-actions button:last-child', 'confirm-voice');
     // First assert the Noise server accepted the voice SDP offer and returned a
     // valid SDP answer advertising the expected RTC candidate.
     await until(
@@ -759,7 +766,7 @@ async function verifyBrowserUiAndVoice(host, fixture, { label, browser, profiles
 
     if (ownerConnected) {
       result.ownerStats = await ownerPage.evaluate("window.__rehearsal.stats('outbound-rtp')");
-      await clickJoin(crewPage, '.join-options > :nth-child(2)', '[data-action=listen-only]');
+      await clickJoin(crewPage, '.join-options > :nth-child(2)', '[data-action=listen-only]', 'listen-only');
       await until('crew inbound synthetic voice audio', async () => {
         const s = await crewPage.evaluate("window.__rehearsal.stats('inbound-rtp')");
         return s.packets >= 10 && s.energy > 0.0001;

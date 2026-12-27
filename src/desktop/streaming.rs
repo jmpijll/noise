@@ -18,6 +18,7 @@ use super::{
     UserEvent, dispatch_window_event,
     frames::{self, SharedFrames},
     game_follow::{self, FollowDecision, GameFollower, WindowInfo},
+    lifecycle::{PauseReason, ResumeDecision, ResumeSource, SharePauseState, should_pause_on_minimize},
     native_share::{self, Helper},
     resolve_ipc_doc,
     share_sources::{self, SourceKey},
@@ -63,6 +64,69 @@ struct Starting {
     follower: Option<GameFollower>,
 }
 
+/// Per-share metadata owned by the shell for pause/resume wire signalling
+/// (`streaming.set_paused`) and source revalidation (W170, W172, W193).
+struct ShareMeta {
+    start_id: String,
+    share_id: String,
+    source_key: Option<SourceKey>,
+    track: Option<u8>,
+    generation: Option<u64>,
+    pause: SharePauseState,
+    pause_writer: Option<native_share::PauseWriteQueue>,
+    wire_ever_paused: bool,
+}
+
+impl ShareMeta {
+    fn from_plan(
+        plan: &share_bridge::StartPlan<SourceKey>,
+        start_id: String,
+        server_url: &str,
+    ) -> Self {
+        let source_key = match &plan.source {
+            SourcePlan::Chosen(s) => Some(s.key.clone()),
+            SourcePlan::SystemPicker => None,
+        };
+        Self {
+            start_id,
+            share_id: plan.share_id.clone(),
+            source_key,
+            track: None,
+            generation: None,
+            pause: SharePauseState::default(),
+            pause_writer: native_share::PauseWriteQueue::spawn(
+                server_url,
+                plan.pin.clone(),
+                plan.session.clone(),
+                plan.channel,
+            ),
+            wire_ever_paused: false,
+        }
+    }
+
+    fn sync_wire_paused(&mut self) {
+        let (Some(track), Some(generation)) = (self.track, self.generation) else {
+            return;
+        };
+        // A fresh unpaused publication starts unpaused on the relay; only send
+        // once a pause has happened (and then send every state transition to
+        // `PauseWriteQueue`, which confirms delivery and retries on failure).
+        if !self.wire_ever_paused && !self.pause.paused {
+            return;
+        }
+        if self.pause.paused {
+            self.wire_ever_paused = true;
+        }
+        if let Some(writer) = &self.pause_writer {
+            writer.set_desired(native_share::PauseTarget {
+                track,
+                generation,
+                paused: self.pause.paused,
+            });
+        }
+    }
+}
+
 pub(super) struct Streaming {
     bridge: Bridge<SourceKey>,
     helpers: HashMap<u64, Helper>,
@@ -81,6 +145,21 @@ pub(super) struct Streaming {
     /// fence) go there even after the app switched servers, until the
     /// bridge releases the share ([`Effect::Release`]).
     servers: HashMap<u64, String>,
+    /// Per-share metadata for W170/W193 pause/resume signalling and source
+    /// revalidation.
+    meta: HashMap<u64, ShareMeta>,
+    /// Whether the PC is currently locked or asleep so shares starting or
+    /// switching sources stay paused immediately (N1b B1).
+    shell_blocked: Option<PauseReason>,
+    /// Pending source key replacement `(token, seq, key)` until committed.
+    pending_source_key: Option<(u64, u64, Option<SourceKey>)>,
+    /// Pending known-game flag `(token, seq, is_known_game)` until committed (N1b I3).
+    pending_is_game: Option<(u64, u64, bool)>,
+    /// Whether each share token is capturing a whole display (or an opaque
+    /// Windows system-picker item, treated conservatively as display for C08).
+    display_shares: HashMap<u64, bool>,
+    /// Pending source-change display flag `(token, seq, is_display)`.
+    pending_display_share: Option<(u64, u64, bool)>,
     /// Automatic launcher->game window follower for the active known-launcher share.
     follower: Option<(u64, GameFollower)>,
     /// `(token, seq)` of an in-flight automatic game-follow switch.
@@ -111,6 +190,12 @@ impl Streaming {
             frames: None,
             ancestor: Rc::default(),
             servers: HashMap::new(),
+            meta: HashMap::new(),
+            shell_blocked: None,
+            pending_source_key: None,
+            pending_is_game: None,
+            display_shares: HashMap::new(),
+            pending_display_share: None,
             follower: None,
             follow_seq: None,
             pending_follow: None,
@@ -123,9 +208,214 @@ impl Streaming {
         }
     }
 
+    /// Include a pending start or a helper still being retired, even when
+    /// the tray no longer has a committed title.
+    pub fn blocks_update(&self) -> bool {
+        !self.starting.is_empty() || !self.helpers.is_empty() || self.active_share_title().is_some()
+    }
+
     /// The active committed share's title (for the tray indicator).
     pub fn active_share_title(&self) -> Option<&str> {
         self.bridge.active_share_summary().map(|(_, title)| title)
+    }
+
+    /// `(paused, can_resume)` for the active committed native share.
+    pub fn active_pause_info(&self) -> (bool, bool) {
+        let Some((token, _)) = self.bridge.active_share_summary() else {
+            return (false, false);
+        };
+        self.meta
+            .get(&token)
+            .map_or((false, false), |m| (m.pause.paused, m.pause.can_resume()))
+    }
+
+    fn emit_pause_event(&self, ctx: &Context, token: u64) {
+        let Some(meta) = self.meta.get(&token) else { return };
+        let mut detail = json!({
+            "shareId": meta.share_id,
+            "startId": meta.start_id,
+            "state": if meta.pause.paused { "paused" } else { "live" },
+            "paused": meta.pause.paused,
+            "canResume": meta.pause.can_resume(),
+        });
+        if let Some(reason) = meta.pause.reason {
+            detail["reason"] = json!(reason.as_str());
+        }
+        dispatch_window_event(ctx.webview, "noise-desktop-share", &detail);
+    }
+
+    fn send_helper_pause(&mut self, ctx: &Context, token: u64, paused: bool) -> bool {
+        let Some(helper) = self.helpers.get_mut(&token) else { return false };
+        if helper.pause(paused).is_err() {
+            let _ = ctx.proxy.send_event(UserEvent::ShareHelperWriteFailed(token));
+            return false;
+        }
+        true
+    }
+
+    /// W193 / N1b B1: pause every live or starting native share immediately on
+    /// screen lock or sleep. Stops picture and stream audio at once before any
+    /// HTTP acknowledgement, announces `set_paused(true)` on the wire, and
+    /// keeps viewers connected.
+    pub fn on_lock_or_sleep(&mut self, ctx: Option<&Context>, proxy: &EventLoopProxy<UserEvent>, reason: PauseReason) {
+        self.shell_blocked = Some(reason);
+        // Fence every helper before contacting any WebView or relay.
+        for (&token, helper) in &mut self.helpers {
+            if helper.pause(true).is_err() {
+                let _ = proxy.send_event(UserEvent::ShareHelperWriteFailed(token));
+            }
+        }
+        let tokens: Vec<u64> = self.meta.keys().copied().collect();
+        for token in tokens {
+            let change = match self.meta.get_mut(&token) {
+                Some(meta) => {
+                    let change = meta.pause.on_lock_or_sleep(reason);
+                    meta.sync_wire_paused();
+                    change
+                }
+                None => continue,
+            };
+            if change.notify && let Some(ctx) = ctx {
+                self.emit_pause_event(ctx, token);
+            }
+        }
+    }
+
+    /// W193: on unlock/wake, stay paused until explicit Resume; update
+    /// `canResume` once all blockers have cleared.
+    pub fn on_unlock_or_wake(&mut self, ctx: Option<&Context>, still_blocked: bool) {
+        if !still_blocked {
+            self.shell_blocked = None;
+        }
+        let tokens: Vec<u64> = self.meta.keys().copied().collect();
+        for token in tokens {
+            let change = match self.meta.get_mut(&token) {
+                Some(meta) => meta.pause.on_unlock_or_wake(still_blocked),
+                None => continue,
+            };
+            if change.notify && let Some(ctx) = ctx {
+                self.emit_pause_event(ctx, token);
+            }
+        }
+    }
+
+    /// W170 / N1b I3: the capture helper noticed a catalogue-selected shared
+    /// window was minimised or restored. Games and active game-follow shares
+    /// are exempt from minimise pause; ordinary windows pause until Resume.
+    pub fn on_minimized(&mut self, ctx: &Context, token: u64, minimized: bool) {
+        // The worker has the actual window and its policy. The shell's
+        // source metadata can still be awaiting the format acknowledgement.
+        let change = match self.meta.get_mut(&token) {
+            Some(meta) => {
+                let change = meta.pause.on_minimized(minimized);
+                if minimized {
+                    meta.sync_wire_paused();
+                }
+                change
+            }
+            None => return,
+        };
+        if minimized {
+            self.send_helper_pause(ctx, token, true);
+        }
+        if change.notify {
+            self.emit_pause_event(ctx, token);
+        }
+    }
+
+    fn commit_minimize_policy(&self, token: u64, seq: u64) -> Option<bool> {
+        let (_, _, is_game) = self.pending_is_game.filter(|&(t, s, _)| (t, s) == (token, seq))?;
+        let following = self.follow_seq == Some((token, seq))
+            || self.pending_follow.as_ref().is_some_and(|(t, s, follower)| {
+                (*t, *s) == (token, seq) && follower.is_some()
+            });
+        Some(should_pause_on_minimize(is_game, following))
+    }
+
+    /// Explicit user Resume from the server page (N1b B3: requires an exact
+    /// non-empty `shareId` matching the active share).
+    pub fn resume_active_ipc(&mut self, ctx: &Context, share_id: &str) -> Result<(), &'static str> {
+        if share_id.is_empty() {
+            return Err("Missing share ID.");
+        }
+        self.resume_active_inner(ctx, Some(share_id))
+    }
+
+    /// Explicit user Resume from the native Windows system tray.
+    pub fn resume_active_tray(&mut self, ctx: &Context) -> Result<(), &'static str> {
+        self.resume_active_inner(ctx, None)
+    }
+
+    fn resume_active_inner(
+        &mut self,
+        ctx: &Context,
+        requested_share_id: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let Some((token, _)) = self.bridge.active_share_summary() else {
+            return Err("No active share to resume.");
+        };
+        let (matches_id, source_key) = match self.meta.get(&token) {
+            Some(meta) => {
+                let ok = requested_share_id.is_none_or(|req| meta.share_id == req);
+                (ok, meta.source_key.clone())
+            }
+            None => return Err("No active share to resume."),
+        };
+        if !matches_id {
+            return Err("Share is no longer active.");
+        }
+        let source = match &source_key {
+            Some(key) => share_sources::resume_source(key),
+            None if self.helpers.contains_key(&token) => ResumeSource::Ready,
+            None => ResumeSource::Gone,
+        };
+        let decision = match self.meta.get_mut(&token) {
+            Some(meta) => meta.pause.request_resume(source),
+            None => return Err("No active share to resume."),
+        };
+        match decision {
+            ResumeDecision::Resumed => {
+                if !self.send_helper_pause(ctx, token, false) {
+                    self.stop_active(ctx);
+                    return Err("The shared source is no longer available.");
+                }
+                if let Some(meta) = self.meta.get_mut(&token) {
+                    meta.sync_wire_paused();
+                }
+                self.emit_pause_event(ctx, token);
+                Ok(())
+            }
+            ResumeDecision::NotPaused => Ok(()),
+            ResumeDecision::Blocked(why) => Err(why),
+            ResumeDecision::SourceGone => {
+                self.stop_active(ctx);
+                Err("The shared source is no longer available.")
+            }
+        }
+    }
+
+    /// True from the moment a whole display (or opaque system-picker source) is
+    /// chosen for a start or requested in a source switch, until a change away
+    /// from it is confirmed or the share ends (C08 / W176 / N1b I7).
+    pub fn is_sharing_display(&self) -> bool {
+        self.display_shares.values().any(|&d| d)
+            || self
+                .pending_display_share
+                .is_some_and(|(_, _, is_display)| is_display)
+    }
+
+    fn source_is_game(source: &SourcePlan<SourceKey>) -> bool {
+        matches!(source, SourcePlan::Chosen(s) if s.kind == share_bridge::SourceKind::Game)
+    }
+
+    fn source_is_display(source: &SourcePlan<SourceKey>) -> bool {
+        match source {
+            SourcePlan::Chosen(s) => matches!(s.key, SourceKey::Display { .. }),
+            // The Windows system picker does not disclose whether the user
+            // picked a monitor or a window; treat conservatively as a display
+            // so DM/invite banners never leak over a shared screen.
+            SourcePlan::SystemPicker => true,
+        }
     }
 
     /// Stop whichever native share is currently running (e.g. from the tray).
@@ -231,6 +521,9 @@ impl Streaming {
             return;
         }
         if self.bridge.active_share_summary().map(|(t, _)| t) != Some(token) {
+            return;
+        }
+        if self.meta.get(&token).is_some_and(|m| m.pause.paused) {
             return;
         }
         let watching_game = follower
@@ -344,6 +637,11 @@ impl Streaming {
         };
         super::log::line("share", &format!("game-follow switching to {kind_label}"));
         self.follow_seq = Some((token, plan.seq));
+        // N1b I3: update stored source key & game flag when the auto-switch
+        // commits so Resume checks the live game window, not the closed launcher.
+        self.pending_source_key = Some((token, plan.seq, Some(key)));
+        self.pending_is_game = Some((token, plan.seq, kind_label == "game"));
+        self.pending_display_share = Some((token, plan.seq, false));
         self.apply(
             ctx,
             vec![Effect::Helper {
@@ -376,6 +674,20 @@ impl Streaming {
     /// The capture worker has already changed sources when it acknowledges
     /// commit, even if a subsequent host metadata write fails.
     fn finish_source(&mut self, ctx: &Context, token: u64, seq: u64, ok: bool) {
+        if self.pending_source_key.as_ref().is_some_and(|(t, s, _)| (*t, *s) == (token, seq))
+            && let Some((_, _, key)) = self.pending_source_key.take()
+            && ok
+            && let Some(meta) = self.meta.get_mut(&token)
+        {
+            meta.source_key = key;
+        }
+        self.pending_is_game.take_if(|(t, s, _)| (*t, *s) == (token, seq));
+        if self.pending_display_share.as_ref().is_some_and(|(t, s, _)| (*t, *s) == (token, seq))
+            && let Some((_, _, is_display)) = self.pending_display_share.take()
+            && ok
+        {
+            self.display_shares.insert(token, is_display);
+        }
         if self.pending_follow.as_ref().is_some_and(|(t, s, _)| (*t, *s) == (token, seq))
             && let Some((_, _, follower)) = self.pending_follow.take()
             && ok
@@ -437,6 +749,11 @@ impl Streaming {
         *self.ancestor.borrow_mut() = frames::ancestor_for(ctx.active_url);
         share_sources::release_cache();
         self.starting.clear();
+        self.meta.clear();
+        self.pending_source_key = None;
+        self.pending_is_game = None;
+        self.display_shares.clear();
+        self.pending_display_share = None;
         self.clear_follow();
         let effects = self.bridge.retire();
         self.apply(ctx, effects);
@@ -446,6 +763,11 @@ impl Streaming {
     pub fn shutdown(&mut self) {
         self.bridge.retire();
         self.starting.clear();
+        self.meta.clear();
+        self.pending_source_key = None;
+        self.pending_is_game = None;
+        self.display_shares.clear();
+        self.pending_display_share = None;
         self.clear_follow();
         {
             let (lock, cvar) = &*self.follow_gate;
@@ -472,13 +794,20 @@ impl Streaming {
                     if let HelperCommand::Abort { seq } = &command {
                         self.finish_source(ctx, token, *seq, false);
                     }
+                    let policy = match &command {
+                        HelperCommand::Commit { seq } => self.commit_minimize_policy(token, *seq),
+                        _ => None,
+                    };
                     if let Some(helper) = self.helpers.get_mut(&token) {
                         let exclude_pid = native_share::audio_exclude_pid(ctx.webview);
-                        let line = share_bridge::helper_command(
+                        let mut line = share_bridge::helper_command(
                             &command,
                             native_share::source_json,
                             exclude_pid,
                         );
+                        if let Some(enabled) = policy {
+                            line["pauseOnMinimize"] = json!(enabled);
+                        }
                         // Queued for the helper's writer thread; a failed
                         // write comes back as `helper_write_failed` (WP14
                         // item 26). A helper whose queue is full (it stopped
@@ -513,6 +842,17 @@ impl Streaming {
                 },
                 Effect::Release { token } => {
                     self.servers.remove(&token);
+                    self.meta.remove(&token);
+                    if self.pending_source_key.as_ref().is_some_and(|(t, _, _)| *t == token) {
+                        self.pending_source_key = None;
+                    }
+                    if self.pending_is_game.is_some_and(|(t, _, _)| t == token) {
+                        self.pending_is_game = None;
+                    }
+                    self.display_shares.remove(&token);
+                    if self.pending_display_share.is_some_and(|(t, _, _)| t == token) {
+                        self.pending_display_share = None;
+                    }
                 }
                 Effect::Probe { token } => {
                     if let (Some(Starting { plan, .. }), Some(server)) = (self.starting.get(&token), self.servers.get(&token)) {
@@ -611,6 +951,12 @@ impl Streaming {
                 Ok(plan) => {
                     self.pending_reply = Some((id, msg.doc.clone()));
                     self.servers.insert(plan.token, ctx.active_url.to_owned());
+                    let mut meta = ShareMeta::from_plan(&plan, text("startId"), ctx.active_url);
+                    if let Some(reason) = self.shell_blocked {
+                        meta.pause.on_lock_or_sleep(reason);
+                    }
+                    self.meta.insert(plan.token, meta);
+                    self.display_shares.insert(plan.token, Self::source_is_display(&plan.source));
                     // After an earlier share's fence, if one is still on its
                     // way (`Effect::Probe`).
                     if self.bridge.may_probe(plan.token) {
@@ -636,6 +982,13 @@ impl Streaming {
                     let token = plan.token;
                     let mut effects = Vec::new();
                     if let Some(source) = &plan.source {
+                        let key = match source {
+                            SourcePlan::Chosen(s) => Some(s.key.clone()),
+                            SourcePlan::SystemPicker => None,
+                        };
+                        self.pending_source_key = Some((token, plan.seq, key));
+                        self.pending_is_game = Some((token, plan.seq, Self::source_is_game(source)));
+                        self.pending_display_share = Some((token, plan.seq, Self::source_is_display(source)));
                         self.pending_follow = Some((token, plan.seq, Self::follower_for(source)));
                     }
                     effects.push(Effect::Helper {
@@ -758,10 +1111,36 @@ impl Streaming {
             return; // Stopped or retired meanwhile: launch nothing.
         }
         let exclude_pid = native_share::audio_exclude_pid(ctx.webview);
-        match Helper::start(&plan, ctx.active_url, &origin, streaming, endpoint, exclude_pid, ctx.proxy.clone()) {
+        let initially_paused = self.shell_blocked.is_some()
+            || self.meta.get(&token).is_some_and(|m| m.pause.paused);
+        if let Some(reason) = self.shell_blocked
+            && let Some(meta) = self.meta.get_mut(&token)
+        {
+            meta.pause.on_lock_or_sleep(reason);
+        }
+        let pause_on_minimize = should_pause_on_minimize(
+            Self::source_is_game(&plan.source),
+            follower.is_some(),
+        );
+        match Helper::start(
+            &plan,
+            ctx.active_url,
+            &origin,
+            streaming,
+            endpoint,
+            exclude_pid,
+            initially_paused,
+            pause_on_minimize,
+            ctx.proxy.clone(),
+        ) {
             Ok(helper) => {
                 self.helpers.insert(token, helper);
                 self.install_follow(token, follower, ctx);
+                // If the PC locked/slept while the host probe was in flight,
+                // keep the helper paused and notify the page once live.
+                if initially_paused {
+                    self.send_helper_pause(ctx, token, true);
+                }
                 // If a bundled preview frame already attached while `probe_host`
                 // was in flight, its earlier `Preview { enabled: true }` effect
                 // had no helper yet. Send it now so the sender preview starts.
@@ -784,6 +1163,10 @@ impl Streaming {
     }
 
     pub fn helper_line(&mut self, ctx: &Context, token: u64, line: HelperLine) {
+        let published = match &line {
+            HelperLine::Published { track, generation } => Some((*track, *generation)),
+            _ => None,
+        };
         let failed_seq = match &line {
             HelperLine::UpdateFailed { seq, .. } => Some(*seq),
             _ => None,
@@ -795,10 +1178,32 @@ impl Streaming {
         let source_closed = matches!(line, HelperLine::SourceClosed);
         let effects = self.bridge.helper_line(token, line);
         self.apply(ctx, effects);
+        if let Some((track, generation)) = published {
+            let should_notify = if let Some(meta) = self.meta.get_mut(&token) {
+                meta.track = Some(track);
+                meta.generation = Some(generation);
+                meta.sync_wire_paused();
+                meta.pause.paused
+            } else {
+                false
+            };
+            if should_notify {
+                self.emit_pause_event(ctx, token);
+            }
+        }
         if let Some(seq) = failed_seq {
             self.finish_source(ctx, token, seq, false);
         } else if let Some(seq) = committed_seq {
             self.finish_source(ctx, token, seq, true);
+            // N1b B1: a source change that commits while paused must stay
+            // paused on both helper and wire.
+            if self.meta.get(&token).is_some_and(|m| m.pause.paused) {
+                self.send_helper_pause(ctx, token, true);
+                if let Some(meta) = self.meta.get_mut(&token) {
+                    meta.sync_wire_paused();
+                }
+                self.emit_pause_event(ctx, token);
+            }
         }
         if source_closed {
             if let Some((t, f)) = self.follower.as_mut()
@@ -842,6 +1247,18 @@ impl Streaming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimize_policy_travels_with_the_matching_source_commit() {
+        let mut streaming = Streaming::new();
+        streaming.pending_is_game = Some((7, 42, true));
+        assert_eq!(streaming.commit_minimize_policy(7, 42), Some(false));
+        assert_eq!(streaming.commit_minimize_policy(7, 41), None);
+        streaming.pending_is_game = Some((7, 43, false));
+        assert_eq!(streaming.commit_minimize_policy(7, 43), Some(true));
+        streaming.follow_seq = Some((7, 43));
+        assert_eq!(streaming.commit_minimize_policy(7, 43), Some(false));
+    }
 
     #[test]
     fn helper_loss_during_source_change_releases_only_its_pending_follow() {
@@ -910,5 +1327,30 @@ mod tests {
         s.set_caps(caps());
         let state = s.state(Some(DocumentClass::Host)).unwrap().unwrap();
         assert_eq!(state["pickerFrame"], "https://picker.noise.invalid/picker.html");
+    }
+
+    /// N1b I7: private notifications are hidden from the moment a display is
+    /// chosen (start or pending switch) until a change away from it is
+    /// confirmed.
+    #[test]
+    fn display_suppression_covers_starting_and_pending_switches_until_confirmed() {
+        let mut s = Streaming::new();
+        assert!(!s.is_sharing_display());
+        // Display chosen at startNativeShare (even before helper commit).
+        s.display_shares.insert(1, true);
+        assert!(s.is_sharing_display());
+        // Request switch away to a window: stays suppressed until confirmed.
+        s.pending_display_share = Some((1, 10, false));
+        assert!(s.is_sharing_display());
+        // Confirm switch to window -> lifts suppression.
+        s.pending_display_share = None;
+        s.display_shares.insert(1, false);
+        assert!(!s.is_sharing_display());
+        // Request switch back to a display -> suppressed immediately before commit.
+        s.pending_display_share = Some((1, 11, true));
+        assert!(s.is_sharing_display());
+        // Abort / cancel -> lifts suppression.
+        s.pending_display_share = None;
+        assert!(!s.is_sharing_display());
     }
 }

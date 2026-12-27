@@ -16,24 +16,27 @@ import { isMacApp, macHotkey } from './mac-settings.mjs';
 //   desktop()            the Windows app's hotkey state ({ globalHotkeys,
 //                        pttEnabled, pttLabel }) or null in a browser
 //   captureDesktopPtt()  records the global push-to-talk key (bridge)
-//   openDesktop()        Settings › Windows app
 //   signal               ends the page's listeners
-export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = null, saveDesktopHotkey = null, cancelDesktopCapture = null, openDesktop = null, toast, signal } = {}) {
+export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = null, saveDesktopHotkey = null, cancelDesktopCapture = null, toast, signal } = {}) {
   let desktopError = null;
   let desktopCapture = null;
   let cancelledAt = 0;
   let recording = null; // { id }
   let warning = null; // { id, conflict, combo, reset }
   let drawing = false; // a redraw moves focus; that blur is not the user's
-  let muteCombo = Keys.binding('mute'), muteCode = '', macGlobal = false, savingScope = isMacApp();
+  const modern = Keys.hasVoiceHotkeys();
+  const scopes = new Map();
+  for (const id of modern ? Keys.macVoiceActions : isMacApp() ? ['mute'] : []) {
+    const saved = Keys.macKey(id);
+    scopes.set(id, { combo:Keys.binding(id), code:saved?.key || '', global:!!saved?.global, revision:0 });
+  }
   const live = el('p', 'kb-feedback');
   live.setAttribute('role', 'status');
   live.id = 'keybinds-status';
-  const intro = el('p', 'media-hint', 'Keys for this device. Changes apply at once. Keys that type a letter work outside text fields.');
   const list = el('div', 'kb-list');
   list.setAttribute('role', 'list');
   list.setAttribute('aria-label', 'Keybinds');
-  const reset = el('button', 'kb-reset-all', 'Reset all keys');
+  const reset = el('button', 'btn kb-reset-all', 'Reset all keys');
   reset.type = 'button';
   reset.onclick = () => {
     stop();
@@ -48,7 +51,8 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
       toast('Keybinds restored');
     });
   };
-  root.replaceChildren(intro, live, list, reset);
+  list.title = 'Single letters work outside text fields.';
+  root.replaceChildren(live, list, reset);
 
   const say = (text) => { live.textContent = text; };
   // A key nobody has: the warning that says so (no conflict is "free").
@@ -104,8 +108,8 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     const keys = el('span', 'k');
     const globalFixed = d?.globalHotkeys && Keys.DESKTOP_GLOBAL[s.id];
     const combo = globalFixed ? Keys.DESKTOP_GLOBAL[s.id] : Keys.binding(s.id);
-    const macMute = isMacApp() && s.id === 'mute';
-    const where = whereText(s, d);
+    const macScope = scopes.get(s.id);
+    const where = macScope ? null : whereText(s, d);
     if (globalFixed) {
       const button = el('button', 'kb-key');
       button.type = 'button';
@@ -153,7 +157,7 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
       chip.id = 'kb-where-' + s.id;
       chip.title = where.text;
       keys.append(chip);
-    } else if (!macMute) {
+    } else if (!macScope) {
       const chip = el('span', 'scope', 'in app');
       chip.id = 'kb-where-' + s.id;
       keys.append(chip);
@@ -195,15 +199,16 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     }
     line.append(keys);
     wrap.append(line);
-    if (macMute) {
+    if (macScope) {
       const label = el('label', 'mac-scope', 'Use shortcut in');
       const scope = el('select');
-      scope.id = 'mac-mute-scope';
-      scope.dataset.ctl = 'scope:mute';
+      scope.id = 'mac-' + s.id + '-scope';
+      scope.dataset.ctl = 'scope:' + s.id;
+      scope.setAttribute('aria-label', 'Use ' + s.label + ' shortcut in');
       scope.append(new Option('Noise only', 'local'), new Option('Any app during calls', 'global'));
-      scope.value = macGlobal ? 'global' : 'local';
-      scope.disabled = savingScope || !combo;
-      scope.onchange = () => saveScope(scope.value === 'global');
+      scope.value = macScope.global ? 'global' : 'local';
+      scope.disabled = !!macScope.saving || !combo || (modern && !Keys.macKey(s.id));
+      scope.onchange = () => saveScope(s.id, scope.value === 'global');
       label.append(scope);
       wrap.append(label);
     }
@@ -211,7 +216,7 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     const notes = [];
     if (where && where.text !== 'global' && where.text !== 'outside text fields') notes.push(where.text);
     if (Keys.DESKTOP_GLOBAL[s.id]) {
-      notes.push(d && !d.globalHotkeys ? 'Turn on global hotkeys in Settings › Windows app to use it with Noise in the background.' : '');
+      notes.push(d && !d.globalHotkeys ? 'Turn on global mute and deafen shortcuts above to use this key in the background.' : '');
     }
     // A combo that may type a character on this layout (shortcuts.mjs
     // mayType, the rule the gate applies): it never fires in a text field.
@@ -220,6 +225,8 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     if (notesText) wrap.append(el('p', 'kb-note', notesText.charAt(0).toUpperCase() + notesText.slice(1)));
     // Push to talk in the Windows app: its own global key, recorded natively.
     if (s.id === 'ptt' && d) wrap.append(desktopPtt(d));
+    if (macScope && Keys.macKey(s.id)?.error && desktopError?.id !== s.id)
+      wrap.append(el('p', 'kb-note', 'Couldn’t read this shortcut. Choose a scope to try again.'));
     if (desktopError?.id === s.id) { const error = el('p', 'kb-note', desktopError.message); error.setAttribute('role', 'alert'); wrap.append(error); }
     if (warning?.id === s.id) wrap.append(banner(warning));
     return wrap;
@@ -272,14 +279,14 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     name.id = 'kb-name-ptt-global';
     line.append(name);
     const keys = el('span', 'k');
-    if (d.pttEnabled) {
+    if (captureDesktopPtt) {
       const button = el('button', 'kb-key');
       button.type = 'button';
       button.id = 'kb-ptt-global';
       button.dataset.ctl = 'ptt-global';
       if (desktopCapture?.id === 'ptt') button.append(el('span', 'rec', 'Press a key or mouse button…'));
       else button.append(kbd(d.pttLabel || 'Not set'));
-      button.setAttribute('aria-label', 'Global push to talk: ' + (d.pttLabel || 'not set') + '. Change');
+      button.setAttribute('aria-label', 'Global push-to-talk: ' + (d.pttLabel || 'not set') + '. Change');
       button.onclick = async () => {
         if (!captureDesktopPtt || desktopCapture) return;
         const capture = { id: 'ptt', active: true };
@@ -288,17 +295,9 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
         try { if (await captureDesktopPtt(() => capture.active) === 'cancelled' && capture.active) cancelledAt = Date.now(); }
         finally { if (desktopCapture === capture) desktopCapture = null; draw(); }
       };
-      keys.append(button, el('span', 'scope is-global', 'global'));
-    } else {
-      keys.append(el('span', 'kb-unset', 'Off'));
-      if (openDesktop) {
-        const turn = el('button', 'kb-link', 'Turn on');
-        turn.type = 'button';
-        turn.dataset.ctl = 'desktop-on';
-        turn.onclick = () => openDesktop();
-        keys.append(turn);
-      }
-    }
+      button.title = 'Press a key, Mouse 4 or Mouse 5.';
+      keys.append(button, el('span', d.pttEnabled ? 'scope is-global' : 'scope', d.pttEnabled ? 'global' : 'Off'));
+    } else keys.append(el('span', 'kb-unset', d.pttEnabled ? d.pttLabel || 'Not set' : 'Off'));
     line.append(keys);
     return line;
   }
@@ -412,7 +411,7 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     const typed = kind !== 'types' ? null : e.key === 'Dead'
       ? { kind: 'typed', title: Keys.keyLabel(combo) + ' starts an accent on this layout', text: 'Text fields need it. Pick another combination.' }
       : { kind: 'typed', title: Keys.keyLabel(combo) + ' is AltGr: it types “' + e.key + '” on this layout', text: 'Text fields need it. Pick another combination.' };
-    if (isMacApp() && s.id === 'mute' && !typed && !Keys.conflict(s.id, combo)) muteCode = e.code;
+    if (scopes.has(s.id) && !typed && !Keys.conflict(s.id, combo)) scopes.get(s.id).code = e.code;
     const problem = typed || Keys.setBinding(s.id, combo, { desktop: desktop() });
     if (problem) {
       // As the mockup draws it: the row keeps recording and the warning
@@ -430,44 +429,62 @@ export function mountKeybinds(root, { desktop = () => null, captureDesktopPtt = 
     list.querySelector('[data-record="' + s.id + '"]')?.focus();
   }
 
-  async function saveScope(global) {
-    const scope = list.querySelector('#mac-mute-scope');
+  async function saveScope(id, global) {
+    const item = scopes.get(id);
+    const scope = list.querySelector('#mac-' + id + '-scope');
     const focused = document.activeElement === scope;
-    savingScope = true;
+    const revision = ++item.revision;
+    item.saving = true;
     desktopError = null;
     if (scope) scope.disabled = true;
-    if (global) list.querySelector('#binding-mute').disabled = true;
+    if (global) list.querySelector('#binding-' + id).disabled = true;
     try {
-      const payload = macHotkey(muteCombo, global, muteCode);
-      if (await window.noiseMac.request('hotkey', payload) === false) throw Error('This shortcut is unavailable. Try another combination.');
-      macGlobal = global;
-      say(global ? 'Mute works in any app during calls.' : 'Mute works in Noise only.');
+      const payload = macHotkey(item.combo, global, item.code);
+      if (modern) payload.action = id;
+      const saved = await window.noiseMac.request('hotkey', payload);
+      if (signal?.aborted || revision !== item.revision) return;
+      if (saved === false) throw Error('This shortcut is unavailable. Try another combination.');
+      item.global = (saved?.global ?? global) === true;
+      if (modern) Keys.showMacKey(id, saved?.key != null ? saved : payload);
+      say(Keys.shortcut(id).label + (item.global ? ' works in any app during calls.' : ' works in Noise only.'));
     } catch (error) {
-      desktopError = { id: 'mute', message: error.message || 'Couldn’t change the shortcut. Try again.' };
+      if (signal?.aborted || revision !== item.revision) return;
+      desktopError = { id, message: error.message || 'Couldn’t change the shortcut. Try again.' };
     } finally {
-      savingScope = false;
-      if (!signal?.aborted) {
+      if (revision === item.revision && !signal?.aborted) {
+        item.saving = false;
         draw();
-        if (focused && document.activeElement === document.body) list.querySelector('#mac-mute-scope')?.focus();
+        if (focused && document.activeElement === document.body) list.querySelector('#mac-' + id + '-scope')?.focus();
       }
     }
   }
-  if (isMacApp()) {
+  if (isMacApp() && !modern) {
+    const mute = scopes.get('mute');
+    mute.saving = true;
     window.noiseMac.request('getHotkey').then(hotkey => {
-      macGlobal = hotkey?.global === true;
-      if (hotkey?.key) muteCode = hotkey.key;
+      if (mute.revision) return;
+      mute.global = hotkey?.global === true;
+      if (hotkey?.key) mute.code = hotkey.key;
     }).catch(() => {
       desktopError = { id: 'mute', message: 'Couldn’t read the Mac shortcut. Choose a scope to try again.' };
-    }).finally(() => { savingScope = false; if (!signal?.aborted) draw(); });
+    }).finally(() => { if (!mute.revision) mute.saving = false; if (!signal?.aborted) draw(); });
   }
-  // A change here or in another tab: draw again (focus stays on the same
-  // control) and recheck any open warning against the new bindings.
-  window.addEventListener('noise:keybinds', () => {
-    if (isMacApp() && muteCombo !== Keys.binding('mute')) {
-      muteCombo = Keys.binding('mute');
-      if (!recording || recording.id !== 'mute') muteCode = '';
-      // Changing or resetting a key never opts a new binding into global use.
-      saveScope(false);
+  // Rebinding, resetting or reassigning a key always clears global use.
+  window.addEventListener('noise:keybinds', ({ detail }) => {
+    for (const [id, item] of scopes) {
+      const combo = Keys.binding(id);
+      if (detail?.mac) {
+        if (detail.mac === id) {
+          const key = Keys.macKey(id);
+          item.global = key.global;
+          item.code = key.key || '';
+          item.combo = combo;
+        }
+      } else if (item.combo !== combo) {
+        item.combo = combo;
+        if (recording?.id !== id) item.code = '';
+        void saveScope(id, false);
+      }
     }
     const changedWarning = recheck();
     draw();

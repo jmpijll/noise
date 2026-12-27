@@ -44,6 +44,7 @@ try {
     if ($Suite -ne 'Browser') {
         Invoke-NoiseNodeCheck @('--test','scripts/test-auth-persistence.mjs') 'Sign in, restore and revoke sessions'
         Invoke-NoiseNodeCheck @('scripts/browser/mac-call.mjs') 'Mac call menu, muted rejoin and paused viewer'
+        Invoke-NoiseNodeCheck @('scripts/browser/call-sleep.mjs') 'No open mic after sleep or a restored tab'
     }
     if ($Suite -ne 'Unit') {
         Invoke-NoiseNodeCheck @('scripts/test-web-rooms.mjs','--binary',$server) 'Invite, reconnect, chat and watch two streams'
@@ -84,6 +85,7 @@ try {
     }
     if ($Suite -ne 'Unit') {
         Invoke-NoiseNodeCheck @('scripts/browser/design-system.mjs')
+        Invoke-NoiseNodeCheck @('scripts/browser/consistency.mjs','--binary',$server) 'Measure screens against the design rules'
         Invoke-NoiseNodeCheck @('scripts/browser/foundations.mjs') 'Compare settings, join and sharing layouts'
         Invoke-NoiseNodeCheck @('scripts/browser/settings-profiles.mjs',$server) 'Save, relink and forget a headset'
         Invoke-NoiseNodeCheck @('scripts/browser/join-devices.mjs') 'Check devices privately before switching rooms'
@@ -94,6 +96,7 @@ try {
         Invoke-NoiseNodeCheck @('scripts/browser/app-shell.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/chat-feedback.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/invites.mjs','--binary',$server)
+        Invoke-NoiseNodeCheck @('scripts/browser/parity.mjs','--binary',$server) 'One behaviour on every client'
         Invoke-NoiseNodeCheck @('scripts/browser/sidebar.mjs','--binary',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/chat-touch.mjs',$server)
         Invoke-NoiseNodeCheck @('scripts/browser/role-autosave.mjs',$server)

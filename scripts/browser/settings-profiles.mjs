@@ -59,7 +59,7 @@ try {
   assert.deepEqual(await read(`[document.querySelector('#sd-ns').hidden, ${q(help)}.ariaLabel, ${q(help)}.ariaExpanded,
     document.querySelector('#sd-mic').checkVisibility(), !!document.querySelector('#auto-fallback'),
     document.querySelector('#sd-reports').hidden, document.querySelector('#sd-external-previews').hidden]`),
-    [true, 'About Noise suppression', 'false', true, false, false, false]);
+    [true, 'About Noise suppression', 'false', false, false, true, false]);
   await key(help, 'Enter', 13);
   assert.equal(await read(q('#sd-ns') + '.checkVisibility()'), true);
   assert.equal(await read(q(help) + ".getAttribute('aria-describedby')"), 'sd-ns');
@@ -75,7 +75,7 @@ try {
     const r = b.getBoundingClientRect();
     return [b.textContent, b.ariaLabel, ...[field.width, r.width, r.left-field.right, r.y + r.height/2 - field.y - field.height/2].map(n => Math.round(n) || 0)];
   })`);
-  assert.deepEqual(await geometry(), [['Test','Test microphone',256,80,8,0],['Test','Test output',256,80,8,0]]);
+  assert.deepEqual(await geometry(), [['Test','Test microphone',256,80,8,0],['Test','Test speaker',256,80,8,0]]);
   await key(mic, 'Enter', 13);
   await wait(q(mic) + ".ariaLabel === 'Stop mic test'");
   assert.deepEqual((await geometry())[0].slice(2), [256,80,8,0]);
@@ -84,6 +84,7 @@ try {
   await wait(q('#settings-toast-text') + ".textContent.includes('Test sound played')");
   assert.equal(await read('window.captures'), 1);
 
+  await click(page, '#more-voice');
   await select('first');
   assert.equal(await read(q('#restore-output') + '.checked'), false);
   const profile = () => read("JSON.parse(localStorage.getItem('noise.web.headsets.v1')).rows.find(row=>row.id === 'first')");

@@ -103,7 +103,7 @@ function makeDriver(b, h) {
       await app.ready();
       const room = h.channels[key];
       await app.click(`#voice-room-${room} [data-action=join-voice]`);
-      await app.click('.join-actions button:last-child');
+      await app.eval("document.querySelector('.join-prompt [data-action=confirm-voice]')?.click()");
       await app.waitFor('in voice', "document.querySelector('.media-call')?.textContent.includes('Voice connected')");
     },
   };
@@ -388,7 +388,7 @@ async function auditRenderedTheme({ checkFocus = true, requiredTargets = [] } = 
       const isMediaBox = el.matches('.media-tile');
       const isMediaSurface = el.matches('.stream-picture, .stream-picture *, .voice-participant > .nm, .voice-participant > .nm *, .still-age, .still-age *, .tile-watch, .tile-watch *, .person-actions, .person-actions *, .spec-pill, .spec-pill *, .stream-stats-overlay, .stream-stats-overlay *, .stream-ended .mid, .stream-ended .mid *, .decode-state, .decode-state *, .gif-remove-btn, .gif-remove-btn *');
       const isAvatarEl = el.matches('.avatar, .avatar > span, .avatar > canvas, .avatar > .avatar-image, .default-portrait');
-      const isLiveBadgeEl = el.matches('.badge, .occupant-live-tag, .occupant-live-tag > span, .tile-live-pill, .newline span, .stream-picture .live, .dock-live.is-active, .dock-live.is-active .vc-label, .dock-live.is-active svg.i, .dock-live.is-active svg.i use');
+      const isLiveBadgeEl = el.matches('.badge, .occupant-live-tag, .occupant-live-tag > span, .tile-live-pill, .newline span, .stream-picture .live, .dock-live.is-active, .dock-live.is-active .vc-label, .dock-live.is-active svg.i, .dock-live.is-active svg.i use, .stream-toast .live-badge');
       const isRedInkEl = el.matches('.dock-leave, .dock-leave svg.i, .dock-leave svg.i use, .btn-danger, .btn-danger svg.i, .btn-danger svg.i use, #call-pill-leave, #call-pill-leave svg.i, #call-pill-leave svg.i use, .call-pill .ib.bad, .call-pill .ib.bad svg.i, .call-pill .ib.bad svg.i use');
 
       const snap = {
@@ -762,6 +762,8 @@ const STANDARD_STATES = [
       if (size[0] >= 1440) {
         await press('ArrowDown');
         await app.waitFor('result shown', "!document.querySelector('#search-ctxbar').hidden && !!document.querySelector('#feed .post.is-jumped')");
+        // The jump highlight ends after 2.4 s: hold it while nine themes are read.
+        await app.eval("clearTimeout(document.querySelector('#feed .post.is-jumped').jumpTimer)");
       }
     },
   },
@@ -802,7 +804,7 @@ const STANDARD_STATES = [
     targets: () => ['#server-name-input'],
     async setup(app) {
       await app.click('#open-settings');
-      await app.click('[data-page=overview]');
+      await app.click('[data-page=health]');
       await app.waitFor('server overview', "document.querySelector('#settings-editor')?.open && !!document.querySelector('#server-name-input')?.checkVisibility()");
     },
   },
@@ -828,7 +830,7 @@ const STANDARD_STATES = [
         if (String(url).includes('/api/v1/request') && /set_server_profile/.test(String(init?.body))) return new Response(JSON.stringify({ ok: false, error: 'forbidden' }), { status: 200, headers: { 'content-type': 'application/json' } });
         return real(url, init); }; })()`);
       await app.click('#open-settings');
-      await app.click('[data-page=overview]');
+      await app.click('[data-page=health]');
       await app.eval(`(() => { const i = document.querySelector('#server-name-input'); i.value = 'After Hours Club'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
       await app.click('#server-profile-save');
       await app.waitFor('refused', "document.querySelector('#server-profile-status')?.dataset.state === 'error' && !!document.querySelector('#server-profile-form .sst-actions button')");
@@ -842,6 +844,9 @@ const STANDARD_STATES = [
       await app.click('#open-settings');
       await app.click('[data-page=health]');
       await app.waitFor('health ready', "document.querySelector('.health-view')?.dataset.health === 'ready' && !!document.querySelector('.hl-plot .hl-peak')");
+      // W225: the chart sits in Details, closed at first.
+      await app.click('#health-advanced > summary');
+      await app.waitFor('chart shown', "!!document.querySelector('.hl-plot .hl-peak')?.checkVisibility()");
       await app.eval("document.querySelector('.hl-plot .hl-peak')?.scrollIntoView({ block: 'center' })");
     },
   },
@@ -873,21 +878,31 @@ const STREAMING_STATES = [
   {
     name: 'golive',
     sizes: [[1440, 900], [390, 844]],
-    targets: () => ['.share-presets', '.grant-warning', '.stream-sheet .submit'],
+    // W239: the picker holds sources and the warning; quality moved to Change.
+    targets: () => ['.capture-source', '.grant-warning'],
     async setup(app) {
       await app.eval("if (!document.querySelector('#share-details-on').checked) document.querySelector('#share-details-on').click()");
       await streamingShot(app, 'golive');
-      // Frame the presets, diagnostic warning and action together on narrow screens.
+      await app.eval("document.querySelector('.grant-warning').scrollIntoView({ block: 'nearest' })");
+    },
+    async extra(app, sizeLabel) {
+      await app.click('.capture-source[data-id="2"]');
+      await app.waitFor('publisher', "document.querySelector('.sender-tile')?.textContent.includes('Code editor')");
+      await app.click('.dockbar .dock-live');
+      await app.click('.sharing-menu:popover-open [data-control=chart]');
+      await app.waitFor('quality presets', "!!document.querySelector('.stream-sheet .share-presets')?.checkVisibility()");
+      // Frame the presets and the action together on narrow screens.
       await app.eval("document.querySelector('.stream-sheet .submit').scrollIntoView({ block: 'nearest' })");
+      return runAudit(app.browser, 'golive-quality', sizeLabel, { requiredTargets: ['.share-presets', '.stream-sheet .submit'] });
     },
   },
   {
     name: 'stream-decode',
-    scene: 'decode',
+    scene: 'decode-none',
     sizes: [[1440, 900], [390, 844]],
     targets: () => ['.decode-state', '.decode-state > span', '.decode-state .why', '.decode-state .back'],
     async setup(app) {
-      await streamingShot(app, 'decode');
+      await streamingShot(app, 'decode-none');
       await app.eval(`(() => { const v = document.querySelector('.stream-picture > video'); if (v) v.poster = ${JSON.stringify(BLACK_POSTER_PNG)}; })()`);
     },
     async extra(app, sizeLabel) {
@@ -903,12 +918,20 @@ const STREAMING_STATES = [
     name: 'stream-toasts',
     scene: 'join',
     sizes: [[1440, 900], [390, 844]],
-    targets: (size) => ['.stream-toast[data-kind=mic]', ...(size[0] >= 1440 ? ['.stream-toast[data-kind=grant]'] : [])],
+    targets: (size) => ['.call-state [data-action=mic-help]', ...(size[0] >= 1440 ? ['.stream-toast[data-kind=grant]'] : [])],
     async setup(app, size) {
       await streamingShot(app, size[0] >= 1440 ? 'toasts' : 'mic-toast');
     },
   },
 ];
+
+// A browser closed while in voice keeps the call on that "device" at the
+// host, and the next browser cannot join: leave first.
+async function leaveAndClose(b) {
+  await b.evaluate("document.querySelector('[data-action=leave-voice]')?.click()").catch(() => {});
+  await wait(500);
+  await b.close().catch(() => {});
+}
 
 async function runBatch(states, harnessOpts) {
   const h = await startDevUi({ port: 0, seed: 'demo', sessionFile: false, binary, log: () => {}, ...harnessOpts });
@@ -949,8 +972,8 @@ async function runBatch(states, harnessOpts) {
             console.log(`ok   ${st.name}@${sizeLabel} (${activeThemes.length} themes, ${res.textCount} text, ${res.focusCount} focus)`);
           }
         } finally {
-          await b.evaluate("document.querySelector('[data-action=share-screen][aria-pressed=true]')?.click()").catch(() => {});
-          await b.close().catch(() => {});
+          await b.evaluate("document.querySelector('[data-action=share-screen][aria-pressed=true]')?.click();document.querySelector('.sharing-menu:popover-open .danger')?.click()").catch(() => {});
+          await leaveAndClose(b);
         }
       }
     }
@@ -976,6 +999,8 @@ async function runInvite() {
         await b.navigate(h.origin + '/client/#' + h.pin + '.' + h.fixtureInvite);
         const app = makeDriver(b, h);
         await app.waitFor('invite card', "document.querySelector('#inv-card')?.dataset.state === 'valid' && document.fonts.status === 'loaded'");
+        // The folded parts are audited too: the details and the pictures.
+        await b.evaluate("document.querySelector('#inv-info').click(); document.querySelector('#inv-face').click()");
         await wait(200);
         const res = await runAudit(b, 'invite', sizeLabel, { requiredTargets: ['#inv-card'] });
         checks += activeThemes.length;
@@ -1043,7 +1068,7 @@ async function runMutationSelfTests() {
       assert.ok(caught.length > 0, 'Self-test failed: raw #102040 Stop watching background was not rejected! Output: ' + JSON.stringify(res.failures));
       console.log(`self-test raw #102040 Stop watching background -> failed audit as expected (${caught.length} token failure(s))`);
     } finally {
-      await bVoice.close().catch(() => {});
+      await leaveAndClose(bVoice);
     }
 
     // Mutation 4: the phone quality chip's glass back at inset:10px 0 while
@@ -1057,10 +1082,10 @@ async function runMutationSelfTests() {
       assert.ok(caught.length > 0, 'Self-test failed: phone chip ring beside its glass was not rejected! Output: ' + JSON.stringify(res.failures));
       console.log(`self-test phone chip ring beside its glass -> failed audit as expected (${caught.length} focus failure(s))`);
     } finally {
-      await bPhone.close().catch(() => {});
+      await leaveAndClose(bPhone);
     }
 
-    hStream.voiceScene = 'decode';
+    hStream.voiceScene = 'decode-none';
     const { b: bDecode, app: appDecode } = await openSignedIn(hStream, [1440, 900]);
     try {
       await STREAMING_STATES[2].setup(appDecode, [1440, 900]);
@@ -1071,7 +1096,7 @@ async function runMutationSelfTests() {
       assert.ok(caught.length > 0, 'Self-test failed: bright-poster 4.09:1 decode guidance was not rejected! Output: ' + JSON.stringify(res.failures));
       console.log(`self-test bright-poster decode guidance (4.09:1) -> failed audit as expected (${caught.length} contrast failure(s))`);
     } finally {
-      await bDecode.close().catch(() => {});
+      await leaveAndClose(bDecode);
     }
   } finally {
     await hStream.close();

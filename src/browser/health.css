@@ -16,23 +16,14 @@
 @media (min-width: 651px) {
   #settings-editor [data-settings="health"] { padding: var(--sp-10) calc(var(--sp-10) + var(--tap) + var(--sp-4)) var(--sp-10) var(--sp-8); }
 }
-#settings-editor [data-settings="health"] > [data-page="overview"]:not([hidden]) { display: inline-flex; align-items: center; gap: var(--control-gap); min-height: var(--ctl-h-md); padding: 0 var(--control-pad-x); border-radius: var(--control-radius); margin-top: var(--sp-7); }
 @media (min-width: 1140px) {
   /* As the other pages (settings.css): a tall page's 10 px bar sits in the
      right padding, so the 752 px column keeps its width when it scrolls. */
   #settings-editor [data-settings="health"] { padding: var(--sp-10) 30px var(--sp-6) 48px; scrollbar-gutter: stable; }
-  /* The link to Name & icon sits at the end of the title row, not under the cards. */
-  #settings-editor [data-settings="health"]:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-content: start; }
-  #settings-editor [data-settings="health"] > #health-content { grid-area: 1 / 1 / 2 / 3; min-width: 0; }
-  #settings-editor [data-settings="health"] > [data-page="overview"]:not([hidden]) { grid-area: 1 / 2; align-self: start; justify-self: end; z-index: 1; margin-top: var(--sp-1); }
-  /* The title row keeps clear of that link: a long server name wraps the
-     status pill and the Server badge before they reach it (40 characters
-     at most). */
-  #settings-editor [data-settings="health"]:has(> [data-page="overview"]:not([hidden])) .hl-title { padding-right: 136px; }
+
 }
 @media (max-width: 650px) {
   #settings-editor [data-settings="health"] { padding: var(--sp-6); }
-  #settings-editor [data-settings="health"] > [data-page="overview"]:not([hidden]) { min-height: var(--tap); }
 }
 
 /* ------------------------------------------------------------ layout */
@@ -49,6 +40,12 @@
 .health-view code { font: 500 var(--fs-4) var(--mono); color: var(--fg2); }
 .health-view .hl-pad { padding: 0 var(--panel-pad); }
 
+.health-view [data-slot="alerts"] .hl-chk:first-child { border-top: 0; }
+.health-view [data-slot="alerts"] .hl-chk-t { grid-column: 2 / -1; }
+#settings-editor #health-advanced { background: transparent; border: 0; }
+#settings-editor #health-advanced > summary { background: var(--bg1); border: 1px solid var(--line); border-radius: var(--r-2xl); }
+#health-advanced > .hl-meta { margin-block: var(--sp-6); }
+#health-advanced > .hl-note { margin-bottom: var(--sp-6); }
 .hl-head { display: block; margin-bottom: var(--sp-6); }
 #settings-editor .health-view .hl-title,
 .health-view .hl-title {
@@ -176,16 +173,14 @@
 .hl-how p { margin: var(--sp-3) 0 0; font: 400 var(--fs-4)/1.45 var(--ui); color: var(--fg2); }
 
 /* ------------------------------------------------------------ update & recovery */
-.hl-upd { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-7); padding: var(--sp-7) var(--panel-pad) var(--sp-5); }
+.hl-upd { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-7); padding: var(--sp-7) var(--panel-pad); }
 .hl-upd-t { flex: 1 1 240px; display: grid; gap: var(--sp-1); min-width: 0; }
 .hl-upd-t h4 { font-size: var(--fs-8); font-weight: 600; }
 .hl-upd-t small { color: var(--fg3); font-size: var(--fs-5); }
 .hl-upd-t .hl-err { color: var(--red); }
-.hl-steps-wrap { border-top: 1px solid var(--line); }
 .hl-steps-wrap > summary { padding: var(--sp-3) var(--panel-pad); color: var(--fg2); font-size: var(--fs-5); font-weight: 600; border-radius: 0 0 var(--r-2xl) var(--r-2xl); }
 .hl-steps-wrap[open] > summary { border-radius: 0; }
-/* The open steps scroll inside the card so the update card stays compact
-   (matching the mockup's height) and the reachability card stays at y≈475. */
+/* Keep long recovery scripts within their own scrolling region. */
 .hl-steps-body {
   max-height: 154px;
   overflow-y: auto;
@@ -399,21 +394,14 @@
   .health-view .hl-table summary, .health-view .hl-how summary { display: inline-flex; align-items: center; min-height: var(--tap); }
 }
 @media (pointer: coarse) {
-  #settings-editor .health-view :is(.hl-btn, .hl-ask select, summary),
-  #settings-editor [data-settings="health"] > [data-page="overview"]:not([hidden]) { min-height: var(--tap); }
+  #settings-editor .health-view :is(.hl-btn, .hl-ask select, summary) { min-height: var(--tap); }
   .health-view .hl-table summary { display: inline-flex; align-items: center; }
 }
 
 /* ------------------------------------------------------------ member prompt */
 .reach-prompt {
   width: min(440px, calc(100vw - 24px));
-  padding: var(--sp-9);
-  border: 1px solid var(--line2);
-  border-radius: var(--r-2xl);
-  background: var(--bg2);
-  color: var(--fg);
 }
-.reach-prompt::backdrop { background: var(--scrim); }
 .reach-prompt h2 { margin: 0 0 var(--sp-5); font-size: var(--fs-10); }
 .reach-prompt p { margin: 0 0 var(--sp-5); color: var(--fg2); font-size: var(--fs-6); line-height: 1.45; }
 .reach-prompt .hl-note { color: var(--fg); }

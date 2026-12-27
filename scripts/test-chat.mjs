@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  parseMarkdown, visibleText, excerpt, mentions, visibleLinks, safeHref, highlight, continuesGroup, GROUP_GAP_MS,
+  parseMarkdown, visibleText, excerpt, mentions, visibleLinks, hasSpoiler, safeHref, highlight, continuesGroup, GROUP_GAP_MS, formattingEdit,
   slashMatches, parseSlash, SLASH_COMMANDS, mentionQuery, mentionMatches, emojiRank, emojiSearch,
   readState, newerReadState, withLocalRead, unreadView, railCounts, badgeCount, arrival, inboxEntries, inboxAgo,
 } from '../src/browser/chat.mjs';
@@ -19,13 +19,16 @@ const inline = (text, opts) => {
   return blocks[0].children;
 };
 // Every node type the parser can emit; anything else would be a bug.
-const KNOWN = new Set(['text', 'code', 'strong', 'em', 'del', 'u', 'spoiler', 'link', 'mention', 'emoji']);
+const KNOWN = new Set(['text', 'code', 'strong', 'em', 'del', 'u', 'spoiler', 'link', 'mention', 'emoji',
+  'kbd', 'sub', 'sup', 'small', 'mark', 'details', 'summary', 'br', 'hr', 'task', 'list']);
 function walk(blocks, visit) {
-  const inl = (nodes) => { for (const n of nodes) { visit(n); if (n.c) inl(n.c); } };
+  const inl = (nodes) => { for (const n of nodes) { visit(n); if (n.c) inl(n.c); if (n.list) walk([n.list], visit); } };
   for (const b of blocks) {
     if (b.type === 'para') inl(b.children);
-    else if (b.type === 'quote') walk(b.children, visit);
+    else if (b.type === 'quote' || b.type === 'details') walk(b.children, visit);
     else if (b.type === 'list') b.items.forEach(inl);
+    else if (b.type === 'table') for (const row of b.rows) row.forEach(inl);
+    else if (b.type === 'rule') continue;
     else if (b.type === 'spoiler') walk(b.children, visit);
     else assert.equal(b.type, 'code');
   }
@@ -92,6 +95,146 @@ test('quotes and lists', () => {
   assert.equal(blocks[2].items.length, 2);
   assert.equal(blocks[3].ordered, true);
   assert.equal(blocks[3].start, 3);
+});
+
+test('composer selections, continued markers and empty items are each one edit', () => {
+  for (const mark of ['**', '*', '__']) {
+    assert.deepEqual(formattingEdit('A word!', 2, 6, mark), { start: 2, end: 6, text: mark + 'word' + mark, select: mark.length });
+    assert.equal(formattingEdit('A word!', 2, 2, mark), null);
+  }
+  for (const [before, after] of [
+    ['- a', '- a\n- '], ['   9) b', '   9) b\n   10) '], ['3. b', '3. b\n4. '], ['• ok', '• ok\n• '],
+    ['- [X] Done', '- [X] Done\n- [ ] '], ['> quote', '> quote\n> '], ['> > more', '> > more\n> > '],
+    ['> - done', '> - done\n> - '], ['> - ', '> '], ['> ', ''], ['> > ', '> '], ['text\n  * ', 'text\n'],
+    ['- [ ] ', ''], ['- [x]', ''], ['1. ', ''], ['>>> ', ''],
+  ]) {
+    const change = formattingEdit(before, before.length, before.length);
+    assert.ok(change, before);
+    assert.equal(before.slice(0, change.start) + change.text + before.slice(change.end), after);
+  }
+  for (const raw of ['plain', '```\n- a', '> ```js\n> - a', '```\n>>>', '```js\n  >>> ', '>>> already continues']) {
+    assert.equal(formattingEdit(raw, raw.length, raw.length), null);
+  }
+  assert.equal(formattingEdit('- item', 2, 6), null);
+});
+
+test('the design library keeps both message views and its keyboard-scrollable table', () => {
+  const library = readFileSync(new URL('../docs/design-system/index.html', import.meta.url), 'utf8');
+  const sample = library.slice(library.indexOf('<details id="message-formatting"'), library.indexOf('<details><summary>Message actions and recovery'));
+  for (const id of ['formatting-source', 'formatting-view', 'formatting-rendered']) assert.ok(sample.includes('id="' + id + '"'));
+  assert.match(sample, /class="md-table"[^>]+tabindex="0"/);
+  assert.match(sample, /<details class="md-details"><summary>Route notes<\/summary>/);
+  assert.doesNotMatch(sample, /<h[1-6]\b/);
+});
+
+test('message heading levels, small text, a divider and one quote through the last line', () => {
+  const blocks = parseMarkdown('# One\n## Two\n### Three\n-# Note\n---\n>>> **four**\nfive\n\nsix');
+  assert.deepEqual(blocks.map(b => b.style || b.type), ['h1', 'h2', 'h3', 'small', 'rule', 'quote']);
+  assert.equal(visibleText(blocks), 'One\nTwo\nThree\nNote\nfour\nfive\n\nsix');
+  assert.equal(excerpt(blocks), 'One Two Three Note four five six');
+  for (const body of ['#general', '#### Four', '-#small', '--- after', '#\u00a0text', '\\# One']) {
+    assert.equal(visibleText(parseMarkdown(body)), body.replace('\\', ''));
+  }
+});
+
+test('nested lists keep mixed numbering, task states, mentions, links and plain text', () => {
+  const [b] = parseMarkdown('- [X] Done\n  3. @Alex\n    * https://example.org/x\n  4. go\n- [ ] Later', { names: ['Alex'] });
+  assert.deepEqual(b.items.map(c => c[0].checked), [true, false]);
+  const sub = b.items[0].at(-1).list;
+  assert.equal(sub.start, 3);
+  assert.equal(sub.items.length, 2);
+  assert.equal(sub.items[0].at(-1).list.ordered, false);
+  assert.ok(mentions([b], 'Alex'));
+  assert.deepEqual(visibleLinks([b]), ['https://example.org/x']);
+  assert.equal(visibleText([b]), 'Done\n@Alex\nhttps://example.org/x\ngo\nLater');
+  const body = Array.from({ length: 10 }, (_, n) => '  '.repeat(n) + '- x').join('\n');
+  let depth = 1;
+  walk(parseMarkdown(body), n => { if (n.list) depth++; });
+  assert.equal(depth, 6);
+});
+
+test('table separators respect escaped pipes, code, spoilers, links and bounds', () => {
+  const blocks = parseMarkdown('| Time | Who |\n|:-----|----:|\n| `a|b` | @Alex |\n| x\\|y | ||secret|| |\n1|https://example.org/x', { names: ['Alex'] });
+  assert.equal(blocks[0].type, 'table');
+  assert.equal(blocks[0].rows.length, 4);
+  assert.equal(visibleText(blocks), 'Time\tWho\na|b\t@Alex\nx|y\t' + CONCEALED + '\n1\thttps://example.org/x');
+  assert.ok(mentions(blocks, 'Alex') && hasSpoiler(blocks));
+  assert.deepEqual(visibleLinks(blocks), ['https://example.org/x']);
+  const long = parseMarkdown('a|b\n---|---\n' + 'x|y\n'.repeat(60));
+  assert.equal(long[0].rows.length, 51);
+  assert.equal(visibleText(long).split('\n').length, 61);
+  assert.equal(parseMarkdown('a|'.repeat(13) + '\n' + '---|'.repeat(13))[0].type, 'para');
+  assert.equal(parseMarkdown('a|b|c\n---|---')[0].type, 'para');
+});
+
+test('only paired, attribute-free tags style text and literal code stays inert', () => {
+  for (const [tag, t] of Object.entries({ b: 'strong', strong: 'strong', i: 'em', em: 'em', u: 'u', ins: 'u', s: 'del', del: 'del',
+    kbd: 'kbd', sub: 'sub', sup: 'sup', mark: 'mark', small: 'small' })) {
+    assert.equal(shape(inline('<' + tag + '>value</' + tag + '>')), t + '(value)');
+    assert.equal(visibleText(parseMarkdown('<' + tag + '>open')), '<' + tag + '>open');
+  }
+  const code = parseMarkdown('<code>@Alex **bold** https://example.org/ <b>text</b> `a`</code>', { names: ['Alex'] });
+  assert.equal(visibleText(code), '@Alex **bold** https://example.org/ <b>text</b> `a`');
+  assert.deepEqual(visibleLinks(code), []);
+  assert.equal(mentions(code, 'Alex'), false);
+  const text = '<details><summary>Read <b>more</b></summary>Line<br>next<hr>last</details>';
+  assert.equal(visibleText(parseMarkdown(text)), 'Read more\nLine\nnext\nlast');
+  assert.equal(inline(text)[0].c[0].t, 'summary');
+  for (const raw of ['<b id=x>foo</b>', '<i class="a">foo</i>', '<kbd onclick="run()">x</kbd>', '<img src=https://example.org/a.png>',
+    '<a href="https://example.org">x</a>', '<summary>text</summary>', '<br title="x">', '<style>red</style>', '<svg onload=run()>',
+    '<video>', '<audio>', '<iframe>', '<script>', '<form>', '<input>', '<math>', '<b>unclosed']) {
+    const b = parseMarkdown(raw);
+    assert.equal(visibleText(b), raw);
+    assert.deepEqual(visibleLinks(b), []);
+  }
+  assert.equal(visibleText(parseMarkdown('<details>'.repeat(7) + 'x' + '</details>'.repeat(7))), '<details>x</details>');
+});
+
+test('a details disclosure can hold a list, a table, fenced code and spoilers', () => {
+  for (const join of ['', '\n']) {
+    const body = '<details>' + join + '<summary>More **info**</summary>\n- @Alex\nA|B\n---|---\n1|2\n```\n</details>\n```\n||\nsecret\n||\n</details>\nend';
+    const blocks = parseMarkdown(body, { names: ['Alex'] });
+    assert.deepEqual(blocks.map(b => b.type), ['details', 'para']);
+    assert.deepEqual(blocks[0].children.map(b => b.type), ['para', 'list', 'table', 'code', 'spoiler']);
+    assert.ok(mentions(blocks, 'Alex') && hasSpoiler(blocks));
+    assert.equal(visibleText(blocks), 'More info\n@Alex\nA\tB\n1\t2\n</details>\n' + CONCEALED + '\nend');
+  }
+  assert.equal(visibleText(parseMarkdown('<details>\n- item')), '<details>\nitem');
+});
+
+test('extracting a summary cannot expose text after an old spoiler opener', () => {
+  for (const body of [
+    '<details>\n<summary>||</summary>\nQuiet test word\n</details>',
+    '<DETAILS><SUMMARY>||</SUMMARY>\nQuiet test word\n</DETAILS>',
+  ]) {
+    const blocks = parseMarkdown(body);
+    assert.ok(hasSpoiler(blocks));
+    assert.doesNotMatch(exposed(blocks), /Quiet test word/);
+    assert.doesNotMatch(visibleText(blocks), /Quiet test word/);
+  }
+});
+
+test('spoilers conceal every new block and inline pattern before tags can pair', () => {
+  const hidden = 'secret @Alex https://example.org/private';
+  for (const source of [
+    '||\n# H\n-# ' + hidden + '\n---\nA|B\n---|---\n' + hidden + '|cell\n||',
+    '>>> Note\n||\n' + hidden + '\n||',
+    '<details>\n<summary>||' + hidden + '||</summary>\n- ||' + hidden + '\n</details>\n' + hidden,
+    'A|B\n---|---\n||' + hidden + '|more\n' + hidden + '|last\n# ' + hidden,
+    '- [x] ||' + hidden + '\n  1. ' + hidden + '\n- [ ] ' + hidden,
+    '<details><summary>||' + hidden + '||</summary>||' + hidden + '</details>',
+    '<mark>||' + hidden + '</mark>||', '||<small>' + hidden + '||</small>',
+    '<code>||' + hidden + '||</code>', '<b title="||' + hidden + '">', '<b>||' + hidden,
+    '`before\n# older ` ||' + hidden + '`', '||<code>' + hidden + '</code>||',
+    '||\n' + '<details>'.repeat(300) + hidden + '</details>'.repeat(300) + '\n||',
+    '||\n- [x] ' + hidden + '\n>>> ' + hidden + '\n||',
+  ]) {
+    const blocks = parseMarkdown(source, { names: ['Alex'] });
+    assert.ok(hasSpoiler(blocks), source);
+    assert.equal(mentions(blocks, 'Alex'), false, source);
+    assert.deepEqual(visibleLinks(blocks), [], source);
+    for (const view of [visibleText(blocks), excerpt(blocks), exposed(blocks)]) assert.doesNotMatch(view, /secret|@Alex|private/, source);
+  }
 });
 
 test('autolinks: http(s) only, trailing punctuation trimmed, balanced parentheses kept', () => {
@@ -611,6 +754,36 @@ test('parsing scales linearly up to the body limit', () => {
   }
 });
 
+test('bounded tags, tables and nested lists scale up to the body limit', () => {
+  for (const unit of ['<i>', '<details>\n', '<details><summary>x</summary>\n- x\n</details>\n',
+    '<kbd>**x**</kbd>', '<i a', '<br>', '| A | B |\n| -- | -- |\n| a | ||hidden|| |\n\n', '- [ ] a\n  1. b\n    * c\n',
+    'a|b\n--|--\n' + 'x '.repeat(24) + '| x\n\n', '>>> a\n', '## `a\n||x`\n']) {
+    const [small, large] = scaling([fill(unit, 8192), fill(unit, BODY_LIMIT)], ([a, b]) => b < 200 && b < a * 8 + 3);
+    assert.ok(large < 200 && large < small * 8 + 3, JSON.stringify(unit) + ' ' + small + ' / ' + large + ' ms');
+  }
+});
+
+test('a trailing bare bar cannot undo concealment across split code spans', () => {
+  const unit = '## `a\n||x`\n';
+  // 8192 ends at the standalone ||, 32768 ends at the closing backtick.
+  // Both need the same block grammar, including when cut in the next line.
+  for (const n of [8192, 16384, 32768]) {
+    const blocks = parseMarkdown(fill(unit, n));
+    assert.equal(blocks[0].style, 'h2');
+    assert.ok(hasSpoiler(blocks));
+    assert.doesNotMatch(visibleText(blocks), /x/);
+    assert.doesNotMatch(excerpt(blocks), /x/);
+  }
+});
+
+test('split code spans and open bars scale in quotes, lists, tables and tags', () => {
+  for (const unit of ['> ## `a\n> ||x`\n', '- `a\n- ||x`\n', 'A|B\n---|---\n`a|b\n||x`|y\n\n',
+    '<details>\n<summary>`a</summary>\n||x`\n</details>\n']) {
+    const [small, large] = scaling([fill(unit, 8192), fill(unit, BODY_LIMIT)], ([a, b]) => b < 200 && b < a * 8 + 3);
+    assert.ok(large < 200 && large < small * 8 + 3, JSON.stringify(unit) + ' ' + small + ' / ' + large + ' ms');
+  }
+});
+
 test('unclosed spoilers in list items stay linear and hidden', () => {
   // Each item's opener stays open to the end; a later item is nested in the
   // first MAX_DEPTH of them only, never rebuilt for every earlier one.
@@ -641,9 +814,118 @@ test('interior blank lines stay linear', () => {
   }
 });
 
+test('named links show the real host, enforce security rules and never drop the site in excerpts (W244)', () => {
+  const nodes = inline('[Patch notes](https://example.org/patch) are out');
+  assert.deepEqual(nodes.map((n) => n.t), ['link', 'text']);
+  assert.equal(nodes[0].named, true);
+  assert.equal(nodes[0].v, 'Patch notes');
+  assert.equal(nodes[0].host, 'example.org');
+  assert.equal(nodes[0].href, 'https://example.org/patch');
+  assert.equal(visibleText(parseMarkdown('[Patch notes](https://example.org/patch) are out')),
+    'Patch notes (https://example.org/patch) are out');
+  // The word cut lands inside a link that itself still fits.
+  const near = excerpt(parseMarkdown('12345678901234567890123456 [Click](https://evil.example/abc). More words here to fill'), 60);
+  assert.ok(near.includes('evil.example') && near.length <= 60, near);
+  for (let max = 12; max < 90; max++) {
+    const cut = excerpt(parseMarkdown('Look at this [Click me](https://evil.example/abc)!!! More words here to fill the line up'), max);
+    assert.ok(cut.length <= max && (!cut.includes('Click') || cut.includes('evil.example')), max + ': ' + cut);
+  }
+  assert.deepEqual(visibleLinks(parseMarkdown('[Patch notes](https://example.org/patch)')),
+    ['https://example.org/patch']);
+  // Balanced parentheses, non-default ports, default ports, IDN look-alikes.
+  const wiki = inline('[Noise](https://en.wikipedia.org/wiki/Noise_(software))');
+  assert.equal(wiki[0].named, true);
+  assert.equal(wiki[0].href, 'https://en.wikipedia.org/wiki/Noise_(software)');
+  assert.equal(wiki[0].host, 'en.wikipedia.org');
+  assert.equal(inline('[Local](http://example.org:8080/a)')[0].host, 'example.org:8080');
+  assert.equal(inline('[HTTPS](https://example.org:443/a)')[0].host, 'example.org');
+  const idn = inline('[Look-alike](https://аpple.com/login)');
+  assert.equal(idn[0].named, true);
+  assert.equal(idn[0].host, 'xn--pple-43d.com');
+  assert.equal(idn[0].href, 'https://xn--pple-43d.com/login');
+  assert.equal(visibleText(parseMarkdown('[Look-alike](https://аpple.com/login)')),
+    'Look-alike (https://xn--pple-43d.com/login)');
+  // Innocent names, same host, and inline emphasis inside or around a named link.
+  for (const ok of [
+    '[Release v2.3.0](https://example.org/v2.3.0)',
+    '[Dr. Smith](https://example.org/bio)',
+    '[example.org](https://example.org/patch)',
+    '[**Patch** notes](https://example.org/patch)',
+    '**[Patch notes](https://example.org/patch)**',
+  ]) {
+    const blocks = parseMarkdown(ok);
+    const links = [];
+    walk(blocks, (n) => { if (n.t === 'link' && n.named) links.push(n); });
+    assert.equal(links.length, 1, ok);
+  }
+  // Security rejections: non-http(s), userinfo, hidden/empty/bidi/control names,
+  // misleading address-like names, spoilers inside names, nested links.
+  for (const bad of [
+    '[click](javascript:alert(1))',
+    '[click](data:text/html,hi)',
+    '[click](file:///etc/passwd)',
+    '[click](mailto:a@example.org)',
+    '[click](//evil.example/x)',
+    '[click](/relative)',
+    '[click](https://good.example@evil.example/)',
+    '[click](https://user:pass@evil.example/)',
+    '[](https://example.org/)',
+    '[   ](https://example.org/)',
+    '[\u200b](https://example.org/)',
+    '[\u2800](https://example.org/)',
+    '[\u3164](https://example.org/)',
+    '[\u202ePatch notes](https://example.org/)',
+    '[Patch\nnotes](https://example.org/)',
+    '[**\u200b**](https://example.org/)',
+    '[https://bank.example](https://evil.example/login)',
+    '[https://example.org/safe](https://example.org/evil)',
+    '[bank.example](https://evil.example/login)',
+    '[paypal.com — sign in](https://evil.example/)',
+    '[paypal\u2024com](https://evil.example/)',
+    '[' + String.fromCodePoint(...[...'paypal'].map(c => 0x1d41a + c.charCodeAt(0) - 97)) + '.' + String.fromCodePoint(...[...'com'].map(c => 0x1d41a + c.charCodeAt(0) - 97)) + '](https://evil.example/)',
+    '[\u24df\u24d0\u24e8.\u24d2\u24de\u24dc](https://evil.example/)',
+    '[pay\u200bpal.com](https://evil.example/)',
+    '[bank**.**example](https://evil.example/)',
+    '[аpple.com](https://apple.com/)',
+    '[apple.com](https://аpple.com/)',
+    '[192.168.1.1](https://evil.example/)',
+    '[localhost:8080](https://evil.example/)',
+    '[::1](https://evil.example/)',
+    '[user@paypal.com](https://evil.example/)',
+    '[example.org/safe](https://example.org/evil)',
+    '[see:paypal.com](https://evil.example/)',
+    '[||secret||](https://example.org/)',
+  ]) {
+    const blocks = parseMarkdown(bad);
+    let namedCount = 0;
+    walk(blocks, (n) => { if (n.t === 'link' && n.named) namedCount++; });
+    assert.equal(namedCount, 0, 'must reject named link: ' + JSON.stringify(bad));
+  }
+  // Spoilers around named links hide both label and target.
+  const concealed = parseMarkdown('||[secret label](https://secret.example/x)||');
+  assert.equal(visibleText(concealed), CONCEALED);
+  assert.deepEqual(visibleLinks(concealed), []);
+  // Truncated excerpts never show a named link's name without its real site.
+  const longLink = parseMarkdown('[Click here right now to claim your very long reward before midnight](https://evil.example/phish)');
+  const short = excerpt(longLink, 60);
+  assert.ok(short.length <= 60, short);
+  assert.ok(short.includes('evil.example'), short);
+  const midLink = parseMarkdown('Look at [a very long misleading link title that keeps going](https://evil.example/x)');
+  const midShort = excerpt(midLink, 36);
+  assert.ok(midShort.length <= 36, midShort);
+  assert.ok(midShort.includes('evil.example'), midShort);
+  const tinyRoom = parseMarkdown('Prefix text before [some link](https://very-long-hostname.example.org/path)');
+  const tinyShort = excerpt(tinyRoom, 25);
+  assert.ok(tinyShort.length <= 25, tinyShort);
+  assert.ok(!tinyShort.includes('some link'), tinyShort);
+  // Whitespace padding inside a label collapses so it cannot push the host away.
+  assert.equal(inline('[Patch   notes   ](https://example.org/patch)')[0].v, 'Patch notes');
+});
+
 test('pathological input stays fast', () => {
   for (const text of ['*'.repeat(30000), '_a'.repeat(15000), '`'.repeat(30000), '**a'.repeat(10000), '||'.repeat(15000),
-    '> '.repeat(5000), 'https://x.test/' + '('.repeat(20000), '@'.repeat(30000), '~~a'.repeat(10000)]) {
+    '> '.repeat(5000), 'https://x.test/' + '('.repeat(20000), '@'.repeat(30000), '~~a'.repeat(10000),
+    '['.repeat(20000), '[a](https://x.y/'.repeat(2000), '[a](https://user@x.y/a)'.repeat(1400)]) {
     const t0 = performance.now();
     const blocks = parseMarkdown(text, { names: ['Jamie'] });
     visibleText(blocks);

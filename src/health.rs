@@ -2030,6 +2030,8 @@ pub fn leg(client: Option<ClientLeg>, observed: Option<&'static str>) -> Value {
 
 struct Token {
     request: i64,
+    /// What we asked the member to test, even if DNS changes mid-probe.
+    webrtc: Option<SocketAddr>,
     expires: Instant,
     seen: ProbeSeen,
     native_done: bool,
@@ -2055,6 +2057,14 @@ impl std::fmt::Debug for ProbeTokens {
 
 impl ProbeTokens {
     pub fn issue(&self, request: i64) -> Result<[u8; 16]> {
+        self.issue_for_endpoint(request, None)
+    }
+
+    pub(crate) fn issue_for_endpoint(
+        &self,
+        request: i64,
+        webrtc: Option<SocketAddr>,
+    ) -> Result<[u8; 16]> {
         let token: [u8; 16] = ring::rand::generate(&ring::rand::SystemRandom::new())
             .map_err(|_| anyhow::anyhow!("generating a probe token"))?
             .expose();
@@ -2065,6 +2075,7 @@ impl ProbeTokens {
             token,
             Token {
                 request,
+                webrtc,
                 expires: now + PROBE_TTL,
                 seen: ProbeSeen::default(),
                 native_done: false,
@@ -2119,11 +2130,15 @@ impl ProbeTokens {
     /// What the host saw for `request` so far. The token stays live: forget
     /// it with [`ProbeTokens::remove`] once the report is stored.
     pub fn peek(&self, request: i64) -> ProbeSeen {
+        self.peek_with_endpoint(request).0
+    }
+
+    pub(crate) fn peek_with_endpoint(&self, request: i64) -> (ProbeSeen, Option<SocketAddr>) {
         let tokens = self.tokens.lock().unwrap();
         tokens
             .values()
             .find(|t| t.request == request)
-            .map(|t| t.seen.clone())
+            .map(|t| (t.seen.clone(), t.webrtc))
             .unwrap_or_default()
     }
 
@@ -2235,6 +2250,19 @@ mod tests {
         for outside in ["8.8.8.8", "100.128.0.1", "2001:4860::8888", "::ffff:1.1.1.1"] {
             assert_eq!(vantage(outside.parse().unwrap()), "outside", "{outside}");
         }
+    }
+
+    #[test]
+    fn probes_remember_the_address_sent_to_each_member() {
+        let probes = ProbeTokens::default();
+        let old = "203.0.113.1:47991".parse().unwrap();
+        let new = "203.0.113.2:47991".parse().unwrap();
+        probes.issue_for_endpoint(1, Some(old)).unwrap();
+        probes.issue_for_endpoint(2, Some(new)).unwrap();
+        assert_eq!(probes.peek_with_endpoint(1).1, Some(old));
+        assert_eq!(probes.peek_with_endpoint(2).1, Some(new));
+        probes.remove(1);
+        assert_eq!(probes.peek_with_endpoint(1).1, None);
     }
 
     #[test]

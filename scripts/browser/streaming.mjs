@@ -19,16 +19,28 @@ function driver(b,h) {
     },
     async click(s) {await app.waitFor(s,q(s)+' && !'+q(s)+'.disabled');await b.evaluate(q(s)+'.click()');},
     async ready(){await app.waitFor('channel list',q('#voice-room-'+h.channels.lounge));},
+    // One voice lease per member: a page that reloads or closes mid-call keeps
+    // it until it expires, and the next join is refused. Leave first and wait
+    // for the host to hear it.
+    async leave() {
+      await b.evaluate("['on','connecting'].includes(document.body?.dataset.call) && document.querySelector('.dock-leave')?.click()");
+      const client_id=crypto.randomUUID(), end=Date.now()+20000;
+      while(Date.now()<end) {
+        const r=await h.api('jamie','account',{op:'online_members',client_id,voice_channel:null,takeover:false}).catch(()=>null);
+        if(r && !r.voice_elsewhere) return;
+        await sleep(200);
+      }
+      throw Error('the host still has this member in voice');
+    },
     async openChannel(key){await app.click('#channels button[data-id="'+h.channels[key]+'"]');},
-    async joinVoice(key){await app.ready();await app.openChannel(key); await app.click('.join-actions button:last-child'); await app.waitFor('call',"document.querySelector('.media-call')?.textContent.includes('Voice connected')");},
+    async joinVoice(key){await app.ready();await app.openChannel(key); await b.evaluate("document.querySelector('[data-action=confirm-voice], .join-actions button:last-child')?.click()"); await app.waitFor('call',"document.querySelector('.media-call')?.textContent.includes('Voice connected')");},
     async key(key,code,vk,mods=0) { const data={key,code,windowsVirtualKeyCode:vk,modifiers:mods}; for(const type of ['keyDown','keyUp']) await b.send('Input.dispatchKeyEvent',{type,...data,...(key === 'Enter' && type === 'keyDown' ? {text:'\r'} : {})}); },
   };
   return app;
 }
-async function inspectReference(b) {
-  await b.navigate(new URL('../../docs/ux-hillclimb/mockup.html?bare#golive',import.meta.url).href);
-  return b.evaluate(`(()=>{show('golive');const width=parseFloat(getComputedStyle(document.querySelector('.sheet')).width);show('share');const m=getComputedStyle(document.querySelector('[data-n=menu]'));return {width,menuWidth:parseFloat(m.width),menuBg:m.backgroundColor,menuRadius:m.borderRadius};})()`);
-}
+// The Go live sheet and Sharing menu as the design mockup draws them (measured
+// from it; the mockup is not part of this repository).
+const REFERENCE={width:760,menuWidth:280,menuBg:'rgb(24, 24, 27)',menuRadius:'12px'};
 const textOf=s=>q(s)+'?.textContent';
 installCleanup();
 const binary=process.env.NOISE_TEST_SERVER_BINARY;
@@ -54,11 +66,11 @@ async function publication(h) {
   return (await r.json()).result.tracks.find(t=>t.kind==='video' && t.member_id===members.jamie.member_id);
 }
 async function nativeChecks(h) {
-  const b=await launchBrowser({label:'wp8-regressions',disableGpu:true,autoSelectDesktop:true}),a=driver(b,h);
-  const fresh=async()=>{await b.navigate('about:blank');await b.navigate(h.signInUrl());await a.ready();};
+  const b=await launchBrowser({label:'wp8-regressions',disableGpu:true,autoSelectDesktop:true,profileRoot:h.profiles}),a=driver(b,h);
+  const fresh=async()=>{await a.leave();await b.navigate('about:blank');await b.navigate(h.signInUrl());await a.ready();};
   try {
     await b.send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,mobile:false,deviceScaleFactor:1});
-    await fresh(); await goLiveSheet(a); await a.click('.capture-source[data-id="2"]'); await a.click(sheet+' .submit');
+    await fresh(); await goLiveSheet(a); await a.click('.capture-source[data-id="2"]');
     await a.waitFor('live sender',q('.sender-tile'));
     for (const [width,height] of [[1440,900],[820,560],[390,844]]) await check('R1 focus geometry @'+width,async()=>{
       await b.send('Emulation.setDeviceMetricsOverride',{width,height,mobile:false,deviceScaleFactor:1});
@@ -66,12 +78,18 @@ async function nativeChecks(h) {
       await a.click('#stage-view-grid');
       await a.waitFor('two tiles in Grid',q('.voice-stage.stream-duo'));
       const size=()=>a.eval("[...document.querySelectorAll('.media-tiles .media-tile .stream-picture')].map(e=>e.getBoundingClientRect().width)");
-      const grid=await size(); await a.click('.sender-tile'); await a.waitFor('focused sender',q('.solo-focus .sender-tile.primary-stream')); const focus=await size();
+      const grid=await size();
+      // A phone pages one stream at a time and a tap reaches only the page in
+      // view: swipe to your own stream first.
+      const ownPage="(()=>{const r=document.querySelector('.voice-stage .sender-tile').getBoundingClientRect();return r.left>=-1&&r.right<=innerWidth+1&&r.width>=innerWidth*0.9})()";
+      if(width<600){await a.eval(q('.voice-stage .sender-tile')+".scrollIntoView({block:'nearest',inline:'start'})"); await a.waitFor('own stream swiped to',ownPage);}
+      await a.click('.sender-tile'); await a.waitFor('focused sender',q('.solo-focus .sender-tile.primary-stream')); const focus=await size();
       if(width<600){
         // Phone (WP13 decision, round 11): two upright streams are a pager, one
-        // stream at a time at full width; focusing a stream shows its page.
+        // stream at a time at full width; a focused stream moves to the front
+        // and its page stays in view.
         await a.waitFor('pager',"document.body.dataset.streamPager==='true'");
-        await a.waitFor('focused page in view',"(()=>{const t=document.querySelector('.solo-focus .sender-tile.primary-stream'),r=t.getBoundingClientRect();return r.left>=-1&&r.right<=innerWidth+1&&r.width>=innerWidth*0.9})()");
+        await a.waitFor('focused page in view',"document.querySelector('.voice-stage .media-tiles').firstElementChild.matches('.sender-tile.primary-stream') && "+ownPage);
       } else assert.ok(focus[0]>grid[1]+4 && focus[0]>focus[1]*1.4,JSON.stringify({grid,focus}));
       console.log(width+' px, picture widths in Grid / Focus: '+grid.join('/')+' → '+focus.join('/'));
     });
@@ -80,7 +98,7 @@ async function nativeChecks(h) {
       assert.ok(await a.eval("(()=>{const e=document.querySelector('.share-switch.failed'),v=document.createElement('i');e.append(v);v.style.background='var(--red-soft)';return getComputedStyle(e).backgroundColor===getComputedStyle(v).backgroundColor})()"));
     });
     await a.click(liveButton);await a.click(menu+' .danger');
-    h.voiceScene='decode'; h.fixture.invalidate(h.channels.lounge); await fresh(); await decodeScene(a,'decode');
+    h.voiceScene='decode-none'; h.fixture.invalidate(h.channels.lounge); await fresh(); await decodeScene(a,'decode-none');
     await check('R7 decoder call line and ghost Why',async()=>{
       assert.ok(await a.eval("(()=>{const e=document.querySelector('.decode-state'),why=[...e.querySelectorAll('button')].find(x=>x.textContent==='Why?');return e.querySelector('small:last-child')?.textContent.includes('Squad up · Back to #general') && getComputedStyle(why).backgroundColor==='rgba(0, 0, 0, 0)'})()"));
     });
@@ -93,7 +111,7 @@ async function nativeChecks(h) {
       if(o?.body?.includes('"area":"fixture_stream"') && o.body.includes('"op":"sync"'))
         await new Promise(resolve=>window.releaseCommit=resolve);
       return realFetch(u,o)}`);
-    await a.click(sheet+' .submit');await a.waitFor('held publication',"!!window.releaseCommit");
+    await a.click('.capture-source[data-id="1"]');await a.waitFor('held publication',"!!window.releaseCommit");
     await a.click(liveButton); await a.eval("releaseCommit()"); await sleep(350);
     await check('R5 Stop wins over delayed native start',async()=>assert.equal(await publication(h),undefined));
     await a.eval('window.__noiseDesktop.stopNativeShare().catch(()=>{})');
@@ -101,16 +119,17 @@ async function nativeChecks(h) {
     await a.eval(`window.fallbackCalls=0; navigator.mediaDevices.getDisplayMedia=async()=>{fallbackCalls++;throw Error('chooser')};
       window.__noiseDesktop.startNativeShare=async c=>{setTimeout(()=>window.dispatchEvent(new CustomEvent('noise-desktop-share',
         {detail:{shareId:123,startId:c.startId,state:'error'}})),5500);return {shareId:123}}`);
-    await a.click(sheet+' .submit'); await sleep(6000);
+    await a.click('.capture-source[data-id="1"]'); await sleep(6000);
     await check('R6 late failure waits for Use the system picker',async()=>{
       assert.equal(await a.eval('fallbackCalls'),0);
       assert.match(await a.eval(textOf(liveButton)),/Use the system picker/);
       await a.click(liveButton); assert.equal(await a.eval('fallbackCalls'),1);
     });
+    await a.leave();
   } finally { await b.close(); }
 }
 async function browserChecks(h) {
-  const b=await launchBrowser({label:'wp8-browser-update',disableGpu:true,autoSelectDesktop:true}), a=driver(b,h);
+  const b=await launchBrowser({label:'wp8-browser-update',disableGpu:true,autoSelectDesktop:true,profileRoot:h.profiles}), a=driver(b,h);
   try {
     await b.send('Page.addScriptToEvaluateOnNewDocument',{source:`window.__plainBrowser=true;
       const picker=navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
@@ -137,24 +156,29 @@ async function browserChecks(h) {
     });
     await a.click(liveButton);
     await check('R4 live audio: Off keeps the picture and silences the source sound',async()=>{
-      const sel=menu+' button:nth-child(5)';
+      const sel=menu+' [data-control=vol]';
       const sound=await a.eval("!!window.audioSender?.track");
-      if(!sound){assert.ok(await a.eval(q(sel)+'.disabled'));assert.match(await a.eval(textOf(sel)),/Change source/);return;}
+      if(!sound){assert.ok(!await a.eval(q(sel)+'.disabled'),'Audio opens the picker to ask for sound again');assert.match(await a.eval(textOf(sel)),/Change source/);return;}
       assert.ok(!await a.eval(q(sel)+'.disabled'),'Audio is usable while the source has sound');
       await a.eval('window.beforeAudio=sender.track.id');
       await a.click(sel);
       await a.eval("(()=>{const s=document.querySelector('.share-opts select');s.value='off';s.dispatchEvent(new Event('input'));s.dispatchEvent(new Event('change'))})()");
       await a.click(sheet+' .submit');await a.waitFor('audio off applied','!'+q('.share-switch')+' && audioSender.track && !audioSender.track.enabled');
       assert.equal(await a.eval('sender.track.id'),await a.eval('beforeAudio'),'same picture');
-      await a.click(liveButton);await a.waitFor('menu says Off',textOf(menu+' button:nth-child(5)')+"?.includes('Off')");
+      await a.click(liveButton);await a.waitFor('menu says Off',textOf(menu+' [data-control=vol]')+"?.includes('Off')");
       await a.click(sel);
       await a.eval("(()=>{const s=document.querySelector('.share-opts select');s.value='source';s.dispatchEvent(new Event('input'));s.dispatchEvent(new Event('change'))})()");
       await a.click(sheet+' .submit');await a.waitFor('audio back on','!'+q('.share-switch')+' && audioSender.track.enabled');
       await a.click(liveButton);
     });
-    await a.click(menu+' .share-row');await a.click('.share-presets button:last-child');
+    // W239: Quality lives in Change (Quality sheet) and Change source goes straight to the picker.
+    await a.click(menu+' [data-control=chart]');if(!await a.eval(q('.share-advanced')+'?.checkVisibility()')) await a.click('.share-presets button:last-child'); await a.click('[data-preset=Custom]');
     await a.eval(`const set=(key,v)=>{const e=document.querySelectorAll('.share-custom select')[key];e.value=v;e.dispatchEvent(new Event('change'))};
-      set(1,720);set(2,30);set(3,5);window.beforeTrack=sender.track.id;`);
+      set(1,720);set(2,30);set(3,5);`);
+    await a.click(sheet+' .submit');await a.waitFor('quality applied',"!document.querySelector('.share-switch')");
+    await a.click(liveButton); await a.eval('window.beforeTrack=sender.track.id');
+    await a.click(menu+' [data-control=win]');
+    await a.waitFor('wider-sound confirmation for fake monitor+audio', q(sheet+' .submit'));
     await a.click(sheet+' .submit');await a.waitFor('replacement',"sender.track.id!==beforeTrack && !document.querySelector('.share-switch')");
     await check('R3 replacement applies sender settings and host request',async()=>{
       const root=await publication(h);
@@ -168,13 +192,11 @@ async function browserChecks(h) {
           navigator.mediaDevices.getDisplayMedia = chooseWithSound;
           return chooseWithSound({...opts, audio:false});
         };`);
-      await a.click(liveButton); await a.click(sheet+' .submit');
+      // W239: video-only browser capture goes live at once with no sheet.
+      await a.click(liveButton);
       await a.waitFor('video-only picture',q('.sender-tile video')+'?.videoWidth>0');
       const before = await publication(h);
-      await a.click(liveButton); await a.click(menu+' .share-row');
-      await a.eval(`const choice = document.querySelector('.share-opts select');
-        if (choice.options[1].disabled) throw Error('source audio unavailable');
-        choice.value='source'; choice.dispatchEvent(new Event('change'));`);
+      await a.click(liveButton);
       await a.eval(`const send = window.fetch;
         window.fetch = async (url,init) => {
           const response = await send(url,init);
@@ -184,6 +206,8 @@ async function browserChecks(h) {
           }
           return response;
         };`);
+      await a.click(menu+' [data-control=win]');
+      await a.waitFor('wider-sound sheet on replacement', q(sheet+' .submit'));
       await a.click(sheet+' .submit');
       await a.waitFor('publication reply held after connecting audio', "!!window.releasePublication && soundPc.connectionState==='connected'");
       await a.eval(`window.lostSound=audioSender.track;
@@ -194,10 +218,7 @@ async function browserChecks(h) {
       assert.deepEqual(await a.eval("[soundPc.connectionState,lostSound.readyState]"), ['closed','ended']);
       assert.match(await a.eval(textOf('.voice-announcer')), /without audio/i);
       await a.click(liveButton);
-      assert.match(await a.eval(textOf(menu+' button:nth-child(5)')), /Off.*Change source/);
-      await a.click(menu+' .share-row');
-      await a.eval(`const audioChoice = document.querySelector('.share-opts select');
-        audioChoice.value='source'; audioChoice.dispatchEvent(new Event('change'));`);
+      assert.match(await a.eval(textOf(menu+' [data-control=vol]')), /Off.*Change source/);
       // A brief disconnect inside the Peer grace period must not retire recoverable audio.
       await a.eval(`window.lostPc=soundPc; window.releasePublication=null; { const sendHeld = window.fetch;
         window.fetch = async (url,init) => {
@@ -208,6 +229,8 @@ async function browserChecks(h) {
           }
           return response;
         }; }`);
+      await a.click(menu+' [data-control=win]');
+      await a.waitFor('wider-sound sheet on second replacement', q(sheet+' .submit'));
       await a.click(sheet+' .submit');
       await a.waitFor('second publication held after connecting audio', "!!window.releasePublication && soundPc!==lostPc && soundPc.connectionState==='connected'");
       await a.eval(`Object.defineProperty(soundPc,'connectionState',{configurable:true,value:'disconnected'});
@@ -220,13 +243,14 @@ async function browserChecks(h) {
       assert.equal(after.track,before.track); assert.equal(after.generation,before.generation);
       await a.click(liveButton); await a.click(menu+' .danger');
     });
+    await a.leave();
   } finally {await b.close();}
 }
 // rc.8 P8-S: ways into a stream, pop-out outside Focus, streams at one
 // best-fit size. NOISE_P8S_SHOTS=<dir> also renders the scenes to PNG.
 async function watchingChecks(h) {
   const shots=process.env.NOISE_P8S_SHOTS;
-  const b=await launchBrowser({label:'p8s-watching',disableGpu:true,autoSelectDesktop:true}),a=driver(b,h);
+  const b=await launchBrowser({label:'p8s-watching',disableGpu:true,autoSelectDesktop:true,profileRoot:h.profiles}),a=driver(b,h);
   const size=async(width,height)=>{await b.send('Emulation.setDeviceMetricsOverride',{width,height,mobile:false,deviceScaleFactor:1});
     await a.eval("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(r))))");};
   const shot=async name=>{ if(!shots) return; const {data}=await b.send('Page.captureScreenshot',{format:'png'});
@@ -267,12 +291,12 @@ async function watchingChecks(h) {
       await a.click(pop); await a.waitFor('popped out',"pipCalls.length===1");
       await a.eval(`(()=>{const v=${q(tile+' video')},r=v.getBoundingClientRect();v.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:r.x+20,clientY:r.y+20}))})()`);
       await a.waitFor('stream menu',"document.querySelector('#context-menu')?.matches(':popover-open') && [...document.querySelectorAll('#context-menu .menu-item')].some(b=>b.textContent==='Pop out')");
-      assert.match(await a.eval(textOf('#context-menu')),/Pop out.*Focus.*Fullscreen.*Stop watching/);
+      assert.match(await a.eval(textOf('#context-menu')),/Volume.*Mute stream audio.*Fullscreen.*Theater.*Pop out.*Focus.*Stats.*Stop watching/);
       await a.eval("[...document.querySelectorAll('#context-menu .menu-item')].find(b=>b.textContent==='Pop out').click()");
       await a.waitFor('popped out from the menu',"pipCalls.length===2");
     });
     await a.click(liveButton); await a.waitFor('capture sources',"document.querySelectorAll('.capture-source').length===12");
-    await a.click('.capture-source[data-id="2"]'); await a.click(sheet+' .submit');
+    await a.click('.capture-source[data-id="2"]');
     await a.waitFor('own preview beside the watched stream',q('.voice-stage.stream-duo .sender-tile')+' && '+q('.voice-stage.stream-duo '+tile));
     const layout=()=>a.eval(`(()=>{const box=document.querySelector('.media-tiles').getBoundingClientRect();
       const t=[...document.querySelectorAll('.media-tiles > .media-tile')].map(e=>e.getBoundingClientRect());
@@ -334,6 +358,7 @@ async function watchingChecks(h) {
     });
     await a.click(liveButton); await a.click(menu+' .danger'); await a.waitFor('share stopped','!'+q('.sender-tile'));
     assert.deepEqual(b.pageErrors,[]);
+    await a.leave();
   } finally { await b.close(); }
 }
 try {
@@ -341,17 +366,18 @@ try {
   await nativeChecks(h);
   await browserChecks(h);
   if (!proofOnly) for(const [width,height] of [[1440,900],[820,560],[390,844]]) {
-    const b=await launchBrowser({label:'wp8-'+width,disableGpu:true,autoSelectDesktop:true});
+    const b=await launchBrowser({label:'wp8-'+width,disableGpu:true,autoSelectDesktop:true,profileRoot:h.profiles});
     const a=driver(b,h);
-    const fresh=async(scene=null)=>{h.voiceScene=scene;h.fixture.invalidate(h.channels.lounge);await b.navigate('about:blank');await b.navigate(h.signInUrl());await a.ready();};
+    const fresh=async(scene=null)=>{await a.leave();h.voiceScene=scene;h.fixture.invalidate(h.channels.lounge);await b.navigate('about:blank');await b.navigate(h.signInUrl());await a.ready();};
     try {
       await b.send('Emulation.setDeviceMetricsOverride',{width,height,mobile:false,deviceScaleFactor:1});
-      const ref=await inspectReference(b);
+      const ref=REFERENCE;
       await fresh('join');
       if (!await a.eval(q('#share-details-on')+'.checked')) await a.eval(q('#share-details-on')+'.click()');
       await goLiveSheet(a);
-      assert.equal(await a.eval(q('.source-tabs')+'.querySelectorAll("button").length'),5);
-      assert.equal(await a.eval(q('.capture-source img')+'.naturalWidth'),480);
+      assert.equal(await a.eval(q('.source-tabs')+'.querySelectorAll("button").length'),4);
+      assert.ok(await a.eval(q('.source-wrap + .picker-link .system-picker')+'.checkVisibility()'));
+      await a.waitFor('source picture decoded',q('.capture-source img')+'?.naturalWidth===480');
       assert.ok(await a.eval(q('.share-estimate')+'.checkVisibility()'));
       assert.equal(await a.eval("!!document.querySelector('.stream-sheet input[type=search]')"),false);
       await a.waitFor('projection',textOf('.share-estimate')+"?.includes('per copy')");
@@ -384,26 +410,23 @@ try {
       await a.waitFor('filtered carousel can advance', "!document.querySelector('.sources-next').disabled && document.querySelector('.capture-source').getBoundingClientRect().left >= document.querySelector('.source-list').getBoundingClientRect().left - 1");
       await a.click('.source-tabs button');
       await a.click('.sources-next');
-      await a.click('.share-presets button:last-child');
-      assert.ok(await a.eval(q('.share-custom')+'.checkVisibility()'));
-      await a.eval("const c=document.querySelector('.share-custom select');c.value='h264';c.dispatchEvent(new Event('change'))");
-      assert.ok(await a.eval(q('.share-opts label:last-child input')+'.disabled'));
-      await a.eval("c.value='av1';c.dispatchEvent(new Event('change'))");
-      await a.waitFor('AV1 decoder reports',textOf('.share-estimate')+"?.includes('AV1 hw decode')");
-      assert.match(await a.eval(textOf('.share-estimate')), /AV1 hw decode.*Jules: not reported/);
-      await a.click('.share-opts label:last-child input');
-      assert.ok(await a.eval(q('.share-opts label:last-child input')+'.checked'));
-      assert.match(await a.eval(textOf('dialog footer')), /People who can open Lounge can watch/);
-      pass(width+' E18–E20, E22–E23 tabs, grid arrows, presets, codec, HDR and footer');
+      assert.equal(await a.eval(q('.share-quality')+'.hidden'), true, 'W239 hides Quality in the picker');
+      assert.equal(await a.eval(q(sheet+' .submit')+'.hidden'), true, 'W239 hides Go live until All PC audio is chosen');
+      assert.match(await a.eval(textOf('dialog footer')), /Visible to everyone in Lounge/);
+      await a.click('[aria-controls=share-audience]');
+      assert.match(await a.eval(q('#share-audience')+'.innerText'), /watch without joining/);
+      pass(width+' E18–E20, E22–E23 tabs, grid arrows, one-choice picker and footer');
       await a.key('Escape','Escape',27);
       await a.waitFor('close','!'+q(sheet));
       await a.waitFor('opener focus',"document.activeElement.dataset.action==='share-voice-screen'");
       await a.click(liveButton); await a.waitFor('sources',q('.capture-source'));
-      await a.click('.capture-source[data-id="2"]');
-      await a.eval(q('.submit')+'.focus()');await a.key('Enter','Enter',13);
-      await a.waitFor('publisher',q('.sender-chip')+"?.ariaLabel.includes('14.8 Mbps up')");
+      await a.eval("document.querySelector('.capture-source[data-id=\"2\"]').focus()");await a.key('Enter','Enter',13);
+      await a.waitFor('publisher',textOf('.sender-tile')+"?.includes('Code editor')");
       assert.match(await a.eval(textOf('.sender-tile')),/You · Code editor/);
+      // The chip says "Waiting for viewers" until someone watches, so add the
+      // viewers before reading the bitrate.
       await harness.watchFixtureShare(h);
+      await a.waitFor('measured upload',q('.sender-chip')+"?.ariaLabel.includes('14.8 Mbps up')");
       await a.waitFor('sender status',textOf('#sl-stream-text')+"?.includes('2 watching')");
       assert.match(await a.eval(textOf('#sl-stream-text')),/2560×1440.*14.8 Mbps up/);
       assert.ok(await a.eval("document.querySelector('.sender-tile video').muted"));
@@ -425,20 +448,20 @@ try {
       pass(width+' E1–E9, E11–E12, E24 rail, two pictures, sender chip, filmstrip, game audio, dock, statusline and keyboard start');
       await a.click(liveButton);
       await a.waitFor('grant',textOf(menu)+"?.includes('15 of 15 Mbps')");
-      const metrics=await a.eval(`(()=>{const m=document.querySelector('.sharing-menu'),s=getComputedStyle(m);return [m.offsetWidth,s.backgroundColor,s.borderRadius,m.querySelectorAll('.share-row').length]})()`);
-      assert.deepEqual(metrics,[ref.menuWidth,ref.menuBg,ref.menuRadius,5]);
-      await a.click(menu+' button:nth-child(5)');
+      const metrics=await a.eval(`(()=>{const m=document.querySelector('.sharing-menu'),s=getComputedStyle(m);return [m.offsetWidth,s.backgroundColor,s.borderRadius,[...m.querySelectorAll('.share-row > span')].map(x=>x.textContent)]})()`);
+      assert.deepEqual(metrics,[ref.menuWidth,ref.menuBg,ref.menuRadius,['Stop sharing','Change source…','Quality','Audio','Mute stream audio','Hide preview']]);
+      await a.click(menu+' [data-control=vol]');
       await a.eval("const audio=document.querySelector('.share-opts select');audio.value='off';audio.dispatchEvent(new Event('change'))");
       await a.click(sheet+' .submit');await a.waitFor('updated','!'+q('.share-switch'));
       await a.click(liveButton); await a.waitFor('audio off',textOf(menu)+"?.includes('Off')");
-      await a.click(menu+' button:nth-of-type(2)'); await a.click('.share-presets button:last-child');
+      await a.click(menu+' [data-control=chart]'); if(!await a.eval(q('.share-advanced')+'?.checkVisibility()')) await a.click('.share-presets button:last-child'); await a.click('[data-preset=Custom]');
       assert.ok(await a.eval(q('.share-custom select')+'.disabled'));
-      assert.ok(await a.eval(q('.share-opts label:last-child input')+'.disabled'));
+      assert.ok(await a.eval(q('.share-advanced > label:first-of-type input')+'.disabled'));
       await a.eval("for (const [i,value] of [[2,'120'],[3,'20']]) { const s=document.querySelectorAll('.share-custom select')[i];s.value=value;s.dispatchEvent(new Event('change')) }");
       await a.click(sheet+' .submit');
       await a.waitFor('120 fps',q('.sender-chip')+"?.ariaLabel.includes('120 fps')");
-      await a.click(liveButton); await a.click(menu+' button:nth-child(6)'); await a.waitFor('hide preview','!'+q('.sender-tile'));
-      await a.click(liveButton); await a.click(menu+' button:nth-child(6)');await a.waitFor('preview',q('.sender-tile'));
+      await a.click(liveButton); await a.click(menu+' [data-control=eye]'); await a.waitFor('hide preview','!'+q('.sender-tile'));
+      await a.click(liveButton); await a.click(menu+' [data-control=eye]');await a.waitFor('preview',q('.sender-tile'));
       pass(width+' E10 live quality, audio and preview, menu geometry and colour');
       await a.eval('window.streamScene={delay:500}'); await changeSource(a);
       await a.waitFor('switch announced',textOf('.voice-announcer')+"?.includes('Switching')");
@@ -460,7 +483,7 @@ try {
       await a.waitFor('Windows picker fallback',textOf('.sender-name')+"?.includes('Display 1')");
       await a.click(liveButton);await a.click(menu+' .danger');await a.waitFor('share stopped','!'+q('.sender-tile'));
       pass(width+' E15 fallback goes through the Windows picker and stops from Sharing');
-      const theo=h.bots[2], toggle=q('#voice-room-'+h.channels.lounge+' [data-action=share-screen]')+'.click()';
+      const theo=h.bots[2], toggle=q('#voice-room-'+h.channels.lounge+' [data-action=share-screen]')+".click();document.querySelector('.sharing-menu:popover-open .danger')?.click()";
       await theo.evaluate(toggle);
       await harness.confirmBotShare(theo);
       try {
@@ -488,15 +511,19 @@ try {
       pass(width+' E3–E6 Grid to Focus and one game-audio receiver across two real remote publications');
       for(const scene of ['decode','decode-none','decode-unsupported']) {
         await fresh(scene);await decodeScene(a,scene);
-        const copy=await a.eval(textOf('.decode-state'));
-        assert.match(copy,/You’re still in Squad up.*Back to #general/);
         if(scene==='decode') {
-          assert.match(copy,/4K AV1.*Watch at 1080p/);
-          await a.click('.decode-state .why');
-          assert.match(await a.eval(textOf('.decode-state')),/drop frames/);
-          await a.click('.decode-state button');
-          await a.waitFor('lighter video',"document.querySelector('.media-tile video')?.videoWidth>0");
+          assert.equal(await a.eval("!!document.querySelector('.decode-state')"),false);
+          await a.click('.spec-pill');
+          await a.waitFor('quality upgrade',textOf('.stream-stats-overlay button')+"==='Watch in 4K'");
+          assert.ok(await a.eval("document.querySelector('.media-tile video').videoWidth>0"));
         } else {
+          const copy=await a.eval(textOf('.decode-state'));
+          assert.match(copy,/You’re still in Squad up.*Back to #general/);
+          if(scene==='decode-none') {
+            assert.match(copy,/4K AV1/);
+            await a.click('.decode-state .why');
+            assert.match(await a.eval(textOf('.decode-state')),/drop frames/);
+          }
           assert.doesNotMatch(copy,/Watch at 1080p/);
           if(scene==='decode-none') assert.match(copy,/Watch anyway/); else assert.doesNotMatch(copy,/Watch anyway/);
           if(scene==='decode-unsupported') assert.match(copy,/No AV1 decoder/);
@@ -505,17 +532,20 @@ try {
       }
       pass(width+' E25–E27 heavy, real lighter receiver, missing rendition, unsupported codec, Back');
       await fresh();await a.eval("navigator.mediaDevices.getUserMedia=async()=>{throw new DOMException('Denied','NotAllowedError')}");
-      await a.openChannel('lounge');await a.click('.join-actions button:last-child');await a.click('.stream-toast[data-kind=mic] button');
+      await a.openChannel('lounge');await a.eval("document.querySelector('[data-action=confirm-voice], .join-actions button:last-child')?.click()");await a.click('.call-state [data-action=mic-help]');
+      assert.equal(await a.eval("!!document.querySelector('.stream-toast[data-kind=mic]')"), false);
       assert.match(await a.eval(textOf('.mic-help')),/Allow microphone access/);
       assert.deepEqual(b.pageErrors,[]);
       pass(width+' E31 mic blocked, Help opens inline guidance, no page errors');
+      await a.leave();
     } finally {await b.close();}
   }
 } finally {await h.close();}
 const stock=await startDevUi({binary,port:0,seed:'empty',voice:false,sessionFile:false,log:()=>{},env:{NOISE_VOICE_PREVIEW:'0',NOISE_STREAMING_V1:'0'}});
 try {
   for (const [width,height] of [[1440,900],[820,560],[390,844]]) {
-    const b=await launchBrowser({label:'wp8-stock-'+width,disableGpu:true,autoSelectDesktop:true});
+    const b=await launchBrowser({label:'wp8-stock-'+width,disableGpu:true,autoSelectDesktop:true,profileRoot:stock.profiles});
+    const a=driver(b,stock);
     try {
       await b.send('Emulation.setDeviceMetricsOverride',{width,height,mobile:false,deviceScaleFactor:1});
       await b.send('Page.addScriptToEvaluateOnNewDocument',{source:`if (navigator.mediaDevices) {
@@ -525,24 +555,36 @@ try {
         const request=window.fetch;window.fetch=function(u,o){if(o?.body?.includes?.('"area":"streaming"')) streamingCalls++;return request.call(this,u,o);};
       }`});
       await b.navigate(stock.signInUrl());
-      const a=driver(b,stock);
       await a.click('#voice-room-'+stock.channels.voice+' .voice-channel');
-      await a.click('.join-options button:nth-child(2)');await a.click('.join-actions button:last-child');
+      await a.eval("document.querySelector('[data-action=listen-only]')?.click() || (document.querySelector('.join-options button:nth-child(2)')?.click(), document.querySelector('.join-actions button:last-child')?.click())");
       if (width===390) {
+        await a.waitFor('Go live ready',q(liveButton)+' && !'+q(liveButton)+'.disabled');
         await check('R2 stock phone Go live touch target',()=>tap(b,liveButton));
         if (failures.includes('R2 stock phone Go live touch target')) continue;
       } else if (proofOnly) continue;
       else await a.click(liveButton);
-      await a.waitFor('browser chooser and post-selection options',q(sheet));
-      assert.equal(await a.eval('captureRequests'),1);
-      assert.ok(!await a.eval(q('.source-tabs')+'.checkVisibility()'));
-      await a.click(sheet+' .submit');
+      // W239: browser capture goes live straight after the picker unless the
+      // browser included wider monitor audio, in which case the warning sheet asks first.
+      await a.waitFor('capture started', 'captureRequests===1');
+      await a.waitFor('live or wider-sound sheet', q('.sender-tile video') + '?.videoWidth>0 || !!' + q(sheet));
+      if (await a.eval('!!' + q(sheet))) {
+        assert.ok(await a.eval('!!' + q(sheet + ' .share-audio.all-audio')), 'sheet only opens for wider screen sound');
+        assert.equal(await a.eval(q(sheet + ' .share-quality') + '.hidden'), true);
+        await a.click(sheet + ' .submit');
+      }
       await a.waitFor('real browser sender',q('.sender-tile video')+'?.videoWidth>0');
+      assert.equal(await a.eval('captureRequests'),1);
+      await a.waitFor('live summary',q('.stream-toast[data-kind="share-live"]'));
       const publication=async()=>(await stock.api('jamie','presence',{channel:stock.channels.voice})).tracks.find(t=>t.kind==='video' && t.rendition_of==null);
       const old=await publication(); assert.ok(old);
-      await a.click(liveButton);await a.click(menu+' .share-row');
-      await a.click('.share-presets button:last-child'); assert.ok(await a.eval(q('.share-custom label:last-child select')+'.disabled'));
-      await a.click(sheet+' .submit');await a.waitFor('replaced fake display',"captureRequests===2 && !document.querySelector('.share-switch')");
+      await a.click(liveButton);await a.click(menu+' [data-control=chart]');
+      if(!await a.eval(q('.share-advanced')+'?.checkVisibility()')) await a.click('.share-presets button:last-child'); await a.click('[data-preset=Custom]'); assert.ok(await a.eval(q('.share-custom label:last-child select')+'.disabled'));
+      await a.click(sheet+' .cancel');
+      await a.click(liveButton);await a.click(menu+' [data-control=win]');
+      await a.waitFor('second capture started', 'captureRequests===2');
+      await a.waitFor('replacement or wider-sound sheet', "!document.querySelector('.share-switch') || !!" + q(sheet));
+      if (await a.eval('!!' + q(sheet))) await a.click(sheet + ' .submit');
+      await a.waitFor('replaced fake display',"captureRequests===2 && !document.querySelector('.share-switch')");
       const next=await publication();assert.equal(next.track,old.track);assert.equal(next.generation,old.generation);
       await a.click(liveButton);await a.click(menu+' .danger');
       await a.waitFor('stock stop','!'+q('.sender-tile'));
@@ -627,7 +669,11 @@ try {
       }
       assert.deepEqual(b.pageErrors,[]);
       pass(width+' stock host, immediate fake display capture, real sender, zero unsupported requests');
-    } finally {await b.close();}
+    } finally {
+      // The next viewport uses this same member. Release the voice lease
+      // before closing, including when a touch check exits the case early.
+      try { await a.leave(); } finally { await b.close(); }
+    }
   }
 } finally {await stock.close();}
 if (failures.length) throw Error(failures.join(', '));

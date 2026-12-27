@@ -10,6 +10,25 @@
 // counts and which one is in voice, for the rail.
 //   noise:palette / noise:shortcuts       cancelable hooks for the command
 //                                         palette and shortcut sheet (WP9)
+//
+// Safari 17.0-17.3 (macOS 14.0-14.3, iOS 17.0-17.3) lacks two calls the
+// client uses throughout. Filled in here, before any module runs (D01).
+AbortSignal.any ??= (signals) => {
+  const list = [...signals], all = new AbortController(), done = new AbortController();
+  const abort = (from) => { if (!all.signal.aborted) all.abort(from.reason); done.abort(); };
+  const aborted = list.find((s) => s.aborted);
+  if (aborted) abort(aborted);
+  else for (const s of list) s.addEventListener('abort', () => abort(s), { once: true, signal: done.signal });
+  return all.signal;
+};
+Element.prototype.checkVisibility ??= function (options = {}) {
+  if (!this.isConnected || !this.getClientRects().length) return false;
+  if ((options.visibilityProperty || options.checkVisibilityCSS) && getComputedStyle(this).visibility !== 'visible') return false;
+  if (options.opacityProperty || options.checkOpacity) {
+    for (let el = this; el; el = el.parentElement) if (getComputedStyle(el).opacity === '0') return false;
+  }
+  return true;
+};
 (() => {
   const $ = (id) => document.getElementById(id);
   const body = document.body;
@@ -17,6 +36,9 @@
   const read = key => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };
   const save = (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} };
   const desktop = window.noiseMac ? null : window.__noiseDesktop || null;
+  // The Mac app names the other saved servers to the page (its own title bar
+  // holds the server list, so the rail still shows this one only).
+  const mac = window.noiseMac?.features?.includes?.('servers') ? window.noiseMac : null;
   if (window.noiseMac) body.dataset.platform = 'mac';
   else if (desktop) body.dataset.platform = 'windows';
 
@@ -195,17 +217,17 @@
   }
   paneSplitter('split-chat', 'chat-panel', '--chat-panel-w', 'noise.chatPaneWidth.v1', 280, 720, 360);
   paneSplitter('split-thread', 'thread-pane', '--thread-w', 'noise.threadPaneWidth.v1', 240, 640, 360);
-  // The Members pane too (W18), remembered like the others.
+  // The Members pane too, remembered like the others.
   paneSplitter('split-people', 'people', '--people-w', 'noise.peoplePaneWidth.v1', 200, 480, 360);
 
   // ------------------------------------------------------ servers and rail
+  // The app supplies the invite parser once its modules have loaded.
+  // Stored shortcuts are origins only and never need an invite fragment.
   function destination(value) {
+    if (window.NoiseShell.serverDestination) return window.NoiseShell.serverDestination(value);
     const url = new URL(value);
-    const loopback = ['localhost','127.0.0.1','[::1]'].includes(url.hostname);
-    if ((url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) ||
-        url.username || url.password || url.search || !['/', '/client/', '/client'].includes(url.pathname) ||
-        (url.hash && !/^#[a-f0-9]{64}\.[A-Za-z0-9_-]{43,128}$/i.test(url.hash))) throw Error('Enter an HTTPS server address or a Noise web invite.');
-    url.pathname = '/client/';
+    if (url.href !== url.origin + '/' || (url.protocol !== 'https:' && !(url.protocol === 'http:' &&
+        ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) throw Error('Enter an HTTPS server address.');
     return url;
   }
   const key = 'noise.serverShortcuts.v1', stored = window.noiseMac ? [] : read(key);
@@ -219,7 +241,7 @@
   function openStatus(list) {
     open.clear();
     for (const server of Array.isArray(list) ? list.slice(0, 40) : []) {
-      try { open.set(new URL(server.url).origin, { voice: server.voice === true, sharing: server.sharing === true, dms: Number(server.dms) || 0, unread: (Number(server.dms) || 0) + (Number(server.mentions) || 0) }); } catch {}
+      try { open.set(new URL(server.origin || server.url).origin, { voice: server.voice === true, sharing: server.sharing === true, dms: Number(server.dms) || 0, unread: (Number(server.dms) || 0) + (Number(server.mentions) || 0) }); } catch {}
     }
     // The voice keys pressed here go to that server (room-media, app.mjs).
     const elsewhere = [...open].some(([origin, s]) => s.voice && origin !== location.origin);
@@ -236,6 +258,20 @@
       draw();
     }).catch(() => {});
     window.addEventListener('noise-desktop-servers', (e) => { openStatus(e.detail?.openServers); draw(); });
+  }
+  if (mac) {
+    const servers = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const origin of origins.keys()) if (origin !== location.origin) origins.delete(origin);
+      for (const server of list.slice(0, 40)) {
+        try { origins.set(destination(server.origin).origin, typeof server.name === 'string' ? server.name.slice(0, 40) : ''); } catch {}
+      }
+      openStatus(list);
+      draw();
+    };
+    let told = false;
+    window.addEventListener('noise-mac', ({ detail }) => { if (detail?.type === 'servers') { told = true; servers(detail.servers); } });
+    mac.request('servers').then((list) => { if (!told) servers(list); }).catch(() => {});
   }
   let target = location.origin;
   let profile = { name: '', iconUrl: '' };
@@ -274,9 +310,11 @@
     // menu item, so assistive technology reads it once, as the menu's name.
     menu.setAttribute('aria-label', name(origin));
     $('menu-server-name').setAttribute('aria-hidden', 'true');
-    for (const id of ['server-settings', 'menu-refresh', 'server-notifications']) $(id).hidden = !current;
+    $('server-notifications').hidden = !current;
+    $('unsent-open').style.display = current ? '' : 'none';
+    $('menu-refresh').hidden = !current || !$('menu-refresh').dataset.partial || !$('offline-banner').hidden;
     // Name & icon: whoever may open it in Settings (manage_server, rc.4).
-    const profileLinks = [...document.querySelectorAll('#settings-editor [data-page="overview"]')];
+    const profileLinks = [...document.querySelectorAll('#settings-editor [data-page="health"]')];
     $('server-profile-settings').hidden = !current || (profileLinks.length ? profileLinks.every((l) => l.hidden) : body.dataset.rank !== 'owner');
     $('server-disconnect').textContent = current ? 'Sign out of this server' : 'Remove shortcut';
     $('invite-friend').style.display = current ? '' : 'none';
@@ -366,8 +404,18 @@
     }
   }
   new MutationObserver(() => syncLocalTile()).observe(body, { attributes: true, attributeFilter: ['data-inbox'] });
+  // A browser has no Dock or tray: what waits here shows in the tab's title
+  // and on the installed app's icon, as the same numbers as the badges.
+  function drawCount(label) {
+    const count = window.noiseMac || desktop ? 0 : unread.dms + unread.mentions;
+    document.title = (count ? '(' + (count > 99 ? '99+' : count) + ') ' : '') + (label === location.host ? 'Noise' : label + ' · Noise');
+    if (count === appBadge) return;
+    appBadge = count;
+    navigator[count ? 'setAppBadge' : 'clearAppBadge']?.(...(count ? [count] : [])).catch(() => {});
+  }
+  let appBadge = 0;
   function draw() {
-    $('server-list').replaceChildren(...Array.from(origins.keys(), tileFor));
+    $('server-list').replaceChildren(...Array.from(window.noiseMac ? [location.origin] : origins.keys(), tileFor));
     const label = currentName();
     $('server-heading').textContent = label;
     const mini = $('server-heading-icon');
@@ -380,27 +428,28 @@
     dmBadge.textContent = unread.dms > 99 ? '99+' : String(unread.dms);
     $('rail-dms').classList.toggle('unread', unread.dms > 0);
     $('rail-dms').setAttribute('aria-label', 'Direct messages' + (unread.dms ? ', ' + unread.dms + ' unread' : ''));
-    document.title = label === location.host ? 'Noise' : label + ' · Noise';
+    drawCount(label);
     window.dispatchEvent(new CustomEvent('noise:server-name', { detail: label }));
     window.dispatchEvent(new Event('noise:servers'));
   }
   // The other servers on the rail, for the direct messages inbox (app.mjs):
-  // names and, in Noise for Windows, each open server's unread DM count.
+  // names and, in the apps, each open server's unread DM count.
   // Nothing of this server's own conversations goes to them.
   function otherServers() {
     return [...origins.keys()].filter((origin) => origin !== location.origin)
       .map((origin) => ({ origin, name: name(origin), dms: open.has(origin) ? open.get(origin).dms : null }));
   }
   // Opens another server on its own inbox (#dms, app.mjs): in Noise for
-  // Windows its page, shown and moved to #dms in place when it is already
-  // open (a same-document fragment change: its call keeps running); on the
-  // web a new tab.
+  // Windows and for Mac its page, shown and moved to #dms in place when it
+  // is already open (a same-document fragment change: its call keeps
+  // running); on the web a new tab.
   // `at`: #dms, or #dm-home=<pin>.<channel>.<agreement> from an earlier linked
   // conversation (cross-dm.mjs), which that page checks before showing.
   function openServerInbox(origin, at = '#dms') {
     if (!origins.has(origin) || origin === location.origin) return;
     if (at !== '#dms' && !/^#dm-home=[0-9a-f]{64}\.\d{1,15}\.[0-9a-f]{64}$/.test(at)) return;
     if (desktop) Promise.resolve(desktop.openServer?.(origin + '/client/' + at, origins.get(origin) || undefined)).catch(() => {});
+    else if (mac) mac.request('openServer', { url: origin + '/client/' + at }).catch(() => {});
     else window.open(origin + '/client/' + at, '_blank', 'noopener,noreferrer');
   }
   Object.assign(window.NoiseShell, { otherServers, openServerInbox });
@@ -416,6 +465,7 @@
   window.addEventListener('noise:server-removed', () => {
     const here = location.origin;
     if (desktop) Promise.resolve(desktop.removeServer?.(here + '/')).catch(() => {});
+    if (mac) mac.request('removeServer', { origin: here }).catch(() => {});
     const saved = read(key);
     save(key, (Array.isArray(saved) ? saved : []).filter((entry) => { try { return destination(entry).origin !== here; } catch { return false; } }));
   });
@@ -425,6 +475,7 @@
     unread = next;
     // The other open servers' rails show it too.
     if (desktop) { try { desktop.reportUnread?.(next); } catch {} }
+    if (mac) mac.request('reportUnread', next).catch(() => {});
     draw();
   });
   $('server-actions').onclick = () => {
@@ -448,8 +499,10 @@
     $('open-settings').click();
     document.querySelector('[data-page=' + page + ']')?.click();
   };
-  $('server-settings').onclick = () => openSettingsPage('connection');
-  $('server-profile-settings').onclick = () => openSettingsPage('overview');
+  $('server-profile-settings').onclick = () => {
+    openSettingsPage('health');
+    $('server-name-input').focus();
+  };
   $('menu-refresh').onclick = () => { closeMenu(); window.dispatchEvent(new Event('noise:refresh')); };
   $('server-notifications').onclick = () => openSettingsPage('notif');
   $('server-disconnect').onclick = () => {
@@ -474,11 +527,11 @@
         else await desktop.openLauncher();
         return;
       }
-      catch { $('login-status').textContent = 'Could not open the server list. Try again.'; return; }
+      catch { $('login-status').textContent = 'Couldn’t open the server list. Try again.'; return; }
     }
     const saved = $('entry-saved');
     saved.replaceChildren();
-    if (panes.hidden) for (const origin of origins.keys()) {
+    for (const origin of origins.keys()) {
       if (origin === location.origin) continue;
       const link = document.createElement('a');
       link.href = origin + '/client/';
@@ -499,7 +552,8 @@
       const url = destination($('server-address').value.trim());
       if (!origins.has(url.origin) && origins.size >= 40) throw Error('Remove a server shortcut before adding another.');
       origins.set(url.origin, ''); save(key, [...origins.keys()]); draw(); picker.close(); $('server-address').value='';
-      window.open(url.href, '_blank', 'noopener,noreferrer');
+      if (panes.hidden && url.origin === location.origin && url.hash) window.NoiseShell.showInvite(url.href);
+      else window.open(url.href, '_blank', 'noopener,noreferrer');
     } catch (error) { $('picker-error').textContent = error instanceof TypeError ? 'Enter a valid HTTPS server address or Noise web invite.' : error.message; }
   };
 
@@ -576,8 +630,14 @@
         closeBg: hex(token('--live'), bg), closeFg: hex(token('--live-ink'), bg), focus: hex(token('--focus'), bg),
       };
       probe.remove();
-      return { enabled: true, height: strip.clientHeight, colors };
+      return { enabled: true, zoomAware: true, height: strip.clientHeight, colors };
     };
+    // The native buttons keep their size when the page is zoomed (W198): the
+    // app says how many of the page's pixels they cover now.
+    const reserve = (px) => {
+      if (px > 0) document.documentElement.style.setProperty('--caption-reserve', px + 'px');
+    };
+    window.addEventListener('noise-desktop-zoom', (e) => reserve(e.detail?.captionReserve));
     const showChrome = (custom) => {
       if (custom) body.dataset.chrome = 'custom';
       else delete body.dataset.chrome;
@@ -598,6 +658,7 @@
         sent = key;
         desktop.invoke('captionStyle', next).then((state) => {
           if (!state?.custom) throw new Error('refused');
+          reserve(state.captionReserve);
         }).catch(() => {
           // An older Noise for Windows (or another server's page) keeps the
           // native titlebar.

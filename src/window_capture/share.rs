@@ -117,6 +117,7 @@ struct Unit {
     keyframe: bool,
     bytes: Bytes,
     deadline: Instant,
+    epoch: u64,
 }
 
 fn picture_deadline(origin: Instant, encoding: Duration, startup: bool) -> Instant {
@@ -203,6 +204,49 @@ pub struct LiveLink {
     pub events: mpsc::UnboundedSender<live::Event>,
 }
 
+pub use crate::share_bridge::PauseGate;
+
+/// Send-loop gating state enforcing B1: drop all units while paused, drop any
+/// unit encoded before the current resume epoch, and drop post-resume delta
+/// frames until a fresh post-resume keyframe arrives.
+#[derive(Debug)]
+struct SendGateState {
+    last_epoch: u64,
+    awaiting_keyframe: bool,
+}
+
+impl SendGateState {
+    fn new(gate: &PauseGate) -> Self {
+        Self {
+            last_epoch: gate.epoch(),
+            awaiting_keyframe: gate.is_paused(),
+        }
+    }
+
+    fn accept(&mut self, gate: &PauseGate, unit_epoch: u64, keyframe: bool) -> bool {
+        if gate.is_paused() {
+            self.last_epoch = gate.epoch();
+            self.awaiting_keyframe = true;
+            return false;
+        }
+        let current = gate.epoch();
+        if current != self.last_epoch {
+            self.last_epoch = current;
+            self.awaiting_keyframe = true;
+        }
+        if unit_epoch != current {
+            return false;
+        }
+        if self.awaiting_keyframe {
+            if !keyframe {
+                return false;
+            }
+            self.awaiting_keyframe = false;
+        }
+        true
+    }
+}
+
 /// How a share starts and what may change while it is live.
 pub struct LiveOptions {
     pub codec: NativeCodec,
@@ -218,6 +262,12 @@ pub struct LiveOptions {
     /// Reserve this track for the share's audio with the video join (a
     /// streaming host), audio Off included. `None` joins video only.
     pub audio_lane: Option<u8>,
+    /// Shared pause gate checked synchronously across capture, send queue and
+    /// in-flight send tasks (N1b B1).
+    pub pause_gate: PauseGate,
+    /// W170 / N1b I3: whether minimising the shared window pauses capture
+    /// (false for known games and game-follow shares).
+    pub pause_on_minimize: bool,
 }
 
 /// The rate the user asked for, as the worker last applied it.
@@ -290,6 +340,8 @@ impl SelectedSource {
             link: None,
             preview: false,
             audio_lane: None,
+            pause_gate: PauseGate::new(false),
+            pause_on_minimize: true,
         };
         self.publish_live(login, channel, track, settings, stop, control, live)
             .await
@@ -365,6 +417,7 @@ impl SelectedSource {
         let mut last_path = publisher.connection.stats().path;
         let mut sample_start = Instant::now();
         let switch_events = live.link.as_ref().map(|l| l.events.clone());
+        let pause_gate = live.pause_gate;
         let worker = Worker {
             measurements,
             codec: live.codec,
@@ -381,9 +434,12 @@ impl SelectedSource {
             ready: control.ready.take(),
             link: live.link,
             preview: live.preview,
+            pause_gate: pause_gate.clone(),
+            pause_on_minimize: live.pause_on_minimize,
         };
         let worker = tokio::task::spawn_blocking(move || produce(worker));
-        let mut sends = JoinSet::new();
+        let mut sends: JoinSet<(bool, Delivery, usize, u32, bool)> = JoinSet::new();
+        let mut send_gate = SendGateState::new(&pause_gate);
         let mut uplink = Uplink::default();
         let mut recovery = ViewerRecovery::default();
         let mut pending_format = None;
@@ -472,7 +528,13 @@ impl SelectedSource {
                         }
                     }
                     Some(done) = sends.join_next() => {
-                        let (keyframe, delivery, bytes, submitted_grant): (bool, Delivery, _, _) = done?;
+                        let Ok((keyframe, delivery, bytes, submitted_grant, gated_out)) = done else {
+                            // Aborted when pause cleared in-flight send tasks.
+                            continue;
+                        };
+                        if gated_out {
+                            continue;
+                        }
                         delivery.record(&mut delivery_stats, &uplink);
                         if submitted_grant == offered && host_grant == *grant_rx.borrow() {
                             delivery.observe(&mut uplink, submitted_grant, bytes);
@@ -485,7 +547,7 @@ impl SelectedSource {
                             idr.store(true, Ordering::Release);
                         }
                     }
-                    output = rx.recv(), if pending_format.is_none() && pending_switch.is_none() && sends.len() < 16 => {
+                    output = rx.recv(), if pending_format.is_none() && pending_switch.is_none() && (sends.len() < 16 || pause_gate.is_paused()) => {
                         let unit = match output {
                             Some(Output::Frame(unit)) => unit,
                             Some(Output::Format(next)) => {
@@ -506,21 +568,36 @@ impl SelectedSource {
                             idr.store(true, Ordering::Release);
                             continue;
                         }
+                        // N1b B1: drop queued frames while paused, frames from
+                        // before this resume epoch, and deltas before the fresh
+                        // post-resume keyframe.
+                        if !send_gate.accept(&pause_gate, unit.epoch, unit.keyframe) {
+                            if !pause_gate.is_paused() {
+                                idr.store(true, Ordering::Release);
+                            }
+                            continue;
+                        }
                         if unit.keyframe {
                             recovery.on_keyframe();
                         }
                         let publisher = publisher.clone();
+                        let task_gate = pause_gate.clone();
                         let size = unit.bytes.len() + crate::rtc::media::VIDEO_HEADER;
                         uplink.submitting_frame(offered, now, sends.len(), size);
                         sends.spawn(async move {
                             let started = Instant::now();
-                            let ack = publisher.send_confirmed(unit.sequence, unit.timestamp,
-                                unit.keyframe, &unit.bytes, unit.deadline).await.ok();
+                            // Every poll, including a retry after stream credit or
+                            // a short write, is inside the same submission gate.
+                            let result = task_gate.send_while_live(unit.epoch, publisher.send_confirmed(
+                                unit.sequence, unit.timestamp, unit.keyframe, &unit.bytes, unit.deadline,
+                            )).await;
+                            let gated_out = result.is_none();
+                            let ack = result.and_then(Result::ok);
                             let delivery = Delivery {
                                 encoded_at: unit.encoded_at,
                                 started, completed: Instant::now(), deadline: unit.deadline, ack,
                             };
-                            (unit.keyframe, delivery, size, offered)
+                            (unit.keyframe, delivery, size, offered, gated_out)
                         });
                     }
                 }
@@ -1022,6 +1099,7 @@ struct Picture {
 
 /// A replacement capture and encoder, built while the original stays live.
 struct Prepared {
+    capture_epoch: u64,
     source: SelectedSource,
     capture: SelectedCapture,
     encoder: Option<(SelectedEncoder, VideoFormat)>,
@@ -1030,6 +1108,7 @@ struct Prepared {
 }
 
 struct Preparer {
+    gate: PauseGate,
     codec: NativeCodec,
     current: SelectedSource,
     color: CaptureColor,
@@ -1039,12 +1118,18 @@ impl live::Preparer for Preparer {
     type Source = SelectedSource;
     type Prepared = Prepared;
 
+    fn source_committed(&mut self) {
+        self.gate.advance_still_source();
+    }
+
     fn start(&mut self, source: Option<SelectedSource>, video: &LiveVideo) -> Result<Prepared, Failure> {
+        let capture_epoch = self.gate.epoch();
         let source = source.unwrap_or_else(|| self.current.clone());
         let capture = start_capture(source.clone(), self.color, video.fps).map_err(|_| Failure::Source)?;
         capture.set_cursor(video.cursor);
         let encoder = build_encoder(self.codec, &capture, self.color, video).map_err(|_| Failure::Source)?;
         Ok(Prepared {
+            capture_epoch,
             source,
             capture,
             encoder: Some(encoder),
@@ -1121,6 +1206,36 @@ struct Worker {
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     link: Option<LiveLink>,
     preview: bool,
+    pause_gate: PauseGate,
+    pause_on_minimize: bool,
+}
+
+/// The worker changes policy at the same instant it installs the replacement.
+/// Always report a cleared blocker, even when the new source is exempt from
+/// further polling. Restore never opens the pause gate.
+#[derive(Default)]
+struct MinimizeWatch {
+    enabled: bool,
+    minimized: bool,
+    next: Option<std::time::Instant>,
+}
+
+impl MinimizeWatch {
+    fn check(
+        &mut self,
+        now: std::time::Instant,
+        replacement: Option<bool>,
+        minimized: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        if let Some(enabled) = replacement {
+            self.enabled = enabled;
+        } else if !self.enabled || self.next.is_some_and(|next| now < next) {
+            return None;
+        }
+        self.next = Some(now + Duration::from_millis(200));
+        let current = self.enabled && minimized().unwrap_or(false);
+        (std::mem::replace(&mut self.minimized, current) != current).then_some(current)
+    }
 }
 
 fn produce(mut w: Worker) -> Result<Rates> {
@@ -1135,6 +1250,7 @@ fn produce(mut w: Worker) -> Result<Rates> {
     let mut clock: Option<SlotClock> = None;
     let mut switcher = live::Switcher::new(w.video, w.formats);
     let mut preparer = Preparer {
+        gate: w.pause_gate.clone(),
         codec: w.codec,
         current: w.source.clone(),
         color: w.color,
@@ -1150,11 +1266,14 @@ fn produce(mut w: Worker) -> Result<Rates> {
     // the share open briefly if the game window exits so the shell can switch
     // back to the client without dropping viewers.
     let mut follow_grace = false;
+    let mut minimize = MinimizeWatch::default();
+    let mut replacement_policy = Some(w.pause_on_minimize);
     while !w.tx.is_closed() {
         let video = *switcher.current();
         // A committed replacement already holds its first picture; otherwise
         // restart capture on the same item so Windows supplies a complete
         // initial texture even when the resized window is stationary.
+        let capture_epoch = handover.as_ref().map_or_else(|| w.pause_gate.epoch(), |p| p.capture_epoch);
         let (mut capture, mut encoder, format, picture) = match handover.take() {
             Some(p) => {
                 preparer.current = p.source;
@@ -1168,6 +1287,14 @@ fn produce(mut w: Worker) -> Result<Rates> {
                 (capture, encoder, format, None)
             }
         };
+        if let Some(link) = &w.link
+            && let Some(value) = minimize.check(std::time::Instant::now(), replacement_policy.take(), || {
+                preparer.current.minimized()
+            })
+        {
+            w.pause_gate.set_minimized(value);
+            let _ = link.events.send(live::Event::Minimized(value));
+        }
         let mut pacing = live::Pacing::default();
         // The correction belongs to this encoder. A replacement source can
         // have a different size and frame rate even at the same grant.
@@ -1218,16 +1345,33 @@ fn produce(mut w: Worker) -> Result<Rates> {
         let mut previous_slots = (rates.skipped, rates.fresh, rates.repeats);
         let mut dirty = have_picture;
         let mut preview_dirty = have_picture;
+        // A reconfiguration, a switch or a new capture epoch drops both
+        // the demand and any GPU work issued for the old picture.
+        let mut still = live::StillRequest::default();
         let mut capture_time_100ns = picture.map_or(0, |p| p.time_100ns);
         let mut captured_at = picture.map_or_else(Instant::now, |p| p.at);
         let mut first_at_size = true;
         'frames: while !w.tx.is_closed() {
+            let mut paused = w.pause_gate.is_paused();
+            if !paused && !w.pause_gate.allows(capture_epoch) {
+                // A prepared picture or a frame still in the WGC pool can
+                // predate Resume. Restart on the same verified item, even if
+                // an entire pause/resume passed between worker polls.
+                first_after_pause = true;
+                clock = None;
+                break 'frames;
+            }
             if let Some(link) = &w.link {
                 let now = std::time::Instant::now();
-                // Local self-preview at ~24 fps via async GPU downscale +
-                // background JPEG encoder thread — only while a preview frame
-                // is actually visible (`preview_wanted`).
-                if have_picture
+                if let Some(value) = minimize.check(now, None, || preparer.current.minimized()) {
+                    w.pause_gate.set_minimized(value);
+                    paused = w.pause_gate.is_paused();
+                    let _ = link.events.send(live::Event::Minimized(value));
+                }
+                // Local preview follows tile visibility. A consented room
+                // still requests exactly one additional GPU readback.
+                if !paused
+                    && have_picture
                     && !preview_failed
                     && let Some(preview_enc) = &preview_encoder
                 {
@@ -1236,7 +1380,12 @@ fn produce(mut w: Worker) -> Result<Rates> {
                     {
                         match p.poll() {
                             Ok(Some((rgba, size))) => {
-                                if preview_wanted {
+                                if let Some(reply) = still.take() {
+                                    if preview_wanted {
+                                        preview_enc.submit_rgba(rgba.clone(), size);
+                                    }
+                                    let _ = reply.send((rgba, size));
+                                } else if preview_wanted {
                                     preview_enc.submit_rgba(rgba, size);
                                 }
                             }
@@ -1247,10 +1396,9 @@ fn produce(mut w: Worker) -> Result<Rates> {
                             }
                         }
                     }
-                    if preview_wanted
-                        && !preview_failed
+                    if !preview_failed
                         && !preview.as_ref().is_some_and(super::resize::Preview::has_pending)
-                        && preview_pacer.due(now, preview_dirty)
+                        && (still.wanted() || (preview_wanted && preview_pacer.due(now, preview_dirty)))
                     {
                         let made = match preview.as_mut() {
                             Some(p) => Ok(p),
@@ -1263,7 +1411,10 @@ fn produce(mut w: Worker) -> Result<Rates> {
                             .map(|p| preview.insert(p)),
                         };
                         match made.and_then(|p| p.enqueue(encoder.retained_texture())) {
-                            Ok(true) => preview_dirty = false,
+                            Ok(true) => {
+                                still.enqueued();
+                                preview_dirty = false;
+                            }
                             Ok(false) => {}
                             Err(err) => {
                                 eprintln!("noise-probe: local preview capture failed: {err:#}");
@@ -1300,6 +1451,14 @@ fn produce(mut w: Worker) -> Result<Rates> {
                         }
                         continue;
                     }
+                    if let live::Command::Still { stamp, reply } = command {
+                        if stamp.epoch == capture_epoch && w.pause_gate.allows(capture_epoch)
+                            && stamp == w.pause_gate.still_stamp() && !preview_failed
+                        {
+                            still.request(reply);
+                        }
+                        continue;
+                    }
                     if let live::Command::FollowGrace { enabled } = command {
                         follow_grace = enabled;
                         continue;
@@ -1318,6 +1477,7 @@ fn produce(mut w: Worker) -> Result<Rates> {
                     w.wanted.send_replace(Wanted::of(&switch.video));
                     match switch.prepared {
                         Some(prepared) => {
+                            replacement_policy = switch.pause_on_minimize;
                             handover = Some(prepared);
                             switched_to = Some(switch.seq);
                             break 'frames;
@@ -1390,6 +1550,7 @@ fn produce(mut w: Worker) -> Result<Rates> {
                             w.wanted.send_replace(Wanted::of(&switch.video));
                             match switch.prepared {
                                 Some(prepared) => {
+                                    replacement_policy = switch.pause_on_minimize;
                                     handover = Some(prepared);
                                     switched_to = Some(switch.seq);
                                     break 'frames;
@@ -1417,7 +1578,7 @@ fn produce(mut w: Worker) -> Result<Rates> {
                     // source switch starts with its own prepared picture.
                     undersized = true;
                 }
-                CaptureEvent::Frame(_) if undersized => {}
+                CaptureEvent::Frame(_) if undersized || paused => {}
                 CaptureEvent::Frame(f) => {
                     encoder.retain_frame(&f)?;
                     meter.captured();
@@ -1431,6 +1592,11 @@ fn produce(mut w: Worker) -> Result<Rates> {
                     preview_dirty = true;
                 }
                 CaptureEvent::Timeout => {}
+            }
+            if paused || !w.pause_gate.allows(capture_epoch) {
+                pacing = live::Pacing::default();
+                clock = None;
+                continue;
             }
             let requested = video.requested_kbps;
             let grant = (*w.rate.borrow()).min(requested);
@@ -1488,11 +1654,15 @@ fn produce(mut w: Worker) -> Result<Rates> {
             if divisor > 1 && !(clock.next - 1).is_multiple_of(u64::from(divisor)) {
                 continue;
             }
+            let unit_epoch = capture_epoch;
+            if !w.pause_gate.allows(unit_epoch) {
+                continue;
+            }
             let Ok(permit) = w.tx.try_reserve() else {
                 rates.skipped += 1;
                 continue;
             };
-            let force = w.idr.swap(false, Ordering::AcqRel) || first_at_size;
+            let force = w.idr.swap(false, Ordering::AcqRel) || first_at_size || first_after_pause;
             // CBR is approximate on busy content. Apply the same bounded
             // payload correction to every codec, including SDR AV1, where
             // six copies of a 7.5 Mbps target sustained nearly 49 Mbps.
@@ -1511,6 +1681,9 @@ fn produce(mut w: Worker) -> Result<Rates> {
             encoder.set_bitrate(encode_kbps.saturating_mul(divisor))?;
             let rate_time = encoding.elapsed();
             let payload = encoder.encode_cached(force)?;
+            if !w.pause_gate.allows(unit_epoch) {
+                continue;
+            }
             let encoded_at = Instant::now();
             let elapsed = encoded_at.into_std().saturating_duration_since(encoding);
             record_peak(&mut peak, elapsed, rate_time, encoder.backend().last_timing());
@@ -1533,6 +1706,7 @@ fn produce(mut w: Worker) -> Result<Rates> {
                 keyframe: key,
                 bytes: payload,
                 deadline,
+                epoch: unit_epoch,
             }));
             first_at_size = false;
             first_after_pause = false;
@@ -1564,6 +1738,20 @@ mod browser_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_minimized_window_recomputes_the_blocker_before_the_next_poll() {
+        let mut watch = MinimizeWatch::default();
+        let now = std::time::Instant::now();
+        assert_eq!(watch.check(now, Some(true), || Some(true)), Some(true));
+        // A game is exempt immediately, even before a format ACK.
+        assert_eq!(watch.check(now, Some(false), || panic!("game")), Some(false));
+        assert_eq!(watch.check(now, Some(true), || Some(true)), Some(true));
+        assert_eq!(watch.check(now, Some(true), || Some(false)), Some(false));
+        assert_eq!(watch.check(now, Some(true), || Some(true)), Some(true));
+        let restore = now + Duration::from_millis(200);
+        assert_eq!(watch.check(restore, None, || Some(false)), Some(false));
+    }
 
     #[test]
     fn only_live_sdr_hevc_uses_an_infinite_gop_at_the_requested_rate() -> Result<()> {
@@ -2297,7 +2485,7 @@ mod tests {
                             fps, requested_kbps: 1_800, manual: false, resolution: 2160,
                             cursor: true, maintain_fps: true,
                         },
-                        link: None, preview: false, audio_lane: None,
+                        link: None, preview: false, audio_lane: None, pause_gate: PauseGate::new(false), pause_on_minimize: true,
                     },
                 )
                 .await
@@ -2572,5 +2760,91 @@ mod tests {
         endpoint.close(0u8.into(), b"done");
         server.await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn pause_cancels_credit_and_partial_write_waits_before_the_next_submit() {
+        for wait_for_credit in [true, false] {
+            let gate = PauseGate::default();
+            let epoch = gate.epoch();
+            let (entered, waiting) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+            let submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sink = submitted.clone();
+            let task_gate = gate.clone();
+            let send = tokio::spawn(async move {
+                task_gate.send_while_live(epoch, async move {
+                    if !wait_for_credit {
+                        sink.fetch_add(1, Ordering::SeqCst); // already handed to QUIC
+                    }
+                    entered.send(()).unwrap();
+                    let _ = blocked.await;
+                    sink.fetch_add(1, Ordering::SeqCst);
+                }).await
+            });
+            waiting.await.unwrap();
+            gate.close();
+            // The send wakes independently of both credit and the format loop.
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), send).await.unwrap().unwrap(), None);
+            assert!(release.send(()).is_err());
+            assert_eq!(submitted.load(Ordering::SeqCst), usize::from(!wait_for_credit));
+        }
+    }
+
+    /// N1b B1: pausing with a full send queue (queued units in `rx` plus
+    /// spawned in-flight send tasks) drops every pre-pause unit so zero frames
+    /// reach the publisher; resuming drops pre-resume frames and post-resume
+    /// delta frames until a fresh post-resume keyframe arrives.
+    #[tokio::test]
+    async fn pause_gate_drops_full_send_queue_and_resumes_only_on_fresh_keyframe() {
+        let gate = PauseGate::new(false);
+        let mut send_gate = SendGateState::new(&gate);
+        let e0 = gate.epoch();
+
+        // Fill a bounded rx queue AND 16 spawned send tasks with pre-pause units.
+        let (tx, mut rx) = mpsc::channel::<(u8, u64, bool)>(4);
+        tx.send((1, e0, true)).await.unwrap();
+        tx.send((2, e0, false)).await.unwrap();
+        tx.send((3, e0, false)).await.unwrap();
+        tx.send((4, e0, true)).await.unwrap();
+
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let barrier = Arc::new(tokio::sync::Barrier::new(17));
+        let mut sends = JoinSet::new();
+        for seq in 10u8..26u8 {
+            let task_gate = gate.clone();
+            let sink = delivered.clone();
+            let wait = barrier.clone();
+            sends.spawn(async move {
+                wait.wait().await;
+                if task_gate.allows(e0) {
+                    sink.lock().unwrap().push(seq);
+                }
+            });
+        }
+
+        // Lock / sleep arrives synchronously BEFORE queued tasks submit.
+        gate.close();
+        barrier.wait().await;
+        while sends.join_next().await.is_some() {}
+        while let Ok((seq, epoch, keyframe)) = rx.try_recv() {
+            if send_gate.accept(&gate, epoch, keyframe) {
+                delivered.lock().unwrap().push(seq);
+            }
+        }
+        assert!(
+            delivered.lock().unwrap().is_empty(),
+            "no queued or in-flight video unit may reach the publisher while paused"
+        );
+
+        // Resume: stale pre-pause units (even keyframes) and post-resume delta
+        // frames are dropped until the first post-resume keyframe arrives.
+        assert!(gate.request(1, false));
+        assert!(gate.resume(1));
+        let e_resumed = gate.epoch();
+        assert!(!send_gate.accept(&gate, e0, true), "stale pre-pause keyframe must be dropped");
+        assert!(!send_gate.accept(&gate, e_resumed, false), "post-resume delta before keyframe must be dropped");
+        assert!(send_gate.accept(&gate, e_resumed, true), "first post-resume keyframe passes");
+        assert!(send_gate.accept(&gate, e_resumed, false), "subsequent post-resume delta passes");
     }
 }

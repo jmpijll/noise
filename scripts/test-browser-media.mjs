@@ -20,6 +20,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -1170,7 +1171,7 @@ async function runGatewayIntegration(opts, recorder) {
       nativePinHex = hostCommand('fingerprint').trim();
       const bootstrapOut = hostCommand('bootstrap');
       const bootstrapJson = JSON.parse(bootstrapOut);
-      const ownerInvite = bootstrapJson.invite;
+      let ownerInvite = bootstrapJson.invite;
       if (!ownerInvite) {
         throw new Error('noise-server bootstrap did not return an invite token');
       }
@@ -1232,8 +1233,15 @@ async function runGatewayIntegration(opts, recorder) {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
-      noiseProc.stdout.on('data', (c) => { noiseLogs += c.toString('utf8'); });
-      noiseProc.stderr.on('data', (c) => { noiseLogs += c.toString('utf8'); });
+      // Older binaries keep the pre-start invite. HTTPS hosts rotate it at
+      // startup. Read whole lines so a split credential never reaches a report.
+      const ownerPrefix = harnessServer.origin + '/client/#' + nativePinHex + '.';
+      for (const input of [noiseProc.stdout, noiseProc.stderr]) {
+        createInterface({ input, crlfDelay: Infinity }).on('line', line => {
+          if (line.startsWith(ownerPrefix)) ownerInvite = line.slice(ownerPrefix.length);
+          if (!line.includes('/client/#')) noiseLogs += line + '\n';
+        });
+      }
 
       await waitForHealth(upstreamUrl, upstreamCertPem, 10000);
       recorder.record('server: private fresh noise-server started & healthy', true, {
@@ -1730,6 +1738,8 @@ async function runGatewayIntegration(opts, recorder) {
         (postVidA?.framesDecodedDelta || 0) === 0 && (postAudA?.packetsReceivedDelta || 0) === 0,
         {
           videoFramesDelta: postVidA?.framesDecodedDelta || 0,
+          // Frames can still drain from the decoder; packets tell a relay leak apart.
+          videoPacketsDelta: postVidA?.packetsReceivedDelta || 0,
           audioPacketsDelta: postAudA?.packetsReceivedDelta || 0,
         }
       );

@@ -43,7 +43,7 @@ fn install(destination: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Resul
     Ok(())
 }
 
-fn write_file(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_file(path: &Path, data: &[u8]) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -59,24 +59,39 @@ fn write_file(path: &Path, data: &[u8]) -> Result<()> {
 
 /// Publish a complete identity in one rename. A restart uses these same files.
 pub fn initialize(destination: &Path) -> Result<()> {
-    install(destination, |directory| {
-        let client = directory.join("client");
-        fs::create_dir(&client)?;
-        let identity = rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
-        let mut room_key = RoomKey::default();
-        SystemRandom::new()
-            .fill(&mut room_key)
-            .map_err(|_| anyhow!("OS random number generator unavailable"))?;
-        write_file(&client.join("room.key"), &room_key)?;
-        write_file(&client.join("server.der"), identity.cert.der())?;
-        write_file(
-            &directory.join("private.der"),
-            &identity.signing_key.serialize_der(),
-        )?;
-        #[cfg(unix)]
-        fs::File::open(&client)?.sync_all()?;
-        Ok(())
-    })
+    install(destination, write_identity)
+}
+
+pub(crate) fn write_identity(directory: &Path) -> Result<()> {
+    let client = directory.join("client");
+    fs::create_dir(&client)?;
+    let identity = rcgen::generate_simple_self_signed(vec![SERVER_NAME.into()])?;
+    let mut room_key = RoomKey::default();
+    SystemRandom::new()
+        .fill(&mut room_key)
+        .map_err(|_| anyhow!("OS random number generator unavailable"))?;
+    write_file(&client.join("room.key"), &room_key)?;
+    write_file(&client.join("server.der"), identity.cert.der())?;
+    write_file(
+        &directory.join("private.der"),
+        &identity.signing_key.serialize_der(),
+    )?;
+    #[cfg(unix)]
+    fs::File::open(&client)?.sync_all()?;
+    // Part of the atomic install, even for an explicit CLI init. The host
+    // consumes this permission to create a database exactly once.
+    write_file(&directory.join(NEW_STORE), &setup_stamp(directory)?)
+}
+
+pub(crate) const NEW_STORE: &str = ".noise-new";
+
+/// Bind setup to both the public pin and the private room credential.
+pub(crate) fn setup_stamp(directory: &Path) -> Result<[u8; 32]> {
+    let client = directory.join("client");
+    let mut stamp = ring::digest::Context::new(&ring::digest::SHA256);
+    stamp.update(&fingerprint(&client)?);
+    stamp.update(&room_key(&client)?);
+    Ok(stamp.finish().as_ref().try_into().unwrap())
 }
 
 /// Generate an independent, explicitly requested browser TLS identity.

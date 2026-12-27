@@ -78,6 +78,8 @@ jobs:
 
           # 3. Verify tagged tree version and link alignment.
           setup_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/Noise-Setup.exe"
+          mac_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/Noise-macOS-arm64.zip"
+          grep -Fq "MAC_RELEASE = '$mac_url';" src/browser/mac-settings.mjs || fail "MAC_RELEASE does not match $mac_url."
           grep -Eq "^version = \"$version\"$" Cargo.toml || fail "Cargo.toml version does not match $version."
           grep -Eq '^desktop_prerelease = ""$' Cargo.toml || fail "Cargo.toml desktop_prerelease must be empty for a stable release."
           [[ "$(grep -Fc "$image:$version" compose.yaml)" -eq 2 ]] || fail "compose.yaml default image / NOISE_IMAGE_REF must match $image:$version."

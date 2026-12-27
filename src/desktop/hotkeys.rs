@@ -207,8 +207,8 @@ pub fn keyboard_hook() -> Result<(), String> {
 fn hook_result(keyboard: u8) -> Result<(), String> {
     match keyboard {
         HOOK_ON => Ok(()),
-        HOOK_FAILED => Err("Windows did not install Noise's keyboard hook, so global keys cannot work".into()),
-        _ => Err("Global keys are not active yet".into()),
+        HOOK_FAILED => Err("Couldn’t enable global keys. Restart Noise and try again.".into()),
+        _ => Err("Global keys aren’t active yet.".into()),
     }
 }
 
@@ -249,20 +249,20 @@ pub fn check_bindings(mute: Combo, deafen: Combo, ptt: Option<u32>) -> Result<()
     for (what, combo) in [("mute", mute), ("deafen", deafen)] {
         let (vk, mods) = combo;
         if !(0x07..=0xFE).contains(&vk) || matches!(vk, 0x07 | 0x0A | 0x0B | 0x1B) || modifier_bit(vk).is_some() {
-            return Err(format!("{} cannot be the global {what} key", vk_label(vk)));
+            return Err(format!("{} can’t be the global {what} key.", vk_label(vk)));
         }
         if mods & !MOD_ALL != 0 || mods & (MOD_CTRL | MOD_ALT | MOD_WIN) == 0 {
             return Err(format!(
-                "The global {what} key needs Ctrl, Alt or Win ({} would fire while typing)",
+                "The global {what} key needs Ctrl, Alt or Win ({} would trigger while you type).",
                 combo_label(combo)
             ));
         }
         if ptt == Some(vk) {
-            return Err(format!("{} is the push to talk key", vk_label(vk)));
+            return Err(format!("{} is the Push-to-talk key.", vk_label(vk)));
         }
     }
     if mute == deafen {
-        return Err(format!("{} is already the global mute key", combo_label(mute)));
+        return Err(format!("{} is already the global mute key.", combo_label(mute)));
     }
     Ok(())
 }
@@ -587,7 +587,7 @@ mod tests {
     #[test]
     fn a_failed_keyboard_hook_install_reaches_the_bridge() {
         KEYBOARD_HOOK.store(HOOK_FAILED, Ordering::SeqCst);
-        assert!(keyboard_hook().unwrap_err().contains("keyboard hook"));
+        assert!(keyboard_hook().unwrap_err().contains("Couldn’t enable global keys"));
         KEYBOARD_HOOK.store(HOOK_ON, Ordering::SeqCst);
         assert_eq!(keyboard_hook(), Ok(()));
         KEYBOARD_HOOK.store(HOOK_PENDING, Ordering::SeqCst);
@@ -600,7 +600,7 @@ mod tests {
     fn ptt_capture_needs_either_hook() {
         assert_eq!(ptt_capture_from(HOOK_FAILED, HOOK_ON), Ok(()));
         assert_eq!(ptt_capture_from(HOOK_ON, HOOK_FAILED), Ok(()));
-        assert!(ptt_capture_from(HOOK_FAILED, HOOK_FAILED).unwrap_err().contains("keyboard hook"));
+        assert!(ptt_capture_from(HOOK_FAILED, HOOK_FAILED).unwrap_err().contains("Couldn’t enable global keys"));
         assert!(ptt_capture_from(HOOK_PENDING, HOOK_PENDING).is_err());
     }
 
@@ -637,14 +637,14 @@ mod tests {
         assert_eq!(check_bindings(DEFAULT_MUTE, DEFAULT_DEAFEN, None), Ok(()));
         assert_eq!(check_bindings((0x4D, MOD_ALT), (0x44, MOD_WIN | MOD_SHIFT), Some(0xA5)), Ok(()));
         let refused = |mute, deafen, ptt| check_bindings(mute, deafen, ptt).unwrap_err();
-        assert_eq!(refused(DEFAULT_MUTE, DEFAULT_MUTE, None), "Ctrl Shift M is already the global mute key");
+        assert_eq!(refused(DEFAULT_MUTE, DEFAULT_MUTE, None), "Ctrl Shift M is already the global mute key.");
         assert!(refused((0x4D, MOD_SHIFT), DEFAULT_DEAFEN, None).contains("needs Ctrl, Alt or Win"));
         assert!(refused((0x4D, 0), DEFAULT_DEAFEN, None).contains("needs Ctrl, Alt or Win"));
         assert!(refused((0x4D, 0x10 | MOD_CTRL), DEFAULT_DEAFEN, None).contains("needs"));
-        assert_eq!(refused((0xA2, MOD_CTRL), DEFAULT_DEAFEN, None), "Left Ctrl cannot be the global mute key");
-        assert_eq!(refused(DEFAULT_MUTE, (0x1B, MOD_CTRL), None), "Escape cannot be the global deafen key");
-        assert!(refused((0x05, MOD_CTRL), DEFAULT_DEAFEN, None).contains("cannot be"));
-        assert_eq!(refused(DEFAULT_MUTE, (0x75, MOD_CTRL), Some(0x75)), "F6 is the push to talk key");
+        assert_eq!(refused((0xA2, MOD_CTRL), DEFAULT_DEAFEN, None), "Left Ctrl can’t be the global mute key.");
+        assert_eq!(refused(DEFAULT_MUTE, (0x1B, MOD_CTRL), None), "Escape can’t be the global deafen key.");
+        assert!(refused((0x05, MOD_CTRL), DEFAULT_DEAFEN, None).contains("can’t be"));
+        assert_eq!(refused(DEFAULT_MUTE, (0x75, MOD_CTRL), Some(0x75)), "F6 is the Push-to-talk key.");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // The Windows app's launcher (src/desktop/launcher.html) with the app's
 // bridge replaced by a fake, in a headless browser (P8-M): servers open in
 // the app stay online while the launcher is shown, so their rows say so,
-// Back (and Escape) returns to the one shown last, a status change from the
+// Escape returns to the one shown last, a status change from the
 // app redraws the list, and adding a server still goes to `openServer`.
 // The Noise ID backup and restore dialog (W115 A) is the second test;
 // guidance for the Noise ID records the app keeps is the third.
@@ -13,6 +13,19 @@ import http from 'node:http';
 import { launchBrowser } from './browser/cdp.mjs';
 
 const LAUNCHER = fs.readFileSync(new URL('../src/desktop/launcher.html', import.meta.url), 'utf8');
+function launcherServer() {
+  const assets = new Map([
+    ['/tokens.css', 'src/browser/tokens.css'],
+    ['/client.css', 'src/browser/client.css'],
+    ['/Figtree-Variable.woff2', 'assets/fonts/figtree/Figtree-Variable.woff2'],
+    ...['Regular', 'Medium', 'SemiBold'].map(weight => ['/JetBrainsMono-' + weight + '.woff2', 'assets/fonts/jetbrains-mono/JetBrainsMono-' + weight + '.woff2']),
+  ]);
+  return http.createServer((req, res) => {
+    const asset = assets.get(req.url);
+    res.setHeader('Content-Type', !asset ? 'text/html; charset=utf-8' : asset.endsWith('.css') ? 'text/css' : 'font/woff2');
+    res.end(asset ? fs.readFileSync(new URL('../' + asset, import.meta.url)) : LAUNCHER);
+  });
+}
 const FAKE = `window.calls = [];
 window.state = {
   version: '2.0.0-test',
@@ -37,10 +50,7 @@ window.__noiseDesktop = {
 };`;
 
 test('launcher with servers open in the app', { timeout: 60000 }, async () => {
-  const server = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(LAUNCHER);
-  });
+  const server = launcherServer();
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const browser = await launchBrowser({ label: 'launcher' });
   const waitFor = async (what, expression) => {
@@ -50,36 +60,48 @@ test('launcher with servers open in the app', { timeout: 60000 }, async () => {
     }
     assert.fail(`${what}: ${expression} / ${browser.pageErrors.slice(-2).join(', ')}`);
   };
-  const rows = "[...document.querySelectorAll('.server-row .server-url')].map((e) => e.textContent)";
+  const rows = "[...document.querySelectorAll('.server-main')].map(e => e.title)";
+  const more = "document.querySelectorAll('.server-row .icon-button')";
+  const remove = i => more + '[' + i + "].click(); document.getElementById('remove-item').click()";
   try {
     await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: FAKE });
     await browser.navigate(`http://127.0.0.1:${server.address().port}/`);
     await waitFor('rows', "document.querySelectorAll('.server-row').length === 3");
     assert.deepEqual(await browser.evaluate(rows), [
-      'https://alpha.example/client/ · In voice',
-      'https://bravo.example/client/ · Online',
-      'https://charlie.example/client/',
+      'Alpha · https://alpha.example/client/ · In call',
+      'Bravo · https://bravo.example/client/ · Online · 1 unread',
+      'Charlie · https://charlie.example/client/',
     ]);
-    // Back goes to the server shown last (the last open one).
-    assert.equal(await browser.evaluate("document.getElementById('back').hidden"), false);
-    assert.equal(await browser.evaluate("document.getElementById('back').textContent"), '← Back to Bravo');
-    await browser.evaluate("document.getElementById('back').click()");
-    await waitFor('back', "calls.some((c) => c[0] === 'openServer' && c[1] === 'https://bravo.example/client/')");
+    assert.equal(await browser.evaluate("document.getElementById('back')"), null);
+    assert.equal(await browser.evaluate("document.querySelector('.badge:not([hidden])').textContent"), '1');
+    assert.equal(await browser.evaluate("document.querySelector('.server-url').textContent"), 'alpha.example');
+    assert.equal(await browser.evaluate("document.fonts.ready.then(() => document.fonts.check('14px Figtree') && document.fonts.size >= 4)"), true);
+    await browser.evaluate("document.querySelector('.server-main[aria-current]').click()");
+    await waitFor('current row', "calls.some((c) => c[0] === 'openServer' && c[1] === 'https://bravo.example/client/')");
     // Escape does the same.
     await browser.evaluate("calls.length = 0; document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
     await waitFor('escape', "calls.some((c) => c[0] === 'openServer' && c[1] === 'https://bravo.example/client/')");
     // The app's status event redraws: voice moved to Bravo, Alpha closed.
     await browser.evaluate(`state.openServers = [{ url: 'https://bravo.example/client/', shown: false, voice: true, dms: 0, mentions: 0 }];
       window.dispatchEvent(new CustomEvent('noise-desktop-servers', { detail: { openServers: state.openServers } }))`);
-    await waitFor('redrawn', `${rows}[1] === 'https://bravo.example/client/ · In voice'`);
+    await waitFor('redrawn', `${rows}[1] === 'Bravo · https://bravo.example/client/ · In call'`);
     assert.deepEqual(await browser.evaluate(rows), [
-      'https://alpha.example/client/',
-      'https://bravo.example/client/ · In voice',
-      'https://charlie.example/client/',
+      'Alpha · https://alpha.example/client/',
+      'Bravo · https://bravo.example/client/ · In call',
+      'Charlie · https://charlie.example/client/',
     ]);
     // Removing a server also clears its sign-in. Escape must not switch
     // servers and the initially focused action must be safe on Enter.
-    await browser.evaluate("calls.length = 0; document.querySelectorAll('.btn-danger')[1].click()");
+    await browser.evaluate("calls.length = 0; " + more + "[1].click()");
+    assert.equal(await browser.evaluate("document.activeElement.id"), 'remove-item');
+    await browser.evaluate("Object.assign(state.openServers[0], {sharing:true, mentions:110}); dispatchEvent(new CustomEvent('noise-desktop-servers'))");
+    await waitFor('sharing', rows + "[1].endsWith('Sharing screen · 110 unread')");
+    assert.equal(await browser.evaluate("document.activeElement.id"), 'remove-item');
+    assert.equal(await browser.evaluate("document.querySelector('.badge:not([hidden])').textContent"), '99+');
+    await browser.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key:'Escape' }))");
+    assert.equal(await browser.evaluate("document.activeElement === " + more + "[1]"), true);
+    assert.equal(await browser.evaluate("calls.some(c=>c[0]==='openServer')"), false);
+    await browser.evaluate(remove(1));
     assert.equal(await browser.evaluate("calls.some(c=>c[0]==='removeServer')"), false);
     assert.equal(await browser.evaluate("document.activeElement.textContent"), 'Cancel');
     assert.match(await browser.evaluate("document.querySelector('dialog').textContent"), /Bravo.*sign-in/s);
@@ -91,27 +113,27 @@ test('launcher with servers open in the app', { timeout: 60000 }, async () => {
     await press('Escape', 27);
     await waitFor('dialog dismissed', "!document.querySelector('dialog[open]')");
     assert.equal(await browser.evaluate("calls.some(c=>c[0]==='openServer')"), false);
-    await browser.evaluate("document.querySelectorAll('.btn-danger')[1].click()");
+    await browser.evaluate(remove(1));
     await press('Enter', 13);
     await waitFor('cancelled on Enter', "!document.querySelector('dialog[open]')");
     assert.equal(await browser.evaluate("calls.some(c=>c[0]==='removeServer')"), false);
     await browser.evaluate(`window.__noiseDesktop.removeServer = async url => {
-      calls.push(['removeServer',url]); throw Error('Cannot save ' + 'x'.repeat(250));
-    }; document.querySelectorAll('.btn-danger')[1].click(); document.querySelector('#remove-confirm').click()`);
-    await waitFor('failed removal', "document.querySelector('#error').textContent.includes('Cannot save')");
+      calls.push(['removeServer',url]); throw Error('Can’t save ' + 'x'.repeat(250));
+    }; ${remove(1)}; document.querySelector('#remove-confirm').click()`);
+    await waitFor('failed removal', "document.querySelector('#error').textContent.includes('Can’t save')");
     assert.deepEqual(await browser.evaluate("calls.filter(c=>c[0]==='removeServer')"), [['removeServer','https://bravo.example/client/']]);
     assert.equal(await browser.evaluate("getComputedStyle(document.querySelector('#error')).userSelect"), 'text');
     assert.equal(await browser.evaluate("document.querySelector('#error').scrollWidth <= document.querySelector('#error').clientWidth"), true);
     await browser.evaluate(`window.__noiseDesktop.removeServer = async url => {
       state.servers = state.servers.filter(s=>s.url!==url);
-    }; document.querySelectorAll('.btn-danger')[2].click(); document.querySelector('#remove-confirm').click()`);
+    }; ${remove(2)}; document.querySelector('#remove-confirm').click()`);
     await waitFor('removed and ready for an invite', "document.querySelectorAll('.server-row').length===2 && document.activeElement.id === 'server-input'");
     // Adding a server still goes to the app; with none open there is no Back.
     await browser.evaluate(`calls.length = 0; state.openServers = [];
       window.dispatchEvent(new CustomEvent('noise-desktop-servers', { detail: { openServers: [] } }))`);
-    await waitFor('no back', "document.getElementById('back').hidden === true");
+    await waitFor('no current row', "!document.querySelector('.server-main[aria-current]')");
     await browser.evaluate(`state.loadProblems = [{name:'Alpha', url:state.servers[0].url, message:'HTTP 502', retryIn:5, automatic:true}];
-      state.settingsProblem = {detail:'Cannot read settings', savingPaused:true};
+      state.settingsProblem = {detail:'Can’t read settings', savingPaused:true};
       dispatchEvent(new CustomEvent('noise-desktop-servers'))`);
     await waitFor('load notice', "document.querySelector('#notices').textContent.includes('HTTP 502')");
     assert.match(await browser.evaluate("document.querySelector('#notices').textContent"), /Saving paused.*Retrying automatically in 5 s/s);
@@ -123,6 +145,12 @@ test('launcher with servers open in the app', { timeout: 60000 }, async () => {
     await browser.evaluate(`document.getElementById('server-input').value = 'noise.example.org';
       document.getElementById('add-form').requestSubmit()`);
     await waitFor('add', "calls.some((c) => c[0] === 'openServer' && c[1] === 'noise.example.org')");
+    // C19: an unsaved external launch URL prefills the input for confirmation
+    // without connecting automatically.
+    await browser.evaluate(`calls.length = 0;
+      window.dispatchEvent(new CustomEvent('noise-desktop-prefill', { detail: { url: 'https://invite.example/client/#abc.def' } }))`);
+    await waitFor('prefill', "document.getElementById('server-input').value === 'https://invite.example/client/#abc.def'");
+    assert.equal(await browser.evaluate("calls.some((c) => c[0] === 'openServer')"), false, 'prefill never auto-connects');
     await browser.evaluate("calls.length = 0; document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(await browser.evaluate("calls.filter((c) => c[0] === 'openServer').length"), 0, 'Escape with nothing open does nothing');
@@ -154,6 +182,20 @@ test('launcher with servers open in the app', { timeout: 60000 }, async () => {
     assert.equal(await browser.evaluate("calls.some(c=>c[0]==='install')"), false);
     await browser.evaluate("state.openServers = []; document.getElementById('check-update').click()");
     await waitFor('installed', "calls.some(c=>c[0]==='install' && c[1]==='2.0.1')");
+    // W245: the 480 px minimum desktop at 150% page zoom. Long names
+    // stay in the row, the menu follows focus and a stale question closes.
+    await browser.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 320, deviceScaleFactor: 1.5, mobile: false });
+    await browser.evaluate("state.servers = Array.from({length:24}, (_,i) => ({name:'Long name '.repeat(15)+i,url:'https://test'+i+'.example/client/'})); dispatchEvent(new Event('noise-desktop-servers'))");
+    await waitFor('many servers', "document.querySelectorAll('.server-row').length === 24");
+    await browser.evaluate(more + "[23].focus()");
+    await press('Enter', 13);
+    await waitFor('keyboard menu', "document.activeElement.id === 'remove-item'");
+    assert.equal(await browser.evaluate("(() => {const r=document.getElementById('row-menu').getBoundingClientRect();return r.left>=8 && r.top>=8 && r.bottom<=innerHeight-8 && r.right<=innerWidth-8 && document.scrollingElement.scrollWidth<=innerWidth})()"), true);
+    await press('Enter', 13);
+    await waitFor('safe default', "document.activeElement.id === 'remove-cancel'");
+    await browser.evaluate("state.servers.pop(); dispatchEvent(new Event('noise-desktop-servers'))");
+    await waitFor('stale question gone', "!document.querySelector('.remove-dialog').open");
+    assert.equal(await browser.evaluate("calls.some(c=>c[0]==='removeServer' && c[1].includes('test23'))"), false);
     assert.deepEqual(browser.pageErrors, []);
   } finally {
     await browser.close();
@@ -198,10 +240,7 @@ if (!location.search.includes('legacy')) Object.assign(window.__noiseDesktop, {
 });`;
 
 test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
-  const server = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(LAUNCHER);
-  });
+  const server = launcherServer();
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}/`;
   const browser = await launchBrowser({ label: 'launcher-id' });
@@ -248,16 +287,18 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
 
     // An app without the native side keeps the launcher as it was.
     await browser.navigate(base + '?legacy');
-    await waitFor('legacy', "document.getElementById('version').textContent === 'Noise v2.0.0-test'");
+    await waitFor('legacy', "document.getElementById('version').textContent === 'Noise 2.0.0-test'");
     assert.equal(await ev("document.getElementById('noise-id').hidden"), true);
 
     // Default empty launcher: no servers, the ID section under them.
     await browser.navigate(base);
     await waitFor('section', "!document.getElementById('noise-id').hidden");
-    assert.match(await ev("document.querySelector('.empty').textContent"), /No saved servers/);
+    assert.equal(await focused(), 'server-input');
+    assert.equal(await ev("document.getElementById('noise-id').open"), false);
+    await ev("document.querySelector('#noise-id summary').click()");
     assert.equal(await ev("document.getElementById('id-print').textContent"), 'On this PC: 0123 4567 89AB');
     assert.deepEqual(await ev("[...document.querySelectorAll('#noise-id button')].map(b => b.textContent)"),
-      ['Back up your ID', 'Restore from a backup file']);
+      ['Back up…', 'Restore…']);
     await fits();
 
     // Back up: Escape cancels and returns focus without calling the app.
@@ -265,7 +306,7 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
     assert.equal(await open(), true);
     assert.equal(await step(), 'backup');
     assert.equal(await focused(), 'id-pass');
-    assert.match(await ev("document.querySelector('.id-dialog').textContent"), /No server accounts or chat history.*lose this PC and either one/s);
+    assert.match(await ev("document.querySelector('.id-dialog').textContent"), /A forgotten passphrase can’t be recovered/);
     await fits();
     await type(SECRET);
     await press('Escape', 27);
@@ -323,11 +364,10 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
     await ev("replies.choose = [{ status: 'cancelled' }, { status: 'invalid-file' }, { status: 'chosen', token: 't1', fileName: 'A very long backup file name that keeps going past the edge of the dialog ' + 'x'.repeat(80) + '.noiseid' }]");
     await ev("document.getElementById('id-restore').click()");
     assert.equal(await step(), 'choose');
-    assert.equal(await ev("document.getElementById('id-title').textContent"), 'Restore from a backup file');
+    assert.equal(await ev("document.getElementById('id-title').textContent"), 'Restore your Noise ID');
     assert.equal(await focused(), 'id-choose');
-    assert.match(await ev("document.getElementById('id-desc-choose').textContent"), /ID only. No server accounts or chat history/);
+    assert.match(await ev("document.getElementById('id-summary').textContent"), /only your Noise ID. Accounts and messages stay on each server/);
     assert.equal(await ev("document.getElementById('id-note').hidden"), true);
-    await ev("document.getElementById('id-choose').click()");
     await waitFor('choose cancelled', "calls.filter(c => c[0] === 'chooseNoiseIdBackup').length === 1 && !document.getElementById('id-choose').disabled");
     assert.equal(await step(), 'choose');
     await ev("document.getElementById('id-choose').click()");
@@ -367,7 +407,7 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
     // An expired file goes back to choosing; then replace and restore.
     await ev(`replies.choose = [{ status: 'chosen', token: 't2', fileName: 'backup.noiseid' }, { status: 'chosen', token: 't3', fileName: 'backup.noiseid' }];
       replies.restore = [{ status: 'expired' }, { status: 'replace-required', current: 'AB12', incoming: '0123' }, { status: 'restored', fingerprint: '0123 4567 89AB' }];
-      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+      document.getElementById('id-restore').click()`);
     await waitFor('unlock 2', "document.querySelector('[data-step=unlock]:not([hidden])')");
     await type(SECRET);
     await press('Enter', 13);
@@ -407,7 +447,7 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
         { status: 'replace-required', current: 'Damaged file', currentDamaged: true, incoming: '0123 4567 89AB' },
         { status: 'restored', fingerprint: '0123 4567 89AB', preservedDamaged: true },
       ];
-      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+      document.getElementById('id-restore').click()`);
     await waitFor('unlock damaged', "document.querySelector('[data-step=unlock]:not([hidden])')");
     await type(SECRET);
     await press('Enter', 13);
@@ -421,7 +461,7 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
     await waitFor('damaged keep cancelled', "!document.querySelector('.id-dialog').open && document.activeElement.id === 'id-restore'");
     assert.deepEqual(await of('cancelNoiseIdRestore'), [['cancelNoiseIdRestore', 'td1']]);
     // Confirming damaged replacement installs backup and restores normal state.
-    await ev("calls.length = 0; document.getElementById('id-restore').click(); document.getElementById('id-choose').click()");
+    await ev("calls.length = 0; document.getElementById('id-restore').click()");
     await waitFor('unlock damaged 2', "document.querySelector('[data-step=unlock]:not([hidden])')");
     await type(SECRET);
     await press('Enter', 13);
@@ -437,28 +477,28 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
     await ev(`calls.length = 0;
       replies.choose = [{ status: 'chosen', token: 'tn1', fileName: 'other.noiseid' }];
       replies.restore = [{ status: 'replace-required', current: '0123 4567 89AB', incoming: 'FACE B00C 1234' }];
-      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+      document.getElementById('id-restore').click()`);
     await waitFor('unlock normal after damaged', "document.querySelector('[data-step=unlock]:not([hidden])')");
     await type(SECRET);
     await press('Enter', 13);
     await waitFor('replace normal after damaged', "document.querySelector('[data-step=replace]:not([hidden])')");
-    assert.match(await ev("document.getElementById('id-desc-replace').textContent"), /Replacing the current Noise ID removes it from this PC/);
+    assert.match(await ev("document.getElementById('id-desc-replace').textContent"), /Restoring replaces your current Noise ID/);
     assert.equal(await ev("document.getElementById('id-current').classList.contains('id-print')"), true);
     await press('Escape', 27);
     await waitFor('closed normal replace', "!document.querySelector('.id-dialog').open");
 
     // Unreadable local ID (unrelated IO error): neither absent nor damaged; restore shows error.
     await ev("state.noiseId = { present: true, unreadable: true }; dispatchEvent(new CustomEvent('noise-desktop-servers'))");
-    await waitFor('unreadable id', "document.getElementById('id-print').textContent === 'Could not read the Noise ID on this PC.'");
+    await waitFor('unreadable id', "document.getElementById('id-print').textContent === 'Couldn’t read the Noise ID on this PC.'");
     assert.equal(await ev("document.getElementById('id-backup').disabled"), true);
     assert.equal(await ev("document.getElementById('id-restore').disabled"), false);
     await ev(`replies.choose = [{ status: 'chosen', token: 'tu1', fileName: 'b.noiseid' }];
-      replies.restore = [() => Promise.reject(new Error('Could not read the local Noise ID file.'))];
-      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+      replies.restore = [() => Promise.reject(new Error('Couldn’t read the local Noise ID file.'))];
+      document.getElementById('id-restore').click()`);
     await waitFor('unlock unreadable', "document.querySelector('[data-step=unlock]:not([hidden])')");
     await type(SECRET);
     await press('Enter', 13);
-    await waitFor('unreadable error', "document.getElementById('id-error').textContent === 'Could not read the local Noise ID file.'");
+    await waitFor('unreadable error', "document.getElementById('id-error').textContent === 'Couldn’t read the local Noise ID file.'");
     assert.equal(await step(), 'unlock');
     await press('Escape', 27);
     await waitFor('closed unreadable', "!document.querySelector('.id-dialog').open");
@@ -466,15 +506,15 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
     // Escape in the dialog never switches servers, with servers open.
     await ev(`state.servers = [{ url: 'https://alpha.example/client/', name: 'Alpha' }];
       state.openServers = [{ url: 'https://alpha.example/client/' }]; dispatchEvent(new CustomEvent('noise-desktop-servers'))`);
-    await waitFor('back', "!document.getElementById('back').hidden");
-    await ev("calls.length = 0; document.getElementById('id-restore').click()");
+    await waitFor('current row', "document.querySelector('.server-main[aria-current]')");
+    await ev("calls.length = 0; replies.choose = [{status:'cancelled'}]; document.getElementById('id-restore').click()");
     await press('Escape', 27);
     await waitFor('closed 2', "!document.querySelector('.id-dialog').open");
     assert.deepEqual(await of('openServer'), []);
 
     // A page hide clears a typed passphrase.
     await ev(`replies.choose = [{ status: 'chosen', token: 't4', fileName: 'b.noiseid' }];
-      document.getElementById('id-restore').click(); document.getElementById('id-choose').click()`);
+      document.getElementById('id-restore').click()`);
     await waitFor('unlock 4', "document.querySelector('[data-step=unlock]:not([hidden])')");
     await type(SECRET);
     await ev("dispatchEvent(new PageTransitionEvent('pagehide'))");
@@ -500,10 +540,7 @@ test('launcher Noise ID backup and restore', { timeout: 90000 }, async () => {
 // same server. The launcher explains each state, offers only the existing
 // Remove dialog as an action and never offers to delete or reset a record.
 test('launcher Noise ID record guidance', { timeout: 60000 }, async () => {
-  const server = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(LAUNCHER);
-  });
+  const server = launcherServer();
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const browser = await launchBrowser({ label: 'launcher-id-records' });
   const ev = (x) => browser.evaluate(x);
@@ -514,14 +551,14 @@ test('launcher Noise ID record guidance', { timeout: 60000 }, async () => {
     }
     assert.fail(`${what}: ${expression} / ${browser.pageErrors.slice(-2).join(', ')}`);
   };
-  const notices = () => ev("[...document.querySelectorAll('#notices .notice')].map(n => ({ title: n.querySelector('strong').textContent, detail: n.querySelector('.detail').textContent, actions: [...n.querySelectorAll('button')].map(b => b.textContent) }))");
+  const notices = () => ev("[...document.querySelectorAll('#id-notices .notice')].map(n => ({ title: n.querySelector('strong').textContent, detail: n.querySelector('.detail').textContent, actions: [...n.querySelectorAll('button')].map(b => b.textContent) }))");
   const set = (records) => ev(`state.noiseId = { present: true, fingerprint: '0123 4567 89AB', records: ${JSON.stringify(records)} };
     dispatchEvent(new CustomEvent('noise-desktop-servers'))`);
   const ok = { serverLinks: 'ok', routeHistory: 'ok', recovered: [], conflicts: [] };
   const fits = async () => assert.deepEqual(await ev(`(() => {
     const se = document.scrollingElement, out = [];
     if (se.scrollWidth > se.clientWidth) out.push('page');
-    for (const el of document.querySelectorAll('#notices *')) {
+    for (const el of document.querySelectorAll('#id-notices *')) {
       if (el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX === 'visible' && el.clientWidth) out.push(el.tagName + '.' + el.className);
     }
     return out;
@@ -544,7 +581,8 @@ test('launcher Noise ID record guidance', { timeout: 60000 }, async () => {
     // Same server saved twice: the holder keeps the link; Remove opens the
     // usual confirmation for that address only.
     await set({ ...ok, conflicts: [{ holder: 'https://chat.example.org', origins: ['http://192.168.1.20:8443', 'https://chat.example.org'] }] });
-    await waitFor('conflict', "document.querySelector('#notices').textContent.includes('same server')");
+    await waitFor('conflict', "document.querySelector('#id-notices').textContent.includes('same server')");
+    assert.equal(await ev("document.getElementById('noise-id').open"), true);
     assert.deepEqual(await notices(), [{
       title: '192.168.1.20:8443 and After Hours are the same server',
       detail: 'On this PC your Noise ID link stays with After Hours, so 192.168.1.20:8443 opens without it. To use your ID there instead, remove After Hours.',
@@ -555,11 +593,11 @@ test('launcher Noise ID record guidance', { timeout: 60000 }, async () => {
     await browser.send('Emulation.clearDeviceMetricsOverride', {});
     // A refresh keeps the notice and its focused button: no focus loss and
     // no second announcement.
-    await ev(`window.kept = document.querySelector('#notices button'); kept.focus();
+    await ev(`window.kept = document.querySelector('#id-notices button'); kept.focus();
       window.before = calls.length; state.version = '2.0.0-refreshed'; dispatchEvent(new CustomEvent('noise-desktop-servers'))`);
-    await waitFor('refreshed', "calls.length > before && document.getElementById('version').textContent === 'Noise v2.0.0-refreshed'");
-    assert.equal(await ev("document.activeElement === kept && kept.isConnected && document.querySelectorAll('#notices .notice').length === 1"), true);
-    await ev("document.querySelector('#notices button').click()");
+    await waitFor('refreshed', "calls.length > before && document.getElementById('version').textContent === 'Noise 2.0.0-refreshed'");
+    assert.equal(await ev("document.activeElement === kept && kept.isConnected && document.querySelectorAll('#id-notices .notice').length === 1"), true);
+    await ev("document.querySelector('#id-notices button').click()");
     await waitFor('remove dialog', "document.querySelector('.remove-dialog').open");
     assert.equal(await ev("document.getElementById('remove-title').textContent"), 'Remove After Hours?');
     assert.equal(await ev("document.activeElement.id"), 'remove-cancel');
@@ -571,7 +609,7 @@ test('launcher Noise ID record guidance', { timeout: 60000 }, async () => {
     // buttons for addresses that are saved here.
     await ev(`state.servers = state.servers.filter(s => !s.url.startsWith('https://chat.'))`);
     await set({ ...ok, conflicts: [{ holder: 'https://chat.example.org', origins: ['http://192.168.1.20:8443', 'https://chat.example.org'] }] });
-    await waitFor('holder gone', "document.querySelector('#notices').textContent.includes('Only one of these')");
+    await waitFor('holder gone', "document.querySelector('#id-notices').textContent.includes('Only one of these')");
     assert.deepEqual(await notices(), [{
       title: '192.168.1.20:8443 and chat.example.org are the same server',
       detail: 'Only one of these addresses can hold your Noise ID link on this PC. Remove the address you don’t use for Noise ID.',
@@ -581,7 +619,7 @@ test('launcher Noise ID record guidance', { timeout: 60000 }, async () => {
 
     // No holder yet (or links unreadable): either address can be removed.
     await set({ ...ok, serverLinks: 'damaged', conflicts: [{ holder: null, origins: ['http://192.168.1.20:8443', 'https://chat.example.org'] }] });
-    await waitFor('damaged links', "document.querySelector('#notices').textContent.includes('signing paused')");
+    await waitFor('damaged links', "document.querySelector('#id-notices').textContent.includes('signing paused')");
     const damaged = await notices();
     assert.equal(damaged.length, 2);
     assert.equal(damaged[0].title, 'Noise ID signing paused');
@@ -593,15 +631,15 @@ test('launcher Noise ID record guidance', { timeout: 60000 }, async () => {
     // Damaged without a conflict: fix other problems, else restore the file
     // from a profile backup. Never a reset.
     await set({ ...ok, serverLinks: 'damaged' });
-    await waitFor('damaged alone', "document.querySelectorAll('#notices .notice').length === 1");
+    await waitFor('damaged alone', "document.querySelectorAll('#id-notices .notice').length === 1");
     assert.match((await notices())[0].detail, /restore pin_owners\.bin in %LOCALAPPDATA%\\Noise\\identity from a backup of this Windows profile\. Your ID and sign-ins are not affected\.$/);
 
     // History with no safe copy; both records blocked by Windows.
     await set({ ...ok, routeHistory: 'damaged' });
-    await waitFor('history', "document.querySelector('#notices').textContent.includes('Home conversations paused')");
+    await waitFor('history', "document.querySelector('#id-notices').textContent.includes('Home conversations paused')");
     assert.match((await notices())[0].detail, /it could repeat an earlier one\. Restore route_epochs\.bin .* Noise has not changed the file\. Links and sign-ins still work\.$/);
     await set({ ...ok, serverLinks: 'inaccessible', routeHistory: 'inaccessible' });
-    await waitFor('blocked', "document.querySelector('#notices').textContent.includes('did not let')");
+    await waitFor('blocked', "document.querySelector('#id-notices').textContent.includes('did not let')");
     assert.deepEqual(await notices(), [{
       title: 'Windows blocked Noise ID records',
       detail: 'Windows did not let Noise open your Noise ID server links and home conversation history. Close any other copy of Noise, check that security software allows %LOCALAPPDATA%\\Noise\\identity, then restart Noise. Nothing was changed.',
@@ -611,21 +649,21 @@ test('launcher Noise ID record guidance', { timeout: 60000 }, async () => {
     // A repair is reported once by the app; the launcher keeps it until
     // dismissed.
     await set({ ...ok, recovered: ['routeHistory', 'serverLinksRebuilt', 'unknown'] });
-    await waitFor('repaired', "document.querySelector('#notices').textContent.includes('repaired')");
+    await waitFor('repaired', "document.querySelector('#id-notices').textContent.includes('repaired')");
     await set(ok);
-    await waitFor('still shown', "document.querySelector('#notices').textContent.includes('repaired')");
+    await waitFor('still shown', "document.querySelector('#id-notices').textContent.includes('repaired')");
     assert.deepEqual(await notices(), [{
       title: 'Noise ID records repaired',
-      detail: 'Your Noise ID home conversation history could not be read, so Noise restored it from its protected copy. Your Noise ID server links could not be read, so Noise rebuilt them from your saved servers. The damaged file was kept in %LOCALAPPDATA%\\Noise\\identity.',
+      detail: 'Noise restored your Noise ID home conversation history from a protected copy. Noise rebuilt your Noise ID links from your saved servers. The damaged file was kept in %LOCALAPPDATA%\\Noise\\identity.',
       actions: ['Dismiss'],
     }]);
-    await ev("document.querySelector('#notices button').focus(); document.querySelector('#notices button').click()");
-    await waitFor('dismissed', "!document.querySelector('#notices .notice')");
+    await ev("document.querySelector('#id-notices button').focus(); document.querySelector('#id-notices button').click()");
+    await waitFor('dismissed', "!document.querySelector('#id-notices .notice')");
     assert.equal(await ev("document.activeElement.id"), 'server-input', 'Dismiss leaves focus on the address field');
 
     // Each notice has its own title, even when several records need help.
     await set({ ...ok, serverLinks: 'damaged', routeHistory: 'inaccessible' });
-    await waitFor('two problems', "document.querySelectorAll('#notices .notice').length === 2");
+    await waitFor('two problems', "document.querySelectorAll('#id-notices .notice').length === 2");
     assert.deepEqual((await notices()).map((n) => n.title), ['Windows blocked Noise ID records', 'Noise ID signing paused']);
 
     // No call to the app beyond reading state and the existing removal.

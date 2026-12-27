@@ -312,7 +312,7 @@ pub(super) async fn drive_shard(
         let DatagramCmd { source, data } = cmd;
         let buf = &data[..];
         let Ok(contents) = buf.try_into() else { return };
-        let input = Input::Receive(
+        let mut input = Input::Receive(
             *now,
             Receive {
                 proto: Protocol::Udp,
@@ -344,6 +344,13 @@ pub(super) async fn drive_shard(
         };
         if let Some(id) = owner {
             let session = sessions.get_mut(&id).unwrap();
+            // Routing above uses only the source and ICE username. str0m
+            // must receive the destination it negotiated for this session.
+            if let Input::Receive(_, received) = &mut input
+                && let Some(local) = session.local_candidate
+            {
+                received.destination = local;
+            }
             if peers.insert(source, id) != Some(id) {
                 peer_shards.insert(source, shard_idx);
             }

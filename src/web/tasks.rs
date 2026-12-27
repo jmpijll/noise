@@ -121,22 +121,23 @@ pub(super) struct TaskGroup {
 #[derive(Default)]
 pub(crate) struct HttpTasks {
     pub(crate) ignored_forwarding: Arc<std::sync::atomic::AtomicBool>,
+    forwarding_hints: std::sync::Mutex<ForwardingHints>,
     connections: tokio::sync::Mutex<TaskGroup>,
     handlers: tokio::sync::Mutex<TaskGroup>,
 }
 
 impl HttpTasks {
-    // Diagnostic only. A LAN client can also set these headers. Never infer
-    // proxy trust, log the supplied address or change the rate-limit key.
+    // Diagnostic only. Even a direct client can send these headers. Never
+    // infer trust, log a header value or change the rate-limit key.
     pub(super) fn observe_forwarding(&self, peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) {
         if (headers.contains_key("x-forwarded-for") || headers.contains_key("x-real-ip"))
-            && is_loopback_or_private(peer)
             && !trusted.iter().any(|net| net.contains(peer))
-            && !self.ignored_forwarding.swap(true, Ordering::Relaxed)
         {
-            eprintln!(
-                "Ignored forwarding headers from a private peer. If using a reverse proxy, check {ENV_TRUSTED_PROXIES}. Clients may share a rate limit."
-            );
+            self.ignored_forwarding.store(true, Ordering::Relaxed);
+            let hint = self.forwarding_hints.lock().unwrap().observe(peer, trusted);
+            if let Some(hint) = hint {
+                eprintln!("{hint}");
+            }
         }
     }
 
@@ -202,6 +203,72 @@ impl HttpTasks {
             group.tasks.shutdown().await;
         }
     }
+}
+
+#[derive(Default)]
+struct ForwardingHints {
+    private: Vec<IpAddr>,
+    warned_public: bool,
+}
+
+impl ForwardingHints {
+    fn observe(&mut self, peer: IpAddr, trusted: &[IpNet]) -> Option<String> {
+        let peer = normalize_ip(peer);
+        if !is_loopback_or_private(peer) {
+            // A direct client can send this header. Never retain or print
+            // its public address, or spend a private proxy's suggestion.
+            if self.warned_public {
+                return None;
+            }
+            self.warned_public = true;
+            return Some("Ignored forwarding headers from an untrusted public peer. If you run a proxy, check NOISE_WEB_TRUSTED_PROXIES.".into());
+        }
+        if self.private.len() >= 4 || self.private.contains(&peer) {
+            return None;
+        }
+        self.private.push(peer);
+        let setting = proxy_setting(peer, trusted);
+        Some(format!("Ignored forwarding headers. Clients may share rate limits. Only if you verify this peer is your proxy, set\n{setting}"))
+    }
+}
+
+fn proxy_setting(peer: IpAddr, trusted: &[IpNet]) -> String {
+    let peer = normalize_ip(peer);
+    let prefix = if peer.is_ipv4() { 32 } else { 128 };
+    let mut list: Vec<_> = trusted.iter().map(ToString::to_string).collect();
+    list.push(format!("{peer}/{prefix}"));
+    format!("{ENV_TRUSTED_PROXIES}={}", list.join(","))
+}
+
+#[test]
+fn suggested_proxy_is_one_socket_peer_and_keeps_the_existing_list() {
+    let proxy = "::ffff:172.18.0.2".parse().unwrap();
+    assert_eq!(
+        proxy_setting(proxy, &[]),
+        "NOISE_WEB_TRUSTED_PROXIES=172.18.0.2/32"
+    );
+    let trusted = [IpNet::parse("172.18.0.2").unwrap()];
+    assert_eq!(
+        proxy_setting("fd00::1".parse().unwrap(), &trusted),
+        "NOISE_WEB_TRUSTED_PROXIES=172.18.0.2/32,fd00::1/128"
+    );
+}
+
+#[test]
+fn a_public_sender_never_uses_a_private_hint_or_discloses_its_address() {
+    let mut hints = ForwardingHints::default();
+    let public = "93.184.216.34".parse().unwrap();
+    let warning = hints.observe(public, &[]).unwrap();
+    assert!(!warning.contains("93.184.") && !warning.contains('='));
+    assert!(hints.observe("2001:db8::1".parse().unwrap(), &[]).is_none());
+    for i in 1..=4 {
+        let peer = IpAddr::from([10, 0, 0, i]);
+        let warning = hints.observe(peer, &[]).unwrap();
+        assert!(warning.ends_with(&format!("NOISE_WEB_TRUSTED_PROXIES={peer}/32")));
+        assert!(hints.observe(peer, &[]).is_none());
+    }
+    assert!(hints.observe("10.0.0.5".parse().unwrap(), &[]).is_none());
+    assert_eq!(hints.private.len(), 4);
 }
 
 #[derive(Default)]

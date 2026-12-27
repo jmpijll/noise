@@ -1216,6 +1216,7 @@ pub(super) fn reset_account(
     value["token"] = json!(token);
     value["recovery_code"] = json!(recovery);
     value["sessions_revoked"] = json!(true);
+    value["expires_at"] = json!(expires_at);
     Ok(value)
 }
 
@@ -1536,7 +1537,7 @@ mod tests {
             }),
         )
         .unwrap();
-        assert!(recovered.get("expires_at").is_none());
+        let recovered_expiry = recovered["expires_at"].as_i64().unwrap();
         let recovered_token = recovered["token"].as_str().unwrap();
         let rec_digest = hash(SESSION, recovered_token);
         let (rec_created, rec_expires): (i64, i64) = db
@@ -1549,6 +1550,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
+        assert_eq!(recovered_expiry, rec_expires);
         assert_eq!(rec_expires - rec_created, ACCOUNT_SESSION_TTL);
         assert_eq!(
             authenticate_at(&db, recovered_token, rec_expires - 1).unwrap(),

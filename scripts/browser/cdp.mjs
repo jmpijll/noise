@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { guardProfile, killProfileUsersAsync, removeProfile, sweepProfiles } from './profiles.mjs';
 
 function candidatePaths(kind) {
   const pf = process.env.ProgramFiles || 'C:\\Program Files';
@@ -73,19 +74,6 @@ export function listInstalledBrowsers() {
   return out;
 }
 
-async function removeDirWithRetry(dir, retries = 15, delayMs = 200) {
-  if (!dir || !fs.existsSync(dir)) return true;
-  for (let i = 0; i < retries; i++) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-      return true;
-    } catch {
-      await new Promise((r) => setTimeout(r, delayMs));
-    }
-  }
-  return !fs.existsSync(dir);
-}
-
 function forceKillTree(pid) {
   if (!pid) return;
   try {
@@ -111,7 +99,9 @@ export class CdpBrowser {
     this.ws = ws;
     this.targetId = targetId;
     this.sessionId = sessionId;
-    this.nextId = 1;
+    // Shared with the per-tab copies suites make (Object.create): a counter of
+    // their own would reuse ids, and a reply would settle the wrong request.
+    this.ids = { next: 1 };
     this.pending = new Map();
     this.consoleLogs = [];
     this.pageErrors = [];
@@ -144,6 +134,9 @@ export class CdpBrowser {
         const detail = msg.params.exceptionDetails || {};
         const desc = detail.exception?.description || detail.text || 'Uncaught exception';
         this.pageErrors.push(desc);
+      } else if (msg.method === 'Page.javascriptDialogOpening' && msg.params?.type === 'beforeunload') {
+        // A page in a call asks before it is left (A28): a test means it.
+        this.send('Page.handleJavaScriptDialog', { accept: true }, { sessionId: msg.sessionId }).catch(() => {});
       } else if (msg.method === 'Log.entryAdded' && msg.params?.entry) {
         const e = msg.params.entry;
         if (e.level === 'error' || e.level === 'warning') {
@@ -165,7 +158,7 @@ export class CdpBrowser {
     if (this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error(`CDP WebSocket not open for ${method}`));
     }
-    const id = this.nextId++;
+    const id = this.ids.next++;
     const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -324,10 +317,20 @@ export class CdpBrowser {
       });
     }
 
-    const profileRemoved = await removeDirWithRetry(this.profileDir);
+    // On Windows the launcher exits first and the browser can hold its profile
+    // for most of a minute on a busy machine: keep trying until it lets go.
+    let profileRemoved = await removeProfile(this.profileDir, { retries: 100 });
+    if (!profileRemoved) {
+      // A browser that did not answer Browser.close still holds it.
+      await killProfileUsersAsync(this.profileDir);
+      profileRemoved = await removeProfile(this.profileDir, { retries: 350 });
+    }
     return { profileRemoved };
   }
 }
+
+// Leftover profiles are swept once per parent directory and process.
+const swept = new Map();
 
 export async function launchBrowser({
   disableGpu = process.env.NOISE_TEST_BROWSER_SOFTWARE === '1',
@@ -355,9 +358,12 @@ export async function launchBrowser({
       throw new Error('NOISE_TEST_DXGI_LUID requires Windows headless GPU mode and decimal HighPart,LowPart');
     }
   }
+  if (!swept.has(profileRoot)) swept.set(profileRoot, sweepProfiles(profileRoot));
+  await swept.get(profileRoot);
   const suffix = crypto.randomBytes(6).toString('hex');
   const profileDir = path.join(profileRoot, `noise-browser-profile-${label}-${suffix}`);
   fs.mkdirSync(profileDir, { recursive: true });
+  guardProfile(profileDir);
 
   const args = [
     `--user-data-dir=${profileDir}`,
@@ -552,7 +558,7 @@ export async function launchBrowser({
       await session.close();
     } else {
       if (proc.exitCode === null) forceKillTree(proc.pid);
-      await removeDirWithRetry(profileDir);
+      await removeProfile(profileDir);
     }
     throw err;
   }

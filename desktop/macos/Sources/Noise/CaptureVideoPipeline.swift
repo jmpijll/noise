@@ -122,6 +122,21 @@ final class CaptureVideoPipeline: @unchecked Sendable {
         }
     }
 
+    func previewFrame() async -> CGImage? {
+        await withCheckedContinuation { reply in
+            queue.async { [self] in
+                guard isActive, !isInvalid, let retained, gate.deliverVideo(generation, {}) else {
+                    reply.resume(returning: nil)
+                    return
+                }
+                DispatchQueue.global(qos: .utility).async { [self] in
+                    let image = SharePreview.render(retained)
+                    reply.resume(returning: gate.deliverVideo(generation, {}) ? image : nil)
+                }
+            }
+        }
+    }
+
     func requestKeyframe() {
         queue.async { [self] in
             needsKeyframe = true

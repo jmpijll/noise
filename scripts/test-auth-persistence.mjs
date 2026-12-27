@@ -296,6 +296,14 @@ function createMockHost() {
       if (reqPin && String(reqPin).toLowerCase() !== PIN) {
         return fail('server_identity_changed', 409);
       }
+      if (area === 'account' && ['recover', 'redeem_reset'].includes(cmd.op)) {
+        const code = cmd.recovery_code ?? cmd.reset_code;
+        if (cmd.username !== 'ari' || reqPin !== PIN) return fail('invalid_credentials');
+        const who = USERS[code === 'wrong-account' ? 'mina' : 'ari'];
+        const token = 'reset_' + (++tokenSeq) + '_'.repeat(32);
+        activeTokens.set(token, who);
+        return ok({ ...who, token, recovery_code: 'new-code', expires_at: nextExpirySec });
+      }
       if (area === 'account' && cmd.op === 'sign_in') {
         signInRequests.push({ ...cmd });
         const who = USERS[cmd.username];
@@ -335,6 +343,11 @@ function createMockHost() {
         return fail('unauthenticated');
       }
       if (area === 'account' && cmd.op === 'whoami') return ok(who);
+      if (area === 'account' && cmd.op === 'upgrade' && !who.username) {
+        const account = { ...who, username:cmd.username.toLowerCase() };
+        activeTokens.set(body.session, account);
+        return ok({ ...account, recovery_code:'sample-code' });
+      }
       if (area === 'account' && cmd.op === 'list_channels') return ok(CHANNELS);
       if (area === 'account' && cmd.op === 'check_channel') {
         return ok({ member_id: who.member_id, channel_id: cmd.channel_id, private: false });
@@ -368,6 +381,7 @@ function createMockHost() {
         return ok({ read: [{ channel_id: 1, last_read_seq: FEED_MESSAGES.length, latest_seq: FEED_MESSAGES.length, unread: 0, mentions: 0 }] });
       }
       if (area === 'history' && cmd.op === 'sync') return ok(historyFor(cmd.channel_id ?? 1));
+      if (area === 'history' && cmd.op === 'get_receipt') return ok({ status: 'not_found' });
       if (area === 'history' && cmd.op === 'get_policy') return ok({ max_bytes: 8388608, allowed_types: [] });
       if (area === 'presence') {
         const tracks = sharedVideoTrack ? [sharedVideoTrack] : [];
@@ -867,6 +881,22 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       assert.equal(await readIdbRecord(b), null, 'refused remembered record deleted on startup');
     });
 
+    await t.test('a refused saved pin retires the tab and remembered token without sending sign-out', async () => {
+      const saved = { token: host.mintUser('ari'), pin: OTHER_PIN };
+      await b.evaluate(`(async () => {
+        const { saveRememberedSession } = await import('/client/device-session.mjs');
+        const saved = ${JSON.stringify(saved)};
+        await saveRememberedSession(saved);
+        sessionStorage.setItem('noise.web.session.v1', JSON.stringify(saved));
+      })()`);
+      await b.navigate('about:blank');
+      await b.navigate(origin + '/client/');
+      await settledOn(b, 'pin refused', SIGNED_OUT);
+      assert.equal(await b.evaluate("sessionStorage.getItem('noise.web.session.v1') === null"), true);
+      await waitUntil('matching remembered token retired', async () => (await readIdbRecord(b)) === null);
+      assert.equal(host.retiredTokens.includes(saved.token), false);
+    });
+
     await t.test('sign-out is token-scoped: signing out a private tab as Y preserves X remembered record', async () => {
       // Remember X (Ari) in IndexedDB.
       const tokX = host.mintUser('ari');
@@ -943,14 +973,12 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
 
       // Join voice call (with mic) AND start browser screen share in Lounge until genuinely live.
       await c.evaluate(`document.querySelector('#voice-room-2 .voice-channel').click()`);
-      await waitFor(c, 'join prompt', "!!document.querySelector('.join-prompt .join-actions button:last-child')");
-      await c.evaluate(`document.querySelector('.join-actions button:last-child').click()`);
+      await waitFor(c, 'join prompt', "!!document.querySelector('.join-prompt [data-action=confirm-voice]')");
+      await c.evaluate(`document.querySelector('.join-prompt [data-action=confirm-voice]').click()`);
       await waitFor(c, 'voice connected', "!!document.querySelector('.dock-leave') && window.__mediaCounts.mic >= 1");
 
       await waitFor(c, 'share button', "!!document.querySelector('[data-action=\"share-voice-screen\"]:not(:disabled)')");
       await c.evaluate(`document.querySelector('[data-action=\"share-voice-screen\"]:not(:disabled)').click()`);
-      await waitFor(c, 'share sheet open', "!!document.querySelector('.stream-sheet[open]')");
-      await c.evaluate(`document.querySelector('.stream-sheet[open] footer button.btn-accent, .stream-sheet[open] footer button:last-child')?.click()`);
       await waitFor(c, 'screen share live', "!document.querySelector('.stream-sheet[open]') && !![...document.querySelectorAll('[data-action=\"share-voice-screen\"]')].find(e => e.getAttribute('aria-label') === 'Sharing' || e.title?.startsWith('Sharing'))");
 
       // Switch to #general, scroll to a mid-feed reading position, write draft & caret.
@@ -1046,17 +1074,17 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       assert.ok(await readIdbRecord(c), 'reauth with Remember checked saved new 7-day remembered session');
 
       // Listen-only call + share picker open (NOT sharing yet) -> lock must mention call ONLY (listen-only note) and NOT share!
-      await c.evaluate(`document.querySelector('#voice-room-2 .voice-channel').click()`);
-      await waitFor(c, 'join prompt listen', "!!document.querySelector('.join-prompt .join-actions button:last-child')");
-      await c.evaluate(`(() => {
-        document.querySelector('.join-options > :nth-child(2)')?.click();
-        document.querySelector('.join-actions button:last-child')?.click();
-      })()`);
+      // The last choice on this device (W238) joins in one click.
+      await c.evaluate(`localStorage.setItem('noise.voice.join.v1', 'listen'); document.querySelector('#voice-room-2 .voice-channel').click()`);
       await waitFor(c, 'listen-only connected', "document.querySelector('#voice-dock')?.textContent.includes('Listening only') || !!document.querySelector('.dock-leave')");
       // Open Go live picker sheet without confirming Go live (picker open, not sharing!).
       await waitFor(c, 'share button listen', "!!document.querySelector('[data-action=\"share-voice-screen\"]:not(:disabled)')");
-      await c.evaluate(`document.querySelector('[data-action=\"share-voice-screen\"]:not(:disabled)').click()`);
-      await waitFor(c, 'picker sheet open', "!!document.querySelector('.stream-sheet[open]')");
+      await c.evaluate(`(() => {
+        const devices = navigator.mediaDevices, pick = devices.getDisplayMedia;
+        devices.getDisplayMedia = () => { window.__picking = true; devices.getDisplayMedia = pick; return new Promise(() => {}); };
+        document.querySelector('[data-action="share-voice-screen"]:not(:disabled)').click();
+      })()`);
+      await waitFor(c, 'system picker open', 'window.__picking === true');
 
       host.revokeAll();
       await c.evaluate(`document.getElementById('menu-refresh').click()`);
@@ -1099,12 +1127,8 @@ test('browser sign-in persistence, offline/pin/guest/desktop preservation, and c
       // Join a mic voice call AND cut the host offline before expiry fires:
       // fixed expiry must STILL lock on time (no live-media bypass!) and tear down the call with accurate copy.
       const beforeJoin = await c.evaluate(`({ ...window.__mediaCounts })`);
-      await c.evaluate(`document.querySelector('#voice-room-2 .voice-channel').click()`);
-      await waitFor(c, 'join prompt expiry', "!!document.querySelector('.join-prompt .join-actions button:last-child')");
-      await c.evaluate(`(() => {
-        document.querySelector('.join-options > :nth-child(1)')?.click();
-        document.querySelector('.join-actions button:last-child')?.click();
-      })()`);
+      // The last choice on this device (W238) joins in one click.
+      await c.evaluate(`localStorage.setItem('noise.voice.join.v1', 'mic'); document.querySelector('#voice-room-2 .voice-channel').click()`);
       await waitFor(
         c,
         'in mic call with active peer before expiry',
@@ -1578,6 +1602,7 @@ test(
           document.getElementById('login').requestSubmit();
         })()`);
         await waitFor(b, 'signed in opt-out', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'fixture-guest'");
+        await waitFor(b, 'tab session written after signed in opt-out', "!!sessionStorage.getItem('noise.web.session.v1')");
 
         const wire = await b.evaluate(`window.__signInWire.at(-1)`);
         assert.equal(wire.command.username, 'testguest');
@@ -1605,6 +1630,7 @@ test(
           document.getElementById('login').requestSubmit();
         })()`);
         await waitFor(b, 'signed in remembered on real host', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'fixture-guest'");
+        await waitFor(b, 'tab session written after signed in remembered on real host', "!!sessionStorage.getItem('noise.web.session.v1')");
 
         const wire = await b.evaluate(`window.__signInWire.at(-1)`);
         assert.equal(wire.command.remember_device, true, 'remembered sign-in sends remember_device: true');
@@ -1635,6 +1661,7 @@ test(
         await b.navigate('about:blank');
         await b.navigate(host.client);
         await waitFor(b, 'restored remembered session on real host', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'fixture-guest'");
+        await waitFor(b, 'tab session written after restored remembered session on real host', "!!sessionStorage.getItem('noise.web.session.v1')");
 
         const recAfter = await readIdbRecord(b);
         assert.ok(recAfter);
@@ -1672,6 +1699,93 @@ test(
   },
 );
 
+test('installed recovery stays in the locked account and keeps the host deadline', { timeout: 90000 }, async () => {
+  const host = createMockHost();
+  await new Promise(resolve => host.server.listen(0, '127.0.0.1', resolve));
+  const b = await launchBrowser({ label: 'locked-recovery', disableGpu: true });
+  const read = code => b.evaluate(code);
+  try {
+    await b.send('Page.addScriptToEvaluateOnNewDocument', { source: "Object.defineProperty(navigator,'standalone',{value:true}); window.byId=id=>document.getElementById(id)" });
+    await b.navigate('http://127.0.0.1:' + host.server.address().port + '/client/');
+    await clientSettled(b);
+    await read("username.value='ari'; password.value='correct-pass-99'; login.requestSubmit()");
+    await waitFor(b, 'signed in with a selected channel', "!byId('panes').hidden && !byId('message').disabled && !!document.querySelector('#feed [data-seq]')");
+    await read("byId('message').value='Keep this draft';byId('message').dispatchEvent(new Event('input'))");
+    host.revokeAll();
+    await read("byId('menu-refresh').click()");
+    await waitFor(b, 'locked', "!byId('session-banner').hidden");
+    await read("byId('session-signin').click();byId('reauth-forgot').click()");
+    assert.equal(await read("byId('forgot-username').readOnly && byId('reauth').contains(byId('forgot-form'))"), true);
+    await read("byId('forgot-back').click()");
+    assert.equal(await read("document.activeElement.id"), 'reauth-password');
+    const expiry = Math.floor(Date.now() / 1000) + 3600;
+    host.setNextExpirySec(expiry);
+    await read(`byId('reauth-forgot').click();byId('forgot-username').value='mina';
+      byId('forgot-recovery-code').value='wrong-account';byId('forgot-new-password').value=byId('forgot-confirm-password').value='new-password';
+      byId('forgot-form').requestSubmit()`);
+    await waitFor(b, 'refuse different member', "byId('forgot-status').textContent.includes('doesn’t match')");
+    assert.equal(await read("byId('message').disabled && byId('forgot-done').hidden"), true);
+    await read("document.querySelector('[name=forgot-mode][value=redeem]').click();byId('forgot-reset-code').value='right-account';byId('forgot-form').requestSubmit()");
+    await waitFor(b, 'code receipt', "!byId('forgot-done').hidden");
+    assert.equal(await read("byId('message').disabled && byId('forgot-new-recovery').value"), 'new-code');
+    await read("byId('forgot-continue').click()");
+    await waitFor(b, 'draft restored', "!byId('reauth').open && !byId('message').disabled && byId('message').value==='Keep this draft'");
+    assert.equal((await readIdbRecord(b)).expiresAt, expiry * 1000);
+  } finally {
+    await b.close().catch(() => {});
+    host.server.close();
+  }
+});
+
+test('Mac guest upgrade retires just the guest while recovery remains visible through Keychain failure', {timeout:90000}, async () => {
+  const host = createMockHost();
+  await new Promise(resolve => host.server.listen(0, '127.0.0.1', resolve));
+  const b = await launchBrowser({label:'mac-upgrade', disableGpu:true});
+  const read = code => b.evaluate(code);
+  try {
+    await b.send('Page.addScriptToEvaluateOnNewDocument', {source:`
+      window.byId=id=>document.getElementById(id);
+      window.__noiseDesktop={loadSession:async()=>null,clearSession:async()=>true,saveSession:async()=>false};
+      window.calls=[];
+      window.noiseMac={features:['upgradeGuest'],request:async(method,body)=>{
+        calls.push([method,body]);
+        if(method==='notificationState') return {offered:true,enabled:false};
+        if(method==='upgradeGuest') return new Promise((resolve,reject)=>{
+          window.finishUpgrade=()=>window.outcome==='throw'?reject(Error('Locked')):
+            resolve({kept:window.outcome==='save',expiresAt:Date.now()+60000});
+        });
+      }};
+    `});
+    for (const outcome of ['launch','throw','save']) {
+      const client='http://127.0.0.1:'+host.server.address().port+'/client/';
+      await b.navigate('about:blank');
+      await b.navigate(client+'#'+PIN+'.'+'G'.repeat(43));
+      await read('window.outcome='+JSON.stringify(outcome));
+      await waitFor(b,'guest invite',"byId('inv-card').dataset.state==='valid'");
+      await read("byId('inv-name').value='Guest';byId('inv-name').dispatchEvent(new Event('input',{bubbles:true}));byId('inv-form').requestSubmit()");
+      await waitFor(b,'guest ready',"calls.some(c=>c[0]==='signedIn') && !byId('panes').hidden");
+      assert.deepEqual(await read("calls.find(c=>c[0]==='signedIn')[1].guestMemberId"),3);
+      assert.ok(await read("import('./invites.mjs').then(async i=>!!(window.guest=await i.rememberedGuest()))"));
+      await read(`byId('open-settings').click();byId('create-account').click();
+        byId('account-username').value='TestMember';byId('account-password').value='testing-only';
+        byId('account-form').requestSubmit()`);
+      await waitFor(b,'recovery available while saving',"window.finishUpgrade && !byId('recovery-field').hidden && !byId('account-close').disabled");
+      assert.deepEqual(await read(`(()=>{
+        const payload=calls.find(c=>c[0]==='upgradeGuest')[1];
+        return [Object.keys(payload).sort(),payload.token===guest.token,payload.memberId,
+          payload.username,payload.pin===guest.pin,byId('recovery-code').value];
+      })()`),[['memberId','pin','token','username'],true,3,'testmember',true,'sample-code']);
+      await read('finishUpgrade()');
+      await waitFor(b,'guest retirement',outcome==='save'?"!!localStorage.getItem('noise.mac.account.v1')":"byId('account-status').textContent.includes('next launch')");
+      assert.equal(await read("import('./invites.mjs').then(async i=>!!await i.rememberedGuest())"),false);
+      assert.equal(await read("byId('recovery-code').value"),'sample-code');
+      assert.equal(await read("!!localStorage.getItem('noise.mac.account.v1')"),outcome==='save');
+      assert.equal(await read("calls.filter(c=>c[0]==='upgradeGuest').length"),1);
+    }
+    assert.deepEqual(b.pageErrors,[]);
+  } finally { await b.close(); host.server.close(); }
+});
+
 test('Mac Keychain recovery, notification permission, shortcut scope and update guard', { timeout: 60000 }, async () => {
   const host = createMockHost();
   await new Promise(resolve => host.server.listen(0, '127.0.0.1', resolve));
@@ -1679,6 +1793,11 @@ test('Mac Keychain recovery, notification permission, shortcut scope and update 
   const b = await launchBrowser({ label: 'mac-account', disableGpu: true });
   const read = code => b.evaluate(code);
   const click = selector => read("document.querySelector(" + JSON.stringify(selector) + ").click()");
+  const converse = async () => {
+    assert.equal(await read("!!document.querySelector('[data-kind=mac-notify]')"), false);
+    await read("document.getElementById('message').value='Hello';document.getElementById('compose-form').requestSubmit()");
+    await waitFor(b, 'notification offer after sending', "!!document.querySelector('[data-kind=mac-notify]')");
+  };
   const login = async () => {
     await read("username.value='ari'; password.value='correct-pass-99'; login.requestSubmit()");
     await waitFor(b, 'Mac sign-in', "!document.getElementById('panes').hidden && document.querySelectorAll('#feed [data-seq]').length >= 2");
@@ -1689,8 +1808,8 @@ test('Mac Keychain recovery, notification permission, shortcut scope and update 
       Object.defineProperty(navigator,'platform',{value:'MacIntel'});
       window.calls = [];
       window.__noiseDesktop = {
-        loadSession: async () => {
-          calls.push(['load']);
+        loadSession: async retry => {
+          calls.push(['load', retry]);
           if (location.search === '?locked' && !window.recovered) throw Error('Keychain unavailable');
           return window.stored;
         },
@@ -1715,6 +1834,8 @@ test('Mac Keychain recovery, notification permission, shortcut scope and update 
     ` });
     await b.navigate(client);
     await clientSettled(b);
+    const loads = () => read("calls.filter(c=>c[0]==='load').map(c=>c[1])");
+    assert.deepEqual(await loads(), [false]);
     assert.ok(await read("document.getElementById('login-remember-field').hidden"));
     await click('#entry-server');
     assert.equal(await read("calls.some(c=>c[0]==='openLauncher')"), true);
@@ -1728,6 +1849,7 @@ test('Mac Keychain recovery, notification permission, shortcut scope and update 
     assert.equal(await read("JSON.stringify(localStorage).includes(stored.token)"), false);
     assert.equal(await readIdbRecord(b), null);
     assert.equal(await read("calls.some(c=>c[0]==='requestNotifications')"), false);
+    await converse();
     await click('[data-kind="mac-notify"] button:last-of-type');
     assert.equal(await read("calls.filter(c=>c[0]==='requestNotifications').length"), 1);
     await click('#open-settings');
@@ -1786,21 +1908,25 @@ test('Mac Keychain recovery, notification permission, shortcut scope and update 
     assert.equal(await read("calls.some(c=>c[0]==='save')"), false);
     assert.equal(await read("calls.some(c=>c[0]==='memory') && !!window.launchSession.token"), true);
     assert.equal(await read("sessionStorage.getItem('noise.web.session.v1')"), null);
+    await converse();
     await click('[data-kind="mac-notify"] button:first-of-type');
     assert.equal(await read("calls.some(c=>c[0]==='requestNotifications')"), false);
     await b.navigate(client + '?locked');
     await clientSettled(b);
     await click('#mac-switch');
+    assert.deepEqual(await loads(), [false]);
     assert.deepEqual(await read("[username.value,username.readOnly,document.activeElement.id]"), ['',false,'username']);
     await read("window.recovered=true;window.stored=" + JSON.stringify({...saved,memberId:2}));
     await click('#mac-retry');
-    await waitFor(b, 'reject a mismatched account', "document.getElementById('login-status').textContent.includes('does not match')");
+    await waitFor(b, 'reject a mismatched account', "document.getElementById('login-status').textContent.includes('doesn’t match')");
+    assert.deepEqual(await loads(), [false, true]);
     assert.ok(await read(SIGNED_OUT));
     await b.navigate(client + '?locked');
     await clientSettled(b);
     await read("window.recovered=true;window.stored=" + JSON.stringify(saved));
     await click('#mac-retry');
     await waitFor(b, 'Mac Keychain retry', "!document.getElementById('panes').hidden && document.getElementById('user-name').textContent === 'Ari'");
+    assert.deepEqual(await loads(), [false, true]);
     assert.equal(await read("calls.some(c=>c[0]==='save')"), false);
     await click('#logout');
     await waitFor(b, 'token-scoped logout', SIGN_OUT_DONE);

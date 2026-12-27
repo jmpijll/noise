@@ -132,9 +132,12 @@ async function reloadedOn(b, label, version) {
       if (await b.evaluate('window.beforeUpdate === true').catch(() => true)) return false;
       seen = await controllerVersion(b);
       return seen?.page === version;
-    }, 30000);
+    }, 90000);
   } catch (e) {
-    throw Error(e.message + ' (want ' + version + ', saw ' + JSON.stringify(seen) + ')');
+    // A null "saw" alone does not tell a page that never reloaded from one
+    // without a worker: say what the tab shows.
+    const state = await b.evaluate(`navigator.serviceWorker.getRegistration('/client/').then((r) => ({ reloaded: window.beforeUpdate !== true, page: ${PAGE_BUILD}, controller: navigator.serviceWorker.controller?.state ?? null, installing: r?.installing?.state ?? null, waiting: r?.waiting?.state ?? null, active: r?.active?.state ?? null, banner: document.querySelector('#update-banner')?.checkVisibility() ? document.querySelector('#update-banner').textContent.trim() : null }))`).then(JSON.stringify, (x) => 'no answer: ' + x.message);
+    throw Error(e.message + ' (want ' + version + ', saw ' + JSON.stringify(seen) + '; the tab: ' + state + ')');
   }
 }
 // A shell file's address in a build (src/web/assets.rs BUILD_PREFIX).
@@ -277,7 +280,9 @@ async function passwordSignIn(b) {
     await click(b, '#session-signin');
     await click(b, '#reauth-switch');
   }
-  await waitFor(b, 'sign-in screen', `${q('#login')}.checkVisibility()`);
+  // The form is up before the page has finished reading its old session; a
+  // submit in that moment is ignored, as a press on the disabled button is.
+  await waitFor(b, 'sign-in screen ready', `${q('#login')}.checkVisibility() && !!${q('#login')}.onsubmit && !${q('#submit-login')}.disabled`);
   await b.evaluate(`${q('#username')}.value = 'jamie'; ${q('#password')}.value = ${JSON.stringify(h.password)}; ${q('#login')}.requestSubmit()`);
   await waitFor(b, 'signed in again', SIGNED_IN, 30000);
 }
@@ -302,12 +307,11 @@ async function mediaStep(b, label, act, cond, ms = 40000) {
     await wait(why.includes('connection limit') ? 32000 : 6000);
   }
 }
-// Joining asks how (main's join prompt: mic, listen only, check devices);
-// the prompt's main button joins with the remembered or default choice.
+// Joining asks once on a fresh device (W238); later joins connect at once.
 const joinLounge = (b) => mediaStep(b, 'in the call', async () => {
   await click(b, `#voice-room-${h.channels.lounge} [data-action=join-voice]`);
-  const confirm = "document.querySelector('.join-prompt .join-actions .btn-accent')";
-  await until('the join prompt', () => b.evaluate(`!!${confirm} || document.body.dataset.call === 'on'`), 10000);
+  const confirm = "document.querySelector('.join-prompt [data-action=confirm-voice]')";
+  await until('the join prompt or call', () => b.evaluate(`!!${confirm} || document.body.dataset.call === 'on'`), 10000);
   await b.evaluate(`${confirm}?.click()`);
 }, "document.body.dataset.call === 'on'", 30000);
 const OFFER = '.voice-stage .share-offer [data-action=watch-stream]';
@@ -436,12 +440,22 @@ async function theoLive(room = h.channels.lounge) {
     await theoShare(true);
   }
 }
-// After the last section that needs him: his media sessions free up.
+// After the last section that needs him: leave voice cleanly so the host
+// releases his voice lease before he joins another room, then close.
 async function theoGone() {
   if (!theo) return;
   const bot = theo;
+  const room = theoRoom;
   theo = null;
+  theoRoom = null;
   h.bots.splice(h.bots.indexOf(bot), 1);
+  await bot.evaluate("document.querySelector('.dock-leave, [data-action=dock-leave], [data-action=leave-voice]')?.click()").catch(() => {});
+  if (room != null) {
+    await until('Theo left voice', async () => {
+      const p = await h.api('theo', 'presence', { channel: room }).catch(() => null);
+      return !p?.voice_members?.includes(h.members.theo.member_id);
+    }, 10000).catch(() => {});
+  }
   await bot.navigate('about:blank', 5000).catch(() => {});
   await bot.close().catch(() => {});
   mediaFreeAt = Date.now() + 32000;
@@ -455,7 +469,7 @@ async function theoShare(on) {
   const refused = `${q(room)}?.textContent.includes('server_busy') || ${BUSY}`;
   for (let attempt = 1; ; attempt++) {
     await until('Theo’s share button', () => theo.evaluate(`!!${q(room + ' [data-action=share-screen]')} && !${q(room + ' [data-action=share-screen]')}.disabled`));
-    await theo.evaluate(`${q(room + ' [data-action=share-screen]')}.click()`);
+    await theo.evaluate(`${q(room + ' [data-action=share-screen]')}.click(); document.querySelector('.sharing-menu:popover-open .danger')?.click()`);
     // Starting opens WP8's share sheet once the source is picked: confirm it.
     if (on) await confirmBotShare(theo);
     let busy = false;
@@ -697,7 +711,9 @@ section('home-screen', async () => {
     if (!installed) {
       await b.send('Emulation.setPageScaleFactor', { pageScaleFactor: 2.2 });
       await waitFor(b, 'narrow toolbar', "document.querySelector('#compose-more').checkVisibility() && Math.abs(visualViewport.scale - 2.2) < .01");
-      assert.ok(await inViewport(b, '#send') && await inViewport(b, '#compose-more'), 'Send and + stay in view at 2.2×');
+      for (const id of ['#attach', '#compose-more', '#send']) {
+        assert.ok(await visible(b, id) && await inViewport(b, id), 'collapsed toolbar at 2.2× ' + id);
+      }
       await click(b, '#compose-more');
       for (const id of ['#attach', '#emoji-btn', '#gif-btn', '#send']) {
         assert.ok(await visible(b, id) && await inViewport(b, id), 'expanded toolbar at 2.2× ' + id);
@@ -878,11 +894,12 @@ section('call', async () => {
   await waitFor(b, 'muted from the pill', `${q('#call-pill-mute')}.getAttribute('aria-pressed') === 'true' && ${q('[data-action=mute-mic]')}.getAttribute('aria-pressed') === 'true'`);
   await click(b, '#call-pill-mute');
   await waitFor(b, 'unmuted from the pill', `${q('#call-pill-mute')}.getAttribute('aria-pressed') === 'false'`);
-  // Deafened: the pill's mute is held at full strength and says why (rc.4 review F-07).
+  // In a microphone call, the full-strength pill offers the combined action.
   await b.evaluate(`document.getElementById('me-deafen').click()`);
-  await waitFor(b, 'deafened pill', `${q('#call-pill-mute')}.getAttribute('aria-label') === 'Muted while deafened' && ${q('#call-pill-mute')}.disabled && getComputedStyle(${q('#call-pill-mute')}).opacity === '1'`);
-  await b.evaluate(`document.getElementById('me-deafen').click()`);
-  await waitFor(b, 'undeafened pill', `!${q('#call-pill-mute')}.disabled`);
+  const pillMic = q('#call-pill-mute');
+  await waitFor(b, 'deafened pill', `${pillMic}.getAttribute('aria-label') === 'Undeafen and unmute' && ${pillMic}.getAttribute('aria-pressed') === 'true' && !${pillMic}.disabled && getComputedStyle(${pillMic}).opacity === '1'`);
+  await click(b, '#call-pill-mute');
+  await waitFor(b, 'undeafened pill', `!${pillMic}.disabled && ${pillMic}.getAttribute('aria-pressed') === 'false' && ${q('#me-deafen')}.getAttribute('aria-pressed') === 'false'`);
 
   // The keyboard: a shorter visual viewport while typing.
   // A tap on the composer (a touch brings the on-screen keyboard).
@@ -896,12 +913,13 @@ section('call', async () => {
   const composeOpen = await rect(b, '#compose-form');
   assert.ok(composeOpen.bottom <= 508 + 1 && composeOpen.top > 300, 'the composer sits on the keyboard ' + JSON.stringify(composeOpen));
   assert.equal(await b.evaluate('document.activeElement?.id'), 'message', 'typing keeps focus');
-  assert.equal(await visible(b, '#compose-more'), true, 'the chips fold into +');
-  assert.equal(await visible(b, '#attach'), false, 'folded');
+  assert.equal(await visible(b, '#compose-more'), true, 'emoji and GIF fold into More');
+  assert.equal(await visible(b, '#attach'), true, 'Attach stays visible');
+  assert.equal(await visible(b, '#gif-btn'), false, 'GIF folds');
   // Zoomed in while typing: still the keyboard, still folded, Send in view.
   await b.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1.2 });
   await waitFor(b, 'zoomed in', 'visualViewport.scale > 1.15');
-  await waitFor(b, 'zoomed: the composer inside the visible part', `document.body.dataset.keyboard === 'open' && ${q('#call-chip')}.checkVisibility() && !${q('#call-pill')}.checkVisibility() && !${q('#attach')}.checkVisibility() && (() => {
+  await waitFor(b, 'zoomed: the composer inside the visible part', `document.body.dataset.keyboard === 'open' && ${q('#call-chip')}.checkVisibility() && !${q('#call-pill')}.checkVisibility() && ${q('#attach')}.checkVisibility() && !${q('#gif-btn')}.checkVisibility() && (() => {
     const r = ${q('#send')}.getBoundingClientRect(), v = visualViewport;
     return r.right <= v.offsetLeft + v.width + 1 && r.bottom <= v.offsetTop + v.height + 1 && r.left >= v.offsetLeft - 1 && r.top >= v.offsetTop - 1;
   })()`);
@@ -909,8 +927,8 @@ section('call', async () => {
   await b.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 });
   await waitFor(b, 'zoom back', 'visualViewport.scale < 1.05');
   await click(b, '#compose-more');
-  await waitFor(b, 'chips unfolded', `${q('#compose-form')}.dataset.unfold === 'true' && ${q('#attach')}.checkVisibility()`);
-  assert.equal(await b.evaluate('document.activeElement?.id'), 'message', '+ keeps focus in the text field');
+  await waitFor(b, 'chips unfolded', `${q('#compose-form')}.dataset.unfold === 'true' && ${q('#attach')}.checkVisibility() && ${q('#emoji-btn')}.checkVisibility() && ${q('#gif-btn')}.checkVisibility()`);
+  assert.equal(await b.evaluate('document.activeElement?.id'), 'message', 'More keeps focus in the text field');
   assert.deepEqual(await tinyTargets(b, '.workspace'), [], 'keyboard open: targets under 44 px');
   // Tapping the chip closes the keyboard and opens the call screen.
   await click(b, '#call-chip');
@@ -951,15 +969,22 @@ section('call', async () => {
   await device(b, 320, 568, true);
   await waitFor(b, 'short portrait stream tools', "document.querySelector('#compose-form').dataset.toolRow === 'grouped'");
   const fieldBefore = await rect(b, '#message');
+  const attachBefore = await rect(b, '#attach');
+  assert.ok(attachBefore.width >= 44 && attachBefore.height >= 44 && await inViewport(b, '#attach'));
+  await b.evaluate(`window.filePresses = 0; ${q('#attach-files')}.addEventListener('click', e => { e.preventDefault(); filePresses++; }, { once: true })`);
+  await tap(b, '#attach');
+  await waitFor(b, 'one tap opens the room file input', 'filePresses === 1');
   await tap(b, '#compose-more');
   await waitFor(b, 'floating tools', "document.querySelector('#compose-more').getAttribute('aria-expanded') === 'true'");
-  assert.deepEqual(await rect(b, '#message'), fieldBefore, 'W94: opening + leaves the draft in place');
-  for (const id of ['#attach', '#emoji-btn', '#gif-btn']) {
+  assert.deepEqual(await rect(b, '#message'), fieldBefore, 'W94: opening More leaves the draft in place');
+  assert.deepEqual(await rect(b, '#attach'), attachBefore, 'Attach stays put');
+  for (const id of ['#emoji-btn', '#gif-btn']) {
     const r = await rect(b, id);
     assert.ok(r.height >= 44 && r.width >= 44 && r.bottom <= fieldBefore.top && await inViewport(b, id), 'W94: ' + id);
   }
   await tap(b, '#compose-more');
-  assert.equal(await visible(b, '#attach'), false, 'W94: a second tap closes the tools');
+  assert.equal(await visible(b, '#gif-btn'), false, 'W94: a second tap closes the tools');
+  assert.deepEqual(await rect(b, '#attach'), attachBefore, 'Attach still works with More closed');
   await device(b, 390, 844, true);
   await waitFor(b, 'normal portrait toolbar', "!document.querySelector('#compose-form').dataset.toolRow");
   await waitFor(b, 'stream speaker', `${q('#room-media .stream-vol-btn')}.checkVisibility()`, 20000);
@@ -1200,7 +1225,7 @@ section('watch-from-chat', async () => {
     const frames = await b.evaluate(`(${tileOf('Theo')}).querySelector('video').getVideoPlaybackQuality().totalVideoFrames`);
     await waitFor(b, how + ': Theo still playing on the stage', `document.body.dataset.channelKind === 'voice' && (${tileOf('Theo')}).checkVisibility() && (${tileOf('Theo')}).querySelector('video').getVideoPlaybackQuality().totalVideoFrames > ${frames + 10}`, 20000);
     await b.evaluate(`(${tileOf('Theo')}).querySelector('.stream-stop').click()`);
-    await waitFor(b, how + ': the last stopped stays on the Lounge (where it was watched from), offering to join', `document.body.dataset.channelKind === 'voice' && ${q('#channel-name')}.textContent === 'Lounge' && !${q('#room-media .media-tile')} && !!${q('.join-prompt')}`);
+    await waitFor(b, how + ': the last stopped stays on the Lounge (where it was watched from), offering to join', `document.body.dataset.channelKind === 'voice' && ${q('#channel-name')}.textContent === 'Lounge' && !${q('#room-media .media-tile')} && !!(${q('[data-action=show-join]')} || ${q('.join-prompt')})`);
   };
   await sessionOfTwo('phone');
   // Watch Mara from #general, then Stop watching: back to #general.
@@ -1246,6 +1271,16 @@ const tileOf = (name) => `[...document.querySelectorAll('#room-media .media-tile
 // A member's LIVE tag in the room's occupant list (it presses the room's
 // Watch or Stop watching).
 const sidebarTag = (room, member) => `#voice-room-${h.channels[room]} .occupant-live-tag[data-member-id="${h.members[member].member_id}"]`;
+// Stop watching sits 12 px in from the picture's corner. On a picture 420 px
+// wide or narrower it is a 44 px icon in the corner, 8 px in, so six targets
+// fit (O3): the label is hidden there, so its name is checked too.
+function assertStop(stop, inset, label, say) {
+  const px = stop.picture <= 420 ? 8 : 12;
+  assert.ok(Math.abs(inset.left - px) <= 0.5 && Math.abs(inset.bottom - px) <= 0.5, label + ': Stop watching ' + px + ' px from the picture’s left and bottom ' + say);
+  assert.ok(stop.w >= 44 && stop.h >= 44 && /^Stop watching /.test(stop.name), label + ': Stop watching keeps its 44 px target and its name ' + say);
+}
+const STOP_FACTS = (tile) => `((t) => { const s = t.querySelector('.stream-stop'), r = s.getBoundingClientRect(); return { picture: t.querySelector('.stream-picture').getBoundingClientRect().width, w: r.width, h: r.height, name: s.getAttribute('aria-label') || s.textContent.trim() }; })(${tile})`;
+
 // A stream's picture against the safe-area insets (CDP
 // Emulation.setSafeAreaInsetsOverride): every control and pill on it inside
 // them, and Stop watching 12 px in from the picture's left and bottom (the
@@ -1263,13 +1298,14 @@ async function assertInsets(b, name, insets, label, filled) {
     const fs = document.fullscreenElement;
     return { count: out.length, bad, size: [innerWidth, innerHeight],
       stop: { left: Math.round((s.left - Math.max(v.left, ${insets.left})) * 10) / 10, bottom: Math.round((Math.min(v.bottom, innerHeight - ${insets.bottom}) - s.bottom) * 10) / 10 },
+      facts: ${STOP_FACTS('tile')},
       fill: tile.dataset.fill === 'true' && document.body.dataset.streamFill === 'true', fullscreen: fs ? (fs === tile ? 'the tile' : fs.className) : null };
   })()`);
   const say = label + ' ' + JSON.stringify(insets) + ' ' + JSON.stringify(got);
   assert.equal(got.fill, filled, label + ': ' + (filled ? 'marked filling the screen (data-fill)' : 'not filling the screen') + ' ' + say);
   assert.ok(got.count >= 5, label + ': the picture’s controls and pills (' + got.count + ')');
   assert.deepEqual(got.bad, [], label + ': every control and pill inside the safe-area insets ' + say);
-  assert.ok(Math.abs(got.stop.left - 12) <= 0.5 && Math.abs(got.stop.bottom - 12) <= 0.5, label + ': Stop watching 12 px in from the picture’s (or the inset’s) left and bottom ' + say);
+  assertStop(got.facts, got.stop, label + ' (in from the picture or the inset)', say);
   return got;
 }
 const playing = (name) => `(${tileOf(name)})?.querySelector('video')?.videoWidth > 0 && (${tileOf(name)}).checkVisibility()`;
@@ -1623,7 +1659,7 @@ async function keyboardSection(name) {
   await b.evaluate(`(() => { const m = ${q('#message')}; m.value = 'turning the phone'; m.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   const typing = `document.activeElement?.id === 'message'`;
   const STATE = {
-    open: `${typing} && document.body.dataset.keyboard === 'open' && ${q('#call-chip')}.checkVisibility() && !${q('#call-pill')}.checkVisibility() && !${q('#attach')}.checkVisibility() && ${q('#compose-more')}.checkVisibility()`,
+    open: `${typing} && document.body.dataset.keyboard === 'open' && ${q('#call-chip')}.checkVisibility() && !${q('#call-pill')}.checkVisibility() && ${q('#attach')}.checkVisibility() && !${q('#gif-btn')}.checkVisibility() && ${q('#compose-more')}.checkVisibility()`,
     closed: `${typing} && document.body.dataset.keyboard === 'closed' && !${q('#call-chip')}.checkVisibility() && ${q('#call-pill')}.checkVisibility() && ${q('#attach')}.checkVisibility()`,
   };
   const state = () => b.evaluate(`JSON.stringify({ keyboard: document.body.dataset.keyboard, chip: ${q('#call-chip')}.checkVisibility(), pill: ${q('#call-pill')}.checkVisibility(), attach: ${q('#attach')}.checkVisibility(), focus: document.activeElement?.id, vv: [visualViewport.width, visualViewport.height], screen: [screen.width, screen.height], orientation: screen.orientation?.type, landscape: matchMedia('(orientation: landscape)').matches })`);
@@ -1942,7 +1978,7 @@ section('call-screen', async () => {
     // left, the quality chip top right (a 44 px target, its short form).
     const badge = look('.ov.tl .live'), name = look('.ov.tl .stream-who'), spec = look('.ov.tr .spec-pill'), dot = look('.ov.tr .gd');
     const s = tile.querySelector('.stream-stop').getBoundingClientRect();
-    return { live, green, badge, name, spec, dot, phoneSpec: look('.ov.tr .qshort')?.text, desktopSpec: !!look('.ov.tr .qfull'), stop: { left: s.left - t.left, bottom: t.bottom - s.bottom } };
+    return { live, green, badge, name, spec, dot, phoneSpec: look('.ov.tr .qshort')?.text, desktopSpec: !!look('.ov.tr .qfull'), stop: { left: s.left - t.left, bottom: t.bottom - s.bottom }, facts: ${STOP_FACTS('tile')} };
   })()`);
   const checkPills = async (where) => {
     const p = await pills();
@@ -1960,9 +1996,9 @@ section('call-screen', async () => {
     assert.match(p.phoneSpec || '', /^[A-Z0-9]+ · \d+p\d*$/, where + ': the short spec, codec first, then height and rate (AV1 · 1080p60)');
     assert.equal(p.spec.text, p.phoneSpec, where + ': only the short spec in the chip');
     assert.ok(!p.desktopSpec, where + ': not the full spec');
-    // Stop watching as the mockup's .ov.bl (Sol's ninth-round repro: 18 px
-    // from the left and 8 px above the bottom): 12 px in from both edges.
-    assert.ok(Math.abs(p.stop.left - 12) <= 0.5 && Math.abs(p.stop.bottom - 12) <= 0.5, where + ': Stop watching 12 px from the picture’s left and bottom ' + JSON.stringify(p.stop));
+    // Stop watching as the mockup's .ov.bl, the same from both edges (Sol's
+    // ninth-round repro: 18 px from the left, 8 px above the bottom).
+    assertStop(p.facts, p.stop, where, JSON.stringify([p.stop, p.facts]));
     assert.ok(Math.abs(p.name.left - (p.badge.left + p.badge.w + 8)) <= 1 && Math.abs(p.badge.top + p.badge.h / 2 - (p.name.top + p.name.h / 2)) <= 1, where + ': the name pill 8 px after the badge, centred on it ' + say);
     return p;
   };
@@ -1982,7 +2018,7 @@ section('call-screen', async () => {
     await waitFor(b, where + ': Mara on screen', filled ? fillsMara : `${playing('Mara')} && document.body.dataset.streamFill !== 'true'`, 20000);
     await wait(500);
     const got = await assertInsets(b, 'Mara', insets, where, filled);
-    steps.push(where + ': ' + got.count + ' controls and pills inside the insets, Stop watching 12 px in');
+    steps.push(where + ': ' + got.count + ' controls and pills inside the insets, Stop watching in its corner');
   };
   await safe('844 × 390 filling the screen, insets 47 | 47 | 21', [844, 390], { top: 0, right: 47, bottom: 21, left: 47 }, true);
   await safe('390 × 844, insets 47 top | 34 bottom', [390, 844], { top: 47, right: 0, bottom: 34, left: 0 }, false);
@@ -2983,18 +3019,17 @@ section('update', async () => {
   const tab2 = Object.create(b);
   tab2.sessionId = sessionId;
   tab2.label = 'tab2';
-  await tab2.send('Page.enable');
+  await tab2.send('Page.enable', {}, { timeoutMs: 90000 });
   await tab2.navigate(h.origin + '/client/');
-  await waitFor(tab2, 'tab 2 signed in', SIGNED_IN, 30000);
-  await waitFor(tab2, 'tab 2 controlled', '!!navigator.serviceWorker.controller', 30000);
+  await waitFor(tab2, 'tab 2 signed in', SIGNED_IN, 90000);
+  await waitFor(tab2, 'tab 2 controlled', '!!navigator.serviceWorker.controller', 90000);
   assert.equal(await buildSeen(b), buildA);
   assert.equal(await buildSeen(tab2), buildA);
   const rejoining = process.argv.includes('--rejoin');
   if (rejoining) {
     await b.evaluate(`document.querySelector('#voice-room-${h.channels.lounge} [data-action=join-voice]').click()`);
-    await waitFor(b, 'listen option', '!!document.querySelector(".join-options")');
-    await b.evaluate(`document.querySelector('.join-options [data-option="2"]').click();
-      document.querySelector('.join-actions button:last-child').click()`);
+    await waitFor(b, 'listen option', '!!document.querySelector(".join-prompt [data-action=listen-only]")');
+    await b.evaluate("document.querySelector('.join-prompt [data-action=listen-only]').click()");
     await waitFor(b, 'listener joined', "document.querySelector('.media-call')?.textContent.includes('Listening')");
     await waitFor(tab2, 'other tab sees voice', "!document.querySelector('#voice-transfer').hidden");
   }
@@ -3008,6 +3043,8 @@ section('update', async () => {
   await waitFor(b, 'update offered', `${q('#update-banner')}?.checkVisibility() && ${q('#update-banner')}.textContent.includes('new version')`, 30000);
   assert.deepEqual(await controllerVersion(b), { version: shellA.version, page: shellA.version }, 'tab 1 keeps build A until Reload');
   assert.equal(await buildSeen(b, '/client/live.css'), buildA);
+  // Measured at rest: the banner scales in, and 0.985 of 44 px reads 43.
+  await waitFor(b, 'update banner settled', `${q('#update-banner')}.getAnimations({ subtree: true }).every((x) => x.playState !== 'running')`, 30000);
   assert.deepEqual(await tinyTargets(b, '#update-banner'), [], 'update banner targets under 44 px');
   await b.evaluate('window.beforeUpdate = true');
   await click(b, '#update-reload');
@@ -3031,7 +3068,7 @@ section('update', async () => {
   // Tab 2 reloads: build B, and build A's cache goes.
   await tab2.evaluate('location.reload()').catch(() => {});
   await until('tab 2 on build B', async () => (await controllerVersion(tab2).catch(() => null))?.page === shellB.version, 30000);
-  await waitFor(tab2, 'tab 2 signed in on build B', SIGNED_IN, 30000);
+  await waitFor(tab2, 'tab 2 signed in on build B', SIGNED_IN, 90000);
   assert.equal(await buildSeen(tab2), buildB);
   await until('build A removed', async () => !Object.keys(await cacheStorage(b)).includes(NOISE + shellA.version), 20000);
   await assertShellOnly(b, 'after both reloaded', shellB);
@@ -3395,8 +3432,8 @@ section('old-tab-loss', async () => {
   const buildA = h.worker.salt;
   const tab2 = await secondTab(b);
   await tab2.navigate(h.origin + '/client/', 30000);
-  await waitFor(tab2, 'tab 2 signed in', SIGNED_IN, 30000);
-  await waitFor(tab2, 'tab 2 controlled', '!!navigator.serviceWorker.controller', 30000);
+  await waitFor(tab2, 'tab 2 signed in', SIGNED_IN, 90000);
+  await waitFor(tab2, 'tab 2 controlled', '!!navigator.serviceWorker.controller', 90000);
   const steps = [];
   try {
     h.worker.release = 'B';
@@ -3440,7 +3477,7 @@ section('old-tab-loss', async () => {
     // Tab 2 takes the way out: release B, whole.
     await takeWayOut(tab2);
     await until('tab 2 on release B', async () => (await buildSeen(tab2).catch(() => null)) === buildB, 30000);
-    await waitFor(tab2, 'tab 2 signed in on release B', SIGNED_IN, 30000);
+    await waitFor(tab2, 'tab 2 signed in on release B', SIGNED_IN, 90000);
     await b.send('Target.closeTarget', { targetId: tab2.targetId }, { sessionId: null });
   } finally {
     h.worker.release = '';

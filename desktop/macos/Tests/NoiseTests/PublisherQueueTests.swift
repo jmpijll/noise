@@ -64,8 +64,8 @@ final class PublisherQueueTests: XCTestCase {
         XCTAssertNil(queue.keyframeNeeded)
         frame(&queue, key: false, byte: 0x41)
         XCTAssertEqual(drain(&queue), [
-            [1, 0, 0, 0, 6, 1, 0x00, 0x01, 0x5F, 0x90, 0x65],
-            [1, 0, 0, 0, 6, 0, 0x00, 0x01, 0x5F, 0x90, 0x41],
+            [1, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 0x01, 0x5F, 0x90, 0x65],
+            [1, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01, 0x5F, 0x90, 0x41],
         ])
     }
 
@@ -190,5 +190,86 @@ final class PublisherQueueTests: XCTestCase {
         XCTAssertEqual(lines.append(Data("b\n\nc\nd".utf8)), [Data("ab".utf8), Data("c".utf8)])
         XCTAssertEqual(lines.append(Data(count: PublisherLines.maxLineBytes)), [])
         XCTAssertEqual(lines.append(Data("x\ny\n".utf8)), [Data("y".utf8)])
+    }
+}
+
+extension PublisherQueueTests {
+    func testSourceSwitchFlushesBothQueuesAndWaitsForNewKeyframe() throws {
+        var queue = try live()
+        frame(&queue, key: true, byte: 10)
+        queue.audio(data: Data(repeating: 1, count: 8))
+        queue.switchSource()
+        queue.audio(data: Data(repeating: 2, count: 8))
+        frame(&queue, key: false)
+        XCTAssertEqual(drain(&queue), [[3,0,0,0,0], [7,0,0,0,1,0], [4,0,0,0,0], [7,0,0,0,1,1]])
+        frame(&queue, key: true, byte: 11, width: 1280)
+        queue.audio(data: Data(repeating: 3, count: 8))
+        let output = drain(&queue)
+        XCTAssertEqual(output.map { $0[0] }, [5, 1])
+        XCTAssertEqual(output.last?.last, 11)
+        XCTAssertEqual(Array(output.last![5..<13]), [0,0,0,0,0,0,0,1])
+        queue.confirmedKeyframe(source: 0)
+        queue.audio(data: Data(count: 8))
+        XCTAssertTrue(drain(&queue).isEmpty)
+        queue.confirmedKeyframe(source: 1)
+        queue.audio(data: Data(repeating: 4, count: 8))
+        let audio = try XCTUnwrap(drain(&queue).first)
+        XCTAssertEqual(Array(audio[5..<13]), [0,0,0,0,0,0,0,1])
+        XCTAssertEqual(audio.last, 4)
+    }
+
+    func testSelectedMediaCannotStartWritingAfterRevocation() throws {
+        for action in ["pause", "switch", "stop"] {
+            var queue = try live()
+            frame(&queue, key: true)
+            let selected = queue.source
+            XCTAssertNotNil(queue.next(now: 0))
+            XCTAssertTrue(queue.canWrite(selected))
+            switch action {
+            case "pause": queue.pause()
+            case "switch": queue.switchSource()
+            default: queue.stop()
+            }
+            XCTAssertEqual(queue.source, selected + 1)
+            XCTAssertFalse(queue.canWrite(selected))
+            queue.resume()
+            XCTAssertFalse(queue.canWrite(selected))
+        }
+    }
+
+    func testLateKeyframeDoesNotOpenAudioAndCurrentOneAlwaysDoes() throws {
+        var queue = try live()
+        queue.switchSource()
+        let old = queue.source
+        frame(&queue, key: true)
+        _ = drain(&queue)
+        queue.switchSource()
+        frame(&queue, key: true)
+        _ = drain(&queue)
+        queue.confirmedKeyframe(source: old)
+        queue.audio(data: Data(count: 8))
+        XCTAssertTrue(drain(&queue).isEmpty)
+        queue.pause()
+        queue.resume()
+        frame(&queue, key: true)
+        _ = drain(&queue)
+        queue.confirmedKeyframe(source: old + 1)
+        queue.audio(data: Data(count: 8))
+        XCTAssertTrue(drain(&queue).isEmpty)
+        queue.confirmedKeyframe(source: queue.source)
+        queue.audio(data: Data(count: 8))
+        XCTAssertEqual(drain(&queue).first?.first, 2)
+    }
+
+    func testSilentShareAndMuteDuringSwitchStaySilent() throws {
+        for enabled in [false, true] {
+            var queue = try live(["audioEnabled": enabled])
+            queue.switchSource()
+            if enabled { queue.setAudio(false) }
+            frame(&queue, key: true)
+            XCTAssertFalse(drain(&queue).contains { $0.first == 7 && $0.last == 1 })
+            queue.audio(data: Data(count: 8))
+            XCTAssertTrue(drain(&queue).isEmpty)
+        }
     }
 }

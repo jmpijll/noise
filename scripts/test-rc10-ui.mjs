@@ -44,7 +44,7 @@ try {
   assert.deepEqual(gutters, [16,16,16,16], 'desktop header, typing, composer and feed share an inset');
   assert.equal(await read("document.querySelector('#send').title"),'Send');
   assert.equal(await read("document.body.dataset.shareDetails"), 'off');
-  const expected = new URL('https://github.com/jmpijll/noise/releases/download/v2.3.0/Noise-Setup.exe',host.client).href;
+  const expected = new URL('https://github.com/jmpijll/noise/releases/download/v2.4.0-rc.1/Noise-Setup.exe',host.client).href;
   assert.deepEqual(await read("[document.querySelector('#windows-get-link').href,document.querySelector('#desktop-hint-get').href]"), [expected,expected]);
   assert.deepEqual(await read("[document.body.dataset.statusline,document.body.dataset.shortcutHints,document.querySelector('#statusline').checkVisibility()]"), ['off','off',false]);
   for (const id of ['emoji', 'gif']) {
@@ -75,6 +75,8 @@ try {
   }
   console.log('PASS chat gutters and voice settings control alignment');
   await click('[data-page=notif]');
+  assert.equal(await read(el('#notification-advanced') + '.open'), false);
+  await click('#notification-advanced > summary');
   for (const id of ['voice-cues', 'interaction-cues']) {
     const summary = '.cue-list:has(#' + id + ') > summary';
     await click(summary);
@@ -96,7 +98,9 @@ try {
   await until('GIF ready', () => read("!!document.querySelector('#profile-preview [data-gif-avatar]')"));
   await read("document.querySelector('#profile-form').requestSubmit()");
   await until('profile saved', () => read("!!document.querySelector('[data-gif-avatar]:not(#profile-preview *)')"));
-  await click('[data-page=developer]');
+  await click('[data-page=desktop]');
+  assert.equal(await read(el('#desktop-advanced') + '.open'), false);
+  await click('#desktop-advanced > summary');
   await click('#statusline-on');
   await click('#share-details-on');
   await click('[data-page=accessibility]');
@@ -119,7 +123,8 @@ try {
         createGain = () => ctx.createGain();
         createOscillator = () => ctx.createOscillator();
       };
-      document.querySelector('#cue-share').closest('div').querySelector('button').click();
+      // Wait until the async output route has scheduled the notes before rendering.
+      await document.querySelector('#cue-share').closest('div').querySelector('button').onclick();
       const data = (await ctx.startRendering()).getChannelData(0);
       return Math.max(...data);
     } finally { window.AudioContext = Native; }
@@ -152,7 +157,9 @@ try {
       assert.deepEqual(await read("['::before','::after'].map((p) => getComputedStyle(document.querySelector('#panes'), p).animationName)"), [drift, drift], id + ' drift');
     }
   }
-  if (await read("document.documentElement.dataset.motion === 'on'")) await click('#motion-on');
+  await click('[data-page=accessibility]');
+  if (await read("document.documentElement.dataset.motion === 'on'")) await click('#reduce-motion');
+  assert.equal(await read("document.querySelector('#motion-on')"), null);
   await page.navigate(host.client);
   await synced();
   assert.deepEqual(await read("[document.body.dataset.theme,document.body.dataset.statusline,document.body.dataset.shortcutHints,document.documentElement.dataset.motion,document.querySelector('#interaction-sounds').checked]"),['aurora','on','on','off',false]);

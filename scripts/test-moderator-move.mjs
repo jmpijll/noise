@@ -164,6 +164,9 @@ function makeRoomMediaFixture() {
   m.redraw = () => { m.drawIssue(); };
   m.drawStage = () => { m.drawIssue(); };
   m.drawRoom = () => {};
+  // W238 draws the call bar as soon as a join starts; it needs a real page
+  // (the browser test below covers it).
+  m.drawCall = () => {};
   m.paintStatus = () => {};
   m.syncMics = () => {};
   m.stopSpeakingMonitor = () => {};
@@ -233,6 +236,19 @@ test('RoomMedia: immediate move waits for destination without intermediate leave
       assert.equal(m.roomChanges, 0, 'still no empty leave heartbeat before claim');
     } finally {
       m.close();
+    }
+
+    // A microphone chosen for this call only comes along, also on a second move.
+    const mInput = makeRoomMediaFixture();
+    try {
+      mInput.call.mic = { value: 'call-only' };
+      assert.equal(mInput.followMove(2, 5, { refreshBaseline: 1 }), true);
+      assert.equal(mInput.followMove(5, 6, { refreshBaseline: 1 }), true);
+      mInput.renderRoom(makeElement('div'), { channel_id: 6, name: 'Studio' }, { voice_members: [11], tracks: [] }, new Map([[11, 'Viewer']]));
+      mInput.handleOnlineValidated([2, 6], { authoritative: true, pass: 2 });
+      assert.equal(mInput.call?.mic.value, 'call-only');
+    } finally {
+      mInput.close();
     }
 
     // Listen-only caller moved immediately stays Listen-only and never opens microphone.
@@ -815,12 +831,18 @@ test('Actual browser client: immediate & delayed moves, muted/listen preservatio
     await waitFor('client signed in and rooms rendered', "!!document.querySelector('#voice-room-2 .voice-channel') && !document.querySelector('#panes')?.hidden");
 
     // Helper to join room 2 with mic or listen only via the real UI.
+    // W238: a press on the room joins with the last choice; the first one on a
+    // device asks on a card. This mock host keeps no read states, so there is
+    // no room menu here: Listen only is picked as the saved last choice.
     const joinRoom2 = async (mode) => {
-      await page.evaluate("document.querySelector('#voice-room-2 .voice-channel').click()");
-      await waitFor('join prompt', "!!document.querySelector('.join-prompt')");
-      const optIdx = mode === 'listen' ? 2 : 1;
-      await page.evaluate(`document.querySelector('.join-options [data-option="${optIdx}"]').click()`);
-      await page.evaluate(`document.querySelector('.join-actions button:last-child').click()`);
+      const room = "document.querySelector('#voice-room-2 .voice-channel')";
+      if (mode === 'listen') {
+        await page.evaluate(`localStorage.setItem('noise.voice.join.v1', 'listen'); ${room}.click()`);
+      } else {
+        await page.evaluate(`${room}.click()`);
+        await waitFor('first-time card', "!!document.querySelector('.join-prompt [data-action=confirm-voice]')");
+        await page.evaluate("document.querySelector('.join-prompt [data-action=confirm-voice]').click()");
+      }
       if (mode === 'listen') {
         await waitFor('listening in Lounge', "document.querySelector('#voice-dock')?.textContent.includes('Listening only') && document.querySelector('#voice-dock')?.textContent.includes('Lounge')");
       } else {

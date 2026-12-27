@@ -6,7 +6,7 @@ Maximum performance, highest audio/video quality, and lowest possible latency �
 
 ## Noise 2.x release plan
 
-**The 2.3.0 public playtest adds the Apple Silicon client and native Mac sharing.** [Explore the 32 Mac decisions](docs/design-system/quickfire/mac.html) or [compare the M4 codec measurements](docs/benchmarks/macos-codecs.md). Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
+**The 2.4.0-rc.1 public playtest asks for fewer clicks and brings Windows, Mac, browser and phone to the same features.** The Apple Silicon client arrived in 2.3.0. [Explore the 32 Mac decisions](docs/design-system/quickfire/mac.html) or [compare the M4 codec measurements](docs/benchmarks/macos-codecs.md). Each minor release has room for at most two features. If one needs the whole release, move the other to a later minor. The sequence below is provisional. Keep fixing the current stable line while the next minor is in development.
 
 ### 2.1.0 · Foundations
 
@@ -15,7 +15,7 @@ Maximum performance, highest audio/video quality, and lowest possible latency �
 
 #### 2.1 implementation checklist
 
-The [design spec](docs/design-system/README.md#21--settings-and-device-profiles) records all 24 decisions. The [comparisons](docs/design-system/quickfire/foundations.html) retain the alternatives. Check each item after verifying it in the product.
+The [design spec](docs/design-system/decisions.md#21--settings-and-device-profiles) records all 24 decisions. The [comparisons](docs/design-system/quickfire/foundations.html) retain the alternatives. Check each item after verifying it in the product.
 
 - [x] **Settings and tests (W121–W122).** Move routine help behind accessible information buttons. Retain visible permissions, failure messages and recovery actions. Verify the two Test buttons by keyboard, touch and accessible name.
 - [x] **Local profiles (W123–W125, W129–W132).** Share device discovery and routing interfaces across platforms. Exercise opt-in, restart, Undo, Forget, failed saves, two connected headsets and a new device with a familiar name. Confirm that shared listening levels stay unchanged.
@@ -27,7 +27,7 @@ All 24 decisions are implemented. The checks above cover synthetic devices, Chro
 
 ### 2.2.0 · Voice and personal mixer
 
-The [design spec](docs/design-system/README.md#22--voice-and-personal-mixer) records W145–W162. Both features are implemented for this playtest. Automated checks use local hosts, synthetic audio and Chromium. Hardware listening tests are still open.
+The [design spec](docs/design-system/decisions.md#22--voice-and-personal-mixer) records W145–W162. Both features are implemented for this playtest. Automated checks use local hosts, synthetic audio and Chromium. Hardware listening tests are still open.
 
 - [x] **Mic processing (W145, W158, W160, W162).** Group the three independent controls. Preview mic volume locally, apply it explicitly and report measured peak reduction. Check the real processor and its fallback with generated audio.
 - [x] **Private comparison (W146, W154–W157, W159).** Check five-second capture, aligned replay, quiet takes, interruption, device loss and disposal. Verify from a second client that the meter, recording and replay stay private across all three entry points.
@@ -63,7 +63,7 @@ Keep the browser client supported throughout. Share the Rust core, interface com
 
 ## Noise 2.0.0
 
-See the [release notes](docs/releases/v2.0.0.md) for what changed, the [design spec](docs/design-system/README.md) for the interface decisions and the [contribution guide](CONTRIBUTING.md) to propose an improvement.
+See the [release notes](docs/releases/v2.0.0.md) for what changed, the [design decisions](docs/design-system/decisions.md) behind the interface and the [contribution guide](CONTRIBUTING.md) to propose an improvement.
 
 Status is per work package (WP). A ticked item is built and has passed review.
 

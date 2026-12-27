@@ -140,7 +140,7 @@ try {
     disableVideoDecodeAcceleration:softwareDecode});
   await viewer.navigate(host.signInUrl('mara'));
   await click('#channels button[data-id="'+host.channels.lounge+'"]');
-  await click('.join-actions button:last-child');
+  await click('.join-prompt [data-action=confirm-voice]');
   await waitFor('synthetic voice',"document.querySelector('.media-call')?.textContent.includes('Voice connected')");
   const available=await viewer.evaluate("RTCRtpReceiver.getCapabilities('video').codecs.map(c=>c.mimeType.toLowerCase())");
   let codec=preference;

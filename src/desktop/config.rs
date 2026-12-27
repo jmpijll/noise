@@ -107,7 +107,11 @@ impl Default for DesktopPrefs {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_zoom_percent() -> u16 {
+    super::zoom::DEFAULT_PERCENT
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopConfig {
     #[serde(default)]
@@ -119,9 +123,31 @@ pub struct DesktopConfig {
     /// Windows accepted the explanation of Close to tray on this installation.
     #[serde(default)]
     pub tray_notice_shown: bool,
+    /// Windows accepted the explanation of Close to tray during an active call
+    /// (A20 / W106: the first close during a call explains that the call
+    /// continues even if the user already closed once while idle).
+    #[serde(default)]
+    pub call_tray_notice_shown: bool,
+    /// Remembered per-device page zoom in percent (W198: 80..=200, default 100).
+    #[serde(default = "default_zoom_percent")]
+    pub zoom_percent: u16,
     /// Where the window was when Noise last hid or quit (rc.3 F-15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<super::placement::Placement>,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            last_server: None,
+            prefs: DesktopPrefs::default(),
+            tray_notice_shown: false,
+            call_tray_notice_shown: false,
+            zoom_percent: default_zoom_percent(),
+            window: None,
+        }
+    }
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -334,7 +360,7 @@ fn set_problem(problem: Option<ConfigProblem>) {
 fn note_save(result: Option<&std::io::Error>) {
     let mut guard = PROBLEM.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(problem) = guard.as_mut().filter(|p| p.kind != "save-failed") {
-        const PREFIX: &str = "\nCould not save your latest changes. ";
+        const PREFIX: &str = "\nCouldn’t save your latest changes. ";
         if let Some(i) = problem.detail.find(PREFIX) {
             problem.detail.truncate(i);
         }
@@ -344,7 +370,7 @@ fn note_save(result: Option<&std::io::Error>) {
     } else {
         *guard = result.map(|error| ConfigProblem {
             kind: "save-failed",
-            detail: format!("Noise for Windows could not save your settings: {error}"),
+            detail: format!("Couldn’t save your settings ({error})."),
             preserved: None,
             restored_from: None,
             saving_paused: SAVING_PAUSED.load(std::sync::atomic::Ordering::SeqCst),
@@ -418,6 +444,13 @@ fn salvage(bytes: &[u8]) -> Option<DesktopConfig> {
     }
     cfg.window = map.get("window").and_then(|w| serde_json::from_value(w.clone()).ok());
     cfg.tray_notice_shown = map.get("trayNoticeShown").and_then(Value::as_bool).unwrap_or_default();
+    cfg.call_tray_notice_shown = map.get("callTrayNoticeShown").and_then(Value::as_bool).unwrap_or_default();
+    cfg.zoom_percent = map
+        .get("zoomPercent")
+        .and_then(Value::as_u64)
+        .map_or(default_zoom_percent(), |v| {
+            super::zoom::clamp_percent(u16::try_from(v).unwrap_or(super::zoom::MAX_PERCENT))
+        });
     cfg.prefs.duck_percent = super::ducking::sanitize_duck_percent(cfg.prefs.duck_percent);
     Some(cfg)
 }
@@ -434,6 +467,7 @@ impl DesktopConfig {
         match serde_json::from_slice::<DesktopConfig>(&bytes) {
             Ok(mut cfg) => {
                 cfg.prefs.duck_percent = super::ducking::sanitize_duck_percent(cfg.prefs.duck_percent);
+                cfg.zoom_percent = super::zoom::clamp_percent(cfg.zoom_percent);
                 Ok(cfg)
             }
             Err(error) => Err(ReadError::Malformed {
@@ -480,7 +514,7 @@ impl DesktopConfig {
                     problem: Some(ConfigProblem {
                         kind: "unreadable",
                         detail: format!(
-                            "Noise could not read your settings file ({error}). It was left as it is, and changes are not saved until Noise starts again."
+                            "Couldn’t read your settings file ({error}). The file is unchanged. Restart Noise to save changes."
                         ),
                         preserved: Some(path.display().to_string()),
                         restored_from: Some(from),
@@ -523,7 +557,7 @@ impl DesktopConfig {
                         None,
                         true,
                         format!(
-                            "Your settings file was damaged ({error}) and Noise could not preserve all settings copies ({copy_error}). It was left as it is, and changes are not saved until Noise starts again."
+                            "Couldn’t keep all copies of your damaged settings file ({error}, {copy_error}). The file is unchanged. Restart Noise to save changes."
                         ),
                     ),
                 };
@@ -631,7 +665,7 @@ impl DesktopConfig {
     pub fn save(&self) -> std::io::Result<()> {
         let result = if SAVING_PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
             Err(std::io::Error::other(
-                "saving is paused because the settings file could not be read or kept; restart Noise to try again",
+                "Couldn’t read or keep the settings file. Restart Noise to try again.",
             ))
         } else {
             self.save_to(&config_path())
@@ -673,7 +707,8 @@ impl DesktopConfig {
         } else {
             self.servers.push(entry.clone());
         }
-        self.servers.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+        // Keep stable insertion order (C20, matching Mac ServerStore) so the
+        // server rail and Ctrl+1..9 never jump when switching servers.
         self.last_server = Some(bookmark_url);
         entry
     }
@@ -762,68 +797,121 @@ impl DesktopConfig {
     }
 }
 
-pub fn is_launch_on_startup_enabled() -> bool {
-    use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
-    use windows::core::w;
-    unsafe {
-        let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            Some(0),
-            KEY_READ,
-            &mut hkey,
-        )
-        .is_err()
-        {
-            return false;
-        }
-        let mut size = 0u32;
-        let exists = RegQueryValueExW(hkey, w!("Noise"), None, None, None, Some(&mut size)).is_ok();
-        let _ = RegCloseKey(hkey);
-        exists
+// Start at login is per user. Do not remove a portable copy's registration
+// when this installation is uninstalled or an unrelated preference is saved.
+fn startup_command(exe: &Path) -> std::io::Result<String> {
+    let path = exe.to_str().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let command = format!("\"{path}\"");
+    if path.contains(['"', '\0']) || command.encode_utf16().count() > 260 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
+    Ok(command)
 }
 
-pub fn set_launch_on_startup(enable: bool) {
-    use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
-        RegSetValueExW,
+fn owns_startup(existing: Option<&str>, exe: &Path) -> bool {
+    startup_command(exe).is_ok_and(|cmd| {
+        existing.is_some_and(|registered| registered.eq_ignore_ascii_case(&cmd))
+    })
+}
+
+const RUN: windows::core::PCWSTR = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+fn startup_value() -> std::io::Result<Option<String>> {
+    use windows::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
+        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
     };
-    use windows::core::w;
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    unsafe {
-        let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
-            Some(0),
-            KEY_SET_VALUE,
-            &mut hkey,
+    let mut buffer = [0u16; 512];
+    let mut bytes = std::mem::size_of_val(&buffer) as u32;
+    // SAFETY: the writable buffer and its length stay alive for the call.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER, RUN, windows::core::w!("Noise"), RRF_RT_REG_SZ,
+            None, Some(buffer.as_mut_ptr().cast()), Some(&mut bytes),
         )
-        .is_err()
-        {
-            return;
-        }
-        if enable {
-            let quoted = format!("\"{}\"", exe.display());
-            let wide: Vec<u16> = quoted.encode_utf16().chain(std::iter::once(0)).collect();
-            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-            let _ = RegSetValueExW(hkey, w!("Noise"), Some(0), REG_SZ, Some(bytes));
+    };
+    if result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND {
+        return Ok(None);
+    }
+    result.ok().map_err(std::io::Error::other)?;
+    let value = &buffer[..bytes as usize / 2];
+    let value = value.strip_suffix(&[0]).unwrap_or(value);
+    Ok(Some(String::from_utf16(value).map_err(std::io::Error::other)?))
+}
+
+fn write_startup(command: Option<&str>) -> std::io::Result<()> {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
+    };
+    let name = windows::core::w!("Noise");
+    // SAFETY: all strings are terminated, the byte count includes the NUL.
+    unsafe {
+        if let Some(command) = command {
+            let wide: Vec<_> = command.encode_utf16().chain([0]).collect();
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER, RUN, name, REG_SZ.0,
+                Some(wide.as_ptr().cast()), (wide.len() * 2) as u32,
+            )
         } else {
-            let _ = RegDeleteValueW(hkey, w!("Noise"));
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, name)
         }
-        let _ = RegCloseKey(hkey);
+    }.ok().map_err(std::io::Error::other)
+}
+
+pub fn is_launch_on_startup_enabled() -> bool {
+    std::env::current_exe().is_ok_and(|exe| {
+        owns_startup(startup_value().ok().flatten().as_deref(), &exe)
+    })
+}
+
+pub(super) fn remove_startup_if_owned() -> std::io::Result<()> {
+    if owns_startup(startup_value()?.as_deref(), &std::env::current_exe()?) {
+        write_startup(None)?;
+    }
+    Ok(())
+}
+
+/// One closure per batch. A failed registry change rejects the preference
+/// and a failed settings write puts the old command back.
+pub(super) fn save_prefs(mut enabled: bool) -> impl FnMut(&DesktopConfig) -> std::io::Result<()> {
+    move |cfg| {
+        let next = cfg.prefs.launch_on_startup;
+        if enabled == next {
+            return cfg.save();
+        }
+        let old = startup_value()?;
+        let exe = std::env::current_exe()?;
+        let change = next || owns_startup(old.as_deref(), &exe);
+        if change {
+            let command = startup_command(&exe)?;
+            write_startup(next.then_some(&command))?;
+        }
+        cfg.save().inspect_err(|_| {
+            if change {
+                let _ = write_startup(old.as_deref());
+            }
+        })?;
+        enabled = next;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_at_login_belongs_only_to_the_registered_copy() {
+        let exe = Path::new(r"C:\Program Files\Noise\Noise.exe");
+        let command = startup_command(exe).unwrap();
+        assert!(!DesktopPrefs::default().launch_on_startup);
+        assert!(owns_startup(Some(&command), exe));
+        assert!(owns_startup(Some(&command.to_uppercase()), exe));
+        assert!(!owns_startup(None, exe));
+        assert!(!owns_startup(Some(&command), Path::new(r"C:\Portable\Noise.exe")));
+        assert!(!owns_startup(Some(&format!("{command} --other")), exe));
+        assert!(startup_command(Path::new(&"a".repeat(259))).is_err());
+    }
 
     #[test]
     fn normalizes_hosts_urls_and_invite_links() {
@@ -940,11 +1028,36 @@ mod tests {
         fs::write(&path, r#"{"prefs":{"minimizeToTray":false}}"#).unwrap();
         let mut cfg = DesktopConfig::load_from(&path).unwrap();
         assert!(!cfg.tray_notice_shown);
+        assert!(!cfg.call_tray_notice_shown);
         cfg.tray_notice_shown = true;
+        cfg.call_tray_notice_shown = true;
         cfg.save_to(&path).unwrap();
         let restored = DesktopConfig::load_from(&path).unwrap();
         assert!(restored.tray_notice_shown);
+        assert!(restored.call_tray_notice_shown);
         assert!(!restored.prefs.minimize_to_tray);
+    }
+
+    #[test]
+    fn upsert_server_keeps_stable_insertion_order() {
+        let mut cfg = DesktopConfig::default();
+        cfg.upsert_server("https://one.example/client/".into(), Some("One".into()));
+        cfg.upsert_server("https://two.example/client/".into(), Some("Two".into()));
+        cfg.upsert_server("https://three.example/client/".into(), Some("Three".into()));
+        // Reopening an existing server updates last_used without reordering.
+        cfg.servers[0].last_used = 10;
+        cfg.servers[1].last_used = 20;
+        cfg.servers[2].last_used = 30;
+        cfg.upsert_server("https://one.example/client/".into(), Some("One".into()));
+        let urls: Vec<&str> = cfg.servers.iter().map(|s| s.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://one.example/client/",
+                "https://two.example/client/",
+                "https://three.example/client/",
+            ]
+        );
     }
 
     #[test]
@@ -1196,5 +1309,25 @@ mod tests {
         saved(&mut cfg, "three.example");
         cfg.save_to(&path).unwrap();
         assert_eq!(DesktopConfig::read_from(&path).unwrap().servers.len(), 3);
+    }
+
+    #[test]
+    fn zoom_percent_defaults_round_trips_and_clamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        let mut cfg = DesktopConfig::default();
+        assert_eq!(cfg.zoom_percent, 100);
+        cfg.zoom_percent = 150;
+        cfg.save_to(&path).unwrap();
+        assert_eq!(DesktopConfig::read_from(&path).unwrap().zoom_percent, 150);
+
+        // Out-of-range values on disk are clamped into 80..=200.
+        fs::write(&path, r#"{"zoomPercent": 25}"#).unwrap();
+        assert_eq!(DesktopConfig::read_from(&path).unwrap().zoom_percent, 80);
+        fs::write(&path, r#"{"zoomPercent": 500}"#).unwrap();
+        assert_eq!(DesktopConfig::read_from(&path).unwrap().zoom_percent, 200);
+        // Missing field defaults to 100.
+        fs::write(&path, r#"{}"#).unwrap();
+        assert_eq!(DesktopConfig::read_from(&path).unwrap().zoom_percent, 100);
     }
 }

@@ -20,6 +20,19 @@ export function knownDefaultInput(devices) {
   return matches.length === 1 && input(matches[0]) && matches[0].label?.trim() ? matches[0] : null;
 }
 
+// W182: a Bluetooth headset plays worse while its own microphone is open.
+export function bluetoothHint(devices, inputId, outputId, systemOutput = '') {
+  const input = inputId ? devices.find(d => d.kind === 'audioinput' && d.deviceId === inputId)
+    : knownDefaultInput(devices);
+  const output = devices.find(d => d.kind === 'audiooutput' && d.deviceId === (outputId || 'default'));
+  const label = output?.label || (!outputId && systemOutput);
+  if (!input?.label || !/\b(bluetooth|airpods|hands.free|hfp)\b/i.test(input.label + ' ' + (label || ''))) return '';
+  const headset = s => s.replace(/^Default - |\b(microphone|mic|headphones|output|input)\b/gi, '').trim().toLowerCase();
+  if (!(input.groupId && input.groupId === output?.groupId) &&
+      !(label && headset(input.label) && headset(input.label) === headset(label))) return '';
+  return 'Using this Bluetooth microphone may lower headphone sound quality. Choose another microphone to keep playback quality.';
+}
+
 export class DeviceProfiles {
   constructor(media, devices = navigator.mediaDevices, storage = () => localStorage) {
     this.media = media;
@@ -64,7 +77,7 @@ export class DeviceProfiles {
   }
 
   enable(id, label, enabled) {
-    if (id !== this.media.outputId || !named(id)) throw new Error('Select this output first.');
+    if (id !== this.media.outputId || !named(id)) throw new Error('Select this speaker first.');
     const saved = this.get(id) || snapshot(this.media.preferences);
     this.save([...this.rows.filter(r => r.id !== id), {...saved, id, label, enabled}]);
   }
@@ -139,8 +152,8 @@ export class DeviceProfiles {
       await m.setOutput(speaker.deviceId);
     }]);
     if (!m.outputId) actions.push(['Use system default', () => m.setOutput('')]);
-    actions.push(['Choose output', () => m.chooseDevice(true)]);
-    m.deviceNotice('output', 'Sound paused', 'Output disconnected. Choose where to listen.', actions, true);
+    actions.push(['Choose speaker', () => m.chooseDevice(true)]);
+    m.deviceNotice('output', 'Sound paused', 'Speaker disconnected. Choose where to listen.', actions, true);
   }
 
   async refresh() {
@@ -169,7 +182,7 @@ export class DeviceProfiles {
         [['Switch to ' + returning.label, restore], ['Stay', () => {}]]);
     } else {
       try { await restore(); }
-      catch { m.deviceNotice('setup', 'Couldn’t restore ' + returning.label, 'Check your audio settings.', [['Choose output', () => m.chooseDevice(true)]]); }
+      catch { m.deviceNotice('setup', 'Couldn’t restore ' + returning.label, 'Check your audio settings.', [['Choose speaker', () => m.chooseDevice(true)]]); }
     }
   }
 

@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 
 const q = (selector) => 'document.querySelector(' + JSON.stringify(selector) + ')';
 // The centre pixel of a 32 × 32 canvas (the host's RGBA avatar) or of a
-// full-size avatar image (an <img>, lossy WebP: within 4 per channel).
+// full-size avatar image, on any match (an <img>, lossy WebP: within 4 per channel).
 const pixel = (selector, rgb) =>
-  `((el) => { if (!el) return false; let data;
+  `[...document.querySelectorAll(${JSON.stringify(selector)})].some((el) => { if (!el) return false; let data;
     if (el.tagName === 'CANVAS') data = el.getContext('2d').getImageData(16, 16, 1, 1).data;
     else { if (!el.complete || !el.naturalWidth) return false; const c = document.createElement('canvas'); c.width = c.height = 32; const x = c.getContext('2d'); x.drawImage(el, 0, 0, 32, 32); data = x.getImageData(16, 16, 1, 1).data; }
     const want = ${JSON.stringify(rgb)}.split(',').map(Number);
-    return Array.from(data).every((v, i) => Math.abs(v - want[i]) <= (el.tagName === 'CANVAS' ? 0 : 4)); })(${q(selector)})`;
+    return Array.from(data).every((v, i) => Math.abs(v - want[i]) <= (el.tagName === 'CANVAS' ? 0 : 4)); })`;
 
 async function setValue(browser, selector, value) {
   await browser.evaluate(`${q(selector)}.value=${JSON.stringify(value)};
@@ -72,9 +72,9 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
     })()`);
   });
 
-  await click(member, '#server-actions');
-  await click(member, '#server-settings');
-  await waitFor(member, 'server menu opens connection settings', q('[data-settings=connection]') + '.checkVisibility()');
+  await click(member, '#open-settings');
+  await click(member, '[data-page=profile]');
+  await waitFor(member, 'Account opens connection settings', q('[data-settings=profile]') + '.checkVisibility()');
   await click(member, '#settings-close');
   await click(member, '#add-server');
   await waitFor(member, 'server picker dialog', q('#server-picker') + '.open');
@@ -98,11 +98,11 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
   await member.evaluate("window.open = window.originalWindowOpen; delete window.originalWindowOpen; delete window.openedServer");
   await click(member, '#open-settings');
   await waitFor(member, 'member profile settings', q('#settings-editor') + '.open');
-  for (const selector of ['[data-page=invites]', '[data-page=server]', '[data-page=overview]', '[data-page=health]', '[data-page=access]']) {
+  for (const selector of ['#people-invites', '[data-page=server]', '[data-page=members]', '[data-page=health]', '#people-access']) {
     assert.equal(await member.evaluate(q(selector) + '.hidden'), true, selector);
   }
-  assert.equal(await member.evaluate(q('#profile-default') + '.disabled'), true);
-  assert.match(await member.evaluate(q('#profile-image-state') + '.textContent'), /Using default/);
+  // W241: the picture shown on the invite is saved on joining.
+  assert.equal(await member.evaluate(q('#profile-default') + '.disabled'), false);
   await setValue(member, '#profile-name', 'Indigo Pilot');
   await attachPicture(member, '#profile-image', '#2244cc');
   await waitFor(member, 'profile picker previews selected image', pixel('#profile-preview .avatar-image', '34,68,204,255') + ' && !' + q('#profile-default') + '.disabled');
@@ -118,12 +118,13 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
   await click(member, '#prefs-transmit input[value=ptt]');
   await setValue(member, '#voice-volume', '75');
   assert.equal(await member.evaluate(q('#voice-volume-label') + '.textContent'), 'Voice volume · 75%');
-  await click(member, '[data-page=stream]');
+  assert.ok(await member.evaluate(q('#share-fps') + '.checkVisibility()'));
   await member.evaluate("document.querySelector('#share-fps input[value=\"60\"]').click()");
   await click(member, '[data-page=appearance]');
   assert.deepEqual(await member.evaluate("Array.from(document.querySelectorAll('#theme-library input'), o => o.value).slice(0,4)"), ['system','dark','light','nord']);
   await click(member, '#theme-library label:has(input[value=nord])');
   await waitFor(member, 'Nord theme applied', "document.body.dataset.theme === 'nord'");
+  await click(member, '#appearance-advanced summary');
   await click(member, '#settings-create-theme');
   await waitFor(member, 'custom theme editor', q('#theme-editor') + '.open');
   await setValue(member, '#theme-name', 'Synthetic storm');
@@ -140,7 +141,7 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
   await setValue(member,'#prefs-gain','100');
   await click(member, '#prefs-transmit input[value=vad]');
   assert.equal(await member.evaluate(q('#voice-volume') + '.value'), '75');
-  await click(member, '[data-page=stream]');
+  assert.ok(await member.evaluate(q('#share-fps') + '.checkVisibility()'));
   assert.equal(await member.evaluate(q('#share-fps input:checked') + '.value'), '60');
   await click(member, '#settings-close');
   await waitFor(member, 'text channel ready for uploads', '!' + q('#attach') + '.disabled');
@@ -217,6 +218,7 @@ export async function checkWorkspaceSettings(owner, member, base, { click, waitF
 
 async function checkPrivateRole(owner, member, {click, waitFor, until, nudged, submit, saved}) {
   await setValue(owner, '#channel-create-name', 'Private studio');
+  if (!await owner.evaluate(q('#channel-advanced') + '.open')) await click(owner, '#channel-advanced > summary');
   await click(owner, '#channel-private');
   await submit(owner, '#channel-form');
   await saved(owner, 'Channel created.');
@@ -225,7 +227,8 @@ async function checkPrivateRole(owner, member, {click, waitFor, until, nudged, s
   await member.evaluate("window.dispatchEvent(new Event('noise:refresh'))");
   assert.equal(await member.evaluate(q(channel)), null);
   // Roles & permissions (rc.4): create the role, give it to the member.
-  await click(owner,'[data-page=access]');
+  await click(owner,'[data-page=members]');
+  await click(owner,'#people-access summary');
   await waitFor(owner, 'roles editor', q('#role-create-name'));
   await setValue(owner, '#role-create-name', 'Studio editors');
   await owner.evaluate(q('#role-create-form') + '.requestSubmit(); void 0');

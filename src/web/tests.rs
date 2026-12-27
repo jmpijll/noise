@@ -1012,11 +1012,13 @@ fn resolve_client_ip_only_trusts_forwarded_headers_from_configured_proxies() {
 
     let tasks = HttpTasks::default();
     tasks.observe_forwarding(proxy, &HeaderMap::new(), &[]);
-    tasks.observe_forwarding(other_peer, &headers, &[]);
     tasks.observe_forwarding(proxy, &headers, &trusted);
     assert!(!tasks.ignored_forwarding.load(Ordering::Relaxed));
     tasks.observe_forwarding(proxy, &headers, &[]);
     assert!(tasks.ignored_forwarding.load(Ordering::Relaxed));
+    let public = HttpTasks::default();
+    public.observe_forwarding(other_peer, &headers, &trusted);
+    assert!(public.ignored_forwarding.load(Ordering::Relaxed));
     assert!(
         !HttpTasks::default()
             .ignored_forwarding

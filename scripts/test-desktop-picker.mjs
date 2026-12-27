@@ -166,13 +166,28 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
       await frameEval("document.querySelector('.source-tabs button:nth-child(4)').click()");
     });
 
-    await t.test('Enter on a different card selects that card before confirming', async () => {
+    await t.test('W239: one trusted click or Enter confirms in video mode; confirm=1 asks first for wide sound', async () => {
+      // One-choice mode hides the redundant Go live button; Enter on a focused card confirms at once.
+      assert.equal(await frameEval(`document.querySelector('.confirm').hidden`), true);
       await frameEval("document.querySelector('.source-tabs button').click(); document.querySelectorAll('.capture-source')[1].focus()");
       for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', {
         type, key:'Enter', code:'Enter', text:type === 'keyDown' ? '\r' : '', windowsVirtualKeyCode:13,
       });
-      assert.deepEqual((await quiet(100)).filter(m => m.op === 'confirm'), []);
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'one-press Enter confirm'), { op: 'confirm', selected: '2', purpose: 'video' });
       assert.equal(await frameEval("document.querySelector('.capture-source[aria-pressed=true]').dataset.id"), '2');
+      // With confirm=1 (All PC audio), Enter on a different card selects it first before confirming.
+      const wideUrl = `http://127.0.0.1:${framePort}/picker.html#${theme}&confirm=1`;
+      await browser.evaluate(`document.getElementById('f').src = '${wideUrl}'`);
+      await quiet(150);
+      assert.equal(await frameEval(`document.querySelector('.confirm').hidden`), false);
+      await frameEval("document.querySelectorAll('.capture-source')[0].focus()");
+      for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', {
+        type, key:'Enter', code:'Enter', text:type === 'keyDown' ? '\r' : '', windowsVirtualKeyCode:13,
+      });
+      assert.deepEqual((await quiet(100)).filter(m => m.op === 'confirm'), []);
+      assert.equal(await frameEval("document.querySelector('.capture-source[aria-pressed=true]').dataset.id"), '1');
+      await browser.evaluate(`document.getElementById('f').src = 'http://127.0.0.1:${framePort}/picker.html#${theme}'`);
+      await quiet(150);
     });
 
     await t.test('touch actions fit the frame and forced colours distinguish selection', async () => {
@@ -201,22 +216,29 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
     await t.test('only the user’s own click, double click or Enter in the frame confirms', async () => {
       assert.equal(await frameEval(`document.querySelector('.confirm').textContent`), 'Go live');
       // A script cannot confirm for the user, even with the frame's activation.
+      await frameEval(`document.querySelector('.capture-source').click()`);
       await frameEval(`document.querySelector('.confirm').click()`);
       await frameEval(`document.body.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}))`);
       await frameEval(`document.querySelector('.capture-source').dispatchEvent(new MouseEvent('dblclick', {bubbles:true}))`);
       assert.deepEqual((await quiet(300)).filter((m) => m.op === 'confirm'), []);
-      // The frame's Go live, clicked: the selection on show.
-      await click(await centre('.confirm'));
-      assert.deepEqual(await until((m) => m.op === 'confirm', 'clicked confirm'), { op: 'confirm', selected: '4', purpose: 'video' });
-      // Enter after choosing a tile with the mouse.
+      // W239: one trusted click on a source tile confirms immediately in video mode.
+      await click(await centre('.capture-source[data-id="4"]'));
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'one-click tile confirm'), { op: 'confirm', selected: '4', purpose: 'video' });
+      // With confirm=1 (wide sound), clicking a tile only selects it; Go live, Enter or dblclick confirms.
+      await browser.evaluate(`document.getElementById('f').src = 'http://127.0.0.1:${framePort}/picker.html#${theme}&confirm=1'`);
+      await quiet(150);
       await frameEval(`document.querySelector('.source-tabs button').click()`);
       await click(await centre('.capture-source[data-id="2"]'));
-      await until((m) => m.op === 'state' && m.selected === '2', 'clicked tile');
+      await until((m) => m.op === 'state' && m.selected === '2', 'clicked tile in confirm mode');
+      assert.deepEqual((await quiet(150)).filter((m) => m.op === 'confirm'), []);
       for (const type of ['keyDown', 'keyUp']) await browser.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
       assert.deepEqual(await until((m) => m.op === 'confirm', 'Enter confirm'), { op: 'confirm', selected: '2', purpose: 'video' });
-      // A double click on a tile.
+      await click(await centre('.confirm'));
+      assert.deepEqual(await until((m) => m.op === 'confirm', 'clicked confirm'), { op: 'confirm', selected: '2', purpose: 'video' });
       await click(await centre('.capture-source[data-id="2"]'), 2);
       assert.deepEqual(await until((m) => m.op === 'confirm', 'double click confirm'), { op: 'confirm', selected: '2', purpose: 'video' });
+      await browser.evaluate(`document.getElementById('f').src = 'http://127.0.0.1:${framePort}/picker.html#${theme}'`);
+      await quiet(150);
       // The app refused it (not shown long enough): the frame says why.
       await browser.evaluate(`send({op:'unconfirmed'})`);
       await new Promise((r) => setTimeout(r, 100));
@@ -370,9 +392,9 @@ test('bundled picker frame', { timeout: 60000 }, async (t) => {
       await until((m) => m.op === 'state' && m.selected === '1', 'video auto-selected despite stale audio hash');
       const vid = await state();
       assert.deepEqual(vid.tabs, ['All4', 'Games1', 'Windows3', 'Screens1', 'Use the Windows picker']);
-      assert.deepEqual(vid.actions, [['Go live', 'visible']]);
+      assert.equal(await frameEval(`document.querySelector('.confirm').hidden`), true);
       assert.equal(vid.apply, true);
-      await click(await centre('.confirm'));
+      await click(await centre('.capture-source[data-id="1"]'));
       assert.deepEqual(await until((m) => m.op === 'confirm', 'video confirm'), { op: 'confirm', selected: '1', purpose: 'video' });
     });
   } finally {

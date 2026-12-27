@@ -9,10 +9,13 @@
 //!   through the page's own authenticated `/api/v1/request` path.
 use std::{
     io::{BufRead, BufReader, Write},
-    os::windows::process::CommandExt,
+    os::windows::{
+        io::{AsHandle, AsRawHandle},
+        process::CommandExt,
+    },
     path::PathBuf,
     process::{Child, ChildStdout, Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -24,6 +27,7 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::{UserEvent, config::url_origin, share_sources::SourceKey};
 use crate::share_bridge::{self, Caps, PublicationWrite, StartPlan, WriteOutcome};
+use crate::share_bridge::pause_ack::{PauseAck, SECOND, awake_ticks};
 
 pub(super) fn helper() -> Option<PathBuf> {
     let path = std::env::current_exe()
@@ -174,7 +178,7 @@ impl Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("Could not launch native capture")?;
+            .context("Couldn’t start screen capture.")?;
         let stderr = child
             .stderr
             .take()
@@ -339,9 +343,72 @@ fn resolve_audio_exclude_pid(webview_browser_pid: Option<u32>, noise_pid: u32) -
     webview_browser_pid.filter(|&p| p != 0).unwrap_or(noise_pid)
 }
 
+#[derive(Clone, Copy)]
+struct PauseDeadline {
+    seq: u64,
+    due: u64,
+}
+
+/// Requests arrive in deadline order. The helper records a contiguous
+/// sequence under the gate lock, so the watchdog can run arbitrarily late
+/// without confusing a late read with a late closure.
+fn watch_pauses(
+    ack: &PauseAck,
+    requests: impl IntoIterator<Item = PauseDeadline>,
+    mut now: impl FnMut() -> u64,
+    mut wait: impl FnMut(Duration),
+    terminate: impl FnOnce(),
+) {
+    for PauseDeadline { seq, due } in requests {
+        loop {
+            let left = due.saturating_sub(now());
+            if ack.confirmed(seq) {
+                break;
+            }
+            if left == 0 {
+                terminate();
+                return;
+            }
+            // Recheck the active-time clock after a wait interrupted by sleep.
+            wait(Duration::from_nanos(left * 100));
+        }
+    }
+}
+
+fn pause_watchdog(child: &Child, ack: PauseAck) -> Result<mpsc::Sender<PauseDeadline>> {
+    let handle = child.as_handle().try_clone_to_owned()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        watch_pauses(
+            &ack,
+            rx,
+            awake_ticks,
+            thread::sleep,
+            || {
+                // SAFETY: this is a duplicate of the exact child process handle,
+                // independent of the UI, the blocked pipe and possible PID reuse.
+                let result = unsafe {
+                    windows::Win32::System::Threading::TerminateProcess(
+                        windows::Win32::Foundation::HANDLE(handle.as_raw_handle()), 1,
+                    )
+                };
+                super::log::line("share", if result.is_ok() {
+                    "native pause unconfirmed for 1 s, stopped capture helper"
+                } else {
+                    "native pause unconfirmed for 1 s, capture helper already exited or kill failed"
+                });
+            },
+        );
+    });
+    Ok(tx)
+}
+
 /// A v1 share's helper.
 pub(super) struct Helper {
     process: Process,
+    pause_watch: mpsc::Sender<PauseDeadline>,
+    pause_seq: u64,
+    pause_requested: bool,
 }
 
 impl Helper {
@@ -356,6 +423,8 @@ impl Helper {
         audio_lane: bool,
         endpoint: &NativeEndpoint,
         exclude_pid: u32,
+        initially_paused: bool,
+        pause_on_minimize: bool,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self> {
         let address = relay_address_at(active, origin, endpoint)?;
@@ -369,12 +438,19 @@ impl Helper {
                 ),
             );
         }
-        let config = serde_json::to_vec(&share_bridge::helper_config(
+        let mut config_val = share_bridge::helper_config(
             plan,
             source_json,
             exclude_pid,
             audio_lane,
-        ))?;
+        );
+        if initially_paused {
+            config_val["paused"] = json!(true);
+        }
+        config_val["pauseOnMinimize"] = json!(pause_on_minimize);
+        let (ack, id) = PauseAck::create()?;
+        config_val["pauseAck"] = json!(id);
+        let config = serde_json::to_vec(&config_val)?;
         let args = ["share-native".to_owned(), "-".to_owned()];
         let token = plan.token;
         let failed: WriteFailed = Box::new({
@@ -385,8 +461,19 @@ impl Helper {
         });
         let secrets = vec![plan.pin.clone(), plan.session.clone()];
         let (process, stdout) = Process::spawn(active, &args, &[login, config], Some(failed), secrets)?;
+        let pause_watch = pause_watchdog(&process.child, ack)?;
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(raw) = serde_json::from_str::<Value>(&line)
+                    && raw["event"] == "minimized"
+                {
+                    if let Some(minimized) = raw["minimized"].as_bool()
+                        && proxy.send_event(UserEvent::ShareMinimized { token, minimized }).is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 let Some(line) = share_bridge::parse_helper_line(&line) else {
                     continue;
                 };
@@ -399,7 +486,28 @@ impl Helper {
             }
             let _ = proxy.send_event(UserEvent::ShareHelperExit(token));
         });
-        Ok(Self { process })
+        Ok(Self { process, pause_watch, pause_seq: 0, pause_requested: false })
+    }
+
+    pub fn pause(&mut self, paused: bool) -> Result<()> {
+        if paused && self.pause_requested {
+            return Ok(());
+        }
+        self.pause_seq += 1;
+        self.pause_requested = paused;
+        let seq = self.pause_seq;
+        // Arm before queuing the write. A wedged stdin must spend the same
+        // one-second budget as a helper that never confirms.
+        let due = awake_ticks() + SECOND;
+        if paused && self.pause_watch.send(PauseDeadline { seq, due }).is_err() {
+            let _ = self.process.child.kill();
+            anyhow::bail!("Native pause watchdog ended");
+        }
+        let result = self.send(&json!({"op": "pause", "seq": seq, "paused": paused, "due": due}));
+        if result.is_err() {
+            let _ = self.process.child.kill();
+        }
+        result
     }
 
     /// Queue a command. A full queue or a closed input is an error now; a
@@ -611,6 +719,201 @@ pub(super) fn write_publication(
     });
 }
 
+/// Request body for `streaming.set_paused` on `/api/v1/request`, matching the
+/// wire protocol used by the Mac app (`src/product/streaming.rs`).
+pub(super) fn set_paused_body(
+    session: &str,
+    channel: i64,
+    track: u8,
+    generation: u64,
+    paused: bool,
+) -> Value {
+    json!({
+        "session": session,
+        "request": {
+            "area": "streaming",
+            "command": {
+                "op": "set_paused",
+                "channel": channel,
+                "track": track,
+                "generation": generation,
+                "paused": paused,
+            }
+        }
+    })
+}
+
+/// Outcome of one `streaming.set_paused` host request (N1b I4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PauseReplyOutcome {
+    /// Server accepted the command and updated live paused state.
+    Accepted,
+    /// Older server does not understand `streaming.set_paused`; stop retrying
+    /// and rely on the local B1 pause gate.
+    Unsupported,
+    /// Transient transport, busy or server error; retry with backoff.
+    Retry,
+}
+
+pub(super) fn classify_pause_reply(reply: Option<&Value>) -> PauseReplyOutcome {
+    let Some(reply) = reply else {
+        return PauseReplyOutcome::Retry;
+    };
+    if reply.get("ok") == Some(&Value::Bool(true)) {
+        return PauseReplyOutcome::Accepted;
+    }
+    match reply.get("error").and_then(Value::as_str) {
+        Some("invalid_request" | "unknown_area" | "unsupported" | "unsupported_command") => {
+            PauseReplyOutcome::Unsupported
+        }
+        _ => PauseReplyOutcome::Retry,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PauseTarget {
+    pub track: u8,
+    pub generation: u64,
+    pub paused: bool,
+}
+
+#[derive(Default)]
+struct PauseSlot {
+    desired: Option<PauseTarget>,
+    seq: u64,
+    stopped: bool,
+}
+
+const PAUSE_BACKOFFS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
+
+/// Confirmed, coalescing `streaming.set_paused` sender for one share (N1b I4).
+///
+/// Records a state as sent only after the server accepts it (`ok: true`),
+/// retries transient failures with bounded backoff while always sending the
+/// newest desired state (never sending an older state after a newer one), and
+/// stops retrying when an older server returns a clear unsupported error.
+pub(super) struct PauseWriteQueue {
+    gate: Arc<(Mutex<PauseSlot>, Condvar)>,
+}
+
+impl PauseWriteQueue {
+    pub fn spawn(active: &str, pin: String, session: String, channel: i64) -> Option<Self> {
+        let url = api_url(active)?;
+        let gate = Arc::new((Mutex::new(PauseSlot::default()), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        thread::spawn(move || {
+            run_pause_worker(
+                worker_gate,
+                &PAUSE_BACKOFFS,
+                move |target| {
+                    let body = set_paused_body(
+                        &session,
+                        channel,
+                        target.track,
+                        target.generation,
+                        target.paused,
+                    );
+                    let reply = host_request(Some(&url), &pin, &body);
+                    let outcome = classify_pause_reply(reply.as_ref());
+                    if outcome == PauseReplyOutcome::Unsupported {
+                        super::log::line(
+                            "share",
+                            "host does not support streaming.set_paused; relying on local pause gate",
+                        );
+                    }
+                    outcome
+                },
+            );
+        });
+        Some(Self { gate })
+    }
+
+    pub fn set_desired(&self, target: PauseTarget) {
+        let (lock, cvar) = &*self.gate;
+        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.desired != Some(target) {
+            slot.desired = Some(target);
+            slot.seq = slot.seq.wrapping_add(1);
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for PauseWriteQueue {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.gate;
+        let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.stopped = true;
+        cvar.notify_one();
+    }
+}
+
+fn run_pause_worker(
+    gate: Arc<(Mutex<PauseSlot>, Condvar)>,
+    backoffs: &[Duration],
+    mut send: impl FnMut(PauseTarget) -> PauseReplyOutcome,
+) {
+    let (lock, cvar) = &*gate;
+    let mut confirmed: Option<PauseTarget> = None;
+    let mut unsupported = false;
+    let mut attempt: usize = 0;
+    loop {
+        let (target, sent_seq) = {
+            let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if slot.stopped {
+                    return;
+                }
+                if !unsupported
+                    && let Some(target) = slot.desired
+                    && confirmed != Some(target)
+                {
+                    break (target, slot.seq);
+                }
+                slot = cvar.wait(slot).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        match send(target) {
+            PauseReplyOutcome::Accepted => {
+                confirmed = Some(target);
+                attempt = 0;
+            }
+            PauseReplyOutcome::Unsupported => {
+                unsupported = true;
+            }
+            PauseReplyOutcome::Retry => {
+                // The relay may already have applied this write. Even a return
+                // to the previously confirmed value now needs a fresh ACK.
+                confirmed = None;
+                let wait = backoffs
+                    .get(attempt)
+                    .or_else(|| backoffs.last())
+                    .copied()
+                    .unwrap_or(Duration::from_secs(1));
+                attempt = attempt.saturating_add(1);
+                let mut slot = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if !slot.stopped && slot.seq == sent_seq {
+                    let (next, _) = cvar
+                        .wait_timeout(slot, wait)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    slot = next;
+                }
+                if slot.seq != sent_seq {
+                    // A newer state arrived while backing off: reset backoff
+                    // and send the newest state immediately.
+                    attempt = 0;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,6 +1065,203 @@ mod tests {
         assert!((HELPER_QUEUE..=HELPER_QUEUE + 1).contains(&admitted), "{admitted}");
         assert!(started.elapsed() < Duration::from_millis(500), "admission waited");
         drop(held);
+    }
+
+    #[test]
+    fn set_paused_body_matches_server_streaming_command() {
+        let body = set_paused_body("sess-1", 42, 7, 3, true);
+        assert_eq!(body["session"], "sess-1");
+        assert_eq!(body["request"]["area"], "streaming");
+        assert_eq!(body["request"]["command"]["op"], "set_paused");
+        assert_eq!(body["request"]["command"]["channel"], 42);
+        assert_eq!(body["request"]["command"]["track"], 7);
+        assert_eq!(body["request"]["command"]["generation"], 3);
+        assert_eq!(body["request"]["command"]["paused"], true);
+        assert_eq!(classify_pause_reply(Some(&json!({"ok": true}))), PauseReplyOutcome::Accepted);
+        assert_eq!(
+            classify_pause_reply(Some(&json!({"ok": false, "error": "invalid_request"}))),
+            PauseReplyOutcome::Unsupported
+        );
+        assert_eq!(
+            classify_pause_reply(Some(&json!({"ok": false, "error": "server_busy"}))),
+            PauseReplyOutcome::Retry
+        );
+        assert_eq!(classify_pause_reply(None), PauseReplyOutcome::Retry);
+    }
+
+    #[test]
+    fn only_a_matching_timely_pause_ack_disarms_the_helper_kill() {
+        let (watch, id) = PauseAck::create().unwrap();
+        let reader = PauseAck::open(&id).unwrap();
+        let gate = share_bridge::PauseGate::default();
+        let due = awake_ticks() + SECOND;
+        let first = PauseDeadline { seq: 1, due };
+        assert!(reader.request(&gate, 1, true, due).unwrap());
+        assert!(gate.is_paused());
+        // The watchdog hasn't run and stdout hasn't been read. Even a very
+        // late watchdog must accept the timely closure from the other view.
+        watch_pauses(&watch, [first], || due + SECOND, |_| panic!(), || panic!());
+
+        // Neither the old receipt nor an unrelated later request can satisfy
+        // a missed pause. A late closure fails even if the watchdog wakes later.
+        assert!(reader.request(&gate, 2, false, 0).unwrap());
+        assert!(gate.resume(2));
+        let late = PauseDeadline { seq: 3, due: awake_ticks() - 1 };
+        assert!(reader.request(&gate, late.seq, true, late.due).is_err());
+        assert!(gate.is_paused());
+        assert!(reader.request(&gate, 4, false, 0).is_err());
+        assert!(reader.request(&gate, 5, true, awake_ticks() + SECOND).is_err());
+        let mut killed = false;
+        watch_pauses(&watch, [late], awake_ticks, |_| panic!(), || killed = true);
+        assert!(killed);
+    }
+
+    #[test]
+    fn pause_watchdog_spends_only_awake_time_and_keeps_the_first_deadline() {
+        let (watch, id) = PauseAck::create().unwrap();
+        let reader = PauseAck::open(&id).unwrap();
+        let gate = share_bridge::PauseGate::default();
+        let start = awake_ticks();
+        let first = PauseDeadline { seq: 1, due: start + SECOND };
+        let next = PauseDeadline { seq: 3, due: start + 2 * SECOND };
+        // A wall-clock wait returned after standby with only 250 ms spent
+        // awake. The reader can still confirm during the remaining 750 ms.
+        for confirm in [false, true] {
+            let mut times = [start, start + SECOND / 4, first.due].into_iter();
+            let mut waits = Vec::new();
+            let mut killed = false;
+            watch_pauses(
+                &watch,
+                if confirm { vec![first] } else { vec![first, next] },
+                || times.next().unwrap(),
+                |delay| {
+                    waits.push(delay);
+                    if confirm && waits.len() == 2 {
+                        reader.request(&gate, 1, true, first.due).unwrap();
+                    }
+                },
+                || killed = true,
+            );
+            assert_eq!(killed, !confirm);
+            assert_eq!(waits, [Duration::from_secs(1), Duration::from_millis(750)]);
+        }
+    }
+
+    #[test]
+    fn lost_ack_after_apply_requires_a_correction_in_both_directions() {
+        for initial in [false, true] {
+            let first = PauseTarget { track: 1, generation: 2, paused: initial };
+            let gate = Arc::new((Mutex::new(PauseSlot::default()), Condvar::new()));
+            let queue = PauseWriteQueue { gate: gate.clone() };
+            let (requests, next) = mpsc::channel();
+            let (reply, replies) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                run_pause_worker(gate, &[Duration::from_secs(60)], |target| {
+                    requests.send(target).unwrap();
+                    replies.recv().unwrap()
+                });
+            });
+            let applied = || next.recv_timeout(Duration::from_secs(2)).unwrap();
+            queue.set_desired(first);
+            assert_eq!(applied(), first);
+            let opposite = PauseTarget { paused: !initial, ..first };
+            queue.set_desired(opposite);
+            reply.send(PauseReplyOutcome::Accepted).unwrap();
+            assert_eq!(applied(), opposite);
+            // Change our mind after the relay applies it, before the lost reply.
+            queue.set_desired(first);
+            reply.send(PauseReplyOutcome::Retry).unwrap();
+            assert_eq!(applied(), first);
+            reply.send(PauseReplyOutcome::Accepted).unwrap();
+            drop(queue);
+            worker.join().unwrap();
+        }
+    }
+
+    /// N1b I4: failed pause writes retry with backoff and coalesce to the
+    /// newest state (never sending an old state after a newer one), while an
+    /// older server's unsupported response stops retries cleanly.
+    #[test]
+    fn pause_writer_retries_newest_state_and_stops_on_unsupported() {
+        let gate = Arc::new((Mutex::new(PauseSlot::default()), Condvar::new()));
+        let sent = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let sent_bg = Arc::clone(&sent);
+        let gate_bg = Arc::clone(&gate);
+        let gate_cb = Arc::clone(&gate);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut calls = 0usize;
+            run_pause_worker(gate_bg, &[Duration::from_millis(50)], move |target| {
+                calls += 1;
+                sent_bg.lock().unwrap().push(target.paused);
+                if calls == 1 {
+                    // Simulate a newer state arriving while the first failed write backs off.
+                    let (lock, cvar) = &*gate_cb;
+                    let mut slot = lock.lock().unwrap();
+                    slot.desired = Some(PauseTarget { paused: false, ..target });
+                    slot.seq += 1;
+                    cvar.notify_one();
+                    PauseReplyOutcome::Retry
+                } else {
+                    let _ = done_tx.send(());
+                    PauseReplyOutcome::Accepted
+                }
+            });
+        });
+        {
+            let (lock, cvar) = &*gate;
+            let mut slot = lock.lock().unwrap();
+            slot.desired = Some(PauseTarget { track: 1, generation: 2, paused: true });
+            slot.seq = 1;
+            cvar.notify_one();
+        }
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        {
+            let (lock, cvar) = &*gate;
+            lock.lock().unwrap().stopped = true;
+            cvar.notify_one();
+        }
+        worker.join().unwrap();
+        // First attempt tried true (failed), second immediately sent newer false (accepted).
+        assert_eq!(*sent.lock().unwrap(), vec![true, false]);
+
+        // Unsupported server reply stops retries after a single attempt.
+        let gate2 = Arc::new((Mutex::new(PauseSlot::default()), Condvar::new()));
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_bg = Arc::clone(&count);
+        let gate2_bg = Arc::clone(&gate2);
+        let (u_tx, u_rx) = mpsc::channel();
+        let worker2 = thread::spawn(move || {
+            run_pause_worker(gate2_bg, &[Duration::from_millis(5)], move |_| {
+                count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = u_tx.send(());
+                PauseReplyOutcome::Unsupported
+            });
+        });
+        {
+            let (lock, cvar) = &*gate2;
+            let mut slot = lock.lock().unwrap();
+            slot.desired = Some(PauseTarget { track: 1, generation: 2, paused: true });
+            slot.seq = 1;
+            cvar.notify_one();
+        }
+        u_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // A later state change must not trigger further requests to an unsupported server.
+        {
+            let (lock, cvar) = &*gate2;
+            let mut slot = lock.lock().unwrap();
+            slot.desired = Some(PauseTarget { track: 1, generation: 2, paused: false });
+            slot.seq = 2;
+            cvar.notify_one();
+        }
+        thread::sleep(Duration::from_millis(30));
+        {
+            let (lock, cvar) = &*gate2;
+            lock.lock().unwrap().stopped = true;
+            cvar.notify_one();
+        }
+        worker2.join().unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

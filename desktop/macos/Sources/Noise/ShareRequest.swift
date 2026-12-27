@@ -8,7 +8,7 @@ enum MacRequestError: LocalizedError {
         case .busy: return "Finish the current call or share first."
         case .inactive: return "This share has changed. Open Sharing again."
         case .unavailable: return "Open Noise to choose a source."
-        case .rejected: return "The server could not confirm this share."
+        case .rejected: return "The server couldn’t confirm this share."
         }
     }
 }
@@ -30,6 +30,12 @@ struct ShareRequest {
     let channel: Int64
     let track: Int
     let audioTrack: Int
+    let includeAudio: Bool
+    let shareOnPick: Bool
+
+    func initialAudio(window: Bool) -> CaptureAudioChoice {
+        window && includeAudio ? .windowApp : .off
+    }
     let session: String
     let pin: String
     let settings: CaptureSettings
@@ -50,6 +56,10 @@ struct ShareRequest {
         self.channel = Int64(channel)
         self.track = track
         self.audioTrack = audioTrack
+        guard let sound = Self.flag(p["includeAudio"] ?? true),
+              let direct = Self.flag(p["shareOnPick"] ?? false) else { throw MacRequestError.request }
+        includeAudio = sound
+        shareOnPick = direct
         self.session = session
         self.pin = pin
         preferredCodec = (p["codec"] as? String).flatMap(CaptureVideoCodec.init(rawValue:))
@@ -59,6 +69,19 @@ struct ShareRequest {
               (1...1_000_000).contains(bitrate) else { throw MacRequestError.request }
         self.settings = CaptureSettings(maxWidth: height * 16 / 9, maxHeight: height,
                                         framesPerSecond: fps, bitrateKbps: bitrate)
+    }
+
+    func change(_ payload: [String: Any], revision: Int, muted: Bool) throws -> String {
+        guard payload["startId"] as? String == startID, revision > 0,
+              Self.integer(payload["sourceRevision"]) == revision,
+              let action = payload["change"] as? String,
+              action != "mute" || Self.flag(payload["muted"]) == muted else { throw MacRequestError.inactive }
+        return action
+    }
+
+    private static func flag(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
     }
 
     private static func integer(_ value: Any?) -> Int? {
@@ -122,7 +145,13 @@ extension ShareRequest {
         configuration.timeoutIntervalForResource = min(8, timeout * 2)
         let client = URLSession(configuration: configuration)
         defer { client.invalidateAndCancel() }
-        let (bytes, response) = try await client.bytes(for: request, delegate: NoRedirect())
+        let upload = request
+        let (bytes, response) = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await client.bytes(for: upload, delegate: NoRedirect())
+        } onCancel: {
+            client.invalidateAndCancel()
+        }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw MacRequestError.rejected }
         var data = Data()
         for try await byte in bytes {

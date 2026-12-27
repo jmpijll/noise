@@ -62,20 +62,16 @@ try {
       publishMuteState:noop, reportDesktopVoice:noop, listen:c => { c.listening = true; },
       setOutput:async (id,opts) => { if (opts.remember !== false) throw Error('persistent'); rm.outputId = id; },
     });
-    localStorage.setItem('test.mode','mic');
     rm.showJoin(1); void 0;`);
-  assert.equal(await js("get('.join-output b').textContent"), 'Desk speakers');
-  await js(`get('[data-option="2"]').click(); get('.join-memory input').click(); click('forget-voice');
-    click('check-devices'); select('Output','headset');`);
+  await js(`click('check-devices'); select('Speaker','headset');`);
   assert.deepEqual(await js(`[get('.join-devices .remember input').checked,get('.join-devices > button').textContent,
     get('select[aria-label=Microphone]').value,records.length,rm.outputId]`), [false,'Use Studio mic','desk',0,'speakers']);
-  await js(`get('.join-devices > button').click(); select('Output','speakers');`);
+  await js(`get('.join-devices > button').click(); select('Speaker','speakers');`);
   assert.equal(await js("get('.join-devices > button').hidden"), true);
-  await js(`select('Output','headset'); get('.join-devices .remember input').click();
+  await js(`select('Speaker','headset'); get('.join-devices .remember input').click();
     document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape', bubbles:true}));`);
-  assert.deepEqual(await js(`[document.activeElement.dataset.action, get('.join-output b').textContent,
-    get('.join-options small').textContent, get('.join-memory .remember').textContent, localStorage.getItem('test.mode')]`),
-    ['listen-only','Studio headphones','Your mic opens: Studio mic · voice activity','Forget when I join','mic']);
+  assert.deepEqual(await js(`[document.activeElement.dataset.action, get('[data-action=check-devices]').textContent]`),
+    ['confirm-voice','Check devices · Save defaults']);
   await js(`rm.dismissJoin();`);
   assert.deepEqual(await js('[rm.preferences.inputId,rm.preferences.outputId,rm.outputId,records.length]'), ['desk','speakers','speakers',0]);
   // Neither changing an output nor testing it should affect the active route.
@@ -83,24 +79,24 @@ try {
     let sink = null;
     HTMLMediaElement.prototype.setSinkId = async id => { sink = id; };
     rm.showJoin(1); click('check-devices');`);
-  assert.deepEqual(await js(`select('Output','headset'); click('test-output'); click('test-done');
+  assert.deepEqual(await js(`select('Speaker','headset'); click('test-output'); click('test-done');
     [sink,rm.outputId,records.length]`), ['headset','speakers',0]);
   await js(`rm.dismissJoin(); delete HTMLMediaElement.prototype.setSinkId;
     rm.outputId = ''; rm.showJoin(1); click('check-devices');`);
-  assert.deepEqual(await js(`[get('select[aria-label=Output]').hidden,get('.join-devices').textContent.includes('system settings')]`), [true,true]);
+  assert.deepEqual(await js(`[get('select[aria-label=Speaker]').hidden,get('.join-devices').textContent.includes('system settings')]`), [true,true]);
   await js(`rm.dismissJoin(); HTMLMediaElement.prototype.setSinkId = originalSink;`);
   for (const [save,ok,writable] of [[false,true,true],[true,false,true],[true,true,false],[true,true,true]]) {
     await js(`rm.onVoiceChange = () => ${writable}; rm.onMicFeedback = message => rm.error = message;
-      rm.call = null; rm.outputId = 'speakers'; rm.showJoin(1); get('[data-option="2"]').click();
+      rm.call = null; rm.outputId = 'speakers'; rm.showJoin(1);
       click('check-devices');`);
-    await js(`select('Output','headset'); select('Microphone','studio');
+    await js(`select('Speaker','headset'); select('Microphone','studio');
       if (${save}) get('.join-devices .remember input').click();
       click('test-done'); click('listen-only');`);
     assert.deepEqual(await js('[rm.call.inputId,rm.outputId,rm.preferences.inputId,rm.preferences.outputId,records.length]'),
       ['studio','headset','desk','speakers',0]);
     await js(`rm.call.settled.done(${ok});`);
     assert.deepEqual(await js('[rm.preferences.inputId,rm.preferences.outputId]'), save && ok && writable ? ['studio','headset'] : ['desk','speakers']);
-    if (!writable) assert.match(await js('rm.error'),/Could not save/);
+    if (!writable) assert.match(await js('rm.error'),/Couldn’t save/);
   }
   const remote = await start('join-receiver');
   const gather = `const gathered = async pc => {
@@ -128,7 +124,7 @@ try {
   assert.match(await js("get('.join-live').textContent"),/Studio can hear you/);
   await js("rm.setMuted = () => false; click('test-mic');");
   assert.deepEqual(await js("[records.length, sendTrack.enabled, get('.mic-test-status').textContent]"),
-    [0,true,'Could not mute the call. Microphone test stopped.']);
+    [0,true,'Couldn’t mute the call. Microphone test stopped.']);
   await js(`delete rm.setMuted; click('test-mic');`);
   assert.deepEqual(await js("[records.length,sendTrack.enabled,rm.call.muted,get('.mic-test-status').dataset.state]"), [1,false,true,'error']);
   await waitFor(remote,'level().then(n => n < 0.001)');
@@ -224,7 +220,7 @@ try {
   await new Promise(resolve => setTimeout(resolve,300));
   assert.equal(await remote('level().then(n => n < 0.001)'),true);
   await js("movingTest.element.remove(); delete rm.settingsTester; delete rm.capture;");
-  await js(`pc.close(); rm.call = null; rm.preferences.inputId = 'missing'; rm.joinExplicit(1); void 0;`);
+  await js(`pc.close(); rm.call = null; localStorage.setItem('noise.voice.join.v1','mic'); localStorage.setItem('test.mode','mic'); rm.preferences.inputId = 'missing'; rm.joinExplicit(1); void 0;`);
   await waitFor(js,"!!get('.join-missing')");
   assert.equal(await js("action('confirm-voice').textContent"),'Join with Desk mic');
   await js(`list[0] = mic('default','Default - Studio mic','studio'); click('confirm-voice');`);
@@ -233,11 +229,11 @@ try {
   assert.match(await js("get('.join-route-note').textContent"),/Undeafen/);
   await js("rm.deafened = false;");
   await js(`rm.capture = c => records.push(c.inputId); click('confirm-voice');`);
-  assert.deepEqual(await js("[records.at(-1),rm.preferences.inputId,localStorage.getItem('test.mode')]"),['studio','missing','mic']);
+  assert.deepEqual(await js("[records.at(-1),rm.preferences.inputId,localStorage.getItem('noise.voice.join.v1')]"),['studio','missing','mic']);
   await js(`rm.call = null; list[0].groupId = ''; rm.joinExplicit(1); void 0;`);
   await waitFor(js,"!!get('.join-missing')");
   assert.deepEqual(await js(`select('Choose input','desk'); [!!rm.call,action('confirm-voice').disabled]`), [false,false]);
-  assert.deepEqual(await js(`click('listen-only'); [rm.call.listening,rm.preferences.inputId,localStorage.getItem('test.mode')]`),
+  assert.deepEqual(await js(`click('listen-only'); [rm.call.listening,rm.preferences.inputId,localStorage.getItem('noise.voice.join.v1')]`),
     [true,'missing','mic']);
   await js("rm.call = null; list = [mic('','','')]; rm.joinExplicit(1); void 0;");
   await waitFor(js,"!!get('.join-missing')");

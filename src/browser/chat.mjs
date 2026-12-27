@@ -7,16 +7,60 @@
 
 import { el } from './dom.mjs';
 
+// design: composer, keys. Return a single edit so both composers can use
+// the browser's undo stack. A null result leaves the key to its usual owner.
+export function formattingEdit(value, start, end, mark = '') {
+  if (mark) {
+    if (start === end) return null;
+    return { start, end, text: mark + value.slice(start, end) + mark, select: mark.length };
+  }
+  if (start !== end) return null;
+  const at = value.slice(0, start).lastIndexOf('\n') + 1;
+  const stop = value.indexOf('\n', start);
+  const line = value.slice(at, stop < 0 ? value.length : stop);
+  const emptyRest = /^ {0,3}>>>[ \t]*$/.test(line);
+  let pos = 0, lastQuote = 0;
+  for (let d = 0; d < MAX_DEPTH; d++) {
+    const m = /^ {0,3}> ?/.exec(line.slice(pos));
+    if (!m || REST_QUOTE.test(line.slice(pos))) break;
+    lastQuote = pos;
+    pos += m[0].length;
+  }
+  const item = LIST.exec(line.slice(pos));
+  if (!pos && !item && !emptyRest) return null;
+  let fenced = false;
+  if (value.includes('```')) {
+    for (const prior of value.slice(0, at).split('\n')) {
+      if (fenceLine(prior.replace(/^(?: {0,3}> ?){1,6}/, ''), fenced)) fenced = !fenced;
+    }
+    if (fenced) return null;
+  }
+  if (emptyRest) return { start: at, end: at + line.length, text: '' };
+  let prefix = line.slice(0, pos), content = line.slice(pos);
+  if (item) {
+    const task = TASK.exec(item[3]);
+    content = task ? item[3].slice(task[0].length) : item[3];
+    prefix += line.slice(pos, line.length - item[3].length).replace(/\d{1,9}/, n => String(Math.min(Number(n) + 1, 999999999)));
+    if (task) prefix += '[ ] ';
+  }
+  if (start < at + line.length - content.length) return null;
+  if (!FILLED.test(content)) return { start: at + (item ? pos : lastQuote), end: at + line.length, text: '' };
+  return { start, end, text: '\n' + prefix };
+}
+
 // ------------------------------------------------------------------ markdown
 //
-// Blocks: ``` fenced code (optional language), > quotes, - * • and 1. lists,
-// and paragraphs (newlines kept). Inline: **bold**, *italic* / _italic_,
+// Blocks: ``` fenced code, > and >>> quotes, lists and tasks, headings,
+// small text, rules, tables and paragraphs. Inline: a closed vocabulary of
+// attribute-free tags, **bold**, *italic* / _italic_,
 // __underline__, ~~strike~~, ||spoiler||, `code`, autolinked http(s) URLs
-// (bare or in <…>), @mentions of known names, :shortcodes: and \ escapes.
-// There are no masked links ([text](url)): a link always shows where it goes.
+// (bare or in <…>), named links ([text](url), always showing the real site),
+// @mentions of known names, :shortcodes: and \ escapes.
 
 const MAX_PARSE = 40000;     // characters; bodies are capped at 32 KiB by the host
 const MAX_DEPTH = 6;         // nested emphasis / quotes
+const MAX_LINK_LABEL = 256;  // UTF-16 units in a named link's label
+const MAX_LINK_PARENS = 8;   // nested parentheses inside a named link's URL
 // Lines are split on \n only (lex); every other character, U+2028, U+2029,
 // U+0085, \r, \v and \f included, is ordinary text everywhere. Structural
 // patterns therefore allow only spaces and tabs, and . matches anything.
@@ -30,7 +74,12 @@ const ONE_LINE_FENCE = /^ {0,3}```([^`]+)```[ \t]*$/;
 export function fenceLine(line, inFence) {
   return (inFence ? FENCE_CLOSE : FENCE).test(String(line));
 }
-const LIST = /^ {0,6}(?:([-*•])|(\d{1,9})[.)])[ \t]+(.*)$/s;
+const LIST = /^([ \t]{0,24})(?:[-*•]|(\d{1,9})[.)])[ \t]+(.*)$/s;
+const TASK = /^\[([ xX])\](?:[ \t]+|$)/;
+const HEADING = /^ {0,3}(#{1,3}|-#)[ \t]+(.+)$/s;
+const RULE = /^ {0,3}---[ \t]*$/;
+const REST_QUOTE = /^ {0,3}>>>(?: |$)/;
+const TABLE_ROWS = 50, TABLE_COLS = 12;
 const QUOTE = /^ {0,3}> ?(.*)$/s;
 const BAR_LINE = /^[ \t]*\|\|[ \t]*$/;
 const FILLED = /[^ \t]/;     // a line that is not blank
@@ -81,15 +130,31 @@ export function parseMarkdown(text, { names = [] } = {}) {
 // final tree through visibleText() and visibleLinks(), which skip spoilers.
 
 function lex(src) {
-  const st = { pos: 0, bars: [], lastSolid: -1 };
   const lines = [];
   for (let at = 0; ;) {
     const end = src.indexOf('\n', at);
-    lines.push({ s: src.slice(at, end < 0 ? src.length : end), at });
+    lines.push({ s: src.slice(at, end < 0 ? src.length : end), at, top: true });
     if (end < 0) break;
     at = end + 1;
   }
-  return { blocks: lexBlocks(lines, 0, st), bars: st.bars, lastSolid: st.lastSolid };
+  const read = (legacy) => {
+    const st = { pos: 0, bars: [], lastSolid: -1, legacy };
+    return { blocks: lexBlocks(lines, 0, st), bars: st.bars, lastSolid: st.lastSolid, changed: st.changed, disclosure: st.disclosure };
+  };
+  const doc = read(false);
+  // Splitting a paragraph can change the partner of a backtick on another
+  // line. Extracting a summary can remove the tag next to a spoiler bar.
+  if (doc.changed && src.includes('||') && (doc.disclosure || src.includes('`') || src.includes('>>>'))) {
+    const old = read(true);
+    // A final bare || has nothing to hide. It must not switch an entire
+    // message back to legacy paragraphs when the body is cut at that bar.
+    const protectedText = old.bars.some(b => (b.block || b.open) && b.pos < old.lastSolid);
+    if (protectedText && (old.bars.length !== doc.bars.length || old.bars.some((b, i) => {
+      const a = doc.bars[i];
+      return a.at !== b.at || a.open !== b.open || a.close !== b.close || !!a.block !== !!b.block;
+    }))) return old;
+  }
+  return doc;
 }
 
 // Every token and code block gets a position in reading order (`pos`); each
@@ -101,9 +166,66 @@ function solid(st, node) {
   return node;
 }
 
+// Only single pipes outside escapes, code and autolinks divide cells. The
+// usual lexer owns every run of two or more, even at a table's outer edge.
+function tableRow(line, cols, st) {
+  if (!line.s.includes('|') || BAR_LINE.test(line.s) || QUOTE.test(line.s)
+    || LIST.test(line.s) || HEADING.test(line.s) || ONE_LINE_FENCE.test(line.s)) return null;
+  const { pos, lastSolid } = st, bars = st.bars.length;
+  const cells = [[]];
+  for (const t of lexInline([line], st, true)) {
+    if (t.k === 'pipe') cells.push([]);
+    else cells.at(-1).push(t);
+  }
+  for (const cell of cells) {
+    if (cell[0]?.k === 'text') cell[0].v = cell[0].v.replace(/^[ \t]+/, '');
+    const tail = cell.at(-1);
+    if (tail?.k === 'text') {
+      let n = tail.v.length;
+      while (n && /[ \t]/.test(tail.v[n - 1])) n--;
+      tail.v = tail.v.slice(0, n);
+    }
+  }
+  const blank = (c) => !c.length || (c.length === 1 && c[0].k === 'text' && !c[0].v);
+  if (blank(cells[0])) cells.shift();
+  if (cells.length && blank(cells.at(-1))) cells.pop();
+  if (cells.length === cols) return cells;
+  st.pos = pos;
+  st.lastSolid = lastSolid;
+  st.bars.length = bars;
+  return null;
+}
+
+function tableColumns(s) {
+  if (!s?.includes('|')) return 0;
+  const cols = s.split('|');
+  if (!FILLED.test(cols[0])) cols.shift();
+  if (!FILLED.test(cols.at(-1))) cols.pop();
+  return cols.length >= 2 && cols.length <= TABLE_COLS && cols.every(c => /^[ \t]*:?-+:?[ \t]*$/.test(c)) ? cols.length : 0;
+}
+
+// A standalone details opener/closer can contain several blocks. Pair
+// candidates once per level, skipping fences. Inline forms still go through
+// parseTags. As with quotes, no other tag or attribute becomes a container.
+const DETAILS_OPEN = /^<details>(?:<summary>(.*)<\/summary>)?$/is;
+const SUMMARY_LINE = /^<summary>(.*)<\/summary>$/is;
+function detailLines(lines) {
+  const pairs = new Map(), stack = [];
+  let fenced = false;
+  for (let i = 0; i < lines.length; i++) {
+    const { s } = lines[i];
+    if (fenceLine(s, fenced)) { fenced = !fenced; continue; }
+    if (fenced || s[0] !== '<') continue;
+    if (DETAILS_OPEN.test(s)) stack.push(i);
+    else if (/^<\/details>$/i.test(s) && stack.length) pairs.set(stack.pop(), i);
+  }
+  return pairs;
+}
+
 // lines: [{ s: text, at: offset of s in the message }], quote markers removed.
 function lexBlocks(lines, depth, st) {
   const blocks = [];
+  const details = depth < MAX_DEPTH && !st.legacy && lines.some(l => /^<\/details>$/i.test(l.s)) ? detailLines(lines) : null;
   let para = [];
   const flushPara = () => {
     // Blank lines at the edges of a paragraph only separate it from blocks.
@@ -137,7 +259,7 @@ function lexBlocks(lines, depth, st) {
       continue;
     }
     // A block spoiler's edge: only at the top level, never in a quote or list.
-    if (depth === 0 && BAR_LINE.test(line)) {
+    if ((depth === 0 || lines[i].top) && BAR_LINE.test(line)) {
       flushPara();
       const bar = solid(st, { type: 'bar', k: 'bar', v: '||', at: lines[i].at + line.indexOf('|'), block: true });
       st.bars.push(bar);
@@ -147,8 +269,16 @@ function lexBlocks(lines, depth, st) {
     if (depth < MAX_DEPTH && QUOTE.test(line)) {
       flushPara();
       const inner = [];
-      for (; i < lines.length && QUOTE.test(lines[i].s) && !FENCE.test(lines[i].s); i++) {
+      for (; i < lines.length && QUOTE.test(lines[i].s); i++) {
         const { s, at } = lines[i];
+        const restQuote = !st.legacy && REST_QUOTE.exec(s);
+        if (restQuote) {
+          st.changed = true;
+          const n = restQuote[0].length;
+          inner.push({ s: s.slice(n), at: at + n });
+          for (i++; i < lines.length; i++) inner.push({ ...lines[i], top: depth === 0 || lines[i].top });
+          break;
+        }
         const rest = QUOTE.exec(s)[1];
         inner.push({ s: rest, at: at + s.length - rest.length });
       }
@@ -157,22 +287,86 @@ function lexBlocks(lines, depth, st) {
       if (children.length) blocks.push({ type: 'quote', children, first: children[0].first, last: children[children.length - 1].last });
       continue;
     }
+    if (!st.legacy) {
+      if (details?.has(i)) {
+        st.changed = st.disclosure = true;
+        flushPara();
+        const end = details.get(i), first = st.pos;
+        const children = [];
+        let summary = DETAILS_OPEN.exec(line)[1];
+        if (summary == null && i + 1 < end) summary = SUMMARY_LINE.exec(lines[i + 1].s)?.[1];
+        if (summary != null) {
+          if (line.length === '<details>'.length) i++;
+          const at = lines[i].at + lines[i].s.length - '</summary>'.length - summary.length;
+          const toks = lexInline([{ s: summary, at }], st);
+          if (toks.length) children.push({ type: 'para', style: 'summary', toks, first, last: toks.at(-1).pos });
+        }
+        children.push(...lexBlocks(lines.slice(i + 1, end), depth + 1, st));
+        if (children.length) blocks.push({ type: 'details', children, first, last: children.at(-1).last });
+        i = end;
+        continue;
+      }
+      const head = HEADING.exec(line);
+      if (head && FILLED.test(head[2])) {
+        st.changed = true;
+        flushPara();
+        const toks = lexInline([{ s: head[2], at: lines[i].at + line.length - head[2].length }], st);
+        blocks.push({ type: 'para', style: head[1] === '-#' ? 'small' : 'h' + head[1].length, toks, first: toks[0].pos, last: toks.at(-1).pos });
+        continue;
+      }
+      if (RULE.test(line)) {
+        st.changed = true;
+        flushPara();
+        blocks.push(solid(st, { type: 'rule' }));
+        continue;
+      }
+      const cols = line.includes('|') && tableColumns(lines[i + 1]?.s);
+      if (cols) {
+        // Test a header before flushing. An invalid table must not split
+        // a paragraph (a code span may cross the supposed header).
+        const probe = { ...st, bars: [] };
+        if (tableRow(lines[i], cols, probe)) {
+          st.changed = true;
+          flushPara();
+          const first = st.pos, rows = [tableRow(lines[i], cols, st)];
+          i++;
+          while (rows.length <= TABLE_ROWS && i + 1 < lines.length) {
+            const row = tableRow(lines[i + 1], cols, st);
+            if (!row) break;
+            rows.push(row);
+            i++;
+          }
+          blocks.push({ type: 'table', rows, first, last: st.pos - 1 });
+          continue;
+        }
+      }
+    }
     const item = LIST.exec(line);
-    if (item && FILLED.test(item[3])) {
+    if (item) st.changed = true;
+    if (item && (st.legacy ? /^ {0,6}$/.test(item[1]) : depth < MAX_DEPTH) && FILLED.test(item[3])) {
       flushPara();
       const ordered = !!item[2];
-      const list = { type: 'list', ordered, start: ordered ? Math.min(Number(item[2]), 1e9) : 1, items: [] };
+      const list = { type: 'list', ordered, start: ordered ? Number(item[2]) : 1, items: [] };
+      const indents = [item[1].length];
       while (i < lines.length) {
         const { s, at } = lines[i];
         const m = LIST.exec(s);
-        if (!m || !!m[2] !== ordered || !FILLED.test(m[3])) break;
-        list.items.push(lexInline([{ s: m[3], at: at + s.length - m[3].length }], st));
+        if (!m || !FILLED.test(m[3]) || (st.legacy && !/^ {0,6}$/.test(m[1]))) break;
+        const indent = st.legacy ? indents[0] : m[1].length;
+        while (indents.length > 1 && indent < indents.at(-1)) indents.pop();
+        if (indent < indents[0] || (indent === indents[0] && !!m[2] !== ordered)) break;
+        if (indent > indents.at(-1) && indents.length + depth < MAX_DEPTH) indents.push(indent);
+        const task = !st.legacy && TASK.exec(m[3]);
+        const text = task ? m[3].slice(task[0].length) : m[3];
+        const check = task && solid(st, { k: 'task', checked: task[1] !== ' ' });
+        const toks = lexInline([{ s: text, at: at + s.length - text.length }], st);
+        if (check) toks.unshift(check);
+        list.items.push({ toks, level: indents.length - 1, ordered: !!m[2], start: Number(m[2] || 1) });
         i++;
       }
       i--;
-      list.first = list.items[0][0].pos;
-      const lastItem = list.items[list.items.length - 1];
-      list.last = lastItem[lastItem.length - 1].pos;
+      list.first = list.items[0].toks[0].pos;
+      list.last = st.pos - 1;
       blocks.push(list);
       continue;
     }
@@ -187,7 +381,7 @@ function lexBlocks(lines, depth, st) {
 // A bar run also records where it is in the message (`at`), its line
 // (`line`, the line's offset), and whether it may open (a non-space follows)
 // or close (a non-space precedes).
-function lexInline(lines, st) {
+function lexInline(lines, st, table = false) {
   const src = lines.length === 1 ? lines[0].s : lines.map((l) => l.s).join('\n');
   const toks = [];
   let buf = '';
@@ -197,7 +391,11 @@ function lexInline(lines, st) {
     toks.push(t);
   };
   const flush = () => { if (buf) { push({ k: 'text', v: buf }); buf = ''; } };
-  const closingTicks = codeRuns(src);
+  if (src && !/[\\`<|]/.test(src)) {
+    push({ k: 'text', v: src });
+    return toks;
+  }
+  let closingTicks;
   let line = 0, lineStart = 0; // the line holding i, for bar offsets
   // The next '>', '<' and whitespace, found once and reused until passed, so
   // repeated "<http" openers without a '>' never rescan the rest.
@@ -214,12 +412,15 @@ function lexInline(lines, st) {
       let n = 1;
       while (src[i + n] === '`') n++;
       // The closing run must be exactly n long.
-      const end = closingTicks(n, i + n);
+      // Only index a paragraph with a second run. Thousands of short
+      // headings with one unmatched backtick need no maps or cursors.
+      if (!closingTicks && src.indexOf('`', i + n) >= 0) closingTicks = codeRuns(src);
+      const end = closingTicks?.(n, i + n) ?? -1;
       if (end >= 0) {
         flush();
         let code = src.slice(i + n, end);
         if (/^ .*[^ ] $/s.test(code)) code = code.slice(1, -1);
-        push({ k: 'code', v: code });
+        push({ k: 'code', v: code, raw: src.slice(i, end + n) });
         i = end + n;
         continue;
       }
@@ -260,6 +461,12 @@ function lexInline(lines, st) {
       i += n;
       continue;
     }
+    if (table && c === '|') {
+      flush();
+      push({ k: 'pipe' });
+      i++;
+      continue;
+    }
     buf += c;
     i++;
   }
@@ -275,25 +482,27 @@ function pairSpoilers(doc) {
   let next = 0;
   let block = null;     // the open block spoiler
   let line = null;      // the line of the inline openers on `stack`
-  let stack = [];
-  const unclosed = [];
-  const spoiler = (bar) => ({ g: next++, o: bar.pos, c: Infinity, bar });
+  const stack = [];
+  const spoiler = (bar) => ({ g: next++, o: bar.pos, c: Infinity });
   for (const bar of doc.bars) {
     const ops = bar.ops = [];
     if (bar.block) {
       if (block) { block.c = bar.pos; ops.push({ close: block }); block = null; }
-      else { block = spoiler(bar); ops.push({ open: block }); }
+      else if (bar.pos < doc.lastSolid) { block = spoiler(bar); ops.push({ open: block }); }
+      else ops.push({ text: '||' });
       continue;
     }
     // Inside a block spoiler every other bar is content.
     if (block) { ops.push({ text: bar.v }); continue; }
-    // Inline pairs never cross a line; openers left on one stay open.
-    if (bar.line !== line) { unclosed.push(...stack); stack = []; line = bar.line; }
+    // Pairs never cross a line. Leftover openers keep c = Infinity and
+    // conceal every later item. Only an opener with nothing left to hide
+    // stays literal, which we can already tell from lastSolid.
+    if (bar.line !== line) { stack.length = 0; line = bar.line; }
     // A run closes the newest openers it can (two bars each); what is left
     // may open one, its extra bars before it staying text.
     let left = bar.v.length;
     if (bar.close) while (left >= 2 && stack.length) { const s = stack.pop(); s.c = bar.pos; ops.push({ close: s }); left -= 2; }
-    if (bar.open && left >= 2) {
+    if (bar.open && left >= 2 && bar.pos < doc.lastSolid) {
       if (left > 2) ops.push({ text: '|'.repeat(left - 2) });
       const s = spoiler(bar);
       stack.push(s);
@@ -301,14 +510,6 @@ function pairSpoilers(doc) {
       left = 0;
     }
     if (left) ops.push({ text: '|'.repeat(left) });
-  }
-  // Fail closed: an opener never closed hides the rest of the message (its c
-  // stays Infinity). Only one with nothing but white space after it, so
-  // nothing to hide, stays text.
-  for (const s of [block, ...unclosed, ...stack]) {
-    if (!s || s.o < doc.lastSolid) continue;
-    const ops = s.bar.ops;
-    ops[ops.findIndex((op) => op.open === s)] = { text: '||' };
   }
 }
 
@@ -320,7 +521,7 @@ function pairSpoilers(doc) {
 // deeper ones stay text inside it).
 function buildTree(blocks, ctx) {
   const active = [];
-  const seq = (list, k, sd, depth) => {
+  const seq = (list, k, sd, depth, start = 0, end = list.length) => {
     const out = [];
     // Neighbouring pieces of one spoiler become one block.
     const add = (nodes) => {
@@ -330,15 +531,15 @@ function buildTree(blocks, ctx) {
         else out.push(b);
       }
     };
-    for (let i = 0; i < list.length;) {
+    for (let i = start; i < end;) {
       const s = active[k];
       if (s && s.c > list[i].last) {
         // The next spoiler covers this block whole: wrap it and the following
         // blocks it covers.
         if (sd >= MAX_DEPTH) { add(block(list[i++], active.length, sd, depth)); continue; }
-        const run = [];
-        while (i < list.length && list[i].last < s.c) run.push(list[i++]);
-        const children = seq(run, k + 1, sd + 1, depth);
+        const from = i;
+        while (i < end && list[i].last < s.c) i++;
+        const children = seq(list, k + 1, sd + 1, depth, from, i);
         if (children.length) add([{ type: 'spoiler', g: s.g, children }]);
         continue;
       }
@@ -348,6 +549,8 @@ function buildTree(blocks, ctx) {
   };
   const block = (b, k, sd, depth) => {
     if (b.type === 'code') return [{ type: 'code', lang: b.lang, text: b.text }];
+    if (b.type === 'rule') return [{ type: 'rule' }];
+    if (b.type === 'table') return [{ type: 'table', rows: b.rows.map(row => row.map(cell => inline(cell, k, sd, depth))) }];
     if (b.type === 'bar') {
       const [op] = b.ops;
       if (op.open) active.push(op.open);
@@ -356,21 +559,37 @@ function buildTree(blocks, ctx) {
       else return [{ type: 'para', children: [{ t: 'text', v: op.text }] }];
       return [];
     }
-    if (b.type === 'quote') {
+    if (b.type === 'quote' || b.type === 'details') {
       const children = seq(b.children, k, sd, depth + 1);
-      return children.length ? [{ type: 'quote', children }] : [];
+      return children.length ? [{ type: b.type, children }] : [];
     }
     if (b.type === 'list') {
-      const items = b.items.map((toks) => inline(toks, k, sd, depth)).filter((c) => c.length);
-      return items.length ? [{ type: 'list', ordered: b.ordered, start: b.start, items }] : [];
+      const lists = [], stack = [];
+      for (const { toks, level, ordered, start } of b.items) {
+        const nodes = inline(toks, k, sd, depth + level + 1);
+        if (!nodes.length) continue;
+        const n = Math.min(level, stack.length);
+        stack.length = Math.min(stack.length, n + 1);
+        if (stack[n]?.ordered !== ordered) {
+          const list = stack[n] = { type: 'list', ordered, start, items: [] };
+          if (n === 0) lists.push(list);
+          else stack[n - 1].items.at(-1).push({ t: 'list', list });
+        }
+        stack[n].items.push(nodes);
+      }
+      return lists;
     }
     const children = inline(b.toks, k, sd, depth);
-    return children.length ? [{ type: 'para', children }] : [];
+    return children.length ? [{ type: 'para', children, ...(b.style && { style: b.style }) }] : [];
   };
   // A paragraph or list item. Spoilers active at its start and not applied
   // yet close inside it, so they wrap its start; ones opening inside it and
   // closing later wrap its end.
   const inline = (toks, k, sd, depth) => {
+    if (k === active.length && toks.length === 1 && toks[0].k !== 'bar') {
+      const out = parseSegment(toks, ctx, depth);
+      return shows(out) ? out : [];
+    }
     const frames = [{ kids: [], real: true }];
     let real = sd;
     const topKids = () => frames[frames.length - 1].kids;
@@ -415,11 +634,12 @@ function buildTree(blocks, ctx) {
       const v = last.parts.join(''), at = v.length - end.length + tail;
       kids.splice(kids.length - 1, 1, ...(at ? [{ k: 'text', parts: [v.slice(0, at)] }] : []), { k: 'plain', v: v.slice(at) });
     };
-    // Spoilers carried in from earlier blocks: only those that can still
-    // render get a frame. Deeper ones are already inside a rendered
-    // spoiler, which conceals everything here, so none is rebuilt per item
-    // (a list of unclosed openers stays linear).
-    for (let j = k; j < active.length && real < MAX_DEPTH; j++) open(active[j]);
+    // A spoiler covering the entire item needs no temporary frame. Wrap
+    // the finished nodes directly, even with thousands of open items.
+    let carried = k;
+    const last = toks.at(-1)?.pos ?? -1;
+    while (carried < active.length && real < MAX_DEPTH && active[carried].c > last) { carried++; real++; }
+    for (let j = carried; j < active.length && real < MAX_DEPTH; j++) open(active[j]);
     for (const t of toks) {
       if (t.k !== 'bar') { pushKid(t); continue; }
       for (const op of t.ops) {
@@ -439,8 +659,10 @@ function buildTree(blocks, ctx) {
       }
     }
     while (frames.length > 1) close();
-    const out = parseSegment(joined(frames[0].kids), ctx, depth);
-    return shows(out) ? out : [];
+    let out = parseSegment(joined(frames[0].kids), ctx, depth);
+    if (!shows(out)) return [];
+    while (carried > k) out = [{ t: 'spoiler', g: active[--carried].g, c: out }];
+    return out;
   };
   return seq(blocks, 0, 0, 0);
 }
@@ -470,11 +692,78 @@ const DELIM_TYPE = { '*': [, 'em', 'strong'], '_': [, 'em', 'u'], '~': [, , 'del
 const MAX_STACK = 128;       // unmatched openers kept; older ones stay literal
 const URL_REST = /[^\s<>"'`]*/y;
 
+// Match tags only *inside* a spoiler frame. No tag can consume a bar,
+// manufacture an element name or supply an attribute. Unknown and unpaired
+// tags are plain atoms (including URLs and Markdown inside attributes).
+const TAGS = new Map(Object.entries({
+  b: 'strong', strong: 'strong', i: 'em', em: 'em', u: 'u', ins: 'u', s: 'del', del: 'del',
+  code: 'code', kbd: 'kbd', sub: 'sub', sup: 'sup', mark: 'mark', small: 'small',
+  details: 'details', summary: 'summary',
+}));
+const tagDepth = new WeakMap();
+function parseTags(kids, ctx, depth) {
+  const parts = [], stack = [];
+  for (const t of kids) {
+    if (t.k !== 'text' || !t.v.includes('<')) { parts.push(t); continue; }
+    let at = 0;
+    for (const m of t.v.matchAll(/<\/?[A-Za-z][^<>\n]*>/g)) {
+      if (m.index > at) parts.push({ k: 'text', v: t.v.slice(at, m.index) });
+      at = m.index + m[0].length;
+      const part = { k: 'plain', v: m[0] };
+      const name = m[0].slice(1, -1).toLowerCase();
+      if (name === 'br' || name === 'hr') part.single = name;
+      else if (TAGS.has(name)) {
+        part.tag = name;
+        stack.push(part);
+      } else if (name[0] === '/' && stack.at(-1)?.tag === name.slice(1)) {
+        stack.pop().end = parts.length;
+      }
+      parts.push(part);
+    }
+    if (at < t.v.length) parts.push({ k: 'text', v: t.v.slice(at) });
+  }
+  const group = (a, z, d, parent) => {
+    const out = [];
+    for (let i = a; i < z; i++) {
+      const p = parts[i];
+      if (p.single) { out.push({ t: p.single, v: '\n' }); continue; }
+      if (!p.end || d >= MAX_DEPTH || (p.tag === 'summary' && (parent !== 'details' || showsText(out)))) {
+        out.push(p);
+        continue;
+      }
+      const t = TAGS.get(p.tag);
+      if (t === 'code') {
+        // Even literal HTML code may contain a concealed spoiler. Retain the
+        // node itself in place, never serialize its payload into a string.
+        const c = mergeText(parts.slice(i + 1, p.end).map(x => x.t === 'spoiler' ? x : {
+          t: 'text', v: x.k === 'esc' ? '\\' + x.v : x.k === 'link' ? '<' + x.v + '>' : x.raw ?? x.v,
+        }));
+        out.push(c.some(x => x.t === 'spoiler') ? { t: 'code', c } : { k: 'code', v: c[0]?.v ?? '' });
+      } else {
+        const c = parseSegment(group(i + 1, p.end, d + 1, t), ctx, d + 1);
+        const node = { t, c };
+        let level = 1;
+        for (const child of c) level = Math.max(level, 1 + (tagDepth.get(child) ?? 0));
+        tagDepth.set(node, level);
+        out.push(node);
+      }
+      i = p.end;
+    }
+    return out;
+  };
+  const showsText = (parts) => parts.some(p => p.k !== 'text' || /\S/.test(p.v));
+  return group(0, parts.length, depth, '');
+}
+
 // One spoiler piece (or the visible part of a paragraph): lexer tokens and
 // finished spoiler nodes in, inline nodes out. Text runs are scanned for
 // links, mentions, emoji and emphasis; code, autolinks, escapes, plain text
 // and spoilers are atoms.
 function parseSegment(kids, ctx, depth) {
+  if (!kids.length) return [];
+  if (kids.length === 1 && kids[0].t === 'spoiler') return kids;
+  if (kids.length === 1 && kids[0].k === 'text' && !/[<@:*_~]/.test(kids[0].v)) return [{ t: 'text', v: kids[0].v }];
+  if (kids.some(t => t.k === 'text' && t.v.includes('<'))) kids = parseTags(kids, ctx, depth);
   const out = [];
   const emphasis = delimiterStack(out, MAX_DEPTH - depth);
   const pieces = [];
@@ -513,13 +802,14 @@ function parseSegment(kids, ctx, depth) {
         rest = piece.slice(run);
         before = piece[run - 1] ?? before;
       }
-      carry = scanText(rest, out, emphasis, ctx, before, edge(pieces[p + 1], false), escNext);
+      carry = scanText(rest, out, emphasis, ctx, before, edge(pieces[p + 1], false), escNext, depth, false);
       continue;
     }
     if (piece.k === 'esc') { out.push({ t: 'text', v: piece.v }); continue; }
     carry = false;
     if (piece.k === 'plain') out.push({ t: 'text', v: piece.v });
     else if (piece.k === 'code') out.push({ t: 'code', v: piece.v });
+    else if (piece.k === 'task') out.push({ t: 'task', checked: piece.checked });
     else if (piece.k === 'link') out.push({ t: 'link', href: piece.href, v: piece.v });
     else out.push(piece);
   }
@@ -529,7 +819,7 @@ function parseSegment(kids, ctx, depth) {
 // `escNext`: an escape follows src directly, so a URL running to its end
 // goes on past what src holds. Returns true when such a URL was rejected
 // there, so the caller carries it on past the escape.
-function scanText(src, out, emphasis, ctx, beforeEdge, afterEdge, escNext) {
+function scanText(src, out, emphasis, ctx, beforeEdge, afterEdge, escNext, depth = 0, inLink = false) {
   let carry = false;
   let buf = '';
   const flush = () => { if (buf) { out.push({ t: 'text', v: buf }); buf = ''; } };
@@ -541,7 +831,16 @@ function scanText(src, out, emphasis, ctx, beforeEdge, afterEdge, escNext) {
   let i = 0;
   while (i < src.length) {
     const c = src[i];
-    if ((c === 'h' || c === 'H') && i >= deadUrl && !WORD.test(prev(i))) {
+    if (!inLink && c === '[') {
+      const hit = parseNamedLink(src, i, depth);
+      if (hit) {
+        flush();
+        out.push(hit.node);
+        i = hit.end;
+        continue;
+      }
+    }
+    if (!inLink && (c === 'h' || c === 'H') && i >= deadUrl && !WORD.test(prev(i))) {
       URL_BODY.lastIndex = i;
       const m = URL_BODY.exec(src);
       if (m) {
@@ -637,7 +936,6 @@ function closerIn(url, active) {
 function delimiterStack(out, limit) {
   const stack = [];
   const bottom = { '*': 0, '_': 0, '~': 0 };
-  const depthOf = new WeakMap();
   const feed = (ch, run, open, close) => {
     const min = ch === '~' ? 2 : 1;
     let left = run.length;
@@ -648,11 +946,11 @@ function delimiterStack(out, limit) {
         if (o.ch !== ch) continue;
         const use = min === 2 || (left >= 2 && o.left >= 2) ? 2 : 1;
         let d = 1;
-        for (let j = o.idx + 1; j < out.length; j++) d = Math.max(d, 1 + (depthOf.get(out[j]) ?? 0));
+        for (let j = o.idx + 1; j < out.length; j++) d = Math.max(d, 1 + (tagDepth.get(out[j]) ?? 0));
         // Too deep: this opener (and any below it) can only get deeper.
         if (d > limit) { bottom[ch] = k + 1; blocked = true; break; }
         const node = { t: DELIM_TYPE[ch][use], c: mergeText(out.splice(o.idx + 1)) };
-        depthOf.set(node, d);
+        tagDepth.set(node, d);
         o.left -= use;
         left -= use;
         o.node.v = o.node.v.slice(use);
@@ -740,8 +1038,8 @@ function trimUrl(raw) {
   return raw.slice(0, end);
 }
 
-/** An http(s) URL as a string safe for href, or null. */
-export function safeHref(raw) {
+/** Parse a safe http(s) URL into its normalized href and safe ASCII host. */
+function parseSafeUrl(raw) {
   if (typeof raw !== 'string' || raw.length > MAX_URL || /[\u0000- \u007f]/.test(raw)) return null;
   let url;
   try { url = new URL(raw); } catch { return null; }
@@ -751,7 +1049,211 @@ export function safeHref(raw) {
   // One digit can only encode a C1 control or an incomplete sequence.
   // Keep the text (and any following mention) visible as the host does.
   if (/(?:^|\.)xn--[^.]{0,1}(?:\.|$)/i.test(url.hostname)) return null;
-  return url.href;
+  if (!url.host) return null;
+  return { href: url.href, host: url.host };
+}
+
+/** An http(s) URL as a string safe for href, or null. */
+export function safeHref(raw) {
+  return parseSafeUrl(raw)?.href ?? null;
+}
+
+// design: truth, message (W244). Security checks for named links ([name](url)):
+// no control or bidi formatting chars, no empty or invisible-only names, and
+// no name that looks like another site or URL. Must match src/mentions.rs.
+function isForbiddenLabelChar(cp) {
+  return cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)
+    || cp === 0x061c || cp === 0x200e || cp === 0x200f
+    || (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+}
+function isInvisibleFormatChar(cp) {
+  return cp === 0x00ad || cp === 0x034f || cp === 0x115f || cp === 0x1160
+    || cp === 0x17b4 || cp === 0x17b5 || cp === 0x180e
+    || (cp >= 0x200b && cp <= 0x200d) || (cp >= 0x2060 && cp <= 0x2064)
+    || (cp >= 0x206a && cp <= 0x206f) || cp === 0x2800 || cp === 0x3164
+    || (cp >= 0xfe00 && cp <= 0xfe0f) || cp === 0xfeff || cp === 0xffa0
+    || (cp >= 0xe0000 && cp <= 0xe007f) || (cp >= 0xe0100 && cp <= 0xe01ef);
+}
+function hasVisibleLabelText(s) {
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (!/\s/.test(ch) && !isInvisibleFormatChar(cp)) return true;
+  }
+  return false;
+}
+const STYLED = [[0x1d400, 0x1d6a3, 26], [0x1d7ce, 0x1d7ff, 10], [0xff10, 0xff19, 10], [0xff21, 0xff3a, 26], [0xff41, 0xff5a, 26],
+  [0x24b6, 0x24e9, 26], [0x1f130, 0x1f149, 26], [0x1f150, 0x1f169, 26], [0x1f170, 0x1f189, 26]];
+function normAddrChar(ch) {
+  switch (ch) {
+    case '\u2024': case '\u3002': case '\uff0e': case '\uff61': return '.';
+    case '\u2044': case '\u2215': case '\uff0f': return '/';
+    case '\uff1a': return ':';
+    case '\uff20': return '@';
+    default: {
+      if (ch >= 'A' && ch <= 'Z') return ch.toLowerCase();
+      // Styled letters and digits that read as plain ones.
+      const cp = ch.codePointAt(0);
+      for (const [from, to, size] of STYLED) if (cp >= from && cp <= to)
+        return size === 10 ? String((cp - from) % 10) : String.fromCharCode(97 + (cp - from) % 26);
+      return ch;
+    }
+  }
+}
+const isBmpWord = (ch) => ch.length === 1 && WORD.test(ch);
+const isAsciiDigit = (ch) => ch >= '0' && ch <= '9';
+const isHostWord = (ch) => isBmpWord(ch) && ch !== '_';
+const ADDR_SCHEMES = ['http:', 'https:', 'mailto:', 'javascript:', 'data:', 'file:', 'ftp:', 'tel:', 'blob:', 'vbscript:'];
+const isAddrPunct = (ch) => ch === '.' || ch === '-' || ch === '/' || ch === '@' || ch === '?' || ch === '#' || ch === '[' || ch === ']';
+const isTrimPunct = (ch) => ch === '.' || ch === ':' || ch === '/' || ch === '?' || ch === '#' || ch === '-';
+
+function looksLikeOtherAddress(label, targetHost) {
+  const chars = [];
+  for (const ch of label) {
+    const cp = ch.codePointAt(0);
+    if (isInvisibleFormatChar(cp)) continue;
+    chars.push(normAddrChar(ch));
+  }
+  const s = chars.join('');
+  if (s.includes('://')) return true;
+  for (let k = 0; k + 2 < chars.length; k++) {
+    if (chars[k] === '/' && chars[k + 1] === '/' && !/\s/.test(chars[k + 2]) && chars[k + 2] !== '/') return true;
+  }
+  for (let k = 0; k < chars.length; k++) {
+    if (k > 0 && isBmpWord(chars[k - 1])) continue;
+    for (const scheme of ADDR_SCHEMES) {
+      if (chars.length - k >= scheme.length) {
+        let match = true;
+        for (let m = 0; m < scheme.length; m++) if (chars[k + m] !== scheme[m]) { match = false; break; }
+        if (match) return true;
+      }
+    }
+  }
+  // Split into address-like runs. A ':' stays inside a run only for '::' or
+  // ':digit', so "see:paypal.com" checks "paypal.com" on its own.
+  let i = 0;
+  while (i < chars.length) {
+    const inRun = (idx) => {
+      const ch = chars[idx];
+      if (isBmpWord(ch) || isAddrPunct(ch)) return true;
+      if (ch === ':') {
+        const next = chars[idx + 1];
+        return next === ':' || (next !== undefined && isAsciiDigit(next));
+      }
+      return false;
+    };
+    while (i < chars.length && !inRun(i)) i++;
+    const start = i;
+    while (i < chars.length && inRun(i)) i++;
+    if (chars.slice(start, i).join('').includes('::')) return true;
+    let a = start, z = i;
+    while (a < z && isTrimPunct(chars[a])) a++;
+    while (z > a && isTrimPunct(chars[z - 1])) z--;
+    if (a >= z) continue;
+    const run = chars.slice(a, z);
+    const at = run.lastIndexOf('@');
+    if (at >= 0) {
+      const afterAt = run.slice(at + 1);
+      const dot = afterAt.indexOf('.');
+      if (dot > 0 && dot + 1 < afterAt.length) return true;
+    }
+    const sep = run.findIndex((ch) => ch === '/' || ch === '?' || ch === '#');
+    const hasPath = sep >= 0;
+    let auth = hasPath ? run.slice(0, sep) : run;
+    if (!auth.length) continue;
+    if (auth[0] === '[' && auth[auth.length - 1] === ']') {
+      if (auth.includes(':')) return true;
+      auth = auth.slice(1, -1);
+    }
+    if (!auth.length) continue;
+    const authStr = auth.join('');
+    const colon = auth.indexOf(':');
+    let hostPart = auth, hasPort = false;
+    if (colon >= 0) {
+      const port = auth.slice(colon + 1);
+      if (port.length >= 1 && port.length <= 5 && port.every(isAsciiDigit)) {
+        hostPart = auth.slice(0, colon);
+        hasPort = true;
+      } else {
+        continue;
+      }
+    }
+    const hostStr = hostPart.join('');
+    if (hostStr === 'localhost' && (hasPort || hasPath)) {
+      if (hasPath || authStr !== targetHost) return true;
+      continue;
+    }
+    const parts = hostStr.split('.');
+    if (parts.length === 4 && parts.every((p) => p.length >= 1 && p.length <= 3 && [...p].every(isAsciiDigit) && Number(p) <= 255)) {
+      if (hasPath || authStr !== targetHost) return true;
+      continue;
+    }
+    if (parts.length >= 2) {
+      const validLabels = parts.every((p) => {
+        if (!p.length) return false;
+        const pc = [...p];
+        return isHostWord(pc[0]) && isHostWord(pc[pc.length - 1]) && pc.every((ch) => isHostWord(ch) || ch === '-');
+      });
+      if (validLabels) {
+        const tld = [...parts[parts.length - 1]];
+        const isPunyTld = parts[parts.length - 1].startsWith('xn--') && tld.length >= 6
+          && tld.every((ch) => (ch >= 'a' && ch <= 'z') || isAsciiDigit(ch) || ch === '-');
+        const isWordTld = tld.length >= 2 && tld.length <= 24
+          && tld.every((ch) => isHostWord(ch) && !isAsciiDigit(ch));
+        if ((isPunyTld || isWordTld) && (hasPath || authStr !== targetHost)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function parseNamedLink(src, start, depth) {
+  const labelStop = Math.min(src.length, start + 1 + MAX_LINK_LABEL);
+  let close = -1;
+  for (let k = start + 1; k < labelStop; k++) {
+    const ch = src[k];
+    if (ch === '[') return null;
+    if (ch === ']') { close = k; break; }
+    if (ch === '\n' || isForbiddenLabelChar(src.codePointAt(k))) return null;
+  }
+  if (close <= start + 1 || src[close + 1] !== '(') return null;
+  const urlStart = close + 2;
+  URL_START.lastIndex = urlStart;
+  if (!URL_START.test(src)) return null;
+  let j = urlStart, paren = 0, endParen = -1;
+  const urlStop = Math.min(src.length, urlStart + MAX_URL + 1);
+  while (j < urlStop) {
+    const ch = src[j];
+    if (ch === ')') {
+      if (paren === 0) { endParen = j; break; }
+      paren--;
+      j++;
+      continue;
+    }
+    if (ch === '(') {
+      if (++paren > MAX_LINK_PARENS) return null;
+      j++;
+      continue;
+    }
+    if (ch === '|' || /[\s<>"'`]/.test(ch)) return null;
+    j++;
+  }
+  if (endParen <= urlStart) return null;
+  const target = parseSafeUrl(src.slice(urlStart, endParen));
+  if (!target) return null;
+  const normLabel = src.slice(start + 1, close).trim().replace(/\s+/g, ' ');
+  if (!normLabel || !hasVisibleLabelText(normLabel) || looksLikeOtherAddress(normLabel, target.host)) return null;
+  const innerOut = [];
+  const innerLimit = Math.max(0, MAX_DEPTH - depth - 1);
+  const innerEmphasis = delimiterStack(innerOut, innerLimit);
+  scanText(normLabel, innerOut, innerEmphasis, { names: [] }, ' ', ' ', false, depth + 1, true);
+  const children = mergeText(innerOut);
+  const plain = inlineText(children);
+  if (!plain || !hasVisibleLabelText(plain) || looksLikeOtherAddress(plain, target.host)) return null;
+  const node = { t: 'link', named: true, href: target.href, host: target.host, v: plain, c: children };
+  let level = 1;
+  for (const child of children) level = Math.max(level, 1 + (tagDepth.get(child) ?? 0));
+  tagDepth.set(node, level);
+  return { node, end: endParen + 1 };
 }
 
 // ------------------------------------------------------------- visible view
@@ -765,24 +1267,28 @@ export function safeHref(raw) {
 const CONCEALED = '▒'.repeat(5);
 
 function inlineText(nodes) {
-  return nodes.map((n) => n.t === 'spoiler' ? CONCEALED : n.c ? inlineText(n.c) : n.v ?? '').join('');
+  return nodes.map((n) => n.t === 'spoiler' ? CONCEALED : n.t === 'list' ? '\n' + visibleText([n.list])
+    : n.t === 'link' && n.named ? (n.c ? inlineText(n.c) : n.v) + ' (' + n.href + ')'
+    : n.c ? inlineText(n.c) + (n.t === 'summary' ? '\n' : '') : n.v ?? '').join('');
 }
 
 /** Flat text of parsed blocks with every spoiler replaced by a placeholder. */
 export function visibleText(blocks) {
-  return blocks.map((b) => b.type === 'para' ? inlineText(b.children)
+  return blocks.filter(b => b.type !== 'rule').map((b) => b.type === 'para' ? inlineText(b.children)
     : b.type === 'spoiler' ? CONCEALED
     : b.type === 'code' ? b.text
-    : b.type === 'quote' ? visibleText(b.children)
+    : b.type === 'quote' || b.type === 'details' ? visibleText(b.children)
+    : b.type === 'table' ? b.rows.map(row => row.map(inlineText).join('\t')).join('\n')
     : b.items.map(inlineText).join('\n')).join('\n');
 }
 
 /** True when the parsed blocks hold a spoiler anywhere. */
 export function hasSpoiler(blocks) {
-  const inline = (nodes) => nodes.some((n) => n.t === 'spoiler' || (n.c && inline(n.c)));
+  const inline = (nodes) => nodes.some((n) => n.t === 'spoiler' || (n.c && inline(n.c)) || (n.list && hasSpoiler([n.list])));
   return blocks.some((b) => b.type === 'spoiler'
     || (b.type === 'para' && inline(b.children))
-    || (b.type === 'quote' && hasSpoiler(b.children))
+    || ((b.type === 'quote' || b.type === 'details') && hasSpoiler(b.children))
+    || (b.type === 'table' && b.rows.some(row => row.some(inline)))
     || (b.type === 'list' && b.items.some(inline)));
 }
 
@@ -792,12 +1298,14 @@ export function visibleLinks(blocks) {
   const inline = (nodes) => {
     for (const n of nodes) {
       if (n.t === 'link') found.push(n.href);
+      else if (n.list) found.push(...visibleLinks([n.list]));
       else if (n.c && n.t !== 'spoiler') inline(n.c);
     }
   };
   for (const b of blocks) {
     if (b.type === 'para') inline(b.children);
-    else if (b.type === 'quote') found.push(...visibleLinks(b.children));
+    else if (b.type === 'quote' || b.type === 'details') found.push(...visibleLinks(b.children));
+    else if (b.type === 'table') for (const row of b.rows) row.forEach(inline);
     else if (b.type === 'list') b.items.forEach(inline);
   }
   return found;
@@ -806,17 +1314,97 @@ export function visibleLinks(blocks) {
 /**
  * One line of at most `max` characters for reply quotes and snippets: the
  * visible text, whitespace collapsed, cut at a word boundary with an ellipsis
- * when too long.
+ * when too long. A truncated named link always keeps its real site.
  */
+function cutWord(text, room) {
+  if (room <= 0) return '';
+  if (text.length <= room) return text;
+  const space = text.lastIndexOf(' ', room);
+  let cut = space > 0 ? text.slice(0, space) : text.slice(0, room);
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1); // half an emoji
+  return cut.trimEnd();
+}
+function collectExcerptParts(blocks, parts) {
+  const pushText = (s) => { if (s) parts.push({ text: s }); };
+  const walkInline = (nodes) => {
+    for (const n of nodes) {
+      if (n.t === 'spoiler') pushText(CONCEALED);
+      else if (n.t === 'list') { pushText('\n'); collectExcerptParts([n.list], parts); }
+      else if (n.t === 'link' && n.named) {
+        parts.push({ named: true, label: (n.c ? inlineText(n.c) : n.v).replace(/\s+/g, ' ').trim(), href: n.href, host: n.host });
+      } else if (n.c) {
+        walkInline(n.c);
+        if (n.t === 'summary') pushText('\n');
+      } else if (n.v) pushText(n.v);
+    }
+  };
+  let first = true;
+  for (const b of blocks) {
+    if (b.type === 'rule') continue;
+    if (!first) pushText('\n');
+    first = false;
+    if (b.type === 'para') walkInline(b.children);
+    else if (b.type === 'spoiler') pushText(CONCEALED);
+    else if (b.type === 'code') pushText(b.text);
+    else if (b.type === 'quote' || b.type === 'details') collectExcerptParts(b.children, parts);
+    else if (b.type === 'table') {
+      b.rows.forEach((row, r) => {
+        if (r) pushText('\n');
+        row.forEach((cell, c) => { if (c) pushText('\t'); walkInline(cell); });
+      });
+    } else if (b.type === 'list') {
+      b.items.forEach((item, idx) => { if (idx) pushText('\n'); walkInline(item); });
+    }
+  }
+}
 export function excerpt(blocks, max = 80) {
   const text = visibleText(blocks).replace(/\s+/g, ' ').trim();
   const limit = Math.max(1, Math.floor(max) || 80);
   if (text.length <= limit) return text;
+  const parts = [];
+  collectExcerptParts(blocks, parts);
+  if (parts.some((p) => p.named)) {
+    let out = '', pendingSpace = false;
+    const namedSpans = [];
+    for (const p of parts) {
+      if (p.named) {
+        if (pendingSpace && out) out += ' ';
+        pendingSpace = false;
+        const start = out.length;
+        out += p.label + ' (' + p.href + ')';
+        namedSpans.push({ start, end: out.length, label: p.label, host: p.host });
+      } else {
+        const leading = /^\s/.test(p.text);
+        const trailing = /\s$/.test(p.text);
+        const mid = p.text.replace(/\s+/g, ' ').trim();
+        if (!mid) { if (out) pendingSpace = true; continue; }
+        if ((pendingSpace || leading) && out) out += ' ';
+        out += mid;
+        pendingSpace = trailing;
+      }
+    }
+    const cut = limit - 1;
+    // Cutting at a word must not leave a label without its site either.
+    const at = cutWord(out, cut).length;
+    const whole = namedSpans.find((s) => s.start < at && at < s.end && s.end <= cut);
+    if (whole) return out.slice(0, whole.end) + '…';
+    const hit = namedSpans.find((s) => s.start < cut && cut < s.end);
+    if (hit) {
+      const prefix = out.slice(0, hit.start);
+      const suffix = ' (' + hit.host + ')';
+      const labelRoom = limit - hit.start - suffix.length - 1;
+      if (labelRoom >= 1) {
+        const trimmed = cutWord(hit.label, labelRoom);
+        if (trimmed) return prefix + trimmed + '…' + suffix;
+      }
+      if (hit.start + hit.host.length <= limit) return prefix + hit.host;
+      if (hit.start > 0) return prefix.trimEnd() + '…';
+      // The end of a site name says whose it is.
+      return '…' + hit.host.slice(1 - limit);
+    }
+  }
   const room = limit - 1; // for the ellipsis
-  const space = text.lastIndexOf(' ', room);
-  let cut = space > 0 ? text.slice(0, space) : text.slice(0, room);
-  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1); // half an emoji
-  return cut.trimEnd() + '…';
+  return cutWord(text, room) + '…';
 }
 
 /** True when an @mention of `name` appears outside code and outside any
@@ -826,10 +1414,12 @@ export function mentions(blocks, name, revealed = null) {
   const want = name.toLowerCase();
   const open = (g) => !!revealed?.has(g);
   const inline = (nodes) => nodes.some((n) => (n.t === 'mention' && n.name.toLowerCase() === want)
+    || (n.list && mentions([n.list], name, revealed))
     || (n.c && (n.t !== 'spoiler' || open(n.g)) && inline(n.c)));
   return blocks.some((b) => b.type === 'para' ? inline(b.children)
-    : b.type === 'quote' ? mentions(b.children, name, revealed)
+    : b.type === 'quote' || b.type === 'details' ? mentions(b.children, name, revealed)
     : b.type === 'spoiler' ? open(b.g) && mentions(b.children, name, revealed)
+    : b.type === 'table' ? b.rows.some(row => row.some(inline))
     : b.type === 'list' ? b.items.some(inline) : false);
 }
 
@@ -912,9 +1502,32 @@ export function renderBlocks(blocks, ctx = {}) {
 
 function renderBlock(b, ctx) {
   if (b.type === 'para') {
-    const p = el('p', 'post-text');
+    // design: message, type. The heading belongs to a message, never to
+    // the page outline. A div also permits details and rules in the text.
+    const p = el('div', b.style ? 'post-text md-' + b.style : 'post-text');
     renderInline(p, b.children, ctx);
     return p;
+  }
+  if (b.type === 'rule') return el('hr', 'md-rule');
+  if (b.type === 'table') {
+    const scroll = el('div', 'md-table');
+    scroll.tabIndex = 0;
+    scroll.setAttribute('role', 'region');
+    scroll.setAttribute('aria-label', 'Message table');
+    const table = el('table'), head = el('thead'), body = el('tbody');
+    for (const [i, row] of b.rows.entries()) {
+      const tr = el('tr');
+      for (const cell of row) {
+        const td = el(i ? 'td' : 'th');
+        if (!i) td.scope = 'col';
+        renderInline(td, cell, ctx);
+        tr.append(td);
+      }
+      (i ? body : head).append(tr);
+    }
+    table.append(head, body);
+    scroll.append(table);
+    return scroll;
   }
   if (b.type === 'spoiler') {
     const s = el('div', 'spoiler spoiler-block');
@@ -926,11 +1539,19 @@ function renderBlock(b, ctx) {
     q.append(renderBlocks(b.children, ctx));
     return q;
   }
+  if (b.type === 'details') {
+    const details = el('details', 'md-details post-text');
+    const title = b.children[0]?.style === 'summary' ? b.children[0] : null;
+    const summary = el('summary', '', title ? '' : 'Details');
+    if (title) renderInline(summary, title.children, ctx);
+    details.append(summary, renderBlocks(title ? b.children.slice(1) : b.children, ctx));
+    return details;
+  }
   if (b.type === 'list') {
     const list = el(b.ordered ? 'ol' : 'ul', 'md-list');
     if (b.ordered && b.start !== 1) list.start = b.start;
     for (const item of b.items) {
-      const li = el('li');
+      const li = el('li', item[0]?.t === 'task' ? 'md-task' : '');
       renderInline(li, item, ctx);
       list.append(li);
     }
@@ -978,7 +1599,9 @@ const MASK = '▒';
 const mask = (n) => MASK.repeat(Math.max(3, Math.min(60, n)));
 function inlineLength(nodes) {
   let n = 0;
-  for (const x of nodes) n += x.c ? inlineLength(x.c) : (x.v ?? '').length;
+  for (const x of nodes) n += x.list ? x.list.items.reduce((sum, item) => sum + inlineLength(item), 0)
+    : x.t === 'link' && x.named ? (x.c ? inlineLength(x.c) : x.v.length) + 1 + x.host.length
+    : x.c ? inlineLength(x.c) : (x.v ?? '').length;
   return n;
 }
 // One placeholder line per line of text hidden, at most eight.
@@ -987,6 +1610,8 @@ function blockMask(blocks) {
   const walk = (list) => {
     for (const b of list) {
       if (b.type === 'para') lines.push(inlineLength(b.children));
+      else if (b.type === 'rule') lines.push(3);
+      else if (b.type === 'table') for (const row of b.rows) lines.push(row.reduce((n, cell) => n + inlineLength(cell), 0));
       else if (b.type === 'list') for (const item of b.items) lines.push(inlineLength(item));
       else if (b.type === 'code') for (const l of b.text.split('\n')) lines.push(l.length);
       else walk(b.children);
@@ -1057,9 +1682,32 @@ function renderInline(parent, nodes, ctx) {
   for (const n of nodes) {
     switch (n.t) {
       case 'text': parent.append(document.createTextNode(n.v)); break;
-      case 'code': parent.append(el('code', 'md-code', n.v)); break;
+      case 'code': {
+        const code = el('code', 'md-code', n.v);
+        if (n.c) renderInline(code, n.c, ctx);
+        parent.append(code);
+        break;
+      }
+      case 'list': parent.append(renderBlock(n.list, ctx)); break;
+      case 'task': {
+        const box = el('span', 'md-check', n.checked ? '☑' : '☐');
+        box.setAttribute('role', 'img');
+        box.setAttribute('aria-label', n.checked ? 'Completed' : 'Incomplete');
+        parent.append(box);
+        break;
+      }
+      case 'br': parent.append(el('br')); break;
+      case 'hr': parent.append(el('hr', 'md-rule')); break;
+      case 'details': {
+        const details = el('details', 'md-details');
+        if (!n.c.some(x => x.t === 'summary')) details.append(el('summary', '', 'Details'));
+        renderInline(details, n.c, ctx);
+        parent.append(details);
+        break;
+      }
+      case 'kbd': case 'sub': case 'sup': case 'small': case 'mark': case 'summary':
       case 'strong': case 'em': case 'del': case 'u': {
-        const tag = { strong: 'strong', em: 'em', del: 's', u: 'u' }[n.t];
+        const tag = n.t === 'del' ? 's' : n.t;
         const span = el(tag);
         renderInline(span, n.c, ctx);
         parent.append(span);
@@ -1074,10 +1722,18 @@ function renderInline(parent, nodes, ctx) {
       case 'link': {
         const href = safeHref(n.href);
         if (!href) { parent.append(document.createTextNode(n.v)); break; }
-        const a = el('a', 'chat-link', n.v);
+        const a = el('a', n.named ? 'chat-link is-named' : 'chat-link');
         a.href = href;
         a.target = '_blank';
         a.rel = 'noopener noreferrer nofollow';
+        if (n.named) {
+          const label = el('span', 'chat-link-label');
+          if (n.c) renderInline(label, n.c, ctx);
+          else label.textContent = n.v;
+          a.append(label, document.createTextNode(' '), el('span', 'chat-link-host', n.host));
+        } else {
+          a.textContent = n.v;
+        }
         parent.append(a);
         break;
       }

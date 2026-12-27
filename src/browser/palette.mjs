@@ -30,6 +30,7 @@
 //           keywords?: '', suggest?: true, run() }
 import { icon } from './icons.mjs';
 import * as Keys from './shortcuts.mjs';
+import { isMacApp, isMacBrowser } from './mac-settings.mjs';
 import { el, kbd, hintTitle } from './dom.mjs';
 
 // ------------------------------------------------------------ matching
@@ -655,10 +656,10 @@ export class Palette {
       case 'person': return 'message ' + item.name;
       case 'voice': {
         if (item.room?.here) return 'open ' + item.name + ' call';
-        if (ctx.call) return 'show ' + item.name + ' · you stay in ' + ctx.call.name;
-        const mode = ctx.joinChoice?.(item.id) ?? ctx.joinMode;
-        const saved = mode === 'listen' ? 'Listen only' : mode === 'mic' ? 'Join with mic' : '';
-        return 'choose how to join ' + item.name + (saved ? ' · ' + saved + ' preselected' : '');
+        if (ctx.call) return 'switch to ' + item.name;
+        const saved = ctx.savedJoinChoice ? ctx.savedJoinChoice(item.id) : (ctx.joinChoice?.(item.id) ?? ctx.joinMode);
+        if (!saved) return 'choose how to join ' + item.name;
+        return saved === 'listen' ? 'join ' + item.name + ' listening only' : 'join ' + item.name + ' with mic';
       }
       case 'action': return item.enter || lowerFirst(item.label);
       default: return 'open';
@@ -1028,7 +1029,7 @@ export class Palette {
     const item = this.current(picked);
     if (!item || item.disabled) {
       this.render({ keep: item || true });
-      const why = item ? item.label + ': ' + item.disabled + '.' : picked.label + ' is not available now.';
+      const why = item ? item.label + ': ' + item.disabled + '.' : picked.label + ' isn’t available now.';
       this.spoken = '';
       this.live.textContent = '';
       requestAnimationFrame(() => { this.live.textContent = why; this.spoken = why; });
@@ -1130,7 +1131,11 @@ export class ShortcutSheet {
       dt.dataset.id = dd.dataset.id = s.id;
       list.append(dt, dd);
     }
-    this.body.replaceChildren(list);
+    const formatting = el('h2', 'format-title', 'Formatting');
+    this.body.replaceChildren(list, formatting);
+    for (const { keys, label } of Keys.FORMATTING) {
+      this.body.append(kbd(Keys.keyLabel(keys)), el('span', 'keys-label', label));
+    }
   }
 }
 
@@ -1139,7 +1144,8 @@ export class ShortcutSheet {
 export function sheetWhere(s, desktop) {
   if (s.sheetWhere) return s.sheetWhere;
   if (s.where) return s.where;
-  if (globalThis.window?.noiseMac?.request && s.global) return s.id === 'mute' ? 'scope in Keybinds' : 'in Noise';
+  if (isMacApp() && s.global) return Keys.macKey(s.id)?.global ? 'global during calls' : s.id === 'mute' || Keys.hasVoiceHotkeys() ? 'scope in Keybinds' : 'in Noise';
+  if (isMacBrowser()) return s.id === 'mute' ? 'global in the Mac app' : Keys.typesText(Keys.binding(s.id)) ? 'outside text fields' : '';
   // The mockup's words: "(web; Right Alt in the app)".
   if (s.id === 'ptt') {
     if (desktop?.pttEnabled) return 'web; ' + (desktop.pttLabel || 'no key yet') + ' in the app';
@@ -1162,14 +1168,16 @@ function sheetKeys(id, desktop) {
 // { text, global } or null for plain "in the app".
 export function whereText(s, desktop) {
   if (s.where) return { text: s.where, global: false };
-  if (globalThis.window?.noiseMac?.request && s.global) return null;
-  if (s.id === 'ptt') {
+  const mac = isMacApp();
+  if (mac && s.global && s.id !== 'ptt') return null;
+  if (s.id === 'ptt' && !mac && !isMacBrowser()) {
     if (desktop) return desktop.pttEnabled
       ? { text: 'in the app; global: ' + (desktop.pttLabel || 'set a key'), global: true }
-      : { text: 'in the app, outside text fields; global push to talk is off', global: false };
+      : { text: 'in the app, outside text fields; global push-to-talk is off', global: false };
     return { text: 'in the app, outside text fields; Noise for Windows has its own global key', global: false };
   }
-  if (Keys.DESKTOP_GLOBAL[s.id]) {
+  if (isMacBrowser() && Keys.DESKTOP_GLOBAL[s.id]) return s.id === 'mute' ? { text: 'in the app; global in Noise for Mac', global: false } : null;
+  if (!mac && Keys.DESKTOP_GLOBAL[s.id]) {
     if (desktop) return desktop.globalHotkeys ? { text: 'global', global: true } : { text: 'in the app; global hotkeys are off', global: false };
     return { text: 'in the app; global in Noise for Windows', global: false };
   }

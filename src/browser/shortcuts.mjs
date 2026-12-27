@@ -24,6 +24,15 @@ const STORE_KEY = 'noise.keybinds.v1';
 // The sheet's groups, in order.
 export const GROUPS = ['Navigate', 'Panels and reading', 'Messages', 'Voice'];
 
+// Contextual edits, not global bindings. In particular Mod+B is still
+// available for folding the sidebar when there is no composer selection.
+export const FORMATTING = [
+  { keys: 'Mod+B', label: 'Bold selection', mark: '**' },
+  { keys: 'Mod+I', label: 'Italic selection', mark: '*' },
+  { keys: 'Mod+U', label: 'Underline selection', mark: '__' },
+  { keys: 'Shift+Enter', label: 'Continue or end a list or quote' },
+];
+
 // Every shortcut the client has. `keys`: the default combo. `fixed`: not
 // rebindable (the composer, Esc and the feed own them). `hold`: acts while
 // held (push to talk). `single`: one key without modifiers only. `global`:
@@ -49,7 +58,7 @@ export const SHORTCUTS = [
   { id: 'message-move', group: 'Messages', label: 'Previous / next message', keys: 'ArrowUp', also: 'ArrowDown', fixed: true, where: 'with a message focused', sheet: false },
   { id: 'mute', group: 'Voice', label: 'Mute', keys: 'Mod+Shift+M', global: true },
   { id: 'deafen', group: 'Voice', label: 'Deafen', keys: 'Mod+Shift+D', global: true },
-  { id: 'ptt', group: 'Voice', label: 'Push to talk (hold)', keys: 'V', hold: true, single: true, global: true },
+  { id: 'ptt', group: 'Voice', label: 'Push-to-talk (hold)', keys: 'V', hold: true, single: true, global: true },
   { id: 'golive', group: 'Voice', label: 'Go live in your voice room', keys: 'Mod+Shift+S', sheet: false },
   // The mockup's palette and Keybinds list it; no key by default. Until
   // WP7's connection popover it is listed and bindable but unavailable.
@@ -225,7 +234,7 @@ export function normalize(combo) {
 }
 
 const LABELS = {
-  Mod: isMac ? 'Cmd' : 'Ctrl', Ctrl: 'Ctrl', Meta: 'Win', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→',
+  Mod: isMac ? 'Cmd' : 'Ctrl', Ctrl: 'Ctrl', Alt: isMac ? 'Option' : 'Alt', Meta: 'Win', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→',
   Escape: 'Esc', PageUp: 'PgUp', PageDown: 'PgDn', Delete: 'Del', Insert: 'Ins', ContextMenu: 'Menu', Plus: '+',
 };
 // "Mod+Shift+M" → "Ctrl Shift M" (as the mockup writes keys: one .kbd each).
@@ -243,6 +252,51 @@ export const ariaKeys = (combo) => combo ? split(combo).map((t) => ARIA[t] ?? t)
 // another tab, a hand edit): a stored key that is refused now goes back to
 // the default, and of two actions with one key, the one set by hand keeps
 // it (registry order between two set by hand) and the other has none.
+// The Mac registers the exact physical combination across its server
+// windows. Keep that view of the key separate from localStorage. Reading
+// changes from another page must never write or enable a shortcut.
+export const macVoiceActions = ['mute', 'deafen', 'ptt'];
+const macKeys = new Map();
+export const macKey = action => macKeys.get(action);
+export const hasVoiceHotkeys = () => !!globalThis.window?.noiseMac?.features?.includes('voiceHotkeys');
+export function watchMacKeys(signal) {
+  if (!hasVoiceHotkeys()) return;
+  const revision = new Map();
+  async function read(action) {
+    if (!macVoiceActions.includes(action)) return;
+    const generation = (revision.get(action) || 0) + 1;
+    revision.set(action, generation);
+    let value;
+    try { value = await window.noiseMac.request('getHotkey', { action }); }
+    catch { value = { error:true }; }
+    if (signal.aborted || revision.get(action) !== generation) return;
+    showMacKey(action, value);
+  }
+  window.addEventListener('noise-mac', ({detail}) => {
+    if (detail?.type === 'hotkey') void read(detail.action);
+  }, { signal });
+  signal.addEventListener('abort', () => macKeys.clear(), {once:true});
+  for (const action of macVoiceActions) void read(action);
+}
+export function showMacKey(action, value) {
+  const {key, modifiers = [], global} = value || {};
+  const mods = { command:'Mod', control:'Ctrl', option:'Alt', shift:'Shift' };
+  const combo = key && normalize([...modifiers.map(m => mods[m]), codeName(key)].join('+'));
+  const projected = global && combo && !conflict(action, combo) ? combo : '';
+  macKeys.set(action, {key, modifiers, global:global === true, projected, error:value?.error});
+  globalThis.dispatchEvent?.(new CustomEvent('noise:keybinds', {detail:{mac:action}}));
+}
+export function macOwnsKey(e, talk = false) {
+  if (!e?.code || !macKeys.size) return false;
+  const elsewhere = document.body.dataset.voiceElsewhere === 'true';
+  for (const [action, { key, modifiers, global }] of macKeys) {
+    if (key !== e.code || (action === 'ptt' ? !global || !(talk || elsewhere) : !elsewhere)) continue;
+    if (!!e.metaKey === modifiers.includes('command') && !!e.ctrlKey === modifiers.includes('control') &&
+        !!e.altKey === modifiers.includes('option') && !!e.shiftKey === modifiers.includes('shift')) return true;
+  }
+  return false;
+}
+
 let overrides = {};
 function load() {
   let saved;
@@ -303,17 +357,17 @@ export function reload() { overrides = load(); }
 export function binding(id) {
   const s = BY_ID.get(id);
   if (!s) return '';
-  return !s.fixed && id in overrides ? overrides[id] : s.keys;
+  return macKeys.get(id)?.projected || (!s.fixed && id in overrides ? overrides[id] : s.keys);
 }
-export const isDefault = (id) => !(id in overrides) || overrides[id] === BY_ID.get(id)?.keys;
+export const isDefault = id => binding(id) === BY_ID.get(id)?.keys;
 // Bind `combo` to `id` ('' for no key). Returns null when done, or the
 // conflict that stopped it (nothing changes): a refused key, or a key
 // another action has (see assign). `desktop` as for conflict.
 export function setBinding(id, combo, { desktop = null } = {}) {
   const s = BY_ID.get(id);
-  if (!s || s.fixed) return { kind: 'fixed', title: 'That action cannot be rebound', text: '' };
+  if (!s || s.fixed) return { kind: 'fixed', title: 'That action can’t be rebound', text: '' };
   const next = combo === '' ? '' : normalize(combo);
-  if (combo !== '' && !next) return { kind: 'reserved', title: 'That is not a key', text: '' };
+  if (combo !== '' && !next) return { kind: 'reserved', title: 'That isn’t a key', text: '' };
   const problem = next ? conflict(id, next, { desktop }) : null;
   if (problem) return problem;
   put(id, next);
@@ -325,7 +379,7 @@ export function setBinding(id, combo, { desktop = null } = {}) {
 export function assign(id, combo, { desktop = null } = {}) {
   const s = BY_ID.get(id);
   const next = normalize(combo);
-  if (!s || s.fixed || !next) return { kind: 'reserved', title: 'That is not a key', text: '' };
+  if (!s || s.fixed || !next) return { kind: 'reserved', title: 'That isn’t a key', text: '' };
   const problem = conflict(id, next, { desktop });
   if (problem && problem.kind !== 'duplicate') return problem;
   for (const other of SHORTCUTS) if (!other.fixed && other.id !== id && binding(other.id) === next) put(other.id, '');
@@ -334,6 +388,7 @@ export function assign(id, combo, { desktop = null } = {}) {
   return null;
 }
 const put = (id, combo) => {
+  if (macKeys.has(id)) macKeys.get(id).projected = '';
   if (combo === BY_ID.get(id).keys) delete overrides[id];
   else overrides[id] = combo;
 };
@@ -341,11 +396,15 @@ const put = (id, combo) => {
 // duplicate conflict comes back (offer assign, or leave it).
 export function resetBinding(id, { desktop = null } = {}) {
   const s = BY_ID.get(id);
-  if (!s || !(id in overrides)) return null;
+  if (!s || isDefault(id)) return null;
   return setBinding(id, s.keys, { desktop });
 }
 export function resetAll() {
-  const previous = overrides;
+  const previous = { ...overrides };
+  for (const [id, key] of macKeys) {
+    if (key.projected) previous[id] = key.projected;
+    key.projected = '';
+  }
   overrides = {};
   save();
   // Restore the complete set atomically, including intentionally unbound
@@ -376,8 +435,8 @@ export const label = (id) => {
 // The first four never depend on other bindings (refusal).
 function refusal(s, combo) {
   const name = keyLabel(combo);
-  if (s.single && modifiersOf(combo).length) {
-    return { kind: 'single', title: s.label.replace(/ \(hold\)$/, '') + ' takes one key', text: 'Pick a single key without Ctrl, Alt or Shift.' };
+  if (s.single && modifiersOf(combo).length && !(s.id === 'ptt' && hasVoiceHotkeys())) {
+    return { kind: 'single', title: s.label.replace(/ \(hold\)$/, '') + ' takes one key', text: 'Pick a single key without ' + LABELS.Mod + ', ' + LABELS.Alt + ' or Shift.' };
   }
   const reserved = RESERVED.get(combo);
   if (reserved) {
@@ -406,7 +465,7 @@ export function conflict(id, combo, { desktop = null } = {}) {
     for (const [other, fallback] of Object.entries(DESKTOP_GLOBAL)) {
       const label = desktop[other + 'Label'];
       const keys = label ? label.replace(/^Ctrl /, 'Mod ').replace(/ /g, '+') : fallback;
-      if (other !== id && keys === combo) return { kind: 'fixed', title: name + ' is the Windows app’s global ' + lower(BY_ID.get(other).label) + ' key', text: 'Pick another combination, or turn global hotkeys off in Settings › Windows app.' };
+      if (other !== id && keys === combo) return { kind: 'fixed', title: name + ' is the Windows app’s global ' + lower(BY_ID.get(other).label) + ' key', text: 'Pick another combination, or turn global hotkeys off in Settings › Keybinds.' };
     }
   }
   for (const other of SHORTCUTS) {
@@ -737,8 +796,19 @@ export function installShortcuts(handlers, { ready = () => true, skip = () => fa
 // Static hints in the page: an element with data-shortcut="<id>" shows the
 // key (a .kbd shows the label, hidden when unbound); a control with
 // data-shortcut-for="<id>" and data-title gets "title (keys)" and
-// aria-keyshortcuts.
+// aria-keyshortcuts. A key that cannot be rebound is written once, as a combo:
+// data-keys="Mod+F" on the control, its key cap, or both.
 export function paintHints(root = document) {
+  for (const el of root.querySelectorAll('[data-keys]')) {
+    const text = keyLabel(el.dataset.keys);
+    if (!text) continue;
+    if (el.matches('kbd, .kbd')) { el.textContent = text; continue; }
+    el.setAttribute('aria-keyshortcuts', ariaKeys(el.dataset.keys));
+    if (!el.title) continue;
+    el.dataset.hintTitle ??= el.title;
+    el.dataset.hintKey = text;
+    el.title = el.dataset.hintTitle + (globalThis.document?.body?.dataset.shortcutHints === 'on' ? ' (' + text + ')' : '');
+  }
   for (const el of root.querySelectorAll('[data-shortcut]')) {
     const text = label(el.dataset.shortcut);
     el.textContent = text;

@@ -422,7 +422,7 @@ final class UpdateTests: XCTestCase {
         XCTAssertNil(notFoundResult)
 
         // 6. Running prerelease bundle offered final stable release.
-        transport.jsonResponses[UpdatePolicy.latestReleaseAPIURL] = (200, makeReleaseJSON(tag: "v2.3.0"))
+        transport.jsonResponses[UpdatePolicy.releaseListAPIURL] = (200, releaseList([makeReleaseJSON(tag: "v2.3.0")]))
         let rcUpdater = makeUpdater(appURL: appURL, currentVersion: "2.3.0-rc.2", transport: transport)
         let rcUpgrade = try await rcUpdater.check()
         XCTAssertEqual(rcUpgrade, "2.3.0")
@@ -509,12 +509,9 @@ final class UpdateTests: XCTestCase {
         transport.jsonResponses[tagURL] = (200, makeReleaseJSON(tag: "v2.3.1", size: Int64(zipData.count), digest: "sha256:\(zipSHA)"))
         transport.downloadPayload = zipData
 
-        var idleCall = 0
-        // Idle initially (before prompt & after prompt), then becomes busy right before swap/restart!
-        let isIdle: @MainActor () -> Bool = {
-            idleCall += 1
-            return idleCall <= 2
-        }
+        // A join starts after approval and download but before the final swap.
+        let pending = try JSONDecoder().decode(HostCallState.self, from: Data(#"{"connected":false,"busy":true}"#.utf8))
+        var checked = false
 
         let launcher = MockLauncher()
         let updater = makeUpdater(
@@ -526,12 +523,16 @@ final class UpdateTests: XCTestCase {
         )
 
         do {
-            try await updater.install(version: "2.3.1", isIdle: isIdle)
+            try await updater.install(version: "2.3.1", isIdle: { true }, beginInstall: {
+                checked = true
+                return !pending.isBusy
+            }, endInstall: {})
             XCTFail("Expected .busy on pre-restart idle recheck")
         } catch let error as MacUpdateError {
             XCTAssertEqual(error, .busy)
         }
 
+        XCTAssertTrue(checked)
         // Original app must remain untouched and no restart may occur.
         let installed = try UpdateBundleAuditor.readInfoPlist(ofAppAt: appURL)
         XCTAssertEqual(installed.shortVersionString, "2.3.0")
@@ -1308,4 +1309,83 @@ private final class MockLauncher: UpdateAppLauncher {
 private struct MockEnvironment: UpdateEnvironment {
     let bundleURL: URL
     let shortVersionString: String?
+}
+
+final class MacWordingTests: XCTestCase {
+    func testUpdateCopyKeepsTheRecoveryStepAndOmitsInternalDetails() {
+        let detail = "could not read metadata"
+        XCTAssertEqual(MacUpdateError.networkFailure(detail).errorDescription, "Couldn’t reach GitHub. Try again.")
+        XCTAssertEqual(MacUpdateError.unsupportedInstallLocation(detail).errorDescription,
+                       "Can’t update Noise here. Move it to Applications and try again.")
+        XCTAssertTrue(MacUpdateError.relaunchFailed(detail: detail, rolledBack: true)
+            .localizedDescription.contains("previous version was restored"))
+        XCTAssertTrue(MacUpdateError.rollbackFailed(swapDetail: detail, rollbackDetail: detail, backupPath: "/backup")
+            .localizedDescription.contains("/backup"))
+    }
+}
+
+extension UpdateTests {
+    private func releaseList(_ entries: [Data]) -> Data {
+        Data(("[" + entries.map { String(decoding: $0, as: UTF8.self) }.joined(separator: ",") + "]").utf8)
+    }
+
+    @MainActor
+    func testCandidateChecksNewestEligibleOfficialAsset() async throws {
+        let transport = MockTransport()
+        let dir = try makeTempDir()
+        let updater = makeUpdater(appURL: dir, currentVersion: "2.3.0-rc.9", transport: transport)
+        transport.jsonResponses[UpdatePolicy.releaseListAPIURL] = (200, releaseList([
+            makeReleaseJSON(tag: "v2.3.0-rc.10", prerelease: true),
+            makeReleaseJSON(tag: "v2.3.0-rc.2", prerelease: true),
+            makeReleaseJSON(tag: "v2.4.0", draft: true),
+            makeReleaseJSON(tag: "v2.5.0-rc.1", prerelease: false),
+            makeReleaseJSON(tag: "v2.6.0", prerelease: true),
+            makeReleaseJSON(tag: "v2.7.0-rc.1", prerelease: true, downloadURL: "https://example.org/a.zip")
+        ]))
+        let offer = try await updater.check()
+        XCTAssertEqual(offer, "2.3.0-rc.10")
+        for bad in ["2.0.0-rc.0", "2.0.0-rc.01", "2.0.0-rc.1000", "2.0.0-beta.2", "2.0.0-RC.1",
+                    "v2.0.0", "2.0", "65536.0.0", "1.02.3", "2.3.0+build", "2.3.0/..", " 2.3.0"] {
+            XCTAssertNil(UpdateVersion.target(bad), bad)
+        }
+    }
+
+    @MainActor
+    func testOnlyCandidateCanInstallCandidateAndRequiresExactTag() async throws {
+        let dir = try makeTempDir()
+        let app = try createFakeAppBundle(in: dir, name: "Noise.app", bundleID: "dev.noise.Noise", version: "2.3.0-rc.9")
+        let name = "2.3.0-rc.10"
+        let target = try XCTUnwrap(UpdateVersion.target(name))
+        let transport = MockTransport()
+        let tag = UpdatePolicy.tagReleaseAPIURL(for: target)
+        XCTAssertEqual(tag.lastPathComponent, "v" + name)
+        let (zip, digest) = try makeValidUpdateZipData(in: dir, version: name)
+        transport.downloadPayload = zip
+        transport.jsonResponses[tag] = (200, makeReleaseJSON(tag: "v" + name, prerelease: true,
+                                                            size: Int64(zip.count), digest: "sha256:" + digest))
+        let stable = makeUpdater(appURL: app, currentVersion: "2.2.0", transport: transport)
+        do {
+            try await stable.install(version: name, isIdle: { true })
+            XCTFail("Stable installed a candidate")
+        } catch MacUpdateError.invalidVersion {}
+        let candidate = makeUpdater(appURL: app, currentVersion: "2.3.0-rc.9", transport: transport,
+                                    extractor: FakeAppExtractor(bundleID: "dev.noise.Noise", version: name))
+        try await candidate.install(version: name, isIdle: { true })
+        XCTAssertEqual(try UpdateBundleAuditor.readInfoPlist(ofAppAt: app).shortVersionString, name)
+        let other = try JSONDecoder().decode(GitHubReleaseResponse.self, from: makeReleaseJSON(tag: "v2.3.0"))
+        XCTAssertThrowsError(try UpdatePolicy.validateRelease(other, requiredVersion: target, allowPrerelease: true))
+    }
+
+    func testRateLimitedHintOnlyAcceptsANewerVersionOnThisChannel() throws {
+        var hints = UpdateHints()
+        let running = "2.3.0"
+        XCTAssertTrue(MacBridgeMethod.updateHint.needsShown && MacBridgeMethod.updateHint.needsUnlocked)
+        XCTAssertThrowsError(try hints.take(["version": "2.4.0", "url": "https://example.org"], current: running, now: 1))
+        XCTAssertThrowsError(try hints.take(["version": "https://example.org"], current: running, now: 1))
+        XCTAssertFalse(try hints.take(["version": "2.4.0-rc.1"], current: running, now: 1))
+        XCTAssertFalse(try hints.take(["version": running], current: running, now: 1))
+        XCTAssertTrue(try hints.take(["version": "2.4.0"], current: running, now: 1))
+        XCTAssertFalse(try hints.take(["version": "2.5.0"], current: running, now: 300))
+        XCTAssertTrue(try hints.take(["version": "2.5.0-rc.2"], current: "2.5.0-rc.1", now: 301))
+    }
 }

@@ -62,14 +62,16 @@ async function chatInCall(app, { draft = '', hover = true } = {}) {
 // Built-in themes from src/browser/themes.js, minus System (it resolves to one of these).
 export const THEMES = ['dark', 'light', 'nord', 'midnight', 'ember', 'lagoon', 'rose', 'contrast', 'paper', 'dusk', 'ocean', 'aurora', 'afterglow'];
 const APPEARANCE_KEY = 'noise.mockup.appearance.v1';
+// W238: a device's last way of joining. Forgotten, the next join asks again.
+const forgetJoinChoice = (app) => app.eval("localStorage.removeItem('noise.voice.join.v1')");
 
 export const STATES = [
   {
     name: 'state-empty', title: 'Quiet voice room', size: [1440, 900], clipTo: '.quiet-room',
     mockup: { screen: 'states', pick: '.cbox[data-n=empty] .emp', mode: 'element' },
     async setup(app) {
-      await app.ready(); await app.openChannel('squad');
-      await app.click('.join-actions .ghost');
+      await app.ready(); await forgetJoinChoice(app); await app.openChannel('squad');
+      await app.click('.join-prompt [data-action=close-join]');
       await app.waitFor('quiet room', "document.querySelector('.quiet-room h3')?.textContent === 'Squad up is quiet'");
     },
   },
@@ -179,9 +181,10 @@ export const STATES = [
       }
       if (state === 'conn') await app.eval("import(new URL('room-media.mjs', document.querySelector('script[src*=app]').src)).then(({Peer}) => { Peer.prototype.start = async function() { throw Error('Media path unavailable'); }; })");
       if (state === 'denied') await app.eval("window.denyShotMic = true");
+      // W238: the first join on a device asks; a remembered choice would join at once.
+      await forgetJoinChoice(app);
       await app.openChannel('lounge');
-      if (state === 'listen') await app.click('.join-options > :nth-child(2)');
-      await app.click('.join-actions button:last-child');
+      await app.click('.join-prompt [data-action=' + (state === 'listen' ? 'listen-only' : 'confirm-voice') + ']');
       if (state === 'listen') {
         await app.waitFor('listening', "!!document.querySelector('.listening-only')");
         await app.openChannel('general');
@@ -213,7 +216,7 @@ export const STATES = [
   {
     // Work package 10. The mockup's toast (“Noise suppression: Standard”) is
     // the echo of a real change, so the setup makes one.
-    name: 'settings', title: 'Settings · Voice & audio, a change just saved · 1440 × 900', size: [1440, 900],
+    name: 'settings', title: 'Settings · Voice & video, a change just saved · 1440 × 900', size: [1440, 900],
     mockup: { screen: 'settings', pick: device },
     async setup(app) {
       await app.ready();
@@ -242,7 +245,7 @@ export const STATES = [
         return real(url, init); }; })()`);
       await app.click('#open-settings');
       await app.click('[data-page=health]');
-      await app.click('[data-page=overview]');
+      await app.waitFor('server identity', "document.querySelector('#server-identity').checkVisibility()");
       await app.eval(`(() => { const i = document.querySelector('#server-name-input'); i.value = 'After Hours Club'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
       await app.click('#server-profile-save');
       await app.waitFor('refused', "document.querySelector('#server-profile-status')?.dataset.state === 'error' && !!document.querySelector('#server-profile-form .sst-actions button')");
@@ -734,8 +737,11 @@ function driver(b, h, voiceAvailable) {
     async joinVoice(key) {
       await app.ready();
       const room = h.channels[key];
+      // W238: a remembered "listen only" would join without the mic; forgotten,
+      // the first join asks and the mic is chosen here.
+      await forgetJoinChoice(app);
       await app.click(`#voice-room-${room} [data-action=join-voice]`);
-      await app.click('.join-actions button:last-child');
+      await app.eval("document.querySelector('.join-prompt [data-action=confirm-voice]')?.click()");
       await app.waitFor('in voice', "document.querySelector('.media-call')?.textContent.includes('Voice connected')");
     },
   };
@@ -826,7 +832,7 @@ async function appShot(state, h, voiceAvailable, out, themeOverride, track) {
         return tile.checkVisibility() && r.width * r.height >= innerWidth * innerHeight * 0.9;
       });
     })()`);
-    if (state.streaming) await b.evaluate("document.querySelector('[data-action=share-screen][aria-pressed=true]')?.click()");
+    if (state.streaming) await b.evaluate("document.querySelector('[data-action=share-screen][aria-pressed=true]')?.click();document.querySelector('.sharing-menu:popover-open .danger')?.click()");
     // The picture is kept for inspection, but these make the capture a failure.
     return [
       ...(settled ? [] : ['host still busy at capture']),

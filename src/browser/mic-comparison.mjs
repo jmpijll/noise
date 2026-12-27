@@ -89,7 +89,7 @@ function gainControls(root, { getGain, previewGain, saveGain, syncRangeFill }) {
   const use = action('Use this level', 'apply-test-gain', () => {
     if (!root.contains(use) || level.disabled) return;
     if (saveGain(Number(level.value)) === false) {
-      error.textContent = 'Could not save this level. Try again.';
+      error.textContent = 'Couldn’t save this level. Try again.';
       return;
     }
     savedGainChanged(Number(level.value) / 100);
@@ -156,7 +156,7 @@ function commonEffects(settings, requested = {}) {
   const unknown = names.filter(([key]) => settings[key] == null && requested[key]).map(([,label]) => label);
   const common = effects.length ? 'Both versions include ' + effects.join(', ') + '.' :
     'Both versions use the same device input.';
-  return common + (unknown.length ? ' Your device did not confirm the requested ' + unknown.join(', ') + '.' : '');
+  return common + (unknown.length ? ' Your device didn’t confirm the requested ' + unknown.join(', ') + '.' : '');
 }
 
 // An interrupted browser can leave resume() pending even after the tab is
@@ -305,7 +305,7 @@ export function micComparison(root, options) {
     if (life.signal.aborted || recording || play.hidden) return;
     if (playback) return finishPlayback();
     if (outputPaused()) {
-      status('Choose an output before playing.' + routingHelp(), true);
+      status('Choose a speaker before playing.' + routingHelp(), true);
       return;
     }
     const route = getOutputId();
@@ -334,7 +334,7 @@ export function micComparison(root, options) {
         }
       }});
     } catch {
-      if (playback === session) finishPlayback('Could not play on that output. Check your sound settings.');
+      if (playback === session) finishPlayback('Couldn’t play on that speaker. Check your sound settings.');
     }
   }
   function unavailable() {

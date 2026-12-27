@@ -40,6 +40,8 @@ pub struct UpdateStatus {
     pub note: String,
     /// The installer the server's host offers, if it serves one.
     pub host: Option<HostOffer>,
+    #[serde(skip)]
+    installer_valid: bool,
 }
 
 impl UpdateStatus {
@@ -48,7 +50,8 @@ impl UpdateStatus {
     pub(super) fn for_page(&self) -> Value {
         let mut status = serde_json::json!(self);
         status["canInstall"] = Value::Bool(
-            self.source == "github" && self.update_available && install::allowed(&self.latest, &self.current),
+            self.installer_valid && self.source == "github" && self.update_available
+                && install::allowed(&self.latest, &self.current),
         );
         status
     }
@@ -263,7 +266,7 @@ fn combine(current: &str, github: Result<UpdateStatus>, host: Option<HostOffer>)
             match host.as_ref().filter(|h| h.newer && is_newer(&h.version, &status.latest)) {
                 Some(offer) => {
                     status.note = format!(
-                        "Offered by your server ({}); GitHub's newest is v{}.",
+                        "Your server ({}) offers this update. The latest release on GitHub is v{}.",
                         offer.origin, status.latest
                     );
                     status.latest = offer.version.clone();
@@ -271,10 +274,11 @@ fn combine(current: &str, github: Result<UpdateStatus>, host: Option<HostOffer>)
                     status.notes = String::new();
                     status.update_available = true;
                     status.source = "host";
+                    status.installer_valid = false;
                 }
                 None => {
                     status.note = if candidate {
-                        "Checked GitHub releases, release candidates included. A candidate shared only by a server's host is on that server's download page.".to_owned()
+                        "Checked GitHub releases, including release candidates. Check your server’s download page for other candidates.".to_owned()
                     } else {
                         "Checked GitHub releases.".to_owned()
                     };
@@ -292,7 +296,8 @@ fn combine(current: &str, github: Result<UpdateStatus>, host: Option<HostOffer>)
                 url: if offer.newer { offer.url.clone() } else { RELEASES_PAGE.to_owned() },
                 notes: String::new(),
                 source: "host",
-                note: format!("GitHub could not be checked ({error:#}); this is what your server ({}) offers.", offer.origin),
+                installer_valid: false,
+                note: format!("Couldn’t check GitHub ({error:#}). Showing releases from your server ({}).", offer.origin),
                 host: Some(offer),
             })
         }
@@ -328,12 +333,15 @@ async fn check_release_at(url: &str, timeout: Duration, limit: usize) -> Result<
         bail!("GitHub returned HTTP {status}");
     }
     let all: Value = serde_json::from_slice(&buf).context("invalid GitHub release JSON")?;
-    let val = newest_release(&all).cloned().unwrap_or(Value::Null);
-    let current = super::VERSION.to_owned();
+    Ok(release_status(&all, super::VERSION))
+}
+
+fn release_status(all: &Value, current: &str) -> UpdateStatus {
+    let val = newest_release(all).unwrap_or(&Value::Null);
     let tag = val
         .get("tag_name")
         .and_then(Value::as_str)
-        .unwrap_or(&current)
+        .unwrap_or(current)
         .trim()
         .to_owned();
     let latest = tag.trim_start_matches(['v', 'V']).to_owned();
@@ -351,9 +359,10 @@ async fn check_release_at(url: &str, timeout: Duration, limit: usize) -> Result<
         .chars()
         .take(160)
         .collect();
-    let update_available = is_newer(&latest, &current);
-    Ok(UpdateStatus {
-        current,
+    let update_available = is_newer(&latest, current);
+    UpdateStatus {
+        installer_valid: install::has_installer(val, &latest),
+        current: current.to_owned(),
         latest,
         update_available,
         url,
@@ -361,7 +370,7 @@ async fn check_release_at(url: &str, timeout: Duration, limit: usize) -> Result<
         source: "github",
         note: String::new(),
         host: None,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -431,17 +440,52 @@ mod tests {
         hold.abort();
     }
 
+    fn release(version: &str) -> Value {
+        serde_json::json!({
+            "tag_name": format!("v{version}"),
+            "html_url": format!("{RELEASES_PAGE}/tag/v{version}"),
+            "name": format!("Noise {version}"),
+            "draft": false,
+            "prerelease": is_prerelease(version),
+            "assets": [{
+                "name": "Noise-Setup.exe", "state": "uploaded", "size": 3,
+                "digest": format!("sha256:{}", "ab".repeat(32)),
+                "browser_download_url": format!("{RELEASES_PAGE}/download/v{version}/Noise-Setup.exe"),
+            }]
+        })
+    }
+
     fn github(latest: &str, current: &str) -> UpdateStatus {
-        UpdateStatus {
-            current: current.to_owned(),
-            latest: latest.to_owned(),
-            update_available: is_newer(latest, current),
-            url: format!("{RELEASES_PAGE}/tag/v{latest}"),
-            notes: format!("Noise {latest}"),
-            source: "github",
-            note: String::new(),
-            host: None,
+        release_status(&release(latest), current)
+    }
+
+    #[test]
+    fn only_a_release_with_the_verified_installer_metadata_can_arm_a_reminder() {
+        use serde_json::json;
+        let eligible = |release: &Value| release_status(release, "2.0.0").for_page();
+        let mut latest = release("3.0.0");
+        assert_eq!(eligible(&latest)["canInstall"], true);
+        assert!(eligible(&latest).get("installerValid").is_none());
+        for (field, invalid) in [
+            ("name", json!("noise-setup.exe")),
+            ("state", json!("new")),
+            ("browser_download_url", json!("https://example.org/Noise-Setup.exe")),
+            ("size", json!(0)),
+            ("size", json!(134_217_729)),
+            ("digest", Value::Null),
+            ("digest", json!(format!("sha256:{}", "gg".repeat(32)))),
+        ] {
+            let mut bad = latest.clone();
+            bad["assets"][0][field] = invalid;
+            let offer = eligible(&bad);
+            assert_eq!(offer["updateAvailable"], true, "{field}");
+            assert_eq!(offer["canInstall"], false, "{field}");
         }
+        latest["assets"] = json!([]);
+        assert_eq!(eligible(&latest)["canInstall"], false);
+        let list = json!([release("2.0.1-rc.2"), latest]);
+        assert_eq!(release_status(&list, "2.0.1-rc.1").for_page()["canInstall"], false);
+        assert_eq!(github("2.0.1-rc.2", "2.0.1-rc.1").for_page()["canInstall"], true);
     }
 
     fn manifest(version: &str, name: &str) -> Value {
@@ -484,13 +528,13 @@ mod tests {
         // GitHub unreachable: the host's offer answers alone, labelled.
         let status = combine("2.0.0-rc.8", Err(anyhow::anyhow!("offline")), Some(offer)).unwrap();
         assert_eq!((status.source, status.update_available), ("host", true));
-        assert!(status.note.contains("GitHub could not be checked"), "{}", status.note);
+        assert!(status.note.contains("Couldn’t check GitHub"), "{}", status.note);
         assert!(combine("2.0.0-rc.8", Err(anyhow::anyhow!("offline")), None).is_err());
 
         // A candidate checking GitHub alone is told what that does not cover.
         let status = combine("2.0.0-rc.8", Ok(github("2.0.0-rc.8", "2.0.0-rc.8")), None).unwrap();
         assert!(!status.update_available && status.source == "github");
-        assert!(status.note.contains("server's download page"), "{}", status.note);
+        assert!(status.note.contains("server’s download page"), "{}", status.note);
         let status = combine("2.0.0", Ok(github("2.0.0", "2.0.0")), None).unwrap();
         assert_eq!(status.note, "Checked GitHub releases.");
     }

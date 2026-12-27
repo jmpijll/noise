@@ -245,7 +245,8 @@ async function withFakeDocument(fn) {
 }
 
 test('ending source audio in the chooser leaves a working picture-only publication', async t => {
-  const picture = {kind:'video', readyState:'live', label:'Window', getSettings:()=>({height:720}),
+  // W239: the chooser only opens for sound wider than the picture, so share a whole screen.
+  const picture = {kind:'video', readyState:'live', label:'Screen', getSettings:()=>({height:720,displaySurface:'monitor'}),
     applyConstraints:async()=>{}, stop(){}};
   const audio = Object.assign(new EventTarget(), {kind:'audio', readyState:'live', stop(){}});
   const stream = {getVideoTracks:()=>[picture], getAudioTracks:()=>[audio], getTracks:()=>[picture,audio]};
@@ -455,7 +456,9 @@ test('S1: preserves zero FPS and detects ongoing stall even with flat freezeCoun
     assert.equal(view.dot.hidden, false);
     assert.equal(view.dot.classList.contains('amber'), true);
 
-    const rows = view.statsBox.children[0].children.map((c) => c.textContent);
+    // The fake element cannot replace ':scope > div', so each paint appends
+    // a list: the newest one is what the panel shows.
+    const rows = view.statsBox.children.at(-1).children.map((c) => c.textContent);
     assert.ok(rows.includes('0 / 120 fps'), 'stats panel and chip must agree on 0 fps: ' + rows.join(' | '));
     assert.ok(rows.includes('8.0s ago'), 'stats panel must show elapsed time since last decoded frame');
     assert.ok(rows.includes('Waiting for frames'), 'stats panel must explain ambiguous stall');
@@ -700,10 +703,10 @@ test('S1: sender constraints appear on publishing tile and sendMetrics preserves
 
     assert.equal(senderConstraintText({ metrics: { host_grant_kbps: 0, requested_kbps: 5000 } }), 'Waiting for viewers');
     assert.equal(senderConstraintText({ metrics: { host_grant_kbps: 4000, requested_kbps: 5000, viewer_ceiling_kbps: 2500, effective_kbps: 2500 } }), 'Viewer bandwidth is limiting quality');
-    assert.equal(senderConstraintText({ limit: 'cpu' }), "Sender's CPU is limiting the frame rate");
+    assert.equal(senderConstraintText({ limit: 'cpu' }), 'The sender’s CPU is limiting the frame rate');
     assert.equal(senderConstraintText({ limit: 'bandwidth' }), 'Upload bandwidth is limiting quality');
     assert.equal(senderConstraintText({ allocation: { limiting_reason: 'server_upload' } }), '');
-    assert.equal(senderConstraintText({ fpsWarning: 'Could not switch to 4K60; staying at 4K30' }), 'Could not switch to 4K60; staying at 4K30');
+    assert.equal(senderConstraintText({ fpsWarning: 'Couldn’t switch to 4K60; staying at 4K30' }), 'Couldn’t switch to 4K60; staying at 4K30');
 
     const media = Object.create(RoomMedia.prototype);
     media.memberId = 1;
@@ -720,7 +723,7 @@ test('S1: sender constraints appear on publishing tile and sendMetrics preserves
     });
     const constraintEl = media.senderTile.querySelector('.sender-constraint');
     assert.equal(constraintEl.hidden, false);
-    assert.equal(constraintEl.textContent, "Sender's CPU is limiting the frame rate");
+    assert.equal(constraintEl.textContent, 'The sender’s CPU is limiting the frame rate');
     assert.equal(media.senderTile.querySelector('.gd').classList.contains('amber'), true);
   });
 });
@@ -2211,6 +2214,9 @@ test('S5: offline blocks beginCall/watch/toggleGame, preserves grace timer, and 
       m.redraw = () => { m.drawIssue(); };
       m.drawStage = () => { m.drawIssue(); };
       m.paintStatus = () => {};
+      // W238: beginCall draws the call card at once. The card is not under test
+      // and its mixer reads settings fields this fake document lacks.
+      m.drawCall = () => {};
       m.syncMics = () => {};
       m.stopSpeakingMonitor = () => {};
       m.stopPreview = () => {};
@@ -2492,6 +2498,7 @@ test('S5: stale async completions in connectionStats, capture, setInput, and pla
     try {
       let connectCalls = 0;
       const capMedia = Object.create(RoomMedia.prototype);
+      capMedia.rooms = new Map();
       capMedia.preferences = { ns: 'off', agc: true };
       capMedia.stopPreview = () => {};
       capMedia.monitorMic = () => {};
@@ -2508,8 +2515,8 @@ test('S5: stale async completions in connectionStats, capture, setInput, and pla
       };
       capMedia.call = capCall;
       const capPromise = capMedia.capture(capCall);
-      await Promise.resolve();
-      await Promise.resolve();
+      for (let i = 0; i < 20 && !releaseResume; i++) await Promise.resolve();
+      assert.ok(releaseResume, 'capture is waiting on context.resume()');
       // Simulate unplug (lost()) clearing transmit & sendTrack while context.resume() is pending
       capCall.transmit = null;
       capCall.sendTrack = null;
@@ -3295,7 +3302,7 @@ test('Windows tray tracks and stops a browser capture even before publication', 
   const media = Object.assign(Object.create(RoomMedia.prototype), {screenShare:share});
   await withFakeNavigator({mediaDevices:{getSupportedConstraints:()=>({}),getDisplayMedia:async()=>stream}},
     ()=>share.start(7, undefined, null));
-  assert.deepEqual(reports, [true, false]);
+  assert.deepEqual(reports, [{active:true, canPause:false, paused:false, screen:false}, false]);
   assert.equal(stopped, 1);
 });
 
@@ -3407,5 +3414,47 @@ test('Windows overlay promotes active speakers in large calls and stops when dis
   assert.deepEqual(latest.filter(r => r.speaking).map(r => r.id).sort(), [11,12]);
   media.setGameOverlay(false);
   assert.deepEqual(latest, []);
+  assert.equal(media.overlayTimer, null);
+});
+
+test('Mac game overlay gates the bridge, sanitizes scalars and sends complete heartbeats and a final empty roster', async t => {
+  const previous = globalThis.window, messages = [];
+  const mac = { features: [], request: async (method, payload) => messages.push([method, payload]) };
+  globalThis.window = { noiseMac: mac };
+  const room = { occupants: [0,-5,2.1,Number.MAX_SAFE_INTEGER+1,1,2,3,4,5,6,7,8,9],
+    members: new Map([[1, '\u2066\u202e\u0000\n\u2028' + '🪐'.repeat(50)], [2, '\r\n']]),
+    preview: { members: [{ member_id: 2, muted: true }] } };
+  const rgba = Buffer.alloc(32*32*4, 42).toString('base64');
+  const media = Object.assign(Object.create(RoomMedia.prototype), {
+    memberId: 1, life: new AbortController(), speakingHold: new SpeakingHold(() => {}, 0),
+    speakingMembers: new Set([2,9]), rooms: new Map([[7, room]]), call: {channel: 7, connected: true},
+    overlayAvatar: async id => id === 1 ? rgba : 'x'.repeat(5464),
+  });
+  t.after(() => {
+    media.setGameOverlay(false);
+    media.speakingHold.clear();
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  });
+  media.setGameOverlay(true);
+  assert.deepEqual(messages, []);
+  mac.features.push('gameOverlay');
+  media.updateGameOverlay();
+  await new Promise(resolve => setImmediate(resolve));
+  const size = messages.length;
+  media.updateGameOverlay();
+  assert.equal(messages.length, size);
+  media.updateGameOverlay(true);
+  assert.equal(messages.length, size + 1);
+  const [method, payload] = messages.at(-1);
+  assert.equal(method, 'reportGameOverlay');
+  assert.deepEqual(Object.keys(payload), ['members']);
+  assert.deepEqual(payload.members.map(row => row.id), [1,2,3,4,5,6,7,9]);
+  assert.deepEqual(payload.members[0], {id:1, name:'🪐'.repeat(48), muted:false, speaking:false, avatar:rgba});
+  assert.deepEqual(payload.members[1], {id:2, name:'Member', muted:true, speaking:false});
+  assert.equal(payload.members[7].speaking, true);
+  media.call = null;
+  media.updateGameOverlay();
+  assert.deepEqual(messages.at(-1), ['reportGameOverlay', {members:[]}]);
   assert.equal(media.overlayTimer, null);
 });

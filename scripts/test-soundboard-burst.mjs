@@ -98,9 +98,10 @@ async function joinVoice(b, channel) {
     await wait(150);
   }
   await b.evaluate(`document.querySelector('#voice-room-${channel} [data-action=join-voice]')?.click()`);
+  // W238: the first press on a device asks once, on a card.
   for (let i = 0; i < 40; i++) {
-    if (await b.evaluate(`document.querySelector('.join-actions button:last-child')?.checkVisibility()`)) {
-      await b.evaluate(`document.querySelector('.join-actions button:last-child').click()`);
+    if (await b.evaluate(`document.querySelector('.join-prompt [data-action=confirm-voice]')?.checkVisibility()`)) {
+      await b.evaluate(`document.querySelector('.join-prompt [data-action=confirm-voice]').click()`);
       break;
     }
     if (await b.evaluate(`!!document.querySelector('[data-action=dock-soundboard]')`)) break;

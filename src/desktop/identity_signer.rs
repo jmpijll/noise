@@ -17,8 +17,8 @@
 //! - Server-page commands require an actual focused foreground Noise window,
 //!   the currently shown non-launcher trusted server page, matching WebView
 //!   origins (`ipc_origin == page_origin == live_webview_origin`), a valid
-//!   stored SPKI session pin for that origin, and explicit native Win32 Yes/No
-//!   (default **No**) confirmation before signing.
+//!   stored SPKI session pin for that origin, and explicit native confirmation
+//!   (Cancel focused) before signing.
 
 use std::{
     collections::HashMap,
@@ -45,11 +45,7 @@ use windows::Win32::{
     Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     },
-    UI::WindowsAndMessaging::{
-        IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
-    },
 };
-use windows::core::PCWSTR;
 
 use crate::{cross_dm, identity::Fingerprint};
 
@@ -325,6 +321,7 @@ struct PinOwner {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfirmationPrompt {
     pub title: String,
+    pub verb: &'static str,
     pub body: String,
 }
 
@@ -390,7 +387,7 @@ fn dpapi_seal(entropy: &[u8], plain: &[u8]) -> Result<Vec<u8>, IdentityError> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out,
         )
-        .map_err(|_| IdentityError::Storage("Could not seal Noise ID with Windows DPAPI.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t protect your Noise ID with Windows.".to_owned()))?;
         let sealed = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
         let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
         Ok(sealed)
@@ -415,7 +412,7 @@ fn dpapi_open(entropy: &[u8], sealed: &[u8]) -> Result<SecretBytes, IdentityErro
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out,
         )
-        .map_err(|_| IdentityError::Storage("Could not unseal Noise ID with Windows DPAPI.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t unlock your Noise ID with Windows.".to_owned()))?;
         let slice = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
         let plain = SecretBytes::new(slice.to_vec());
         zeroize_slice(slice);
@@ -531,7 +528,7 @@ fn load_existing_key_in(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(IdentityError::Storage(
-                "Could not read the local Noise ID file.".to_owned(),
+                "Couldn’t read the local Noise ID file.".to_owned(),
             ));
         }
     };
@@ -541,31 +538,31 @@ fn load_existing_key_in(
 
 fn write_key_noclobber(dir: &Path, sealed: &[u8]) -> Result<bool, IdentityError> {
     fs::create_dir_all(dir)
-        .map_err(|_| IdentityError::Storage("Could not create Noise ID storage directory.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t create the folder for your Noise ID.".to_owned()))?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|_| IdentityError::Storage("Could not stage Noise ID file.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t prepare your Noise ID file.".to_owned()))?;
     temp.write_all(sealed)
         .and_then(|()| temp.as_file().sync_all())
-        .map_err(|_| IdentityError::Storage("Could not write Noise ID file.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t write Noise ID file.".to_owned()))?;
     match temp.persist_noclobber(key_file(dir)) {
         Ok(_) => Ok(true),
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(_) => Err(IdentityError::Storage(
-            "Could not persist Noise ID file.".to_owned(),
+            "Couldn’t save your Noise ID file.".to_owned(),
         )),
     }
 }
 
 fn write_key_atomic_replace(dir: &Path, sealed: &[u8]) -> Result<(), IdentityError> {
     fs::create_dir_all(dir)
-        .map_err(|_| IdentityError::Storage("Could not create Noise ID storage directory.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t create the folder for your Noise ID.".to_owned()))?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|_| IdentityError::Storage("Could not stage Noise ID replacement.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t prepare the new Noise ID file.".to_owned()))?;
     temp.write_all(sealed)
         .and_then(|()| temp.as_file().sync_all())
-        .map_err(|_| IdentityError::Storage("Could not write Noise ID replacement.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t write the new Noise ID file.".to_owned()))?;
     temp.persist(key_file(dir))
-        .map_err(|_| IdentityError::Storage("Could not replace Noise ID file.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t replace Noise ID file.".to_owned()))?;
     Ok(())
 }
 
@@ -669,13 +666,13 @@ fn load_key_state_in(dir: &Path) -> Result<LoadedKeyState, IdentityError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LoadedKeyState::Absent),
         Err(_) => {
             return Err(IdentityError::Storage(
-                "Could not read the local Noise ID file.".to_owned(),
+                "Couldn’t read the local Noise ID file.".to_owned(),
             ));
         }
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(IdentityError::Storage(
-            "Could not read the local Noise ID file.".to_owned(),
+            "Couldn’t read the local Noise ID file.".to_owned(),
         ));
     }
     let sealed = match fs::read(&path) {
@@ -683,7 +680,7 @@ fn load_key_state_in(dir: &Path) -> Result<LoadedKeyState, IdentityError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LoadedKeyState::Absent),
         Err(_) => {
             return Err(IdentityError::Storage(
-                "Could not read the local Noise ID file.".to_owned(),
+                "Couldn’t read the local Noise ID file.".to_owned(),
             ));
         }
     };
@@ -718,13 +715,13 @@ fn preserve_damaged_key_noclobber(dir: &Path, bytes: &[u8]) -> Result<(), Identi
 /// Keep unreadable bytes as `<name>.damaged-<time>[-n]` beside the original,
 /// never overwriting an earlier copy, and check what was written.
 fn persist_damaged_copy(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let fail = |what: &str| format!("Could not {what} damaged Noise ID file.");
+    let fail = |what: &str| format!("Couldn’t {what} the damaged Noise ID file.");
     fs::create_dir_all(dir)
-        .map_err(|_| "Could not create Noise ID storage directory.".to_owned())?;
+        .map_err(|_| "Couldn’t create the folder for your Noise ID.".to_owned())?;
     let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|_| fail("preserve"))?;
     temp.write_all(bytes)
         .and_then(|()| temp.as_file().sync_all())
-        .map_err(|_| "Could not write damaged Noise ID copy.".to_owned())?;
+        .map_err(|_| "Couldn’t copy the damaged Noise ID file.".to_owned())?;
     let stamp = now_secs().max(0);
     for n in 0..100u32 {
         let suffix = if n == 0 {
@@ -738,7 +735,7 @@ fn persist_damaged_copy(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), Stri
                 if fs::read(&dest).is_ok_and(|b| b == bytes) {
                     return Ok(());
                 }
-                return Err("Could not verify damaged Noise ID copy.".to_owned());
+                return Err("Couldn’t verify the copy of the damaged Noise ID file.".to_owned());
             }
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 temp = e.file;
@@ -793,7 +790,7 @@ pub fn import_local_key_in(
         LoadedKeyState::Damaged(damaged_bytes) => match mode {
             ImportMode::OnlyIfMissing => {
                 return Err(IdentityError::Storage(
-                    "The local Noise ID file is damaged and could not be read.".to_owned(),
+                    "Couldn’t read the damaged Noise ID file on this PC.".to_owned(),
                 ));
             }
             ImportMode::ReplaceExisting => {
@@ -828,7 +825,7 @@ pub fn import_local_key_in(
             }
             LoadedKeyState::Damaged(damaged_bytes) => match mode {
                 ImportMode::OnlyIfMissing => Err(IdentityError::Storage(
-                    "The local Noise ID file is damaged and could not be read.".to_owned(),
+                    "Couldn’t read the damaged Noise ID file on this PC.".to_owned(),
                 )),
                 ImportMode::ReplaceExisting => {
                     preserve_damaged_key_noclobber(dir, &damaged_bytes)?;
@@ -838,7 +835,7 @@ pub fn import_local_key_in(
                 }
             },
             LoadedKeyState::Absent => Err(IdentityError::Storage(
-                "Noise ID could not be verified after import.".to_owned(),
+                "Couldn’t verify your Noise ID after import.".to_owned(),
             )),
         }
     }
@@ -865,20 +862,20 @@ fn save_origin_state_in(
 ) -> Result<(), IdentityError> {
     let odir = origins_dir(dir);
     fs::create_dir_all(&odir)
-        .map_err(|_| IdentityError::Storage("Could not create origin state directory.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t create the server links folder.".to_owned()))?;
     let json_bytes = SecretBytes::new(
         serde_json::to_vec(state)
-            .map_err(|_| IdentityError::Storage("Could not serialize origin state.".to_owned()))?,
+            .map_err(|_| IdentityError::Storage("Couldn’t prepare your server links.".to_owned()))?,
     );
     let entropy = origin_entropy(normalized_origin);
     let sealed = dpapi_seal(&entropy, json_bytes.as_slice())?;
     let mut temp = tempfile::NamedTempFile::new_in(&odir)
-        .map_err(|_| IdentityError::Storage("Could not stage origin state file.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t prepare the server links file.".to_owned()))?;
     temp.write_all(&sealed)
         .and_then(|()| temp.as_file().sync_all())
-        .map_err(|_| IdentityError::Storage("Could not write origin state file.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t write the server links file.".to_owned()))?;
     temp.persist(origin_file(dir, normalized_origin))
-        .map_err(|_| IdentityError::Storage("Could not persist origin state file.".to_owned()))?;
+        .map_err(|_| IdentityError::Storage("Couldn’t save the server links file.".to_owned()))?;
     Ok(())
 }
 
@@ -1104,7 +1101,7 @@ fn save_protected<T: Serialize>(
     value: &T,
 ) -> Result<(), IdentityError> {
     let fail =
-        |what: &str| IdentityError::Storage(format!("Could not {what} Noise ID {}.", rec.label));
+        |what: &str| IdentityError::Storage(format!("Couldn’t {what} Noise ID {}.", rec.label));
     fs::create_dir_all(dir).map_err(|_| fail("create the folder for"))?;
     let json_bytes = SecretBytes::new(serde_json::to_vec(value).map_err(|_| fail("serialize"))?);
     let sealed = dpapi_seal(rec.entropy, json_bytes.as_slice())?;
@@ -1139,7 +1136,7 @@ fn save_route_epochs_in(dir: &Path, log: &RouteEpochLog) -> Result<(), IdentityE
 
 /// Refusal when a page's session names a pin another origin holds the link for.
 const PIN_HELD_ELSEWHERE: &str =
-    "This server's pin is linked to another server address on this PC. Remove that server first.";
+    "This server’s pin is linked to another server address on this PC. Remove that server first.";
 
 fn load_pin_owners_in(dir: &Path) -> Result<PinOwnerLog, &'static str> {
     load_protected(dir, PIN_RECORD).map_err(|problem| match problem {
@@ -1226,7 +1223,7 @@ fn claim_pin_owner_in(dir: &Path, pin_hex: &str, origin: &str) -> Result<(), &'s
         server_pin: pin_hex.to_owned(),
         origin: origin.to_owned(),
     });
-    save_pin_owners_in(dir, &log).map_err(|_| "Could not save Noise ID server link.")
+    save_pin_owners_in(dir, &log).map_err(|_| "Couldn’t save the Noise ID server link.")
 }
 
 fn release_pin_owner_in(dir: &Path, origin: &str) {
@@ -1426,29 +1423,9 @@ impl Drop for DialogGuard {
     }
 }
 
-/// Explicit native Win32 Yes/No dialog with **No** as the default button
-/// (`MB_DEFBUTTON2`).
+/// Only a press of the named action can authorize signing.
 pub fn confirm_native_dialog(hwnd: HWND, prompt: &ConfirmationPrompt) -> bool {
-    let title_w: Vec<u16> = prompt
-        .title
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let body_w: Vec<u16> = prompt
-        .body
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: owner HWND and NUL-terminated UTF-16 buffers stay alive for the
-    // duration of the modal `MessageBoxW` call.
-    unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            PCWSTR(body_w.as_ptr()),
-            PCWSTR(title_w.as_ptr()),
-            MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-        ) == IDYES
-    }
+    super::dialog::confirm(Some(hwnd), &prompt.title, &prompt.body, prompt.verb)
 }
 
 fn build_bind_prompt(
@@ -1471,8 +1448,7 @@ fn build_bind_prompt(
         None => String::new(),
     };
     let body = format!(
-        "Share your Noise ID with this server?\n\n\
-         Server: {site_line}\n\
+        "Server: {site_line}\n\
          Server pin:\n{}\n\n\
          Account on this server: {account_label} (Member #{member_id})\n{replace_note}\n\
          Your Noise ID:\n{}\n\n\
@@ -1484,6 +1460,7 @@ fn build_bind_prompt(
     );
     ConfirmationPrompt {
         title: "Link Noise ID to this server?".to_owned(),
+        verb: "Link",
         body,
     }
 }
@@ -1513,8 +1490,7 @@ fn build_route_prompt(
         None => String::new(),
     };
     let body = format!(
-        "{headline}\n\n\
-         DM home server: {site_line}\n\
+        "DM home server: {site_line}\n\
          DM home pin:\n{}\n\
          DM home channel: #{canonical_channel_id}\n\n\
          Your account: Member #{member_id}\n\
@@ -1526,7 +1502,11 @@ fn build_route_prompt(
         format_fingerprint_grouped(peer_fingerprint),
     );
     ConfirmationPrompt {
-        title: "Confirm DM home server?".to_owned(),
+        title: headline.to_owned(),
+        verb: match action {
+            RouteAction::Propose => "Propose",
+            RouteAction::Accept => "Accept",
+        },
         body,
     }
 }
@@ -1810,13 +1790,13 @@ where
         && existing.member_id != member_id
     {
         if !replace {
-            return Err("Wrong account for this server's Noise ID binding.");
+            return Err("Wrong account for this server’s Noise ID link.");
         }
         replacing_member = Some(existing.member_id);
     }
     // The session pin is the page's claim, not proof: a committed link made
     // under another pin is never moved silently. Relinking it is allowed only
-    // through the native dialog below, which names both pins (default No).
+    // through the native dialog below, which names both pins (default Cancel).
     let previous_pin_hex = state
         .binding
         .as_ref()
@@ -1833,12 +1813,12 @@ where
     // cancelling (or navigating away during) the first link dialog never leaves
     // an unwanted `default.bin` on disk before a backup restore.
     let (keypair, export, is_new_key) = match load_existing_key_in(dir)
-        .map_err(|_| "Could not load local Noise ID.")?
+        .map_err(|_| "Couldn’t load your Noise ID on this PC.")?
     {
         Some((pair, exp)) => (pair, exp, false),
         None => {
             let (pair, exp) = generate_ephemeral_key()
-                .map_err(|_| "Could not generate local Noise ID.")?;
+                .map_err(|_| "Couldn’t create a Noise ID on this PC.")?;
             (pair, exp, true)
         }
     };
@@ -1854,11 +1834,12 @@ where
     );
     if let Some(previous) = &previous_pin_hex {
         prompt.title = "Server pin changed. Relink Noise ID?".to_owned();
+        prompt.verb = "Relink";
         prompt.body = format!(
-            "WARNING: this server's pin is not the one your Noise ID was linked to.\n\n\
+            "The server’s pin has changed since you linked your Noise ID.\n\n\
              Linked pin:\n{}\n\n\
-             Continue only if the server's owner told you its identity changed. \
-             Otherwise choose No: the old link stays inactive.\n\n{}",
+             Continue only if the server’s owner told you its identity changed. \
+             Otherwise choose Cancel. The old link stays inactive.\n\n{}",
             format_fingerprint_grouped(previous),
             prompt.body,
         );
@@ -1877,9 +1858,9 @@ where
     // post-dialog re-verification. Never clobber if a key appeared concurrently.
     if is_new_key {
         let sealed = dpapi_seal(KEY_ENTROPY, export.pkcs8.as_slice())
-            .map_err(|_| "Could not seal local Noise ID.")?;
+            .map_err(|_| "Couldn’t protect your Noise ID on this PC.")?;
         let created = write_key_noclobber(dir, &sealed)
-            .map_err(|_| "Could not save local Noise ID.")?;
+            .map_err(|_| "Couldn’t save your Noise ID on this PC.")?;
         if !created {
             return Err("Noise ID changed while confirming. Try again.");
         }
@@ -1913,7 +1894,7 @@ where
         // Persist consumed challenge only; leave `state.binding` untouched
         // until the host confirms `bind_identity` via `commitIdentityBinding`.
         save_origin_state_in(dir, &origin, &state)
-            .map_err(|_| "Could not save Noise ID challenge state.")?;
+            .map_err(|_| "Couldn’t save Noise ID challenge state.")?;
         let mut store = pending_binds().lock().unwrap_or_else(|e| e.into_inner());
         store.retain(|_, v| now.saturating_sub(v.staged_at) <= PENDING_BIND_TTL_SECS);
         store.insert(
@@ -1942,7 +1923,7 @@ where
             bound_at: now,
         });
         save_origin_state_in(dir, &origin, &state)
-            .map_err(|_| "Could not save Noise ID server link.")?;
+            .map_err(|_| "Couldn’t save the Noise ID server link.")?;
     }
 
     Ok(json!({
@@ -2044,8 +2025,8 @@ where
         .map_err(|_| "Invalid identity proof")?;
 
     let local = local_identity_info_in(dir)
-        .map_err(|_| "Could not load local Noise ID.")?
-        .ok_or("Could not load local Noise ID.")?;
+        .map_err(|_| "Couldn’t load your Noise ID on this PC.")?
+        .ok_or("Couldn’t load your Noise ID on this PC.")?;
     if local.fingerprint != pending.fingerprint || local.public_key != pending.public_key {
         return Err("Local Noise ID changed before link completed.");
     }
@@ -2062,7 +2043,7 @@ where
         bound_at: now,
     });
     save_origin_state_in(dir, &origin, &state)
-        .map_err(|_| "Could not save Noise ID server link.")?;
+        .map_err(|_| "Couldn’t save the Noise ID server link.")?;
 
     Ok(json!({
         "committed": true,
@@ -2111,7 +2092,7 @@ where
 
     // Require existing local key & matching per-origin opt-in binding.
     let (keypair, export) = load_existing_key_in(dir)
-        .map_err(|_| "Could not load local Noise ID.")?
+        .map_err(|_| "Couldn’t load your Noise ID on this PC.")?
         .ok_or("Noise ID is not linked to this server.")?;
     let own_pubkey_b64 = cross_dm::encode_b64(&export.public_key);
 
@@ -2129,7 +2110,7 @@ where
         return Err("Noise ID is not linked to this server.");
     }
     if binding.member_id != member_id {
-        return Err("Wrong account for this server's Noise ID binding.");
+        return Err("Wrong account for this server’s Noise ID link.");
     }
     // Never sign a DM home for a pin whose link another origin holds (fail
     // closed); a link made before the owner log existed is recorded here.
@@ -2336,7 +2317,7 @@ where
         }
     }
     save_route_epochs_in(dir, &route_log)
-        .map_err(|_| "Could not save Noise ID route history.")?;
+        .map_err(|_| "Couldn’t save your Noise ID home conversation history.")?;
 
     Ok(json!({
         "action": action.as_str(),
@@ -2465,6 +2446,7 @@ mod tests {
         assert_eq!(declined.unwrap_err(), "Cancelled");
         let seen = seen.expect("a pin change always asks natively");
         assert!(seen.title.contains("Server pin changed"));
+        assert_eq!(seen.verb, "Relink");
         assert!(seen.body.contains(&format_fingerprint_grouped(&pin_hex(0xAA))), "names the linked pin");
         assert!(seen.body.contains(&format_fingerprint_grouped(&pin_hex(0xBB))), "names the new pin");
         assert_eq!(load_origin_state_in(dir.path(), ORIGIN_A).binding.unwrap().server_pin, pin_hex(0xAA));
@@ -3574,7 +3556,7 @@ mod tests {
         );
         assert_eq!(
             wrong_acct.unwrap_err(),
-            "Wrong account for this server's Noise ID binding."
+            "Wrong account for this server’s Noise ID link."
         );
 
         // 2. Different server pin rejected ("own server only")

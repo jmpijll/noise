@@ -1,11 +1,17 @@
 import { Peer, allocateTracks, settleable, streamTitle } from './room-media.mjs';
-import { picker, sharingMenu, senderHealth, senderConstraintText, toast, jpegUrl, selectVideoRtp, videoCandidatePair, hasStreamingBridge, INACTIVE_SHARE_MESSAGE } from './streaming.mjs';
+import { picker, sharingMenu, senderHealth, senderConstraintText, toast, liveSummary, jpegUrl, selectVideoRtp, videoCandidatePair, hasStreamingBridge, INACTIVE_SHARE_MESSAGE } from './streaming.mjs';
 import { removeSurface } from './extras.mjs';
 import { icon, setIcon } from './icons.mjs';
-import { MacShare, offerMacApp, preloadMacOffer } from './mac-share.mjs';
+import { canShareScreen } from './mac-settings.mjs';
+import { MacShare, offerMacApp, pauseNotice, preloadMacOffer } from './mac-share.mjs';
 
 const VOICE_SHARE_CONFLICT = 'conflict:voice_share_channel';
 const shareConflict = message => typeof message === 'string' && message.includes(VOICE_SHARE_CONFLICT);
+// W239 / design: share-audio. Ask first only when sound reaches wider than
+// the chosen window, tab or app (a whole monitor with audio in a browser).
+function browserWiderSound(video, audio) {
+  return !!(audio && audio.readyState !== 'ended' && video?.getSettings?.().displaySurface === 'monitor');
+}
 
 const ALL_VIDEO_CODECS = ['av1', 'h265', 'h264', 'vp9', 'vp8'];
 
@@ -155,8 +161,8 @@ export function fail4k60Gate(active, op, error, now = Date.now()) {
   if (active.fps4kFailures >= WEB_4K60_MAX_RETRIES) {
     active.fps4kRetryExhausted = true;
     active.fpsWarning = op.targetFps >= 60
-      ? 'Could not switch to 4K60; staying at 4K30'
-      : 'Could not step down to 4K30';
+      ? 'Couldn’t switch to 4K60; staying at 4K30'
+      : 'Couldn’t step down to 4K30';
   } else {
     const delay = Math.min(
       WEB_4K60_RETRY_BASE_MS * (2 ** (active.fps4kFailures - 1)),
@@ -256,6 +262,8 @@ export async function videoCodecOrder(preferred, target = {}, preview = null, na
     if (options.get(codec)?.unsupported === fewest && !order.includes(codec)) order.push(codec);
   };
   const hardware = codec => options.get(codec)?.hw === true;
+  // An empty room has no decoder reports for people who join later.
+  if (emptyRoom) prefer('h264');
   for (const codec of ['av1', 'h265']) {
     if (hardware(codec) && options.get(codec).ready) prefer(codec);
   }
@@ -420,13 +428,14 @@ export class ScreenShare {
       }).catch(() => {
         if (store.cancel.signal.aborted) return;
         this.nativeCheck = 'check_failed';
-        this.nativeNotice = 'Noise could not check the Windows capture helper.';
+        this.nativeNotice = 'Noise couldn’t check the Windows capture helper.';
         this.nativeCheckFinished();
       });
       window.addEventListener('noise-desktop-share', (event) => this.nativeStatus(event.detail), { signal: store.cancel.signal });
     } else {
       preloadMacOffer(this);
     }
+    window.addEventListener('noise-desktop-lifecycle', (event) => this.lifecycle(event.detail?.type), { signal: store.cancel.signal });
     window.addEventListener('pagehide', () => this.stop(), { signal: store.cancel.signal });
     this.store.cancel.signal.addEventListener('abort', () => this.close(), { once: true });
   }
@@ -441,8 +450,7 @@ export class ScreenShare {
     // Transition announcements use the call’s live region. These metrics update in place.
     parent.append(control, status);
     this.rooms.set(room.channel_id, { control, status, tracks: presence.tracks });
-    control.onclick = () => this.mac ? this.activate(room.channel_id, control)
-      : this.active ? this.stop() : this.begin(room.channel_id, control);
+    control.onclick = () => this.activate(room.channel_id, control);
     this.draw();
   }
 
@@ -475,7 +483,7 @@ export class ScreenShare {
     const current = this.active?.channel === channel;
     const dock = control.dataset.action === 'share-voice-screen';
     const live = current && this.active.live;
-    control.title = current ? (dock || this.mac ? (live ? 'Sharing' : 'Cancel share') : 'Stop sharing') : this.browserRetry === channel ? 'Use the system picker' : 'Share screen';
+    control.title = current ? (live ? 'Sharing' : 'Cancel share') : this.browserRetry === channel ? 'Use the system picker' : 'Share screen';
     // The voice panel's Go live button names itself with visible text.
     const label = control.querySelector('.vc-label');
     if (label) {
@@ -493,12 +501,14 @@ export class ScreenShare {
       // tooltip also carries the share's detail (encoder, codec, rate),
       // which no longer runs under your row (rc.4 owner feedback).
       control.setAttribute('aria-label',control.title);
-      if (this.mac) control.setAttribute('aria-haspopup','dialog');
+      control.setAttribute('aria-haspopup', live || (!current && (this.caps || this.mac)) ? 'dialog' : 'false');
       if (current && this.active.status) control.title += ' · ' + this.active.status;
     }
     control.setAttribute('aria-pressed',String(!!current));
     control.classList.toggle('is-active', !!current);
     control.classList.toggle('needs-picker', !current && this.browserRetry===channel);
+    // design: permission. A device that can never share has no button for it.
+    control.hidden = !current && !canShareScreen();
     // Stop remains reachable through the offline grace period even if
     // starting another capture is currently impossible.
     control.disabled = !current && (!!this.active || !!this.networkOffline ||
@@ -510,7 +520,7 @@ export class ScreenShare {
     this.menu?.refreshMac?.();
     const health = this.menu?.querySelector?.('.sender-health');
     if (health && this.active) health.textContent = senderHealth(this.active).details;
-    const summary = this.menu?.querySelector?.('.share-diagnostics div');
+    const summary = this.menu?.querySelector?.('.share-diagnostics:not(.share-health) div');
     if (summary && this.active?.diagnostics) summary.textContent = this.active.diagnostics;
     if (this.dock) this.updateControl(this.dock.channel,this.dock.control);
     for (const [channel, room] of this.rooms) {
@@ -555,11 +565,11 @@ export class ScreenShare {
     return { preview, order };
   }
 
-  configure(channel, from, mode) {
+  configure(channel, from, mode, review = null) {
     if (this.caps) this.nativeRooms.add(channel);
     const chosen = settleable();
-    picker(this,channel,from,mode,chosen.done);
-    if (mode !== 'start') {
+    picker(this,channel,from,mode,chosen.done,review);
+    if (mode !== 'start' && !review) {
       const active = this.active;
       const revision = active?.sourceRevision;
       chosen.promise.then(opts => {
@@ -574,6 +584,17 @@ export class ScreenShare {
     return chosen.promise;
   }
 
+  // W239: changing source opens the picker directly in a browser, and opens
+  // the one-choice Windows picker on Windows.
+  // `sound`: chosen from the Audio row, which asks for sound again.
+  changeSource(active, from = active?.from, sound = false) {
+    if (!active || active !== this.active || active.switching) return;
+    if (active.nativePending) { this.configure(active.channel, from, 'source'); return; }
+    const askAudio = sound || (!active.mutedAudio && !active.soundOff && this.preferences.audio !== false);
+    const nextOpts = { ...active.options, audioMode: askAudio ? 'source' : 'off' };
+    return this.change(active, nextOpts, 'source', sound ? null : active.mutedAudio || null);
+  }
+
   // Show the alternative before a picker confirmation. Never reuse a
   // source handle, change a saved preference or switch a live encoder.
   nativeSuggestion(channel) {
@@ -582,7 +603,7 @@ export class ScreenShare {
     if (this.retryH264?.channel === channel && preferred === this.retryH264.preference && codecs.includes('h264')) {
       const failed = this.retryH264.failed;
       return {codec:'h264', reason:'native_retry', failed,
-        notice:failed + ' could not start. Choose a new source to try native H.264.'};
+        notice:failed + ' couldn’t start. Choose a new source to try native H.264.'};
     }
     if (['av1','h265','h264'].includes(preferred) && !codecs.includes(preferred) && codecs.length) {
       return {codec:'auto', reason:'unsupported_codec',
@@ -614,7 +635,7 @@ export class ScreenShare {
     const notice = this.preferences.nativeGpu === false ? ''
       : retry ? retry.notice
       : this.browserRetry === channel ? 'Native capture failed on the previous attempt.'
-      : this.nativeAvailable && !nativeCodec ? 'NVENC cannot use ' + preferred.toUpperCase() + ' here. Choose Automatic in streaming settings to use native capture.'
+      : this.nativeAvailable && !nativeCodec ? 'NVENC can’t use ' + preferred.toUpperCase() + ' here. Choose Automatic in streaming settings to use native capture.'
       : this.nativeNotice;
     const reason = this.preferences.nativeGpu === false ? (window.__noiseDesktop?.startNativeShare ? 'disabled' : null)
       : retry ? retry.reason
@@ -673,6 +694,8 @@ export class ScreenShare {
           active.options = options = {...options, codec};
         }
         active.codec = options.codec;
+        // HDR needs AV1. Without it the share starts in standard colour.
+        active.options = options = {...options, hdr: this.preferences.hdr === true && this.caps.hdr === true && options.codec === 'av1'};
         active.nativePending = true;
         // The Windows app shows the local preview in a frame it serves;
         // the pictures never reach this page.
@@ -758,7 +781,7 @@ export class ScreenShare {
         active.retryPreference === (this.preferences.codec || 'auto')) {
       const failed = active.codec === 'av1' ? 'AV1' : 'HEVC';
       this.retryH264 = {channel:active.channel, failed, preference:active.retryPreference};
-      this.failed(active, Error('Native ' + failed + ' could not start. Choose Go live to try H.264.'));
+      this.failed(active, Error('Native ' + failed + ' couldn’t start. Choose Go live to try H.264.'));
       return;
     }
     this.browserRetry = active.channel;
@@ -777,6 +800,7 @@ export class ScreenShare {
     active.live = true;
     active.settled.done(true);
     this.announce?.('You are live' + (active.title ? ' · ' + active.title : ''));
+    if (!active.paused && (!active.mac || active.shareOnPick)) this.liveToast = liveSummary(this, active);
   }
 
   nativeStatus(detail) {
@@ -787,6 +811,7 @@ export class ScreenShare {
       return;
     }
     if (detail.shareId !== active.nativeId) return;
+    if (detail.state === 'paused' || detail.state === 'live') { this.nativePaused(active, detail); return; }
     if (detail.state === 'metrics' || detail.state === 'ready') {
       if (detail.sourceRevision < active.sourceRevision) return;
       if (detail.sourceRevision != null || detail.sourceChanged) this.noteAudioTarget(active, detail);
@@ -808,6 +833,9 @@ export class ScreenShare {
       if (detail.title) active.title = detail.title;
       if (detail.sourceChanged && active.mutedAudio === 'app' && active.gameAudioAvailable &&
           detail.audioMode === 'off' && !active.appAudioPaused) this.offerGameAudio(active);
+      if (detail.sourceChanged && active.live && !active.paused && this.liveToast?.isConnected) {
+        this.liveToast = liveSummary(this, active);
+      }
       if (detail.metrics) active.metrics = detail.metrics;
       if (detail.jpeg && !active.previewFrame && active.preview !== false) {
         const url = jpegUrl(detail.jpeg);
@@ -832,6 +860,85 @@ export class ScreenShare {
     }
   }
 
+  // The Windows app pauses a share when the PC locks or sleeps and when the
+  // shared window is minimised. It never starts again by itself.
+  nativePaused(active, detail) {
+    this.setPaused(active, detail.state === 'paused', detail.canResume === true);
+  }
+
+  setPaused(active, paused, canResume = false) {
+    active.paused = paused;
+    active.canResume = paused && canResume;
+    active.metrics = null;
+    active.status = paused ? 'Sharing paused' : active.nativePending ? this.nativeStatusText(active) : this.sharingStatus(active);
+    removeSurface(this.menu);
+    if (paused) {
+      removeSurface(this.liveToast);
+      pauseNotice(this, active, {current:() => this.active === active, resume:() => this.resume(active)});
+    } else active.pauseToast?.remove();
+    if (active.stream) this.reportBrowserShare(active);
+    this.draw();
+  }
+
+  // The page holds back its own browser capture (W193): nothing leaves this
+  // PC from the lock until the person presses Resume.
+  lifecycle(type) {
+    const away = this.away ||= new Set();
+    if (type === 'lock' || type === 'sleep') away.add(type);
+    else if (type === 'unlock') away.delete('lock');
+    else if (type === 'wake') away.delete('sleep');
+    else return;
+    const active = this.active;
+    if (!active?.stream) return;
+    if (!away.size) { if (active.paused) this.setPaused(active, true, true); return; }
+    const resuming = active.switching === 'resume';
+    if (!active.live || (active.switching && !resuming) || !this.canPause(active)) { this.stop(); return; }
+    for (const track of active.stream.getTracks()) track.enabled = false;
+    const paused = active.paused;
+    active.pauses = (active.pauses || 0) + 1;
+    this.setPaused(active, true);
+    if (!paused || resuming) this.writePaused(active, true).catch(() => {});
+  }
+
+  canPause(active) { return !!this.room?.(active.channel)?.streaming; }
+
+  // In order, so a slow pause never lands after the resume.
+  writePaused(active, paused) {
+    const write = () => this.store.host('streaming', {op:'set_paused', channel:active.channel, track:active.track,
+      generation:active.generation ?? null, paused});
+    return active.pauseWrite = (active.pauseWrite || Promise.resolve()).then(write, write);
+  }
+
+  async resume(active) {
+    if (this.active !== active || !active.canResume || active.switching) return;
+    if (this.networkOffline) { this.announce?.('Reconnect before changing your stream.'); return; }
+    active.switching = 'resume';
+    try {
+      if (active.nativePending) await window.__noiseDesktop.resumeNativeShare({shareId:active.nativeId});
+      else {
+        const { pauses } = active;
+        await this.writePaused(active, false);
+        // Locked again meanwhile: that pause was written after this resume.
+        if (this.active !== active || active.pauses !== pauses) return;
+        for (const track of active.stream.getTracks()) track.enabled = track.kind === 'video' || active.options.audioMode === 'source';
+        this.setPaused(active, false);
+      }
+    } catch (error) {
+      if (this.active === active) this.announce?.(error?.message || 'Couldn’t resume sharing. Try again.');
+    } finally {
+      active.switching = null;
+      if (this.active === active) this.draw();
+    }
+  }
+
+  // The Windows app keeps private notifications off a shared whole screen.
+  // Older apps read only a truthy or false value, so the end stays `false`.
+  // After a lock the app waits for `paused`, or ends the share itself.
+  reportBrowserShare(active = null) {
+    globalThis.window?.__noiseDesktop?.reportBrowserShare?.(!!active && {active:true, canPause:this.canPause(active), paused:!!active.paused,
+      screen:active.stream.getVideoTracks()[0]?.getSettings?.().displaySurface === 'monitor'});
+  }
+
   async startBrowser(active) {
     const { channel } = active;
     if (navigator.userActivation && !navigator.userActivation.isActive) {
@@ -851,6 +958,7 @@ export class ScreenShare {
         audio: displayAudioConstraints(active.options ? active.options.audioMode !== 'off' : this.preferences.audio),
         selfBrowserSurface: 'exclude',
         systemAudio: 'exclude',
+        windowAudio: 'window',
       });
       if (this.active !== active) {
         for (const t of stream.getTracks()) t.stop();
@@ -864,16 +972,13 @@ export class ScreenShare {
       // Take ownership before validating so failed() releases every track.
       active.stream = stream;
       this.checkChannel(channel);
-      globalThis.window?.__noiseDesktop?.reportBrowserShare?.(true);
+      this.reportBrowserShare(active);
       const [video] = stream.getVideoTracks();
       const [pickedAudio] = stream.getAudioTracks();
       if (!video || video.readyState === 'ended')
         throw Error('There is no active picture to share.');
       active.title = streamTitle(video.label, this.ownerName?.(), video.getSettings?.().displaySurface);
       const capturedHeight = video.getSettings?.().height;
-      active.hw4k60 = await probeHardware4k60(this.preferences.codec);
-      if (this.active !== active) return;
-      this.checkChannel(channel);
       const customPref = this.preferences.bitrate > 0 || (this.preferences.resolution && this.preferences.resolution < 1440) || fps !== 60;
       active.options = customPref
         ? {preset:'Custom',resolution:this.preferences.resolution,fps,
@@ -883,13 +988,17 @@ export class ScreenShare {
         : {preset:'Auto',resolution:1440,fps:60,bitrate:18,
             codec:this.preferences.codec,audioMode:pickedAudio ? 'source' : 'off',maintainFps:true};
       video.onended = () => { if (this.active === active) this.stop(); };
-      const chosen = await this.configure(channel,active.from,'start');
+      // W239: go live straight after the picker unless sound reaches wider than chosen.
+      const chosen = browserWiderSound(video, pickedAudio)
+        ? await this.configure(channel, active.from, 'start')
+        : { ...active.options };
       if (this.active !== active) return;
       if (!chosen || this.networkOffline) { this.stop(); return; }
       this.checkChannel(channel);
       // The chooser runs before the sheet. Discard sound declined there
       // instead of negotiating a silent Opus sender for the whole share.
       const audio = chosen.audioMode === 'source' ? pickedAudio : null;
+      active.soundOff = !!pickedAudio && !audio;
       for (const track of stream.getAudioTracks()) {
         if (track !== audio) { track.stop(); stream.removeTrack(track); }
       }
@@ -1076,7 +1185,7 @@ export class ScreenShare {
       const verified = sender.getParameters();
       const observedFps = verified?.encodings?.[0]?.maxFramerate;
       if (observedFps != null && observedFps !== targetFps) {
-        throw Error(`Sender did not apply target frame rate (${observedFps} != ${targetFps}).`);
+        throw Error(`Sender didn’t apply target frame rate (${observedFps} != ${targetFps}).`);
       }
     } catch (error) {
       if (!isStale()) {
@@ -1163,7 +1272,7 @@ export class ScreenShare {
     }
     active.qualityTimer = setInterval(async () => {
       const pc = active.peer?.pc;
-      if (sampling || this.active !== active || !pc) return;
+      if (sampling || this.active !== active || !pc || active.paused) return;
       sampling = true;
       try {
         const generation = active.fps4kGen;
@@ -1846,11 +1955,11 @@ export class ScreenShare {
       ['resolution','fps','maintainFps','cursor'].every(key => opts[key] === active.options[key]);
     const stream = mode === 'source' ? await navigator.mediaDevices.getDisplayMedia({
       video:captureConstraints(appliedOpts), audio:displayAudioConstraints(opts.audioMode!=='off'),
-      selfBrowserSurface:'exclude', systemAudio:'exclude',
+      selfBrowserSurface:'exclude', systemAudio:'exclude', windowAudio:'window',
     }) : null;
     const next = stream?.getVideoTracks()[0] || previous;
     if (stream && opts.audioMode==='off') for (const t of stream.getAudioTracks()) { t.stop(); stream.removeTrack(t); }
-    const sound = stream?.getAudioTracks()[0] || null;
+    let sound = stream?.getAudioTracks()[0] || null;
     // Both an existing sender and a newly negotiated one must stay silent
     // until the host accepts the replacement. A refused switch rolls back.
     if (sound) sound.enabled = false;
@@ -1860,6 +1969,24 @@ export class ScreenShare {
       if (this.networkOffline) throw Error('Reconnect before changing your stream.');
       oldParams = video.getParameters();
       if ((stream && !stream.getVideoTracks().length) || !next || next.readyState !== 'live') throw Error('The selected source has no picture.');
+      // W239: ask first only when the new browser source carries wider sound.
+      if (stream && browserWiderSound(next, sound)) {
+        const chosen = await this.configure(active.channel, active.from, 'source', { pendingStream: stream });
+        if (op.cancel || this.active !== active) return;
+        if (!chosen) {
+          op.cancel = true;
+          this.banner?.remove();
+          this.announce?.('Source selection cancelled or denied. Sharing is unchanged.');
+          return;
+        }
+        if (this.networkOffline) throw Error('Reconnect before changing your stream.');
+        opts.audioMode = chosen.audioMode;
+        if (opts.audioMode === 'off') {
+          op.soundOff = true;
+          for (const t of stream.getAudioTracks()) { t.stop(); stream.removeTrack(t); }
+          sound = null;
+        }
+      }
       op.committing = true; action.disabled = true;
       if (!rateOnly) {
         // A dismissed source chooser leaves the existing transition and
@@ -1897,7 +2024,7 @@ export class ScreenShare {
         active.audioPeer = newAudioPeer;
         newAudioPeer.life.signal.addEventListener('abort', () => ready.done(false), {once:true});
         await newAudioPeer.start([{track:sound, sendEncodings:[{maxBitrate:160_000, priority:'high', networkPriority:'high'}], map:{kind:'audio', direction:'publish', track, codec:'opus', audio_source:{kind:'game', video_track:active.track}}}], () => ready.done(true));
-        if (!await ready.promise) throw Error('Could not connect the new source audio.');
+        if (!await ready.promise) throw Error('Couldn’t connect the new source audio.');
         if (this.active !== active) return;
       }
       // Silence the previous binding before swapping its picture. Both new tracks
@@ -1994,6 +2121,7 @@ export class ScreenShare {
         }
         for (const track of active.stream.getTracks()) { track.onended = null; track.stop(); }
         active.stream = stream; active.title = title; next.onended = () => { if (this.active === active) this.stop(); };
+        this.reportBrowserShare(active);
         opts.audioMode = sound && sound.readyState !== 'ended' && stream.getAudioTracks().includes(sound) ? 'source' : 'off';
         if (opts.audioMode === 'source') this.observeBrowserAudio(active, sound);
       } else {
@@ -2034,7 +2162,7 @@ export class ScreenShare {
         if (wroteSource && this.active === active) {
           // Revalidate this same publication generation before compensating.
           try { await this.writeBrowserSettings(active,active.options,active.title); }
-          catch { throw Error('The host could not restore the previous stream title and rate.'); }
+          catch { throw Error('The server couldn’t restore the previous stream title and rate.'); }
         }
       }
       throw e;
@@ -2051,7 +2179,8 @@ export class ScreenShare {
     if (!active || active !== this.active || active.switching) return;
     const revision = active.sourceRevision;
     const requestedMode = opts.audioMode;
-    const askedForSound = mode === 'source' && !active.nativePending && opts.audioMode === 'source';
+    const askedForSound = mode === 'source' && !active.nativePending && opts.audioMode === 'source' &&
+      (active.options?.audioMode === 'source' || !!this.audioToast?.isConnected);
     const id = crypto.randomUUID();
     const op = active.switching = {id};
     const name = opts.source?.title || (mode === 'source' ? 'new source' : active.title);
@@ -2122,21 +2251,26 @@ export class ScreenShare {
       active.options = opts;
       if (mode === 'audio' || mode === 'source') {
         this.audioToast?.remove();
+        // Sound turned off by hand stays off through a source change.
+        if (mode === 'audio') active.soundOff = requestedMode === 'off';
+        else if (opts.audioMode !== 'off') active.soundOff = false;
+        else if (op.soundOff) active.soundOff = true;
         active.mutedAudio = opts.audioMode === 'off' && requestedMode === 'off' ? muteScope : null;
       }
       if (!active.nativePending) active.status = this.sharingStatus(active);
       banner.remove();
       if (mode === 'source') {
-        const missing = askedForSound && opts.audioMode === 'off';
+        const missing = !op.soundOff && (askedForSound || op.audioLost) && opts.audioMode === 'off';
         const reason = op.audioLost ? 'Source audio disconnected.' : 'The browser didn’t include audio.';
         if (missing) {
           const stream = active.stream;
           this.audioToast = toast('source-audio','Sharing video only',reason,'Change source',button => {
             if (this.active === active && active.stream === stream && !active.switching && !this.networkOffline)
-              this.configure(active.channel,button,'source');
+              this.changeSource(active, button);
           }, {persistent:true, dismissible:true});
         }
         this.announce?.('Now sharing ' + active.title + (missing ? ' without audio. ' + reason : ''));
+        if (active.live && !active.paused) this.liveToast = liveSummary(this, active);
       } else if (mode === 'audio') {
         this.announce?.(active.mutedAudio ? 'Stream audio muted' : active.audioNotice || 'Stream audio updated');
       } else this.announce?.('Stream settings updated');
@@ -2184,9 +2318,9 @@ export class ScreenShare {
       : error.name === 'NotAllowedError'
         ? 'Screen sharing was cancelled or denied.'
         : {
-            browser_media_disabled: 'Browser media is disabled on this host.',
+            browser_media_disabled: 'Browser media is disabled on this server.',
             track_busy: 'A track was just taken. Try sharing again.',
-            unsupported_codec: 'This browser and host could not agree on a video codec.',
+            unsupported_codec: 'This browser and server couldn’t agree on a video codec.',
           }[error.message] || error.message;
     this.error = { channel: active.channel, text };
     this.announce?.(text);
@@ -2197,13 +2331,14 @@ export class ScreenShare {
     const active = this.active;
     this.active = null;
     if (active?.mac) this.mac.stop(active);
-    if (active?.stream) globalThis.window?.__noiseDesktop?.reportBrowserShare?.(false);
+    active?.pauseToast?.remove();
+    if (active?.stream) this.reportBrowserShare();
     if (active) {
       this.onStopReporting?.(active);
       active.fps4kGen = (active.fps4kGen || 0) + 1;
       active.pending4kOp = null;
     }
-    removeSurface(this.sheet,this.menu,this.banner,this.limitToast,this.audioToast);
+    removeSurface(this.sheet,this.menu,this.banner,this.limitToast,this.audioToast,this.liveToast);
     if (active?.previewUrl) URL.revokeObjectURL(active.previewUrl);
     if (active?.live) this.announce?.('Sharing ended');
     active?.settled?.done(false);

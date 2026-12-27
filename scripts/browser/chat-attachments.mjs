@@ -23,12 +23,20 @@ async function login() {
 try {
   const page = await login();
   const read = code => page.evaluate(code);
+  // W199: a browser tab keeps the system's text menu (Noise leaves the
+  // right-click alone). Only an older Windows app, without that menu, gets
+  // Noise's Paste: its bridge is there for that one right-click.
+  const rightClick = (olderApp) => read(`(() => {
+    const field = document.querySelector('#message'), r = field.getBoundingClientRect();
+    field.focus();
+    if (${olderApp}) window.__noiseDesktop = {};
+    try { return field.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true,cancelable:true,clientX:r.left+14,clientY:r.top+10})); }
+    finally { if (${olderApp}) delete window.__noiseDesktop; }
+  })()`);
   const paste = async () => {
-    await read(`(() => {
-      const field = document.querySelector('#message'), r = field.getBoundingClientRect();
-      field.focus();
-      field.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true,cancelable:true,clientX:r.left+14,clientY:r.top+10}));
-    })()`);
+    assert.equal(await rightClick(false), true, 'the browser keeps its own text menu');
+    assert.equal(await read("document.querySelector('#context-menu').matches(':popover-open')"), false, 'no Noise menu over a text field in a browser');
+    assert.equal(await rightClick(true), false, 'an older Windows app gets the Noise text menu');
     const selector = '#context-menu button[data-key=paste]';
     await until('paste menu', () => read("!!document.querySelector('" + selector + "')?.checkVisibility()"));
     await read("document.querySelector('" + selector + "').click()");

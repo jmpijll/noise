@@ -29,6 +29,12 @@ import { q, poller, click, retryingApi, wait } from './util.mjs';
 const binaryArg = process.argv.indexOf('--binary');
 
 const { until, waitFor } = poller(150);
+// A second tab signing in. On a busy PC this has taken 40 s; a request past
+// the client's own 15 s limit leaves the sign-in form with a message, so say
+// what the tab shows when it fails.
+const tabSignedIn = (run, expression) => until('second tab signed in', () => run(expression), 90000).catch(async (e) => {
+  throw Error(e.message + ' — the tab shows: ' + await run("JSON.stringify({ path: location.pathname, panesHidden: document.querySelector('#panes')?.hidden, composer: document.querySelector('#message')?.getAttribute('aria-label'), rows: document.querySelectorAll('#feed .post').length, text: document.body.innerText.replace(/\\s+/g, ' ').slice(0, 300) })").catch(() => 'nothing'));
+});
 const size = (b, width, height) => b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
 // The feed row whose text includes `text` (a JS expression).
 const post = (text) => `[...document.querySelectorAll('#feed .post')].find((p) => p.textContent.includes(${JSON.stringify(text)}))`;
@@ -54,6 +60,14 @@ const holdOp = (b, op) => b.evaluate(`(() => {
     return window.realFetch(url, init);
   };
 })()`);
+async function openCommands(b) {
+  await b.evaluate("window.dispatchEvent(new CustomEvent('noise:palette',{cancelable:true}))");
+  await waitFor(b, 'palette open', q('#palette') + '.open');
+  await b.evaluate("(()=>{ const f=document.getElementById('palette-input'); f.value='commands'; f.dispatchEvent(new Event('input',{bubbles:true})); })()");
+  await waitFor(b, 'commands action', q('#palette [data-id=commands]'));
+  await click(b, '#palette [data-id=commands]');
+  await waitFor(b, 'commands open', '!' + q('#slash-pop') + '.hidden');
+}
 const type = (b, text) => b.evaluate(`(() => { const m = ${q('#message')}; m.focus(); m.value = ${JSON.stringify(text)}; m.dispatchEvent(new Event('input', { bubbles: true })); })()`);
 
 installCleanup();
@@ -196,7 +210,7 @@ try {
   await waitFor(b, 'message menu', `${q('#message-menu')}.matches(':popover-open')`);
   const items = await b.evaluate(`[...${q('#message-menu')}.querySelectorAll('button')].map((x) => x.textContent)`);
   // With the host's threads and pins (WP6), Start thread and Pin message too.
-  assert.deepEqual(items, ['Add reaction', 'Reply', 'Start thread', 'Pin message', 'Copy text', 'Copy link', 'Delete message'], 'the owner can delete; only the author edits');
+  assert.deepEqual(items, ['Add reaction', 'Reply', 'Start thread', 'Copy text', 'Copy link', 'Pin message', 'Delete message'], 'the owner can delete; only the author edits');
   // Esc inside More closes the menu only: focus returns to More, the NEW divider stays.
   await key(b, 'Escape');
   await waitFor(b, 'menu closed', `!${q('#message-menu')}.matches(':popover-open')`);
@@ -244,6 +258,23 @@ try {
 
   // Send lights up only with something to send.
   assert.equal(await b.evaluate(q('#send') + '.disabled'), true);
+  // A declined native edit must leave no change outside the undo history,
+  // including when removing a marker temporarily selects the whole line.
+  for (const [draft, start, end, direction, key, mods] of [
+    ['draft', 0, 5, 'backward', 'b', { ctrlKey: true }],
+    ['- ', 2, 2, 'forward', 'Enter', { shiftKey: true }],
+  ]) {
+    await type(b, draft);
+    await b.evaluate(`document.execCommand = () => false; ${q('#message')}.setSelectionRange(${start}, ${end}, '${direction}')`);
+    const snapshot = () => b.evaluate(`(m => [m.value, m.selectionStart, m.selectionEnd, m.selectionDirection])(${q('#message')})`);
+    try {
+      const before = await snapshot();
+      assert.equal(await prevented(b, key, mods), true);
+      assert.deepEqual(await snapshot(), before);
+    } finally {
+      await b.evaluate('delete document.execCommand');
+    }
+  }
   await type(b, 'hello');
   assert.equal(await b.evaluate(`${q('#send')}.disabled === false && ${q('#send')}.classList.contains('is-ready')`), true);
   await type(b, '   ');
@@ -266,13 +297,19 @@ try {
   await waitFor(b, 'disabled-only list', `!${q('#slash-pop')}.hidden`);
   assert.equal(await prevented(b, 'Tab', {}, q('#message')), false, 'Tab is not swallowed');
   assert.equal(await b.evaluate(q('#slash-pop') + '.hidden'), true);
-  // The Commands chip sets the draft aside and brings it back.
+  assert.equal(await b.evaluate(`(() => {
+    let count = 0;
+    document.getElementById('attach-files').addEventListener('click', e => { e.preventDefault(); count++; }, {once:true});
+    document.getElementById('attach').click();
+    return count;
+  })()`), 1, 'one Attach press opens the file input');
+  // The Commands item sets the draft aside and brings it back.
   await type(b, 'a draft I care about');
-  await click(b, '#slash-btn');
+  await openCommands(b);
   await waitFor(b, 'chip list', `!${q('#slash-pop')}.hidden && ${q('#message')}.value === '/'`);
   await key(b, 'Escape', {}, q('#message'));
   assert.equal(await b.evaluate(q('#message') + '.value'), 'a draft I care about', 'Esc restores the draft');
-  await click(b, '#slash-btn');
+  await openCommands(b);
   await type(b, '/shrug');
   await key(b, 'Enter', {}, q('#message'));
   assert.equal(await b.evaluate(q('#message') + '.value'), '/shrug ');
@@ -340,20 +377,20 @@ try {
       await waitFor(b, 'message menu', `${q('#message-menu')}.matches(':popover-open')`);
       await b.evaluate(`[...${q('#message-menu')}.querySelectorAll('button')].find((x) => x.textContent === 'Delete message').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: ${shiftKey} })); void 0`);
     };
+    // W242: deleting your own message removes it from view at once with Undo
+    // for 5 seconds (no confirmation dialog); Undo restores it and sends nothing.
     await openDelete(false);
-    await waitFor(b, 'delete question', `${q('#delete-dialog')}.open && ${q('#delete-preview')}.textContent.includes(${JSON.stringify(text)})`);
-    assert.equal(await b.evaluate('document.activeElement.id'), 'delete-cancel');
-    for (const type of ['keyDown', 'keyUp']) await b.send('Input.dispatchKeyEvent', {
-      type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}),
-    });
-    await waitFor(b, 'question closed', `!${q('#delete-dialog')}.open`);
+    await waitFor(b, 'own message hidden with Undo toast', `!${post(text)} && !!document.querySelector('.stream-toast[data-kind="delete"]')`);
+    assert.equal(await b.evaluate(q('#delete-dialog') + '.open'), false, 'own message delete skips the dialog');
+    assert.ok((await history()).some((m) => m.body === text), 'host still has message during 5s undo window');
+    await b.evaluate(`document.querySelector('.stream-toast[data-kind="delete"] button').click(); void 0`);
+    await waitFor(b, 'Undo restores message', `!!${post(text)} && !document.querySelector('.stream-toast[data-kind="delete"]')`);
     await wait(500);
-    assert.ok(await b.evaluate(`!!${post(text)}`), 'Cancel keeps the message');
-    assert.equal(await b.evaluate(q('#delete-preview') + '.textContent'), '', 'the closed question keeps no copy');
-    assert.ok((await history()).some((m) => m.body === text));
+    assert.ok((await history()).some((m) => m.body === text), 'Undo sends nothing to the host');
     await openDelete(true);
     await waitFor(b, 'Shift deletes at once', `!${post(text)}`, 15000);
     assert.equal(await b.evaluate(q('#delete-dialog') + '.open'), false, 'Shift skips the question');
+    assert.equal(await b.evaluate(`!!document.querySelector('.stream-toast[data-kind="delete"]')`), false, 'Shift skips Undo');
     await until('deleted on the host', async () => !(await history()).some((m) => m.body === text));
   }
 
@@ -393,7 +430,7 @@ try {
   assert.equal((await history()).filter((m) => m.body === 'dup check B').length, 1, 'B reached the host once');
 
   // Slash commands keep each channel's set-aside draft and clear only the
-  // invocation that completed. 1) /join from the Commands chip: the draft
+  // invocation that completed. 1) /join from the Commands item: the draft
   // comes back in #general once the call is connected, and a join that fails
   // (no microphone) keeps the command.
   const clips = h.channels.clips;
@@ -435,13 +472,15 @@ try {
   // The app settles a join within 53 s whatever happens (presence 15 s,
   // ICE gathering 8 s, the rtc offer 15 s, the media port 15 s): waited
   // for past that, so only a join that never settles times out.
+  // W238: only the first join on this device asks; later ones join at once.
   const confirmVoice = async () => {
     const button = '.join-prompt [data-action=confirm-voice]';
     await waitFor(b, 'voice choice', `${q(button)}?.checkVisibility()`);
     await click(b, button);
   };
-  const joinSettled = async (label) => {
-    await confirmVoice();
+  const joinSettled = async (label, asks) => {
+    if (asks) await confirmVoice();
+    else assert.ok(!await b.evaluate(`!!${q('.join-prompt')}`), label + ': the remembered choice joins without asking');
     await waitFor(b, label + ' (settled)', `${inCall} || !${q('#send')}.disabled`, 60000)
       .catch(async (e) => { throw Error(e.message + ' ' + JSON.stringify(await b.evaluate(`({ media: window.mediaLog, presenceAsked: window.presenceAsked, composer: ${q('#message')}.value, notice: document.querySelector('.media-notice')?.textContent || '', call: document.querySelector('.media-call')?.textContent || '' })`))); });
     const at = await b.evaluate(`({ connected: ${inCall}, status: ${q('#channel-description')}.textContent, notice: document.querySelector('.media-notice')?.textContent || '' })`);
@@ -452,10 +491,10 @@ try {
   const meId = (await hostApi('jamie', 'account', { op: 'whoami' })).member_id;
   const hostLeft = () => until('the host to drop the last call', async () => !(await hostApi('jamie', 'presence', { channel: h.channels.lounge })).voice_members?.includes(meId), 30000);
   await type(b, 'join draft');
-  await click(b, '#slash-btn');
+  await openCommands(b);
   await type(b, '/join Lounge');
   await key(b, 'Enter', {}, q('#message'));
-  await joinSettled('in the call');
+  await joinSettled('in the call', true);
   // The soundboard opened with Enter (keys as the keyboard sends them): its
   // button says aria-expanded="true", focus goes into it and Tab moves
   // through its controls (the browser's Tab); Esc closes it with focus back
@@ -496,7 +535,6 @@ try {
   await b.evaluate(`window.realGUM = navigator.mediaDevices.getUserMedia; navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('no mic for the test', 'NotFoundError')); void 0`);
   await type(b, '/join Lounge');
   await key(b, 'Enter', {}, q('#message'));
-  await confirmVoice();
   await waitFor(b, 'listen-only fallback', "document.querySelector('.media-call')?.textContent.includes('Listening only')");
   await b.evaluate("navigator.mediaDevices.getUserMedia = window.realGUM; document.querySelector('.media-call [data-action=leave-voice]').click()");
   await click(b, chan(general));
@@ -505,7 +543,7 @@ try {
   // 2) A slow /nick that finishes while you are in another channel: the
   // origin's set-aside draft comes back there.
   await type(b, 'nick draft');
-  await click(b, '#slash-btn');
+  await openCommands(b);
   await type(b, '/nick Jamie');
   await holdOp(b, 'set_profile');
   await key(b, 'Enter', {}, q('#message'));
@@ -541,10 +579,10 @@ try {
   await click(b, chan(general));
   await waitFor(b, 'refused /watch kept', `${q('#message')}.getAttribute('aria-label') === 'Message #general' && ${q('#message')}.value === '/watch Mara' && !${q('#send')}.disabled`);
   await type(b, '');
-  // A refused command from the Commands chip stays put across a channel
+  // A refused command from the Commands item stays put across a channel
   // switch: the set-aside draft does not replace it.
   await type(b, 'keep me aside');
-  await click(b, '#slash-btn');
+  await openCommands(b);
   await type(b, '/leave');
   await key(b, 'Enter', {}, q('#message'));
   await waitFor(b, '/leave refused', `${q('#message')}.value === '/leave' && !${q('#send')}.disabled`);
@@ -559,7 +597,6 @@ try {
   // open): nothing clears until it settles; refused, the command stays.
   await b.evaluate(`window.realGUM = navigator.mediaDevices.getUserMedia; navigator.mediaDevices.getUserMedia = () => new Promise((_, no) => { window.refuseMic = () => no(new DOMException('denied for the test', 'NotAllowedError')); }); void 0`);
   await b.evaluate(`document.querySelector('#voice-room-${h.channels.lounge} [data-action=join-voice]').click()`);
-  await confirmVoice();
   await waitFor(b, 'mic prompt pending', 'typeof window.refuseMic === "function"');
   await click(b, chan(general));
   await waitFor(b, 'general while joining', `${q('#message')}.getAttribute('aria-label') === 'Message #general'`);
@@ -693,11 +730,13 @@ try {
       roles: s.map((x) => [x.getAttribute('role'), x.getAttribute('aria-label'), x.tabIndex, x.textContent]) };
   })()`);
   assert.deepEqual(unrevealed, { text: false, links: 0, roles: [['button', 'Spoiler, activate to reveal', 0, '▒'.repeat(30)], ['button', 'Spoiler, activate to reveal', 0, '▒'.repeat(28)]] });
-  // Space reveals from the keyboard and mounts the text as written.
+  // Space reveals from the keyboard and mounts the hidden words; an
+  // attribute-free tag is formatting (MD), and nothing else is built.
   await b.evaluate(`${rowOf(hostileIds[2])}.querySelector('.spoiler').focus()`);
   await key(b, ' ');
   assert.deepEqual(await b.evaluate(`(() => { const s = ${rowOf(hostileIds[2])}.querySelector('.spoiler'); return [s.classList.contains('is-revealed'), s.textContent, s.getAttribute('role'), s.getAttribute('aria-expanded'), ${rowOf(hostileIds[2])}.contains(document.activeElement)]; })()`),
-    [true, 'spoiler <b>x</b>', null, 'true', true]);
+    [true, 'spoiler x', null, 'true', true]);
+  assert.deepEqual(await b.evaluate(`[...${rowOf(hostileIds[2])}.querySelector('.spoiler').querySelectorAll('*')].map((e) => [e.localName, e.attributes.length, e.textContent])`), [['strong', 0, 'x']]);
   // A reply quoting a spoiler conceals it.
   const secret = (await history()).find((m) => m.body.includes('secret.png'));
   await hostApi('jules', 'history', { op: 'send_message', channel_id: general, client_message_id: 'chat-spoiler-reply', body: 'no way', reply_to_seq: secret.seq, upload_ids: [] });
@@ -751,7 +790,8 @@ try {
   const topBefore = await b.evaluate(topOf);
   await key(b, 'Enter');
   const shownState = await concealed();
-  assert.deepEqual({ ...shownState, textColour: undefined }, { revealed: true, text: ['the ending', 'example.invalid', 'youtu', 'boss'], mask: null, textColour: undefined, previews: 0, blocks: ['P', 'BLOCKQUOTE', 'UL', 'DIV'] });
+  assert.deepEqual({ ...shownState, textColour: undefined }, { revealed: true, text: ['the ending', 'example.invalid', 'youtu', 'boss'], mask: null, textColour: undefined, previews: 0, blocks: ['DIV', 'BLOCKQUOTE', 'UL', 'DIV'] });
+  assert.equal(await b.evaluate(`${endingRow}.querySelector('.spoiler-block > div').className`), 'post-text', 'the first hidden line is message text');
   assert.ok(Math.abs((await b.evaluate(topOf)) - topBefore) <= 1, 'the revealed block moved');
   assert.equal(await b.evaluate(`${endingRow}.contains(document.activeElement)`), true, 'focus left the row on reveal');
   await b.evaluate(`(() => { const f = ${q('#feed')}; f.scrollTop = f.scrollHeight; f.dispatchEvent(new Event('scroll')); })()`);
@@ -817,6 +857,13 @@ try {
   await waitFor(b, 'slash list', `!${q('#slash-pop')}.hidden`);
   assert.deepEqual(await b.evaluate(`(() => { const f = ${q('#slash-pop .slash-foot')}; return f && [f.textContent.includes('/spoiler <text>') && f.textContent.includes('||text||'), f.querySelector('pre.slash-block').textContent, !!${q('#slash-opt-spoiler')}?.getAttribute('aria-description')?.includes('a line with only ||')]; })()`),
     [true, '||\nhidden lines\n||', true]);
+  const aboutSpoilers = q('#slash-pop .slash-foot button');
+  assert.equal(await b.evaluate(q('#spoiler-help') + '.hidden'), true);
+  await b.evaluate(aboutSpoilers + '.focus()');
+  await click(b, '#slash-pop .slash-foot button');
+  await waitFor(b, 'spoiler examples', q('#spoiler-help') + '.checkVisibility()');
+  await key(b, 'Escape', {}, aboutSpoilers);
+  await waitFor(b, 'back to commands', q('#spoiler-help') + '.hidden && !' + q('#slash-pop') + '.hidden && document.activeElement === ' + q('#message'));
   await type(b, '/jo');
   await waitFor(b, 'filtered slash list', `!${q('#slash-pop')}.hidden && !${q('#slash-pop .slash-foot')}`);
   await type(b, '');
@@ -1573,7 +1620,7 @@ try {
       return r.result?.value;
     };
     await b.send('Page.navigate', { url: h.signInUrl('jamie') }, { sessionId: tab });
-    await until('second tab signed in', () => inTab(`!document.querySelector('#panes').hidden && ${q('#message')}.getAttribute('aria-label') === 'Message #general' && !!${rowFor(msg.message_id)}`), 30000);
+    await tabSignedIn(inTab, `!document.querySelector('#panes').hidden && ${q('#message')}.getAttribute('aria-label') === 'Message #general' && !!${rowFor(msg.message_id)}`);
     await recordScan(token, '(window.rec.committed || 0) > 0');
     await hostApi('theo', 'history', { op: 'edit_message', channel_id: general, message_id: msg.message_id, body: conceal(token) });
     await until('the second tab drew the edit', () => inTab(concealedRow(msg.message_id)), 30000);
@@ -1605,10 +1652,10 @@ try {
       if (r.exceptionDetails) throw Error('[tab] ' + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
       return r.result?.value;
     };
-    await on.send('Page.enable', {}, { sessionId });
+    await on.send('Page.enable', {}, { sessionId, timeoutMs: 90000 });
     if (early) await on.send('Page.addScriptToEvaluateOnNewDocument', { source: early }, { sessionId });
     await on.send('Page.navigate', { url: h.signInUrl('jamie') }, { sessionId });
-    await until('second tab signed in', () => run(`!document.querySelector('#panes').hidden && ${q('#message')}.getAttribute('aria-label') === 'Message #general'`), 30000);
+    await tabSignedIn(run, `!document.querySelector('#panes').hidden && ${q('#message')}.getAttribute('aria-label') === 'Message #general'`);
     const page = { label: 'tab', evaluate: run, send: (method, params = {}, opts = {}) => on.send(method, params, { ...opts, sessionId }) };
     return { run, page, close: () => on.send('Target.closeTarget', { targetId }, { sessionId: null }) };
   };
@@ -1958,12 +2005,16 @@ try {
   await hostApi('rik', 'history', { op: 'toggle_reaction', channel_id: general, message_id: oldest.message_id, emoji: '🎯' });
   await waitFor(b, 'old message edited and reacted', `${post('patch notes')}.textContent.includes('(old edit)') && ${post('patch notes')}.textContent.includes('🎯')`, 30000);
 
-  // An empty channel welcomes you with one action.
+  // An empty channel welcomes you by name and adds no action of its own: the
+  // composer is it (W224), one press away and named for the channel.
   const empty = await hostApi('jamie', 'account', { op: 'create_channel', name: 'quiet-room', kind: 'text', private: false });
   await waitFor(b, 'new channel listed', `!!${q(`#channels button[data-id="${empty.channel_id}"]`)}`, 30000);
   await click(b, `#channels button[data-id="${empty.channel_id}"]`);
   await waitFor(b, 'welcome', `${q('#feed .feed-empty h3')}?.textContent === 'Welcome to #quiet-room'`);
-  await b.evaluate(`${q('#feed .feed-empty button')}.click()`);
+  assert.equal(await b.evaluate(`${q('#feed .feed-empty')}.querySelectorAll('button').length`), 0);
+  const emptyBox = await b.evaluate("(() => { const m = document.querySelector('#message'), r = m.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2; return { x, y, label: m.getAttribute('aria-label'), disabled: m.disabled, uncovered: document.elementFromPoint(x, y) === m }; })()");
+  assert.deepEqual([emptyBox.label, emptyBox.disabled, emptyBox.uncovered], ['Message #quiet-room', false, true]);
+  for (const type of ['mousePressed', 'mouseReleased']) await b.send('Input.dispatchMouseEvent', { type, x: emptyBox.x, y: emptyBox.y, button: 'left', clickCount: 1 });
   assert.equal(await b.evaluate("document.activeElement.id"), 'message');
   // Its first messages arrive while the window is in the background: the
   // host's marker stays at the start, and the jump bar counts them with the
@@ -2077,7 +2128,7 @@ try {
     check('the signing-out tab left at the local commit, the host sign-out request still pending: nothing of the session left (DOM, accessibility tree, select-all)', left && pending && !hits.length, JSON.stringify({ left, pending, hits }));
     const waitingText = await tab.run(`${q('#login-status')}.textContent`);
     await tab.run('window.failSignOut?.(); void 0');
-    const answered = await waitFor(tab.page, 'the host answer reported', `${q('#login-status')}.textContent === 'Signed out on this device. The host could not confirm sign-out.'`, 8000).then(() => true, () => false);
+    const answered = await waitFor(tab.page, 'the host answer reported', `${q('#login-status')}.textContent === 'Signed out on this device. The server couldn’t confirm sign-out.'`, 8000).then(() => true, () => false);
     check('the host answer is reported when it comes', answered, JSON.stringify({ waitingText, now: await tab.run(`${q('#login-status')}.textContent`) }));
     await tab.close().catch(() => {});
   }
@@ -3425,7 +3476,7 @@ try {
       return r.result?.value;
     };
     try {
-      await c.send('Page.enable', {}, { sessionId });
+      await c.send('Page.enable', {}, { sessionId, timeoutMs: 90000 });
       // In the client document: open()'s whoami, its answer held.
       await c.send('Page.addScriptToEvaluateOnNewDocument', { source: netHook + `if (location.pathname.startsWith('/client')) window.holdNext = 'whoami';` }, { sessionId });
       await c.send('Page.navigate', { url: h.signInUrl('sibling') }, { sessionId });

@@ -136,15 +136,12 @@
       document.documentElement.dataset.motion = mode;
       window.dispatchEvent(new CustomEvent('noise-motion-change', { detail: animate }));
     }
-    for (const id of ['motion-on', 'reduce-motion']) {
-      const input = $(id);
-      if (!input) continue;
-      input.checked = id === 'motion-on' ? animate : !animate;
-      input.disabled = reduced.matches;
+    if ($('reduce-motion')) {
+      $('reduce-motion').checked = !animate;
+      $('reduce-motion').disabled = reduced.matches;
+      $('reduce-help').hidden = !reduced.matches;
+      $('reduce-help').textContent = reduced.matches ? 'Reduced motion is enabled on your device.' : '';
     }
-    if ($('reduce-help')) $('reduce-help').textContent = reduced.matches
-      ? 'Reduced motion is enabled on your device.'
-      : 'Keep themes and avatars still and skip interface animations.';
     if ($('share-details-on')) $('share-details-on').checked = shareDetails;
     if ($('statusline-on')) $('statusline-on').checked = statusline;
     $('settings-edit-theme').hidden = !savedThemes.has(selected);
@@ -162,12 +159,10 @@
     hints = e.target.checked; paint(); persist();
     window.dispatchEvent(new CustomEvent('noise:keybinds'));
   });
-  for (const id of ['motion-on', 'reduce-motion']) {
-    $(id)?.addEventListener('change', (e) => {
-      motion = id === 'motion-on' ? e.target.checked : !e.target.checked;
-      paint(); persist();
-    });
-  }
+  $('reduce-motion')?.addEventListener('change', (e) => {
+    motion = !e.target.checked;
+    paint(); persist();
+  });
   $('share-details-on')?.addEventListener('change', (e) => {
     shareDetails = e.target.checked; paint(); persist();
   });
@@ -257,7 +252,7 @@
     const hidden = body.dataset.layout === 'phone' && !hardwareKey && !window.__noiseDesktop;
     if (hidden === (body.dataset.keyboardTools === 'hidden')) return;
     body.dataset.keyboardTools = hidden ? 'hidden' : 'shown';
-    for (const control of document.querySelectorAll('[data-page="keybinds"], #sl-shortcuts, #sd-mode, .row:has(#shortcut-hints)')) control.hidden = hidden;
+    for (const control of document.querySelectorAll('[data-page="keybinds"], #sl-shortcuts, .row:has(#shortcut-hints)')) control.hidden = hidden;
     if (!editor.open) paint();
     window.dispatchEvent(new CustomEvent('noise:keybinds'));
   }

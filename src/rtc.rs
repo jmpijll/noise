@@ -392,8 +392,46 @@ pub struct Gateway {
     inner: Arc<Inner>,
 }
 
+struct PublicAddress {
+    addr: SocketAddr,
+    verified: Option<Instant>,
+}
+
+impl PublicAddress {
+    // Apply the deadline at read time too. A stalled refresh must not
+    // extend the life of a retired candidate for offers or health probes.
+    fn current(&self, now: Instant) -> SocketAddr {
+        if self.verified.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(24 * 3600)) {
+            return ([0, 0, 0, 0], self.addr.port()).into();
+        }
+        self.addr
+    }
+
+    fn stale(&self, now: Instant) -> bool {
+        self.verified.is_some_and(|at| now.duration_since(at) >= Duration::from_secs(15 * 60))
+    }
+}
+
+#[test]
+fn a_failed_dns_refresh_warns_then_expires_even_during_another_lookup() {
+    let now = Instant::now();
+    let addr: SocketAddr = "93.184.216.34:47991".parse().unwrap();
+    let dns = PublicAddress { addr, verified: Some(now) };
+    let fixed = PublicAddress { addr, verified: None };
+    let at = |s| now + Duration::from_secs(s);
+    assert!(!dns.stale(at(899)));
+    assert!(dns.stale(at(900)));
+    assert_eq!(dns.current(at(86399)), addr);
+    assert!(dns.current(at(86400)).ip().is_unspecified());
+    assert_eq!(dns.current(at(86400)).port(), addr.port());
+    assert_eq!(fixed.current(at(172800)), addr);
+    assert!(!fixed.stale(at(172800)));
+}
+
 struct Inner {
     config: RtcConfig,
+    // Sampled once per offer, never on the packet path.
+    public: RwLock<PublicAddress>,
     upstream: Upstream,
     local: SocketAddr,
     shards: Arc<[ShardHandle]>,
@@ -556,6 +594,7 @@ impl Gateway {
         );
         Ok(Gateway {
             inner: Arc::new(Inner {
+                public: RwLock::new(PublicAddress { addr: config.public, verified: None }),
                 permits: Arc::new(Semaphore::new(config.max_sessions)),
                 pending_by_member: Arc::default(),
                 config,
@@ -577,7 +616,32 @@ impl Gateway {
 
     /// The advertised (public) address browsers are given.
     pub fn public_addr(&self) -> SocketAddr {
-        self.inner.config.public
+        self.inner.public.read().unwrap().current(Instant::now())
+    }
+
+    pub(crate) fn dns_stale(&self) -> bool {
+        self.inner.public.read().unwrap().stale(Instant::now())
+    }
+
+    /// Renew the timestamp even when a successful lookup returns the same IP.
+    pub(crate) fn dns_answer(&self, addr: SocketAddr, checked: Instant) {
+        debug_assert!(addr.is_ipv4() && addr.port() != 0 && !addr.ip().is_multicast());
+        *self.inner.public.write().unwrap() = PublicAddress {
+            addr,
+            verified: (!addr.ip().is_unspecified()).then_some(checked),
+        };
+    }
+
+    /// Change the candidate for future offers without rebinding the socket.
+    /// An unspecified address suspends new offers until DNS recovers.
+    pub fn set_public_addr(&self, address: SocketAddr) -> Result<()> {
+        anyhow::ensure!(
+            address.is_ipv4() == self.inner.local.is_ipv4()
+                && !address.ip().is_multicast() && address.port() != 0,
+            "invalid WebRTC candidate"
+        );
+        *self.inner.public.write().unwrap() = PublicAddress { addr: address, verified: None };
+        Ok(())
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -602,6 +666,10 @@ impl Gateway {
 
     pub(crate) async fn answer_with_voice(&self, offer: Offer, voice_id: Option<&str>) -> Result<Answer> {
         validate(&offer)?;
+        let public = self.public_addr();
+        if public.ip().is_unspecified() {
+            return Err(Error::UpstreamUnavailable.into());
+        }
         let parsed = SdpOffer::from_sdp_string(&offer.sdp).map_err(|_| Error::InvalidOffer)?;
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let shard_idx = (id as usize) % self.inner.shards.len();
@@ -672,12 +740,7 @@ impl Gateway {
             host_budget,
             watch_video_kbps,
         );
-        let sdp = session.negotiate(
-            self.inner.config.public,
-            parsed,
-            &offer.tracks,
-            video_target,
-        )?;
+        let sdp = session.negotiate(public, parsed, &offer.tracks, video_target)?;
         let local_ufrag = extract_ice_ufrag_from_sdp(&sdp);
         session.local_ufrag = local_ufrag.clone();
         let native = self.join_all(&offer, voice_id).await?;

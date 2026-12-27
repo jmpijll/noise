@@ -87,7 +87,7 @@ test(real ? 'streaming v1 conformance against the real host (NOISE_STREAMING_V1=
         return current.allocation;
       });
       return async()=>{
-        await bot.evaluate(shareControl+'.click()');
+        await bot.evaluate(shareControl+".click();document.querySelector('.sharing-menu:popover-open .danger')?.click()");
         await until('Theo stopped',async()=>!await rootOf('theo'));
       };
     };
@@ -171,7 +171,7 @@ test(real ? 'streaming v1 conformance against the real host (NOISE_STREAMING_V1=
       } finally { await stop(); }
     });
     if (!real) await t.test('desktop picker scope, one-use handles, bound transport and Stop over update',async()=>{
-      const b=await launchBrowser({label:'wp8-contract-picker',disableGpu:true});
+      const b=await launchBrowser({label:'wp8-contract-picker',disableGpu:true,profileRoot:h.profiles});
       try {
         await b.navigate(h.hostBase+'/client/');
         assert.equal(await b.evaluate("typeof window.__noiseDesktop?.listShareSources"),'undefined');
@@ -253,7 +253,7 @@ test(real ? 'streaming v1 conformance against the real host (NOISE_STREAMING_V1=
       const old=await proof('theo'),bot=h.botOf.theo;
       await bot.evaluate("document.querySelector('[data-action=leave-voice]').click()");
       await bot.evaluate("document.querySelector('#voice-room-"+channel+" [data-action=join-voice]').click()");
-      await bot.evaluate("document.querySelector('.join-actions button:last-child').click()");
+      await bot.evaluate("document.querySelector('.join-prompt [data-action=confirm-voice]')?.click()");
       for(let i=0;i<150;i++){
         const current=await proof('theo');
         if (current.client_id && current.occupancy!==old.occupancy) break;

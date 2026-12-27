@@ -173,7 +173,6 @@ export async function checkLifecycle({pub,view,samples,click,until}) {
   await until('publication retired',()=>view.evaluate('!document.querySelector(".media-tile video")'));
   const previous = (await samples()).length;
   await click(pub,liveButton);
-  await click(pub,sheet+' .submit');
   await play();
   const fresh = await until('replacement publisher and viewer',async()=>{
     const entries=(await samples()).slice(previous);

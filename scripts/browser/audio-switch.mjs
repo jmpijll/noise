@@ -46,7 +46,7 @@ function installSources(hz) {
     const stream = canvas.captureStream(60);
     const video = stream.getVideoTracks()[0];
     const settings = video.getSettings.bind(video);
-    const displaySurface = nextTone ? 'browser' : 'monitor';
+    const displaySurface = window.nextSurface || (nextTone ? 'browser' : 'monitor');
     video.getSettings = () => ({...settings(), displaySurface});
     const shade = sources.length % 2 ? '#284152' : '#39502a';
     const paint = now => {
@@ -178,14 +178,14 @@ async function click(page, s) {
 }
 async function join(key,hz) {
   const page = await launchBrowser({browser,label:'audio-'+key,headless:true,
-    disableGpu:process.env.NOISE_TEST_BROWSER_SOFTWARE !== '0'});
+    disableGpu:process.env.NOISE_TEST_BROWSER_SOFTWARE !== '0',profileRoot:host.profiles});
   clients.push(page);
   // Keep the desktop Output opener on screen even on small CI desktops.
   await page.send('Emulation.setDeviceMetricsOverride', {width:1280,height:800,deviceScaleFactor:1,mobile:false});
   await page.send('Page.addScriptToEvaluateOnNewDocument',{source:'if(window===top) ('+installSources.toString()+')('+hz+')'});
   await page.navigate(host.signInUrl(key));
   await click(page,'#channels button[data-id="'+host.channels.lounge+'"]');
-  await click(page,'.join-actions button:last-child');
+  await click(page,'.join-prompt [data-action=confirm-voice]');
   await until(page,'voice connection',q('.media-call')+"?.textContent.includes('Voice connected')");
   return page;
 }
@@ -207,8 +207,9 @@ async function change(pub,mode,choice,fromNotice=false) {
   if (fromNotice) await click(pub,'.stream-toast[data-kind=source-audio] button');
   else {
     await click(pub,liveButton);
-    await click(pub,menu+(mode==='source' ? ' .share-row' : ' button:nth-child(5)'));
+    await click(pub,menu+(mode==='source' ? ' [data-control=win]' : ' [data-control=vol]'));
   }
+  if (mode === 'source') return;
   await until(pub,mode+' dialog',q(sheet+' .share-audio select')+' !== null');
   await pub.evaluate(`(() => {
     const audio = document.querySelector('.stream-sheet[open] .share-audio select');
@@ -239,7 +240,6 @@ try {
   assert.equal(await viewer.evaluate('checkIsolationMeter()'),440);
   await listen(viewer,'Before sharing',null);
   await click(pub,liveButton);
-  await click(pub,sheet+' .submit');
   await until(pub,'live picture','!!'+q('.sender-tile'));
   await click(viewer,'.tile-watch:not(:disabled)');
   await until(viewer,'video playback',q('.media-tile video')+'?.videoWidth>0');
@@ -286,7 +286,7 @@ try {
   await pub.evaluate('window.before=writes; window.refuse=true');
   for (const [label,hz] of [['Mute stream audio',0],['Restore stream audio',1200]]) {
     await click(pub,liveButton);
-    const button = menu+' button:nth-child(6)';
+    const button = menu+' [data-control=volx], '+menu+' [data-control=vol]:not([disabled]) ~ [data-control=vol]';
     assert.equal(await pub.evaluate(q(button)+'.textContent'),label);
     await click(pub,button);
     await listen(viewer,label,hz);
@@ -326,9 +326,6 @@ try {
   await listen(viewer,'Restored Tab B after candidate ended',1800);
   assert.equal(await viewer.evaluate('videoMark()'),'blue');
   await pub.evaluate('window.nextTone=0');
-  await change(pub,'source','off');
-  await listen(viewer,'Silent display',0);
-  assert.equal(await pub.evaluate('!!'+q('.stream-toast[data-kind=source-audio]')),false);
   await change(pub,'source','source');
   await until(pub,'silent picker result','!document.querySelector(".share-switch")');
   await listen(viewer,'Picker supplied video without requested sound',0);
@@ -336,10 +333,6 @@ try {
   assert.match(await pub.evaluate(q('.voice-announcer')+'.textContent'),/without audio/i);
   const notice = '.stream-toast[data-kind=source-audio]';
   await pub.evaluate('window.warning='+q(notice)+'; window.cancelSource=true');
-  await click(pub,notice+' button');
-  assert.equal(await pub.evaluate(q(sheet+' .share-audio select')+'.value'),'source');
-  await click(pub,sheet+' .cancel');
-  assert.ok(await pub.evaluate('warning.isConnected'));
   await change(pub,'source','source',true);
   await until(pub,'cancelled system picker','!window.cancelSource && !document.querySelector(".share-switch")');
   assert.ok(await pub.evaluate('warning.isConnected'));
@@ -348,11 +341,22 @@ try {
   await click(pub,notice+' .dismiss');
   assert.equal(await pub.evaluate('!!'+q(notice)),false);
   await listen(viewer,'Dismissed notice',0);
+  // W239 (2127042): after dismissing the video-only notice, a plain Change source
+  // to another silent source does not repeat the dismissed warning, yet still asks
+  // the browser for sound if the next source has it.
+  await pub.evaluate('window.before=sources.length');
   await change(pub,'source','source');
-  await until(pub,'new warning','!!'+q(notice));
+  await until(pub,'silent change after dismiss','sources.length>before && !document.querySelector(".share-switch")');
+  assert.equal(await pub.evaluate('!!'+q(notice)),false);
+  await pub.evaluate('window.nextTone=1200');
+  await change(pub,'source','source');
+  await listen(viewer,'Tab C',1200);
+  await pub.evaluate('window.nextTone=0');
+  await change(pub,'source','source');
+  await until(pub,'new warning after active sound','!!'+q(notice));
   await pub.evaluate('window.nextTone=1200');
   await change(pub,'source','source',true);
-  await listen(viewer,'Tab C',1200);
+  await listen(viewer,'Tab C from warning',1200);
   assert.equal(await pub.evaluate('!!'+q('.stream-toast[data-kind=source-audio]')),false);
   await checkPublication(first,true);
   const initial = await volumes(viewer);
@@ -403,8 +407,10 @@ try {
   await listen(viewer,'Share stopped',null);
   assert.ok(await pub.evaluate("sources.flat().every(t=>t.readyState==='ended')"));
 
-  // Off before Go live must not leave the picker's sound running.
+  // W239 + soundOff: Off in the wider-sound confirmation sheet must stop the
+  // picker's sound and keep sound off across subsequent source changes.
   await until(viewer,'old watch retired','!'+q('.media-tile video'));
+  await pub.evaluate('window.nextSurface="monitor"; window.nextTone=1200');
   await click(pub,liveButton);
   await until(pub,'start audio choice','!!'+q(sheet+' .share-audio select'));
   await pub.evaluate(`(() => {
@@ -415,6 +421,21 @@ try {
   await click(pub,sheet+' .submit');
   await until(pub,'second live picture','!!'+q('.sender-tile'));
   assert.equal(await pub.evaluate("sources.at(-1).find(t=>t.kind==='audio')?.readyState"),'ended');
+  await click(viewer,'.tile-watch:not(:disabled)');
+  await until(viewer,'video-only playback',q('.media-tile video')+'?.videoWidth>0');
+  await listen(viewer,'Video only after declining wider sound',null);
+  await pub.evaluate('window.nextSurface=null; window.nextTone=1800');
+  await change(pub,'source','source');
+  await until(pub,'first declined-sound switch settled','!document.querySelector(".share-switch")');
+  await listen(viewer,'Declined sound stays off after source change',null);
+  await click(pub,liveButton);
+  await click(pub,menu+' .danger');
+  await until(viewer,'declined-sound watch retired','!'+q('.media-tile video'));
+
+  // A video-only start (browser supplied no sound) can add separate audio on Change source.
+  await pub.evaluate('window.nextSurface=null; window.nextTone=0');
+  await click(pub,liveButton);
+  await until(pub,'video-only live picture','!!'+q('.sender-tile'));
   await click(viewer,'.tile-watch:not(:disabled)');
   await until(viewer,'video-only playback',q('.media-tile video')+'?.videoWidth>0');
   await listen(viewer,'Video only at start',null);

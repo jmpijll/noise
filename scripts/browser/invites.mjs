@@ -4,9 +4,10 @@
 //   cargo build --locked --bin noise-server
 //   node scripts/browser/invites.mjs [--binary path] [--shots]
 //
-// Covers: the valid card (inviter, server, stats, name, avatar, join, saved
-// note, sign-in link, trust label) with and without the extended fields; the
-// six states (expired, used up, revoked, unknown, unreachable with Try again,
+// Covers: the short card (W241: inviter, server, address, name, folded picture,
+// Join, one Sign in link, details behind the information button) with and
+// without the extended fields; a visitor already signed in; the guest note in
+// the account dialog; the six states (expired, used up, revoked, unknown, unreachable with Try again,
 // key mismatch) plus a malformed link; a link used up between preview and
 // join; keyboard paths and 2 px focus rings; 44 px targets on a phone; the
 // three viewports (1440 × 900, 820 × 560, 390 × 844); the sign-in and
@@ -169,39 +170,58 @@ try {
   await visit(b, link(valid));
   for (const vp of Object.keys(VIEWPORTS)) {
     await viewport(b, vp);
-    const v = await b.evaluate(`({
+    const read = () => b.evaluate(`({
       state: ${q('#inv-card')}.dataset.state, mark: ${q('#inv-mark')}.textContent, by: ${q('#inv-by')}.textContent,
-      byAvatar: !!${q('#inv-by-avatar img')}, title: ${q('#inv-title')}.textContent,
-      stats: [...document.querySelectorAll('#inv-stats li')].map((li) => li.dataset.tone + ':' + li.textContent),
+      byAvatar: !!${q('#inv-by-avatar img')}, title: ${q('#inv-title')}.textContent, address: ${q('#inv-address')}.textContent,
       label: ${q('label[for=inv-name]')}.textContent, placeholder: ${q('#inv-name')}.placeholder, value: ${q('#inv-name')}.value,
-      help: ${q('#inv-name-help')}.textContent, legend: ${q('#inv-form legend')}.textContent.replace(/\\s+/g, ' ').trim(),
-      portraits: document.querySelectorAll('#inv-pick [data-portrait]').length, upload: ${q('#inv-upload')}.getAttribute('aria-label'),
-      go: ${q('#inv-go')}.textContent, goDisabled: ${q('#inv-go')}.getAttribute('aria-disabled'), hint: ${q('#inv-hint')}.checkVisibility() && ${q('#inv-hint')}.textContent,
-      saved: ${q('#inv-saved')}.textContent, alt: ${q('#inv-form .alt')}.textContent, stateHidden: ${q('#inv-state')}.hidden,
-      vf: ${q('#inv-vf')}.textContent, vfMark: ${q('#inv-vf')}.dataset.mark, host: ${q('#inv-host')}.textContent, terms: ${q('#inv-terms')}.textContent,
-      vfFont: getComputedStyle(${q('#inv-vf')}).fontFamily, dtFont: getComputedStyle(${q('#inv-host')}).fontFamily })`);
+      face: ${q('#inv-face')}.getAttribute('aria-label'), faceShown: !!${q('#inv-face-picture img')}, faceOpen: ${q('#inv-face')}.getAttribute('aria-expanded'),
+      folded: !${q('#inv-pick')}.checkVisibility(), portraits: document.querySelectorAll('#inv-pick [data-portrait]').length,
+      go: ${q('#inv-go')}.textContent, goDisabled: ${q('#inv-go')}.getAttribute('aria-disabled'), hint: ${q('#inv-hint')}.textContent,
+      alt: ${q('#inv-signin')}.textContent, altName: ${q('#inv-signin')}.getAttribute('aria-label'), stateHidden: ${q('#inv-state')}.hidden,
+      info: ${q('#inv-info')}.getAttribute('aria-label'), infoOpen: ${q('#inv-info')}.getAttribute('aria-expanded'), details: ${q('#inv-trust')}.checkVisibility(),
+      text: ${q('#inv-card')}.innerText })`);
+    const v = await read();
     const expect = {
-      state: 'valid', mark: 'AH', by: 'Mara invited you to join', byAvatar: true, title: 'After Hours',
-      stats: ['online:4 online', 'members:' + members + ' members'],
-      label: 'Your name', placeholder: 'What should people call you?', value: '',
-      help: 'Shown to people in After Hours. Change it any time.', legend: 'Avatar optional', portraits: 4, upload: 'Upload an image',
-      go: 'Join as a guest', goDisabled: 'true', hint: 'Enter a name to join',
-      saved: 'Your guest identity is saved in this browser. Set a password later to use it on other devices.',
-      alt: 'Have an account here? Sign in to After Hours', stateHidden: true,
-      vf: 'Server key matches this invite', vfMark: 'ok', host: host + ' · Noise ' + version + ' · key ' + key4, terms: 'invite expires in 6 days · 5 uses left',
+      state: 'valid', mark: 'AH', by: 'Mara invited you to join', byAvatar: true, title: 'After Hours', address: host,
+      label: 'Your name', placeholder: '', value: '', face: 'Choose your picture', faceShown: true, faceOpen: 'false', folded: true, portraits: 4,
+      go: 'Join', goDisabled: 'true', hint: 'Enter a name to join', alt: 'Sign in', altName: 'Sign in to After Hours', stateHidden: true,
+      info: 'About this invite', infoOpen: 'false', details: false,
     };
     for (const [k, want] of Object.entries(expect)) check(JSON.stringify(v[k]) === JSON.stringify(want), vp + ': valid card ' + k, { got: v[k], want });
-    check(/JetBrains Mono/.test(v.dtFont) && /Figtree/.test(v.vfFont), vp + ': trust details in mono, verification in the UI font', [v.vfFont, v.dtFont]);
+    check(!/online|members|key |expires|uses left|guest|Shown to people|Avatar/i.test(v.text), vp + ': nothing else is on the card', v.text);
+    await b.evaluate(`${q('#inv-info')}.click()`);
+    const d = await b.evaluate(`({ open: ${q('#inv-info')}.getAttribute('aria-expanded'), by: ${q('#inv-info')}.getAttribute('aria-describedby'),
+      shown: ${q('#inv-trust')}.checkVisibility(), vf: ${q('#inv-vf')}.textContent, mark: ${q('#inv-vf')}.dataset.mark,
+      meta: ${q('#inv-meta')}.textContent, terms: ${q('#inv-terms')}.textContent,
+      vfFont: getComputedStyle(${q('#inv-vf')}).fontFamily, dtFont: getComputedStyle(${q('#inv-meta')}).fontFamily })`);
+    check(d.open === 'true' && d.by === 'inv-trust' && d.shown && d.vf === 'Server key matches this invite' && d.mark === 'ok'
+      && d.meta === 'Noise ' + version + ' · key ' + key4 && d.terms === 'invite expires in 6 days · 5 uses left', vp + ': key, version, expiry and uses behind the information button', d);
+    check(/JetBrains Mono/.test(d.dtFont) && /Figtree/.test(d.vfFont), vp + ': details in mono, verification in the UI font', [d.vfFont, d.dtFont]);
+    if (vp === 'phone') await targets(b, 'phone valid card, details open');
+    await capture(b, 'details', vp);
+    await b.evaluate(`${q('#inv-info')}.click()`);
+    check(await b.evaluate(`!${q('#inv-trust')}.checkVisibility() && !${q('#inv-info')}.hasAttribute('aria-describedby')`), vp + ': and folds away again');
     const g = await layout(b, vp);
-    if (vp === 'compact') {
-      check(g.pageScroll, 'compact: the taller card scrolls', g);
-      await b.evaluate(`${q('#invite')}.scrollTop = 1e6`);
-      check(await b.evaluate(`${q('#inv-terms')}.getBoundingClientRect().bottom <= innerHeight`), 'compact: the trust label is reachable by scrolling');
-      await b.evaluate(`${q('#invite')}.scrollTop = 0`);
-    }
-    if (vp === 'phone') await targets(b, 'phone valid card');
+    check(!g.pageScroll, vp + ': the short card fits without scrolling', g);
     await capture(b, 'valid', vp);
+    await b.evaluate(`${q('#inv-face')}.click(); ${q('#inv-info')}.click()`);
+    check(await b.evaluate(`${q('#inv-face')}.getAttribute('aria-expanded') === 'true' && ${q('#inv-pick')}.checkVisibility() && !!${q('#inv-upload')}`), vp + ': a tap on the picture unfolds the pictures');
+    if (vp === 'phone') await targets(b, 'phone valid card, unfolded');
+    await capture(b, 'unfolded', vp);
+    await b.evaluate(`${q('#invite')}.scrollTop = 1e6`);
+    check(await b.evaluate(`${q('#inv-signin')}.getBoundingClientRect().bottom <= innerHeight`), vp + ': everything unfolded stays reachable');
+    await b.evaluate(`${q('#invite')}.scrollTop = 0; ${q('#inv-face')}.click(); ${q('#inv-info')}.click()`);
   }
+  await viewport(b, 'phone');
+  await b.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 470, deviceScaleFactor: 1, mobile: true });
+  await b.evaluate(`${q('#inv-name')}.blur(); ${q('#inv-name')}.focus()`);
+  await b.evaluate(`${q('#inv-name')}.scrollIntoView({ block: 'center' })`);
+  await wait(200);
+  const keyboard = await b.evaluate(`(() => { const n = ${q('#inv-name')}.getBoundingClientRect(), g = ${q('#inv-go')}.getBoundingClientRect();
+    return { nameTop: n.top, goBottom: g.bottom, height: innerHeight }; })()`);
+  check(keyboard.nameTop >= 0 && keyboard.goBottom <= keyboard.height, 'phone with the keyboard open: the name and Join are both in view', keyboard);
+  await capture(b, 'keyboard', 'phone');
+  await viewport(b, 'desktop');
   for (const [name, s] of Object.entries(STATES)) {
     h.fixtures.previewDown = !!s.down;
     await visit(b, s.url);
@@ -210,8 +230,9 @@ try {
       await viewport(b, vp);
       const got = await b.evaluate(`({ state: ${q('#inv-card')}.dataset.state, title: ${q('#inv-state-title')}.textContent, body: ${q('#inv-state-body')}.textContent,
         tone: ${q('#inv-state')}.dataset.tone, form: ${q('#inv-form')}.hidden, shown: !${q('#inv-state')}.hidden, retry: !${q('#inv-retry')}.hidden,
-        vf: ${q('#inv-vf')}.hidden ? '' : ${q('#inv-vf')}.dataset.mark, vfText: ${q('#inv-vf')}.textContent, host: ${q('#inv-host')}.textContent,
-        terms: ${q('#inv-terms')}.hidden, stats: ${q('#inv-stats')}.hidden, title2: ${q('#inv-title')}.textContent, by: ${q('#inv-by')}.hidden })`);
+        vf: ${q('#inv-vf')}.hidden ? '' : ${q('#inv-vf')}.dataset.mark, vfText: ${q('#inv-vf')}.textContent, meta: ${q('#inv-meta')}.textContent,
+        terms: ${q('#inv-terms')}.hidden, title2: ${q('#inv-title')}.textContent, by: ${q('#inv-by')}.hidden,
+        info: ${q('#inv-info')}.checkVisibility(), details: ${q('#inv-trust')}.checkVisibility() })`);
       const label = vp + ' ' + name;
       check(got.state === (s.state || name), label + ': state', got.state);
       check(got.shown && got.form, label + ': the state replaces the join section', got);
@@ -220,11 +241,13 @@ try {
       check(got.tone === s.tone, label + ': tone', got.tone);
       check(got.retry === !!s.retry, label + ': Try again only when unreachable', got.retry);
       check(got.vf === s.vf, label + ': trust label', got);
+      // A changed key is in full view; otherwise the key waits behind the button.
+      check(name === 'mismatch' ? got.details && !got.info : !got.details && got.info === (name !== 'malformed'), label + ': only a changed key is shown unasked', got);
       check(await b.evaluate(`${q('#inv-recover')}.hidden === ${s.vf !== 'ok'}`), label + ': recovery actions only after a matching key');
-      check(got.terms && got.stats, label + ': no terms or presence for a link that cannot be used', got);
+      check(got.terms, label + ': no terms for a link that cannot be used', got);
       // Privacy: a link that cannot be used shows nothing about the server.
       check(got.title2 === host && got.by, label + ': only the address is named', got);
-      if (name === 'mismatch') check(got.host === host + ' · expected key ' + wrongPin.slice(0, 4) + '…' + wrongPin.slice(-4) && got.vfText === 'Server key doesn’t match this invite', 'mismatch: says which key was expected', got);
+      if (name === 'mismatch') check(got.meta === 'expected key ' + wrongPin.slice(0, 4) + '…' + wrongPin.slice(-4) && got.vfText === 'Server key doesn’t match this invite', 'mismatch: says which key was expected', got);
       if (name === 'unreachable') {
         check(await b.evaluate(`document.activeElement === ${q('#inv-retry')}`), label + ': focus on Try again');
         if (vp === 'phone') await targets(b, 'phone unreachable');
@@ -245,7 +268,7 @@ try {
 
   h.fixtures.previewCounts = { online: 5, live_streams: 1 };
   await visit(b, link(valid));
-  check(JSON.stringify(await b.evaluate("[...document.querySelectorAll('#inv-stats li')].map((li) => li.textContent)")) === JSON.stringify(['5 online', members + ' members', '1 stream live']), 'explicit mockup counts render a live stream');
+  check(!/online|stream|members/.test(await b.evaluate(`${q('#inv-card')}.textContent`)), 'counts from the host are not shown');
   h.fixtures.previewCounts = null;
 
   // ---- an older host: no extended fields
@@ -253,12 +276,14 @@ try {
     const b = await open('legacy', 'desktop');
     h.fixtures.legacyPreview = true;
     await visit(b, link(valid));
-    const v = await b.evaluate(`({ title: ${q('#inv-title')}.textContent, by: ${q('#inv-by')}.textContent, byAvatar: !${q('#inv-by-avatar')}.hidden,
-      stats: ${q('#inv-stats')}.hidden, mark: ${q('#inv-mark svg')} != null, help: ${q('#inv-name-help')}.textContent, alt: ${q('#inv-form .alt')}.textContent,
-      vf: ${q('#inv-vf')}.textContent, host: ${q('#inv-host')}.textContent, terms: ${q('#inv-terms')}.textContent })`);
-    check(v.title === host && v.by === 'You’re invited to join' && !v.byAvatar && v.stats && v.mark, 'older host: the address, no inviter or presence', v);
-    check(v.help === 'Shown to people in this server. Change it any time.' && v.alt === 'Have an account here? Sign in to this server', 'older host: neutral copy', v);
-    check(v.vf === 'Server key matches this invite' && v.host === host + ' · key ' + key4 && v.terms === 'invite expires in 6 days · 5 uses left', 'older host: trust label from the link and the basic preview', v);
+    const v = await b.evaluate(`({ title: ${q('#inv-title')}.textContent, address: ${q('#inv-address')}.textContent, beside: ${q('#inv-head')}.classList.contains('is-address'),
+      by: ${q('#inv-by')}.textContent, byAvatar: !${q('#inv-by-avatar')}.hidden, mark: ${q('#inv-mark svg')} != null, alt: ${q('#inv-signin')}.getAttribute('aria-label') })`);
+    check(v.title === host && v.address === '' && v.beside && v.by === 'You’re invited to join' && !v.byAvatar && v.mark, 'older host: the address once, no inviter', v);
+    check(v.alt === 'Sign in to this server', 'older host: neutral sign-in name', v);
+    await b.evaluate(`${q('#inv-info')}.click()`);
+    const t = await b.evaluate(`({ vf: ${q('#inv-vf')}.textContent, meta: ${q('#inv-meta')}.textContent, terms: ${q('#inv-terms')}.textContent })`);
+    check(t.vf === 'Server key matches this invite' && t.meta === 'key ' + key4 && t.terms === 'invite expires in 6 days · 5 uses left', 'older host: details from the link and the basic preview', t);
+    await capture(b, 'older-host', 'desktop');
 
     await visit(b, link(usedUp));
     check(await b.evaluate(`${q('#inv-state-body')}.textContent`) === 'All its uses are taken. Ask the person who sent it for a new link.', 'older host: used up reads without the use count', await b.evaluate(`${q('#inv-state-body')}.textContent`));
@@ -278,17 +303,24 @@ try {
     await b.evaluate(`${q('#entry-mode')}.click()`);
     await waitFor(b, 'back on the invite', `!${q('#invite')}.hidden && ${q('#entry')}.hidden`);
     check(await b.evaluate(`document.activeElement === ${q('#inv-name')}`), 'back on the invite, the name field has focus');
-    // A pasted link opens the same page; a foreign one is refused on the form.
+    // A pasted link opens the same page; a foreign one goes only to that server.
     await b.navigate('about:blank');
     await b.navigate(h.origin + '/client/');
     await waitFor(b, 'sign-in page', `!${q('#entry')}.hidden && ${q('#entry-mode')}.onclick != null`);
     await b.evaluate(`${q('#entry-mode')}.click()`);
     check(await b.evaluate(`${q('#entry-title')}.textContent === 'Join with an invite' && ${q('#submit-login')}.textContent === 'Continue' && !${q('#guest-fields')}.hidden`), 'paste form');
-    await b.evaluate(`${q('#invite-link')}.value = 'https://elsewhere.invalid/client/#${h.pin}.${valid}'; ${q('#login')}.requestSubmit(); void 0`);
-    check(await b.evaluate(`${q('#login-status')}.textContent`) === 'Open the invite on its host or paste a native Noise invite here.', 'a link for another host stays on the form');
+    await b.evaluate(`window.open=(...args)=>{window.destination=args}; ${q('#invite-link')}.value = 'https://elsewhere.invalid/client/#${h.pin}.${valid}~9'; ${q('#login')}.requestSubmit(); void 0`);
+    check(await b.evaluate(`window.destination?.[0]==='https://elsewhere.invalid/client/#${h.pin}.${valid}~9' && window.destination[2]==='noopener,noreferrer' && ${q('#invite')}.hidden && !${q('#invite-link')}.value`), 'foreign room invite opens there and leaves no secret here');
+    await b.evaluate(`window.previewChecks=0;const actualFetch=window.fetch;window.fetch=(url,init)=>{
+      if(init?.body && typeof init.body==='string' && init.body.includes('preview_invite') && ++window.previewChecks===1)
+        return Promise.resolve(new Response(JSON.stringify({ok:false,error:'rate_limited'}),{status:429}));
+      return actualFetch(url,init);
+    }`);
     await b.evaluate(`${q('#invite-link')}.value = ${JSON.stringify(link(valid))}; ${q('#login')}.requestSubmit(); void 0`);
+    await waitFor(b, 'waiting after shared limit', `${q('#inv-by-text')}.textContent.includes('Waiting') && ${q('#inv-state')}.hidden && ${q('#inv-card')}.dataset.state==='loading'`);
     await waitFor(b, 'pasted invite', `!${q('#invite')}.hidden && ${q('#inv-card')}.dataset.state === 'valid'`);
     check(await b.evaluate(`${q('#inv-title')}.textContent === 'After Hours' && ${q('#invite-link')}.value === ''`), 'a pasted link opens the invite page and leaves the field');
+    check(await b.evaluate("window.previewChecks===2"), 'automatically retries only the preview');
     check(b.pageErrors.length === 0, 'paths: no page errors', b.pageErrors);
   }
 
@@ -363,7 +395,7 @@ try {
       return preview.status === state;
     });
     await visit(b, link(once));
-    check(await b.evaluate(`${q('#inv-title')}.textContent === location.host && ${q('#inv-stats')}.hidden && ${q('#inv-by-avatar')}.hidden && !${q('#inv-host')}.textContent.includes('Noise ')`), state + ': recovery names only the address');
+    check(await b.evaluate(`${q('#inv-title')}.textContent === location.host && ${q('#inv-by-avatar')}.hidden && !${q('#inv-meta')}.textContent.includes('Noise ')`), state + ': recovery names only the address');
     check(await b.evaluate(`${q('#inv-card')}.dataset.state === 'valid' && ${q('#inv-go')}.textContent === 'Finish joining' && ${q('#inv-terms')}.textContent === 'finishing your earlier join'`), state + ': this browser can finish its earlier join', await b.evaluate(`${q('#inv-terms')}.textContent`));
     if (shotDir && state === 'exhausted') {
       for (const vp of Object.keys(VIEWPORTS)) {
@@ -414,6 +446,10 @@ try {
         sameSession: passwordSession === sessionStorage.getItem('noise.web.session.v1'),
         passwordAccount: ${q('#user-name')}.textContent === 'Jamie',
         noPlaintext: !localStorage.getItem('noise.web.guest.v1'),
+        diag: (() => {
+          const a = JSON.parse(passwordSession || 'null'), b = JSON.parse(sessionStorage.getItem('noise.web.session.v1') || 'null');
+          return { before: a && Object.keys(a), after: b && Object.keys(b), token: a?.token === b?.token };
+        })(),
         pending: await hasPendingJoin(${JSON.stringify({ pin: h.pin, invite: invite.invite })}),
       };
     })()`);
@@ -504,7 +540,26 @@ try {
     await wait(200);
     check(await b.evaluate('window.joinRequests') === 0 && await b.evaluate(`document.activeElement === ${q('#inv-name')} && ${q('#inv-live')}.textContent === 'Enter a name to join.'`), 'Enter with no name stays on the field and says why');
     await b.send('Input.insertText', { text: 'Nova' });
-    check(await b.evaluate(`${q('#inv-go')}.getAttribute('aria-disabled') === 'false' && !${q('#inv-hint')}.checkVisibility()`), 'a name enables Join');
+    check(await b.evaluate(`${q('#inv-go')}.getAttribute('aria-disabled') === 'false' && ${q('#inv-hint')}.textContent === ''`), 'a name enables Join');
+    // The information button, the picture, the name: then the unfolded pictures.
+    await key(b, 'Tab', { shift: true });
+    f = await b.evaluate(focusInfo);
+    check(f.id === 'inv-face' && f.ring, 'Shift+Tab reaches the picture', f);
+    await key(b, 'Tab', { shift: true });
+    f = await b.evaluate(focusInfo);
+    check(f.id === 'inv-info' && f.ring, 'and then the information button', f);
+    await key(b, 'Enter');
+    check(await b.evaluate(`${q('#inv-info')}.getAttribute('aria-expanded') === 'true' && ${q('#inv-trust')}.checkVisibility()`), 'Enter opens the details');
+    await key(b, 'Enter');
+    await key(b, 'Tab');
+    await key(b, 'Space');
+    check(await b.evaluate(`${q('#inv-face')}.getAttribute('aria-expanded') === 'true'`), 'Space unfolds the pictures');
+    await key(b, 'Tab');
+    await key(b, 'Tab');
+    await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    check(await b.evaluate(`document.activeElement === ${q('#inv-face')} && ${q('#inv-pick')}.hidden`), 'Escape folds them and returns to the picture');
+    await key(b, 'Space');
+    await key(b, 'Tab');
     const order = [];
     for (let i = 0; i < 7; i++) {
       await key(b, 'Tab');
@@ -533,7 +588,7 @@ try {
     check(arrival.rooms >= 1, 'first arrival: the voice rooms are visible', arrival);
     check(arrival.row === 'Nova joined After Hours · invited by Mara' && arrival.dot === 'dotlive g', 'first arrival: the joined row', arrival);
     check(await b.evaluate("[...document.querySelectorAll('#feed .ev[data-kind=join]')].filter((r) => r.textContent.includes('Nova joined')).length") === 1, 'first join produces exactly one join row');
-    check(arrival.hint && arrival.hintText.startsWith('Streaming games? The Windows app captures straight from the GPU.'), 'first arrival: the Windows app is suggested after joining', arrival);
+    check(!arrival.hint, 'first arrival: no Windows suggestion during joining', arrival);
     check(arrival.focus, 'first arrival: focus in the composer', arrival);
     await until('the chosen portrait saved', async () => {
       const m = (await hostApi('jamie', 'account', { op: 'list_members' })).members.find((x) => x.display_name === 'Nova');
@@ -552,6 +607,9 @@ try {
     }
     await viewport(b, 'desktop');
 
+    await b.evaluate(`${q('#message')}.value='Hello'; ${q('#compose-form')}.requestSubmit()`);
+    await waitFor(b, 'Windows app suggestion after sending', `${q('#desktop-hint')}.checkVisibility()`);
+    check(arrival.hintText.startsWith('Noise for Windows streams games better.'), 'the Windows offer names its benefit');
     // The suggestion is dismissed by keyboard and not shown again.
     await b.evaluate(`${q('#desktop-hint-close')}.focus()`);
     f = await b.evaluate(focusInfo);
@@ -627,7 +685,7 @@ try {
     } finally { h.fixtures.busyWhoami = false; }
     const busy = await b.evaluate(`({ status: ${q('#inv-status')}.textContent, go: ${q('#inv-go')}.textContent, off: ${q('#inv-go')}.getAttribute('aria-disabled'),
       name: ${q('#inv-name')}.value, readOnly: ${q('#inv-name')}.readOnly, invite: !${q('#invite')}.hidden })`);
-    check(busy.status === 'You joined, but ' + new URL(h.origin).host + ' is busy. Press Join again in a moment.' && busy.go === 'Join as a guest'
+    check(busy.status === 'You joined, but ' + new URL(h.origin).host + ' is busy. Press Join again in a moment.' && busy.go === 'Join'
       && busy.off === 'false' && busy.name === 'Pip' && !busy.readOnly && busy.invite, 'a busy host after joining: said so, Join usable again', busy);
     const members = async () => (await hostApi('jamie', 'account', { op: 'list_members' })).members.filter((m) => m.display_name === 'Pip').length;
     check(await members() === 1, 'the join itself went through once');
@@ -640,6 +698,120 @@ try {
     check(await members() === 1, 'Join again opened the same membership');
     await capture(b, 'first-arrival', 'phone');
 
+  }
+
+  // ---- somebody already signed in here: Join, without a name (W241)
+  {
+    for (const x of browsers.splice(0)) await x.close().catch(() => {});
+    const invite = (await h.invite('mara', { maxUses: 1 })).invite;
+    const b = await open('signed-in', 'desktop');
+    await visit(b, link(invite));
+    await b.send('Input.insertText', { text: 'Sam' });
+    await key(b, 'Enter');
+    const inside = () => waitFor(b, 'inside as Sam', `!${q('#panes')}.hidden && ${q('#invite')}.hidden && !${q('#message')}.disabled && ${q('#user-name')}.textContent === 'Sam'`, 30000);
+    await inside();
+    const sam = async () => (await hostApi('jamie', 'account', { op: 'list_members' })).members.filter((m) => m.display_name === 'Sam');
+    await until('the shown picture saved', async () => !!(await sam())[0]?.avatar_hash);
+    check(true, 'the picture shown on the card is saved without choosing one');
+
+    const card = () => b.evaluate(`({ state: ${q('#inv-card')}.dataset.state, who: ${q('#inv-who')}.checkVisibility(), go: ${q('#inv-go')}.textContent,
+      off: ${q('#inv-go')}.getAttribute('aria-disabled'), focus: document.activeElement.id, panes: ${q('#panes')}.hidden,
+      session: !!sessionStorage.getItem('noise.web.session.v1'), joins: window.joinRequests, mic: window.micRequests })`);
+    const held = async (url, label) => {
+      await visit(b, url);
+      await waitFor(b, label + ': ready', `${q('#inv-go')}.textContent === 'Join' && ${q('#inv-who')}.hidden`).catch(async (e) => { throw Error(e.message + ' ' + JSON.stringify(await card())); });
+      await wait(400);
+      const v = await card();
+      check(v.state === 'valid' && !v.who && v.off === 'false' && v.focus === 'inv-go' && v.panes && v.joins === 0 && v.mic === 0, label + ': Join, no name, nothing until pressed', v);
+    };
+    // Already in: an invite link opens the server, without a click or a
+    // microphone. Their own single-use invite is spent by now.
+    for (const url of [link(invite), link(expired)]) {
+      await b.navigate('about:blank');
+      await b.navigate(url);
+      await inside();
+      check(await b.evaluate('window.joinRequests === 0 && window.micRequests === 0'), 'an invite link goes straight in');
+    }
+    // A busy host keeps them signed in: the card says so and Join tries again.
+    h.fixtures.busyWhoami = true;
+    try {
+      await b.navigate('about:blank');
+      await b.navigate(link(valid));
+      await waitFor(b, 'busy for a member', `!${q('#invite')}.hidden && ${q('#inv-status')}.textContent !== ''`, 60000);
+      const v = await card();
+      check(v.go === 'Join' && !v.who && v.joins === 0 && v.panes, 'a failed start keeps the saved sign-in: Join, no name', v);
+    } finally { h.fixtures.busyWhoami = false; }
+    await b.evaluate(`${q('#inv-go')}.click(); void 0`);
+    await inside();
+    check(await b.evaluate('window.joinRequests === 0'), 'Join after a busy start uses the saved sign-in');
+    // One to a voice room waits for Join: a link never opens a microphone.
+    await held(link(invite) + '~' + h.channels.lounge, 'their used-up invite');
+    for (const vp of Object.keys(VIEWPORTS)) {
+      await viewport(b, vp);
+      if (vp === 'phone') await targets(b, 'phone signed-in card');
+      await capture(b, 'signed-in', vp);
+    }
+    await viewport(b, 'desktop');
+    await key(b, 'Enter');
+    await inside();
+    check((await sam()).length === 1, 'Join opens the membership they have');
+
+    // A room invite opens its room after the press, not before.
+    const room = (await h.invite('mara', { maxUses: 3 })).invite;
+    await held(link(room) + '~' + h.channels.lounge, 'a room invite');
+    await b.evaluate(`${q('#inv-go')}.click(); void 0`);
+    await waitFor(b, 'the invited room', `!${q('#panes')}.hidden && ${q('#channel-name')}.textContent.toLowerCase() === 'lounge'`, 30000);
+    check(await b.evaluate('window.joinRequests === 0'), 'no membership is asked for');
+
+    // A second invite before pressing Join: Join opens the room on the card.
+    await held(link(room) + '~' + h.channels.lounge, 'the first of two');
+    await b.evaluate(`location.hash = ${JSON.stringify(new URL(link(room)).hash + '~' + h.channels.squad)}`);
+    await wait(600);
+    await waitFor(b, 'the second card', `${q('#inv-go')}.textContent === 'Join' && ${q('#inv-card')}.dataset.state === 'valid'`);
+    await b.evaluate(`${q('#inv-go')}.click(); void 0`);
+    await waitFor(b, 'the second room', `!${q('#panes')}.hidden && /squad/i.test(${q('#channel-name')}.textContent)`, 30000);
+
+    // The tab's session is gone, the remembered guest is not.
+    await b.evaluate('sessionStorage.clear()');
+    await held(link(room) + '~' + h.channels.lounge, 'a guest coming back');
+    await b.evaluate(`${q('#inv-go')}.click(); void 0`);
+    await inside();
+
+    // A dead link stays in full view and blocks. Sign in uses the saved sign-in.
+    await visit(b, link(expired) + '~' + h.channels.lounge);
+    await waitFor(b, 'expired for a member', `${q('#inv-card')}.dataset.state === 'expired'`);
+    await wait(400);
+    check(await b.evaluate(`${q('#inv-form')}.hidden && ${q('#inv-state')}.checkVisibility() && ${q('#panes')}.hidden`), 'an expired invite blocks a signed-in visitor too');
+    await capture(b, 'signed-in-expired', 'desktop');
+    await b.evaluate(`${q('#inv-account')}.click(); void 0`);
+    await inside();
+
+    // Offline at the check: the start goes on as usual, without the room.
+    h.fixtures.previewDown = true;
+    await b.navigate('about:blank');
+    await b.navigate(link(room) + '~' + h.channels.lounge);
+    await inside();
+    h.fixtures.previewDown = false;
+    check(await b.evaluate(`${q('#channel-name')}.textContent.toLowerCase() !== 'lounge' && window.micRequests === 0`), 'an unreachable check opens the app, not the invited room');
+
+    // The later offer says what a guest is; a taken name is said too.
+    await b.evaluate(`${q('#create-account')}.click()`);
+    check(await b.evaluate(`${q('#account-purpose')}.checkVisibility() && ${q('#account-purpose')}.textContent === 'As a guest you belong to this browser. Set a password to sign in on other devices.'`), 'the password offer says a guest belongs to this browser');
+    await capture(b, 'account', 'desktop');
+    await b.evaluate(`${q('#account-username')}.value = 'jamie'; ${q('#account-password')}.value = 'long-enough-password'; ${q('#account-form')}.requestSubmit(); void 0`);
+    await waitFor(b, 'taken name', `${q('#account-status')}.textContent === 'That username is already taken.'`);
+    await b.evaluate(`${q('#account-close')}.click()`);
+
+    // Removed since: Join says so and the name comes back. The page is closed
+    // first; an open one hears of it at once and forgets the sign-in.
+    await b.evaluate('sessionStorage.clear()');
+    await b.navigate('about:blank');
+    await hostApi('jamie', 'account', { op: 'kick_member', member_id: (await sam())[0].member_id });
+    await held(link((await h.invite('mara', { maxUses: 3 })).invite) + '~' + h.channels.lounge, 'after removal');
+    await b.evaluate(`${q('#inv-go')}.click(); void 0`);
+    await waitFor(b, 'name again', `!${q('#invite')}.hidden && ${q('#inv-who')}.checkVisibility() && ${q('#inv-status')}.textContent !== ''`, 30000);
+    check(await b.evaluate(`${q('#panes')}.hidden && ${q('#inv-go')}.textContent === 'Join'`), 'a dead saved sign-in gives the ordinary card back', await card());
+    check(b.pageErrors.length === 0, 'signed in: no page errors', b.pageErrors);
   }
 
   console.log(`invites: ok (${checks} checks)`);

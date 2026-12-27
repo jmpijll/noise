@@ -470,10 +470,11 @@ internal final class NativeUpdatePrompter: UpdatePrompter {
 
         Closing the window or quitting Noise won’t queue this update.
         """
-        alert.addButton(withTitle: "Update and restart")
-        let cancelButton = alert.addButton(withTitle: "Cancel")
-        cancelButton.keyEquivalent = "\u{1b}"
-        return alert.runModal() == .alertFirstButtonReturn
+        // design: confirm (W179, N12) — Escape cancels. Return does nothing, so it cannot start the update.
+        alert.addButton(withTitle: "Cancel")
+        let updateButton = alert.addButton(withTitle: "Update and restart")
+        updateButton.keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
     }
 }
 
@@ -713,7 +714,7 @@ internal enum UpdateStaging {
 
 /// Safe macOS app updater for Noise 2.3 (W178–W179).
 ///
-/// - Checks the latest stable `jmpijll/noise` GitHub release containing `Noise-macOS-arm64.zip`.
+/// - Checks the latest eligible `jmpijll/noise` GitHub release containing `Noise-macOS-arm64.zip`.
 /// - Keeps dev/ad-hoc/unsigned self-updates strictly disabled.
 /// - Requires native review confirmation with "Update and restart" as the sole install action
 ///   (never queues an update on window close or quit).
@@ -763,10 +764,10 @@ public final class MacUpdater {
         self.swapHandler = swapHandler
     }
 
-    /// Checks GitHub for the latest stable `jmpijll/noise` release containing
+    /// Checks GitHub for the latest eligible `jmpijll/noise` release containing
     /// `Noise-macOS-arm64.zip` that is strictly newer than the running bundle version.
     /// Returns the canonical version string (e.g. `"2.3.1"`) or `nil` if up to date
-    /// or no qualifying stable macOS release exists.
+    /// or no qualifying macOS release exists.
     public func check() async throws -> String? {
         guard let rawCurrent = environment.shortVersionString,
               let currentVersion = UpdateVersion.parseBundleVersion(rawCurrent) else {
@@ -774,7 +775,7 @@ public final class MacUpdater {
         }
 
         let (statusCode, data) = try await transport.fetchJSON(
-            from: UpdatePolicy.latestReleaseAPIURL,
+            from: currentVersion.isStable ? UpdatePolicy.latestReleaseAPIURL : UpdatePolicy.releaseListAPIURL,
             userAgent: UpdatePolicy.userAgent(currentVersion: currentVersion.description),
             maxBytes: UpdatePolicy.maxMetadataBytes
         )
@@ -785,28 +786,21 @@ public final class MacUpdater {
             throw MacUpdateError.networkFailure("GitHub returned HTTP \(statusCode)")
         }
 
-        let release: GitHubReleaseResponse
+        let releases: [GitHubReleaseResponse]
         do {
-            release = try JSONDecoder().decode(GitHubReleaseResponse.self, from: data)
+            let decoder = JSONDecoder()
+            releases = currentVersion.isStable
+                ? [try decoder.decode(GitHubReleaseResponse.self, from: data)]
+                : try decoder.decode([GitHubReleaseResponse].self, from: data)
         } catch {
             throw MacUpdateError.invalidReleaseMetadata("invalid JSON response")
         }
-
-        // Only offer stable releases that actually carry a valid Noise-macOS-arm64.zip asset.
-        let verifiedAsset: VerifiedReleaseAsset
-        do {
-            verifiedAsset = try UpdatePolicy.validateRelease(release)
-        } catch {
-            return nil
-        }
-
-        guard verifiedAsset.version > currentVersion else {
-            return nil
-        }
-        return verifiedAsset.version.canonicalCore
+        return releases.compactMap {
+            try? UpdatePolicy.validateRelease($0, allowPrerelease: !currentVersion.isStable).version
+        }.filter { $0 > currentVersion }.max()?.description
     }
 
-    /// Installs the requested stable release after native confirmation, full cryptographic
+    /// Installs the requested release after native confirmation, full cryptographic
     /// verification, and an idle recheck immediately before swap and restart.
     public func install(
         version: String,
@@ -815,7 +809,7 @@ public final class MacUpdater {
         try await install(version: version, isIdle: isIdle, beginInstall: isIdle, endInstall: {})
     }
 
-    /// Installs the requested stable release, entering the host's installing state in the
+    /// Installs the requested release, entering the host's installing state in the
     /// same main-actor step as the final idle check (`beginInstall`) so no new call or
     /// screen share can start across the swap and relaunch boundary, and clearing it via
     /// `endInstall` on any failure or rollback.
@@ -831,17 +825,20 @@ public final class MacUpdater {
         Self.isInstalling = true
         defer { Self.isInstalling = false }
 
-        // 1. Validate requested version strictly as canonical stable MAJOR.MINOR.PATCH.
-        guard let requestedVersion = UpdateVersion.parseCanonicalStable(version) else {
+        // 1. Require a canonical release or release candidate.
+        guard let requestedVersion = UpdateVersion.target(version) else {
             throw MacUpdateError.invalidVersion(version)
         }
 
         // 2. Verify the running app is an officially Apple Developer ID signed .app bundle
         //    (keeps unsigned and ad-hoc dev updates strictly disabled) and writable in place.
         let runningIdentity = try codeSigning.inspectRunningApp(bundleURL: environment.bundleURL)
+        guard requestedVersion.isStable || !runningIdentity.version.isStable else {
+            throw MacUpdateError.invalidVersion(version)
+        }
         guard requestedVersion > runningIdentity.version else {
             throw MacUpdateError.notNewer(
-                requested: requestedVersion.canonicalCore,
+                requested: requestedVersion.description,
                 current: runningIdentity.version.description
             )
         }
@@ -856,7 +853,7 @@ public final class MacUpdater {
         //    download, staging, or extraction.
         let approved = await prompter.confirmUpdate(
             from: runningIdentity.version.description,
-            to: requestedVersion.canonicalCore
+            to: requestedVersion.description
         )
         guard approved else {
             throw MacUpdateError.cancelled
@@ -876,7 +873,7 @@ public final class MacUpdater {
             maxBytes: UpdatePolicy.maxMetadataBytes
         )
         guard statusCode == 200 else {
-            throw MacUpdateError.networkFailure("GitHub returned HTTP \(statusCode) for release v\(requestedVersion.canonicalCore)")
+            throw MacUpdateError.networkFailure("GitHub returned HTTP \(statusCode) for release v\(requestedVersion.description)")
         }
 
         let release: GitHubReleaseResponse
@@ -885,7 +882,8 @@ public final class MacUpdater {
         } catch {
             throw MacUpdateError.invalidReleaseMetadata("invalid JSON response for release tag")
         }
-        let asset = try UpdatePolicy.validateRelease(release, requiredVersion: requestedVersion)
+        let asset = try UpdatePolicy.validateRelease(release, requiredVersion: requestedVersion,
+                                                     allowPrerelease: !runningIdentity.version.isStable)
 
         // 6. Create private 0700 same-volume staging workspace.
         let workspace = try UpdateStaging.createWorkspace(forTargetApp: runningIdentity.bundleURL)
@@ -954,7 +952,7 @@ public final class MacUpdater {
         do {
             let installedInfo = try UpdateBundleAuditor.readInfoPlist(ofAppAt: runningIdentity.bundleURL)
             guard installedInfo.bundleIdentifier == runningIdentity.bundleIdentifier,
-                  UpdateVersion.parseCanonicalStable(installedInfo.shortVersionString) == requestedVersion else {
+                  UpdateVersion.target(installedInfo.shortVersionString) == requestedVersion else {
                 throw MacUpdateError.bundleAuditFailed("installed bundle version mismatch after swap")
             }
         } catch {

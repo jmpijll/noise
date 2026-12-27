@@ -48,7 +48,7 @@ try {
   await check('Settings › Account shows Change password and updates password while revoking other sessions', async () => {
     await click(J, '#open-settings');
     await waitFor(J, 'settings open', "!!document.querySelector('#settings-editor[open]')");
-    await click(J, '.settings-pages [data-page="connection"]');
+    await click(J, '.settings-pages [data-page="profile"]');
     await waitFor(J, 'change password card visible', "!document.getElementById('change-password-card').hidden");
     await setValue(J, '#pw-current', h.password);
     await setValue(J, '#pw-new', newJamiePw);
@@ -57,7 +57,7 @@ try {
     await waitFor(J, 'mismatch error', "document.getElementById('change-password-card').textContent.includes('do not match')");
     await setValue(J, '#pw-confirm', newJamiePw);
     await click(J, '#pw-submit');
-    await waitFor(J, 'password changed feedback', "document.getElementById('change-password-card').textContent.includes('recovery code did not change')", 15000);
+    await waitFor(J, 'password changed feedback', "document.getElementById('change-password-card').textContent.includes('recovery code didn’t change')", 15000);
     // Second session revoked while Jamie's own session stays valid.
     const r = await fetch(h.hostBase + '/api/v1/request', {
       method: 'POST',
@@ -114,7 +114,7 @@ try {
   await check('Sign-in Forgot password recovers account with personal recovery code', async () => {
     await click(S, '#open-settings');
     await waitFor(S, 'settings open', "!!document.querySelector('#settings-editor[open]')");
-    await click(S, '.settings-pages [data-page="connection"]');
+    await click(S, '.settings-pages [data-page="profile"]');
     await click(S, '#logout');
     await waitFor(S, 'returned to login', "!document.getElementById('entry').hidden && !document.getElementById('login').hidden", 15000);
     await click(S, '#forgot-password');
@@ -136,7 +136,7 @@ try {
     // Sign Sanne out so she is offline.
     await click(S, '#open-settings');
     await waitFor(S, 'settings open', "!!document.querySelector('#settings-editor[open]')");
-    await click(S, '.settings-pages [data-page="connection"]');
+    await click(S, '.settings-pages [data-page="profile"]');
     await click(S, '#logout');
     await waitFor(S, 'Sanne offline on login screen', "!document.getElementById('entry').hidden && !document.getElementById('login').hidden", 15000);
 

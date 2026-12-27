@@ -12,8 +12,9 @@ const guestKey = 'noise.web.guest.v1';
 const pendingKey = 'noise.web.join.v1';
 const PIN_HEX = /^[a-f0-9]{64}$/i;
 // An invite to a voice room adds `~<channel id>`: after joining, the client
-// opens that room (WP7). The host only sees the admission token.
-const inviteFragment = /^#([a-f0-9]{64})\.([A-Za-z0-9_-]{43,128})(?:~([1-9][0-9]{0,15}))?$/i;
+// opens that room (WP7). The host only sees the admission token. The one
+// pattern for invites: shell.js reads it through NoiseShell (app.mjs).
+export const inviteFragment = /^#([a-f0-9]{64})\.([A-Za-z0-9_-]{43,128})(?:~([1-9][0-9]{0,15}))?$/i;
 
 let memoryGuest = null;
 const memoryPending = new Map();
@@ -143,23 +144,37 @@ export function forgetGuest(token = null, opts = {}) {
   if (!token || legacy?.token === token) removeLegacy(guestKey);
   return forgetProtectedGuest(token, opts).catch(() => {});
 }
-export function inviteParts(value) {
-  let link;
+// Validate before navigation. Native transport ports need not be HTTPS
+// ports, so only resolve those links on the matching web host.
+export function serverDestination(value, here = location, requireInvite = false) {
+  const input = value.trim();
+  const invalid = () => Error(requireInvite ? 'Paste a Noise invite link.' : 'Enter an HTTPS server address or a Noise invite.');
+  if (!input || /[\\\\\s]/.test(input)) throw invalid();
+  let url;
   try {
-    link = new URL(value.trim());
-  } catch {
-    throw Error('Paste a Noise invite link.');
+    url = new URL(input.includes('://') ? input : 'https://' + input);
+  } catch { throw invalid(); }
+  if (url.username || url.password || !url.hostname) throw invalid();
+  if (url.protocol === 'noise:') {
+    if (url.pathname !== '/join' || !['', '?transport=tcp'].includes(url.search) || !url.hash) throw invalid();
+    if (url.hostname.toLowerCase() !== here.hostname.toLowerCase()) throw Error('Open that server’s web address first, then paste the native invite there.');
+    url = new URL('/client/' + url.hash, here.origin);
   }
-  const native =
-    link.protocol === 'noise:' &&
-    link.pathname === '/join' &&
-    ['', '?transport=tcp'].includes(link.search);
-  const web = link.origin === location.origin && link.pathname === '/client/' && !link.search;
-  const match = inviteFragment.exec(link.hash);
-  if (!match || (!web && !native) || link.username || link.password)
-    throw Error('Open the invite on its host or paste a native Noise invite here.');
-  const room = match[3] ? Number(match[3]) : null;
-  return { pin: match[1].toLowerCase(), invite: match[2], room: Number.isSafeInteger(room) ? room : null };
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if ((url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) ||
+      url.search || !['/', '/client/', '/client'].includes(url.pathname)) throw invalid();
+  if (requireInvite || url.hash) {
+    const match = inviteFragment.exec(url.hash);
+    if (!match || (match[3] && !Number.isSafeInteger(Number(match[3])))) throw invalid();
+  }
+  url.pathname = '/client/';
+  return url;
+}
+export function inviteParts(value) {
+  const link = serverDestination(value, location, true);
+  if (link.origin !== location.origin) throw Error('Open this invite on its own server.');
+  const [, pin, invite, room] = inviteFragment.exec(link.hash);
+  return { pin: pin.toLowerCase(), invite, room: room ? Number(room) : null };
 }
 async function inviteDigest(invite) {
   const hash = new Uint8Array(
@@ -327,7 +342,7 @@ export async function redeemInvite(value, displayName) {
     // secret (a retry of an admitted one is answered with its membership),
     // so there is no join left to finish.
     if (data?.error === 'invite_unavailable' || data?.error === 'banned') await clearPending(identity);
-    if (!response.ok || !data.ok) throw Error(data.error || 'Could not join this host.');
+    if (!response.ok || !data.ok) throw Error(data.error || 'Couldn’t join this server.');
     return identity;
   });
 }
@@ -352,9 +367,6 @@ const count = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
 // Host fields, typed and bounded. Everything here is shown as text only.
 export function normalizePreview(r = {}) {
   const inviterName = text(r.inviter?.display_name, 32);
-  const counts = r.counts && typeof r.counts === 'object'
-    ? { online: count(r.counts.online), members: count(r.counts.members), liveStreams: count(r.counts.live_streams) }
-    : null;
   const maxUses = count(r.max_uses);
   return {
     expiresAt: Number.isSafeInteger(r.expires_at) ? r.expires_at : null,
@@ -366,7 +378,6 @@ export function normalizePreview(r = {}) {
       portrait: Number.isInteger(r.inviter.portrait) && r.inviter.portrait >= 0 && r.inviter.portrait <= 3 ? r.inviter.portrait : null,
       avatar: typeof r.inviter.avatar_rgba === 'string' && RGBA_B64.test(r.inviter.avatar_rgba) ? r.inviter.avatar_rgba : null,
     } : null,
-    counts: counts && Object.values(counts).some((v) => v != null) ? counts : null,
     version: typeof r.version === 'string' && /^[0-9A-Za-z.+-]{1,32}$/.test(r.version) ? r.version : null,
     grantsOwner: r.grants_owner === true,
   };
@@ -421,39 +432,39 @@ const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
 
 // Everything the card says for one state, as plain strings. Pure, so the
 // copy and the fallbacks for an older host are unit-tested (scripts/test-invites.mjs).
-// `link` is null when the link itself is malformed (the host is never asked).
+// `pin` is null when the link itself is malformed (the host is never asked).
+// `member`: this visitor already has a saved sign-in for this server.
 // The copy is English, so dates and durations are too (en-GB: "28 Nov").
-export function inviteView({ state, preview = null, reason = null, resumed = false }, { host, pin = null, now = Date.now(), locale = 'en-GB' } = {}) {
+export function inviteView({ state: answer, preview = null, reason = null, resumed = false }, { host, pin = null, member = false, now = Date.now(), locale = 'en-GB' } = {}) {
   const p = preview || normalizePreview({});
+  // A used-up invite says nothing about somebody who is already in: often
+  // they are the one who used it.
+  const state = member && answer === 'exhausted' ? 'valid' : answer;
   const known = ['valid', 'expired', 'exhausted', 'revoked', 'unknown'].includes(state) && !!pin;
   const usable = state === 'valid';
   const place = p.serverName || 'this server';
   const who = p.inviter?.name || 'the person who sent it';
   const Who = p.inviter?.name || 'The person who sent it';
+  const named = state !== 'mismatch' && state !== 'unreachable';
   const view = {
     state,
     mark: p.serverName ? serverInitials(p.serverName) : '',
     title: (known && p.serverName) || host,
-    by: p.inviter && state !== 'mismatch' && state !== 'unreachable' ? p.inviter.name + ' invited you to join'
+    address: host,
+    by: p.inviter && named ? p.inviter.name + ' invited you to join'
+      : state === 'loading' ? 'Checking your invite…'
+      : member ? ''
       : resumed ? 'You started joining on this device'
       : usable ? 'You’re invited to join'
-      : state === 'loading' ? 'Checking your invite…' : '',
-    inviter: state === 'mismatch' || state === 'unreachable' ? null : p.inviter,
-    stats: [],
-    help: 'Shown to people in ' + place + '. Change it any time.',
+      : '',
+    inviter: named ? p.inviter : null,
     signIn: 'Sign in to ' + place,
-    button: resumed ? 'Finish joining' : p.grantsOwner ? 'Join as the owner' : 'Join as a guest',
-    saved: (p.grantsOwner ? 'Your owner identity' : 'Your guest identity') + ' is saved in this browser. Set a password later to use it on other devices.',
+    button: member ? 'Join' : resumed ? 'Finish joining' : p.grantsOwner ? 'Join as the owner' : 'Join',
     form: usable,
     notice: null,
-    trust: { mark: null, text: '', host: '', terms: '' },
+    // Behind the information button, except a changed key (`fold` false).
+    trust: { mark: null, text: '', meta: '', terms: '', fold: true },
   };
-  if (usable && p.counts) {
-    const c = p.counts;
-    if (c.online != null) view.stats.push({ tone: 'online', text: c.online + ' online' });
-    if (c.members != null) view.stats.push({ tone: 'members', text: plural(c.members, 'member', 'members') });
-    if (c.liveStreams) view.stats.push({ tone: 'live', text: plural(c.liveStreams, 'stream', 'streams') + ' live' });
-  }
   const notices = {
     expired: { tone: 'warn', icon: 'alert', title: 'Invite expired',
       body: (p.expiresAt != null ? 'It expired on ' + dayMonth(locale).format(p.expiresAt * 1000) + '. ' : '') + 'Ask ' + who + ' for a new link.' },
@@ -471,10 +482,11 @@ export function inviteView({ state, preview = null, reason = null, resumed = fal
   view.notice = notices[state] || null;
   const key = pin ? 'key ' + pin.slice(0, 4) + '…' + pin.slice(-4) : '';
   const t = view.trust;
-  if (state === 'loading') { t.mark = 'pending'; t.text = 'Checking the server key…'; }
-  else if (known) { t.mark = 'ok'; t.text = 'Server key matches this invite'; }
-  else if (state === 'mismatch') { t.mark = 'bad'; t.text = 'Server key doesn’t match this invite'; }
-  t.host = [host, known && p.version ? 'Noise ' + p.version : '', state === 'mismatch' && key ? 'expected ' + key : key].filter(Boolean).join(' · ');
+  if (known) { t.mark = 'ok'; t.text = 'Server key matches this invite'; }
+  else if (state === 'mismatch') { t.mark = 'bad'; t.text = 'Server key doesn’t match this invite'; t.fold = false; }
+  if (state !== 'loading') {
+    t.meta = [known && p.version ? 'Noise ' + p.version : '', state === 'mismatch' && key ? 'expected ' + key : key].filter(Boolean).join(' · ');
+  }
   if (usable) {
     const left = p.expiresAt != null ? p.expiresAt - now / 1000 : null;
     t.terms = [

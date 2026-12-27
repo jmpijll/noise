@@ -136,11 +136,11 @@
   --winctl-w: 46px;         /* Windows caption button */
   --titlebar-h: 36px;       /* caption strip on pages without a header */
   --caption-reserve: calc(var(--winctl-w) * 3); /* native caption buttons (custom chrome) */
-  --me-h: 56px;             /* me strip */
+  --me-h: 56px;             /* me strip in the drawer; live.css sets the docked strip (V38) */
   --tap: 44px;              /* phone and coarse-pointer desktop actions */
   --call-pill-h: 60px;      /* phone: the call above the composer (mockup vpill) */
 
-  /* Shared roles. See docs/design-system/README.md before adding sizes. */
+  /* Shared roles. See docs/design-system/README.md#tokens before adding sizes. */
   --action-gap: var(--sp-4);
   --volume-touch-thumb: var(--sp-9); /* desktop touch, Settings, profiles and video */
   --volume-touch-offset: calc((var(--sp-2) - var(--volume-touch-thumb)) / 2);
@@ -149,6 +149,8 @@
   --control-radius: var(--r-lg);
   --panel-pad: var(--sp-8);
   --chat-gutter: var(--panel-pad);
+  --dialog-pad: var(--sp-9-5);
+  --dialog-radius: var(--r-3xl);
   --ctl-h-lg: 36px;          /* share sheet footer */
 
   /* Rail */
@@ -168,6 +170,7 @@
   --title-btn-h: 32px;      /* sidebar header's server menu trigger */
   --row-action-room: 34px;  /* room row's right padding when its action shows (action + inset + gap) */
   --field-h: 32px;          /* sidebar Search or jump */
+  --text-field-h: 34px;     /* text fields and selects in Settings and dialogs */
   --search-h: 30px;         /* header search */
   --live-tag-h: 16px;       /* LIVE pill in a room roster */
   --sl-dot: 7px;            /* statusline connection dot */

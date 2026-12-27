@@ -31,15 +31,25 @@ final class ServerStore {
 
     private var contents: Contents
     private let write: (Data) -> Void
+    /// Names one stay of a server in the list. Adding it again gives a new
+    /// number, so late work for the removed one is refused. Never written.
+    private var registrations: [String: Int] = [:]
+    private var lastRegistration = 0
 
     init(read: () -> Data?, write: @escaping (Data) -> Void) {
         self.write = write
         var kept = read().flatMap { try? JSONDecoder().decode(Contents.self, from: $0) } ?? Contents()
         var seen = Set<String>()
-        kept.servers = Array(kept.servers.filter {
-            ServerAddress($0.origin)?.origin.key == $0.origin && seen.insert($0.origin).inserted
+        kept.servers = Array(kept.servers.compactMap { server -> SavedServer? in
+            guard let address = ServerAddress(server.origin), address.origin.key == server.origin,
+                  seen.insert(server.origin).inserted else { return nil }
+            var clean = server
+            let label = HostText.line(clean.name, 80)
+            clean.name = label.isEmpty ? address.origin.host : label
+            return clean
         }.prefix(Self.limit))
         contents = kept
+        kept.servers.forEach { register($0.origin) }
     }
 
     convenience init(defaults: UserDefaults) {
@@ -52,21 +62,36 @@ final class ServerStore {
         contents.last.flatMap { key in server(key) == nil ? nil : ServerAddress(key)?.origin }
     }
 
+    func registration(_ origin: ServerOrigin) -> Int? { registrations[origin.key] }
+
     func server(_ key: String) -> SavedServer? { contents.servers.first { $0.origin == key } }
+
+    func displayName(_ origin: ServerOrigin) -> String {
+        let label = HostText.line(server(origin.key)?.name ?? origin.host, 80)
+        return label.isEmpty ? origin.host : label
+    }
 
     /// False when the list is full.
     func add(_ origin: ServerOrigin) -> Bool {
         if server(origin.key) != nil { return true }
         guard contents.servers.count < Self.limit else { return false }
         contents.servers.append(SavedServer(origin: origin.key, name: origin.host))
+        register(origin.key)
         save()
         return true
     }
 
     func remove(_ origin: ServerOrigin) {
         contents.servers.removeAll { $0.origin == origin.key }
+        registrations[origin.key] = nil
         if contents.last == origin.key { contents.last = nil }
         save()
+    }
+
+    func setName(_ name: String, for origin: ServerOrigin) {
+        guard name.utf8.count <= 1024 else { return }
+        let label = HostText.line(name, 80)
+        update(origin) { $0.name = label.isEmpty ? origin.host : label }
     }
 
     func setLast(_ origin: ServerOrigin) {
@@ -107,6 +132,11 @@ final class ServerStore {
     func nextExpiry(after now: Date) -> Date? {
         servers.filter { !$0.needsSignIn(at: now) }.compactMap(\.deadline).filter(\.isFinite).min()
             .map { Date(timeIntervalSince1970: $0 / 1000) }
+    }
+
+    private func register(_ key: String) {
+        lastRegistration += 1
+        registrations[key] = lastRegistration
     }
 
     private func update(_ origin: ServerOrigin, _ change: (inout SavedServer) -> Void) {

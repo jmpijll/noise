@@ -161,16 +161,46 @@ pub fn parse_prepare(
     Some(Ok(PrepareRequest { seq, video, source }))
 }
 
+/// One asynchronous readback for an opted-in room preview. The reply never
+/// travels through the local preview event stream.
+pub type StillFrame = (Vec<u8>, (u32, u32));
+pub type StillReply = tokio::sync::oneshot::Sender<StillFrame>;
+
+#[derive(Default)]
+pub(super) struct StillRequest {
+    wanted: Option<StillReply>,
+    pending: Option<StillReply>,
+}
+
+impl StillRequest {
+    pub fn request(&mut self, reply: StillReply) {
+        self.wanted = Some(reply);
+    }
+
+    pub fn wanted(&self) -> bool {
+        self.wanted.as_ref().is_some_and(|sender| !sender.is_closed())
+    }
+
+    pub fn enqueued(&mut self) {
+        self.pending = self.wanted.take();
+    }
+
+    pub fn take(&mut self) -> Option<StillReply> {
+        self.pending.take().filter(|reply| !reply.is_closed())
+    }
+}
+
 /// A command for the capture worker. `S` is the platform source.
 pub enum Command<S> {
     /// `source: None` keeps the current source.
     Prepare { seq: u64, source: Option<S>, video: LiveVideo },
-    Commit { seq: u64 },
+    Commit { seq: u64, pause_on_minimize: Option<bool> },
     Abort { seq: u64 },
     /// Enable or pause local self-preview production (GPU copy + JPEG encode).
     /// Disabled while no preview frame is visible so gaming streams pay zero
     /// preview cost when the app is minimized or the preview tile is hidden.
     Preview { enabled: bool },
+    Still { stamp: crate::share_bridge::StillStamp, reply: StillReply },
     /// Hold the share open briefly when the currently captured window closes
     /// (for example a League of Legends match exiting while the desktop shell
     /// switches back to the launcher client).
@@ -233,6 +263,9 @@ pub enum Event {
     /// The currently captured window closed while `FollowGrace` is active;
     /// the worker is waiting briefly for a replacement `Prepare`/`Commit`.
     SourceClosed,
+    /// A catalogue-selected window was minimised (`true`) or restored (`false`)
+    /// (W170). When minimised, the worker pauses frame delivery immediately.
+    Minimized(bool),
 }
 
 /// The helper's `preview` line for a local self-preview picture.
@@ -385,6 +418,8 @@ pub trait Preparer {
     fn start(&mut self, source: Option<Self::Source>, video: &LiveVideo)
     -> Result<Self::Prepared, Failure>;
     fn poll(&mut self, prepared: &mut Self::Prepared) -> Readiness;
+    /// Called once on an accepted source commit, including game handovers.
+    fn source_committed(&mut self);
 }
 
 /// A committed change for the worker to apply now. With `prepared`, the
@@ -394,11 +429,13 @@ pub struct Switch<P> {
     pub seq: u64,
     pub video: LiveVideo,
     pub prepared: Option<P>,
+    pub pause_on_minimize: Option<bool>,
 }
 
 struct Pending<P> {
     seq: u64,
     video: LiveVideo,
+    source_change: bool,
     prepared: Option<P>,
     ready: bool,
     started: Instant,
@@ -443,7 +480,8 @@ impl<P> Switcher<P> {
                 if !video.valid() {
                     return (vec![Event::Failed { seq, reason: Failure::Unsupported }], None);
                 }
-                let pipeline = self.current.needs_pipeline(&video, source.is_some());
+                let source_change = source.is_some();
+                let pipeline = self.current.needs_pipeline(&video, source_change);
                 if pipeline && !self.formats {
                     return (vec![Event::Failed { seq, reason: Failure::Unsupported }], None);
                 }
@@ -459,6 +497,7 @@ impl<P> Switcher<P> {
                 self.pending = Some(Pending {
                     seq,
                     video,
+                    source_change,
                     prepared,
                     ready,
                     started: now,
@@ -471,10 +510,13 @@ impl<P> Switcher<P> {
                 }
                 (events, None)
             }
-            Command::Commit { seq } => {
+            Command::Commit { seq, pause_on_minimize } => {
                 let Some(pending) = self.pending.take_if(|p| p.seq == seq && p.ready) else {
                     return (Vec::new(), None);
                 };
+                if pending.source_change {
+                    preparer.source_committed();
+                }
                 self.current = pending.video;
                 (
                     Vec::new(),
@@ -482,6 +524,7 @@ impl<P> Switcher<P> {
                         seq,
                         video: pending.video,
                         prepared: pending.prepared,
+                        pause_on_minimize,
                     }),
                 )
             }
@@ -489,7 +532,7 @@ impl<P> Switcher<P> {
                 self.pending.take_if(|p| p.seq == seq);
                 (Vec::new(), None)
             }
-            Command::Preview { .. } | Command::FollowGrace { .. } => (Vec::new(), None),
+            Command::Preview { .. } | Command::Still { .. } | Command::FollowGrace { .. } => (Vec::new(), None),
         }
     }
 
@@ -818,6 +861,7 @@ mod tests {
         frames_after: u32,
         lose: bool,
         refuse: bool,
+        gate: crate::share_bridge::PauseGate,
     }
 
     struct Prepared {
@@ -828,6 +872,9 @@ mod tests {
     impl Preparer for Fake {
         type Source = &'static str;
         type Prepared = Prepared;
+        fn source_committed(&mut self) {
+            self.gate.advance_still_source();
+        }
         fn start(&mut self, source: Option<&'static str>, video: &LiveVideo) -> Result<Prepared, Failure> {
             if self.refuse {
                 return Err(Failure::Source);
@@ -858,11 +905,40 @@ mod tests {
         assert!(switch.is_none() && fake.started.is_empty());
         // The original stays current until the commit.
         assert_eq!(s.current().requested_kbps, 15_000);
-        let (_, switch) = s.command(&mut fake, Command::Commit { seq: 1 }, now);
+        let (_, switch) = s.command(&mut fake, Command::Commit { seq: 1, pause_on_minimize: None }, now);
         let switch = switch.unwrap();
         assert!(switch.prepared.is_none());
         assert_eq!((switch.seq, switch.video), (1, next));
         assert_eq!(*s.current(), next);
+    }
+
+    #[test]
+    fn only_a_source_commit_retires_stills_including_both_game_handovers() {
+        let now = Instant::now();
+        let mut fake = Fake::default();
+        let mut switcher = Switcher::new(video(), true);
+        let gate = fake.gate.clone();
+        let first = gate.still_stamp();
+        assert_eq!(first.source, 0);
+        for (seq, source, fps, revision) in [
+            (1, None, 120, 0),                 // new encoder, same source
+            (2, Some("game"), 120, 1),         // client -> game
+            (3, None, 120, 1),                 // in-place change
+            (4, Some("client"), 60, 2),         // game closed, grace -> client
+        ] {
+            let before = gate.still_stamp();
+            let next = LiveVideo { fps, cursor: true, ..video() };
+            switcher.command(&mut fake, prepare(seq, source, next), now);
+            assert_eq!(gate.still_stamp(), before, "preparation must keep the original live");
+            let commit = || Command::Commit { seq, pause_on_minimize: Some(false) };
+            assert!(switcher.command(&mut fake, commit(), now).1.is_some());
+            assert!(switcher.command(&mut fake, commit(), now).1.is_none());
+            assert_eq!(gate.still_stamp().source, revision);
+            assert!(gate.allows(first.epoch), "no pause during a game handover");
+        }
+        switcher.command(&mut fake, prepare(5, Some("cancelled"), video()), now);
+        switcher.command(&mut fake, Command::Abort { seq: 5 }, now);
+        assert_eq!(gate.still_stamp().source, 2);
     }
 
     #[test]
@@ -873,12 +949,13 @@ mod tests {
         let (events, _) = s.command(&mut fake, prepare(4, Some("game"), video()), now);
         assert!(events.is_empty(), "not ready before its first picture");
         // A commit before the replacement is ready does nothing.
-        assert!(s.command(&mut fake, Command::Commit { seq: 4 }, now).1.is_none());
+        assert!(s.command(&mut fake, Command::Commit { seq: 4, pause_on_minimize: None }, now).1.is_none());
         assert_eq!(s.preparing(), Some(4));
         assert!(s.tick(&mut fake, now).is_empty());
         assert_eq!(s.tick(&mut fake, now), vec![Event::Prepared { seq: 4 }]);
         assert!(s.tick(&mut fake, now).is_empty(), "announced once");
-        let switch = s.command(&mut fake, Command::Commit { seq: 4 }, now).1.unwrap();
+        let switch = s.command(&mut fake, Command::Commit { seq: 4, pause_on_minimize: Some(false) }, now).1.unwrap();
+        assert_eq!(switch.pause_on_minimize, Some(false));
         assert_eq!(switch.prepared.unwrap().source, Some("game"));
         // Frame rate and resolution changes rebuild on the current source.
         for next in [LiveVideo { fps: 120, ..video() }, LiveVideo { resolution: 720, ..video() }] {
@@ -901,11 +978,11 @@ mod tests {
         assert_eq!(s.preparing(), Some(1));
         s.command(&mut fake, Command::Abort { seq: 1 }, now);
         assert_eq!(s.preparing(), None);
-        assert!(s.command(&mut fake, Command::Commit { seq: 1 }, now).1.is_none());
+        assert!(s.command(&mut fake, Command::Commit { seq: 1, pause_on_minimize: None }, now).1.is_none());
         s.command(&mut fake, prepare(2, Some("b"), video()), now);
         s.command(&mut fake, prepare(3, Some("c"), video()), now);
-        assert!(s.command(&mut fake, Command::Commit { seq: 2 }, now).1.is_none());
-        let switch = s.command(&mut fake, Command::Commit { seq: 3 }, now).1.unwrap();
+        assert!(s.command(&mut fake, Command::Commit { seq: 2, pause_on_minimize: None }, now).1.is_none());
+        let switch = s.command(&mut fake, Command::Commit { seq: 3, pause_on_minimize: None }, now).1.unwrap();
         assert_eq!(switch.prepared.unwrap().source, Some("c"));
         assert_eq!(*s.current(), video());
     }
@@ -1096,7 +1173,7 @@ mod tests {
         let now = Instant::now();
         let (events, _) = switcher.command(&mut preparer, Command::Prepare { seq: 1, source: None, video: LiveVideo { requested_kbps: 9000, ..video() } }, now);
         assert_eq!(events, vec![Event::Prepared { seq: 1 }]);
-        let (events, switch) = switcher.command(&mut preparer, Command::Commit { seq: 1 }, now);
+        let (events, switch) = switcher.command(&mut preparer, Command::Commit { seq: 1, pause_on_minimize: None }, now);
         assert!(events.is_empty() && switch.is_some());
     }
 
@@ -1128,6 +1205,25 @@ mod tests {
         let jpeg = preview_jpeg_into(&bgra, stride, (w, h), &mut Vec::new(), &mut Vec::new()).unwrap();
         assert!(jpeg.starts_with("/9j/") && jpeg.len() <= MAX_PREVIEW_CHARS);
         assert!(preview_jpeg_into(&bgra[..100], stride, (w, h), &mut Vec::new(), &mut Vec::new()).is_none());
+    }
+
+    #[test]
+    fn still_requests_wait_for_a_fresh_readback_even_without_a_local_preview() {
+        let mut still = StillRequest::default();
+        still.enqueued(); // earlier local tile readback
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        still.request(reply);
+        assert!(still.take().is_none());
+        assert!(still.wanted());
+        still.enqueued();
+        assert!(!still.wanted());
+        still.take().unwrap().send((vec![7; 4], (1, 1))).unwrap();
+        assert_eq!(rx.try_recv().unwrap().0, [7; 4]);
+        assert!(still.take().is_none());
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        still.request(reply);
+        drop(rx);
+        assert!(!still.wanted(), "expired demand must not enable capture");
     }
 
     #[test]

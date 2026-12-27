@@ -252,20 +252,24 @@ try {
       pre.tabIndex === 0 && pre.scrollWidth > pre.clientWidth && root.querySelector('.code-lang').textContent === 'toml';
   })()`;
   check('W11: the language and Copy sit above the scrollable first line at 248px', await A.evaluate(clearCode));
-  await focus(A, q('#thread-more'));
-  await press(A, 'ArrowUp');
-  check('W15: Up opens More on Slash commands', await A.evaluate("document.activeElement.matches('#context-menu [data-key=slash]')"));
-  await press(A, 'ArrowDown');
-  check('W15: arrows wrap to GIFs', await A.evaluate("document.activeElement.matches('#context-menu [data-key=gif]')"));
-  await press(A, 'Escape');
-  check('W15: Escape closes More before the thread', await settles(A, paneOpen + " && document.activeElement.id === 'thread-more'"));
+  await focus(A, q('#thread-attach'));
+  await A.evaluate("window.filePresses=0;document.getElementById('thread-attach-files').addEventListener('click',e=>{e.preventDefault();filePresses++},{once:true})");
   await press(A, 'Enter');
-  await press(A, 'ArrowDown');
+  check('W211: one Enter opens the reply file input', await settles(A, paneOpen + " && filePresses===1 && document.activeElement.id==='thread-attach'"));
+  await A.evaluate("window.dispatchEvent(new CustomEvent('noise:palette',{cancelable:true}))");
+  await waitFor(A, 'palette open', "document.getElementById('palette').open");
+  await typeText(A, 'commands');
+  await waitFor(A, 'commands in thread', "!!document.querySelector('#palette [data-id=thread-commands]')");
+  await A.evaluate("document.querySelector('#palette [data-id=thread-commands]').click()");
+  check('W211: Commands opens in the reply field', await settles(A, "!document.getElementById('thread-slash-pop').hidden && document.activeElement.id==='thread-message'"));
+  await press(A, 'Escape');
+  check('W211: Escape closes Commands before the thread', await settles(A, paneOpen + " && document.activeElement.id === 'thread-message'"));
+  await focus(A, q('#thread-gif'));
   await A.evaluate("document.querySelector('#thread-pane').style.width = '420px'");
-  check('W15: the focused menu item moves to its inline tool', await settles(A,
-    "!document.querySelector('#context-menu').matches(':popover-open') && document.activeElement.id === 'thread-slash'"));
+  check('W211: GIF keeps keyboard focus when tools move inline', await settles(A,
+    "!document.getElementById('thread-form').hasAttribute('data-stacked') && document.activeElement.id === 'thread-gif'"));
   await A.evaluate("document.querySelector('#thread-pane').style.removeProperty('width')");
-  check('W15: a folded tool keeps keyboard focus on More', await settles(A, "document.activeElement.id === 'thread-more'"));
+  check('W211: GIF keeps focus on narrowing', await settles(A, "document.activeElement.id === 'thread-gif'"));
   await focus(A, q('#thread-message'));
   await A.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
   check('W11: the 240px Windows pane has a visible one-line Thread heading and caption clearance', await A.evaluate(`(() => {
@@ -292,15 +296,15 @@ try {
       const box = s => document.querySelector(s).getBoundingClientRect();
       const form = box('#thread-form'), send = box('#thread-send'), field = box('#thread-message');
       const tools = [...document.querySelectorAll('.thread-tb button, #thread-send')].filter(e => e.checkVisibility()).map(e => e.getBoundingClientRect());
-      const chat = [...document.querySelectorAll('#attach, #emoji-btn, #gif-btn, #slash-btn, #send')].map(e => e.getBoundingClientRect());
+      const chat = [...document.querySelectorAll('#attach, #emoji-btn, #gif-btn, #send')].map(e => e.getBoundingClientRect());
       const fit = boxes => boxes.every((r,i) => r.width >= 44 && r.height >= 44 && (!i || r.left - boxes[i-1].right >= 8) &&
         Math.abs(innerHeight - r.top - r.height/2 - 37) <= .5);
       return { form: form.height, bottom: innerHeight-form.bottom, left: field.left + parseFloat(getComputedStyle(document.querySelector('#thread-message')).paddingLeft) - box('#thread-pane').left - 1,
         tools: fit(tools), chat: fit(chat), count: tools.length, neutral: document.querySelector('#thread-send').disabled,
         contained: send.bottom < form.bottom && send.right < form.right, focus: document.activeElement.id };
     })()`);
-    check('W12–20: touch reply and chat targets at ' + width, geometry.form === (width < 280 ? 86 : 46) &&
-      geometry.bottom === 14 && geometry.left === 16 && geometry.tools && geometry.chat && geometry.count === (width < 386 ? 3 : 4) &&
+    check('W12–20: touch reply and chat targets at ' + width, geometry.form === (width < 386 ? 86 : 46) &&
+      geometry.bottom === 14 && geometry.left === 16 && geometry.tools && geometry.chat && geometry.count === 4 &&
       geometry.neutral && geometry.contained && geometry.focus === 'thread-message', JSON.stringify(geometry));
     if (width === 240) check('W11: the 44px touch Copy leaves the first code line clear', await A.evaluate(clearCode));
   }
@@ -370,7 +374,7 @@ try {
     await waitFor(A, 'GIF picker from the thread', `${q('#gif-popover')}.matches(':popover-open')`);
     const gp = await A.evaluate(inPane('#gif-popover'));
     const upload = await A.evaluate(`[...${q('#gif-popover')}.querySelectorAll('button')].some((x) => x.textContent === 'Upload')`);
-    check('thread tools: the GIF picker opens over the pane, above the reply box, without Upload (a reply takes no files)', gp.open && gp.above && gp.right && gp.left && gp.inView && !upload, JSON.stringify({ gp, upload }));
+    check('thread tools: the GIF picker opens over the pane, above the reply box, without Upload (Attach opens the file picker)', gp.open && gp.above && gp.right && gp.left && gp.inView && !upload, JSON.stringify({ gp, upload }));
     await A.evaluate(`${q('#gif-popover')}.hidePopover()`);
     // Commands: the ones that would leave the thread say so.
     await focus(A, q('#thread-message'));
@@ -1051,7 +1055,7 @@ try {
   };
   const fwd = await walk(false);
   // The reply box's tools (emoji, GIF, commands; rc.4) come after it.
-  const TOOLS = ['thread-emoji', 'thread-gif', 'thread-slash'];
+  const TOOLS = ['thread-attach', 'thread-emoji', 'thread-gif'];
   check('820: Tab cycles every stop in the drawer and wraps back to the reply box (forward)', fwd.seen.at(-1) === fwd.start && !fwd.seen.some((x) => x.startsWith('OUT')) && TOOLS.every((t, i) => fwd.seen[i].startsWith(t)) && fwd.seen[3].startsWith('thread-close') && fwd.seen.some((x) => x.startsWith('More')) && fwd.seen.length > 8, JSON.stringify(fwd));
   const back = await walk(true);
   check('820: Shift+Tab cycles every stop in the drawer and wraps back to the reply box (backward)', back.seen.at(-1) === back.start && !back.seen.some((x) => x.startsWith('OUT')) && back.seen.at(-5).startsWith('thread-close') && [...TOOLS].reverse().every((t, i) => back.seen.at(-4 + i).startsWith(t)) && back.seen.filter((x) => x.startsWith('post-who')).length === fwd.seen.filter((x) => x.startsWith('post-who')).length, JSON.stringify(back));

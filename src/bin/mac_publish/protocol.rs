@@ -184,6 +184,7 @@ pub fn validate_format(format: VideoFormat) -> Result<()> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct VideoFramePacket {
+    pub source: u64,
     pub keyframe: bool,
     pub rtp_time: u32,
     pub payload: Bytes,
@@ -192,7 +193,7 @@ pub struct VideoFramePacket {
 #[derive(PartialEq, Eq)]
 pub enum Packet {
     VideoFrame(VideoFramePacket),
-    AudioPcm(Vec<u8>),
+    AudioPcm(u64, Vec<u8>),
     Pause,
     Resume,
     VideoFormat(VideoFormat),
@@ -205,10 +206,7 @@ impl std::fmt::Debug for Packet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::VideoFrame(v) => f.debug_tuple("VideoFrame").field(v).finish(),
-            Self::AudioPcm(b) => f
-                .debug_struct("AudioPcm")
-                .field("bytes", &b.len())
-                .finish(),
+            Self::AudioPcm(_, b) => f.debug_struct("AudioPcm").field("bytes", &b.len()).finish(),
             Self::Pause => f.write_str("Pause"),
             Self::Resume => f.write_str("Resume"),
             Self::VideoFormat(v) => f
@@ -272,6 +270,17 @@ pub fn read_packet<R: Read>(reader: &mut R) -> Result<Option<Packet>> {
     let kind = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
 
+    let (source, len) = if matches!(kind, PKT_VIDEO_FRAME | PKT_AUDIO_PCM) {
+        ensure!(len >= 8, "missing media source generation");
+        let mut source = [0; 8];
+        reader
+            .read_exact(&mut source)
+            .context("truncated source generation")?;
+        (u64::from_be_bytes(source), len - 8)
+    } else {
+        (0, len)
+    };
+
     match kind {
         PKT_VIDEO_FRAME => {
             ensure!(
@@ -295,6 +304,7 @@ pub fn read_packet<R: Read>(reader: &mut R) -> Result<Option<Packet>> {
                 .read_exact(&mut buf)
                 .map_err(|_| anyhow::anyhow!("truncated VIDEO_FRAME payload"))?;
             Ok(Some(Packet::VideoFrame(VideoFramePacket {
+                source,
                 keyframe: flags & FLAG_KEYFRAME != 0,
                 rtp_time,
                 payload: buf.freeze(),
@@ -311,7 +321,7 @@ pub fn read_packet<R: Read>(reader: &mut R) -> Result<Option<Packet>> {
                     .read_exact(&mut buf)
                     .map_err(|_| anyhow::anyhow!("truncated AUDIO_PCM payload"))?;
             }
-            Ok(Some(Packet::AudioPcm(buf)))
+            Ok(Some(Packet::AudioPcm(source, buf)))
         }
         PKT_PAUSE => {
             ensure!(len == 0, "PAUSE packet must have zero length");
@@ -443,9 +453,14 @@ pub fn ended_event(
 
 #[cfg(test)]
 pub fn encode_packet_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + payload.len());
+    let media = matches!(kind, PKT_VIDEO_FRAME | PKT_AUDIO_PCM);
+    let len = payload.len() + if media { 8 } else { 0 };
+    let mut out = Vec::with_capacity(5 + len);
     out.push(kind);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    if media {
+        out.extend_from_slice(&0u64.to_be_bytes());
+    }
     out.extend_from_slice(payload);
     out
 }
@@ -510,6 +525,7 @@ mod tests {
         assert_eq!(
             p1,
             Packet::VideoFrame(VideoFramePacket {
+                source: 0,
                 keyframe: true,
                 rtp_time: 90_000,
                 payload: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
@@ -614,7 +630,7 @@ mod tests {
         let mut reader = Cursor::new(wire);
         assert_eq!(
             read_packet(&mut reader).unwrap(),
-            Some(Packet::AudioPcm(vec![0u8; 16]))
+            Some(Packet::AudioPcm(0, vec![0u8; 16]))
         );
         assert_eq!(read_packet(&mut reader).unwrap(), Some(Packet::Pause));
         assert_eq!(read_packet(&mut reader).unwrap(), Some(Packet::Resume));
@@ -640,6 +656,10 @@ mod tests {
         );
         assert_eq!(read_packet(&mut reader).unwrap(), None);
 
+        for kind in [PKT_VIDEO_FRAME, PKT_AUDIO_PCM] {
+            assert!(read_packet(&mut Cursor::new([kind, 0, 0, 0, 7])).is_err());
+            assert!(read_packet(&mut Cursor::new([kind, 0, 0, 0, 8, 0])).is_err());
+        }
         // Reject bad flags, misaligned PCM, unknown type, huge length, truncated header.
         let bad_flags = encode_packet_frame(PKT_VIDEO_FRAME, &[0x02, 0, 0, 0, 1, 0x65]);
         assert!(read_packet(&mut Cursor::new(bad_flags)).is_err());

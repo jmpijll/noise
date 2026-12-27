@@ -26,7 +26,7 @@ test('visible changes need separate links and checked states', () => {
   assert.ok(check(base+'existing'+design.replace('keyboard and touch','<!-- pending -->')).length);
 });
 test('new patterns require a decision, spec, working example and test', () => {
-  const files = ['docs/design-system/README.md','docs/design-system/index.html','scripts/browser/design-system.mjs'].map(filename=>({ filename }));
+  const files = ['docs/design-system/decisions.md','docs/design-system/index.html','scripts/browser/design-system.mjs'].map(filename=>({ filename }));
   const body = base+'new'+design;
   assert.ok(check(body, files).length);
   assert.deepEqual(check(body+'\nDecision: https://example.org/decision', files), []);

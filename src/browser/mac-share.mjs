@@ -2,7 +2,7 @@ import { allocateTracks, settleable } from './room-media.mjs';
 import { isMacBrowser, macDownloadURL } from './mac-settings.mjs';
 import { textEl as el } from './dom.mjs';
 import { icon, setIcon } from './icons.mjs';
-import { toast } from './streaming.mjs';
+import { toast, liveSummary } from './streaming.mjs';
 
 const hintKey = 'noise.mac.share-offer.v1';
 let offered = false;
@@ -80,6 +80,29 @@ function quality({ resolution = 2160, fps = 60, bitrate = 0 }) {
   return {resolution, fps, kbps:(bitrate || ceiling) * 1000};
 }
 
+// One notice for a paused share, in the Mac and the Windows app: viewers keep
+// their place, and only Resume sends the picture again (W170, W193).
+export function pauseNotice(share, active, { current, resume, reason = 'Viewers see your avatar. Stream audio is paused.' }) {
+  if (!active.pauseToast?.isConnected) {
+    const notice = active.pauseToast = toast('mac-pause', 'Sharing paused', reason, 'Stop sharing', () => {
+      if (current() && active.paused) share.stop();
+    }, {persistent:true});
+    const button = el('button', '', 'mac-resume btn-accent');
+    button.onclick = () => { if (current() && notice.isConnected) resume(); };
+    notice.append(button);
+    share.announce?.('Sharing paused. Viewers see your avatar.');
+  }
+  const button = active.pauseToast.querySelector('.mac-resume');
+  const copy = active.pauseToast.querySelector('small');
+  if (copy && copy.textContent !== reason) copy.textContent = reason;
+  if (!active.canResume && button === document.activeElement) active.pauseToast.querySelector('button').focus();
+  button.hidden = !active.canResume;
+  if (active.canResume && button.textContent !== 'Resume ' + active.title) {
+    button.textContent = 'Resume ' + active.title;
+    share.announce?.(button.textContent + ' is available.');
+  }
+}
+
 // ScreenCaptureKit, source identity checks and all source/audio/quality
 // reviews stay in the app. The page sees only the committed share state.
 export class MacShare {
@@ -94,7 +117,8 @@ export class MacShare {
   begin(channel, from) {
     const share = this.share;
     share.error = null;
-    const active = share.active = {channel, from, mac:true, settled:settleable(), startId:crypto.randomUUID(),
+    const shareOnPick = !!this.bridge.features?.includes('shareOnPick');
+    const active = share.active = {channel, from, mac:true, shareOnPick, settled:settleable(), startId:crypto.randomUUID(),
       status:'Choose what to share…', paused:false};
     this.start(active);
     share.draw();
@@ -114,11 +138,13 @@ export class MacShare {
       Object.assign(active, {track, audioTrack, ...options});
       const result = await this.bridge.request('shareStart', {
         startId, channel, room:room?.name || 'this room', track, audioTrack, pin, session,
+        includeAudio:share.preferences.audio !== false,
         codec:['h264','h265'].includes(share.preferences.codec) ? share.preferences.codec : 'auto',
+        ...(active.shareOnPick ? { shareOnPick: true } : {}),
         ...options,
       });
       if (active !== share.active) { this.stop(active); return; }
-      if (!result?.shareId) throw Error('The Mac picker could not open.');
+      if (!result?.shareId) throw Error('The Mac picker couldn’t open.');
       active.nativeId = result.shareId;
       for (const event of active.earlyEvents || []) this.status(event);
       delete active.earlyEvents;
@@ -135,6 +161,7 @@ export class MacShare {
   async change(active, change) {
     const share = this.share;
     if (share.active !== active || !active.live || active.switching) return;
+    if (change === 'preview' && (!this.bridge.features?.includes('sharePreview') || !active.mac || active.paused)) return;
     if (change === 'resume' && (!active.paused || !active.canResume)) return;
     if (change === 'restoreAudio' && (!active.restoreApp || active.mutedAudio || active.paused)) return;
     if (change !== 'dismiss' && change !== 'mute' && share.networkOffline) {
@@ -174,6 +201,7 @@ export class MacShare {
     if (!['live','paused'].includes(state) || sourceRevision < active.sourceRevision) return;
     if (!active.live && (share.networkOffline || share.blocked?.(active.channel))) { share.stop(); return; }
     const paused = state === 'paused';
+    const sourceChanged = active.live && sourceRevision !== active.sourceRevision;
     if (sourceRevision !== active.sourceRevision) {
       active.dismissedAudio = false;
       active.pauseToast?.remove();
@@ -206,6 +234,8 @@ export class MacShare {
     } : null;
     active.status = paused ? 'Sharing paused' : 'Sharing via Mac · ' + active.resolution + 'p' + active.fps;
     share.wentLive(active);
+    if (paused) share.liveToast?.remove();
+    else if (sourceChanged && active.shareOnPick) share.liveToast = liveSummary(share, active);
     if (message) share.announce?.(message);
     this.notices(active);
     share.draw();
@@ -218,30 +248,8 @@ export class MacShare {
     if (!active.audioWarning) active.dismissedAudio = false;
     if (active.paused) {
       share.audioToast?.remove();
-      if (!active.pauseToast?.isConnected) {
-        const notice = active.pauseToast = toast('mac-pause', 'Sharing paused',
-          'Viewers see your avatar. Stream audio is paused.', 'Stop sharing', () => {
-            if (current() && active.paused) share.stop();
-          }, {persistent:true});
-        const resume = el('button', '', 'mac-resume');
-        resume.onclick = () => {
-          if (current() && notice.isConnected) this.change(active, 'resume');
-        };
-        notice.append(resume);
-        share.announce?.('Sharing paused. Viewers see your avatar.');
-      }
-      const resume = active.pauseToast.querySelector('.mac-resume');
-      const copy = active.pauseToast.querySelector('small');
-      const reason = active.presenterOverlay
-        ? 'Turn off Presenter Overlay in Control Centre before sharing again. Viewers see your avatar.'
-        : 'Viewers see your avatar. Stream audio is paused.';
-      if (copy && copy.textContent !== reason) copy.textContent = reason;
-      if (!active.canResume && resume === document.activeElement) active.pauseToast.querySelector('button').focus();
-      resume.hidden = !active.canResume;
-      if (active.canResume && resume.textContent !== 'Resume ' + active.title) {
-        resume.textContent = 'Resume ' + active.title;
-        share.announce?.(resume.textContent + ' is available.');
-      }
+      pauseNotice(share, active, {current, resume:() => this.change(active, 'resume'),
+        ...active.presenterOverlay && {reason:'Turn off Presenter Overlay in Control Centre before sharing again. Viewers see your avatar.'}});
       return;
     }
     active.pauseToast?.remove();
@@ -270,7 +278,7 @@ export class MacShare {
     if (previous === document.activeElement) notice.querySelector('button').focus();
     previous?.remove();
     if (restore) {
-      const button = el('button', 'Share ' + restore + ' audio', 'mac-restore');
+      const button = el('button', 'Share ' + restore + ' audio', 'mac-restore btn-accent');
       button.onclick = () => {
         if (button.isConnected && current() && active.restoreApp === restore && !active.dismissedAudio)
           this.change(active, 'restoreAudio');
@@ -280,7 +288,7 @@ export class MacShare {
     }
   }
 
-  menuControls(active, menu, row, close, heading) {
+  menuControls(active, menu, row, close, heading, info) {
     const share = this.share;
     const revision = active.sourceRevision;
     const action = change => () => {
@@ -290,6 +298,8 @@ export class MacShare {
     };
     const resume = row('play', 'Resume', '', action('resume'));
     const source = row('win', 'Change source…', '', action('source'));
+    const preview = active.mac && this.bridge.features?.includes('sharePreview')
+      ? row('eye', 'Preview my stream', '', action('preview')) : null;
     const quality = row('chart', 'Quality', '', action('quality'));
     const encoder = el('p', '', 'mac-encoder');
     menu.append(encoder);
@@ -302,7 +312,7 @@ export class MacShare {
       if (share.active !== active || revision !== active.sourceRevision) return;
       const viewers = Number.isInteger(active.viewers) ? ' · ' + active.viewers + ' watching' : '';
       heading.firstChild.textContent = 'Sharing ' + active.title + viewers;
-      heading.querySelector('.share-path').textContent = active.codec === 'h265' ? 'Mac · HEVC' : 'Mac · H.264';
+      info.querySelector('.share-path').textContent = active.codec === 'h265' ? 'Mac · HEVC' : 'Mac · H.264';
       if (!active.canResume && resume === document.activeElement) source.focus();
       resume.hidden = !active.canResume;
       resume.querySelector('span').textContent = 'Resume ' + active.title;
@@ -322,6 +332,11 @@ export class MacShare {
       warning.hidden = mode !== 'system';
       if (!warning.hidden) mute.setAttribute('aria-describedby', warning.id);
       else mute.removeAttribute('aria-describedby');
+      if (preview) {
+        if (active.paused && preview === document.activeElement) source.focus();
+        preview.hidden = !!active.paused || !active.live;
+        preview.disabled = !!active.switching || !!share.networkOffline;
+      }
       for (const control of [resume, source, quality, audio, mute]) {
         const offline = share.networkOffline && (control !== mute || active.mutedAudio);
         const paused = control === mute && active.mutedAudio && active.paused;

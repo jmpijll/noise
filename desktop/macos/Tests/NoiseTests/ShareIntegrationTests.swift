@@ -11,6 +11,166 @@ final class ShareIntegrationTests: XCTestCase {
          "audioTrack": 22, "pin": String(repeating: "a", count: 64), "session": "local-test"]
     }
 
+    func testShareSoundDefaultsToTheSelectedAppOnly() throws {
+        for value: Bool? in [nil, true, false] {
+            var input = payload
+            input["includeAudio"] = value
+            let request = try ShareRequest(origin: server, payload: input)
+            XCTAssertEqual(request.initialAudio(window: true), value == false ? .off : .windowApp)
+            XCTAssertEqual(request.initialAudio(window: false), .off)
+        }
+        for bad in [0, 1, "true", NSNull()] as [Any] {
+            var input = payload
+            input["includeAudio"] = bad
+            XCTAssertThrowsError(try ShareRequest(origin: server, payload: input))
+        }
+    }
+
+    private func source(window: Bool = true) -> CaptureSource {
+        CaptureSource(id: UUID(), kind: window ? .window(windowID: 1, processID: 3) : .display(displayID: 1),
+                      title: "Private", appName: nil, bundleID: nil, pixelWidth: 1280, pixelHeight: 720)
+    }
+
+    func testShareOnPickRequiresExplicitBooleanOptIn() throws {
+        XCTAssertTrue(MacBridgeScript.features.contains("shareOnPick"))
+        XCTAssertTrue(MacBridgeScript.features.contains("sharePreview"))
+        for flag: Bool? in [nil, false] {
+            var input = payload
+            input["shareOnPick"] = flag
+            let request = try ShareRequest(origin: server, payload: input)
+            var selection = ShareSelection()
+            let first = source()
+            try selection.begin()
+            XCTAssertEqual(selection.select(first, request: request), .review(.start))
+            XCTAssertEqual(selection.revision, 0)
+            XCTAssertTrue(selection.commit(first))
+            try selection.begin()
+            XCTAssertEqual(selection.select(source(window: false), request: request), .review(.source))
+        }
+        for bad in [0, 1, "true", NSNull(), Double.infinity] as [Any] {
+            var input = payload
+            input["shareOnPick"] = bad
+            XCTAssertThrowsError(try ShareRequest(origin: server, payload: input))
+        }
+    }
+
+    func testOnlyAPickerChoiceStartsSharing() throws {
+        var input = payload
+        input["shareOnPick"] = true
+        let request = try ShareRequest(origin: server, payload: input)
+        var selection = ShareSelection()
+        let picked = source()
+        XCTAssertNil(selection.select(picked, request: request))
+        try selection.begin()
+        XCTAssertThrowsError(try selection.begin())
+        selection.cancel()
+        XCTAssertNil(selection.select(picked, request: request))
+        XCTAssertNil(selection.source)
+        try selection.begin()
+        XCTAssertEqual(selection.select(picked, request: request), .publish(.start, .windowApp))
+        XCTAssertNil(selection.select(source(), request: request))
+        XCTAssertEqual(selection.pending, picked.id)
+        XCTAssertThrowsError(try selection.begin())
+        XCTAssertEqual(selection.revision, 0)
+        // The source closed during startup. No live event, no committed rev.
+        selection.cancel()
+        XCTAssertNil(selection.pending)
+        XCTAssertNil(selection.source)
+        XCTAssertEqual(selection.revision, 0)
+    }
+
+    func testDirectPicksResetScopeAndOnlyLiveChangesRevision() throws {
+        for include in [true, false] {
+            var input = payload
+            input["shareOnPick"] = true
+            input["includeAudio"] = include
+            let request = try ShareRequest(origin: server, payload: input)
+            var selection = ShareSelection()
+            let screen = source(window: false), launcher = source(), game = source()
+            try selection.begin()
+            XCTAssertEqual(selection.select(screen, request: request), .publish(.start, .off))
+            XCTAssertTrue(selection.commit(screen))
+            try selection.begin()
+            XCTAssertEqual(selection.select(launcher, request: request), .publish(.source, include ? .windowApp : .off))
+            selection.cancel()
+            XCTAssertEqual(selection.source, screen)
+            XCTAssertEqual(selection.revision, 1)
+            try selection.begin()
+            XCTAssertEqual(selection.select(launcher, request: request), .publish(.source, include ? .windowApp : .off))
+            XCTAssertTrue(selection.commit(launcher))
+            XCTAssertEqual(selection.revision, 2)
+            XCTAssertTrue(selection.commit(game))
+            XCTAssertFalse(selection.commit(game)) // Resume
+            XCTAssertEqual(selection.revision, 3)
+            try selection.begin()
+            XCTAssertEqual(selection.select(source(window: false), request: request), .publish(.source, .off))
+            XCTAssertEqual(selection.source, game)
+            XCTAssertEqual(selection.revision, 3)
+        }
+    }
+
+    func testDisplayPrivacyPrecedesCommitWithoutChangingPageSummary() throws {
+        let request = try ShareRequest(origin: server, payload: payload)
+        var selection = ShareSelection()
+        let window = source(), screen = source(window: false)
+        XCTAssertFalse(selection.blocksGameOverlay)
+        try selection.begin()
+        _ = selection.select(window, request: request)
+        XCTAssertTrue(selection.commit(window))
+        XCTAssertFalse(selection.redactsNotifications(paused: false, applying: false))
+        try selection.begin()
+        _ = selection.select(screen, request: request)
+        XCTAssertTrue(selection.blocksGameOverlay)
+        XCTAssertFalse(selection.screen)
+        XCTAssertTrue(selection.redactsNotifications(paused: true, applying: true))
+        selection.cancel()
+        XCTAssertFalse(selection.blocksGameOverlay)
+        try selection.begin()
+        _ = selection.select(screen, request: request)
+        XCTAssertTrue(selection.commit(screen))
+        XCTAssertTrue(selection.screen)
+        XCTAssertTrue(selection.redactsNotifications(paused: false, applying: false))
+        XCTAssertFalse(selection.redactsNotifications(paused: true, applying: false))
+        XCTAssertTrue(selection.redactsNotifications(paused: true, applying: true)) // Resume
+        try selection.begin()
+        _ = selection.select(window, request: request)
+        XCTAssertTrue(selection.screen)
+        XCTAssertTrue(selection.blocksGameOverlay)
+        XCTAssertTrue(selection.commit(window))
+        XCTAssertFalse(selection.screen)
+        XCTAssertFalse(selection.blocksGameOverlay)
+    }
+
+    func testChangeNeedsCurrentStartRevisionAndMuteState() throws {
+        let request = try ShareRequest(origin: server, payload: payload)
+        var action: [String: Any] = ["startId": request.startID, "sourceRevision": 1, "change": "preview"]
+        func change(_ revision: Int = 1) throws -> String {
+            try request.change(action, revision: revision, muted: false)
+        }
+        XCTAssertEqual(try change(), "preview")
+        XCTAssertThrowsError(try change(2))
+        action["change"] = "source"
+        action["startId"] = UUID().uuidString
+        XCTAssertThrowsError(try change())
+        action["startId"] = request.startID
+        XCTAssertEqual(try change(), "source")
+        action["sourceRevision"] = 0
+        XCTAssertThrowsError(try change(0))
+        for bad in [true, "1", NSNull(), 1.1, Double.greatestFiniteMagnitude, Double.nan, Double.infinity] as [Any] {
+            action["sourceRevision"] = bad
+            XCTAssertThrowsError(try change())
+        }
+        action["sourceRevision"] = 1.0
+        action["change"] = "mute"
+        XCTAssertThrowsError(try change())
+        action["muted"] = 0
+        XCTAssertThrowsError(try change())
+        action["muted"] = true
+        XCTAssertThrowsError(try change())
+        action["muted"] = false
+        XCTAssertEqual(try change(), "mute")
+    }
+
     func testNativeEndpointBelongsToPresence() throws {
         var input = payload
         input["nativeHost"] = "unused.example"

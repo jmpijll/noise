@@ -35,21 +35,21 @@ impl std::fmt::Debug for Request {
 /// can be unit tested without a window. HTTPS, or plain HTTP only when the
 /// server is on this machine.
 pub fn request(active_url: &str, payload: &Value) -> Result<Request, String> {
-    let url = url::Url::parse(active_url).map_err(|_| "No server is open".to_owned())?;
-    let host = url.host_str().ok_or_else(|| "No server is open".to_owned())?;
+    let url = url::Url::parse(active_url).map_err(|_| "No server is open.".to_owned())?;
+    let host = url.host_str().ok_or_else(|| "No server is open.".to_owned())?;
     match url.scheme() {
         "https" => {}
         "http" if crate::health::loopback_host(host) => {}
-        _ => return Err("No server is open".into()),
+        _ => return Err("No server is open.".into()),
     }
     let request_id = payload["request_id"]
         .as_i64()
         .filter(|&id| id > 0)
-        .ok_or_else(|| "The request could not be read".to_owned())?;
+        .ok_or_else(|| "Couldn’t read the request.".to_owned())?;
     let session = payload["session"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 512 && s.bytes().all(|b| b.is_ascii_graphic()))
-        .ok_or_else(|| "The request could not be read".to_owned())?
+        .ok_or_else(|| "Couldn’t read the request.".to_owned())?
         .to_owned();
     Ok(Request {
         origin: url.origin().ascii_serialization(),
@@ -67,7 +67,7 @@ pub fn start(
 ) -> Result<(), String> {
     let request = request(active_url, payload)?;
     if RUNNING.swap(true, Ordering::SeqCst) {
-        return Err("A reachability test is already running".into());
+        return Err("A reachability test is already running.".into());
     }
     std::thread::Builder::new()
         .name("noise-reachability".into())
@@ -100,7 +100,7 @@ async fn run(request: &Request) -> Result<Value, String> {
         .await
         .map_err(|e| e.to_string())?;
     let plan = probe::plan(&request.origin, &accepted)
-        .map_err(|e| format!("The server's reply could not be read: {e}"))?;
+        .map_err(|e| format!("Couldn’t read the server’s reply ({e})."))?;
     Ok(json!(probe::run(&plan, None).await))
 }
 

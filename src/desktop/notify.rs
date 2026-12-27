@@ -84,12 +84,12 @@ const SUBCLASS_ID: usize = 0x4e6f_6973;
 /// Maximum retained live WinRT toast records (for Notification Center clicks).
 const MAX_ACTIVE_TOASTS: usize = 64;
 
-/// Click routing target for a notification: a specific server origin and
-/// optional conversation/channel ID. `None` restores Noise without navigating.
+/// Routing stays in this process. A page may only create a channel target.
+/// An update click can ask for native review, never grant approval.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Target {
-    pub origin: String,
-    pub channel: Option<u64>,
+pub enum Target {
+    Channel { origin: String, channel: Option<u64> },
+    ReviewUpdate { version: String },
 }
 
 /// Parameters for posting a native Windows notification.
@@ -1503,17 +1503,31 @@ mod tests {
     }
 
     #[test]
+    fn update_review_is_routed_once_and_only_in_the_current_run() {
+        let mut store = ClickStore::<u32>::new(0xabcd);
+        let target = Target::ReviewUpdate { version: "3.0.0".into() };
+        let (id, arg, _) = store.allocate_toast(Some(target.clone()));
+        let mut restarted = ClickStore::<u32>::new(0xdcba);
+        assert_eq!(restarted.activate_toast(&arg, None), (ActivationAction::RestoreOnly, None));
+        assert_eq!(store.activate_toast(&arg, Some(id)), (ActivationAction::Route(Some(target.clone())), None));
+        assert_eq!(store.activate_toast(&arg, None), (ActivationAction::Ignore, None));
+        store.set_balloon_target(Some(target.clone()));
+        assert_eq!(store.take_balloon_target(), Some(target));
+        assert_eq!(store.take_balloon_target(), None);
+    }
+
+    #[test]
     fn click_store_routes_each_notification_independently_and_deduplicates() {
         let mut store = ClickStore::<u32>::new(0xabcd);
-        let t1 = Target {
+        let t1 = Target::Channel {
             origin: "https://alpha.example".into(),
             channel: Some(10),
         };
-        let t2 = Target {
+        let t2 = Target::Channel {
             origin: "https://beta.example".into(),
             channel: Some(20),
         };
-        let t3 = Target {
+        let t3 = Target::Channel {
             origin: "https://alpha.example".into(),
             channel: Some(30),
         };
@@ -1571,7 +1585,7 @@ mod tests {
         let mut store = ClickStore::<u64>::new(0x42);
         let mut first_arg = String::new();
         for i in 0..(MAX_ACTIVE_TOASTS + 5) {
-            let (id, arg, evicted) = store.allocate_toast(Some(Target {
+            let (id, arg, evicted) = store.allocate_toast(Some(Target::Channel {
                 origin: format!("https://s{i}.example"),
                 channel: Some(i as u64),
             }));
@@ -1592,7 +1606,7 @@ mod tests {
         );
 
         // Balloon fallback target does not disturb WinRT toast targets.
-        let bt = Target {
+        let bt = Target::Channel {
             origin: "https://balloon.example".into(),
             channel: Some(99),
         };
@@ -1681,7 +1695,7 @@ mod tests {
             recv_clone.lock().unwrap().push(t);
         }));
 
-        let target = Target {
+        let target = Target::Channel {
             origin: "https://invite.example".into(),
             channel: Some(77),
         };

@@ -93,6 +93,9 @@ const press = async (b, k, code = k, vk = 0) => {
 };
 const size = (b, width, height, mobile = false) => b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
 const INPUT = q('#search-input');
+// "Show keyboard shortcuts" (Settings, off by default): the context bar's key
+// hints are drawn only while it is on.
+const showHints = (b, on) => b.evaluate(`(() => { const c = document.querySelector('#shortcut-hints'); c.checked = ${!!on}; c.dispatchEvent(new Event('change', { bubbles: true })); })()`);
 // Ctrl F, as the keyboard sends it (shell.js).
 const ctrlF = (b) => key(b, 'f', { ctrlKey: true }, 'document.body');
 // Type into the search field: the text replaces what is there, the caret
@@ -263,9 +266,9 @@ try {
   await waitFor(A, 'member suggestion', `!${q('#search-suggest')}.hidden && ${q('#search-suggest')}.textContent.includes('Jules')`);
   const suggest = await A.evaluate(`({ expanded: ${INPUT}.getAttribute('aria-expanded'), active: ${INPUT}.getAttribute('aria-activedescendant'), options: [...document.querySelectorAll('#search-suggest [role=option]')].map((o) => o.querySelector('.sg-t').textContent) })`);
   await searchKey(A, 'Enter');
-  await waitFor(A, 'from chip', `[...document.querySelectorAll('#search-pane .fchip:not(.add)')].some((t) => t.textContent === 'from:Jules')`);
+  await waitFor(A, 'from chip', `[...document.querySelectorAll('#search-pane .fchip:not(.add)')].some((t) => t.textContent === 'from: Jules')`);
   await type(A, 'has:code ');
-  await waitFor(A, 'has chip', `[...document.querySelectorAll('#search-pane .fchip:not(.add)')].some((t) => t.textContent === 'has:code')`);
+  await waitFor(A, 'has chip', `[...document.querySelectorAll('#search-pane .fchip:not(.add)')].some((t) => t.textContent === 'has: code')`);
   await type(A, 'stutter');
   await waitFor(A, 'four results', `${cardsIn(4)} && [...document.querySelectorAll('#search-pane .rcard')].every((c) => !!c.querySelector('mark'))`);
   // The cards of messages kept here say how long their code is (the mockup's
@@ -274,7 +277,7 @@ try {
   await waitFor(A, 'kept cards drawn', `${sst}.slice(0, 2).every((t) => t.includes(' · '))`, 5000).catch(() => {});
   let p = await pane(A);
   check('from:Jul suggests Jules (listbox, active option) and Enter makes it a chip; "has:code " becomes a chip as typed',
-    suggest.expanded === 'true' && suggest.active === 'search-sg-0' && suggest.options[0] === 'Jules' && p.tokens.join() === 'from:Jules,has:code',
+    suggest.expanded === 'true' && suggest.active === 'search-sg-0' && suggest.options[0] === 'Jules' && p.tokens.join() === 'from: Jules,has: code',
     JSON.stringify({ suggest, tokens: p.tokens }));
   check('chips are removable, dashed chips offer the rest', JSON.stringify(p.chips) === JSON.stringify(['from: Jules', 'has: code', 'add + in:', 'add + during:']), JSON.stringify(p.chips));
   // A card's words are the line of the host's excerpt that holds its first
@@ -332,7 +335,7 @@ try {
   await ctrlF(A);
   await waitFor(A, 'query kept', `${cardsIn(4)} && ${INPUT}.value === 'stutter'`);
   p = await pane(A);
-  check('reopened, the query is kept (chips and words)', p.tokens.join() === 'from:Jules,has:code', JSON.stringify(p.tokens));
+  check('reopened, the query is kept (chips and words)', p.tokens.join() === 'from: Jules,has: code', JSON.stringify(p.tokens));
   await searchKey(A, 'ArrowDown');
   await searchKey(A, 'ArrowDown');
   await searchKey(A, 'ArrowDown');
@@ -369,7 +372,7 @@ try {
   await A.evaluate(`[...document.querySelectorAll('#search-pane .fchip')].find((c) => c.textContent.includes('has: code')).click()`);
   await waitFor(A, 'five results', cardsIn(5));
   p = await pane(A);
-  check('removing has:code adds Jules’s private note without code', p.cards.some((c) => c.channel === vault) && p.tokens.join() === 'from:Jules', JSON.stringify(p.cards.map((c) => c.channel)));
+  check('removing has:code adds Jules’s private note without code', p.cards.some((c) => c.channel === vault) && p.tokens.join() === 'from: Jules', JSON.stringify(p.cards.map((c) => c.channel)));
   await A.evaluate(`(() => { const i = ${INPUT}; i.focus(); i.setSelectionRange(0, 0); })()`);
   await searchKey(A, 'Backspace');
   await waitFor(A, 'no chips', `document.querySelectorAll('#search-pane .fchip:not(.add)').length === 0 && ${settled} && !!document.querySelector('#search-pane .rcard')`);
@@ -990,7 +993,8 @@ try {
 
     // Round 7, #2: row actions act on the message as it is when used. A
     // dirty edit on an own row and its emoji picker open; the message edited
-    // elsewhere to conceal a word; then Reply and More → Copy text.
+    // elsewhere to conceal a word; then More → Reply and More → Copy text.
+    // An own row's hover bar has the pencil; Reply is in More (O8).
     await item('Reply and Copy text from a row patched around an open editor use the message as it is now', async () => {
       await click(A, `#channels button[data-id="${ch.general}"]`);
       await waitFor(A, 'general', channelIs('general'));
@@ -1008,7 +1012,10 @@ try {
       await waitFor(A, 'row concealed', `!!${row} && !${row}.querySelector('.post-main').textContent.replace(${row}.querySelector('.inline-edit-form')?.textContent ?? '', '').includes('secretword')`, 8000);
       await press(A, 'Escape', 'Escape', 27);
       await frames();
-      await A.evaluate(`${row}.focus(); ${row}.querySelector('.hovbar [aria-label="Reply"]').click()`);
+      const pencil = await A.evaluate(`!!${row}.querySelector('.hovbar [aria-label="Edit message"]')`);
+      await A.evaluate(`(() => { const r = ${row}; r.focus(); r.querySelector('.hovbar [aria-label=More]').click(); })()`);
+      await waitFor(A, 'More menu', `${q('#message-menu')}.matches(':popover-open')`);
+      await A.evaluate(`[...${q('#message-menu')}.querySelectorAll('button')].find((x) => x.textContent === 'Reply').click()`);
       await frames();
       const reply = await A.evaluate(`${q('#reply-bar')}.hidden ? null : ${q('#reply-bar')}.textContent`);
       await A.evaluate(`${q('#reply-cancel')}?.click(); void 0`);
@@ -1018,7 +1025,7 @@ try {
       await until('copied', () => A.evaluate('window.copied != null'), 5000).catch(() => {});
       const copied = await A.evaluate('window.copied');
       check('Reply and Copy text from a row patched around an open editor use the message as it is now',
-        !!reply && reply.includes('saffron') && !reply.includes('secretword') && !!copied && copied.includes('saffron') && !copied.includes('secretword'), JSON.stringify({ reply, copied }));
+        pencil && !!reply && reply.includes('saffron') && !reply.includes('secretword') && !!copied && copied.includes('saffron') && !copied.includes('secretword'), JSON.stringify({ pencil, reply, copied }));
       await cancelEdits();
     });
 
@@ -1113,15 +1120,21 @@ try {
       await toGeneral();
       await say('jamie', ch.general, 'quartz before');
       const gone = (await say('theo', ch.general, 'quartz gone line')).message;
-      await say('jules', ch.general, 'quartz after line');
-      await waitFor(A, 'row', `!!${rowOf(gone)}`);
-      const before = await syncs(ch.general);
+      const last = (await say('jules', ch.general, 'quartz after line')).message;
+      await waitFor(A, 'rows', `!!${rowOf(gone)} && !!${rowOf(last)}`);
       await holdHistory();
       let held, menuHeld, drawn;
       try {
         await hostApi('theo', 'history', { op: 'delete_message', channel_id: ch.general, message_id: gone.message_id });
-        await until('delete synced', async () => (await syncs(ch.general)) > before);
-        await frames();
+        // Wait until the client knows of the delete: More on the row opens
+        // nothing. A count of syncs passes on one that does not carry it.
+        await until('delete known', async () => {
+          await A.evaluate(`(() => { const r = ${rowOf(gone)}; r?.focus(); r?.querySelector('.hovbar [aria-label=More]')?.click(); })()`);
+          await frames();
+          const open = await A.evaluate(isOpen('#message-menu'));
+          if (open) await A.evaluate(`document.getElementById('message-menu').hidePopover()`);
+          return !open;
+        });
         drawn = await A.evaluate(`!!${rowOf(gone)}`);
         await A.evaluate(`(() => { const r = ${rowOf(gone)}; r?.focus(); r?.querySelector('.hovbar [aria-label="Add reaction"]')?.click(); })()`);
         await frames();
@@ -1452,8 +1465,8 @@ try {
       await V.evaluate(`${join}.focus()`);
       await vEnter();
       await waitFor(V, 'setup open', `!!${setup}`, 8000);
-      // Listen only (option 2), then its confirm.
-      await V.evaluate(`${setup}.querySelector('[data-option="2"]').click(); ${setup}.querySelector('[data-action=listen-only]').click()`);
+      // Listen only, from the first-time card (W238).
+      await V.evaluate(`${setup}.querySelector('[data-action=listen-only]').click()`);
       // On the call stage the sidebar's Voice controls are hidden: the dock's
       // device caret opens the same popover (work package 7).
       const vc = `[...document.querySelectorAll('[data-action=voice-controls], [data-action=input-device]')].find((x) => x.checkVisibility())`;
@@ -1532,6 +1545,10 @@ try {
       ];
       const fails = [];
       for (const [label, trigger, box, how] of table) {
+        if (label === 'header Notification settings') {
+          await hostApi('jamie', 'history', { op:'set_notifications', channel_id:ch.general, mute:{ minutes:15 } });
+          await waitFor(A, 'muted channel bell', `${trigger}.checkVisibility()`);
+        }
         const r = { label };
         await A.evaluate(`${trigger}?.closest('#feed > .post')?.focus()`);
         r.found = await A.evaluate(`!!${trigger}?.checkVisibility()`);
@@ -1553,6 +1570,10 @@ try {
         r.back = await A.evaluate(`document.activeElement === ${trigger}`);
         r.after = await A.evaluate(`${trigger}.getAttribute('aria-expanded')`);
         await shut(A, box);
+        if (label === 'header Notification settings') {
+          await hostApi('jamie', 'history', { op:'set_notifications', channel_id:ch.general, mute:'off' });
+          await waitFor(A, 'unmuted channel hides the bell', `!${trigger}.checkVisibility()`);
+        }
         if (!(r.attrs.ctl && r.attrs.popup && r.attrs.expanded && r.open && r.alone && r.closed && r.back && r.after === 'false')) fails.push(r);
       }
       check('every trigger in the surface table: control key, popup state; opened, it alone says expanded; Esc back to it', fails.length === 0, JSON.stringify(fails));
@@ -1703,8 +1724,8 @@ try {
     await item(name3, async () => {
       await toGeneral();
       const rowSel = q(`#channels button[data-id="${ch.general}"]`);
-      // The owner's row menu carries the rc.4 channel-management items and is
-      // 544 px tall: the window is made tall enough for it to sit under the row.
+      // The owner's row menu carries the channel-management items: the window
+      // is made tall enough for it to sit under the row.
       await size(A, 1440, 1200);
       try {
         await A.evaluate(`(() => { const r = ${rowSel}; window.r10row = r; r.focus(); r.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); })()`);
@@ -1717,7 +1738,7 @@ try {
         await waitFor(A, 'sidebar drawn again', `!!${rowSel} && ${rowSel} !== window.r10row && [...document.querySelectorAll('#channels button')].some((b) => b.textContent.includes('r10-redraw'))`, 15000);
         await frames();
         const redrawn = await A.evaluate(`({ now: ${rowSel}.getAttribute('aria-expanded'), old: window.r10row.getAttribute('aria-expanded'), open: ${isOpen('#notify-menu')} })`);
-        await A.evaluate(`[...${q('#notify-menu')}.querySelectorAll('button')].find((b) => b.textContent.startsWith('Mute #general')).focus()`);
+        await A.evaluate(`[...${q('#notify-menu')}.querySelectorAll('button')].find((b) => b.dataset.key === 'mute' && b.textContent.trim() === 'Mute').focus()`);
         await enterKey();
         await waitFor(A, 'durations', `${q('#notify-menu strong')}?.textContent === 'Mute #general'`);
         await frames();
@@ -1875,8 +1896,13 @@ try {
         out.compact = await run();
         await A.evaluate(`${card}.click()`);
         await waitFor(A, 'shown', `${jumped}?.textContent.includes('vermilion fix') && !${q('#search-ctxbar')}.hidden`);
-        out.compactBar = await A.evaluate(`({ inPane: !!document.querySelector('.res-box .search-box.is-active'), keys: [...${q('#search-ctxbar')}.querySelectorAll('.cx-k')].filter((k) => k.checkVisibility()).map((k) => k.textContent.trim()) })`);
+        const compactBar = () => A.evaluate(`({ inPane: !!document.querySelector('.res-box .search-box.is-active'), keys: [...${q('#search-ctxbar')}.querySelectorAll('.cx-k')].filter((k) => k.checkVisibility()).map((k) => k.textContent.trim()) })`);
+        out.hintsOff = await compactBar();
+        await showHints(A, true);
+        await frames();
+        out.compactBar = await compactBar();
       } finally {
+        await showHints(A, false);
         // The chips go (the query is kept for the next search).
         if (await A.evaluate(`document.body.dataset.search !== 'open'`)) await ctrlF(A);
         await clear();
@@ -1889,7 +1915,7 @@ try {
       // mark, R1b), no code, 81 px (±2).
       check(name6, out.wide.txt === prose && !out.wide.code && out.wide.marks.join() === 'vermilion' && out.wide.sst === 'code block · 3 lines' && out.wide.h <= 83
         && out.compact.txt === prose && out.compact.sst === 'code block · 3 lines'
-        && out.compactBar.inPane && out.compactBar.keys.length === 2 && out.compactBar.keys[0] === '↓ next result' && out.compactBar.keys[1].startsWith('Esc back to your place'),
+        && out.hintsOff.keys.length === 0 && out.compactBar.inPane && out.compactBar.keys.length === 2 && out.compactBar.keys[0] === '↓ next result' && out.compactBar.keys[1].startsWith('Esc back to your place'),
         JSON.stringify(out));
     });
 
@@ -1954,7 +1980,7 @@ try {
         await searchKey(R, 'Enter');
         await waitFor(R, 'ochre found', cardWith('ochre middle'), 10000);
         await searchKey(R, 'ArrowDown');
-        out.shown = await softWait(R, 'in context', `(${jumped}?.textContent.includes('ochre middle') ?? false) && !${q('#search-ctxbar')}.hidden && !${q('#search-ctxbar')}.textContent.includes('could not be loaded')`, 10000);
+        out.shown = await softWait(R, 'in context', `(${jumped}?.textContent.includes('ochre middle') ?? false) && !${q('#search-ctxbar')}.hidden && !${q('#search-ctxbar')}.textContent.includes('couldn’t be loaded')`, 10000);
         out.bar = await R.evaluate(`${q('#search-ctxbar')}.textContent`);
       } finally {
         if (await R.evaluate(`document.body.dataset.search === 'open'`)) await searchKey(R, 'Escape');
@@ -1990,7 +2016,7 @@ try {
         await searchKey(R, 'Enter');
         await waitFor(R, 'umbra found', cardWith('umbra middle'), 10000);
         await searchKey(R, 'ArrowDown');
-        out.shown = await softWait(R, 'in context', `(${jumped}?.textContent.includes('umbra middle') ?? false) && !${q('#search-ctxbar')}.textContent.includes('could not be loaded')`, 10000);
+        out.shown = await softWait(R, 'in context', `(${jumped}?.textContent.includes('umbra middle') ?? false) && !${q('#search-ctxbar')}.textContent.includes('couldn’t be loaded')`, 10000);
         out.around = await R.evaluate(`(() => { const j = ${jumped}; if (!j) return null; const rows = [...document.querySelectorAll('#feed > .post')]; const i = rows.indexOf(j);
           return { window: j.hasAttribute('data-window'), before: rows[i - 1]?.textContent.includes('umbra first') ?? false, after: rows[i + 1]?.textContent.includes('umbra last') ?? false }; })()`);
         out.bar = await R.evaluate(`${q('#search-ctxbar')}.textContent`);
@@ -2082,6 +2108,7 @@ try {
       const barNow = `({ buttons: [...${q('#search-ctxbar')}.querySelectorAll('button')].map((b) => b.getAttribute('aria-label')), keys: [...${q('#search-ctxbar')}.querySelectorAll('.cx-k')].filter((k) => k.checkVisibility()).length })`;
       await size(A, 390, 844, true);
       try {
+        await showHints(A, true);
         await waitFor(A, 'phone', "document.body.dataset.layout === 'phone'");
         await A.evaluate(`${q('#message')}.focus()`);
         await ctrlFKey();
@@ -2119,6 +2146,7 @@ try {
       } finally {
         if (await A.evaluate(`document.body.dataset.search === 'open'`)) await searchKey(A, 'Escape');
         await shut(A, '#head-menu');
+        await showHints(A, false);
         await size(A, 1440, 900);
         await waitFor(A, 'wide again', "document.body.dataset.layout === 'wide'");
       }
@@ -2610,7 +2638,7 @@ try {
         await searchKey(A, 'Enter');
         await waitFor(A, 'card', cardWith('cinder fresh'), 10000);
         await searchKey(A, 'ArrowDown');
-        out.shown = await softWait(A, 'in context', `(${jumped}?.textContent.includes('cinder fresh') ?? false) && !${q('#search-ctxbar')}.textContent.includes('could not be loaded')`, 12000);
+        out.shown = await softWait(A, 'in context', `(${jumped}?.textContent.includes('cinder fresh') ?? false) && !${q('#search-ctxbar')}.textContent.includes('couldn’t be loaded')`, 12000);
         out.bar = await A.evaluate(`${q('#search-ctxbar')}.textContent`);
         out.row = await A.evaluate(`(() => { const j = ${jumped}; if (!j) return null; const rows = [...document.querySelectorAll('#feed > .post')]; const i = rows.indexOf(j);
           return { window: j.hasAttribute('data-window'), before: rows[i - 1]?.textContent.includes('cinder second') ?? false }; })()`);
@@ -4346,12 +4374,12 @@ try {
       await searchKey(A, 'Enter');
       await frames();
       await net.fail();
-      await waitFor(A, 'failure shown', `document.body.dataset.search === 'open' && !${q('#search-ctxbar')}.hidden && ${q('#search-ctxbar')}.textContent.includes('could not be loaded')`, 8000).catch(() => {});
+      await waitFor(A, 'failure shown', `document.body.dataset.search === 'open' && !${q('#search-ctxbar')}.hidden && ${q('#search-ctxbar')}.textContent.includes('couldn’t be loaded')`, 8000).catch(() => {});
       await frames();
       const state = await A.evaluate(`({ open: document.body.dataset.search ?? null, online: navigator.onLine, bar: ${q('#search-ctxbar')}.hidden ? null : ${q('#search-ctxbar')}.textContent,
         on: document.querySelector('#search-pane .rcard.on')?.textContent ?? '' })`);
       check('Enter while a result is on its way, then its context request fails: search stays open and says so',
-        state.open === 'open' && state.online && (state.bar ?? '').includes('could not be loaded') && state.on.includes('jasper old'), JSON.stringify(state));
+        state.open === 'open' && state.online && (state.bar ?? '').includes('couldn’t be loaded') && state.on.includes('jasper old'), JSON.stringify(state));
     });
     // Round 7, #1: Enter again on that result asks for it again (as a
     // double-click does) and closes once it lands.
@@ -4360,7 +4388,7 @@ try {
       await searchKey(A, 'Enter');
       await frames();
       await net.fail();
-      await waitFor(A, 'failure shown', `document.body.dataset.search === 'open' && ${q('#search-ctxbar')}.textContent.includes('could not be loaded')`, 8000);
+      await waitFor(A, 'failure shown', `document.body.dataset.search === 'open' && ${q('#search-ctxbar')}.textContent.includes('couldn’t be loaded')`, 8000);
       const sent = (await ops('context')).sent;
       hold((c) => c.op === 'context' && c.channel_id === archive && c.seq === jasperOld.seq, 'request');
       await searchKey(A, 'Enter');
@@ -4453,14 +4481,15 @@ try {
       await until('ember stored', () => stored(J, ch.general, ember.seq));
       await evict(J, ch.general, ember.seq);
       await until('ember evicted', async () => !(await stored(J, ch.general, ember.seq)));
-      // It ends 25 s from now by the host's clock (older messages at once):
-      // time enough to show it in its window first, also on a busy machine.
-      admin({ op: 'set_storage', retention_secs: Math.ceil((Date.now() - ember.created_at_ms) / 1000) + 25 });
       await ctrlF(J);
       await type(J, 'ember marker');
       await waitFor(J, 'ember result', `${cardWith('ember marker')} && ${cardsIn(1)}`);
       await searchKey(J, 'ArrowDown');
       await waitFor(J, 'ember window', `(${jumped}?.textContent.includes('ember marker') ?? false) && ${jumped}.hasAttribute('data-window')`);
+      // Shortened only now: the page hears of it at its next sync, and a sync
+      // drawing the feed while the result opens can leave it unmarked.
+      // It ends 25 s from now by the host's clock (older messages at once).
+      admin({ op: 'set_storage', retention_secs: Math.ceil((Date.now() - ember.created_at_ms) / 1000) + 25 });
       await waitFor(J, 'ember expired', `!document.querySelector('#search-pane .rcard') && !${q('#feed')}.textContent.includes('ember marker')`, 50000);
       check(name, true);
     } catch (e) {

@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jmpijll/noise/releases/download/v2.3.0/Noise-Setup.exe"><strong>Download the Windows playtest</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/jmpijll/noise/releases/download/v2.4.0-rc.1/Noise-Setup.exe"><strong>Download the Windows playtest</strong></a> &nbsp; · &nbsp;
   <a href="#join-your-friends">Join in a browser</a> &nbsp; · &nbsp;
   <a href="docs/playtest.md#host-on-linux-or-unraid">Host with Docker</a> &nbsp; · &nbsp;
-  <a href="https://github.com/jmpijll/noise/releases/tag/v2.3.0">2.3 public playtest</a>
+  <a href="https://github.com/jmpijll/noise/releases/tag/v2.4.0-rc.1">2.4 public playtest</a>
 </p>
 
 > [!IMPORTANT]
@@ -29,9 +29,9 @@
 
 **On a phone** open the link in Safari on iPhone or Chrome on Android. Use **Add to Home Screen** or **Install app** for quicker access. You can talk, chat and watch on your phone. Start a stream from a computer.
 
-**On Windows** the x64 app adds game capture, an optional voice overlay and global shortcuts. The installer is unsigned. [Compare its SHA-256 checksum](https://github.com/jmpijll/noise/releases/download/v2.3.0/SHA256SUMS.txt) before running it. The [release page](https://github.com/jmpijll/noise/releases/tag/v2.3.0) also has an MSI and a portable ZIP.
+**On Windows** the x64 app adds game capture, an optional voice overlay and global shortcuts. The installer is unsigned. [Compare its SHA-256 checksum](https://github.com/jmpijll/noise/releases/download/v2.4.0-rc.1/SHA256SUMS.txt) before running it. The [release page](https://github.com/jmpijll/noise/releases/tag/v2.4.0-rc.1) also has an MSI and a portable ZIP.
 
-**On Mac** download [Noise for Apple Silicon](https://github.com/jmpijll/noise/releases/download/v2.3.0/Noise-macOS-arm64.zip) for an M1 or newer running macOS 14 or later. Open the ZIP, move Noise to Applications and use your server’s HTTPS address or invite. Closing the window keeps your call running. Choose Quit to disconnect. [Mac guide](desktop/macos/README.md)
+**On Mac** download [Noise for Apple Silicon](https://github.com/jmpijll/noise/releases/download/v2.4.0-rc.1/Noise-macOS-arm64.zip) for an M1 or newer running macOS 14 or later. Open the ZIP, move Noise to Applications and use your server’s HTTPS address or invite. Closing the window keeps your call running. Choose Quit to disconnect. [Mac guide](desktop/macos/README.md)
 
 ## Game night in Noise
 
@@ -65,7 +65,7 @@ The [Apple Silicon build guide](desktop/macos/README.md) covers M1 and newer Mac
 Noise is open source and self-hosted. A single Rust server stores accounts, channels, messages and attachments. Friends connect to that server directly.
 
 1. Choose a reachable Linux or Unraid host with Docker Compose, a domain, HTTPS and UDP forwarding. Calls and streams need a direct UDP route. Noise has no TURN relay.
-2. Follow the [setup guide](docs/playtest.md#host-on-linux-or-unraid) using the [2.3.0 checkout](https://github.com/jmpijll/noise/tree/v2.3.0) and `ghcr.io/jmpijll/noise:2.3.0`. Keep your host configuration outside the checkout.
+2. Follow the [setup guide](docs/playtest.md#host-on-linux-or-unraid) using the [2.4.0-rc.1 checkout](https://github.com/jmpijll/noise/tree/v2.4.0-rc.1) and `ghcr.io/jmpijll/noise:2.4.0-rc.1`. Keep your host configuration outside the checkout.
 3. Redeem the private owner invite yourself. Create separate invites for friends. [Back up the full volume](docs/playtest.md#rehearse-upgrade-backup-restore-and-rollback) before upgrading.
 
 **Upgrading from 2.0?** Back up first and update the host and Windows clients together. The server serves the matching browser client.
@@ -75,6 +75,7 @@ Noise is open source and self-hosted. A single Rust server stores accounts, chan
 Choose a host you trust. Connections are encrypted in transit. Messages, files and media have **no end-to-end encryption**. The server operator can access stored content.
 
 - Browser sign-ins can last up to seven days. Only enable **Remember** on a device you trust.
+- If you turn on phone notifications in the installed web app, Apple, Google, Mozilla or Microsoft handles delivery. That company can see which subscription receives an alert, your server’s internet address, the time, size and urgency. The encrypted packet contains only two random codes. Your phone asks your Noise server for the names when it receives the alert and checks again when you tap. The delivery company gets no names or message text. Your phone may show names on its lock screen.
 - External image and YouTube previews load automatically from the provider. You can turn previews off. GIF search uses KLIPY when enabled by the host.
 - Linking a Noise ID is optional. Linked servers can associate your accounts. An encrypted ID backup restores the ID alone.
 - [Hosting and networking](docs/backend.md) · [Windows capture and offline storage](docs/native-client.md) · [Report a security issue privately](SECURITY.md)
@@ -83,6 +84,6 @@ Choose a host you trust. Connections are encrypted in transit. Messages, files a
 
 [Report a bug](https://github.com/jmpijll/noise/issues/new/choose) · [Suggest a feature](https://github.com/jmpijll/noise/issues/new/choose) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
-The stable series is **2.0.x**. The **2.3.0** public playtest is opt-in. Start with the [contribution guide](CONTRIBUTING.md), [design spec](docs/design-system/README.md) and [user journey tests](docs/testing.md).
+The stable series is **2.0.x**. The **2.4.0-rc.1** public playtest is opt-in. Start with the [contribution guide](CONTRIBUTING.md), [design spec](docs/design-system/README.md) and [user journey tests](docs/testing.md).
 
 Noise is licensed under [GPL-3.0-only](LICENSE). See [third-party notices](docs/release-notices/README.md) for bundled components.

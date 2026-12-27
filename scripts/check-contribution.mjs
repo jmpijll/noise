@@ -30,7 +30,7 @@ export function review(pr, files) {
   if (impact === 'new') {
     link('Decision');
     const changed = files.filter(f => f.status !== 'removed').map(f => f.filename);
-    for (const path of ['docs/design-system/README.md', 'docs/design-system/index.html']) {
+    for (const path of ['docs/design-system/decisions.md', 'docs/design-system/index.html']) {
       if (!changed.includes(path)) errors.push('Update ' + path + ' for the new pattern.');
     }
     if (!changed.some(path => /^scripts\/(?:test-[^/]+|browser\/[^/]+)\.mjs$/.test(path) || /^tests\/.+\.rs$/.test(path))) {

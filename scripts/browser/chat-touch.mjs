@@ -60,7 +60,8 @@ try {
     })()`);
     assert.equal(text, width);
     if (width === 479) assert.deepEqual(controls, ['More']);
-    else assert.ok(controls.includes('Reply'));
+    // W209: your own message has the pencil where Reply shows on others'.
+    else assert.deepEqual([controls.includes('Edit message'), controls.includes('Reply'), controls.at(-1)], [true, false, 'More'], String(controls));
     assert.ok(gap >= 7.5, 'quote clearance ' + gap);
   }
   await b.evaluate(`${q('#feed')}.style.removeProperty('max-width')`);

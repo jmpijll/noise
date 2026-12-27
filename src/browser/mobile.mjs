@@ -84,7 +84,7 @@ function callInfo(media) {
   return {
     channel: call.channel, name: call.name || 'Voice', connected: !!call.connected, listening: !!call.listening,
     micOff: !!(call.muted || call.listening || media.deafened || media.serverMuted?.()),
-    micLocked: !call.connected || !call.listening && !!(media.deafened || media.serverMuted?.()),
+    micLocked: !call.connected || !call.listening && !!media.serverMuted?.(),
     quality: call.quality || 'good', ping: call.pingText || '', status,
   };
 }
@@ -153,7 +153,7 @@ function build() {
 
   // The keyboard and pinch-zoom layouts can unfold the toolbar. On short
   // call screens the same buttons float above the draft without moving it.
-  const more = iconButton('compose-more', 'ib compose-more', 'More: attachment, emoji and GIF', 'plus');
+  const more = iconButton('compose-more', 'ib compose-more', 'More tools: emoji and GIF', 'more');
   more.setAttribute('aria-expanded', 'false');
   more.setAttribute('aria-controls', 'compose-tools');
   more.onpointerdown = (e) => e.preventDefault(); // keep the keyboard open
@@ -198,7 +198,6 @@ function build() {
     closeTools();
     delete form.dataset.unfold;
     more.setAttribute('aria-expanded', 'false');
-    setIcon($('attach'), mode === 'grouped' ? 'file' : 'plus');
     if (mode) form.dataset.toolRow = mode;
     else delete form.dataset.toolRow;
   }
@@ -513,12 +512,12 @@ function draw() {
     const state = !info.connected ? 'Connecting' : media.serverMuted?.() ? 'Muted by a moderator'
       : media.deafened ? 'Deafened' : blocked ? 'Microphone blocked' : call.micIssue === 'device' ? 'Microphone unavailable'
       : info.listening ? 'Listening only, microphone off' : info.micOff ? 'Muted'
-      : media.isPtt(call) ? 'Push to talk' : 'Microphone on';
+      : media.isPtt(call) ? 'Push-to-talk' : 'Microphone on';
     setText(ui.chipRoom, typing ? info.status : info.name);
     ui.chipMic.classList.toggle('is-blocked', blocked);
     setIcon(ui.chipMic, !info.connected ? 'more' : media.deafened ? 'headoff' : info.micOff ? 'micoff' : 'mic');
     setLabel(ui.chip, 'Open the call · ' + info.name + ' · ' + state);
-    setLabel(ui.mute, info.listening ? 'Turn on microphone' : media.serverMuted?.() ? 'Muted by a moderator' : media.deafened ? 'Muted while deafened' : info.micOff ? 'Unmute' : 'Mute');
+    setLabel(ui.mute, info.listening ? 'Turn on microphone' : media.serverMuted?.() ? 'Muted by a moderator' : media.deafened ? 'Undeafen and unmute' : info.micOff ? 'Unmute' : 'Mute');
     if (info.listening) ui.mute.removeAttribute('aria-pressed');
     else ui.mute.setAttribute('aria-pressed', String(info.micOff));
     ui.mute.disabled = info.micLocked;
@@ -766,9 +765,10 @@ function streamFill() {
   // Moved on to a chat, or nothing left to watch: the fill ends.
   if (manualFill && (!current.media?.watching?.size || current.channel?.kind !== 'voice')) endFill();
   else if (manualFill && !shown.length) settleFill();
+  const wasFilled = body.dataset.streamFill === 'true';
   const fill = shown.length > 0 && current.channel?.kind === 'voice' && (manualFill || turnedPhone());
   // Turned sideways from the pager: the stream on its page fills the screen.
-  if (fill && !manualFill && body.dataset.streamFill !== 'true') {
+  if (fill && !manualFill && !wasFilled) {
     const page = pagerCurrent();
     if (page && shown.includes(page)) filled = page;
   }
@@ -788,7 +788,7 @@ function streamFill() {
   }
   if (fill) body.dataset.streamFill = 'true';
   else delete body.dataset.streamFill;
-  pager();
+  pager(wasFilled);
 }
 function switchFill(figure) {
   const other = otherStream(figure);
@@ -830,7 +830,7 @@ function goPage(step) {
   const still = document.documentElement.dataset.motion === 'off' || matchMedia('(prefers-reduced-motion: reduce)').matches;
   box.scrollTo({ left: to * box.clientWidth, behavior: still ? 'auto' : 'smooth' });
 }
-function pager() {
+function pager(wasFilled) {
   const box = pagerBox();
   const pages = pagerPages(box);
   const on = isPhone() && orientation() === 'portrait' && body.dataset.streamFill !== 'true' && pages.length >= 2;
@@ -864,8 +864,14 @@ function pager() {
   const was = body.dataset.streamPager === 'true';
   body.dataset.streamPager = 'true';
   if (pagerUi.root.previousElementSibling !== box) box.after(pagerUi.root);
-  // Back from a fill (turned upright): the page of the stream that filled it.
-  if (!was && filled && pages.includes(filled)) box.scrollLeft = pages.indexOf(filled) * box.clientWidth;
+  // Return from landscape to the stream that filled the screen. On a
+  // desktop-to-phone resize, follow the focused tile instead of the first
+  // watch. Ordinary redraws must leave a manual swipe alone.
+  if (!was || pagerUi.box !== box) {
+    const focused = current.media?.focusTile;
+    const target = wasFilled && pages.includes(filled) ? filled : pages.includes(focused) ? focused : pages[0];
+    box.scrollLeft = pages.indexOf(target) * box.clientWidth;
+  }
   if (pagerUi.box !== box) {
     pagerUi.box?.removeEventListener('scroll', syncPager);
     box.addEventListener('scroll', syncPager, { passive: true });
@@ -932,7 +938,7 @@ function session(info) {
     for (const [action, handler] of [
       ['togglemicrophone', () => {
         const media = current.media;
-        if (media?.call?.listening && document.hidden) {
+        if ((media?.call?.listening || media?.deafened) && media?.call && document.hidden) {
           media.call.blockedSystemMic = true;
           return;
         }
@@ -951,20 +957,25 @@ function session(info) {
   try { ms.setMicrophoneActive?.(!info.micOff); } catch {}
 }
 
-// The browser may stop a call while the page is in the background (a phone
-// locks, the tab is frozen). On return, say so and offer Rejoin, unless the
-// call was left here (the lock screen's leave included).
+// A call can end while the page is in the background (a phone locks, the tab
+// is frozen). On return, say so and offer Rejoin, unless the call was left
+// here (the lock screen's leave included) or another offer already covers it
+// (call-sleep.mjs, a connection that dropped).
 let away = null;
 function hidden() {
   const info = callInfo(current.media);
-  away = info?.connected ? { channel: info.channel, name: info.name, listening: info.listening } : null;
+  away = info?.connected ? { channel: info.channel, name: info.name, listening: info.listening, muted: !!current.media.call.muted } : null;
   leftHere = false;
 }
 function back() {
   if (!away) return;
   const was = away;
   away = null;
-  if (leftHere || current.media?.call || !current.media?.rooms?.has(was.channel)) return;
+  const media = current.media;
+  media?.callSleep?.check();
+  if (leftHere || !media || media.call || media.callSleep?.offering || media.interruptedCall || !media.rooms.has(was.channel)) return;
+  // Muted here or from a global shortcut since: it stays muted.
+  was.muted ||= !!media.premuted;
   rejoinBanner(was);
 }
 function rejoinBanner(was) {
@@ -982,10 +993,16 @@ function rejoinBanner(was) {
     dismiss.onclick = () => { banner.hidden = true; };
     $('panes')?.before(banner);
   }
-  banner.querySelector('.app-banner-text').textContent = 'You left ' + was.name + ' while Noise was in the background. The browser may have paused it.';
-  banner.querySelector('#rejoin-call').onclick = () => {
+  banner.querySelector('.app-banner-text').textContent = 'Your call in ' + was.name + ' ended in the background.';
+  const rejoin = banner.querySelector('#rejoin-call');
+  // design: deliberate. The button says it when the microphone comes back on.
+  rejoin.textContent = was.listening ? 'Rejoin' : was.muted ? 'Rejoin muted' : 'Rejoin with mic';
+  rejoin.onclick = () => {
     banner.hidden = true;
-    current.media?.join(was.channel, was.listening ? 'listen' : 'mic');
+    const media = current.media;
+    if (!media) return;
+    if (was.muted) media.premuted = true;
+    media.join(was.channel, was.listening ? 'listen' : 'mic');
   };
   banner.hidden = false;
 }

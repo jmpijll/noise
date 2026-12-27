@@ -39,7 +39,7 @@ fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
     CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() }
 }
 
-fn seal(origin: &str, plain: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn seal(origin: &str, plain: &[u8]) -> Option<Vec<u8>> {
     let mut out = CRYPT_INTEGER_BLOB::default();
     let entropy = blob(origin.as_bytes());
     // SAFETY: input blobs borrow live slices; the output is LocalAlloc'd by
@@ -52,7 +52,7 @@ fn seal(origin: &str, plain: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn open(origin: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn open(origin: &str, sealed: &[u8]) -> Option<Vec<u8>> {
     let mut out = CRYPT_INTEGER_BLOB::default();
     let entropy = blob(origin.as_bytes());
     // SAFETY: as in `seal`.

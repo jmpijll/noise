@@ -127,11 +127,19 @@ pub(super) enum Command {
         /// live root publication is `forbidden`, whatever its value.
         track: serde_json::Number,
         generation: serde_json::Number,
+        #[serde(default)]
+        source: u64,
         jpeg: String,
         /// A client's own capture time is accepted and ignored: the host
         /// stamps `captured_at` itself.
         #[serde(default, rename = "captured_at")]
         _client_time: Option<serde::de::IgnoredAny>,
+    },
+    StillSource {
+        channel: i64,
+        track: serde_json::Number,
+        generation: serde_json::Number,
+        source: u64,
     },
     SetPreviews {
         channel: i64,
@@ -158,6 +166,12 @@ impl std::fmt::Display for RateLimited {
 }
 
 impl std::error::Error for RateLimited {}
+
+fn still_rate_limit(now: i64, last: i64) -> anyhow::Error {
+    RateLimited {
+        retry_after_ms: (STILL_UPLOAD_MS - (now - last)).max(1) as u64,
+    }.into()
+}
 
 /// The rooms whose chat gained rows, each with its change cursor as just
 /// committed (WP6 `chat` events carry it). Runs on the writer, right after
@@ -350,10 +364,13 @@ struct RoomPreview {
     copies: BTreeMap<(i64, u8, u64), usize>,
 }
 
-/// A live root publication's start, for its activity rows.
+/// The source floor lasts exactly as long as this root video publication.
 struct Publication {
     started_at_ms: i64,
     started_mono: i64,
+    source: u64,
+    /// At most one extra immediate upload per normal upload interval.
+    last_source_reset: Option<i64>,
 }
 
 struct Allocator {
@@ -593,6 +610,63 @@ impl Inner {
             }
             None => false,
         }
+    }
+
+    /// Called only on the writer with the live peers locked, after checking
+    /// ownership and consent again. A held JPEG can arrive after still_source.
+    fn apply_still(
+        &mut self,
+        key: PubKey,
+        source: u64,
+        picture: Option<Still>,
+        mono: i64,
+        accounting: &AtomicUsize,
+    ) -> Result<()> {
+        if source > MAX_SAFE {
+            return Err(invalid());
+        }
+        let publication = self.publications.get_mut(&key).ok_or_else(forbidden)?;
+        if picture.is_none() && source <= publication.source {
+            return Ok(());
+        }
+        if source < publication.source {
+            return Err(forbidden());
+        }
+        if source > publication.source {
+            // Always retire the old pixels, even if a rapid second handover
+            // has to wait to publish a replacement. Retrying an equal or older
+            // announcement can never clear an upload slot.
+            publication.source = source;
+            let limited = publication.last_source_reset.filter(|last| mono - last < STILL_UPLOAD_MS);
+            if limited.is_none() {
+                publication.last_source_reset = Some(mono);
+            }
+            if self.evict_still(&key, accounting) {
+                self.invalidate(key.0);
+            }
+            if let Some(last) = limited {
+                // A delayed replacement may have used its slot after the
+                // announcement. Keep that later deadline on a rapid switch.
+                let since = *self.uploads.entry(key).or_insert(last);
+                return Err(still_rate_limit(mono, since));
+            }
+            self.uploads.remove(&key);
+        }
+        let Some(picture) = picture else { return Ok(()) };
+        if let Some(&last) = self.uploads.get(&key)
+            && mono - last < STILL_UPLOAD_MS
+        {
+            return Err(still_rate_limit(mono, last));
+        }
+        if !self.alloc.has(2) {
+            return Err(busy());
+        }
+        self.evict_still(&key, accounting);
+        accounting.fetch_add(picture.bytes, Ordering::Relaxed);
+        self.stills.insert(key, picture);
+        self.uploads.insert(key, mono);
+        self.invalidate(key.0);
+        Ok(())
     }
 
     fn queue(&mut self, row: Row) {
@@ -1441,6 +1515,8 @@ impl State {
                 Publication {
                     started_at_ms: now,
                     started_mono: mono,
+                    source: 0,
+                    last_source_reset: None,
                 },
             );
             inner.invalidate(key.0);
@@ -1780,6 +1856,7 @@ impl State {
             }
             Ok(json!({
                 "version": 1,
+                "source_revisions": true,
                 "preview_rev": inner.room(room).rev,
                 "allow_stills": inner.consent.contains(&(caller, room)),
                 "members": members,
@@ -1846,14 +1923,9 @@ impl State {
                     })
                     .await
             }
-            Command::PutStill {
-                channel,
-                track,
-                generation,
-                jpeg,
-                ..
-            } => {
-                let (track, generation) = (integer(&track)?, integer(&generation)?);
+            Command::PutStill { channel, ref track, ref generation, source, .. }
+            | Command::StillSource { channel, ref track, ref generation, source } => {
+                let (track, generation) = (integer(track)?, integer(generation)?);
                 let token = session.clone();
                 let member = product
                     .with_read_db(move |db| access(db, &token, channel))
@@ -1869,10 +1941,13 @@ impl State {
                 if !own || !self.lock().consent.contains(&(member, channel)) {
                     return Err(forbidden());
                 }
-                let bytes = valid_still(&jpeg).ok_or_else(invalid)?;
-                self.pause_async("put_checked");
-                let now = self.now();
-                let mono = self.elapsed();
+                let picture = if let Command::PutStill { jpeg, .. } = command {
+                    let bytes = valid_still(&jpeg).ok_or_else(invalid)?.len();
+                    self.pause_async("put_checked");
+                    Some((jpeg, bytes))
+                } else {
+                    None
+                };
                 let state = self.clone();
                 let prod = product.clone();
                 // The session, the room access, the publication and the
@@ -1900,34 +1975,11 @@ impl State {
                             if !own || !inner.consent.contains(&(member, channel)) {
                                 return Err(forbidden());
                             }
-                            if let Some(&last) = inner.uploads.get(&key)
-                                && mono - last < STILL_UPLOAD_MS
-                            {
-                                return Err(RateLimited {
-                                    retry_after_ms: (STILL_UPLOAD_MS - (mono - last)).max(1) as u64,
-                                }
-                                .into());
-                            }
-                            if !inner.alloc.has(2) {
-                                return Err(busy());
-                            }
-                            // One frame per publication: the new one replaces it.
-                            inner.evict_still(&key, &state.still_bytes);
-                            state.still_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
-                            inner.stills.insert(
-                                key,
-                                Still {
-                                    jpeg,
-                                    bytes: bytes.len(),
-                                    captured_at: now,
-                                    captured_mono: mono,
-                                },
-                            );
-                            inner.uploads.insert(key, mono);
-                            // A new frame is a new still: its time and bytes
-                            // change what stills answers, and readers fetch
-                            // it again.
-                            inner.invalidate(channel);
+                            let mono = state.elapsed();
+                            let picture = picture.map(|(jpeg, bytes)| Still {
+                                jpeg, bytes, captured_at: state.now(), captured_mono: mono,
+                            });
+                            inner.apply_still(key, source, picture, mono, &state.still_bytes)?;
                             Ok(json!({}))
                         });
                         drop(peers);
@@ -2566,6 +2618,91 @@ mod tests {
             count_sessions: false,
             decoder_reports: Arc::default(),
         })
+    }
+
+    #[test]
+    fn old_still_uploads_cannot_refill_a_switched_publication() {
+        let state = bare_state(10, 100);
+        let key = (3, 7, 11, 1);
+        let mut view = LiveView::default();
+        view.roots.push((7, 11, 1, None, false));
+        state.publication_started(key, None);
+        state.lock().consent.insert((7, 3));
+        let presence = state.presence(3, 7, &[], &view, &json!({}), &BTreeSet::new()).unwrap();
+        assert_eq!(presence["version"], 1);
+        assert_eq!(presence["source_revisions"], true);
+        let picture = |jpeg: &str| Still {
+            jpeg: jpeg.to_owned(), bytes: 3, captured_at: 0, captured_mono: 0,
+        };
+        let apply = |source, image, now| state.change(|inner| {
+            inner.apply_still(key, source, image, now, &state.still_bytes)
+        });
+        let old = serde_json::from_value::<Command>(json!({
+            "op":"put_still","channel":3,"track":11,"generation":1,"jpeg":"YWJj"
+        })).unwrap();
+        let Command::PutStill { source, .. } = old else { unreachable!() };
+        assert_eq!(source, 0);
+        apply(source, Some(picture("old")), 1).unwrap();
+        let before = state.stills_reply(3, &view, None).unwrap();
+        assert_eq!(before["stills"][0]["jpeg"], "old");
+        // Request A has passed validation but has yet to reach the writer.
+        let in_flight = || apply(source, Some(picture("late")), 3);
+        apply(1, None, 2).unwrap();
+        let blank = state.stills_reply(3, &view, None).unwrap();
+        assert_ne!(blank["preview_rev"], before["preview_rev"]);
+        assert_eq!(blank["stills"], json!([]));
+        assert_eq!(state.still_bytes.load(Ordering::Relaxed), 0);
+        assert!(in_flight().is_err());
+        apply(1, Some(picture("new")), 4).unwrap(); // no ten-second wait
+        let current = state.stills_reply(3, &view, None).unwrap();
+        assert_eq!(current["stills"][0]["jpeg"], "new");
+        for repeat in [0, 1] {
+            apply(repeat, None, 5).unwrap();
+            assert_eq!(state.stills_reply(3, &view, None).unwrap(), current);
+            assert!(apply(1, Some(picture("again")), 5).unwrap_err().is::<RateLimited>());
+        }
+        // Late bytes are rejected even when the ordinary upload slot is free.
+        assert!(apply(0, Some(picture("late")), 20_000).is_err());
+        assert_eq!(state.still_bytes.load(Ordering::Relaxed), 3);
+        state.publication_ended(key);
+        assert!(apply(1, Some(picture("ended")), 20_001).is_err());
+        assert_eq!(state.still_bytes.load(Ordering::Relaxed), 0);
+        state.publication_started(key, None);
+        apply(0, Some(picture("fresh")), 20_002).unwrap();
+    }
+
+    #[test]
+    fn implicit_and_explicit_source_changes_share_a_limit_and_fail_closed() {
+        for implicit in [true, false] {
+            let state = bare_state(10, 100);
+            let key = (3, 7, 11, 1);
+            state.publication_started(key, None);
+            let mut inner = state.lock();
+            let picture = || Still { jpeg: "image".into(), bytes: 3, captured_at: 0, captured_mono: 0 };
+            let mut apply = |source, image, now| {
+                inner.apply_still(key, source, image, now, &state.still_bytes)
+            };
+            apply(0, Some(picture()), 0).unwrap();
+            apply(1, None, 1).unwrap();
+            apply(1, Some(picture()), 2).unwrap();
+            assert!(apply(2, implicit.then(picture), 3).unwrap_err().is::<RateLimited>());
+            assert_eq!(state.still_bytes.load(Ordering::Relaxed), 0);
+            assert!(apply(1, Some(picture()), 4).is_err());
+            apply(2, None, 5).unwrap();
+            assert!(apply(2, Some(picture()), 1 + STILL_UPLOAD_MS).unwrap_err().is::<RateLimited>());
+            apply(2, Some(picture()), 2 + STILL_UPLOAD_MS).unwrap();
+            assert!(apply(MAX_SAFE + 1, None, 20_000).is_err());
+            apply(MAX_SAFE, None, 20_000).unwrap();
+            assert!(apply(MAX_SAFE - 1, Some(picture()), 30_000).is_err());
+        }
+        let mut cmd = json!({"op":"still_source","channel":3,"track":11,"generation":1,"source":1});
+        assert!(matches!(serde_json::from_value::<Command>(cmd.clone()), Ok(Command::StillSource { source: 1, .. })));
+        for source in [json!(-1), json!(0.5), json!(null), json!("1")] {
+            cmd["source"] = source;
+            assert!(serde_json::from_value::<Command>(cmd.clone()).is_err());
+        }
+        cmd.as_object_mut().unwrap().remove("source");
+        assert!(serde_json::from_value::<Command>(cmd).is_err());
     }
 
     #[test]

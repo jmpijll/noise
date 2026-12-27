@@ -26,6 +26,8 @@ body {
   background:var(--bg0);
   color:var(--fg);
   accent-color:var(--amber);
+  /* Inherited, so every scrolling surface has the same quiet bar. */
+  scrollbar-color:var(--bg5) transparent;
 }
 
 button, select, textarea, input { font:inherit; color:inherit }
@@ -35,10 +37,10 @@ button { background:transparent; border:0; border-radius:var(--r-sm) }
 button:focus-visible, summary:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible, [tabindex]:not([tabindex="-1"]):focus-visible { outline:2px solid var(--focus); outline-offset:-2px }
 /* Script-focused targets (headings, regions given focus so they are announced)
    are not controls: no ring, as in the mockup. */
-[tabindex="-1"]:focus { outline:none }
+[tabindex="-1"]:not(button):focus { outline:none }
 /* Accent-, red-, and live-filled controls: an inset ring would land on the
    filled button colour. Draw it 2px outside, on the surface around the control. */
-:is(.btn-accent, .btn.pri, .watch-cta, #send, .thread-send, #submit-login, #save-theme, #open-server-form button, #settings-editor form button[type="submit"], .media-button[data-action="confirm-voice"], .dockbar .dock-leave, #voice-dock .vc-btns .vc-turn-on, .call-state.is-listening > button, .invc .go, .hl-btn.hl-accent):focus-visible { outline-offset:2px }
+:is(.btn-accent, .dialog-actions .is-danger, .voice-transfer button, .watch-cta, #settings-editor form button[type="submit"], .media-button[data-action="confirm-voice"], .dockbar .dock-leave, #voice-dock .vc-btns .vc-turn-on, .call-state.is-listening > button, .invc .go, .hl-btn.hl-accent):focus-visible { outline-offset:2px }
 /* Live-filled dock buttons: Dark (the mockup) keeps the inset ring, which reads
    3.13:1 on its live fill; other themes draw it outside. */
 body:not([data-theme="dark"]) :is(.dockbar .dock-live.is-active, .dockbar [data-action="share-voice-screen"].is-live):focus-visible { outline-offset:2px }
@@ -83,6 +85,16 @@ svg.i.xs { width:14px; height:14px } svg.i.s { width:16px; height:16px } svg.i.m
   color:var(--fg);
   white-space:nowrap;
 }
+/* design: button. The one filled primary of a group, wherever it sits. Send
+   keeps its own neutral look while there is nothing to send. */
+button.btn-accent.btn-accent:not(.send, .thread-send),
+#settings-editor [data-settings] button.btn-accent { background:var(--amber); color:var(--amber-ink); border-color:transparent }
+button.btn-accent.btn-accent:not(.send, .thread-send):hover:not(:disabled),
+#settings-editor [data-settings] button.btn-accent:hover:not(:disabled) { background:var(--amber); filter:brightness(1.06) }
+.btn-accent kbd { background:var(--kbd-on-accent-bg); border-color:var(--kbd-on-accent-line); color:var(--amber-ink) }
+.btn:hover { background:var(--bg5) }
+.btn.ghost { background:none }
+.btn.ghost:hover { background:var(--bg4) }
 .chrome-btn { color:var(--fg2) }
 .btn, .join-actions button, .join-test button { flex:none }
 .dialog-actions button { min-height:var(--ctl-h); height:auto; white-space:normal; padding-block:var(--sp-2) }
@@ -109,7 +121,7 @@ select, .menu button { padding:var(--sp-3) var(--sp-5); border-radius:var(--r-lg
 
 .panes { --left:var(--side-w); flex:1; min-height:0; display:grid }
 .navpane, .peoplepane { display:flex; flex-direction:column; min-height:0; min-width:0; background:var(--bg1); overflow:hidden }
-.channels, #feed, #online-members { scrollbar-width:thin; scrollbar-color:var(--bg5) transparent }
+.channels, #feed, #online-members { scrollbar-width:thin }
 
 .presence-dot { display:inline-block; flex:none; border-radius:50% }
 .presence-dot { width:9px; height:9px; background:var(--green) }
@@ -162,13 +174,27 @@ h1, h2, p { margin:0 }
 .attachment-meta button { color:var(--amber); font-size:var(--fs-2); padding:var(--sp-1) var(--sp-3) }
 
 /* Dialogs & Theme Editor */
-dialog { padding:var(--sp-9-5); background:var(--bg2); color:var(--fg); width:min(370px,calc(100% - 24px)); border:1px solid var(--line2); border-radius:var(--r-3xl); box-shadow:var(--shadow-3) }
+dialog { padding:var(--dialog-pad); background:var(--bg2); color:var(--fg); width:min(370px,calc(100% - 24px)); border:1px solid var(--line2); border-radius:var(--dialog-radius); box-shadow:var(--shadow-3) }
 dialog::backdrop { background:var(--scrim) }
 dialog h2 { font-size:var(--fs-11); letter-spacing:-.02em }
+/* A dialog without Cancel or Done closes from the icon button beside its title. */
+.dialog-head { display:flex; align-items:center; justify-content:space-between; gap:var(--action-gap); margin-bottom:var(--sp-7) }
+.dialog-head h2 { min-width:0; margin:0; overflow-wrap:anywhere }
 dialog p { color:var(--fg2); font-size:var(--fs-6); margin:var(--sp-2-5) 0 var(--sp-7-5) }
 dialog label { margin:var(--sp-5) 0 }
 dialog .check { display:flex; align-items:center; gap:var(--sp-3) }
 dialog input { accent-color:var(--amber) }
+/* design: field. The Settings field, for every dialog. A surface with a field
+   of its own, such as sign-in, still wins over this. */
+dialog:where(:not(.stream-sheet)) :where(select, textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=color])) {
+  width:100%; min-width:0; min-height:var(--text-field-h); padding:var(--sp-2-5) var(--control-pad-x);
+  border:1px solid var(--line2); border-radius:var(--control-radius); background:var(--bg1); color:var(--fg);
+  font-size:var(--fs-6); font-weight:400; resize:vertical;
+}
+:where(body[data-layout="phone"]) dialog:where(:not(.stream-sheet)) :where(select, textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=color])) { min-height:var(--tap) }
+@media (pointer:coarse) {
+  dialog:where(:not(.stream-sheet)) :where(select, textarea, input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=color])) { min-height:var(--tap) }
+}
 #theme-editor { width:min(390px,calc(100% - 24px)); max-height:calc(100% - 20px); overflow:auto }
 .theme-proof { height:83px; margin:var(--sp-7-5) 0; border-radius:var(--r-xl); background:var(--bg2); border:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; padding:var(--sp-8) }
 .theme-proof .wordmark { width:95px; height:auto }
@@ -176,7 +202,6 @@ dialog input { accent-color:var(--amber) }
 .proof-swatches i { width:15px; height:27px; background:var(--bg1); border:1px solid var(--line); transform:skew(-12deg) }
 .proof-swatches i:nth-child(2) { background:var(--fg) }
 .proof-swatches i:last-child { background:var(--amber) }
-#theme-name { min-width:0; border-radius:var(--r-lg); background:var(--bg1); color:var(--fg); border:1px solid var(--line3); padding:var(--sp-3-5) var(--sp-5) }
 .starter-palettes { padding:0; margin:var(--sp-6) 0; border:0; display:flex; flex-wrap:wrap; gap:var(--sp-2-5) }
 .starter-palettes legend { font-weight:550; font-size:var(--fs-4); padding:0; margin-bottom:var(--sp-2-5) }
 .starter-palettes button { display:flex; align-items:center; gap:var(--sp-2-5); padding:var(--sp-2) var(--sp-4); border:1px solid var(--line); color:var(--fg); font-size:var(--fs-4) }
@@ -184,7 +209,6 @@ dialog input { accent-color:var(--amber) }
 .palette-fields { display:grid; grid-template-columns:1fr 1fr; gap:var(--sp-6) }
 .palette-fields label { margin:var(--sp-1) 0 }
 .palette-fields input { width:100%; height:32px; border-radius:var(--r-lg); padding:var(--sp-1); border:1px solid var(--line); background:var(--bg1); cursor:pointer }
-#save-theme { background:var(--amber); color:var(--amber-ink); border-color:transparent }
 #delete-theme { margin-right:auto }
 #theme-editor::backdrop { background:var(--scrim) }
 .dialog-actions { margin-top:var(--panel-pad); display:flex; flex-wrap:wrap; justify-content:flex-end; gap:var(--action-gap) }

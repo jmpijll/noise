@@ -40,18 +40,21 @@ struct QualityPreset: Identifiable {
 @MainActor
 final class ShareReview: NSObject, ObservableObject, NSWindowDelegate {
     let step: ShareStep
+    let shareOnPick: Bool
     let server: String
     let room: String
     let source: CaptureSource?
     let canExcludeNoise: Bool
     let muted: Bool
     @Published var preview: NSImage?
-    @Published var audio: CaptureAudioChoice?
+    @Published var audio: CaptureAudioChoice
     @Published var apps: [CaptureAudioApp] = []
     @Published var accessReady = false
     @Published var preset: Int
     @Published var custom: CaptureSettings
     @Published var problem = ""
+    var checkViewers: ((CaptureSettings) async -> String?)?
+    @Published var warning: String?
     var settings: CaptureSettings { QualityPreset.choices(custom)[preset].settings }
 
     var pickAudio: () -> Void = {}
@@ -60,8 +63,9 @@ final class ShareReview: NSObject, ObservableObject, NSWindowDelegate {
     private var observer: NSObjectProtocol?
 
     init(step: ShareStep, request: ShareRequest, source: CaptureSource?, settings: CaptureSettings,
-         audio: CaptureAudioChoice?, muted: Bool, allMac: Bool) {
+         audio: CaptureAudioChoice, muted: Bool, allMac: Bool) {
         self.step = step
+        self.shareOnPick = request.shareOnPick
         self.server = ServerOrigin(url: request.origin)?.key ?? ""
         self.room = request.room
         self.source = source
@@ -121,8 +125,7 @@ private struct ReviewContent: View {
         return model.source?.appName ?? "this app"
     }
     private var ready: Bool {
-        if model.step == .access { return model.accessReady }
-        return model.audio != nil || model.step == .quality || model.step == .resume
+        model.step != .access || model.accessReady
     }
 
     var body: some View {
@@ -139,7 +142,18 @@ private struct ReviewContent: View {
                         .accessibilityLabel("Private source preview")
                 }
                 Text(source.title).fontWeight(.semibold).lineLimit(2)
-                if [.start,.source,.quality].contains(model.step) { quality }
+                if let check = model.checkViewers {
+                    quality
+                    Toggle("Show cursor", isOn: $model.custom.showsCursor)
+                        .task(id: model.settings) {
+                            model.warning = nil
+                            try? await Task.sleep(for: .milliseconds(250))
+                            guard !Task.isCancelled else { return }
+                            let warning = await check(model.settings)
+                            if !Task.isCancelled { model.warning = warning }
+                        }
+                    if let warning = model.warning { Text(warning).foregroundStyle(.orange).font(.callout) }
+                }
                 if [.start,.source,.audio].contains(model.step) { audio(source) }
                 if model.step == .restore {
                     Text("Share sound from all windows and tabs of \(appName)?")
@@ -173,7 +187,8 @@ private struct ReviewContent: View {
                     }
                 }
             }
-            Text("Review your source before going live.").foregroundStyle(.secondary)
+            Text(model.shareOnPick ? "Sharing starts when you choose a source." : "Review your source before going live.")
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -230,11 +245,9 @@ private struct ReviewContent: View {
         }.buttonStyle(.bordered)
         Group {
             switch model.audio {
-            case nil: Text("Include sound from all windows and tabs of \(appName)? Noise will remember your choice for this app.")
-            case .off:
-                Text(source.isWindow ? "Off · Other windows and tabs of this app would also be heard with app audio." : "Off · Share only your screen.")
+            case .off: EmptyView()
             case .windowApp, .app: Text("Sound from all windows and tabs of \(appName) is included.")
-            case .allMac: Text("Viewers will hear all apps and notifications except Noise.").foregroundStyle(.orange)
+            case .allMac: Text("Viewers hear all apps and notifications except Noise.").foregroundStyle(.orange)
             }
         }.font(.callout)
     }

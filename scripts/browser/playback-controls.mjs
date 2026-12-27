@@ -7,7 +7,7 @@ import { installCleanup, startDevUi } from '../dev-ui.mjs';
 installCleanup();
 const host = await startDevUi({ binary:process.env.NOISE_TEST_SERVER_BINARY, port:0, seed:'demo', sessionFile:false, log:()=>{} });
 try {
-  const b = await launchBrowser({label:'playback-controls',disableGpu:true});
+  const b = await launchBrowser({label:'playback-controls',disableGpu:true,profileRoot:host.profiles});
   try {
     await b.send('Emulation.setDeviceMetricsOverride',{width:1450,height:900,mobile:false,deviceScaleFactor:1.5});
     await b.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:3});
@@ -59,13 +59,13 @@ try {
     })()`);
     const single = await b.evaluate(`(() => {
       const report = [];
-      for (const w of [188,207,208,232,245,246,260,275,276,312,328,510,540,640]) {
+      for (const w of [188,207,208,231,232,245,246,260,275,276,312,328,510,540,640]) {
         size(a,w);
         const r = box(a.picture), bar = box(a.actions), quality = box(a.chip);
         const btns = row(a);
         const desc = w+' '+btns.map(b=>b.getAttribute('aria-label')+' '+box(b).width+'x'+box(b).height);
         check(Math.abs(r.width-w)<.5, 'picture geometry '+r.width+' at '+w);
-        check(btns.length === (w<276 ? 4 : w<510 ? 6 : 5), 'fold '+desc);
+        check(btns.length === (w<232 ? 4 : w<510 ? 5 : 4), 'fold '+desc);
         check(btns.every(b=>box(b).height===44 && box(b).width>=44 && b.contains(document.elementFromPoint(box(b).left+2,box(b).top+3))), 'hit '+desc);
         check(bar.left>=r.left+5.5 && Math.abs(r.bottom-bar.bottom-4)<.5 && Math.abs(r.right-bar.right-6)<.5,'row '+desc);
         check(quality.width>=44 && quality.height===44 && Math.abs(r.right-quality.right-6)<.5,'quality '+w);
@@ -91,7 +91,7 @@ try {
       a.more.click();
       check(moreItems.map(x=>x.key).join()==='stats,pop,theater','More order');
       moreItems[0].run();
-      check(visible(a.statsBtn) && !visible(a.more) && !visible(a.chip) && a.statsBox.textContent.includes('advertised'),'folded Stats');
+      check(visible(a.chip) && visible(a.chip.querySelector('.touch-chart')) && visible(a.more) && a.statsBox.textContent.includes('advertised') && box(a.statsBox).right <= box(a.chip).left + .5,'folded Stats');
       key();
       check(document.activeElement===a.more,'return to More');
       a.chip.click();
@@ -112,8 +112,8 @@ try {
       }
       check(seen.size===3,'all quality steps '+[...seen]);
       a.figure.classList.add('native-playback');
-      size(a,232);
-      check(row(a).length===5 && !visible(a.more) && !visible(a.pop),'native five-action boundary');
+      size(a,188);
+      check(row(a).length===4 && !visible(a.more) && !visible(a.pop),'native four-action boundary');
       a.figure.classList.remove('native-playback');
       size(a,246); a.volBtn.click();
       const before=box(a.volSlider), level=a.volSlider.value;

@@ -65,6 +65,27 @@ function cueTones(kind, style = 'clear') {
         partials: [[2, .22, .8]] });
 }
 
+// Firefox, Safari and the Mac app route only an audio element, not an audio
+// context: there a sound for a chosen output goes through one. It plays only
+// while the sound does.
+let chimeOut = null;
+async function chimeDestination(outputId, seconds) {
+  if (!outputId || chimeCtx.setSinkId || !globalThis.HTMLMediaElement?.prototype.setSinkId) return chimeCtx.destination;
+  try {
+    if (chimeOut?.ctx !== chimeCtx) {
+      const node = chimeCtx.createMediaStreamDestination(), audio = new Audio();
+      audio.srcObject = node.stream;
+      chimeOut = { ctx: chimeCtx, node, audio, id: '' };
+    }
+    const { audio, node } = chimeOut;
+    if (chimeOut.id !== outputId) { await audio.setSinkId(outputId); chimeOut.id = outputId; }
+    if (audio.paused) await audio.play();
+    clearTimeout(chimeOut.timer);
+    chimeOut.timer = setTimeout(() => audio.pause(), seconds * 1000 + 500);
+    return node;
+  } catch { return chimeCtx.destination; }
+}
+
 // `outputId`: the speaker the call uses (an empty one is the default).
 let cueGeneration = 0;
 async function playChime(kind, enabled = true, outputId = '', volume = 100, style = 'clear') {
@@ -85,9 +106,10 @@ async function playChime(kind, enabled = true, outputId = '', volume = 100, styl
       await chimeCtx.resume();
       if (generation !== cueGeneration || performance.now() - requested > 250) return;
     }
-    const now = chimeCtx.currentTime;
     const tones = cueTones(kind, style);
     if (!tones) return;
+    const out = await chimeDestination(outputId, Math.max(...tones.map((n) => n.t + n.d)));
+    const now = chimeCtx.currentTime;
     const level = Math.min(1, volume / 100);
     // One oscillator per note, and one per overtone. Overtones set their
     // pitch as a value: only a note's own pitch is scheduled.
@@ -101,7 +123,7 @@ async function playChime(kind, enabled = true, outputId = '', volume = 100, styl
       gain.gain.linearRampToValueAtTime(g, now + t + 0.008);
       gain.gain.exponentialRampToValueAtTime(g * hold, now + t + d * .38);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + t + d);
-      osc.connect(gain).connect(chimeCtx.destination);
+      osc.connect(gain).connect(out);
       osc.start(now + t);
       osc.stop(now + t + d + 0.02);
     };

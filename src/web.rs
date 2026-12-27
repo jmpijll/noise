@@ -545,6 +545,9 @@ where
     Fut: Future<Output = Reply> + Send + 'static,
 {
     let (parts, body) = request.into_parts();
+    if let Some(tasks) = policy.tasks.upgrade() {
+        tasks.observe_forwarding(policy.peer_ip, &parts.headers, &policy.trusted_proxies);
+    }
     let rejection = if parts.uri.query().is_some() {
         // Session tokens travel only in JSON bodies; refuse anything in the URL.
         (StatusCode::BAD_REQUEST, "query_not_allowed")
@@ -609,15 +612,6 @@ where
                 None => {
                     let client_ip =
                         resolve_client_ip(policy.peer_ip, &parts.headers, &policy.trusted_proxies);
-                    if client_ip == policy.peer_ip
-                        && let Some(tasks) = policy.tasks.upgrade()
-                    {
-                        tasks.observe_forwarding(
-                            policy.peer_ip,
-                            &parts.headers,
-                            &policy.trusted_proxies,
-                        );
-                    }
                     let approved_origin = validated_origin(&parts.headers, &policy)
                         .ok()
                         .flatten();

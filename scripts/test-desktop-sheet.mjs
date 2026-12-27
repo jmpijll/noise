@@ -65,7 +65,7 @@ window.make = async () => {
 window.ready = true;
 </script></body></html>`;
 
-for (const motion of motionSettings) test(`Go live sheet with the Windows app bridge (${motion === 'reduce' ? 'reduced motion' : 'normal motion'})`, { timeout: 60000 }, async (t) => {
+for (const motion of motionSettings) test(`Go live sheet with the Windows app bridge (${motion === 'reduce' ? 'reduced motion' : 'normal motion'})`, { timeout: 180000 }, async (t) => {
   const server = http.createServer((req, res) => {
     const path = new URL(req.url, 'http://x').pathname;
     if (path === '/host.html') { res.writeHead(200, { 'Content-Type': 'text/html' }); return res.end(HOST); }
@@ -128,11 +128,11 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
       assert.equal(await browser.evaluate('result.audioMode'), 'app');
     });
 
-    await t.test('W91 fits the picker, touch settings and pinned footer at the minimum Windows size', async t => {
+    await t.test('W91 + W239 fits the picker, touch settings and pinned footer at the minimum Windows size', async t => {
       t.after(async () => {
         await browser.send('Emulation.setTouchEmulationEnabled', {enabled:false});
         await browser.send('Emulation.setDeviceMetricsOverride', {width:1280,height:900,deviceScaleFactor:1,mobile:false});
-        await run('delete document.body.dataset.layout; delete document.body.dataset.chrome');
+        await run('document.querySelector(".stream-sheet[open]")?.close(); delete document.body.dataset.layout; delete document.body.dataset.chrome');
       });
       await browser.send('Emulation.setTouchEmulationEnabled', {enabled:true});
       await browser.send('Emulation.setDeviceMetricsOverride', {width:820,height:560,deviceScaleFactor:1.5,mobile:false});
@@ -153,23 +153,351 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
           const state={
             coarse:matchMedia('(pointer:coarse)').matches,
             height:rect(sheet).height, clearance:innerWidth-138-rect(q('.dismiss')).right,
-            scroll:body.scrollHeight-body.clientHeight, quality:rect(q('.share-presets')).height,
+            scroll:body.scrollHeight-body.clientHeight, qualityHidden:q('.share-quality').hidden,
+            submitHidden:q('.submit').hidden,
             frame:rect(q('.source-frame')).height, actions:[...sheet.querySelectorAll('button,select,label')].filter(e=>e.checkVisibility() && (rect(e).width<44 || rect(e).height<44)).map(e=>e.outerHTML),
-            labels:[...sheet.querySelectorAll('.share-presets button')].map(e=>[e.innerText.split('\\n').join(' '), e.getAttribute('aria-label') || e.innerText]),
           };
-          q('[data-preset=Custom]').click(); body.scrollTop=body.scrollHeight;
-          state.pinned=rect(q('footer')).bottom<=innerHeight && rect(q('header')).top>=0;
-          state.footer=rect(q('footer')).top;
-          body.scrollTop=0; state.stable=state.footer===rect(q('footer')).top;
+          // Switching to All PC audio reveals the W140 warning and confirmation step.
+          const sel=q('.share-audio select'); sel.value='system'; sel.dispatchEvent(new Event('change'));
+          state.wideWarning=q('.share-audio').classList.contains('all-audio');
+          state.wideConfirm=${framed} ? new URLSearchParams((q('.source-frame').getAttribute('src')||'#').split('#')[1]).get('confirm')==='1' : !q('.submit').hidden;
           sheet.close();
           return state;
         `);
-        assert.ok(sizes.coarse && sizes.height<=520 && sizes.clearance>=8 && !sizes.scroll && sizes.pinned && sizes.stable, JSON.stringify(sizes));
-        assert.deepEqual(sizes.labels,['Data saver 720p30','Balanced 1080p60','High 1440p60','Custom'].map(label=>[label,label]));
+        assert.ok(sizes.coarse && sizes.height<=520 && sizes.clearance>=8 && !sizes.scroll, JSON.stringify(sizes));
+        assert.equal(sizes.qualityHidden, true, 'W239 hides Quality in the picker');
+        assert.equal(sizes.submitHidden, true, 'W239 hides Go live in one-choice mode');
+        assert.equal(sizes.wideWarning, true, 'W140 warning for All PC audio');
+        assert.equal(sizes.wideConfirm, true, 'W140 asks for confirmation on All PC audio');
         assert.deepEqual(sizes.actions,[]);
-        assert.equal(sizes.quality,46);
         assert.equal(sizes.frame,framed ? 268 : 0);
       }
+      // Quality mode (from Change / Sharing menu) still keeps the 46 px 4-segment row and pinned footer.
+      const qualitySizes = await run(`
+        Object.assign(document.body.dataset,{layout:'compact',chrome:'custom'});
+        const s = await make();
+        s.active = {channel:5,live:true,nativePending:true,startId:'q1',nativeId:'n1',options:{preset:'Auto',resolution:1440,fps:60,bitrate:15,codec:'av1',audioMode:'app',maintainFps:true}};
+        s.configure(5, document.getElementById('from'), 'quality');
+        const sheet=document.querySelector('.stream-sheet[open]'), q=sel=>sheet.querySelector(sel);
+        await Promise.all(sheet.getAnimations().map(a=>a.finished));
+        const body=q('.share-body'), rect=e=>e.getBoundingClientRect();
+        const state={
+          quality:rect(q('.share-presets')).height,
+          labels:[...sheet.querySelectorAll('.share-presets button')].map(e=>[e.innerText.split('\\n').join(' '), e.getAttribute('aria-label') || e.innerText]),
+          actions:[...sheet.querySelectorAll('button,select,label')].filter(e=>e.checkVisibility() && (rect(e).width<44 || rect(e).height<44)).map(e=>e.outerHTML),
+        };
+        q('.share-presets [aria-expanded=false]')?.click();
+        if (!q('[data-preset=Custom]').checkVisibility()) throw Error('More did not reveal Custom');
+        q('[data-preset=Custom]').click(); body.scrollTop=body.scrollHeight;
+        state.pinned=rect(q('footer')).bottom<=innerHeight && rect(q('header')).top>=0;
+        state.footer=rect(q('footer')).top;
+        body.scrollTop=0; state.stable=state.footer===rect(q('footer')).top;
+        sheet.close(); s.active=null;
+        return state;
+      `);
+      assert.equal(qualitySizes.quality, 46);
+      assert.deepEqual(qualitySizes.labels,['Data saver 720p30','Balanced 1080p60','High 1440p60','More'].map(label=>[label,label]));
+      assert.deepEqual(qualitySizes.actions,[]);
+      assert.ok(qualitySizes.pinned && qualitySizes.stable, JSON.stringify(qualitySizes));
+    });
+
+    await t.test('W239: browser goes live after the picker, shows timed Change/Stop summary, and asks only for wider sound', async t => {
+      t.after(async () => {
+        await browser.send('Emulation.setDeviceMetricsOverride', {width:1280,height:900,deviceScaleFactor:1,mobile:false});
+        await run('document.querySelector(".stream-sheet[open]")?.close(); document.querySelectorAll(".stream-toast,.share-live-slot").forEach(e=>e.remove());');
+      });
+      const result = await run(`
+        const { ScreenShare } = await import('/screen-share.mjs');
+        const origMd = navigator.mediaDevices, origPc = window.RTCPeerConnection, origRtp = window.RTCRtpSender;
+        const makeTrack = (kind, extra = {}) => Object.assign(new EventTarget(), {
+          kind, readyState: 'live', enabled: true, label: kind === 'video' ? 'Starfall' : 'audio',
+          stopped: false,
+          stop() { this.stopped = true; this.readyState = 'ended'; },
+          applyConstraints: async () => {},
+          getSettings: () => ({ width: 1280, height: 720, ...extra }),
+        });
+        let nextTracks = () => [makeTrack('video', { displaySurface: 'browser' }), makeTrack('audio')];
+        Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+          getSupportedConstraints: () => ({}),
+          getDisplayMedia: async () => {
+            const tracks = nextTracks();
+            return {
+              getVideoTracks: () => tracks.filter(t => t.kind === 'video'),
+              getAudioTracks: () => tracks.filter(t => t.kind === 'audio'),
+              getTracks: () => tracks,
+              removeTrack(tr) { const i = tracks.indexOf(tr); if (i >= 0) tracks.splice(i, 1); },
+            };
+          },
+        }});
+        window.RTCRtpSender = { getCapabilities: kind => ({ codecs: [{ mimeType: kind === 'video' ? 'video/VP8' : 'audio/opus' }] }) };
+        const fakePeerStart = async function(entries, connected) {
+          this.pc = {
+            getSenders: () => entries.map(e => ({ track: e.track, getParameters: () => ({ encodings: [{ maxBitrate: 10e6, maxFramerate: 60 }] }), setParameters: async () => {}, replaceTrack: async () => {} })),
+            close() {},
+          };
+          await connected();
+        };
+        const { Peer } = await import('/room-media.mjs');
+        const origStart = Peer.prototype.start;
+        Peer.prototype.start = fakePeerStart;
+        const store = { cancel: new AbortController(), host: async () => ({ tracks: [] }) };
+        const share = new ScreenShare(store, { fps: 60, audio: true, bitrate: 0, resolution: 1440, codec: 'vp8' });
+        share.room = () => ({ name: 'Squad up', tracks: [], members: new Map(), streaming: false });
+        share.memberId = () => 1;
+        share.bannerParent = () => document.body;
+        share.summaryMs = 150;
+        const from = document.getElementById('from');
+        try {
+          // 1) Tab with audio goes live at once without opening stream-sheet, and shows summary.
+          const livePromise = share.begin(5, from);
+          const ok = await livePromise;
+          const sheetOpenedForTab = !!document.querySelector('.stream-sheet[open]');
+          const toastEl = document.querySelector('.stream-toast[data-kind="share-live"]');
+          const summaryText = toastEl?.innerText || '';
+          // Focus keeps the summary open past summaryMs.
+          const changeBtn = toastEl?.querySelector('.share-summary-change');
+          changeBtn?.focus();
+          await new Promise(r => setTimeout(r, 240));
+          const stayedWhileFocused = !!toastEl?.isConnected;
+          // Clicking Change opens the Sharing menu and dismisses the summary.
+          changeBtn?.click();
+          const menuOpened = !!share.menu?.matches(':popover-open');
+          const summaryGoneAfterChange = !toastEl?.isConnected;
+          share.menu?.hidePopover();
+          // 2) Restart and test auto-dismiss when neither hovered nor focused, plus Stop button.
+          share.stop();
+          share.summaryMs = 120;
+          await share.begin(5, from);
+          const t2 = document.querySelector('.stream-toast[data-kind="share-live"]');
+          await new Promise(r => setTimeout(r, 240));
+          const fadedAfterTimeout = !t2?.isConnected;
+          // 3) Monitor WITH audio triggers the wider-sound sheet (no Quality), Cancel sends nothing.
+          share.stop();
+          nextTracks = () => [makeTrack('video', { displaySurface: 'monitor' }), makeTrack('audio')];
+          const widePending = share.begin(5, from);
+          for (let i = 0; i < 50 && !document.querySelector('.stream-sheet[open]'); i++) await new Promise(r => setTimeout(r, 15));
+          const wideSheet = document.querySelector('.stream-sheet[open]');
+          const wideInfo = wideSheet ? {
+            open: true,
+            qualityHidden: wideSheet.querySelector('.share-quality').hidden,
+            allAudio: wideSheet.querySelector('.share-audio').classList.contains('all-audio'),
+            warning: wideSheet.querySelector('.share-audio-detail').textContent,
+          } : { open: false };
+          wideSheet?.querySelector('.cancel').click();
+          const wideCancelled = await widePending;
+          // 4) Monitor WITHOUT audio goes live immediately without a sheet.
+          nextTracks = () => [makeTrack('video', { displaySurface: 'monitor' })];
+          share.summaryMs = 5000;
+          const silentOk = await share.begin(5, from);
+          const silentText = document.querySelector('.stream-toast[data-kind="share-live"]')?.innerText || '';
+          // Stop button stops the share.
+          document.querySelector('.stream-toast[data-kind="share-live"] .share-summary-stop')?.click();
+          const stoppedBySummary = !share.active && !document.querySelector('.stream-toast[data-kind="share-live"]');
+          // 5) Source that closes at once fails cleanly.
+          nextTracks = () => [Object.assign(makeTrack('video', { displaySurface: 'window' }), { readyState: 'ended' })];
+          const endedOk = await share.begin(5, from);
+          // 6) Docking liveSummary into .share-live-slot when no floating gap fits does not spin the MutationObserver.
+          const stage = document.createElement('section');
+          stage.className = 'voice-stage';
+          stage.style.cssText = 'position:fixed;inset:0;display:flex;flex-direction:column;';
+          const filler = document.createElement('div');
+          filler.className = 'voice-participant';
+          filler.style.cssText = 'flex:1;min-height:100vh;width:100vw;';
+          const dock = document.createElement('div');
+          dock.className = 'call-dock';
+          dock.style.cssText = 'height:56px;width:100vw;';
+          stage.append(filler, dock);
+          document.body.append(stage);
+          let slotMutations = 0;
+          const mo = new MutationObserver(() => { slotMutations++; });
+          mo.observe(document.body, { childList: true, subtree: true });
+          let docked = false, elapsedMs = 0;
+          try {
+            nextTracks = () => [makeTrack('video', { displaySurface: 'browser' }), makeTrack('audio')];
+            share.summaryMs = 5000;
+            const t0 = performance.now();
+            await share.begin(5, from);
+            await new Promise(r => setTimeout(r, 60));
+            elapsedMs = performance.now() - t0;
+            docked = !!stage.querySelector('.share-live-slot > [data-kind="share-live"]');
+          } finally {
+            mo.disconnect();
+            share.stop();
+            stage.remove();
+          }
+          return { ok, sheetOpenedForTab, summaryText, stayedWhileFocused, menuOpened, summaryGoneAfterChange,
+            fadedAfterTimeout, wideInfo, wideCancelled, silentOk, silentText, stoppedBySummary, endedOk,
+            docked, slotMutations, elapsedMs };
+        } finally {
+          share.close();
+          Peer.prototype.start = origStart;
+          window.RTCRtpSender = origRtp;
+          window.RTCPeerConnection = origPc;
+          Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: origMd });
+        }
+      `);
+      assert.equal(result.ok, true);
+      assert.equal(result.sheetOpenedForTab, false);
+      assert.match(result.summaryText, /Live in Squad up/);
+      assert.match(result.summaryText, /Starfall · tab audio/);
+      assert.equal(result.stayedWhileFocused, true);
+      assert.equal(result.menuOpened, true);
+      assert.equal(result.summaryGoneAfterChange, true);
+      assert.equal(result.fadedAfterTimeout, true);
+      assert.deepEqual(result.wideInfo.open && result.wideInfo.qualityHidden && result.wideInfo.allAudio, true, JSON.stringify(result.wideInfo));
+      assert.match(result.wideInfo.warning, /shared screen/);
+      assert.equal(result.wideCancelled, false);
+      assert.equal(result.silentOk, true);
+      assert.match(result.silentText, /video only/);
+      assert.equal(result.stoppedBySummary, true);
+      assert.equal(result.endedOk, false);
+      assert.equal(result.docked, true);
+      assert.ok(result.slotMutations < 20, 'docking liveSummary must not spin MutationObserver: ' + result.slotMutations);
+      assert.ok(result.elapsedMs < 1000, 'docking liveSummary must not block the main thread: ' + result.elapsedMs);
+    });
+
+    await t.test('W239 soundOff: sound turned off in a browser share stays off across two source changes', async t => {
+      t.after(async () => {
+        await run('document.querySelector(".stream-sheet[open]")?.close(); document.querySelectorAll(".stream-toast,.share-live-slot,.share-switch").forEach(e=>e.remove());');
+      });
+      const result = await run(`
+        const { ScreenShare } = await import('/screen-share.mjs');
+        const { Peer } = await import('/room-media.mjs');
+        const origMd = navigator.mediaDevices, origRtp = window.RTCRtpSender, origStart = Peer.prototype.start;
+        const makeTrack = (kind, extra = {}) => Object.assign(new EventTarget(), {
+          kind, readyState: 'live', enabled: true, label: kind === 'video' ? 'Tab' : 'audio',
+          stopped: false,
+          stop() { this.stopped = true; this.readyState = 'ended'; },
+          applyConstraints: async () => {},
+          getSettings: () => ({ width: 1280, height: 720, ...extra }),
+        });
+        const requests = [];
+        let nextSurface = 'browser', includeAudio = true, forceAudioTrack = false;
+        Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+          getSupportedConstraints: () => ({}),
+          getDisplayMedia: async (opts) => {
+            requests.push(opts.audio);
+            const tracks = [makeTrack('video', { displaySurface: nextSurface })];
+            if (includeAudio && (opts.audio || forceAudioTrack)) tracks.push(makeTrack('audio'));
+            return {
+              getVideoTracks: () => tracks.filter(t => t.kind === 'video'),
+              getAudioTracks: () => tracks.filter(t => t.kind === 'audio'),
+              getTracks: () => tracks,
+              removeTrack(tr) { const i = tracks.indexOf(tr); if (i >= 0) tracks.splice(i, 1); },
+            };
+          },
+        }});
+        window.RTCRtpSender = { getCapabilities: kind => ({ codecs: [{ mimeType: kind === 'video' ? 'video/VP8' : 'audio/opus' }] }) };
+        Peer.prototype.start = async function(entries, connected) {
+          const senders = entries.map(e => ({
+            track: e.track,
+            getParameters: () => ({ encodings: [{ maxBitrate: 10e6, maxFramerate: 60 }] }),
+            setParameters: async () => {},
+            replaceTrack: async function(next) { this.track = next; },
+          }));
+          this.pc = { getSenders: () => senders, close() {} };
+          await connected();
+        };
+        const store = { cancel: new AbortController(), host: async () => ({ tracks: [] }) };
+        const share = new ScreenShare(store, { fps: 60, audio: true, bitrate: 0, resolution: 1440, codec: 'vp8' });
+        share.room = () => ({ name: 'Squad up', tracks: [], members: new Map(), streaming: false });
+        share.memberId = () => 1;
+        share.bannerParent = () => document.body;
+        share.summaryMs = 5000;
+        const from = document.getElementById('from');
+        try {
+          // Case 1: Turn sound off via Audio control -> 1st and 2nd source changes keep sound off.
+          await share.begin(5, from);
+          await share.change(share.active, { ...share.active.options, audioMode: 'off' }, 'audio');
+          const afterOff = { soundOff: share.active.soundOff, audioMode: share.active.options.audioMode, mutedAudio: share.active.mutedAudio };
+          forceAudioTrack = true;
+          await share.changeSource(share.active, from);
+          const afterFirst = { req: requests.at(-1), soundOff: share.active.soundOff, audioMode: share.active.options.audioMode, audioTracks: share.active.stream.getAudioTracks().length, senderTrack: share.active.audioSender?.track ?? null };
+          await share.changeSource(share.active, from);
+          const afterSecond = { req: requests.at(-1), soundOff: share.active.soundOff, audioMode: share.active.options.audioMode, audioTracks: share.active.stream.getAudioTracks().length, senderTrack: share.active.audioSender?.track ?? null };
+          // R7 F5: in a browser share without sound, the Audio row stays enabled and opens the picker asking for sound again.
+          forceAudioTrack = false; includeAudio = true;
+          const beforeCount = requests.length;
+          share.activate(5, from);
+          const audioBtn = document.querySelector('.sharing-menu:popover-open [data-control=vol]');
+          const audioRow = { disabled: audioBtn?.disabled, text: audioBtn?.textContent?.trim() };
+          audioBtn.click();
+          for (let i = 0; i < 60 && (requests.length === beforeCount || share.active?.switching); i++) await new Promise(r => setTimeout(r, 15));
+          const afterAudioClick = {
+            req: !!requests.at(-1),
+            soundOff: share.active.soundOff,
+            audioMode: share.active.options.audioMode,
+            audioTracks: share.active.stream.getAudioTracks().length,
+            senderKind: share.active.audioSender?.track?.kind ?? null,
+          };
+          share.stop();
+
+          // Re-enabling sound via Audio while the source has audio clears soundOff so the next source change asks for sound again.
+          forceAudioTrack = false;
+          await share.begin(5, from);
+          await share.change(share.active, { ...share.active.options, audioMode: 'off' }, 'audio');
+          await share.change(share.active, { ...share.active.options, audioMode: 'source' }, 'audio');
+          const afterReenable = { soundOff: share.active.soundOff, audioMode: share.active.options.audioMode };
+          await share.changeSource(share.active, from);
+          const afterReenableSwitch = { req: !!requests.at(-1), soundOff: share.active.soundOff, audioMode: share.active.options.audioMode };
+          share.stop();
+
+          // Case 2: Decline wider sound in the start confirmation sheet -> 1st and 2nd source changes keep sound off.
+          nextSurface = 'monitor'; includeAudio = true; forceAudioTrack = false;
+          const startPending = share.begin(5, from);
+          for (let i = 0; i < 50 && !document.querySelector('.stream-sheet[open]'); i++) await new Promise(r => setTimeout(r, 15));
+          const s1 = document.querySelector('.stream-sheet[open]');
+          const sel1 = s1.querySelector('.share-audio select');
+          sel1.value = 'off'; sel1.dispatchEvent(new Event('change'));
+          s1.querySelector('.submit').click();
+          await startPending;
+          const declinedStart = { soundOff: share.active.soundOff, audioMode: share.active.options.audioMode };
+          nextSurface = 'browser';
+          await share.changeSource(share.active, from);
+          const declinedFirst = { req: requests.at(-1), soundOff: share.active.soundOff, audioMode: share.active.options.audioMode, toast: !!document.querySelector('.stream-toast[data-kind="source-audio"]') };
+          await share.changeSource(share.active, from);
+          const declinedSecond = { req: requests.at(-1), soundOff: share.active.soundOff, audioMode: share.active.options.audioMode, toast: !!document.querySelector('.stream-toast[data-kind="source-audio"]') };
+          share.stop();
+
+          // Case 3: Start video-only, change to monitor with audio, decline sound in sheet -> next change stays off with no missing-sound toast.
+          nextSurface = 'browser'; includeAudio = false;
+          await share.begin(5, from);
+          nextSurface = 'monitor'; includeAudio = true;
+          const switchPending = share.changeSource(share.active, from);
+          for (let i = 0; i < 50 && !document.querySelector('.stream-sheet[open]'); i++) await new Promise(r => setTimeout(r, 15));
+          const s2 = document.querySelector('.stream-sheet[open]');
+          const sel2 = s2.querySelector('.share-audio select');
+          sel2.value = 'off'; sel2.dispatchEvent(new Event('change'));
+          s2.querySelector('.submit').click();
+          await switchPending;
+          const declinedSwitch = { soundOff: share.active.soundOff, audioMode: share.active.options.audioMode, toast: !!document.querySelector('.stream-toast[data-kind="source-audio"]') };
+          nextSurface = 'browser';
+          await share.changeSource(share.active, from);
+          const declinedSwitchNext = { req: requests.at(-1), soundOff: share.active.soundOff, audioMode: share.active.options.audioMode, toast: !!document.querySelector('.stream-toast[data-kind="source-audio"]') };
+          share.stop();
+
+          return { afterOff, afterFirst, afterSecond, audioRow, afterAudioClick, afterReenable, afterReenableSwitch,
+            declinedStart, declinedFirst, declinedSecond, declinedSwitch, declinedSwitchNext };
+        } finally {
+          share.close();
+          Peer.prototype.start = origStart;
+          window.RTCRtpSender = origRtp;
+          Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: origMd });
+        }
+      `);
+      assert.deepEqual(result.afterOff, { soundOff: true, audioMode: 'off', mutedAudio: null });
+      assert.deepEqual(result.afterFirst, { req: false, soundOff: true, audioMode: 'off', audioTracks: 0, senderTrack: null });
+      assert.deepEqual(result.afterSecond, { req: false, soundOff: true, audioMode: 'off', audioTracks: 0, senderTrack: null });
+      assert.equal(result.audioRow.disabled, false);
+      assert.match(result.audioRow.text, /Off\s*·\s*Change source to choose sound/);
+      assert.deepEqual(result.afterAudioClick, { req: true, soundOff: false, audioMode: 'source', audioTracks: 1, senderKind: 'audio' });
+      assert.deepEqual(result.afterReenable, { soundOff: false, audioMode: 'source' });
+      assert.deepEqual(result.afterReenableSwitch, { req: true, soundOff: false, audioMode: 'source' });
+      assert.deepEqual(result.declinedStart, { soundOff: true, audioMode: 'off' });
+      assert.deepEqual(result.declinedFirst, { req: false, soundOff: true, audioMode: 'off', toast: false });
+      assert.deepEqual(result.declinedSecond, { req: false, soundOff: true, audioMode: 'off', toast: false });
+      assert.deepEqual(result.declinedSwitch, { soundOff: true, audioMode: 'off', toast: false });
+      assert.deepEqual(result.declinedSwitchNext, { req: false, soundOff: true, audioMode: 'off', toast: false });
     });
 
     await t.test('W86–90 keeps the lead, watch order and sender through layout changes', async t => {
@@ -245,7 +573,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
           return result;
         } finally { media.life.abort(); host.remove(); }
       `);
-      assert.deepEqual(state.sizes.map(([id])=>id).sort(),['stage-view-grid','stage-view-stream','voice-chat-toggle','voice-invite','voice-pop']);
+      assert.deepEqual(state.sizes.map(([id])=>id).sort(),['stage-view-grid','stage-view-stream','voice-chat-toggle','voice-invite']);
       assert.ok(state.sizes.every(([,w,h])=>w>=44 && h>=44) && state.clearance>=8,JSON.stringify(state));
       assert.deepEqual([state.dock,...state.regular],[280,78,340]);
       assert.deepEqual([state.focus,state.equal,state.returned],['b','a','b']);
@@ -265,7 +593,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
         assert.equal(await browser.evaluate(select+'.value'), preference ? 'app' : 'off');
         if (choice) await run(`const s=${select};s.value='${choice}';s.dispatchEvent(new Event('change'))`);
         const description = await browser.evaluate("document.getElementById('share-audio-detail').innerText");
-        assert.match(description, /mic stays separate/);
+        assert.doesNotMatch(description, /mic stays separate/);
         assert.match(description, choice ? /notifications except Noise/ : preference ? /Full screens share video only/ : /Video only/);
         await run("dispatchEvent(new CustomEvent('noise-desktop-picker',{detail:{pickerId:'picker-1',action:'confirm'}}))");
         await waitFor('display confirmed','!!window.result');
@@ -305,6 +633,23 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
       `);
       assert.deepEqual(modes,[['auto',12000,1080],['auto',25000,1080],['manual',20000,1080],
         ['manual',8000,720],['manual',12000,1080],['auto',15000,1440]].flatMap(row=>[row,row,row]));
+    });
+
+    await t.test('the saved HDR choice applies only to AV1 on a card that supports it', async () => {
+      const colors = await run(`
+        const seen = [], from = document.getElementById('from');
+        for (const [hdr,card,codec] of [[true,true,'av1'],[true,true,'h264'],[true,false,'av1'],[false,true,'av1'],[true,true,'auto']]) {
+          const s = await make();
+          s.caps = {...s.caps, hdr:card, codecs:codec === 'h264' ? ['av1','h264'] : ['av1']};
+          s.preferences = {...s.preferences, hdr};
+          await s.start(5,{resolution:1440,fps:60,bitrate:15,codec,audioMode:'off',preset:'Auto'},from);
+          const sent = calls.filter(([op])=>op==='startNativeShare').at(-1)[1];
+          seen.push([sent.color, s.active.options.hdr]);
+          s.stop();
+        }
+        return seen;
+      `);
+      assert.deepEqual(colors,[['hdr',true],['sdr',false],['sdr',false],['sdr',false],['hdr',true]]);
     });
 
     await t.test('W141-W143 mute survives a handoff, stale actions expire and resume scopes stay separate', async () => {
@@ -425,7 +770,8 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
         s.nativeStatus({state:'metrics',startId:'start',shareId:'share',sourceChanged:true,
           title:'Game',audioMode:'app',appAudioAvailable:true});
         const quality = s.configure(5,from,'quality');
-        s.sheet.querySelector('.share-presets button:last-child').click();
+        s.sheet.querySelector('.share-presets [aria-expanded=false]')?.click();
+        s.sheet.querySelector('[data-preset=Custom]').click();
         const motion = [...s.sheet.querySelectorAll('label')].find(l=>l.textContent.includes('Prioritize frame rate')).querySelector('input');
         const visible = [motion.checkVisibility(),s.sheet.querySelector('.share-audio select').checkVisibility()];
         motion.click();
@@ -974,7 +1320,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
         const tracks=all.map((codec,i)=>({kind:'video',track:21+i,generation:33+i,codec,member_id:2}));
         const media = Object.assign(Object.create(RoomMedia.prototype),{
           life:new AbortController(),rooms:new Map([[2,{name:'Fixture',members:new Map(),tracks}]]),
-          memberId:1,watching:new Map(),nextLegSeq:0,tiles,notice:document.createElement('span'),
+          memberId:1,watching:new Map(),nextLegSeq:0,tiles,notice:document.createElement('span'),announcer:document.createElement('span'),
           getNativeCredentials:()=>({pin:'test',session:'test'}),
           store:{},clearEnded(){},redraw(){},bindFocusTile(){},fitStreams(){},
           memberBadge:()=>document.createElement('span'),discard(){},paintSpeaker(){},
@@ -1005,6 +1351,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
               fire(prev,'failed'); fire(prev,'failed');
               await new Promise(resolve=>setTimeout(resolve,10));
               if (!view.connected || !view.peer || view.native) throw Error('failed to hand off to browser');
+              if (!view.browserFallback || !media.announcer.textContent.includes('browser playback')) throw Error('missing accessible fallback status');
             }
             await media.stopWatch(view.key);
             fire(prev);
@@ -1475,7 +1822,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
       if (motion !== 'no-preference' || !process.env.NOISE_TEST_SERVER_BINARY) return;
       const { startDevUi } = await import('./dev-ui.mjs');
       const dev = await startDevUi({ port: 0, seed: 'demo', voice: false, sessionFile: false, log: () => {} });
-      const liveBrowser = await launchBrowser({ label: 'live-log', disableGpu: true });
+      const liveBrowser = await launchBrowser({ label: 'live-log', disableGpu: true, profileRoot: dev.profiles });
       try {
         await liveBrowser.send('Page.enable');
         await liveBrowser.send('Emulation.setFocusEmulationEnabled', { enabled: true });
@@ -1509,11 +1856,23 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
           assert.fail(`${what}: ${expr}`);
         };
         const settleFrames = () => liveBrowser.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))');
+        // A later quiet patch can turn the log off again between two looks:
+        // wait for polite and take the recorded additions in the same task.
+        const takeWhenPolite = (id) => liveBrowser.evaluate(`new Promise((resolve, reject) => {
+          const end = performance.now() + 10000, list = document.getElementById('${id}');
+          const look = () => {
+            const live = list.getAttribute('aria-live');
+            if (live === 'polite') resolve({ obs: window.__logObs.splice(0).filter((e) => e.id === '${id}'), live });
+            else if (performance.now() > end) reject(Error('${id} stayed aria-live=' + live));
+            else setTimeout(look, 20);
+          };
+          look();
+        })`);
         // 1. Cold sign-in
         await liveBrowser.navigate(dev.signInUrl('jamie'));
         await waitLive('sign-in feed', "!document.getElementById('panes').hidden && document.querySelectorAll('#feed .post').length >= 2");
         await settleFrames();
-        const signIn = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0), live: document.getElementById('feed').getAttribute('aria-live') })");
+        const signIn = await takeWhenPolite('feed');
         assert.ok(signIn.obs.length > 0 && signIn.obs.every((e) => e.live === 'off'), `sign-in: ${JSON.stringify(signIn)}`);
         assert.equal(signIn.live, 'polite');
 
@@ -1522,7 +1881,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
         await liveBrowser.evaluate(`document.querySelector('#channels button[data-id="${clipsId}"]').click()`);
         await waitLive('clips history', "document.getElementById('feed').textContent.includes('boss phase at 2:14')");
         await settleFrames();
-        const switched = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0), live: document.getElementById('feed').getAttribute('aria-live') })");
+        const switched = await takeWhenPolite('feed');
         assert.ok(switched.obs.length > 0 && switched.obs.every((e) => e.live === 'off'), `channel switch: ${JSON.stringify(switched)}`);
         assert.equal(switched.live, 'polite');
 
@@ -1535,7 +1894,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
         await liveBrowser.evaluate(`document.querySelector('#channels button[data-id="${clipsId}"]').click()`);
         await waitLive('catch-up synced', "document.getElementById('feed').textContent.includes('missed while reloading 2')");
         await settleFrames();
-        const catchup = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0), live: document.getElementById('feed').getAttribute('aria-live') })");
+        const catchup = await takeWhenPolite('feed');
         assert.ok(catchup.obs.length > 0 && catchup.obs.every((e) => e.live === 'off'), `post-reload catch-up must stay quiet: ${JSON.stringify(catchup)}`);
         assert.equal(catchup.live, 'polite');
 
@@ -1554,7 +1913,7 @@ for (const motion of motionSettings) test(`Go live sheet with the Windows app br
         await liveBrowser.evaluate(`document.querySelector('#feed .thr[data-root="${liveMsg.seq}"]').click()`);
         await waitLive('thread opened', "!document.getElementById('thread-pane').hidden && document.getElementById('thread-list').textContent.includes('existing reply 1')");
         await settleFrames();
-        const threadOpen = await liveBrowser.evaluate("({ obs: window.__logObs.splice(0).filter((e) => e.id === 'thread-list'), live: document.getElementById('thread-list').getAttribute('aria-live') })");
+        const threadOpen = await takeWhenPolite('thread-list');
         assert.ok(threadOpen.obs.length > 0 && threadOpen.obs.every((e) => e.live === 'off'), `thread open: ${JSON.stringify(threadOpen)}`);
         assert.equal(threadOpen.live, 'polite');
 
