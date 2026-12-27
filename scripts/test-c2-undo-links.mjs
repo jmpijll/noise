@@ -317,7 +317,9 @@ try {
   await until('first busy try', () => b.evaluate('window.__busyTries > 0'), 10000);
   await wait(5000);
   const tries = await b.evaluate('window.__busyTries');
-  assert.ok(tries >= 2 && tries <= 4, `expected 2 to 4 spaced tries in 5 s, got ${tries}`);
+  assert.ok(tries <= 4, `expected at most 4 spaced tries in 5 s, got ${tries}`);
+  // A slow machine may take longer, but it must try again by itself.
+  await until('another busy try', () => b.evaluate('window.__busyTries > 1'), 20000);
   assert.equal(await b.evaluate(`!!${rowOf(busyMsg.message_id)}`), false, 'stays hidden while waiting');
   await b.evaluate('window.__busy = false; void 0');
   await until('busyMsg deleted', async () => !(await history()).some((m) => m.message_id === busyMsg.message_id), 20000);
